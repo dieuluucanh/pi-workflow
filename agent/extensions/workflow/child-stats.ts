@@ -243,6 +243,7 @@ export function childPhaseWord(input: {
       ? input.phase
       : "starting";
   if (phase === "settling") return "verifying";
+  if (phase === "reported") return "report ready";
   if (phase === "paused") {
     return input.pausePending === true ? "pausing" : "paused";
   }

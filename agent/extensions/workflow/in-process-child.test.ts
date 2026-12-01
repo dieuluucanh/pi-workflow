@@ -348,6 +348,9 @@ test("child: /profile use switches the child model without writing parent global
           customType: "workflow-orchestrator-child",
           data: {
             version: ORCHESTRATOR_CHILD_VERSION,
+            hardConstraints: [],
+            forbiddenTools: [],
+            shellQuarantine: false,
             runId: "run-1",
             taskId: "task-1",
             attemptId: "attempt-1",

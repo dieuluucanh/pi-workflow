@@ -27,6 +27,11 @@ import {
 } from "./workflow-mode.ts";
 import type { ChildModelRef, ChildRuntimeStats } from "./child-stats.ts";
 import {
+  orchestratorChildOwned,
+  orchestratorChildReported,
+} from "./orchestrator-child-controller.ts";
+import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import {
   COMPOSER_CONTROL_KIND,
   COMPOSER_CONTROL_SLOT,
   COMPOSER_TRANSFORM_CONTRACT,
@@ -122,7 +127,12 @@ export interface WorkflowContributionInput {
     child?: {
       ref: string;
       total: number;
-      phase: string;
+      /**
+       * The child's authoritative phase. A contribution is display-only, so it
+       * never guesses: an unknown phase is resolved (fail-closed) at the
+       * controller boundary before it reaches this projection.
+       */
+      phase: OrchestratorChildPhase;
       /** A pause request is still settling (the line says `pausing`). */
       pausePending?: boolean;
       /** Provider backoff is active (the line says `retrying`). */
@@ -534,12 +544,7 @@ export function buildWorkflowContributions(
   if (input.mode === "orchestrator" && input.orchestration) {
     const run = input.orchestration;
     const child = run.child;
-    const childLive =
-      child !== undefined &&
-      (child.phase === "starting" ||
-        child.phase === "running" ||
-        child.phase === "paused" ||
-        child.phase === "settling");
+    const childLive = orchestratorChildOwned(child?.phase);
     out.push({
       id: "orchestrator-run",
       kind: "status",
@@ -624,11 +629,13 @@ export function buildWorkflowContributions(
       const hint =
         child?.phase === "paused"
           ? "paused — prompts are queued; /orchestrator resume delivers them"
-          : child?.phase === "starting"
-            ? "child is starting — wait for Working before sending a note"
-            : child?.phase === "settling"
-              ? "child is verifying — wait for the next row"
-              : "prompts are forwarded to the Build child";
+          : orchestratorChildReported(child?.phase)
+            ? "report ready — /orchestrator resume repairs on the warm session; /orchestrator retry starts fresh"
+            : child?.phase === "starting"
+              ? "child is starting — wait for Working before sending a note"
+              : child?.phase === "settling"
+                ? "child is verifying — wait for the next row"
+                : "prompts are forwarded to the Build child";
       out.push({
         id: "orchestrator-input-hint",
         kind: "status",

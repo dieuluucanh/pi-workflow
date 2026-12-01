@@ -30,9 +30,11 @@ test("the mission describes the dispatcher contract, not the frozen engine", () 
   assert.match(text, /## Verification/);
   assert.match(text, /Never edit the plan file/);
   assert.match(text, /do not poll/i);
+  assert.match(text, /reported/i);
+  assert.match(text, /orchestrator_continue/);
+  assert.match(text, /orchestrator_accept/);
   assert.doesNotMatch(text, /frozen row/i);
-  assert.doesNotMatch(text, /automatic acceptance/i);
-  assert.doesNotMatch(text, /bounded repair/i);
+  assert.doesNotMatch(text, /accepted automatically/i);
   assert.doesNotMatch(text, /row checks/i);
 });
 
@@ -44,8 +46,11 @@ test("the mission routes external and in-scope blockers separately", () => {
   assert.match(text, /do not re-dispatch/i);
   assert.match(text, /orchestrator_abort/);
   assert.match(text, /Internal \/ in scope/i);
-  assert.match(text, /retry the SAME row with orchestrator_retry/i);
-  assert.match(text, /amended `instructions`/);
+  assert.match(text, /orchestrator_continue with the row ref and a SHORT bounded repair/);
+  assert.match(text, /SAME child\/session/);
+  assert.match(text, /orchestrator_retry with amended `instructions`/);
+  assert.match(text, /explicit FRESH child/);
+  assert.match(text, /accepts the row automatically/i);
   assert.match(text, /final message must list each row's outcome/i);
   assert.doesNotMatch(text, /mark it done"\s*,\s*"If it is blocked/i);
 });
@@ -56,7 +61,7 @@ test("the mission teaches the canonical Orchestrator grammar", () => {
     text,
     /\/orchestrator pause, resume, abort, view, inspect\./,
   );
-  assert.match(text, /\/orchestrator resume continues a warm paused child/);
+  assert.match(text, /\/orchestrator resume continues a warm PAUSED invocation/);
   assert.doesNotMatch(
     text,
     /\/orchestrator-(?:pause|resume|abort|view)\b/,
@@ -77,8 +82,7 @@ test("every run phase has a next action, and unbound stays available", () => {
   for (const phase of ["interrupted", "cancelled", "paused", "completed"] as const) {
     const text = buildOrchestratorMission({ phase });
     assert.match(text, /Next action:/, phase);
-    assert.doesNotMatch(text, /verify and accept|automatically/i, phase);
-    assert.doesNotMatch(text, /accepted/i, phase);
+    assert.doesNotMatch(text, /will be accepted automatically/i, phase);
   }
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
@@ -104,15 +108,15 @@ test("the mission teaches that a terminal run is replaceable", () => {
       text,
       /A terminal run never blocks a prompt; the parent answers and may start a replacement run\./,
     );
-    assert.doesNotMatch(text, /accepted|automatically|verify and accept/i);
+    assert.doesNotMatch(text, /accepted automatically|verify and accept/i);
   }
 });
 
 test("the mission version is bumped for the contract change", () => {
-  assert.equal(ORCHESTRATOR_MISSION_VERSION, 7);
+  assert.equal(ORCHESTRATOR_MISSION_VERSION, 9);
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
-    /mission v7/,
+    /mission v9/,
   );
 });
 

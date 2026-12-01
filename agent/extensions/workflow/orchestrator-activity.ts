@@ -31,6 +31,10 @@ import type {
   OrchestratorChildPhase,
   OrchestratorChildState,
 } from "./orchestrator-child-controller.ts";
+import {
+  orchestratorChildLive,
+  orchestratorChildReported,
+} from "./orchestrator-child-controller.ts";
 
 export type OrchestratorEscAction = "pause" | "swallow" | "pass";
 
@@ -79,14 +83,11 @@ const PAUSE_COMPACT_ESC = "Working · ESC to pause";
 const PAUSE_COMPACT_CMD = "Working · /orchestrator pause";
 const RESUME_CMD = "/orchestrator resume to continue";
 const ABORT_CMD = "/orchestrator abort to stop";
+const REPAIR_CMD = "/orchestrator resume to repair on the warm session";
+const FRESH_CMD = "/orchestrator retry starts a fresh child";
 
 function childLive(phase: OrchestratorChildPhase | undefined): boolean {
-  return (
-    phase === "starting" ||
-    phase === "running" ||
-    phase === "paused" ||
-    phase === "settling"
-  );
+  return orchestratorChildLive(phase);
 }
 
 /**
@@ -101,13 +102,15 @@ export function orchestratorEscAction(
 ): OrchestratorEscAction {
   if (input.owned === false) return "pass";
   const phase = input.child?.phase;
+  if (orchestratorChildReported(phase)) return "swallow";
   if (!childLive(phase)) return "pass";
   if (phase === "starting" || phase === "running") {
     if (input.awaitingDialog === true) return "swallow";
     return "pause";
   }
-  // paused (including the pause-pending window) and settling both consume Esc:
-  // a repeat press must not become an implicit resume or abort.
+  // paused (including the pause-pending window), settling and reported all
+  // consume Esc: a repeat press must not become an implicit resume, continue
+  // or abort.
   return "swallow";
 }
 
@@ -126,6 +129,19 @@ export function orchestratorActivity(
   const escAvailable = input.escAvailable === true;
   const pauseHint = escAvailable ? PAUSE_HINT_ESC : PAUSE_CMD;
   const pauseCompact = escAvailable ? PAUSE_COMPACT_ESC : PAUSE_COMPACT_CMD;
+
+  if (child && orchestratorChildReported(phase)) {
+    // The report is recorded and the SAME child/session is retained warm for a
+    // bounded continue window. It is neither Working nor Verifying, and it is
+    // NOT "already released": the two repair routes are distinct.
+    return {
+      line: `Report ready · warm child retained · ${REPAIR_CMD} · ${FRESH_CMD}`,
+      compact: "Report ready · warm",
+      busy: false,
+      paused: false,
+      esc: "swallow",
+    };
+  }
 
   if (child && childLive(phase)) {
     if (phase === "starting") {
@@ -205,8 +221,8 @@ export function orchestratorActivity(
   }
   if (input.runPhase === "paused") {
     return {
-      line: `Run paused — /orchestrator retry starts a fresh child · /orchestrator status`,
-      compact: `Run paused · /orchestrator retry`,
+      line: `Run paused — a warm child may still be held; /orchestrator resume continues it, ${FRESH_CMD} · /orchestrator status`,
+      compact: `Run paused · /orchestrator resume|retry`,
       busy: false,
       paused: false,
       esc: "pass",

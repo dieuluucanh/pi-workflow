@@ -37,10 +37,17 @@ import {
 } from "./orchestrator-command.ts";
 import {
   isTerminalRunPhase,
+  latestAttempt,
   runAcceptsNewStart,
   type OrchestratorRun,
   type OrchestratorRunPhase,
 } from "./orchestrator-run.ts";
+import {
+  describeRemainingAcceptance,
+  describeRoundHistory,
+  resolveRowRoundBudget,
+} from "./orchestrator-admission.ts";
+import { DEFAULT_MAX_ATTEMPTS_PER_ROW } from "./orchestrator-config.ts";
 import { executionOwnsSession } from "./review-policy.ts";
 import type { WorkflowMode } from "./workflow-mode.ts";
 
@@ -50,8 +57,10 @@ import type { WorkflowMode } from "./workflow-mode.ts";
  * 5 = phase-based input state (`OrchestratorInputState.runPhase` replaces the
  * record-existence `hasRun`) and `OperatorTodoRow.settled`, so a cancelled row
  * counts as settled in the operator.
+ * 6 = the retained `reported` child: `continueChild` continues the warm session
+ * through the parent's continue admission, while `retry` stays a fresh child.
  */
-export const OPERATOR_SCHEMA_VERSION = 5 as const;
+export const OPERATOR_SCHEMA_VERSION = 6 as const;
 
 export type OperatorVerb = OrchestratorVerbName | "mode-entry";
 
@@ -98,11 +107,24 @@ export interface OperatorRuntimePorts {
   mode?: () => WorkflowMode;
   /** The live TODO list; completion decides whether a row is done. */
   todos?: () => OperatorTodoRow[];
+  /** The live per-row work-round limit, so the operator reads the SAME cap. */
+  maxAttemptsPerRow?: () => number;
   now?: () => number;
   /** The live in-process child, when one exists. */
   child?: () => OperatorChildSnapshot | undefined;
   pauseChild?: () => Promise<boolean>;
   resumeChild?: (note?: string) => Promise<boolean>;
+  /**
+   * Continue a REPORTED child through the same admission as
+   * `orchestrator_continue`: a new work round on the retained session. Never a
+   * fresh child and never an independent round/cap increment here.
+   */
+  continueChild?: (input?: { repair?: string }) => Promise<{
+    ok: boolean;
+    text: string;
+    /** The admitted round's outcome, when it already resolved (fast settle). */
+    details?: Record<string, unknown>;
+  }>;
   /** Record the approved plan and send the start kickoff (`""` = bare start). */
   start?: (path: string) => Promise<{ ok: boolean; text: string }>;
   /** Abort the live child; `aborted` is false for an idempotent no-op. */
@@ -299,6 +321,19 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
       const next = terminal
         ? undefined
         : run.rows.find((row) => !settledRefs.has(row.ref));
+      const maxAttemptsPerRow =
+        ports.maxAttemptsPerRow?.() ?? DEFAULT_MAX_ATTEMPTS_PER_ROW;
+      // A recorded-but-unreviewed report is a decision point. It is never
+      // replaced by "next row" just because currentRef points elsewhere.
+      const unreviewed = terminal
+        ? []
+        : run.rows.filter(
+            (row) =>
+              row.lastReport !== undefined &&
+              row.acceptance.status !== "accepted",
+          );
+      const reviewRow =
+        unreviewed.find((row) => row.ref === run.currentRef) ?? unreviewed[0];
       const target = (): string | undefined =>
         parsed.rowRef || run.currentRef || next?.ref;
 
@@ -326,6 +361,11 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
                   ]
                 : []),
               ...(line ? [line] : []),
+              ...(child?.phase === "reported"
+                ? [
+                    "report ready · /orchestrator resume continues the warm session (new round) · /orchestrator retry starts a fresh child · parent accepts with orchestrator_accept",
+                  ]
+                : []),
               ...(run.blockedReason ? [`blocked: ${run.blockedReason}`] : []),
               ...(currentRow?.lastReport
                 ? [
@@ -333,7 +373,21 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
                     currentRow.lastReport.slice(0, 1_200),
                   ]
                 : []),
-              ...(next
+              ...(currentRow
+                ? [
+                    `rounds: ${describeRoundHistory(
+                      resolveRowRoundBudget(currentRow, maxAttemptsPerRow),
+                    )} · acceptance: ${currentRow.acceptance.status} · remaining: ${describeRemainingAcceptance(currentRow)}`,
+                  ]
+                : []),
+              ...(reviewRow && reviewRow.ref !== run.currentRef
+                ? [
+                    `unreviewed report: row ${reviewRow.ref} — read it and accept/continue/retry subject to evidence and cap; do not dispatch another row`,
+                  ]
+                : []),
+              ...(reviewRow
+                ? [`next action: review row ${reviewRow.ref}'s recorded report before dispatching new work`]
+                : next
                 ? [`next row: ${next.ref} — ${next.text.slice(0, 200)}`]
                 : terminal
                   ? [
@@ -352,6 +406,12 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
           }
           if (child?.phase === "paused") {
             return fail(verb, "The run is already paused.");
+          }
+          if (child?.phase === "reported") {
+            return fail(
+              verb,
+              "The child is report-ready, not running; there is nothing to pause. /orchestrator resume continues it, /orchestrator retry starts a fresh child.",
+            );
           }
           if (!child || (child.phase !== "running" && child.phase !== "starting")) {
             return fail(verb, "No live child to pause; the run is already idle.");
@@ -375,8 +435,37 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
           if (isTerminalRunPhase(run.phase)) {
             return fail(verb, terminalRunRefusalText(run, "resume"));
           }
-          // Only a warm PAUSED child can be resumed. A settled child was
-          // released by the settle path, so the fallback starts a fresh one.
+          // A REPORTED child is warm but its settled invocation is over: resume
+          // must start a NEW work round through the same continuation admission
+          // the parent tool uses. It keeps the stored row instruction and adds
+          // only a short continuation note (never the whole instruction in the
+          // bounded repair field).
+          if (child && child.phase === "reported") {
+            const continued = await ports.continueChild?.({});
+            if (!continued) {
+              return fail(
+                verb,
+                "No continuation admission is bound; the retained child was left untouched. Use /orchestrator retry for a fresh child.",
+              );
+            }
+            if (!continued.ok) {
+              return fail(verb, `Could not continue the warm child: ${continued.text}`);
+            }
+            // A fast settle/failure can finish the new round before the
+            // admission returns. Never repaint the run as `running` then: the
+            // run record already carries the round's real outcome.
+            const roundOutcome = continued.details?.attemptOutcome;
+            if (roundOutcome === undefined || roundOutcome === "running") {
+              ports.setPhase?.("running");
+            }
+            return {
+              ok: true,
+              verb,
+              text: `Continuation admitted on the warm child (new work round).\n${continued.text}`,
+            };
+          }
+          // Only a warm PAUSED child can be resumed in the same invocation; it
+          // does not consume a work round and does not start a new report cycle.
           if (child && child.phase === "paused") {
             const resumed = await ports.resumeChild?.();
             if (!resumed) {
@@ -388,6 +477,20 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
             ports.setPhase?.("running");
             return { ok: true, verb, text: "Child resumed." };
           }
+          // A child that is still working or still recording its report cannot
+          // be resumed; a fresh child would race that live work.
+          if (child && (child.phase === "starting" || child.phase === "running")) {
+            return fail(
+              verb,
+              `The child is still ${child.phase}; wait for its report before resuming or retrying.`,
+            );
+          }
+          if (child && child.phase === "settling") {
+            return fail(
+              verb,
+              "The child settled and its report is still being recorded; wait for report-ready, then /orchestrator resume continues it.",
+            );
+          }
           const rowRef = target();
           if (!rowRef) {
             return fail(verb, `The run is ${run.phase} and every row is done.`);
@@ -397,7 +500,7 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
             return {
               ok: true,
               verb,
-              text: `Fresh child started for row ${rowRef}.\n${retried.text}`,
+              text: `Fresh child started for row ${rowRef} (no warm child was retained).\n${retried.text}`,
             };
           }
           return fail(
@@ -449,7 +552,17 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
               `root: ${row.cwd ?? workspace?.root ?? "(session root)"}${workspace ? ` (id ${workspace.id}${workspace.primary ? ", primary" : ""})` : ""}`,
               `text: ${row.text.slice(0, 800)}`,
               `instruction: ${(row.instruction ?? "(not dispatched yet)").slice(0, 800)}`,
+              `rounds: ${describeRoundHistory(
+                resolveRowRoundBudget(row, maxAttemptsPerRow),
+              )} · last attempt ${
+                latestAttempt(row)?.kind ?? "none"
+              } · acceptance: ${row.acceptance.status} · remaining: ${describeRemainingAcceptance(row)}`,
               `last report: ${(row.lastReport ?? "(none)").slice(0, 1_200)}`,
+              `evidence: orchestrator_status with rowRef ${row.ref}${
+                latestAttempt(row)
+                  ? ` and attemptId ${latestAttempt(row)!.attemptId}`
+                  : ""
+              } (paged, read-only; never falls back to another row)`,
               ...(childLine(child) ? [childLine(child)!] : []),
               ...(child && child.todos.length > 0
                 ? [
@@ -483,6 +596,12 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
               "No Orchestrator child is active; /orchestrator say needs a running or paused child.",
             );
           }
+          if (child.phase === "reported") {
+            return fail(
+              verb,
+              "The child's report is ready and its session is retained warm. /orchestrator resume continues it with a new round, or /orchestrator retry starts a fresh child; a plain message is not delivered in that phase.",
+            );
+          }
           const delivery = await ports.deliver?.(text);
           if (!delivery) return fail(verb, "No child is bound; the message was not sent.");
           if (!delivery.ok) {
@@ -506,6 +625,9 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
           }
           const rowRef = target();
           if (!rowRef) return fail(verb, "There is no row to retry.");
+          // `/orchestrator retry` is ALWAYS the fresh-child path. A retained
+          // reported child is released by the fresh-retry admission, never
+          // silently reused. For warm repair use `/orchestrator resume`.
           const retried = await ports.retry?.(rowRef);
           return retried?.ok
             ? {
@@ -544,6 +666,7 @@ export type OrchestratorChildInputPhase =
   | "running"
   | "paused"
   | "settling"
+  | "reported"
   | "disposed";
 
 export interface OrchestratorInputState {
@@ -568,6 +691,9 @@ export type OrchestratorInputDecision =
  * - a slash command always passes through (its own guard may still refuse it);
  * - prose while a child runs is forwarded to that child (steer);
  * - prose while the child is paused is queued for the next resume;
+ * - prose while a report is ready on a retained warm child is refused: the
+ *   next round only starts through the explicit continue admission (a short
+ *   repair) or a fresh retry, never by talking past the decision;
  * - prose while the child starts or settles is refused with a short notice: the
  *   controller cannot accept a delivery in either phase;
  * - prose while the run still owns execution (`running` between rows) is
@@ -590,6 +716,13 @@ export function orchestratorInputDecision(
     return { action: "forward" };
   }
   if (state.childPhase === "paused") return { action: "queue" };
+  if (state.childPhase === "reported") {
+    return {
+      action: "refuse",
+      notice:
+        "The child's report is ready and its session is retained warm for a repair. Use orchestrator_continue (or /orchestrator resume) with a short repair for a new round, /orchestrator retry for a fresh child, or accept the row; a plain message is not delivered in this phase.",
+    };
+  }
   if (state.childPhase === "starting") {
     // The controller cannot deliver into a session that is still being
     // created; saying "forwarded" would be a lie and drop the prompt.

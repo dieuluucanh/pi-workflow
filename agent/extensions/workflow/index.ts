@@ -49,6 +49,7 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import {
   markCompletedRefs,
   resolveTodoRef,
+  applyTodoUpdate,
   ensureTodoLabels,
   synthesizeFromPlanTitle,
   normalizeStepText,
@@ -138,6 +139,7 @@ import {
   isBroadGrantRoot,
   evaluateFolderTargets,
   evaluateBaseCoverage,
+  matchDeniedExclusion,
   matchSensitivePath,
   readFolderPolicyConfig,
   writeFolderPolicyConfig,
@@ -286,22 +288,54 @@ import {
 import {
   createOrchestratorRun,
   isTerminalRunPhase,
+  latestAttempt,
   markRunInterrupted,
+  nextAttemptId,
   nextPendingRow,
-  recordAbort,
-  recordDispatchIfNotReported,
-  recordFailure,
-  recordReport,
+  recordAbortIfCurrent,
+  recordFailureIfCurrent,
+  recordReportIfCurrent,
   restoreOrchestratorRun as restoreOrchestratorRunRecord,
   runAcceptsNewStart,
   runRow,
   runRowsSettled,
   setRunPhase,
+  setRowContract,
   workspaceForRow,
   type OrchestratorRun,
+  type OrchestratorRunRow,
   type OrchestratorRunStep,
 } from "./orchestrator-run.ts";
 import { parentMutationRefusal } from "./parent-exclusion.ts";
+import {
+  ATTEMPT_CAP_AUDIT_HINT,
+  ATTEMPT_CAP_CODE,
+  admitWorkRound,
+  attemptCapRefusalText,
+  describeRoundHistory,
+  pauseRunAtAttemptCap,
+  resolveRowRoundBudget,
+} from "./orchestrator-admission.ts";
+import {
+  createAcceptanceService,
+  evaluateAcceptanceCriteria,
+  type AcceptanceTodoBinding,
+} from "./orchestrator-accept.ts";
+import {
+  formatOrchestratorStatus,
+  formatOrchestratorStatusDetail,
+  type AttemptDeliveryProjection,
+  type OrchestratorStatusDetailRequest,
+  type OrchestratorStatusDetailResult,
+  type OrchestratorStatusInput,
+} from "./orchestrator-status.ts";
+import {
+  boundRowCompletionRefusalText,
+  boundRowMayBeCompleted,
+  boundRunClearRefusal,
+  boundRunUpdateRefusal as boundRunUpdateRefusalFor,
+  rowTagCompletionAllowed,
+} from "./orchestrator-todo-guard.ts";
 import { createParentToolRuntime } from "./orchestrator-tool-runtime.ts";
 import {
   createOperatorRuntime,
@@ -324,18 +358,44 @@ import {
 } from "./orchestrator-mission.ts";
 import {
   ORCHESTRATOR_CHILD_VERSION,
+  MAX_KICKOFF_CHARS,
+  MAX_REPAIR_CHARS,
+  applyNoShellContract,
   buildOrchestratorChildKickoff,
+  childContractKey,
+  detectNoShellInstruction,
+  emptyOrchestratorChildContract,
   hasLegacyManagedHistory,
+  isOrchestratorKickoffOverflow,
+  normalizeOrchestratorChildContract,
+  orchestratorChildToolRefusal,
   readOrchestratorChildContext,
   type OrchestratorChildContext,
+  type OrchestratorChildContract,
 } from "./orchestrator-child-contract.ts";
-import { createOrchestratorBuildChild } from "./orchestrator-child-session.ts";
+import {
+  createOrchestratorBuildChild,
+  resolveOrchestratorChildToolPolicy,
+} from "./orchestrator-child-session.ts";
 import {
   DEFAULT_SETTLE_REPORT_TIMEOUT_MS,
   createOrchestratorChildController,
+  orchestratorChildOwned,
+  orchestratorChildReported,
   type OrchestratorChildController,
+  type OrchestratorChildPhase,
 } from "./orchestrator-child-controller.ts";
-import { buildChildReport, summarizeChildTodos } from "./orchestrator-report.ts";
+import { buildChildReport, summarizeChildTodos, boundReportForDelivery } from "./orchestrator-report.ts";
+import {
+  captureAttemptBaseline,
+  collectBaselineDelta,
+  type AttemptBaseline,
+  type BaselineDelta,
+  type ObservedCommand,
+  type ObservedMutation,
+  type OrchestratorAttemptEvidence,
+  type SkippedCheck,
+} from "./orchestrator-evidence.ts";
 import { orchestratorActivity } from "./orchestrator-activity.ts";
 import { createChildUiBridge, type ChildUiBridge } from "./orchestrator-child-ui.ts";
 import {
@@ -622,7 +682,7 @@ import {
   SHELL_GUARD_LIMITS_ENV,
 } from "./shell-guard-config.ts";
 import { describeShellLimits, type ShellLimits } from "./shell-guard.ts";
-import { readOrchestratorLimits } from "./orchestrator-config.ts";
+import { readOrchestratorLimits, orchestratorInstructionWarning } from "./orchestrator-config.ts";
 import { runBoundedGitSync } from "./git-bounded.ts";
 
 // ── Plannotator Bridge ───────────────────────────────────────────────
@@ -1029,8 +1089,21 @@ export default function workflowExtension(
   let childPanelScope: string | null = null;
   /** Model-driven run record: the plan path, rows, instructions and reports. */
   let orchestratorRun: OrchestratorRun | undefined;
-  /** The parent's instruction for the row currently being dispatched. */
-  let orchestratorPendingInstruction: string | undefined;
+  /**
+   * The parent's instruction for the fresh round currently being dispatched.
+   * Keyed by attempt so a delayed/continued round can never inherit it.
+   */
+  let orchestratorPendingInstruction:
+    | { attemptId: string; text: string }
+    | undefined;
+  /**
+   * The immutable attempt baseline captured after admission validation and
+   * before any child work. Kept here until the attempt reports (a child can
+   * settle before its dispatch is recorded).
+   */
+  let orchestratorPendingBaseline:
+    | { attemptId: string; baseline: AttemptBaseline }
+    | undefined;
   /** In-process Build child for the current row (no window/tab). */
   let orchestratorChild: OrchestratorChildController | undefined;
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
@@ -2048,17 +2121,14 @@ export default function workflowExtension(
    * prompt routing and the durable roadmap never change.
    */
   /**
-   * A settled child is `idle` with a task id: the report landed and the
-   * session was released, but its final list is still worth showing.
+   * An owned child (live or report-ready/warm) keeps the child panel; a
+   * RELEASED child is `idle` with a task id, and its final list is still worth
+   * showing even though the session is gone.
    */
   function childPanelActive(): boolean {
     const state = orchestratorChild?.state();
     const phase = state?.phase;
-    const live =
-      phase === "starting" ||
-      phase === "running" ||
-      phase === "paused" ||
-      phase === "settling";
+    const live = orchestratorChildOwned(phase);
     return (
       orchestratorChildView === "child" ||
       (orchestratorChildView === "auto" &&
@@ -2268,9 +2338,12 @@ export default function workflowExtension(
    *
    * Auto-completion is phase-based, not time-based: it fires only when every
    * run row is settled in the live TODO list AND no child owns the session.
-   * A live child (including `settling`, whose report is still being recorded)
-   * always keeps the run open, and a terminal run is never re-completed.
-   * Returns true when it changed the phase, so the caller persists and repaints.
+   * `orchestratorChildOwned()` deliberately includes `reported`: a report-ready
+   * child is retained warm for a bounded continuation, so a settled TODO list
+   * must not complete the run out from under it. A live child (including
+   * `settling`, whose report is still being recorded) always keeps the run open,
+   * and a terminal run is never re-completed. Returns true when it changed the
+   * phase, so the caller persists and repaints.
    *
    * Precedence: a recorded failure or abort wins. `onError`/`onAborted` set
    * `interrupted`/`paused` before the child reaches `idle`, so this helper sees
@@ -2279,19 +2352,25 @@ export default function workflowExtension(
   function completeOrchestratorRunIfSettled(): boolean {
     const run = orchestratorRun;
     if (!run || isTerminalRunPhase(run.phase)) return false;
+    // A paused/interrupted run carries a recorded pause/failure/abort. Release
+    // (accept, retry, grace expiry) must never overwrite that precedence by
+    // silently completing it, even when every row looks settled.
+    if (run.phase === "paused" || run.phase === "interrupted") return false;
     const child = orchestratorChild?.state();
-    if (
-      child !== undefined &&
-      (child.phase === "starting" ||
-        child.phase === "running" ||
-        child.phase === "paused" ||
-        child.phase === "settling")
-    ) {
-      return false;
-    }
+    if (orchestratorChildOwned(child?.phase)) return false;
     const settled = settledRunRefs();
     if (!runRowsSettled(run, (ref) => settled.has(ref))) return false;
-    orchestratorRun = setRunPhase(run, "completed");
+    // A cancelled row is a genuine stop, never accepted/completed work. When
+    // every row is settled but at least one was cancelled, the run ends as
+    // `cancelled` rather than claiming a completed run.
+    const statusOf = (ref: string): TodoStatus | undefined => {
+      const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+      return item ? itemStatus(item) : undefined;
+    };
+    const anyCancelled = run.rows.some((row) => statusOf(row.ref) === "cancelled");
+    const allCompleted = run.rows.every((row) => statusOf(row.ref) === "completed");
+    if (!allCompleted && !anyCancelled) return false;
+    orchestratorRun = setRunPhase(run, anyCancelled ? "cancelled" : "completed");
     return true;
   }
 
@@ -2304,7 +2383,8 @@ export default function workflowExtension(
         child?: {
           ref: string;
           total: number;
-          phase: string;
+          /** The controller's authoritative phase; no arbitrary string here. */
+          phase: OrchestratorChildPhase;
           /** A pause request is still settling (the line says `pausing`). */
           pausePending?: boolean;
           /** Provider backoff is active (the line says `retrying`). */
@@ -5440,13 +5520,7 @@ export default function workflowExtension(
     })();
     const childActive = (() => {
       try {
-        const phase = orchestratorChild?.state().phase;
-        return (
-          phase === "starting" ||
-          phase === "running" ||
-          phase === "paused" ||
-          phase === "settling"
-        );
+        return orchestratorChildOwned(orchestratorChild?.state().phase);
       } catch (_e) {
         void _e;
         return false;
@@ -8798,12 +8872,7 @@ export default function workflowExtension(
   /** Refuse a parent-only flow while an in-process Build child is live. */
   function blockWhileChildActive(ctx: ExtensionContext, label: string): boolean {
     const phase = orchestratorChild?.state().phase;
-    if (
-      phase !== "starting" &&
-      phase !== "running" &&
-      phase !== "paused" &&
-      phase !== "settling"
-    ) {
+    if (!orchestratorChildOwned(phase)) {
       return false;
     }
     try {
@@ -8828,12 +8897,7 @@ export default function workflowExtension(
     // interrupted, cancelled or completed run with no live child does not:
     // leaving the mode must not strand a real writer.
     const child = orchestratorChild?.state();
-    const childLive =
-      child !== undefined &&
-      (child.phase === "starting" ||
-        child.phase === "running" ||
-        child.phase === "paused" ||
-        child.phase === "settling");
+    const childLive = orchestratorChildOwned(child?.phase);
     const leaving =
       typeof next === "string" ? next !== "orchestrator" : true;
     if (leaving && (childLive || orchestratorRun?.phase === "running")) {
@@ -11104,6 +11168,56 @@ export default function workflowExtension(
     error?: string;
   }
 
+  /**
+   * A bound run row closes only through `orchestrator_accept`. These helpers
+   * are the exclusive-path enforcement for the generic TODO surface; ordinary
+   * (non-orchestrator or unbound) TODOs keep their existing behaviour.
+   */
+  function boundRunRowForRef(ref: string): OrchestratorRunRow | undefined {
+    if (workflowMode !== "orchestrator" || !orchestratorRun) return undefined;
+    return orchestratorRun.rows.find((row) => row.ref === String(ref).trim());
+  }
+
+  /**
+   * Validate a wholesale `update` preview against the bound run BEFORE it is
+   * applied. It never mutates the store: a refused update leaves the list and
+   * its revision untouched.
+   */
+  function boundRunUpdateRefusal(nextItems: readonly TodoItem[]): string | undefined {
+    if (workflowMode !== "orchestrator" || !orchestratorRun) return undefined;
+    return boundRunUpdateRefusalFor({
+      runId: orchestratorRun.runId,
+      rows: orchestratorRun.rows,
+      currentItems: todos.items,
+      nextItems,
+    });
+  }
+
+  /** A refusal shared by done/toggle/update for a bound, unaccepted row. */
+  function boundRowCompletionRefusal(
+    action: string,
+    row: OrchestratorRunRow,
+  ): { content: Array<{ type: "text"; text: string }>; details: TodoDetails } {
+    return {
+      content: [
+        {
+          type: "text",
+          text: boundRowCompletionRefusalText({
+            action,
+            row,
+            runId: orchestratorRun?.runId ?? "?",
+          }),
+        },
+      ],
+      details: {
+        action,
+        todos: [...todos.items],
+        nextStep: todos.items.length + 1,
+        error: "orchestrator-accept-required",
+      } as TodoDetails,
+    };
+  }
+
   pi.registerTool({
     name: "workflow_todo",
     label: "Workflow Todo",
@@ -11115,6 +11229,7 @@ export default function workflowExtension(
       "workflow_todo: mark a step `completed` IMMEDIATELY after finishing it (never batch completions at the end).",
       "workflow_todo: keep exactly one step `in_progress`; set it before starting a step and clear it when that step is done.",
       "workflow_todo: never mark a step `completed` unless the work is fully done (Claude Code rule: never based on intent).",
+      "workflow_todo: a row bound to an Orchestrator run closes only through orchestrator_accept — done/update/toggle cannot complete or replace it; cancellation stays available for a genuine stop.",
       "workflow_todo: cancel a step a policy forbids (name the policy in the step text) — never mark it completed.",
       "workflow_todo: reference steps by their GLOBAL number (shown before the text), never the plan's per-phase label.",
       "workflow_todo: Plan mode is read-only for the list — only `list` is accepted; execution steps are created and completed only in Build.",
@@ -11251,6 +11366,43 @@ export default function workflowExtension(
             text: t.text,
             status: t.status as TodoStatus,
           }));
+          if (
+            typeof params.expectedRevision === "number" &&
+            params.expectedRevision !== todos.revision
+          ) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: `Update refused: The list changed (revision ${todos.revision}, expected ${params.expectedRevision}); re-read it and retry.`,
+                },
+              ],
+              details: {
+                action: "update",
+                todos: [...todos.items],
+                nextStep: todos.items.length + 1,
+                revision: todos.revision,
+                error: "refused",
+              } as TodoDetails,
+            };
+          }
+          const preview = applyTodoUpdate(
+            todos.items.map((item) => ({ ...item })),
+            incoming,
+          );
+          const boundRefusal = boundRunUpdateRefusal(preview.items);
+          if (boundRefusal) {
+            return {
+              content: [{ type: "text", text: boundRefusal }],
+              details: {
+                action: "update",
+                todos: [...todos.items],
+                nextStep: todos.items.length + 1,
+                revision: todos.revision,
+                error: "orchestrator-accept-required",
+              } as TodoDetails,
+            };
+          }
           const res = todos.update(incoming, {
             ...(typeof params.expectedRevision === "number"
               ? { expectedRevision: params.expectedRevision }
@@ -11362,6 +11514,14 @@ export default function workflowExtension(
                   error: "child-live",
                 } as TodoDetails,
               };
+            }
+            const boundRow = boundRunRowForRef(todoRef(it));
+            if (
+              boundRow &&
+              itemStatus(it) !== "completed" &&
+              !boundRowMayBeCompleted(boundRow)
+            ) {
+              return boundRowCompletionRefusal("done", boundRow);
             }
           }
           const status: TodoStatus =
@@ -11497,6 +11657,10 @@ export default function workflowExtension(
             };
           }
           const it = resolved.item;
+          const boundToggle = boundRunRowForRef(todoRef(it));
+          if (boundToggle) {
+            return boundRowCompletionRefusal("toggle", boundToggle);
+          }
           const nextStatus = isDone(it) ? "pending" : "completed";
           setTodoStatus(it, nextStatus);
           try {
@@ -11523,6 +11687,22 @@ export default function workflowExtension(
           };
         }
         case "clear": {
+          if (workflowMode === "orchestrator" && orchestratorRun) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: boundRunClearRefusal(orchestratorRun.runId),
+                },
+              ],
+              details: {
+                action: "clear",
+                todos: [...todos.items],
+                nextStep: todos.items.length + 1,
+                error: "orchestrator-accept-required",
+              } as TodoDetails,
+            };
+          }
           const c = todos.items.length;
           todos.items = [];
           todos.planPath = undefined;
@@ -14313,12 +14493,7 @@ export default function workflowExtension(
     const existingRun = orchestratorRun;
     if (existingRun) {
       const existingChild = orchestratorChild?.state();
-      const childLive =
-        existingChild !== undefined &&
-        (existingChild.phase === "starting" ||
-          existingChild.phase === "running" ||
-          existingChild.phase === "paused" ||
-          existingChild.phase === "settling");
+      const childLive = orchestratorChildOwned(existingChild?.phase);
       const existingSettled = settledRunRefs();
       if (
         !runAcceptsNewStart(
@@ -14331,7 +14506,7 @@ export default function workflowExtension(
           ok: false,
           code: "state",
           text: childLive
-            ? `Run ${existingRun.runId} has a live Build child (${existingChild?.phase}). Let it settle, then retry or stop the run before starting another one; orchestrator_start replaces only a completed or cancelled run.`
+            ? `Run ${existingRun.runId} still owns a Build child (${existingChild?.phase}${orchestratorChildReported(existingChild?.phase) ? " — report ready and retained warm" : ""}). Continue/accept it, or release it with orchestrator_retry/stop, before starting another run; orchestrator_start replaces only a completed or cancelled run.`
             : `Run ${existingRun.runId} is still active (${existingRun.phase}) with rows left to settle. Retry or stop it before starting another run; orchestrator_start replaces a completed or cancelled run.`,
         };
       }
@@ -14354,6 +14529,29 @@ export default function workflowExtension(
         text:
           "Read the approved plan and pass one step per row as `steps`. The plan is a normal markdown document; the model extracts the rows, the extension does not compile it.",
       };
+    }
+    // A supplied row contract is validated here, before any run exists. The
+    // mandatory-tool rule lives in the same child tool policy the dispatch and
+    // child creation use, so no path can persist an unrunnable restriction.
+    for (const [index, step] of steps.entries()) {
+      const parsed = normalizeOrchestratorChildContract(step);
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          code: "contract",
+          text: `Step ${index + 1} has an invalid row contract: ${parsed.reason}. Nothing was started.`,
+        };
+      }
+      const policy = resolveOrchestratorChildToolPolicy({
+        contract: parsed.contract,
+      });
+      if (!policy.ok) {
+        return {
+          ok: false,
+          code: "contract",
+          text: `Step ${index + 1}: ${policy.error}. Nothing was started.`,
+        };
+      }
     }
     let planPath: string | undefined;
     if (typeof input.planPath === "string" && input.planPath.trim().length > 0) {
@@ -14421,135 +14619,123 @@ export default function workflowExtension(
     };
   }
 
+  /**
+   * Read-only status input. The clock, child snapshot, TODO lookup, limits and
+   * delivery measurements are injected so the projection module stays pure and
+   * a status call can never mutate an attempt, report, revision or timer.
+   */
+  function orchestratorStatusInput(run: OrchestratorRun): OrchestratorStatusInput {
+    const child = orchestratorChild?.state();
+    return {
+      run,
+      ...(child ? { child } : {}),
+      maxAttemptsPerRow:
+        orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+      now: Date.now(),
+      todo: (ref) => {
+        const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+        if (!item) return undefined;
+        const status = itemStatus(item);
+        return {
+          status,
+          completed: status === "completed",
+          cancelled: status === "cancelled",
+        };
+      },
+      delivery: orchestratorStatusDelivery(run),
+    };
+  }
+
+  /**
+   * Recompute each row's latest-attempt delivery sizes with the SAME
+   * authoritative builder every admission uses. A fresh round has no repair
+   * text, so its size is exact; a continue round's repair text is not
+   * persisted, so its size is a lower bound (never invented as exact).
+   */
+  function orchestratorStatusDelivery(
+    run: OrchestratorRun,
+  ): Record<string, AttemptDeliveryProjection> {
+    const out: Record<string, AttemptDeliveryProjection> = {};
+    for (const row of run.rows) {
+      const attempt = latestAttempt(row);
+      if (!attempt || !attempt.instruction) continue;
+      try {
+        const workspace = workspaceForRow(run, row);
+        const kickoff = buildKickoffForRow({
+          run,
+          row,
+          taskId: `row-${row.ref}`,
+          attemptId: attempt.attemptId,
+          ref: row.ref,
+          total: run.rows.length,
+          instruction: attempt.instruction,
+          contract: row.contract,
+          ...(workspace
+            ? { workspace: { id: workspace.id, root: workspace.root } }
+            : {}),
+        });
+        out[row.ref] =
+          attempt.kind === "fresh"
+            ? {
+                instructionChars: attempt.instruction.length,
+                kickoffChars: kickoff.length,
+                exact: true,
+              }
+            : {
+                instructionChars: attempt.instruction.length,
+                kickoffChars: kickoff.length,
+                exact: false,
+                note: "recomputed without this round's repair text (not persisted), so the delivered kickoff was at least this long",
+              };
+      } catch (error: unknown) {
+        out[row.ref] = {
+          instructionChars: attempt.instruction.length,
+          exact: false,
+          note: isOrchestratorKickoffOverflow(error)
+            ? `recomputed assembly would overflow: ${error.message}`
+            : `recomputed assembly failed: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+        };
+      }
+    }
+    return out;
+  }
+
   function orchestratorStatusText(): string {
     const run = orchestratorRun;
     if (!run) {
       return "No Orchestrator run is bound to this session. Call orchestrator_start with the plan's steps.";
     }
-    const child = orchestratorChild?.state();
-    const summary = child ? summarizeChildTodos(child.todos) : undefined;
-    const settledChild = orchestratorChildSettled(child);
-    const firstLine = (value: string): string =>
-      (value.split(/\r?\n/).find((line) => line.trim()) ?? value)
-        .trim()
-        .slice(0, 160);
-    const lines: string[] = [
-      `Run ${run.runId} · ${run.phase} · ${run.title}`,
-      ...(run.planPath ? [`Plan: ${run.planPath}`] : []),
-    ];
-    for (const row of run.rows) {
-      const item = todos.items.find((candidate) => todoRef(candidate) === row.ref);
-      lines.push(`${row.ref}. [${item?.status ?? "pending"}] ${row.text}`);
-      if (row.lastReport) {
-        // The current row gets the status block and the start of the summary;
-        // earlier rows stay one line so six rows cannot flood the tool result.
-        lines.push(
-          `   report: ${
-            row.ref === run.currentRef
-              ? row.lastReport.slice(0, 1_200).replace(/\n/g, "\n   ")
-              : firstLine(row.lastReport)
-          }`,
-        );
-      }
+    return formatOrchestratorStatus(orchestratorStatusInput(run));
+  }
+
+  /** Read-only paged evidence retrieval for one row/attempt. */
+  function orchestratorStatusDetail(
+    request: OrchestratorStatusDetailRequest,
+  ): OrchestratorStatusDetailResult {
+    const run = orchestratorRun;
+    if (!run) {
+      return {
+        ok: false,
+        code: "unavailable",
+        text: "No Orchestrator run is bound to this session, so no retained attempt evidence is available. Nothing was selected and no state changed.",
+      };
     }
-    if (child?.taskId) {
-      const word =
-        child.phase === "settling"
-          ? "settling"
-          : child.phase === "disposed"
-            ? child.lastError
-              ? "failed"
-              : run.phase === "cancelled" || run.phase === "completed"
-                ? run.phase
-                : run.blockedReason?.startsWith("Aborted:")
-                  ? "aborted"
-                  : "disposed — no error recorded"
-            : settledChild
-              ? "settled"
-              : child.phase;
-      const bits = [`Child: ${word}`];
-      if (child.ref) {
-        bits.push(`row ${child.ref}${child.total ? `/${child.total}` : ""}`);
-      }
-      if (summary && summary.total > 0) {
-        bits.push(
-          `todos ${summary.completed}/${summary.total} · ${summary.cancelled} cancelled · ${summary.open} open`,
-        );
-      }
-      if (child.modelLabel) bits.push(child.modelLabel);
-      if (child.phase === "settling" && child.settlingAt !== undefined) {
-        bits.push(
-          `report pending for ${Math.round(
-            Math.max(0, Date.now() - child.settlingAt) / 1000,
-          )}s`,
-        );
-      }
-      lines.push(bits.join(" · "));
-      if (child.lastError && child.phase === "disposed") {
-        lines.push(`  error: ${child.lastError.slice(0, 300)}`);
-      }
-      if (summary && summary.cancelledItems.length > 0) {
-        lines.push(
-          `  cancelled: ${summary.cancelledItems
-            .map((item) => `${item.step}. ${item.text}`)
-            .join(" | ")}`,
-        );
-      }
-      if (summary && summary.openItems.length > 0) {
-        lines.push(
-          `  open: ${summary.openItems
-            .map((item) => `${item.step}. ${item.text}`)
-            .join(" | ")}`,
-        );
-      }
-      const refusals = child.policyRefusals ?? [];
-      if (refusals.length > 0) {
-        lines.push(`  policy refused: ${refusals[refusals.length - 1]!.slice(0, 300)}`);
-      }
-    } else {
-      lines.push("Child: idle");
-    }
-    const live =
-      child !== undefined &&
-      (child.phase === "starting" ||
-        child.phase === "running" ||
-        child.phase === "paused" ||
-        child.phase === "settling");
-    const current = run.currentRef ? runRow(run, run.currentRef) : undefined;
-    const currentComplete =
-      current !== undefined &&
-      todos.items.find((item) => todoRef(item) === current.ref)?.completed === true;
-    let next: string;
-    if (live) {
-      next =
-        "Wait for the report; it is steered into your next step. Do not poll while the child runs.";
-    } else if (run.phase === "interrupted") {
-      next = `Retry row ${run.currentRef ?? "?"} with orchestrator_retry and an amended instruction.`;
-    } else if (run.phase === "paused") {
-      next = `Retry row ${run.currentRef ?? "?"} with orchestrator_retry (resume only continues a paused warm child).`;
-    } else if (run.phase === "cancelled" || run.phase === "completed") {
-      // A terminal run is sealed: nothing is dispatched again for this record.
-      // The replacement is a fresh `orchestrator_start` with new rows.
-      next = `No further dispatch for this ${run.phase} run; report the run result to the user. When the user asks for new work, call orchestrator_start with the new steps — it replaces this run.`;
-    } else if (current && current.lastReport !== undefined && !currentComplete) {
-      next = `Read row ${current.ref}'s report, then mark it done or retry it with an amended instruction.`;
-    } else if (currentComplete) {
-      const pending = nextPendingRow(run, (ref) => settledRunRefs().has(ref));
-      next = pending
-        ? `Dispatch row ${pending.ref} with orchestrator_dispatch.`
-        : "Every row is done; run the plan's final verification if it has one.";
-    } else {
-      next = "Dispatch the next pending row with orchestrator_dispatch.";
-    }
-    lines.push(`Next: ${next}`);
-    const text = lines.join("\n");
-    return text.length > 12_000 ? `${text.slice(0, 11_999)}…` : text;
+    return formatOrchestratorStatusDetail({
+      ...orchestratorStatusInput(run),
+      request,
+      maxAttemptsPerRow:
+        orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+    });
   }
 
   async function dispatchOrchestratorRow(input: {
     rowRef?: string;
     instructions: string;
     cwd?: string;
+    /** True only for an explicit fresh retry (`orchestrator_retry`). */
+    fresh?: boolean;
   }): Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
@@ -14574,28 +14760,85 @@ export default function workflowExtension(
     }
     const childState = orchestratorChild?.state();
     const phase = childState?.phase;
-    if (
-      phase === "starting" ||
-      phase === "running" ||
-      phase === "settling" ||
-      phase === "paused"
-    ) {
-      const settlingFor =
-        phase === "settling" && childState?.settlingAt !== undefined
-          ? Math.max(0, Date.now() - childState.settlingAt)
-          : 0;
-      const stalled = settlingFor > DEFAULT_SETTLE_REPORT_TIMEOUT_MS * 0.8;
+    /**
+     * CHEAP cap eligibility refusal, used before any child release or expensive
+     * preparation. It never runs while a live child is working (the busy
+     * refusal wins and must not pause a working run); the authoritative charge
+     * still re-reads the budget inside the controller's admission fence, so a
+     * concurrency race can never sneak an extra round in.
+     */
+    const cheapCapRefusal = (
+      ref: string | undefined,
+    ): { ok: false; code: string; text: string } | undefined => {
+      if (!ref) return undefined;
+      const preRow = runRow(run, ref);
+      if (!preRow) return undefined;
+      const preBudget = resolveRowRoundBudget(
+        preRow,
+        currentSessionCtx
+          ? orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow
+          : undefined,
+      );
+      if (preBudget.state === "ok") return undefined;
+      const paused = pauseRunAtAttemptCap(orchestratorRun ?? run, preRow, preBudget);
+      orchestratorRun = paused;
+      persistState();
+      updateStatusIfBound();
       return {
         ok: false,
-        code: "busy",
-        text: stalled
-          ? `The child settled but its report has been pending for ${Math.round(settlingFor / 1000)}s; it is released automatically within ${Math.round(DEFAULT_SETTLE_REPORT_TIMEOUT_MS / 1000)}s. If it stays stuck, call orchestrator_abort.`
-          : `A child is already ${phase}. Wait for its report${
-              phase === "paused"
-                ? ", or /orchestrator resume to continue it"
-                : ""
-            }. Use orchestrator_abort only if it must be stopped.`,
+        code: ATTEMPT_CAP_CODE,
+        text: attemptCapRefusalText({ run: paused, row: preRow, budget: preBudget }),
       };
+    };
+    if (orchestratorChildOwned(phase)) {
+      if (orchestratorChildReported(phase)) {
+        // A report-ready child is retained warm for a bounded continuation. An
+        // explicit fresh retry of the SAME row releases it first (one fenced
+        // release path); dispatch and cross-row work must go through continue,
+        // accept, or an explicit retry instead of silently racing the held child.
+        const heldRef = childState?.ref;
+        const targetRef = input.rowRef?.trim() || run.currentRef;
+        if (input.fresh === true && heldRef && targetRef === heldRef) {
+          // The cap is decided BEFORE the held child is released so the
+          // original retention window survives for a user-authorized increase.
+          const capped = cheapCapRefusal(heldRef);
+          if (capped) return capped;
+          const released = orchestratorChild?.releaseReported("fresh_retry") === true;
+          if (!released) {
+            return {
+              ok: false,
+              code: "busy",
+              text: `Row ${heldRef}'s report-ready child could not be released; the fresh retry did not start. Inspect it with orchestrator_status.`,
+            };
+          }
+        } else {
+          return {
+            ok: false,
+            code: "reported",
+            text: `Row ${heldRef ?? targetRef ?? "?"} has a recorded report and its Build child is retained warm for a repair round. Use orchestrator_continue with a bounded repair (same session, new attempt), accept the row with orchestrator_accept (it releases the child first), or use orchestrator_retry for an explicit FRESH child. Nothing was dispatched.`,
+          };
+        }
+      } else {
+        const settlingFor =
+          phase === "settling" && childState?.settlingAt !== undefined
+            ? Math.max(0, Date.now() - childState.settlingAt)
+            : 0;
+        const stalled = settlingFor > DEFAULT_SETTLE_REPORT_TIMEOUT_MS * 0.8;
+        return {
+          ok: false,
+          code: "busy",
+          text: stalled
+            ? `The child settled but its report has been pending for ${Math.round(settlingFor / 1000)}s; it is released automatically within ${Math.round(DEFAULT_SETTLE_REPORT_TIMEOUT_MS / 1000)}s. If it stays stuck, call orchestrator_abort.`
+            : `A child is already ${phase}. Wait for its report${
+                phase === "paused"
+                  ? ", or /orchestrator resume to continue it"
+                  : ""
+              }. Use orchestrator_abort only if it must be stopped.`,
+        };
+      }
+    } else {
+      const capped = cheapCapRefusal(input.rowRef?.trim() || run.currentRef);
+      if (capped) return capped;
     }
     const settled = (ref: string) => {
       const item = todos.items.find((candidate) => todoRef(candidate) === ref);
@@ -14613,7 +14856,7 @@ export default function workflowExtension(
       return {
         ok: false,
         code: "pending-report",
-        text: `Row ${current.ref} has a recorded report but is still pending. Read it and mark it done with workflow_todo, or retry it with orchestrator_retry and an amended instruction.`,
+        text: `Row ${current.ref} has a recorded report but is still pending. Read it and close it with orchestrator_accept (run ${run.runId}, attempt ${current.attempts[current.attempts.length - 1]?.attemptId ?? "none"}, row revision ${current.revision}); repair the retained warm child with orchestrator_continue while it is still report-ready; otherwise use orchestrator_retry for an explicitly FRESH child. workflow_todo cannot complete a bound run row.`,
       };
     }
     const rowRef = explicitRef || nextPendingRow(run, settled)?.ref;
@@ -14640,6 +14883,23 @@ export default function workflowExtension(
     if (!owner) {
       return { ok: false, code: "unavailable", text: "No live parent session." };
     }
+    // Validate the persisted row contract before anything is assembled or
+    // created. A contract that would leave the child without `workflow_todo`
+    // is refused here, not discovered after bootstrap.
+    const declared = rowToolPolicy(row);
+    if (!declared.ok) {
+      return {
+        ok: false,
+        code: "contract",
+        text: `${declared.error} Nothing was dispatched.`,
+      };
+    }
+    // Dispatch preparation maps an EXPLICIT "no shell" rule in the parent's
+    // instruction into the structured row field. It only ever narrows the
+    // existing contract and is never inferred from unrelated prose.
+    const effectiveContract = detectNoShellInstruction(instructions)
+      ? applyNoShellContract(declared.contract)
+      : declared.contract;
     // Resolve the child root: an explicit cwd may name a declared workspace id
     // or an absolute path inside a declared root; otherwise the row's stored
     // workspace decides. A multi-root run with no row workspace fails closed
@@ -14701,82 +14961,249 @@ export default function workflowExtension(
     }
     const workspace =
       workspaceId && cwd ? { id: workspaceId, root: cwd } : undefined;
-    const controller = ensureOrchestratorChildController(owner);
-    const attemptId = `row-${row.ref}-attempt-${Date.now().toString(36)}`;
+    const attemptId = nextAttemptId(row.ref);
     const sessionId = `orch-child-${attemptId}`;
     const taskId = `row-${row.ref}`;
     const total = run.rows.length;
+    // Admission preflight: assemble and measure the ENTIRE kickoff before a
+    // child exists or the run/attempt is mutated. The builder is the only
+    // prompt-size gate; its typed refusal maps to instruction_too_long and
+    // leaves the run, row history, report and any retained child untouched.
+    let kickoffChars: number;
+    try {
+      kickoffChars = buildKickoffForRow({
+        run,
+        row,
+        taskId,
+        attemptId,
+        ref: row.ref,
+        total,
+        instruction: instructions,
+        contract: effectiveContract,
+        ...(workspace ? { workspace } : {}),
+      }).length;
+    } catch (error: unknown) {
+      if (isOrchestratorKickoffOverflow(error)) {
+        return { ok: false, code: error.code, text: error.message };
+      }
+      throw error;
+    }
+    // Persist a mapped restriction AFTER the kickoff size gate succeeded and
+    // BEFORE any child exists, so the child is filtered by exactly the contract
+    // it was admitted with. An overflow above left the run untouched.
+    if (childContractKey(effectiveContract) !== childContractKey(row.contract)) {
+      orchestratorRun = setRowContract(run, {
+        rowRef: row.ref,
+        contract: {
+          hardConstraints: [...effectiveContract.hardConstraints],
+          forbiddenTools: [...effectiveContract.forbiddenTools],
+          shellQuarantine: effectiveContract.shellQuarantine,
+        },
+      });
+    }
+    const contractKey = childContractKey(effectiveContract);
+    // Immutable attempt baseline: admission validation is complete and no child
+    // work exists yet. Captured here so a later report can name exactly what
+    // this attempt changed instead of every pre-existing dirty path.
+    const rowRoot = cwd ?? row.cwd ?? run.workspaces?.[0]?.root ?? orchestratorRoot();
+    const attemptBaseline = captureRowBaseline(run, row, rowRoot, workspaceId);
+    orchestratorPendingBaseline = { attemptId, baseline: attemptBaseline };
+    const instructionWarning = orchestratorInstructionWarning(
+      instructions,
+      orchestratorLimitsFor(owner).config,
+    );
+    const controller = ensureOrchestratorChildController(owner);
     const prepared = await controller.prepare({
       taskId,
       attemptId,
       ref: row.ref,
       total,
       sessionId,
+      contractKey,
       ...(cwd ? { cwd } : {}),
       ...(workspace ? { workspace } : {}),
     });
     if (!prepared.ok) {
+      orchestratorPendingBaseline = undefined;
       return {
         ok: false,
         code: "preflight",
         text: `The Build child could not start: ${prepared.error}. Nothing changed.`,
       };
     }
-    orchestratorPendingInstruction = instructions;
-    const dispatchStartedAt = Date.now();
-    const started = await controller.start({
-      taskId,
-      attemptId,
-      ref: row.ref,
-      total,
-      sessionId,
-      ...(cwd ? { cwd } : {}),
-      ...(workspace ? { workspace } : {}),
-    });
+    orchestratorPendingInstruction = { attemptId, text: instructions };
+    // The ONE authoritative fresh-round admission. It runs inside the
+    // controller's commit fence: after session creation and model preflight,
+    // before `running` is published, the subscription is installed or the
+    // prompt is sent. A cap refusal therefore never launches a child, and a
+    // prompt failure after launch is recorded once and never rolled back.
+    let admission: ReturnType<typeof admitWorkRound> | undefined;
+    const started = await controller.start(
+      {
+        taskId,
+        attemptId,
+        ref: row.ref,
+        total,
+        sessionId,
+        contractKey,
+        ...(cwd ? { cwd } : {}),
+        ...(workspace ? { workspace } : {}),
+      },
+      {
+        admit: ({ attemptId: admittedAttemptId }) => {
+          const outcome = admitWorkRound({
+            run: orchestratorRun ?? run,
+            rowRef: row.ref,
+            kind: "fresh",
+            // Re-read the effective limit at THIS commit point, after every
+            // await: a settings change between eligibility and launch decides
+            // the round, never a stale snapshot.
+            maxAttemptsPerRow:
+              orchestratorLimitsFor(owner).config.maxAttemptsPerRow,
+            instruction: instructions,
+            attemptId: admittedAttemptId,
+            sessionId,
+            ...(workspaceId ? { workspaceId } : {}),
+            ...(cwd ? { cwd } : {}),
+            updateInstruction: true,
+            guard: () => {
+              const current = orchestratorRun;
+              if (!current) {
+                return {
+                  ok: false as const,
+                  code: "stale",
+                  text: "No run is bound any more, so the dispatch was not recorded. Inspect it with orchestrator_status before dispatching again.",
+                };
+              }
+              if (current.runId !== run.runId) {
+                return {
+                  ok: false as const,
+                  code: "stale",
+                  text: "The run changed while the child was starting, so the dispatch was not recorded. Inspect it with orchestrator_status before dispatching again.",
+                };
+              }
+              if (!runRow(current, row.ref)) {
+                return {
+                  ok: false as const,
+                  code: "stale",
+                  text: `Row ${row.ref} disappeared from the run while the child was starting; nothing was dispatched.`,
+                };
+              }
+              return { ok: true as const };
+            },
+          });
+          admission = outcome;
+          if (!outcome.ok) {
+            if (outcome.cap) {
+              // Cap refusal: pause the run with the reason, never touch the row.
+              orchestratorRun = outcome.run;
+              persistState();
+              updateStatusIfBound();
+            }
+            return { ok: false as const, code: outcome.code, text: outcome.text };
+          }
+          orchestratorRun = outcome.run;
+          todos.setStatus(row.ref, "in_progress");
+          persistState();
+          updateStatus(owner);
+          return { ok: true as const };
+        },
+      },
+    );
     if (!started.ok) {
       orchestratorPendingInstruction = undefined;
+      const charged = admission?.ok === true ? admission : undefined;
+      if (!charged) {
+        // Pre-prompt refusal (cap, stale identity, oversize, create failure):
+        // nothing is charged and no unowned child remains.
+        orchestratorPendingBaseline = undefined;
+        controller.discardPrepared();
+        if (started.code === "instruction_too_long") {
+          return {
+            ok: false,
+            code: "instruction_too_long",
+            text:
+              started.error ??
+              "The assembled kickoff exceeds the 12000-character budget; nothing was dispatched.",
+          };
+        }
+        if (started.code === ATTEMPT_CAP_CODE) {
+          return {
+            ok: false,
+            code: ATTEMPT_CAP_CODE,
+            text: started.error ?? "No further work round is admissible for this row.",
+          };
+        }
+        return {
+          ok: false,
+          code: started.code === "stale" ? "stale" : "child",
+          text: `The Build child could not start: ${started.error}. Nothing was dispatched.`,
+        };
+      }
+      // The round was charged and its prompt threw/failed: that is ONE recorded
+      // failed round, never a rollback and never a second charge.
       return {
         ok: false,
-        code: "child",
-        text: `The Build child could not start: ${started.error}.`,
+        code: started.code === "prompt_failed" ? "prompt_failed" : "child",
+        text: `Dispatched row ${row.ref}/${total}, but its prompt failed: ${
+          started.error ?? "unknown error"
+        }. The round is recorded once as attempt ${charged.attempt.attemptId} (${
+          charged.budget.used
+        }/${charged.budget.max}); the row is retryable under the same cap.`,
       };
     }
-    const liveRun = orchestratorRun;
-    if (!liveRun || liveRun.runId !== run.runId) {
-      orchestratorPendingInstruction = undefined;
-      return {
-        ok: false,
-        code: "stale",
-        text: "The run changed while the child was starting, so the dispatch was not recorded. Inspect it with orchestrator_status before dispatching again.",
-      };
-    }
-    const recorded = recordDispatchIfNotReported(liveRun, {
-      rowRef: row.ref,
-      instruction: instructions,
-      childSessionId: sessionId,
-      ...(workspaceId ? { workspaceId } : {}),
-      ...(cwd ? { cwd } : {}),
-      startedAt: dispatchStartedAt,
-    });
-    orchestratorRun = recorded.run;
     orchestratorPendingInstruction = undefined;
-    if (recorded.recorded) {
-      todos.setStatus(row.ref, "in_progress");
+    const charged = admission?.ok === true ? admission : undefined;
+    if (!charged) {
+      // Defensive: a fresh round must never prompt without its recorded
+      // identity. Stop it rather than let it work unowned.
+      try {
+        await controller.abort("the dispatched round was not recorded");
+      } catch {
+        /* ignore */
+      }
+      orchestratorPendingBaseline = undefined;
+      return {
+        ok: false,
+        code: "record_failed",
+        text: "The dispatch was admitted without a recorded work round; the child was stopped and nothing was accepted.",
+      };
     }
-    persistState();
-    updateStatus(owner);
+    const liveRun = orchestratorRun ?? charged.run;
+    const liveRow = runRow(liveRun, row.ref);
+    const rounds = charged.budget;
+    const dispatchText = `Dispatched row ${row.ref}/${total} to an in-process Build child${
+      cwd ? ` in ${cwd}` : ""
+    } (work round ${rounds.used}/${rounds.max}${
+      rounds.unknown ? ", history unknown" : `, ${rounds.remaining} left`
+    }). The child owns the row now; end your turn — its report will wake you, so do not poll orchestrator_status.`;
     return {
       ok: true,
-      text: recorded.recorded
-        ? `Dispatched row ${row.ref}/${total} to an in-process Build child${cwd ? ` in ${cwd}` : ""}. The child owns the row now; end your turn — its report will wake you, so do not poll orchestrator_status.`
-        : `Row ${row.ref} settled before its dispatch was recorded; the report is recorded. Read it before dispatching another row.`,
+      text: instructionWarning
+        ? `${dispatchText}\nAdvisory: ${instructionWarning}`
+        : dispatchText,
       details: {
-        runId: run.runId,
+        runId: liveRun.runId,
         rowRef: row.ref,
-        attemptId,
+        attemptId: charged.attempt.attemptId,
+        rowRevision: liveRow?.revision ?? 0,
         sessionId,
         cwd,
-        recorded: recorded.recorded,
+        recorded: true,
+        rounds: {
+          used: rounds.used,
+          max: rounds.max,
+          remaining: rounds.remaining,
+          unknown: rounds.unknown,
+        },
+        instructionChars: instructions.length,
+        kickoffChars,
+        maxKickoffChars: MAX_KICKOFF_CHARS,
+        baselineKind: attemptBaseline.kind,
+        shellQuarantine: effectiveContract.shellQuarantine,
+        forbiddenTools: [...effectiveContract.forbiddenTools],
+        contractKey,
+        ...(instructionWarning ? { instructionWarning } : {}),
       },
     };
   }
@@ -14807,16 +15234,458 @@ export default function workflowExtension(
     const dispatched = await dispatchOrchestratorRow({
       rowRef: row.ref,
       instructions: row.instruction ?? row.text,
+      fresh: true,
     });
     return { ok: dispatched.ok, text: dispatched.text };
   }
 
   /**
-   * Stop the live Build child on the parent's behalf.
+   * The one continuation admission used by `orchestrator_continue` and the
+   * operator's `/orchestrator resume` for a REPORTED child.
    *
-   * Idempotent by design: a settled child has already been released, so the
+   * It never creates a fresh session and never increments the round counter
+   * itself: the controller's fenced `reenter` admits the new round on the
+   * retained session, and this function records that round in the run history
+   * only after admission succeeds. A refusal leaves the report, retention
+   * window, history and revision untouched.
+   */
+  const DEFAULT_CONTINUE_NOTE =
+    "Continue the same row after your recorded report: finish the remaining in-scope work named by the parent's stored instruction, keep your task-local TODO list current, run the row's verification, then report again.";
+
+  async function continueOrchestratorRow(input: {
+    rowRef?: string;
+    repair?: string;
+    /** Operator resume uses a short continuation note, never the stored text. */
+    note?: string;
+  }): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    if (!run) {
+      return {
+        ok: false,
+        code: "unavailable",
+        text: "No Orchestrator run is bound. Call orchestrator_start first.",
+      };
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      return {
+        ok: false,
+        code: "state",
+        text: `Run ${run.runId} is ${run.phase}; a terminal run accepts no continuation. Call orchestrator_start with new rows to start a new run.`,
+      };
+    }
+    const controller = orchestratorChild;
+    const state = controller?.state();
+    const phase = state?.phase;
+    const heldRef = state?.ref;
+    const reported = orchestratorChildReported(phase);
+    if (!state || !controller || !orchestratorChildOwned(phase)) {
+      if (state?.lastRelease?.reason === "grace_expired") {
+        return {
+          ok: false,
+          code: "released",
+          text: `The report-ready child${state.lastRelease.attemptId ? ` for attempt ${state.lastRelease.attemptId}` : ""} was released after its warm retention window; child released — use orchestrator_retry (fresh). Nothing was continued.`,
+        };
+      }
+      return {
+        ok: false,
+        code: "no_child",
+        text: "No warm child is retained, so there is nothing to continue. Use orchestrator_dispatch for the next row or orchestrator_retry for a fresh child on this row.",
+      };
+    }
+    if (phase === "starting" || phase === "running") {
+      return {
+        ok: false,
+        code: "busy",
+        text: `The Build child is still ${phase}; its report has not been recorded yet. Wait for the report, then continue only if the remaining work is in scope. orchestrator_continue never interrupts a working child.`,
+      };
+    }
+    if (phase === "settling") {
+      return {
+        ok: false,
+        code: "settling",
+        text: "The Build child settled and its report is still being recorded. Wait for the report-ready state, then continue; nothing was continued.",
+      };
+    }
+    if (phase === "paused") {
+      return {
+        ok: false,
+        code: "paused",
+        text: "The child is paused, not report-ready: /orchestrator resume continues that same paused invocation without consuming a new round. orchestrator_continue is only for a recorded report.",
+      };
+    }
+    if (!reported) {
+      return {
+        ok: false,
+        code: "phase",
+        text: `The child is ${phase}; orchestrator_continue only admits a reported, retained child.`,
+      };
+    }
+    const ref = input.rowRef?.trim() || heldRef || run.currentRef || "";
+    if (!ref) {
+      return {
+        ok: false,
+        code: "invalid",
+        text: "No row ref is available for the retained child; pass `rowRef`.",
+      };
+    }
+    if (heldRef && ref !== heldRef) {
+      return {
+        ok: false,
+        code: "stale",
+        text: `The retained report-ready child belongs to row ${heldRef}, not row ${ref}. Continue/accept that row first; nothing was continued.`,
+      };
+    }
+    const row = runRow(run, ref);
+    if (!row) {
+      return { ok: false, code: "invalid", text: `Unknown row ${ref}.` };
+    }
+    // CHEAP cap eligibility refusal before the expensive baseline/kickoff work.
+    // The authoritative budget is re-read inside the controller's admit hook,
+    // so this check can only make a refusal earlier, never let one through.
+    const cheapBudget = resolveRowRoundBudget(
+      row,
+      currentSessionCtx
+        ? orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow
+        : undefined,
+    );
+    if (cheapBudget.state !== "ok") {
+      const paused = pauseRunAtAttemptCap(orchestratorRun ?? run, row, cheapBudget);
+      orchestratorRun = paused;
+      persistState();
+      updateStatusIfBound();
+      return {
+        ok: false,
+        code: ATTEMPT_CAP_CODE,
+        text: attemptCapRefusalText({ run: paused, row, budget: cheapBudget }),
+      };
+    }
+    // The retained child's attempt must be the row's latest recorded report.
+    const latest = latestAttempt(row);
+    if (
+      !latest ||
+      latest.outcome !== "reported" ||
+      latest.attemptId !== state.attemptId ||
+      latest.report?.attemptId !== state.attemptId
+    ) {
+      return {
+        ok: false,
+        code: "stale",
+        text: `Row ${ref}'s latest recorded attempt is not the report held by the retained child (child attempt ${state.attemptId ?? "unknown"}). Re-read orchestrator_status; nothing was continued.`,
+      };
+    }
+    // Contract/toolset identity is revalidated before the round is consumed. A
+    // changed contract would give the warm session different permissions.
+    const declared = rowToolPolicy(row);
+    if (!declared.ok) {
+      return {
+        ok: false,
+        code: "contract",
+        text: `${declared.error} Nothing was continued.`,
+      };
+    }
+    if (state.contractKey !== childContractKey(declared.contract)) {
+      return {
+        ok: false,
+        code: "contract",
+        text: `Row ${ref}'s row contract (tools/restrictions) changed after the child was created, so the warm session cannot be reused with different permissions. Use orchestrator_retry for a fresh, re-filtered child. Nothing was continued.`,
+      };
+    }
+    const repair = (input.repair ?? input.note ?? "").trim();
+    if (repair.length > MAX_REPAIR_CHARS) {
+      return {
+        ok: false,
+        code: "invalid",
+        text: `The repair is ${repair.length} characters; the repair field is bounded to ${MAX_REPAIR_CHARS}. Nothing was continued and the retained child is unchanged.`,
+      };
+    }
+    if (!state.taskId || !heldRef || state.total === undefined) {
+      return {
+        ok: false,
+        code: "stale",
+        text: "The retained child is missing its row identity; nothing was continued. Use orchestrator_retry for a fresh child.",
+      };
+    }
+    // The STORED row instruction remains the base. Only a short explicit note
+    // is added when no amended repair was supplied; the long instruction is
+    // never copied into the bounded repair field.
+    const effectiveRepair = repair || DEFAULT_CONTINUE_NOTE;
+    const attemptId = nextAttemptId(ref);
+    const owner = currentSessionCtx;
+    // Re-capture THIS round's immutable baseline so evidence belongs to the new
+    // attempt and the previous round's observations cannot leak in.
+    const workspaceId = row.workspaceId;
+    const rowRoot =
+      row.cwd ??
+      run.workspaces?.find((workspace) => workspace.id === workspaceId)?.root ??
+      run.workspaces?.[0]?.root ??
+      orchestratorRoot();
+    const attemptBaseline = captureRowBaseline(
+      run,
+      row,
+      rowRoot,
+      workspaceId,
+    );
+    // The baseline becomes authoritative only when the round is recorded, so a
+    // preflight refusal cannot leave a stale pending baseline behind.
+    const expectedContractKey = childContractKey(declared.contract);
+    const heldAttemptId = state.attemptId;
+    // Reject an assembled-kickoff overflow BEFORE the controller changes any
+    // phase, cancels the retention timer or records history. The workspace
+    // section is included exactly as the controller's buildPrompt will render
+    // it (same authoritative builder, same identity).
+    const declaredWorkspace = workspaceForRow(run, row);
+    const continueWorkspace = declaredWorkspace
+      ? { id: declaredWorkspace.id, root: declaredWorkspace.root }
+      : undefined;
+    let kickoffChars: number;
+    try {
+      kickoffChars = buildKickoffForRow({
+        run,
+        row,
+        taskId: state.taskId,
+        attemptId,
+        ref,
+        total: state.total,
+        instruction: row.instruction ?? row.text,
+        repair: effectiveRepair,
+        contract: declared.contract,
+        ...(continueWorkspace ? { workspace: continueWorkspace } : {}),
+      }).length;
+    } catch (error: unknown) {
+      if (isOrchestratorKickoffOverflow(error)) {
+        return { ok: false, code: error.code, text: error.message };
+      }
+      throw error;
+    }
+    // The round is recorded by the controller's admission fence: inside
+    // `reenter`, synchronously, after every validation and BEFORE any prompt can
+    // emit an event. That is what stops a fast settlement/rejection from being
+    // refused as stale: the new attempt already exists in the run. The charge
+    // itself is the SAME `admitWorkRound` the fresh dispatch uses.
+    let admission:
+      | {
+          run: OrchestratorRun;
+          attempt: NonNullable<ReturnType<typeof latestAttempt>>;
+        }
+      | undefined;
+    const reentered = await controller.reenter(effectiveRepair, {
+      attemptId,
+      admit: () => {
+        // Re-validate the whole identity from the CURRENT state: an accept,
+        // retry, expiry or reload may have replaced the child/run while the
+        // model lane was awaited.
+        const live = controller.state();
+        const currentRun = orchestratorRun ?? run;
+        const currentRow = runRow(currentRun, ref);
+        const currentLatest = latestAttempt(currentRow);
+        if (
+          live.phase !== "reported" ||
+          live.attemptId !== heldAttemptId ||
+          live.taskId !== state.taskId ||
+          live.ref !== heldRef ||
+          live.contractKey !== expectedContractKey
+        ) {
+          return {
+            ok: false as const,
+            code: "stale",
+            text: "The retained report-ready child changed before the continuation could be recorded; nothing was continued.",
+          };
+        }
+        if (
+          !currentRow ||
+          !currentLatest ||
+          currentLatest.outcome !== "reported" ||
+          currentLatest.attemptId !== heldAttemptId
+        ) {
+          return {
+            ok: false as const,
+            code: "stale",
+            text: `Row ${ref}'s latest recorded attempt changed while the continuation was being admitted; nothing was continued.`,
+          };
+        }
+        if (
+          currentRow.attempts.some(
+            (attempt) => attempt.attemptId === attemptId,
+          )
+        ) {
+          // A round with this identity already exists (for example a report
+          // that materialized it): never append a duplicate work round.
+          return {
+            ok: false as const,
+            code: "stale",
+            text: `Attempt ${attemptId} is already recorded on row ${ref}; no duplicate work round was started.`,
+          };
+        }
+        // The SAME shared budget authority the fresh dispatch uses. It
+        // re-reads the persisted history at this commit point (after every
+        // await) and records the one round, or refuses at the cap/unknown
+        // history without touching the held child, its report or its timer.
+        const outcome = admitWorkRound({
+          run: currentRun,
+          rowRef: ref,
+          kind: "continue",
+          maxAttemptsPerRow: owner
+            ? orchestratorLimitsFor(owner).config.maxAttemptsPerRow
+            : undefined,
+          instruction: row.instruction ?? row.text,
+          attemptId,
+          ...(live.sessionId ? { sessionId: live.sessionId } : {}),
+          updateInstruction: false,
+          now: Date.now(),
+          guard: () => {
+            const guardedRun = orchestratorRun ?? currentRun;
+            const guardedRow = runRow(guardedRun, ref);
+            const guardedLatest = latestAttempt(guardedRow);
+            if (!guardedRun || guardedRun.runId !== currentRun.runId) {
+              return {
+                ok: false as const,
+                code: "stale",
+                text: "The run changed while the continuation was being admitted; nothing was continued.",
+              };
+            }
+            if (
+              !guardedRow ||
+              !guardedLatest ||
+              guardedLatest.outcome !== "reported" ||
+              guardedLatest.attemptId !== heldAttemptId
+            ) {
+              return {
+                ok: false as const,
+                code: "stale",
+                text: `Row ${ref}'s latest recorded attempt changed while the continuation was being admitted; nothing was continued.`,
+              };
+            }
+            return { ok: true as const };
+          },
+        });
+        if (!outcome.ok) {
+          if (outcome.cap) {
+            orchestratorRun = outcome.run;
+            try {
+              persistState();
+              updateStatusIfBound();
+            } catch {
+              /* the refusal itself is unchanged by a repaint failure */
+            }
+          }
+          return {
+            ok: false as const,
+            code: outcome.code,
+            text: outcome.text,
+          };
+        }
+        admission = { run: outcome.run, attempt: outcome.attempt };
+        orchestratorRun = outcome.run;
+        orchestratorPendingBaseline = { attemptId, baseline: attemptBaseline };
+        todos.setStatus(ref, "in_progress");
+        if (owner) {
+          try {
+            persistState();
+            updateStatus(owner);
+          } catch {
+            // The round is already recorded in memory; a failed repaint/persist
+            // must not turn the admission into a refusal that leaves a running
+            // round with no prompt. The next persist retries it.
+          }
+        }
+        return { ok: true as const };
+      },
+    });
+    if (!reentered.ok) {
+      // A refusal never owns the baseline; only the recorded round does.
+      if (
+        !admission &&
+        orchestratorPendingBaseline?.attemptId === attemptId
+      ) {
+        orchestratorPendingBaseline = undefined;
+      }
+      return {
+        ok: false,
+        code:
+          reentered.code === "instruction_too_long"
+            ? "instruction_too_long"
+            : reentered.code === "superseded"
+              ? "stale"
+              : reentered.code === "record_failed"
+                ? "record_failed"
+                : reentered.code === "prompt_failed"
+                  ? "prompt_failed"
+                  : reentered.code === "attempt_cap"
+                    ? ATTEMPT_CAP_CODE
+                    : "phase",
+        text: reentered.text,
+      };
+    }
+    if (!admission) {
+      // Defensive: a reported continue must never reach a prompt without its
+      // recorded round. Stop the admitted-but-unrecorded round rather than let
+      // it work without run identity.
+      try {
+        await controller.abort("the continued round was not recorded");
+      } catch {
+        /* ignore */
+      }
+      return {
+        ok: false,
+        code: "record_failed",
+        text: "The continuation was admitted without a recorded work round; the child was stopped and nothing was accepted.",
+      };
+    }
+    const recorded = admission;
+    // The report may already have been recorded while the prompt was starting
+    // (a fast settle). Read the CURRENT run so the response never rewinds it.
+    const settledRun = orchestratorRun ?? recorded.run;
+    const settledRow = runRow(settledRun, ref);
+    const settledAttempt = settledRow?.attempts.find(
+      (attempt) => attempt.attemptId === recorded.attempt.attemptId,
+    );
+    const alreadyReported = settledAttempt?.outcome === "reported";
+    const failedPrompt =
+      settledAttempt?.outcome === "failed" ||
+      settledAttempt?.outcome === "aborted";
+    const instructionWarning = orchestratorInstructionWarning(
+      row.instruction ?? row.text,
+      orchestratorLimitsFor(owner).config,
+    );
+    const roundBudget = resolveRowRoundBudget(
+      settledRow,
+      orchestratorLimitsFor(owner).config.maxAttemptsPerRow,
+    );
+    const text = `Continued row ${ref} on the SAME retained Build child (session ${state.sessionId ?? "retained"}, new attempt ${recorded.attempt.attemptId}, work round ${roundBudget.used}/${roundBudget.max}). ${
+      alreadyReported
+        ? "Its report was already recorded before admission returned; read it before accepting."
+        : failedPrompt
+          ? `The admitted round ${settledAttempt?.outcome} before admission returned; its ${settledAttempt?.outcome} report is recorded and the child is released — use orchestrator_retry (fresh) if the remaining work is still in scope and the cap allows it.`
+          : "Read its next report before accepting."
+    }`;
+    return {
+      ok: true,
+      text: instructionWarning ? `${text}\nAdvisory: ${instructionWarning}` : text,
+      details: {
+        runId: settledRun.runId,
+        rowRef: ref,
+        attemptId: recorded.attempt.attemptId,
+        sessionId: state.sessionId,
+        rowRevision: settledRow?.revision ?? 0,
+        attemptOutcome: settledAttempt?.outcome,
+        kickoffChars,
+        maxKickoffChars: MAX_KICKOFF_CHARS,
+        repairChars: effectiveRepair.length,
+        ...(instructionWarning ? { instructionWarning } : {}),
+      },
+    };
+  }
+
+  /**
+   *
+   * Idempotent by design: a released/settled child has no live work, so the
    * tool reports "nothing to abort" instead of an error and never overwrites
-   * the report that landed. The row is never accepted here.
+   * the report that landed. A report-ready (reported) child is released through
+   * the fenced release path — its recorded report and row history are kept.
+   * The row is never accepted here.
    */
   async function abortOrchestratorRow(reason: string): Promise<{
     ok: true;
@@ -14833,13 +15702,26 @@ export default function workflowExtension(
     }
     const state = orchestratorChild?.state();
     const phase = state?.phase;
+    const ref = state?.ref ?? run.currentRef ?? "";
+    if (phase === "reported") {
+      // A report-ready child is owned but idle. Releasing it must preserve the
+      // recorded report/precedence; it is not an abort of a live turn.
+      const released = orchestratorChild?.releaseReported("abort") === true;
+      updateStatusIfBound();
+      return {
+        ok: true,
+        text: released
+          ? `Released the report-ready Build child${ref ? ` for row ${ref}` : ""}; its recorded report is preserved and the row stays retryable with orchestrator_retry (fresh) or acceptable with orchestrator_accept.`
+          : `No report-ready Build child${ref ? ` for row ${ref}` : ""} remained to release; its last report is recorded.`,
+        details: { aborted: false, released, ...(ref ? { rowRef: ref } : {}) },
+      };
+    }
     const live =
       phase === "starting" || phase === "running" || phase === "paused";
-    const ref = state?.ref ?? run.currentRef ?? "";
     if (!live) {
       return {
         ok: true,
-        text: `No live Build child${ref ? ` for row ${ref}` : ""} to abort. Its last report is recorded; mark the row done or retry it with orchestrator_retry.`,
+        text: `No live Build child${ref ? ` for row ${ref}` : ""} to abort. Its last report is recorded; accept it with orchestrator_accept or retry it with orchestrator_retry.`,
         details: { aborted: false, ...(ref ? { rowRef: ref } : {}) },
       };
     }
@@ -14853,11 +15735,115 @@ export default function workflowExtension(
     };
   }
 
+  /**
+   * The owned TODO binding for one row ref: the TODO-LIST revision plus the
+   * stable item ref and completion. It is deliberately independent of the run
+   * row revision (`OrchestratorRunRow.revision`).
+   */
+  function orchestratorTodoBinding(ref: string): AcceptanceTodoBinding {
+    const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+    return {
+      revision: todos.revision,
+      rowRef: item ? todoRef(item) : undefined,
+      completed: item ? itemStatus(item) === "completed" : false,
+    };
+  }
+
+  /**
+   * Genuine host user-decision port for an acceptance override. The model's
+   * `overrideReason` only becomes an authorization if the USER confirms it in
+   * this host; without an interactive UI the port is absent and the gate fails
+   * closed. The decision is recorded with its exact run/row/attempt/revision
+   * scope, so it cannot authorize a different attempt.
+   */
+  async function requestAcceptanceAuthorization(input: {
+    runId: string;
+    rowRef: string;
+    attemptId: string | null;
+    revision: number;
+    reason: string;
+    evidenceSummary: string;
+  }): Promise<
+    | {
+        authorized: boolean;
+        decisionId?: string;
+        authorizedAt?: number;
+        reason?: string;
+      }
+    | undefined
+  > {
+    const ctx = currentSessionCtx as any;
+    if (!ctx?.hasUI || typeof ctx.ui?.confirm !== "function") return undefined;
+    const confirmed = await ctx.ui.confirm(
+      `Accept orchestrator row ${input.rowRef} with an override?`,
+      [
+        `Run ${input.runId} · row ${input.rowRef} · attempt ${input.attemptId ?? "(identity-less migrated legacy row)"} · row revision ${input.revision}`,
+        "",
+        `Reason: ${input.reason}`,
+        `Evidence reviewed: ${input.evidenceSummary.slice(0, 800)}`,
+        "",
+        "The row's required checks are NOT proven by the current attempt's recorded evidence. The todo list blocks completion. Accept anyway?",
+      ].join("\n"),
+      { blockedKind: "permission" },
+    );
+    if (!confirmed) return { authorized: false };
+    const authorizedAt = Date.now();
+    return {
+      authorized: true,
+      decisionId: `user-confirm:${input.runId}:${input.rowRef}:${input.attemptId ?? "legacy"}:${input.revision}:${authorizedAt.toString(36)}`,
+      authorizedAt,
+      reason: input.reason,
+    };
+  }
+
+  /**
+   * The only row-closing path for a bound run. Serialized so competing accepts
+   * cannot both commit, and committed with the owned TODO completion in the
+   * same synchronous block after every await and re-check.
+   */
+  const orchestratorAcceptance = createAcceptanceService({
+    run: () => orchestratorRun,
+    commit: (accepted, acceptedRowRef) => {
+      orchestratorRun = accepted;
+      const item = todos.items.find(
+        (candidate) => todoRef(candidate) === acceptedRowRef,
+      );
+      // The binding was captured and re-checked before this commit; the item
+      // must exist, so a missing one is a programming error, not a bypass.
+      if (!item) {
+        throw new Error(
+          `Accepted row ${acceptedRowRef}'s TODO binding disappeared before commit.`,
+        );
+      }
+      setTodoStatus(item, "completed");
+      persistState();
+      updateStatusIfBound();
+      onTodoWrite();
+    },
+    now: () => Date.now(),
+    childPhase: () => orchestratorChild?.state().phase,
+    releaseForAcceptance: async (input) => {
+      const child = orchestratorChild;
+      if (!child) return { ok: true, released: false };
+      return child.releaseForAcceptance(input.attemptId);
+    },
+    todoBinding: (ref) => orchestratorTodoBinding(ref),
+    requestUserAuthorization: requestAcceptanceAuthorization,
+  });
+
   const parentTools = createParentToolRuntime({
     run: () => orchestratorRun,
     statusText: () => orchestratorStatusText(),
+    statusDetail: (input) => orchestratorStatusDetail(input),
     dispatch: async (input) => dispatchOrchestratorRow(input),
+    continueWork: async (input) => continueOrchestratorRow(input),
     abort: async (input) => abortOrchestratorRow(input.reason),
+    accept: async (input) => {
+      const outcome = await orchestratorAcceptance.accept(input);
+      return outcome.ok
+        ? { ok: true as const, text: outcome.text, details: outcome.details }
+        : { ok: false as const, code: outcome.code, text: outcome.text };
+    },
     startEligible: () => {
       if (workflowMode !== "orchestrator") {
         return "Orchestrator start is available in Orchestrator mode only. Enter it with /orchestrator; no /build switch is needed.";
@@ -18319,6 +19305,17 @@ export default function workflowExtension(
 
   pi.on("tool_call", async (event, ctx) => {
     const cwd = (ctx as ExtensionContext).cwd;
+    // ── Child row contract execution gate ── Defence in depth: a child may not
+    // call a tool its row contract forbids, even if the tool was subsequently
+    // reactivated or reached through a subagent. This only ever denies; the
+    // normal host policies still run below.
+    if (inProcessChildContext) {
+      const refusal = orchestratorChildToolRefusal(
+        inProcessChildContext,
+        event.toolName,
+      );
+      if (refusal) return { block: true, reason: refusal } as any;
+    }
     // ── Parent/child worktree exclusion ── Only one writer per worktree: the
     // parent may inspect while a Build child starts/runs/settles, but it may
     // not mutate the same root. The managed child is exempt, and a settled or
@@ -18937,12 +19934,7 @@ export default function workflowExtension(
   // Dedup helper for /tree vs /rewind double-restore
   pi.on("session_before_tree", async (event, ctx) => {
     const childPhase = orchestratorChild?.state().phase;
-    if (
-      childPhase === "starting" ||
-      childPhase === "running" ||
-      childPhase === "paused" ||
-      childPhase === "settling"
-    ) {
+    if (orchestratorChildOwned(childPhase)) {
       try {
         ctx.ui.notify(
           "A Build child owns this run — /orchestrator abort or /orchestrator stop before rewinding.",
@@ -19282,11 +20274,29 @@ export default function workflowExtension(
       return;
     }
     const text = getTextContent(event.message as AssistantMessage);
+    // `[DONE:ref]` tags are another completion route. A bound run row must not
+    // be completed by prose either: revert any new completion on a row that the
+    // acceptance gate has not validated for its latest attempt/report.
+    const beforeTagStatuses = new Map(
+      todos.items.map((item) => [todoRef(item), itemStatus(item)] as const),
+    );
     const result = markCompletedRefs(text, todos.items);
+    let marked = result.marked;
+    if (workflowMode === "orchestrator" && orchestratorRun) {
+      for (const row of orchestratorRun.rows) {
+        const item = todos.items.find((candidate) => todoRef(candidate) === row.ref);
+        if (!item) continue;
+        const before = beforeTagStatuses.get(row.ref);
+        if (!rowTagCompletionAllowed(row, before, itemStatus(item))) {
+          setTodoStatus(item, before ?? "pending");
+          marked = Math.max(0, marked - 1);
+        }
+      }
+    }
     // Fallback per-step commit for steps completed via [DONE:ref] tags in the
     // response text (the workflow_todo path already committed at its
     // tool_result; the committed-ref set makes this a no-op then).
-    if (result.marked > 0) {
+    if (marked > 0) {
       try {
         await autoCommitCompletedSteps(ctx, "turn_end:done-tags");
       } catch (_e) {
@@ -19307,7 +20317,7 @@ export default function workflowExtension(
     }
     // A mutating workflow_todo tool call also counts as a todo write this turn.
     const wroteThisTurn =
-      result.marked > 0 ||
+      marked > 0 ||
       (event.toolResults ?? []).some(
         (r: any) =>
           r.toolName === "workflow_todo" &&
@@ -20260,7 +21270,348 @@ export default function workflowExtension(
     });
   }
 
+  /** The child-facing workspace: one root, with its primary flag resolved. */
+  function childWorkspaceForRun(
+    run: OrchestratorRun,
+    workspace: { id: string; root: string } | undefined,
+  ): { id: string; root: string; primary: boolean } | undefined {
+    if (!workspace) return undefined;
+    const primaryId = run.workspaces?.find((entry) => entry.primary)?.id;
+    return {
+      id: workspace.id,
+      root: workspace.root,
+      primary: workspace.id === primaryId,
+    };
+  }
+
+  /** Effective row-contract restrictions for the report echo. */
+  function rowHardConstraints(
+    run: OrchestratorRun,
+    ref: string,
+  ): readonly string[] {
+    return runRow(run, ref)?.contract?.hardConstraints ?? [];
+  }
+
+  /** The declared workspace kind behind a row root, when the run declares it. */
+  function workspaceKindForRow(
+    run: OrchestratorRun,
+    row: OrchestratorRunRow | undefined,
+    workspaceId: string | undefined,
+  ): "git" | "plain" {
+    const id = workspaceId ?? row?.workspaceId;
+    const declared = id
+      ? run.workspaces?.find((workspace) => workspace.id === id)
+      : undefined;
+    return declared?.kind === "plain" ? "plain" : "git";
+  }
+
+  /**
+   * Capture the immutable attempt baseline AFTER admission validation and
+   * BEFORE any child work exists. Git is the host's bounded runner; a plain
+   * root is never probed. A failed capture is recorded as `unavailable`, never
+   * as an empty "nothing changed" success.
+   */
+  /**
+   * The host's read-only path guard for baseline fingerprints. A path the
+   * folder/read policy treats as sensitive or excluded is never read; the
+   * resulting coverage gap is reported and blocks acceptance.
+   */
+  function baselinePathAllowed(root: string): (path: string) => boolean {
+    const trusted = (currentSessionCtx as any)?.isProjectTrusted?.() === true;
+    const config = readFolderPolicyConfig(root, getAgentDir(), { trusted }).config;
+    const base = root.replace(/[\\/]+$/, "");
+    return (path: string) => {
+      const absolute = `${base}/${path}`;
+      if (matchSensitivePath(absolute, config, root).sensitive) return false;
+      if (matchDeniedExclusion(absolute, config, root).excluded) return false;
+      return true;
+    };
+  }
+
+  /**
+   * Resolve the host's read-only baseline path guard once per capture.
+   *
+   * A policy lookup that throws degrades to "deny every path": an unknown
+   * host policy is treated as unreadable, never as permission. The guard is
+   * therefore always defined and is always passed to the evidence capture.
+   */
+  function resolveBaselinePathGuard(root: string): (path: string) => boolean {
+    try {
+      return baselinePathAllowed(root);
+    } catch {
+      return () => false;
+    }
+  }
+
+  function captureRowBaseline(
+    run: OrchestratorRun,
+    row: OrchestratorRunRow,
+    root: string,
+    workspaceId: string | undefined,
+  ): AttemptBaseline {
+    return captureAttemptBaseline({
+      root,
+      kind: workspaceKindForRow(run, row, workspaceId),
+      runGit: (args) => runGitSync([...args], root),
+      isPathAllowed: resolveBaselinePathGuard(root),
+    });
+  }
+
+  /**
+   * The structured evidence retained with one attempt. The report's prose
+   * excerpts are bounded from this object; the object itself is persisted, so
+   * truncation never destroys the baseline, command results or skip reasons.
+   */
+  function attemptEvidenceFor(input: {
+    run: OrchestratorRun;
+    ref: string;
+    attemptId: string;
+    commands: readonly ObservedCommand[] | undefined;
+    commandRetention?: OrchestratorAttemptEvidence["commandRetention"];
+    mutations: readonly ObservedMutation[] | undefined;
+    mutationRetention?: OrchestratorAttemptEvidence["mutationRetention"];
+    skipped: readonly SkippedCheck[] | undefined;
+    skippedRetention?: OrchestratorAttemptEvidence["skippedRetention"];
+  }): OrchestratorAttemptEvidence {
+    const row = runRow(input.run, input.ref);
+    const root =
+      row?.cwd ?? input.run.workspaces?.[0]?.root ?? orchestratorRoot();
+    const pending = orchestratorPendingBaseline;
+    const baseline: AttemptBaseline =
+      pending && pending.attemptId === input.attemptId
+        ? pending.baseline
+        : {
+            kind: "unavailable",
+            root,
+            capturedAt: Date.now(),
+            dirty: [],
+            dirtyTruncated: false,
+            reason: "the attempt baseline was not captured before the child worked",
+          };
+    let delta: BaselineDelta;
+    const rootForGuard = baseline.root || root;
+    const isPathAllowed = resolveBaselinePathGuard(rootForGuard);
+    try {
+      delta = collectBaselineDelta({
+        baseline,
+        runGit: (args) => runGitSync([...args], rootForGuard),
+        isPathAllowed,
+      });
+    } catch (error: unknown) {
+      const reason =
+        error instanceof Error
+          ? error.message
+          : "the attempt baseline could not be compared";
+      delta = {
+        available: false,
+        reason,
+        changedPaths: [],
+        truncated: false,
+        preExistingDirtyCount: baseline.dirty.length,
+        ...(baseline.head ? { baselineHead: baseline.head } : {}),
+        committedPaths: [],
+        coverage: {
+          complete: false,
+          reasons: [reason],
+          baselineDirty: baseline.dirty.length,
+          fingerprinted: baseline.fingerprints?.hashed ?? 0,
+          unreadable: baseline.fingerprints?.unreadable ?? baseline.dirty.length,
+          unchangedDirty: 0,
+          sameStatusChanged: 0,
+          restoredOrRemoved: 0,
+          unattributed: 0,
+          truncated: baseline.dirtyTruncated,
+        },
+      };
+    }
+    const notes: string[] = [];
+    if (delta.preExistingDirtyCount > 0) {
+      notes.push(
+        `${delta.preExistingDirtyCount} path(s) were already dirty at the attempt baseline and are not attributed to this attempt`,
+      );
+    }
+    if (baseline.dirtyTruncated) {
+      notes.push("the attempt baseline path list was truncated");
+    }
+    if (delta.truncated) {
+      notes.push("the changed-path list was truncated");
+    }
+    if (!delta.available && delta.reason) {
+      notes.push(`changed-file evidence unavailable: ${delta.reason}`);
+    }
+    for (const reason of delta.coverage.reasons) {
+      notes.push(`changed-file coverage incomplete: ${reason}`);
+    }
+    return {
+      capturedAt: baseline.capturedAt,
+      baseline,
+      delta,
+      commands: [...(input.commands ?? [])],
+      ...(input.commandRetention
+        ? { commandRetention: { ...input.commandRetention } }
+        : {}),
+      mutations: [...(input.mutations ?? [])],
+      ...(input.mutationRetention
+        ? { mutationRetention: { ...input.mutationRetention } }
+        : {}),
+      skipped: [...(input.skipped ?? [])],
+      ...(input.skippedRetention
+        ? { skippedRetention: { ...input.skippedRetention } }
+        : {}),
+      notes,
+    };
+  }
+
+  /** The report view of retained evidence (types only; same arrays). */
+  function reportEvidenceFrom(evidence: OrchestratorAttemptEvidence) {
+    return {
+      baseline: {
+        kind: evidence.baseline.kind,
+        root: evidence.baseline.root,
+        ...(evidence.baseline.head ? { head: evidence.baseline.head } : {}),
+        ...(evidence.baseline.reason ? { reason: evidence.baseline.reason } : {}),
+      },
+      changedPaths: evidence.delta.changedPaths,
+      changedPathsTruncated: evidence.delta.truncated,
+      preExistingDirty: evidence.delta.preExistingDirtyCount,
+      coverage: evidence.delta.coverage,
+      commands: evidence.commands,
+      ...(evidence.commandRetention
+        ? { commandRetention: evidence.commandRetention }
+        : {}),
+      mutations: evidence.mutations,
+      ...(evidence.mutationRetention
+        ? { mutationRetention: evidence.mutationRetention }
+        : {}),
+      skipped: evidence.skipped,
+      ...(evidence.skippedRetention
+        ? { skippedRetention: evidence.skippedRetention }
+        : {}),
+      notes: evidence.notes,
+    };
+  }
+
+  /**
+   * Validate one row's persisted contract and derive the effective tool policy.
+   * The row contract is the restriction SOURCE; it can only narrow the host's
+   * own policies and the child's base toolset. A contract that removes
+   * `workflow_todo` (or otherwise cannot produce a runnable child) is refused
+   * before any child exists.
+   */
+  function rowToolPolicy(row: OrchestratorRunRow):
+    | {
+        ok: true;
+        contract: OrchestratorChildContract;
+      }
+    | { ok: false; error: string } {
+    const parsed = normalizeOrchestratorChildContract(row.contract);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        error: `Row ${row.ref} has an invalid contract: ${parsed.reason}.`,
+      };
+    }
+    const policy = resolveOrchestratorChildToolPolicy({
+      contract: parsed.contract,
+    });
+    if (!policy.ok) {
+      return { ok: false, error: `Row ${row.ref}: ${policy.error}.` };
+    }
+    return { ok: true, contract: parsed.contract };
+  }
+
+  /**
+   * Build the exact child kickoff for one admission. `buildOrchestratorChildKickoff`
+   * owns the only size gate, so every fresh/continue/operator path must call
+   * this BEFORE creating a child or recording an attempt/revision.
+   */
+  function buildKickoffForRow(input: {
+    run: OrchestratorRun;
+    row: OrchestratorRunRow;
+    taskId: string;
+    attemptId: string;
+    ref: string;
+    total: number;
+    workspace?: { id: string; root: string };
+    instruction?: string;
+    repair?: string;
+    /** Effective contract for this admission (defaults to the persisted row). */
+    contract?: OrchestratorChildContract;
+  }): string {
+    // A pending fresh instruction belongs to ONE attempt: a continue round (or
+    // a later retry) must reuse the STORED instruction instead of inheriting a
+    // dispatch that was never recorded for it.
+    const pending =
+      orchestratorPendingInstruction?.attemptId === input.attemptId
+        ? orchestratorPendingInstruction.text
+        : undefined;
+    const instruction =
+      input.instruction ??
+      pending ??
+      input.row.instruction ??
+      input.row.text ??
+      "Implement this row, run its verification, and report back.";
+    const workspace = childWorkspaceForRun(input.run, input.workspace);
+    const contract = input.contract ?? input.row.contract;
+    const hardConstraints = contract?.hardConstraints ?? [];
+    return buildOrchestratorChildKickoff({
+      context: {
+        version: ORCHESTRATOR_CHILD_VERSION,
+        runId: input.run.runId,
+        taskId: input.taskId,
+        attemptId: input.attemptId,
+        ref: input.ref,
+        total: input.total,
+        parentSessionRef: sessionRefFor(),
+        mode: "build",
+        mayOrchestrate: false,
+        hardConstraints: [...hardConstraints],
+        forbiddenTools: [...(contract?.forbiddenTools ?? [])],
+        shellQuarantine: contract?.shellQuarantine === true,
+        ...(workspace ? { workspace } : {}),
+        createdAt: Date.now(),
+      },
+      row: {
+        ref: input.row.ref,
+        text: input.row.text,
+        instruction,
+        ...(input.workspace ? { workspace: input.workspace } : {}),
+        ...(hardConstraints.length > 0 ? { hardConstraints } : {}),
+      },
+      ...(input.repair ? { repair: input.repair } : {}),
+    });
+  }
+
   /** Ports for the pure approval/start coordinator. */
+  /**
+   * Retire the pending attempt baseline for `attemptId` only when the event
+   * that belongs to it was actually recorded, or the round was safely abandoned
+   * (released/replaced, or its report already landed). A refused stale or
+   * duplicate event must never strand or steal a newer round's baseline.
+   */
+  function clearPendingBaselineFor(
+    attemptId: string,
+    recorded: boolean,
+  ): void {
+    const pending = orchestratorPendingBaseline;
+    if (!pending || pending.attemptId !== attemptId) return;
+    if (recorded) {
+      orchestratorPendingBaseline = undefined;
+      return;
+    }
+    const live = orchestratorChild?.state();
+    if (!live || live.attemptId !== attemptId) {
+      orchestratorPendingBaseline = undefined;
+      return;
+    }
+    const run = orchestratorRun;
+    const latest = run ? latestAttempt(runRow(run, live.ref ?? "")) : undefined;
+    if (latest?.attemptId === attemptId && latest.report) {
+      // The round's report already exists (duplicate settle event).
+      orchestratorPendingBaseline = undefined;
+    }
+  }
+
   /**
    * HEAD-aware diff for the current attempt: committed work plus new dirty
    * paths since the pre-work baseline. The attempt baseline is never replaced,
@@ -20298,24 +21649,15 @@ export default function workflowExtension(
       return { run, row: run ? runRow(run, input.ref) : undefined };
     };
     /** The child-facing workspace: one root, with its primary flag resolved. */
-    const childWorkspace = (
-      run: OrchestratorRun,
-      workspace: { id: string; root: string } | undefined,
-    ): { id: string; root: string; primary: boolean } | undefined => {
-      if (!workspace) return undefined;
-      const primaryId = run.workspaces?.find((entry) => entry.primary)?.id;
-      return {
-        id: workspace.id,
-        root: workspace.root,
-        primary: workspace.id === primaryId,
-      };
-    };
+    const childWorkspace = childWorkspaceForRun;
     orchestratorChild = createOrchestratorChildController({
       desiredModel: () => builderModelPlan(),
       timeoutMs: orchestratorLimitsFor(ctx).config.childTimeoutMs,
+      continueGraceMs: orchestratorLimitsFor(ctx).config.continueGraceMs,
       create: async (input) => {
         const { run, row } = runContext(input);
         if (!run || !row) return { ok: false, error: "the run row is missing" };
+        const contract = row.contract ?? emptyOrchestratorChildContract();
         const plan = builderModelPlan();
         if (!plan) {
           return {
@@ -20335,6 +21677,9 @@ export default function workflowExtension(
             parentSessionRef: sessionRefFor(),
             mode: "build",
             mayOrchestrate: false,
+            hardConstraints: [...contract.hardConstraints],
+            forbiddenTools: [...contract.forbiddenTools],
+            shellQuarantine: contract.shellQuarantine === true,
             ...(childWorkspace(run, input.workspace)
               ? { workspace: childWorkspace(run, input.workspace) }
               : {}),
@@ -20371,36 +21716,27 @@ export default function workflowExtension(
       buildPrompt: (input) => {
         const { run, row } = runContext(input);
         if (!run || !row) return "Work on the assigned run row.";
-        const instruction =
-          orchestratorPendingInstruction ??
-          row.instruction ??
-          "Implement this row, run its verification, and report back.";
         const declared = workspaceForRow(run, row);
         const workspace =
           input.workspace ??
           (declared ? { id: declared.id, root: declared.root } : undefined);
-        return buildOrchestratorChildKickoff({
-          context: {
-            version: ORCHESTRATOR_CHILD_VERSION,
-            runId: run.runId,
-            taskId: input.taskId,
-            attemptId: input.attemptId,
-            ref: input.ref,
-            total: input.total,
-            parentSessionRef: sessionRefFor(),
-            mode: "build",
-            mayOrchestrate: false,
-            ...(childWorkspace(run, workspace)
-              ? { workspace: childWorkspace(run, workspace) }
-              : {}),
-            createdAt: Date.now(),
-          },
-          row: {
-            ref: row.ref,
-            text: row.text,
-            instruction,
-            ...(workspace ? { workspace } : {}),
-          },
+        // Exactly the instruction the admission validated: a fresh dispatch's
+        // pending instruction (this attempt only), otherwise the stored one.
+        // A continue round keeps the stored instruction plus its bounded repair
+        // and can never inherit an unrecorded dispatch.
+        const pending =
+          orchestratorPendingInstruction?.attemptId === input.attemptId
+            ? orchestratorPendingInstruction.text
+            : undefined;
+        return buildKickoffForRow({
+          run,
+          row,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          ref: input.ref,
+          total: input.total,
+          instruction: pending ?? row.instruction ?? row.text,
+          ...(workspace ? { workspace } : {}),
           ...(input.repair ? { repair: input.repair } : {}),
         });
       },
@@ -20451,13 +21787,14 @@ export default function workflowExtension(
         } catch {
           /* display-only */
         }
-        // A child that publishes `idle` has already had its report recorded:
-        // `settleIdle()` runs after `onSettled`. `disposed` is deliberately
-        // NOT enough — it precedes `onError`/`onAborted`/`stop`, which record
-        // `interrupted`/`paused`/`cancelled`, and a failure or abort always
-        // wins over completion. The phase change, its persistence and the
-        // repaint stay outside the display-only catch so a persistence
-        // failure is not swallowed.
+        // A child that publishes `idle` has already been released; a `reported`
+        // child is still owned and must NOT complete the run (the completion
+        // helper refuses anyway, but this keeps the cheap path honest).
+        // `disposed` is deliberately NOT enough — it precedes
+        // `onError`/`onAborted`/`stop`, which record `interrupted`/`paused`/
+        // `cancelled`, and a failure or abort always wins over completion. The
+        // phase change, its persistence and the repaint stay outside the
+        // display-only catch so a persistence failure is not swallowed.
         if (state.phase !== "idle") return;
         if (completeOrchestratorRunIfSettled()) {
           persistState();
@@ -20468,57 +21805,209 @@ export default function workflowExtension(
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
-          const report = buildChildReport({
+          const row = runRow(run, ref);
+          const evidence = attemptEvidenceFor({
+            run,
+            ref,
+            attemptId: settled.attemptId,
+            commands:
+              settled.evidence?.attemptId === settled.attemptId
+                ? settled.evidence.commands
+                : [],
+            commandRetention:
+              settled.evidence?.attemptId === settled.attemptId
+                ? settled.evidence.commandRetention
+                : undefined,
+            mutations:
+              settled.evidence?.attemptId === settled.attemptId
+                ? settled.evidence.mutations
+                : [],
+            mutationRetention:
+              settled.evidence?.attemptId === settled.attemptId
+                ? settled.evidence.mutationRetention
+                : undefined,
+            skipped:
+              settled.evidence?.attemptId === settled.attemptId
+                ? settled.evidence.skipped
+                : [],
+            skippedRetention:
+              settled.evidence?.attemptId === settled.attemptId
+                ? settled.evidence.skippedRetention
+                : undefined,
+          });
+          // Evaluate the stored criteria against THIS attempt's host-observed
+          // evidence. The evaluated states are written by the same transition
+          // that records the report, so the report's canonical revision covers
+          // them (no second bump) and a later checklist change invalidates it.
+          const evaluation = evaluateAcceptanceCriteria({
+            items: row?.acceptance?.items ?? [],
+            evidence,
+            todos: summarizeChildTodos(settled.todos),
             outcome: "settled",
-            summary: settled.summary,
-            todos: settled.todos,
-            policyRefusals: settled.policyRefusals,
           });
-          orchestratorRun = recordReport(run, { rowRef: ref, report });
-          persistState();
-          wakeParentWithReport(ref, report);
+          // Render from the RECORDED identity so the report quotes the row
+          // revision the recording transition produced, not the pre-record one.
+          const render = (identity: {
+            runId: string;
+            rowRef: string;
+            attemptId: string;
+            revision: number;
+            recordedAt: number;
+          }): string =>
+            buildChildReport({
+              outcome: "settled",
+              summary: settled.summary,
+              todos: settled.todos,
+              policyRefusals: settled.policyRefusals,
+              hardConstraints: rowHardConstraints(run, ref),
+              checklist: evaluation.items,
+              evidence: reportEvidenceFrom(evidence),
+              identity,
+            });
+          const childTodos = summarizeChildTodos(settled.todos);
+          const applied = recordReportIfCurrent(run, {
+            rowRef: ref,
+            render,
+            evidence,
+            attemptId: settled.attemptId,
+            todos: {
+              total: childTodos.total,
+              completed: childTodos.completed,
+              cancelled: childTodos.cancelled,
+              open: childTodos.open,
+              cancelledItems: childTodos.cancelledItems,
+              openItems: childTodos.openItems,
+            },
+            acceptance: {
+              items: evaluation.items,
+              evidence: evaluation.evidence,
+            },
+          });
+          orchestratorRun = applied.run;
+          clearPendingBaselineFor(settled.attemptId, applied.recorded);
+          if (applied.recorded) {
+            persistState();
+            wakeParentWithReport(
+              ref,
+              runRow(applied.run, ref)?.lastReport ?? "",
+              "settled",
+            );
+          }
         }
         updateStatusIfBound();
       },
-      onError: async ({ error, todos, policyRefusals }) => {
+      onError: async ({ error, attemptId, todos, policyRefusals, evidence: attempt }) => {
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
-          const report = buildChildReport({
-            outcome: "failed",
-            reason: error,
-            summary: "",
-            todos,
-            policyRefusals,
+          const row = runRow(run, ref);
+          const evidence = attemptEvidenceFor({
+            run,
+            ref,
+            attemptId,
+            commands: attempt?.attemptId === attemptId ? attempt.commands : [],
+            commandRetention:
+              attempt?.attemptId === attemptId ? attempt.commandRetention : undefined,
+            mutations: attempt?.attemptId === attemptId ? attempt.mutations : [],
+            mutationRetention:
+              attempt?.attemptId === attemptId ? attempt.mutationRetention : undefined,
+            skipped: attempt?.attemptId === attemptId ? attempt.skipped : [],
+            skippedRetention:
+              attempt?.attemptId === attemptId ? attempt.skippedRetention : undefined,
           });
-          orchestratorRun = recordFailure(run, {
+          const render = (identity: {
+            runId: string;
+            rowRef: string;
+            attemptId: string;
+            revision: number;
+            recordedAt: number;
+          }): string =>
+            buildChildReport({
+              outcome: "failed",
+              reason: error,
+              summary: "",
+              todos,
+              policyRefusals,
+              hardConstraints: rowHardConstraints(run, ref),
+              checklist: row?.acceptance?.items ?? [],
+              evidence: reportEvidenceFrom(evidence),
+              identity,
+            });
+          const applied = recordFailureIfCurrent(run, {
             rowRef: ref,
-            report,
+            render,
+            evidence,
             reason: error,
+            attemptId,
           });
-          persistState();
-          wakeParentWithReport(ref, report);
+          orchestratorRun = applied.run;
+          clearPendingBaselineFor(attemptId, applied.recorded);
+          if (applied.recorded) {
+            persistState();
+            wakeParentWithReport(
+              ref,
+              runRow(applied.run, ref)?.lastReport ?? "",
+              "failed",
+            );
+          }
         }
         updateStatusIfBound();
       },
-      onAborted: async ({ reason, notify, todos, policyRefusals }) => {
+      onAborted: async ({ reason, attemptId, notify, todos, policyRefusals, evidence: attempt }) => {
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
-          const report = buildChildReport({
-            outcome: "aborted",
-            reason,
-            summary: "",
-            todos,
-            policyRefusals,
+          const row = runRow(run, ref);
+          const evidence = attemptEvidenceFor({
+            run,
+            ref,
+            attemptId,
+            commands: attempt?.attemptId === attemptId ? attempt.commands : [],
+            commandRetention:
+              attempt?.attemptId === attemptId ? attempt.commandRetention : undefined,
+            mutations: attempt?.attemptId === attemptId ? attempt.mutations : [],
+            mutationRetention:
+              attempt?.attemptId === attemptId ? attempt.mutationRetention : undefined,
+            skipped: attempt?.attemptId === attemptId ? attempt.skipped : [],
+            skippedRetention:
+              attempt?.attemptId === attemptId ? attempt.skippedRetention : undefined,
           });
-          orchestratorRun = recordAbort(run, {
+          const render = (identity: {
+            runId: string;
+            rowRef: string;
+            attemptId: string;
+            revision: number;
+            recordedAt: number;
+          }): string =>
+            buildChildReport({
+              outcome: "aborted",
+              reason,
+              summary: "",
+              todos,
+              policyRefusals,
+              hardConstraints: rowHardConstraints(run, ref),
+              checklist: row?.acceptance?.items ?? [],
+              evidence: reportEvidenceFrom(evidence),
+              identity,
+            });
+          const applied = recordAbortIfCurrent(run, {
             rowRef: ref,
-            report,
+            render,
+            evidence,
             reason,
+            attemptId,
           });
-          persistState();
-          if (notify !== false) wakeParentWithReport(ref, report);
+          orchestratorRun = applied.run;
+          clearPendingBaselineFor(attemptId, applied.recorded);
+          if (applied.recorded) {
+            persistState();
+            if (notify !== false)
+              wakeParentWithReport(
+                ref,
+                runRow(applied.run, ref)?.lastReport ?? "",
+                "aborted",
+              );
+          }
         }
         updateStatusIfBound();
       },
@@ -20526,16 +22015,35 @@ export default function workflowExtension(
     return orchestratorChild;
   }
 
-  function wakeParentWithReport(ref: string, report: string): void {
+  function wakeParentWithReport(
+    ref: string,
+    report: string,
+    outcome: "settled" | "failed" | "aborted" = "settled",
+  ): void {
+    // Only a SUCCESSFULLY recorded settle is followed by the warm `reported`
+    // phase. A failure/abort report releases the child, so its wake must not
+    // advertise orchestrator_continue.
+    const repairLines =
+      outcome === "settled"
+        ? [
+            "- In-scope blocker the same session can still repair: call `orchestrator_continue` with this row's `rowRef` and a short bounded repair. It reuses the SAME child/session and task-local TODOs with a NEW attempt id; the stored row instruction is the base, so do not paste it back. Never auto-accept.",
+            "- The child is retained only for a bounded warm window. If it has EXPIRED/been RELEASED (`orchestrator_status` shows no owned child and the row is still open), `orchestrator_continue` refuses with 'child released — use orchestrator_retry (fresh)': `orchestrator_retry` is the explicit FRESH-child path, and a fresh retry releases any retained reported child before creating another.",
+          ]
+        : [
+            "- This report came from a failed or aborted child, which is already released. `orchestrator_continue` is NOT available: use `orchestrator_retry` for an explicit FRESH child when the remaining work is in scope, and correct the cause first.",
+          ];
     const text = [
       `[ORCHESTRATOR CHILD REPORT — row ${ref}]`,
       "",
-      report.slice(0, 12_000),
+      boundReportForDelivery(report),
       "",
-      "Read `Status:` and `Suggested:` first, then branch:",
-      "- External blocker (a policy refusal such as workflow.commitPolicy: never, or an action only the user can take): do not re-dispatch. The child has already been released; if it is still live, call `orchestrator_abort` first. Mark the row done and carry the reason and the child's status into your final report to the user.",
-      "- In-scope blocker (failing checks, missing code, unfinished work the child can still do): retry the same row with `orchestrator_retry` and amended `instructions` that name the concrete blocker and what remains.",
-      "After dispatch, end your turn: the report is steered into your next step, so do not poll `orchestrator_status`. Run the plan's `## Verification` once before the last row is marked done.",
+      "Read `Status:`, `Row acceptance:` and `Suggested:` first, then branch:",
+      "- `Row acceptance: evaluated` (all required row checks satisfied against real current-attempt evidence) is the ONLY state that can complete a row. A child's 100 % task-local TODO list or a prose 'row complete' is NOT row acceptance.",
+      "- `Row acceptance: not evaluated`: review the changed files, the command exit statuses and every skipped check against the plan row before marking anything done. Do not treat the child's summary as proof.",
+      "- External blocker (a policy refusal such as workflow.commitPolicy: never, a skipped check labelled `policy`, or an action only the user can take): do not re-dispatch. Record the deviation and carry it into your final report to the user.",
+      ...repairLines,
+      "- To close the row, use `orchestrator_accept` with the report's run/attempt ids and ROW revision. Acceptance releases a report-ready child first and commits only when no owned child remains. A plain `workflow_todo` write cannot complete a bound run row.",
+      "After dispatch/continue, end your turn: the report is steered into your next step, so do not poll `orchestrator_status`. Run the plan's `## Verification` once before the last row is marked done.",
     ].join("\n");
     try {
       void (pi as any).sendMessage?.(
@@ -20679,12 +22187,7 @@ export default function workflowExtension(
     const existingRun = orchestratorRun;
     if (existingRun) {
       const existingChild = orchestratorChild?.state();
-      const childLive =
-        existingChild !== undefined &&
-        (existingChild.phase === "starting" ||
-          existingChild.phase === "running" ||
-          existingChild.phase === "paused" ||
-          existingChild.phase === "settling");
+      const childLive = orchestratorChildOwned(existingChild?.phase);
       const existingSettled = settledRunRefs();
       if (
         !runAcceptsNewStart(
@@ -20696,7 +22199,7 @@ export default function workflowExtension(
         return {
           ok: false,
           text: childLive
-            ? `Run ${existingRun.runId} has a live Build child (${existingChild?.phase}). Let it settle, then retry or stop the run before recording another plan.`
+            ? `Run ${existingRun.runId} still owns a Build child (${existingChild?.phase}${orchestratorChildReported(existingChild?.phase) ? " — report ready and retained warm" : ""}). Continue/accept it, or release it with retry/stop, before recording another plan.`
             : `Run ${existingRun.runId} is still active (${existingRun.phase}) with rows left to settle. Retry or stop it before recording another plan; orchestrator_start replaces a completed or cancelled run.`,
         };
       }
@@ -20731,6 +22234,8 @@ export default function workflowExtension(
     orchestratorOperator = createOperatorRuntime({
       run: () => orchestratorRun,
       mode: () => workflowMode,
+      maxAttemptsPerRow: () =>
+        orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
       todos: () =>
         todos.snapshot().items.map((item) => {
           const status = itemStatus(item);
@@ -20776,8 +22281,45 @@ export default function workflowExtension(
         };
       },
       pauseChild: async () => (await orchestratorChild?.pause()) === true,
-      resumeChild: async (note) =>
-        (await orchestratorChild?.resume(note)) === true,
+      continueChild: async (input) => {
+        // A reported child continues through the SAME admission as the parent
+        // tool: same-session new round, contract/size validation and the run's
+        // own attempt recording. The operator never counts a round itself.
+        const outcome = await continueOrchestratorRow({
+          ...(input?.repair ? { repair: input.repair } : {}),
+        });
+        return {
+          ok: outcome.ok,
+          text: outcome.text,
+          ...(outcome.ok ? { details: outcome.details } : {}),
+        };
+      },
+      resumeChild: async (note) => {
+        // A warm child may only be resumed under the SAME effective contract it
+        // was created with. A toolset-changing row-contract amendment needs a
+        // fresh, newly filtered child; silently resuming would keep stronger
+        // permissions.
+        const state = orchestratorChild?.state();
+        const run = orchestratorRun;
+        const row =
+          state?.ref && run ? runRow(run, state.ref) : undefined;
+        if (
+          state?.phase === "paused" &&
+          row &&
+          state.contractKey !== childContractKey(row.contract)
+        ) {
+          try {
+            (currentSessionCtx as any)?.ui?.notify?.(
+              `Row ${row.ref}'s contract changed while the child was paused; resume is refused so the child cannot keep stronger permissions. Use /orchestrator retry for a fresh, filtered child.`,
+              "warning",
+            );
+          } catch (_e) {
+            void _e;
+          }
+          return false;
+        }
+        return (await orchestratorChild?.resume(note)) === true;
+      },
       start: (planPath) => startOrchestratorWork(planPath),
       abort: async (reason) => {
         const aborted = await abortOrchestratorRow(reason);

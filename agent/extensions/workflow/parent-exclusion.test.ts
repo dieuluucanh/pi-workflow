@@ -99,3 +99,22 @@ test("exclusion: uncertain shell commands are refused, including git commits", (
   }
   assert.equal(parentMutationRefusal({ ...LIVE, childPhase: "running", toolName: "bash" }).refuse, true);
 });
+
+test("exclusion: a report-ready (reported) warm child still owns the worktree", () => {
+  assert.equal(
+    parentMutationRefusal({ ...LIVE, childPhase: "reported", toolName: "edit" })
+      .refuse,
+    true,
+    "a retained warm child must be released before the parent edits",
+  );
+  assert.equal(
+    parentMutationRefusal({ ...LIVE, childPhase: "reported", toolName: "bash" })
+      .refuse,
+    true,
+  );
+  // Read-only work stays available while the report is warm.
+  assert.deepEqual(
+    parentMutationRefusal({ ...LIVE, childPhase: "reported", toolName: "read" }),
+    { refuse: false },
+  );
+});

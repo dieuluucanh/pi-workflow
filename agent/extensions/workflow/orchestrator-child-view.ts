@@ -148,8 +148,10 @@ export function formatOrchestratorChildStatus(
 }
 
 /**
- * A settled child is `idle` with a task id: the report landed and the session
- * was released, but its final task-local list is still worth showing.
+ * A RELEASED child is `idle` with a task id: the report landed and the session
+ * has been released (accept/retry/grace expiry), but its final task-local list
+ * is still worth showing. A `reported` child is NOT settled here — it is still
+ * owned/warm and the activity surface presents it as `report ready`.
  *
  * Shared by the pinned panel (`childPanelActive`) and the status line so the
  * two surfaces cannot disagree about whether a settle happened.

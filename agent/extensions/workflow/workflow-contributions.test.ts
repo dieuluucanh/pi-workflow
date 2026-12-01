@@ -1024,7 +1024,8 @@ test("child telemetry stays in the footer segment, not a duplicate contribution 
   const child = {
     ref: "2",
     total: 7,
-    phase: "running",
+    // A closed phase union: the projection never takes an arbitrary string.
+    phase: "running" as const,
     model: "open/muse-spark",
     modelRef: { provider: "open", id: "muse-spark", thinking: "high" },
     stats: {
@@ -1356,13 +1357,26 @@ test("desktop: the live child hint is published as the working message and clear
     await b.pi.commands.orchestrator.handler("resume", b.ctx);
     await lifecycleTicks();
 
-    // A settling/settled child releases the surface; the stale line must go.
+    // A settling/settled child is RETAINED warm for a bounded continue window,
+    // so the surface switches to the report-ready hint instead of vanishing.
     b.fake.created[0]?.settle("row one done");
+    await lifecycleTicks();
+    const reportReady = b.made.workingMessages.at(-1);
+    assert.match(String(reportReady), /^Report ready · warm child retained/);
+    assert.match(String(reportReady), /\/orchestrator resume/);
+    assert.match(String(reportReady), /\/orchestrator retry/);
+    assert.ok(
+      b.made.workingVisible.includes(true),
+      "the retained report-ready child still owns the working line",
+    );
+
+    // Releasing the retained child clears the stale line.
+    await b.pi.commands.orchestrator.handler("abort", b.ctx);
     await lifecycleTicks();
     assert.equal(
       b.made.workingMessages.at(-1),
       undefined,
-      "the working message is cleared when the child settles",
+      "the working message is cleared when the retained child is released",
     );
   } finally {
     await b.cleanup();

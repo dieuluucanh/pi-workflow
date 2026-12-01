@@ -12,16 +12,26 @@ import {
 } from "./in-process-child.ts";
 import {
   ORCHESTRATOR_CHILD_ENTRY,
+  ORCHESTRATOR_CHILD_MANDATORY_TOOL,
+  ORCHESTRATOR_CHILD_SUBAGENT_TOOL,
   ORCHESTRATOR_CHILD_VERSION,
   buildOrchestratorChildSystemPrompt,
+  childContractFromContext,
+  effectiveForbiddenTools,
+  emptyOrchestratorChildContract,
+  isNoShellContract,
   type OrchestratorChildContext,
+  type OrchestratorChildContract,
 } from "./orchestrator-child-contract.ts";
 import {
   checkReviewerProviderAuth,
   describeSeedResult,
 } from "./review-providers.ts";
 
-/** Build tools the child must have. Custom parent tools are added by the caller. */
+/**
+ * Build tools the child needs by default. A row contract may remove one of
+ * these (except `workflow_todo`) and thereby narrow the REQUIRED set too.
+ */
 export const ORCHESTRATOR_CHILD_REQUIRED_TOOLS = [
   "read",
   "bash",
@@ -33,26 +43,113 @@ export const ORCHESTRATOR_CHILD_REQUIRED_TOOLS = [
   "workflow_todo",
 ] as const;
 
+/** The effective, contract-aware child tool sets. */
+export interface OrchestratorChildToolSelection {
+  /** The exact allowlist passed to the SDK session. */
+  tools: string[];
+  /** The subset bootstrap must fail on when absent. */
+  requiredTools: string[];
+  /** Effective forbidden names (no-shell normalized). */
+  forbiddenTools: string[];
+  /** True when the row may not execute shell at all. */
+  shellQuarantine: boolean;
+}
+
+export type OrchestratorChildToolResolution =
+  | { ok: true; selection: OrchestratorChildToolSelection }
+  | { ok: false; error: string };
+
+/**
+ * Derive the effective allowlist AND required set from the same validated row
+ * contract.
+ *
+ * The base seed and the parent's extra tools are intersected with the row
+ * restrictions; `questionnaire`/`orchestrator_*` stay unconditionally banned.
+ * A no-shell row removes bash/powershell from both sets and `explore` from the
+ * allowlist (it could launch an unrestricted subagent that uses shell).
+ * `workflow_todo` is mandatory: a contract that excludes it is refused.
+ */
+export function resolveOrchestratorChildToolPolicy(input?: {
+  extraTools?: readonly string[];
+  contract?: OrchestratorChildContract | undefined;
+}): OrchestratorChildToolResolution {
+  const contract = input?.contract ?? emptyOrchestratorChildContract();
+  const forbidden = effectiveForbiddenTools(contract);
+  const forbiddenSet = new Set(forbidden);
+  if (forbiddenSet.has(ORCHESTRATOR_CHILD_MANDATORY_TOOL)) {
+    return {
+      ok: false,
+      error: `the row contract forbids \`${ORCHESTRATOR_CHILD_MANDATORY_TOOL}\`, which every Build child must keep`,
+    };
+  }
+  const noShell = isNoShellContract(contract);
+  const blocked = (name: string): boolean =>
+    name === "questionnaire" ||
+    name.startsWith("orchestrator_") ||
+    forbiddenSet.has(name.toLowerCase()) ||
+    (noShell &&
+      (name === "bash" ||
+        name === "powershell" ||
+        name === ORCHESTRATOR_CHILD_SUBAGENT_TOOL));
+  const tools = [
+    ...new Set([
+      ...ORCHESTRATOR_CHILD_REQUIRED_TOOLS,
+      ORCHESTRATOR_CHILD_SUBAGENT_TOOL,
+      ...(input?.extraTools ?? []),
+    ]),
+  ].filter((name) => !blocked(name));
+  const requiredTools = ORCHESTRATOR_CHILD_REQUIRED_TOOLS.filter(
+    (name) => !forbiddenSet.has(name) && !(noShell && name === "bash"),
+  );
+  if (!requiredTools.includes(ORCHESTRATOR_CHILD_MANDATORY_TOOL)) {
+    return {
+      ok: false,
+      error: `\`${ORCHESTRATOR_CHILD_MANDATORY_TOOL}\` is mandatory and cannot be excluded by the row contract`,
+    };
+  }
+  const missingRequired = requiredTools.filter((name) => !tools.includes(name));
+  if (missingRequired.length > 0) {
+    return {
+      ok: false,
+      error: `effective required tools are not in the effective allowlist: ${missingRequired.join(", ")}`,
+    };
+  }
+  return {
+    ok: true,
+    selection: {
+      tools,
+      requiredTools,
+      forbiddenTools: forbidden,
+      shellQuarantine: noShell,
+    },
+  };
+}
+
+/** Raised when a row contract cannot produce a runnable child toolset. */
+export class OrchestratorChildContractError extends Error {
+  readonly code = "contract_restriction" as const;
+  constructor(message: string) {
+    super(message);
+    this.name = "OrchestratorChildContractError";
+  }
+}
+
 /**
  * The exact in-process child tool allowlist.
  *
  * A child may never orchestrate (`orchestrator_*`) and may never arm the
  * parent's questionnaire/commit authority, no matter which tools the parent
- * session has active. Exported so the boundary is testable without an SDK
- * session and cannot silently drift back to a plain union.
+ * session has active. A row contract can only narrow this list. Exported so
+ * the boundary is testable without an SDK session and cannot silently drift
+ * back to a plain union.
  */
 export function orchestratorChildTools(
   extraTools: readonly string[] = [],
+  contract?: OrchestratorChildContract | undefined,
 ): string[] {
-  return [
-    ...new Set([
-      ...ORCHESTRATOR_CHILD_REQUIRED_TOOLS,
-      "explore",
-      ...extraTools,
-    ]),
-  ].filter(
-    (name) => name !== "questionnaire" && !name.startsWith("orchestrator_"),
-  );
+  const resolved = resolveOrchestratorChildToolPolicy({ extraTools, contract });
+  if (!resolved.ok) throw new OrchestratorChildContractError(resolved.error);
+  return resolved.selection.tools;
 }
 
 export interface CreateOrchestratorChildInput {
@@ -89,7 +186,18 @@ export interface CreateOrchestratorChildResult {
 export async function createOrchestratorBuildChild(
   input: CreateOrchestratorChildInput,
 ): Promise<CreateOrchestratorChildResult> {
-  const tools = orchestratorChildTools(input.extraTools);
+  const contract = childContractFromContext(input.context);
+  const policy = resolveOrchestratorChildToolPolicy({
+    extraTools: input.extraTools,
+    contract,
+  });
+  if (!policy.ok) {
+    return {
+      ok: false,
+      error: `The row contract cannot produce a Build child: ${policy.error}. Nothing was dispatched.`,
+    };
+  }
+  const tools = policy.selection.tools;
 
   const result = await createInProcessChildSession({
     cwd: input.cwd,
@@ -106,7 +214,7 @@ export async function createOrchestratorBuildChild(
       buildOrchestratorChildSystemPrompt(input.context),
     ],
     tools,
-    requiredTools: [...ORCHESTRATOR_CHILD_REQUIRED_TOOLS],
+    requiredTools: [...policy.selection.requiredTools],
     sessionManager: (sdk, sessionId) => {
       const manager = sdk.SessionManager.inMemory(input.cwd, {
         id: sessionId,

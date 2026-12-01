@@ -1,15 +1,19 @@
 /**
  * Workflow Extension — parent orchestration tools.
  *
- * The model sees exactly four tools: start, dispatch, status and retry. There
- * is no acceptance tool and no model-supplied evidence: the parent reads the
- * child's report, marks the row done with `workflow_todo` and dispatches the
- * next row. Verification is an ordinary command whose output is visible.
+ * The model sees seven bounded tools: start, dispatch, continue, status,
+ * retry, abort and accept. `orchestrator_continue` starts a NEW work round on
+ * the retained report-ready child (same session, new attempt, bounded repair)
+ * while `orchestrator_retry` is always a fresh child. Acceptance is a real
+ * gate: `orchestrator_accept` takes the exact run, attempt and ROW revision and
+ * requires the latest recorded report plus evidence-backed row checks (or a
+ * host-authorized override). `workflow_todo` cannot complete a bound run row;
+ * ordinary non-orchestrator TODOs keep their existing behaviour.
  *
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 3 as const;
+export const TOOLS_SCHEMA_VERSION = 4 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -19,9 +23,11 @@ export const MAX_STEPS = 200;
 export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_start",
   "orchestrator_dispatch",
+  "orchestrator_continue",
   "orchestrator_status",
   "orchestrator_retry",
   "orchestrator_abort",
+  "orchestrator_accept",
 ] as const;
 
 export type OrchestratorToolName = (typeof ORCHESTRATOR_TOOL_NAMES)[number];
@@ -42,7 +48,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_start",
     description:
-      "Bind the approved plan or the agreed steps as mutable TODO rows, then wait for the parent to dispatch row by row. Pass one step per plan row in `steps` — a string, or {text, workspace} when the row targets a declared non-primary root. The model reads the plan; the extension does not compile it. Call only after the user agrees.",
+      "Bind the approved plan or the agreed steps as mutable TODO rows, then wait for the parent to dispatch row by row. Pass one step per plan row in `steps` — a string, or {text, workspace, hardConstraints, forbiddenTools, shellQuarantine, acceptance} when the row targets a declared non-primary root, carries machine-enforced restrictions (shellQuarantine/no bash removes shell from the child's tools and execution gate), or carries the row's acceptance criteria. Ordinary rows should pass `acceptance` criteria with a machine-checkable `check` ({kind:'command',match,exitCode?}, {kind:'path',path}, {kind:'coverage'}) so orchestrator_accept can prove the row from current-attempt evidence; a string-only criterion is reported NOT EVALUATED. The model reads the plan; the extension does not compile it. Call only after the user agrees.",
     parameters: {
       type: "object",
       properties: {
@@ -66,6 +72,50 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                     description:
                       "Declared workspace id for this row; omit for the primary root.",
                   },
+                  hardConstraints: {
+                    type: "array",
+                    items: { type: "string" },
+                    maxItems: 20,
+                    description:
+                      "Row-scoped rules rendered first in the child's kickoff. Advisory prose; it never widens host policy.",
+                  },
+                  forbiddenTools: {
+                    type: "array",
+                    items: { type: "string" },
+                    maxItems: 20,
+                    description:
+                      "Row-scoped tool names removed from the child's allowlist and enforced at its execution gate. `workflow_todo` cannot be forbidden.",
+                  },
+                  shellQuarantine: {
+                    type: "boolean",
+                    description:
+                      "True when this row may not execute shell at all: bash/powershell are removed from the child's allowlist and required set, and explore is removed too.",
+                  },
+                  acceptance: {
+                    type: "array",
+                    maxItems: 50,
+                    items: {
+                      oneOf: [
+                        { type: "string" },
+                        {
+                          type: "object",
+                          properties: {
+                            id: { type: "string" },
+                            text: { type: "string" },
+                            check: {
+                              type: "object",
+                              description:
+                                "Machine-checkable proof derived from host-observed evidence. Without it the item stays NOT EVALUATED.",
+                            },
+                          },
+                          required: ["text"],
+                          additionalProperties: false,
+                        },
+                      ],
+                    },
+                    description:
+                      "Row acceptance criteria. A criterion with a `check` is evaluated from this attempt's real changed paths/command exits/coverage; a string-only criterion cannot pass the normal gate.",
+                  },
                 },
                 required: ["text"],
                 additionalProperties: false,
@@ -73,7 +123,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
             ],
           },
           description:
-            "One step per plan row. A step names `workspace` only when it targets a non-primary root.",
+            "One step per plan row. A step names `workspace` only when it targets a non-primary root, and may carry the row contract fields (hardConstraints, forbiddenTools, shellQuarantine) that restrict only this row.",
         },
         workspaces: {
           type: "array",
@@ -106,7 +156,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_dispatch",
     description:
-      "Dispatch one run row to an in-process Build child with a comprehensive instruction derived from the plan. Omit rowRef to take the first pending row. The child owns its TODO list and verification; its report wakes the parent. Do not auto-accept anything.",
+      "Dispatch one run row to an in-process Build child with a comprehensive instruction derived from the plan. Omit rowRef to take the first pending row. The child owns its TODO list and verification; its report wakes the parent. Do not auto-accept anything. Each started round counts against the row's shared work-round cap (workflow.orchestrator.maxAttemptsPerRow, default 5, including the initial dispatch); at the cap it refuses with code attempt_cap, pauses the run and names the row — never work around that with another route.",
     parameters: {
       type: "object",
       properties: {
@@ -117,7 +167,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         instructions: {
           type: "string",
           description:
-            "The parent's complete instruction for this row: the plan step, its verification, and any correction from a previous attempt.",
+            "The parent's complete instruction for this row: the plan step, its verification, and any correction from a previous attempt. Length is never refused by a fixed threshold: an instruction above workflow.orchestrator.maxInstructionChars (default 8000) only WARNS, and the assembled kickoff (maximum 12000 characters) is the single authoritative size gate.",
         },
         cwd: {
           type: "string",
@@ -131,16 +181,69 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
     bounded: true,
   },
   {
+    name: "orchestrator_continue",
+    description:
+      "Continue the SAME retained Build child after its recorded report with a new work round (same session and task-local TODOs, new attempt id). Pass a short bounded repair naming what remains in scope; the stored row instruction is reused as the base, so do not paste it back. Only available while the child is report-ready and retained (its warm window has not expired) and its contract has not changed; after expiry or a contract change use orchestrator_retry (fresh). It never accepts a row and never starts a fresh child. The round is charged to the SAME per-row budget as dispatch/retry; at the cap it refuses with code attempt_cap and the retained child keeps its original retention window.",
+    parameters: {
+      type: "object",
+      properties: {
+        rowRef: {
+          type: "string",
+          description:
+            "Row ref (1..N) of the retained report-ready child. Omit to continue the current row.",
+        },
+        repair: {
+          type: "string",
+          maxLength: 4_000,
+          description:
+            "Bounded repair instructions for the new round: the concrete blocker and what remains. At most 4000 characters; the assembled kickoff is the authoritative size gate.",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
     name: "orchestrator_status",
     description:
-      "Read the current run: phase, rows, TODO completion, the active child phase and the last child report. Read-only.",
-    parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+      "Read the current run read-only: phase, rows, per-row work-round count/cap, last attempt kind, last report classification, run/attempt identity and row revision, instruction/kickoff delivery sizes, remaining acceptance items, elapsed time, retained-child expiry and the next allowed action. With no arguments it is bounded and readable. Pass `rowRef` (and optionally `attemptId`/`page`/`pageSize`) to retrieve the actual retained attempt evidence: checklist, baseline/delta coverage, changed paths, commands with structural statuses, mutations, skipped-check reasons and explicit retention/omission counts. An unknown row/attempt or an out-of-range page is refused; the selector never falls back to a different row. This request mutates nothing.",
+    parameters: {
+      type: "object",
+      properties: {
+        rowRef: {
+          type: "string",
+          description:
+            "Row ref (1..N) whose retained evidence to retrieve. Required for any detail request; an unknown ref is refused.",
+        },
+        attemptId: {
+          type: "string",
+          description:
+            "Exact attempt id to inspect (from the status/row history). Omit to select the latest recorded attempt explicitly. An unknown id is refused.",
+        },
+        page: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "1-based evidence page for the selected row/attempt (default 1). A page past the recorded evidence is refused instead of selecting different data.",
+        },
+        pageSize: {
+          type: "integer",
+          minimum: 1,
+          maximum: 50,
+          description:
+            "Items per category per page (default 20, maximum 50). Every category prints its own showing-X-of-N and page count.",
+        },
+      },
+      required: [],
+      additionalProperties: false,
+    },
     bounded: true,
   },
   {
     name: "orchestrator_retry",
     description:
-      "Re-dispatch the current or named row and start a fresh in-process Build child for it. Pass `instructions` to amend the stored instruction when the previous attempt left in-scope work unfinished; the amended instruction is stored for later retries. This is recovery, not acceptance: a compliant row is still completed through workflow_todo.",
+      "Re-dispatch the current or named row and start a FRESH in-process Build child for it (a retained report-ready child is released first). Use orchestrator_continue instead when the child is still warm and only a bounded repair is needed. Pass `instructions` to amend the stored instruction when the previous attempt left in-scope work unfinished; the amended instruction is stored for later retries. This is recovery, not acceptance: a compliant row is still closed through orchestrator_accept with the new report's identity and row revision. A fresh round is one more charge against the row's shared cap; at the cap it refuses with code attempt_cap instead of retrying.",
     parameters: {
       type: "object",
       properties: {
@@ -151,7 +254,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         instructions: {
           type: "string",
           description:
-            "Amended instruction for this attempt: name the concrete blocker and what remains. Omit to reuse the stored instruction.",
+            "Amended instruction for this attempt: name the concrete blocker and what remains. Omit to reuse the stored instruction. As with dispatch, a long amendment only warns against workflow.orchestrator.maxInstructionChars (default 8000) and is delivered unchanged while the assembled kickoff fits 12000 characters.",
         },
       },
       required: [],
@@ -173,6 +276,54 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         },
       },
       required: ["reason"],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_accept",
+    description:
+      "Close one run row through the acceptance gate. Requires the exact current run id, the latest attempt id and the ROW revision (not the TODO-list revision) from orchestrator_status, plus an evidence summary. The tool refuses a stale/duplicate acceptance, a missing or stale report, a child whose report is still in flight, and any row whose required checks are not verified by the latest attempt's real evidence. `overrideReason` only works when the host records a genuine user authorization scoped to this run/row/attempt/revision; a model-supplied reason or authorized:true is never authorization. Use expectedAttemptId:null only for an identity-less migrated legacy row and still provide the authorized override. Refuses while the child is starting/running/paused/settling. Never marks an unaccepted row done.",
+    parameters: {
+      type: "object",
+      properties: {
+        rowRef: {
+          type: "string",
+          description: "Row ref (1..N) to accept.",
+        },
+        expectedRunId: {
+          type: "string",
+          description: "The current run id from orchestrator_status.",
+        },
+        expectedAttemptId: {
+          type: ["string", "null"],
+          description:
+            "The latest attempt id for the row; null ONLY for an identity-less migrated legacy row with an authorized override.",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "The row revision (OrchestratorRunRow.revision) from orchestrator_status. This is NOT the workflow_todo list revision; a stale value is refused.",
+        },
+        evidenceSummary: {
+          type: "string",
+          description:
+            "What you actually reviewed for this row. It is recorded for audit, but the gate uses the host-observed attempt evidence, not this string.",
+        },
+        overrideReason: {
+          type: "string",
+          description:
+            "Optional reason for an override. It takes effect only with a genuine host-recorded user authorization; without one the acceptance is refused.",
+        },
+      },
+      required: [
+        "rowRef",
+        "expectedRunId",
+        "expectedAttemptId",
+        "expectedRevision",
+        "evidenceSummary",
+      ],
       additionalProperties: false,
     },
     bounded: true,

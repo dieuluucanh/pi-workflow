@@ -100,7 +100,7 @@ function harness(overrides: Partial<OperatorRuntimePorts> = {}) {
 }
 
 test("the operator schema version tracks the schema-driven grammar", () => {
-  assert.equal(OPERATOR_SCHEMA_VERSION, 5);
+  assert.equal(OPERATOR_SCHEMA_VERSION, 6);
 });
 
 test("parse: bare is mode entry, extras and unknown verbs are errors", () => {
@@ -140,7 +140,7 @@ test("bare invocation and help return the verb table without effects", async () 
   assert.match(help.text, /`cancel` was removed: use `stop`/);
 });
 
-test("status reports the run record, TODO completion and the next row", async () => {
+test("status reports the run record, per-row rounds and the unreviewed report", async () => {
   const { operator } = harness();
   const result = await operator.run("status");
   assert.equal(result.ok, true);
@@ -150,8 +150,49 @@ test("status reports the run record, TODO completion and the next row", async ()
   assert.match(result.text, /W=C:\/repo\/main \(primary\)/);
   assert.match(result.text, /report \(row 2\):/);
   assert.match(result.text, /Blocked on a missing token\./);
-  assert.match(result.text, /next row: 2/);
+  assert.match(result.text, /rounds: 1\/5 used; fresh 1/);
+  assert.match(result.text, /next action: review row 2's recorded report/);
+  // A recorded, unreviewed report is never replaced by "next row" copy.
+  assert.doesNotMatch(result.text, /next row: 2/);
   assert.doesNotMatch(result.text, /accepted/i);
+});
+
+test("status does not dispatch a next row over a report when currentRef is stale", async () => {
+  const created = createOrchestratorRun({
+    title: "Stale currentRef",
+    steps: ["First row", "Second row"],
+    now: 1,
+  });
+  const first = recordDispatch(created, {
+    rowRef: "1",
+    instruction: "Do row one.",
+    now: 2,
+  });
+  const second = recordDispatch(first, {
+    rowRef: "2",
+    instruction: "Do row two.",
+    now: 3,
+  });
+  const reported = recordReport(second, {
+    rowRef: "2",
+    report: "Row two needs review.",
+    now: 4,
+  });
+  // currentRef still names row 1, but row 2 owns the unreviewed report.
+  const stale = { ...reported, currentRef: "1" };
+  const { operator } = harness({
+    run: () => stale,
+    child: () => undefined,
+    todos: () => [
+      { ref: "1", text: "First row", completed: false },
+      { ref: "2", text: "Second row", completed: false },
+    ],
+  });
+  const result = await operator.run("status");
+  assert.equal(result.ok, true);
+  assert.match(result.text, /unreviewed report: row 2/);
+  assert.match(result.text, /next action: review row 2's recorded report/);
+  assert.doesNotMatch(result.text, /next row: 1/);
 });
 
 test("status without a run still succeeds and explains how to bind one", async () => {
@@ -309,14 +350,51 @@ test("resume without a warm child re-dispatches the current row", async () => {
   assert.match(result.text, /Fresh child started for row 2/);
 });
 
-test("a settled child is not resumable; resume starts a fresh child", async () => {
+test("a settling child is not resumed and never starts a fresh child", async () => {
   const { operator, calls } = harness({
     child: () => ({ phase: "settling", todos: [] }),
   });
   const result = await operator.run("resume");
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, [], "settling is neither resumable nor a fresh-retry trigger");
+  assert.match(result.text, /report is still being recorded/);
+});
+
+test("a released child falls back to the explicit fresh child path", async () => {
+  const { operator, calls } = harness({ child: () => undefined });
+  const result = await operator.run("resume");
   assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["retry:2"], "settling is not a warm paused child");
-  assert.match(result.text, /Fresh child started for row 2/);
+  assert.deepEqual(calls, ["retry:2"]);
+  assert.match(result.text, /Fresh child started for row 2 \(no warm child was retained\)/);
+});
+
+test("resume on a reported child goes through the SAME continuation admission", async () => {
+  const { operator, calls } = harness({
+    child: () => ({ phase: "reported", todos: [] }),
+    continueChild: async () => {
+      calls.push("continueChild");
+      return { ok: true, text: "continued on the warm session" };
+    },
+  });
+  const result = await operator.run("resume");
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, ["continueChild", "phase:running"]);
+  assert.match(result.text, /Continuation admitted on the warm child/);
+  assert.match(result.text, /continued on the warm session/);
+});
+
+test("resume on a reported child never invents a second round when admission refuses", async () => {
+  const { operator, calls } = harness({
+    child: () => ({ phase: "reported", todos: [] }),
+    continueChild: async () => {
+      calls.push("continueChild");
+      return { ok: false, text: "child released — use orchestrator_retry (fresh)" };
+    },
+  });
+  const result = await operator.run("resume");
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, ["continueChild"], "no independent retry/phase change");
+  assert.match(result.text, /child released/);
 });
 
 test("abort delegates to the abort port and pauses only when it aborted", async () => {

@@ -18,9 +18,11 @@ current flow is:
    one in-process Build child per row with a complete instruction. The child
    owns its local TODO list, runs the step's verification/gates, fixes in-scope
    failures, and reports success or an out-of-scope blocker.
-6. The parent trusts a successful report, marks the row done, and dispatches the
-   next row. On a blocker it inspects the root cause, amends the instruction and
-   re-dispatches. The parent does not fix code itself and does not re-run the
+6. The parent trusts a successful report, closes the row only through
+   `orchestrator_accept` (or repairs the retained warm child with
+   `orchestrator_continue`), and dispatches the next row. On a blocker it
+   inspects the root cause, adds a bounded repair or a fresh retry, and keeps
+   the row open. The parent does not fix code itself and does not re-run the
    child's checks.
 
 Removed: `plan_validate`, `/plan lint`, `/workflow lint`, the freeze gate, the
@@ -43,7 +45,7 @@ is a prompt convention, not a mechanical cage.
 - **Write permission** — a user-controlled `allow`/`ask`/`never` permission for file writes in **Default** mode, the mode that is otherwise ungated. `/write-policy` sets it; see [Write permission](#write-permission) below.
 - **Shell guard** — finite native deadlines for every shell surface (120 s default, 900 s ceiling), a pre-launch refusal for provably empty interpreter-stdin heredocs, and a request-scoped recovery budget: one changed approach, then stop. Covers main `bash`/`powershell`, explorer subprocesses and the isolated reviewer's `review_bash`; never times out human dialogs. See [Shell guard](#shell-guard).
 - **Model profiles** — named combinations of role models (`profiles.ts`, `~/.pi/agent/profiles.json` v1). Create a profile per provider or per budget, switch with `/profile` — activation is session-scoped, so two concurrent sessions can run different profiles. With no profile active the roles.json flow applies unchanged. See [Model Profiles](#model-profiles).
-- **Orchestrator (experimental)** — opt-in model-driven dispatcher: the parent reads the plan, seeds mutable TODO rows, dispatches one in-process Build child per row with a complete instruction, trusts a successful child report, and re-instructions on a blocker. No frozen snapshot, no diff gate, no parent-side checks. The parent has Build permissions; delegation is a prompt convention. See [Orchestrator](#orchestrator-experimental) below.
+- **Orchestrator (experimental)** — opt-in model-driven dispatcher: the parent reads the plan, seeds mutable TODO rows, dispatches one in-process Build child per row with a complete instruction, and then closes that row only through the explicit acceptance gate (a recorded report plus host-observed evidence), repairs the retained warm child while it is in scope, or starts a fresh child otherwise. No frozen snapshot, no diff gate, no plan-format check preview. The parent has Build permissions; delegation is a prompt convention. See [Orchestrator](#orchestrator-experimental) below.
 - **Prompt refinement (`/prompt`)** — rewrite a drafted request in an isolated child session and hand the candidate back to the *composer* — never send it, never run it. `/prompt <draft>` is the Terminal entry; a Desktop host arms the same runtime through the typed `composer-transform-v1` capability (a one-shot composer control, not slash concatenation). `/prompt-model` gives it an independent model, Default-mode inheritance is the fallback, and the main session model, roles and profiles are never touched. Refinement is bounded (inspect → ask → compose → submit), policy-safe, cancellable and recoverable. See [Prompt refinement](#prompt-refinement) below.
 
 ## Install
@@ -101,9 +103,9 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/orchestrator status` | Report the bound run, row progress, the live child and the next row |
 | `/orchestrator inspect [rowRef]` | Show one run row: root, instruction, last report and child detail |
 | `/orchestrator pause` | Pause the in-process Build child (warm session kept) |
-| `/orchestrator resume` | Resume a paused in-process Build child on the warm session, or start a fresh one through the retry path; never revives a completed or cancelled run |
+| `/orchestrator resume` | Continue the warm child: a **paused** invocation resumes in the same round; a **report-ready** (`reported`) child starts a new work round on the SAME session through the same admission as `orchestrator_continue`; with no retained child it explicitly falls back to a **fresh** child through the capped retry admission. Never revives a completed or cancelled run |
 | `/orchestrator abort` | Abort the in-process Build child and leave the row retryable |
-| `/orchestrator retry [rowRef]` | Dispatch the named row again (or the current/next row) with its stored instruction; a completed or cancelled run is not revivable (use `/orchestrator start`) |
+| `/orchestrator retry [rowRef]` | Start an explicitly **fresh** child for the named row (or the current/next row) with its stored instruction; a retained report-ready child is released first. A completed or cancelled run is not revivable (use `/orchestrator start`) |
 | `/orchestrator stop` | Stop the run: dispose the child and cancel the run record. The escape when the rows can no longer settle |
 | `/orchestrator say <text>` | Deliver a message to the running or paused child |
 | `/orchestrator view [child\|parent\|auto]` | Show or set which session the pinned panel and footer follow |
@@ -128,12 +130,14 @@ short Plan → Review → Build work keeps its current behavior.
   nothing runs until the user approves a plan (or explicitly agrees the
   standalone steps) and picks an execution destination.
 - **Ownership is execution-phase based, not record based.** A run owns the
-  interactive turn only while a child is `starting|running|paused|settling`, or
-  while the run phase is `running` between rows. A record in `idle`,
-  `interrupted`, `paused`, `completed` or `cancelled` never blocks a prompt — in
+  interactive turn only while a child is `starting|running|paused|settling|
+  reported` (a report-ready child is retained warm), or while the run phase is
+  `running` between rows. A record in `idle`, `interrupted`, `paused`,
+  `completed` or `cancelled` with no owned child never blocks a prompt — in
   Orchestrator or any other mode — so the parent can answer between children.
-  While a child is live, prose still reaches it (steering) and a paused child
-  queues the note.
+  While a child is live, prose still reaches it (steering), a paused child
+  queues the note, and a report-ready child refuses prose until the explicit
+  continue/retry/accept decision.
 - **A settled run completes itself.** When every run row is `completed` or
   `cancelled` and no child is live, the run phase moves to `completed` — from a
   TODO write, a child settle, or a session restore. A recorded failure or abort
@@ -170,30 +174,45 @@ short Plan → Review → Build work keeps its current behavior.
   TODO list before the first edit, and never orchestrates or edits the parent
   run. A managed child is exempt from the parent/child worktree exclusion.
 - **The parent has full Build permissions; the child owns the worktree while
-  live.** The parent may read, inspect and use its TODO list, but edit/write and
-  mutating shell are refused while the child is `starting|running|settling`.
-  A settle releases the child immediately.
+  live or report-ready.** The parent may read, inspect and use its TODO list,
+  but edit/write and mutating shell are refused while the child is
+  `starting|running|settling|reported`. A recorded report retains the child for
+  a bounded warm window; acceptance or a fresh retry releases it first.
 - **One panel list authority.** The session `TodoStore` is the list the pinned
   panel renders and the list `workflow_todo` mutates; a child has its own.
-- **The parent trusts the report.** A settle produces a report and releases
-  the child. The report is steered into the parent's next step (never a
+- **The parent trusts the report.** A settle produces a report and retains the
+  child warmly (`reported`). The report is steered into the parent's next step (never a
   follow-up queued behind a polling turn) and carries a deterministic
   `Status:`/`Todos:`/`Suggested:` block built from the child's final task-local
-  list and any policy refusal. The parent reads it, marks the row done with
-  `workflow_todo`, and dispatches the next row. It does not re-run the child's
-  checks and does not fix code itself.
+  list and any policy refusal. The parent reads it, and closes the row only
+  through the explicit `orchestrator_accept` gate (or repairs the retained warm
+  child with `orchestrator_continue`) before dispatching the next row. It does
+  not re-run the child's checks and does not fix code itself.
 - **Blocker routing is explicit.** An external blocker — a policy refusal such
   as `workflow.commitPolicy: never`, or an action only the user may take — is
-  never re-dispatched: the child is already released, the row is marked done,
-  and the reason plus the child's status go into the parent's final report. An
-  in-scope blocker — failing checks, missing code, unfinished work — is retried
-  on the same row with `orchestrator_retry` and amended `instructions`.
+  never re-dispatched: release any retained child, and carry the reason plus
+  the child's status into the parent's final report. An in-scope blocker —
+  failing checks, missing code, unfinished work — is repaired with
+  **`orchestrator_continue`** (or `/orchestrator resume`) while the child is
+  report-ready/warm: the SAME session and task-local TODOs get a NEW attempt id
+  and the stored row instruction plus a short bounded repair. Once the warm
+  window expires (or on abort/contract change) the only route is an explicit
+  **fresh** `orchestrator_retry`, which releases any retained reported child
+  before creating another. Neither repair path ever auto-accepts the row.
+- **A recorded report does not release the child immediately.** After a
+  successful report the child enters `reported` and is retained for
+  `continueGraceMs` (default 15 minutes). That is a real, owned state: run
+  completion/acceptance and parent worktree mutations are refused while it is
+  held, and acceptance releases it first. Expiry releases the child once and
+  preserves the recorded report; a later continue refuses with “child released —
+  use orchestrator_retry (fresh)”. An expiry never accepts a row.
 - **The parent can stop a live child.** `orchestrator_abort` releases a child
   that is `starting|running|paused`; the row stays retryable, an existing report
-  is preserved, and a settled child reports "nothing to abort" instead of an
-  error. Dispatch is a short admission: it returns as soon as the child accepts
-  the kickoff, so the parent must end its turn rather than poll
-  `orchestrator_status`.
+  is preserved, and a released/settled child reports "nothing to abort" instead
+  of an error. Aborting a report-ready child releases it through the same
+  fenced path without rewriting the recorded report. Dispatch and continue are
+  short admissions: they return as soon as the child accepts the prompt, so the
+  parent must end its turn rather than poll `orchestrator_status`.
 - **Reload is a lost child.** `restoreOrchestratorRun` restores the record; a
   `running` phase becomes `interrupted` and the footer says so. Old journals,
   frozen snapshots and run directories are never read or migrated.
@@ -213,6 +232,30 @@ short Plan → Review → Build work keeps its current behavior.
   that could not be placed — the revision argument happens in Plan, before
   approval, through the Planner↔Reviewer loop (see [Review Mode](#review-mode)).
   **The approved plan wins on any conflict** with an appendix line.
+
+### Execution limits and per-row contract
+
+`workflow.orchestrator` lives in the global `~/.pi/agent/settings.json` or the
+project `<cwd>/.pi/settings.json`; project values win field by field over global,
+and an invalid value is ignored with a diagnostic.
+
+| Key | Default | Accepted | Meaning |
+| --- | --- | --- | --- |
+| `maxAttemptsPerRow` | 5 | 1–100 | TOTAL started work rounds per row, including the initial dispatch; fresh retry and continue share it. At the cap the route refuses with `attempt_cap` and the run pauses for a user decision. |
+| `continueGraceMs` | 900000 | 1–900000 | Warm retention window for a `reported` child before `orchestrator_continue` must go fresh. |
+| `maxInstructionChars` | 8000 | 1–1000000 | **Advisory warning only**: it adds diagnostic text to the tool result and never refuses, slices or clamps delivery. |
+| `childTimeoutMs` | 2700000 | 1–3600000 | One Build child turn. |
+| `gitTimeoutMs` | 60000 | 1–3600000 | One `git` invocation in the workspace resolver. |
+
+The only prompt-size gate is kickoff assembly: 12,000 characters counting the
+row, parent instructions, workspace, protocol and repair framing (repair text
+is capped at 4,000 and refused, never sliced). Overflow returns
+`code: "instruction_too_long"` before anything is dispatched; there is no
+`instructionFile` parameter. `hardConstraints`, `forbiddenTools` and
+`shellQuarantine` are **per-row** `orchestrator_start` step fields, not global
+settings: they narrow that row's child toolset and execution gate only, and
+`workflow_todo` can never be excluded. See
+[`docs/orchestrator-operations.md`](../../../docs/orchestrator-operations.md#execution-limits-configuration).
 
 ### Host contract
 
@@ -360,24 +403,28 @@ verdicts.
 - **Wired in the entrypoint:** the four-mode ring, a fresh authoritative
   mission injection, `orchestrator_start` (plan path or explicit steps), the
   mutable TODO row list and its persistence, the model-driven dispatch
-  lifecycle (short admission → child runs → settle report → release → next
-  row), the five parent tools (`orchestrator_start|dispatch|status|retry|abort`),
+  lifecycle (short admission → child runs → settle report → **retained
+  report-ready child** → continue or release → next row), the seven parent
+  tools (`orchestrator_start|dispatch|continue|status|retry|abort|accept`),
   the child lifecycle controller, the transcript entries, the operator commands
   (`/orchestrator start|status|inspect|pause|resume|abort|retry|stop|say|view|
   help`), and the neutral execution chooser.
 - **Child composition:** one in-process SDK session per row with
   `noExtensions: true` + this extension as the only additional path, an explicit
   Workflow-managed Build allowlist (`questionnaire` and `orchestrator_*` are
-  excluded), the parent UI bridge for permission dialogs, and a registered
+  excluded, and the row contract can only remove further tools — `workflow_todo`
+  always stays), the parent UI bridge for permission dialogs, and a registered
   teardown that runs after `AgentSession.dispose()` (which never emits
   `session_shutdown`).
-- **Settle report and release:** `onSettled` prepends a deterministic
-  `Status:`/`Todos:`/`Cancelled:`/`Open:`/`Policy refusals:`/`Suggested:` block
-  to the child's summary, stores it on the row, releases the child session and
+- **Settle report and warm retention:** `onSettled` prepends a deterministic
+  `Status:`/`Todos:`/`Cancelled:`/`Open:`/`Policy refusals:`/`Row
+  acceptance:`/`Suggested:` block to the child's summary, stores it on the row,
+  enters `reported` (the child is retained warm for `continueGraceMs`) and
   steers the report into the parent's next step. `onError` and `onAborted` use
   the same builder and record `interrupted`/`paused` with a reason; neither
-  overwrites an existing settle report. There is no automatic accept: the
-  parent marks rows done through `workflow_todo`.
+  overwrites an existing settle report. There is no automatic accept: the parent
+  closes a row through `orchestrator_accept` with the row revision and
+  host-observed evidence, and `workflow_todo` cannot complete a bound run row.
 - **NOT RUN:** real provider/model turns, real terminal/Desktop rendering of the
   child transcript entries, and `/reload` in a live TUI. See
   [`../../../docs/orchestrator-live-acceptance.md`](../../../docs/orchestrator-live-acceptance.md)

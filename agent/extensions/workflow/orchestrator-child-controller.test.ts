@@ -23,6 +23,7 @@ import {
   type OrchestratorChildOp,
   type OrchestratorChildState,
 } from "./orchestrator-child-controller.ts";
+import { OrchestratorKickoffOverflowError } from "./orchestrator-child-contract.ts";
 import type { InProcessChildSession } from "./in-process-child.ts";
 import type { ChildModelRef } from "./child-stats.ts";
 
@@ -137,11 +138,14 @@ function makeController(over: {
   desiredModel?: () => { provider: string; id: string; thinking?: string } | undefined;
   onSettled?: (input: ChildSettledInput) => void | Promise<void>;
   settleReportTimeoutMs?: number;
+  continueGraceMs?: number;
+  buildPrompt?: (input: { attemptId: string; repair?: string }) => string;
 } = {}) {
   const states: OrchestratorChildState[] = [];
   const ops: Array<{ kind: string; text: string }> = [];
   const settled: unknown[] = [];
   const errors: string[] = [];
+  const aborted: unknown[] = [];
   let creates = 0;
   const controller = createOrchestratorChildController({
     create: async () => {
@@ -151,7 +155,7 @@ function makeController(over: {
         return { ok: true, child: fake.child, modelLabel: "fake/model" };
       })();
     },
-    buildPrompt: () => "kickoff",
+    buildPrompt: over.buildPrompt ?? (() => "kickoff"),
     onState: (state: OrchestratorChildState) => states.push(state),
     onOps: (list: OrchestratorChildOp[]) =>
       ops.push(...list.map((op) => ({ kind: op.kind, text: op.text }))),
@@ -162,10 +166,16 @@ function makeController(over: {
     onError: ({ error }: { error: string }) => {
       errors.push(error);
     },
+    onAborted: (input: unknown) => {
+      aborted.push(input);
+    },
     ...(over.desiredModel ? { desiredModel: over.desiredModel } : {}),
     ...(over.settleReportTimeoutMs === undefined
       ? {}
       : { settleReportTimeoutMs: over.settleReportTimeoutMs }),
+    ...(over.continueGraceMs === undefined
+      ? {}
+      : { continueGraceMs: over.continueGraceMs }),
     now: () => 1_000,
   } as never);
   return {
@@ -174,6 +184,7 @@ function makeController(over: {
     ops,
     settled,
     errors,
+    aborted,
     creates: () => creates,
   };
 }
@@ -412,10 +423,15 @@ test("controller: settle publishes the child's stats", async () => {
   assert.equal(settled.length, 1, "settle still runs");
   assert.equal(
     controller.state().phase,
-    "idle",
-    "a settled child is released, not left in settling",
+    "reported",
+    "a recorded report retains the child warmly instead of releasing it",
   );
-  assert.equal(fake.calls.disposes, 1, "the settled session is disposed");
+  assert.equal(controller.ownsChild(), true, "reported is an owned phase");
+  assert.equal(fake.calls.disposes, 0, "the retained session is not disposed");
+  const release = await controller.releaseForAcceptance("a1");
+  assert.deepEqual(release, { ok: true, released: true });
+  assert.equal(fake.calls.disposes, 1, "release disposes the retained session");
+  assert.equal(controller.state().phase, "idle");
 });
 
 test("controller: the settle event carries the final todos and policy refusals", async () => {
@@ -595,7 +611,7 @@ function makeDeferredChild(holdAbort = false): DeferredChild {
   return child;
 }
 
-function makeDeferredHarness(options: { timeoutMs?: number; createDeferred?: boolean; holdAbort?: boolean } = {}) {
+function makeDeferredHarness(options: { timeoutMs?: number; createDeferred?: boolean; holdAbort?: boolean; continueGraceMs?: number } = {}) {
   const child = makeDeferredChild(options.holdAbort === true);
   const states: OrchestratorChildState[] = [];
   const errors: string[] = [];
@@ -623,6 +639,9 @@ function makeDeferredHarness(options: { timeoutMs?: number; createDeferred?: boo
       settled += 1;
     },
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.continueGraceMs === undefined
+      ? {}
+      : { continueGraceMs: options.continueGraceMs }),
   });
   return {
     controller,
@@ -912,4 +931,1121 @@ test("controller: a refused thinking switch keeps the child and warns with both 
     ),
     `the refusal notice must name the kept and requested labels (saw ${JSON.stringify(ops)})`,
   );
+});
+
+function overflowError(): OrchestratorKickoffOverflowError {
+  return new OrchestratorKickoffOverflowError({
+    reason: "kickoff",
+    actual: 12_001,
+    allowed: 12_000,
+    sections: [{ name: "row", chars: 12_001 }],
+    message:
+      "Assembled kickoff is 12001 characters; maximum is 12000. Section sizes: row 12001. Shorten instructions/repair or split future work; nothing was dispatched.",
+  });
+}
+
+test("controller: a kickoff overflow is refused before adoption or prompt", async () => {
+  const fake = makeChild();
+  const { controller } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+    buildPrompt: () => {
+      throw overflowError();
+    },
+  });
+  assert.equal((await controller.prepare(BASE)).ok, true);
+  const started = await controller.start(BASE);
+  assert.equal(started.ok, false);
+  assert.equal(started.code, "instruction_too_long");
+  assert.match(String(started.error), /maximum is 12000/);
+  assert.equal(fake.calls.prompts.length, 0, "nothing reached the child");
+  assert.equal(fake.calls.disposes, 0, "the prepared session is not adopted");
+  assert.equal(controller.state().phase, "idle", "no running/attempt state was published");
+});
+
+test("controller: an oversized repair leaves the held paused child untouched", async () => {
+  let overflow = false;
+  const fake = makeChild();
+  const { controller } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+    buildPrompt: () => {
+      if (overflow) throw overflowError();
+      return "kickoff";
+    },
+  });
+  await controller.start(BASE);
+  await controller.pause();
+  assert.equal(controller.state().phase, "paused");
+  const abortsAfterPause = fake.calls.aborts;
+
+  overflow = true;
+  const refused = await controller.reenter("r".repeat(4_001));
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "instruction_too_long");
+  assert.equal(controller.state().phase, "paused", "the held child stays paused");
+  assert.equal(fake.calls.prompts.length, 1, "no repair prompt was submitted");
+  assert.equal(fake.calls.aborts, abortsAfterPause, "the held child was not aborted");
+  assert.equal(fake.calls.disposes, 0, "the held child was not released");
+
+  overflow = false;
+  const admitted = await controller.reenter("short repair");
+  assert.equal(admitted.ok, true);
+  assert.equal(controller.state().phase, "running");
+  assert.equal(fake.calls.prompts.length, 2);
+  assert.equal(fake.calls.prompts[1], "kickoff");
+});
+
+// ── Attempt evidence from documented tool events ─────────────────────
+
+function settledTick(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+test("controller: recorded tool events become structured attempt evidence", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c1",
+    toolName: "bash",
+    args: { command: "npm test" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c1",
+    toolName: "bash",
+    isError: false,
+    durationMs: 10,
+    result: { structuredContent: { exit_code: 0 } },
+  });
+  // A duplicate end for the same real call identity must not double-count.
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c1",
+    toolName: "bash",
+    isError: false,
+    durationMs: 10,
+    result: { structuredContent: { exit_code: 0 } },
+  });
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c2",
+    toolName: "bash",
+    args: { command: "npm run typecheck" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c2",
+    toolName: "bash",
+    isError: true,
+    durationMs: 20,
+    result: { structuredContent: { exit_code: 2 } },
+  });
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c3",
+    toolName: "bash",
+    args: { command: "git commit -m done" },
+  });
+  // Documented: durationMs absent = the tool did not run (blocked).
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c3",
+    toolName: "bash",
+    isError: true,
+    result: {
+      content: [
+        {
+          type: "text",
+          text: "Commit policy is 'never' (workflow.commitPolicy): `git add` is blocked.",
+        },
+      ],
+    },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m1",
+    toolName: "edit",
+    isError: false,
+    durationMs: 4,
+    args: { path: "src/a.ts" },
+  });
+  fake.emit({ type: "agent_end", messages: [{ role: "assistant", content: "done" }] });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+
+  const input = settled[0] as ChildSettledInput;
+  assert.equal(input.evidence.attemptId, "a1");
+  assert.equal(input.evidence.commands.length, 3, "the duplicate is deduped");
+  const byId = new Map(input.evidence.commands.map((c) => [c.id, c]));
+  assert.equal(byId.get("c1")?.status, "exit");
+  assert.equal(byId.get("c1")?.exitCode, 0);
+  assert.equal(byId.get("c2")?.status, "exit");
+  assert.equal(byId.get("c2")?.exitCode, 2);
+  assert.equal(byId.get("c3")?.status, "not_run");
+  assert.equal(input.evidence.skipped.length, 1);
+  assert.equal(input.evidence.skipped[0]?.policy, true);
+  assert.deepEqual(
+    input.evidence.mutations.map((m) => m.path),
+    ["src/a.ts"],
+  );
+});
+
+test("controller: a missing result status stays unknown, never exit 0", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c1",
+    toolName: "bash",
+    args: { command: "echo done" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c1",
+    toolName: "bash",
+    isError: false,
+    durationMs: 3,
+    result: { content: [{ type: "text", text: "done" }] },
+  });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  const input = settled[0] as ChildSettledInput;
+  assert.equal(input.evidence.commands[0]?.status, "unknown");
+  assert.equal(input.evidence.commands[0]?.exitCode, undefined);
+});
+
+test("controller: an aborted in-flight command is cancelled evidence", async () => {
+  const fake = makeChild();
+  const { controller, aborted } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c1",
+    toolName: "bash",
+    args: { command: "npm test" },
+  });
+  await controller.abort("parent stop");
+  assert.equal(aborted.length, 1);
+  const input = aborted[0] as {
+    evidence: { attemptId: string; commands: Array<{ status: string; id: string }> };
+  };
+  assert.equal(input.evidence.attemptId, "a1");
+  assert.equal(input.evidence.commands.length, 1);
+  assert.equal(input.evidence.commands[0]?.status, "cancelled");
+});
+
+test("controller: an explicit failure with exit 0 is not passing evidence", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c1",
+    toolName: "bash",
+    args: { command: "npm test" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c1",
+    toolName: "bash",
+    isError: true,
+    durationMs: 3,
+    result: { structuredContent: { exit_code: 0 } },
+  });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  const input = settled[0] as ChildSettledInput;
+  assert.equal(input.evidence.commands[0]?.status, "error");
+  assert.equal(input.evidence.commands[0]?.exitCode, 0);
+  assert.equal(input.evidence.commandRetention?.omitted, 0);
+});
+
+test("controller: an early failure survives more than 40 later successes", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  for (let index = 0; index < 45; index += 1) {
+    const id = `c${index}`;
+    fake.emit({
+      type: "tool_execution_start",
+      toolCallId: id,
+      toolName: "bash",
+      args: { command: index === 0 ? "npm test" : `npm test -- ${index}` },
+    });
+    fake.emit({
+      type: "tool_execution_end",
+      toolCallId: id,
+      toolName: "bash",
+      isError: index === 0,
+      durationMs: 2,
+      result: { structuredContent: { exit_code: index === 0 ? 1 : 0 } },
+    });
+  }
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  const input = settled[0] as ChildSettledInput;
+  assert.equal(input.evidence.commands.length, 45);
+  assert.equal(input.evidence.commands[0]?.status, "exit");
+  assert.equal(input.evidence.commands[0]?.exitCode, 1);
+  assert.equal(input.evidence.commandRetention?.observed, 45);
+  assert.equal(input.evidence.commandRetention?.omitted, 0);
+  assert.equal(input.evidence.commandRetention?.truncated, false);
+});
+
+test("controller: a new attempt starts with empty evidence", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c1",
+    toolName: "bash",
+    args: { command: "npm test" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "c1",
+    toolName: "bash",
+    isError: false,
+    durationMs: 3,
+    result: { structuredContent: { exit_code: 0 } },
+  });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  await controller.start({ ...BASE, attemptId: "a2", sessionId: "s2" });
+  assert.equal(controller.state().phase, "running");
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  const second = settled[1] as ChildSettledInput;
+  assert.equal(second.evidence.attemptId, "a2");
+  assert.equal(second.evidence.commands.length, 0);
+});
+
+// ── Acceptance release seam (row 7) ──────────────────────────────────
+
+test("controller: releaseForAcceptance refuses a working child, then is idempotent when idle", async () => {
+  const harness = makeDeferredHarness();
+  void harness.controller.start(BASE);
+  await waitForDeferred(
+    () => harness.controller.state().phase === "running",
+    "running",
+  );
+  assert.equal(harness.controller.ownsChild(), true);
+  const stale = await harness.controller.releaseForAcceptance("another-attempt");
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.code, "stale_attempt");
+  const busy = await harness.controller.releaseForAcceptance("a1");
+  assert.equal(busy.ok, false);
+  if (!busy.ok) assert.equal(busy.code, "child_busy");
+  assert.match(String(busy.text), /report|running/i);
+
+  harness.child.finishPrompt();
+  harness.child.emit({ type: "agent_settled" });
+  await waitForDeferred(
+    () => harness.controller.state().phase === "reported",
+    "reported",
+  );
+  assert.equal(harness.controller.ownsChild(), true);
+  const released = await harness.controller.releaseForAcceptance("a1");
+  assert.deepEqual(released, { ok: true, released: true });
+  assert.equal(harness.controller.state().phase, "idle");
+  assert.equal(harness.controller.ownsChild(), false);
+  const again = await harness.controller.releaseForAcceptance("a1");
+  assert.deepEqual(again, { ok: true, released: false });
+});
+
+// ── Row 8: post-report warm retention and continuation ───────────────
+
+test("controller: a recorded report admits a NEW round on the SAME child", async () => {
+  const h = makeDeferredHarness();
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  assert.equal(h.settled(), 1);
+  assert.equal(h.child.disposeCalls, 0, "the session is retained, not released");
+  assert.equal(h.controller.state().attemptId, "a1");
+
+  // A late event from the reported round must not reach the next round.
+  h.child.emit({
+    type: "tool_execution_start",
+    toolCallId: "late",
+    toolName: "bash",
+    args: { command: "echo late" },
+  });
+
+  const continued = await h.controller.reenter("finish the remaining check", {
+    attemptId: "a2",
+  });
+  assert.deepEqual(continued, { ok: true, attemptId: "a2" });
+  assert.equal(h.controller.state().phase, "running");
+  assert.equal(h.controller.state().attemptId, "a2");
+  assert.equal(h.child.promptCalls, 2, "the same child was re-prompted");
+  assert.equal(h.child.disposeCalls, 0);
+  assert.equal(h.settled(), 1, "the old report is not re-emitted");
+
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported 2");
+  assert.equal(h.settled(), 2);
+  const rounds = (await Promise.resolve(h.controller.state())).attemptId;
+  assert.equal(rounds, "a2");
+});
+
+test("controller: reported continuation needs a new attempt id", async () => {
+  const h = makeDeferredHarness();
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  const refused = await h.controller.reenter("repair");
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "phase");
+  assert.equal(h.controller.state().phase, "reported");
+  assert.equal(h.child.promptCalls, 1);
+  assert.equal(h.child.disposeCalls, 0);
+});
+
+test("controller: grace expiry releases once and refuses continuation", async () => {
+  const h = makeDeferredHarness({ continueGraceMs: 25 });
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  await waitForDeferred(() => h.controller.state().phase === "idle", "expiry release");
+  assert.equal(h.child.disposeCalls, 1, "the held session is disposed exactly once");
+  assert.equal(h.controller.state().lastRelease?.reason, "grace_expired");
+  assert.equal(h.controller.state().lastRelease?.attemptId, "a1");
+  assert.equal(h.controller.ownsChild(), false);
+  assert.equal(h.settled(), 1, "the recorded report is preserved");
+
+  const refused = await h.controller.reenter("repair", { attemptId: "a2" });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "phase");
+  assert.equal(h.child.promptCalls, 1, "no prompt after release");
+  assert.equal(h.child.disposeCalls, 1, "release stays idempotent");
+});
+
+test("controller: a continue disarms the retention timer (no newer-round release)", async () => {
+  const h = makeDeferredHarness({ continueGraceMs: 30 });
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  const continued = await h.controller.reenter("repair", { attemptId: "a2" });
+  assert.equal(continued.ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(h.controller.state().phase, "running", "a stale timer never releases");
+  assert.equal(h.child.disposeCalls, 0);
+  await h.controller.dispose();
+  assert.equal(h.controller.state().phase, "disposed");
+});
+
+test("controller: oversized continue leaves the reported child and its window intact", async () => {
+  let overflow = false;
+  const fake = makeChild();
+  const { controller } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+    buildPrompt: () => {
+      if (overflow) throw overflowError();
+      return "kickoff";
+    },
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(controller.state().phase, "reported");
+  const continueUntil = controller.state().continueUntil;
+  overflow = true;
+  const refused = await controller.reenter("r".repeat(4_001), { attemptId: "a2" });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "instruction_too_long");
+  assert.equal(controller.state().phase, "reported");
+  assert.equal(controller.state().attemptId, "a1");
+  assert.equal(controller.state().continueUntil, continueUntil, "the grace deadline is not extended");
+  assert.equal(fake.calls.prompts.length, 1);
+  assert.equal(fake.calls.disposes, 0);
+});
+
+test("controller: a continue prompt rejection reports exactly once and releases", async () => {
+  const h = makeDeferredHarness();
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  const continued = await h.controller.reenter("repair", { attemptId: "a2" });
+  assert.equal(continued.ok, true);
+  h.child.rejectPrompt(new Error("provider exploded"));
+  await waitForDeferred(() => h.errors.length === 1, "one failure");
+  await waitForDeferred(() => h.controller.state().phase === "disposed", "released");
+  assert.equal(h.errors.length, 1);
+  assert.match(h.errors[0]!, /provider exploded/);
+  assert.equal(h.child.disposeCalls, 1);
+  assert.equal(h.settled(), 1, "the old report is not rewritten");
+});
+
+test("controller: a fresh start releases a reported child before creating another", async () => {
+  const h = makeDeferredHarness();
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  const started = await h.controller.start({ ...BASE, attemptId: "a2", sessionId: "s2" });
+  assert.equal(started.ok, true);
+  assert.equal(h.controller.state().phase, "running");
+  assert.equal(h.controller.state().attemptId, "a2");
+  assert.equal(h.child.disposeCalls, 1, "the reported session was released first");
+  assert.equal(h.controller.state().lastRelease, undefined, "the new round cleared release history");
+});
+
+test("controller: dispose clears retention so a stale timer cannot publish idle later", async () => {
+  const h = makeDeferredHarness({ continueGraceMs: 30 });
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  await h.controller.dispose();
+  assert.equal(h.controller.state().phase, "disposed");
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(h.controller.state().phase, "disposed", "the timer was cleared on dispose");
+  assert.equal(h.controller.state().lastRelease?.reason, "dispose");
+});
+
+test("controller: releaseReported is idempotent and keeps the recorded report", async () => {
+  const h = makeDeferredHarness();
+  void h.controller.start(BASE);
+  await waitForDeferred(() => h.controller.state().phase === "running", "running");
+  h.child.finishPrompt();
+  h.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => h.controller.state().phase === "reported", "reported");
+  assert.equal(h.controller.releaseReported("accept"), true);
+  assert.equal(h.controller.releaseReported("accept"), false);
+  assert.equal(h.controller.state().phase, "idle");
+  assert.equal(h.controller.state().lastRelease?.reason, "accept");
+  assert.equal(h.settled(), 1);
+  assert.equal(h.child.disposeCalls, 1);
+});
+
+// ── Row 8 repair: continuation admission/fence/identity races ────────
+
+interface RoundPromptHandle {
+  text: string;
+  settle(): void;
+  reject(error: Error): void;
+}
+
+/**
+ * A child that keeps ONE deferred per prompt, so an old round's promise can be
+ * rejected after a newer round already started. It also exposes the exact
+ * subscriber callbacks the controller installed, modelling SDK work that was
+ * already queued when the old round was abandoned.
+ */
+function makeRoundChild(
+  options: {
+    model?: ChildModelRef;
+    setModel?: (
+      provider: string,
+      id: string,
+      thinking?: string,
+    ) => Promise<
+      { ok: true; model: ChildModelRef } | { ok: false; error: string }
+    >;
+    /** 1-based prompt index that settles synchronously INSIDE `prompt()`. */
+    settleOnPrompt?: number;
+    /** 1-based prompt index whose call returns an already-rejected promise. */
+    rejectOnPrompt?: number;
+    /** 1-based prompt index whose call throws synchronously. */
+    throwOnPrompt?: number;
+  } = {},
+) {
+  const listeners: Array<(event: unknown) => void> = [];
+  const prompts: RoundPromptHandle[] = [];
+  const order: string[] = [];
+  const calls = {
+    aborts: 0,
+    disposes: 0,
+    setModels: [] as Array<{ provider: string; id: string; thinking?: string }>,
+  };
+  let model: ChildModelRef | undefined = options.model
+    ? { ...options.model }
+    : undefined;
+  const emit = (event: unknown): void => {
+    for (const listener of [...listeners]) listener(event);
+  };
+  const child: InProcessChildSession = {
+    sessionId: "round-session",
+    get modelLabel() {
+      return model ? `${model.provider}/${model.id}` : "fake/model";
+    },
+    subscribe(listener) {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index >= 0) listeners.splice(index, 1);
+      };
+    },
+    prompt(text) {
+      const index = prompts.length + 1;
+      order.push(`prompt:${index}`);
+      if (options.throwOnPrompt === index) {
+        prompts.push({ text, settle: () => {}, reject: () => {} });
+        throw new Error("prompt construction exploded");
+      }
+      if (options.rejectOnPrompt === index) {
+        prompts.push({ text, settle: () => {}, reject: () => {} });
+        return Promise.reject(new Error("provider exploded"));
+      }
+      const launched = new Promise<void>((resolve, reject) => {
+        prompts.push({ text, settle: resolve, reject });
+      });
+      if (options.settleOnPrompt === index) {
+        // A synchronous settle lands while the controller is still inside
+        // `prompt()`: the admission record must already exist.
+        emit({ type: "agent_settled" });
+      }
+      return launched;
+    },
+    async followUp(text) {
+      await child.prompt(text);
+    },
+    async abort() {
+      calls.aborts += 1;
+    },
+    isStreaming() {
+      return false;
+    },
+    dispose() {
+      calls.disposes += 1;
+      listeners.length = 0;
+    },
+    currentModel() {
+      return model ? { ...model } : undefined;
+    },
+    stats() {
+      return model ? { model: { ...model } } : undefined;
+    },
+  };
+  if (options.setModel) {
+    child.setModel = async (provider, id, thinking) => {
+      calls.setModels.push({ provider, id, ...(thinking ? { thinking } : {}) });
+      const result = await options.setModel!(provider, id, thinking);
+      if (result.ok) model = { ...result.model };
+      return result;
+    };
+  }
+  return {
+    child,
+    calls,
+    order,
+    prompts,
+    emit,
+    listener: (index: number) => listeners[index],
+    listenerCount: () => listeners.length,
+  };
+}
+
+test("controller: a prompt that settles synchronously reports the ADMITTED new round", async () => {
+  const fake = makeRoundChild({ settleOnPrompt: 2 });
+  const { controller, settled } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+  assert.equal(settled.length, 1);
+
+  const admitted: string[] = [];
+  const continued = await controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      fake.order.push(`admit:${attemptId}`);
+      return { ok: true };
+    },
+  });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a2");
+  assert.deepEqual(continued, { ok: true, attemptId: "a2" });
+  assert.deepEqual(admitted, ["a2"], "the round is admitted exactly once");
+  assert.deepEqual(
+    fake.order.slice(-2),
+    ["admit:a2", "prompt:2"],
+    "the round is recorded BEFORE the prompt can emit anything",
+  );
+  assert.equal(controller.state().attemptId, "a2");
+  assert.equal(settled.length, 2, "the fast settlement reported the new round once");
+  const second = settled[1] as ChildSettledInput;
+  assert.equal(second.attemptId, "a2");
+  assert.equal(second.evidence.attemptId, "a2");
+  assert.equal(second.toolCalls, 0);
+  assert.equal(fake.calls.disposes, 0, "the session stays retained warm");
+});
+
+test("controller: an immediately rejected continue prompt fails exactly one NEW round", async () => {
+  const fake = makeRoundChild({ rejectOnPrompt: 2 });
+  const { controller, settled, errors } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+
+  const admitted: string[] = [];
+  const continued = await controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      return { ok: true };
+    },
+  });
+  assert.deepEqual(continued, { ok: true, attemptId: "a2" });
+  await waitForDeferred(() => errors.length === 1, "one failure");
+  await waitForDeferred(() => controller.state().phase === "disposed", "released");
+  assert.deepEqual(admitted, ["a2"]);
+  assert.equal(errors.length, 1, "the rejection is reported exactly once");
+  assert.match(errors[0]!, /provider exploded/);
+  assert.equal(settled.length, 1, "the old recorded report is untouched");
+  assert.equal(fake.calls.disposes, 1);
+  assert.equal(controller.state().attemptId, "a2");
+});
+
+test("controller: a synchronously throwing continue prompt fails the admitted round once", async () => {
+  const fake = makeRoundChild({ throwOnPrompt: 2 });
+  const { controller, settled, errors } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+
+  const admitted: string[] = [];
+  const continued = await controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      return { ok: true };
+    },
+  });
+  assert.equal(continued.ok, false);
+  if (!continued.ok) assert.equal(continued.code, "prompt_failed");
+  assert.deepEqual(admitted, ["a2"], "the round was recorded before the prompt threw");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0]!, /prompt construction exploded/);
+  assert.equal(settled.length, 1, "the old report is not rewritten");
+  assert.equal(fake.calls.disposes, 1);
+  assert.equal(controller.state().phase, "disposed");
+});
+
+
+test("controller: a refused or throwing admission leaves the reported child intact", async () => {
+  const fake = makeRoundChild();
+  const { controller } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+  const continueUntil = controller.state().continueUntil;
+
+  const refused = await controller.reenter("repair", {
+    attemptId: "a2",
+    admit: () => ({ ok: false, code: "stale", text: "the run changed" }),
+  });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.code, "stale");
+    assert.match(refused.text, /the run changed/);
+  }
+  const threw = await controller.reenter("repair", {
+    attemptId: "a3",
+    admit: () => {
+      throw new Error("run persistence exploded");
+    },
+  });
+  assert.equal(threw.ok, false);
+  if (!threw.ok) {
+    assert.equal(threw.code, "record_failed");
+    assert.match(threw.text, /run persistence exploded/);
+  }
+  assert.equal(controller.state().phase, "reported");
+  assert.equal(controller.state().attemptId, "a1");
+  assert.equal(controller.state().continueUntil, continueUntil, "the window is not extended");
+  assert.equal(fake.prompts.length, 1, "no prompt was sent");
+  assert.equal(fake.calls.disposes, 0);
+});
+
+test("controller: a continue waits through the model lane and prompts once on the desired model", async () => {
+  let desired: { provider: string; id: string; thinking?: string } | undefined = {
+    provider: "old",
+    id: "m",
+  };
+  let releaseSwitch:
+    | ((result: { ok: true; model: ChildModelRef }) => void)
+    | undefined;
+  const fake = makeRoundChild({
+    model: { provider: "old", id: "m" },
+    setModel: () =>
+      new Promise((resolve) => {
+        releaseSwitch = (result) => resolve(result);
+      }),
+  });
+  const { controller } = makeController({
+    continueGraceMs: 60_000,
+    desiredModel: () => desired,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  assert.equal(fake.calls.setModels.length, 0, "the launch model is already desired");
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+
+  desired = { provider: "new", id: "m2" };
+  const admitted: string[] = [];
+  const pending = controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      return { ok: true };
+    },
+  });
+  await waitForDeferred(() => fake.calls.setModels.length === 1, "the switch is requested");
+  assert.equal(fake.prompts.length, 1, "no prompt while the model switch is in flight");
+  assert.deepEqual(admitted, [], "no round is consumed before validation finishes");
+  assert.equal(controller.state().phase, "reported", "the child stays report-ready during the switch");
+
+  releaseSwitch!({ ok: true, model: { provider: "new", id: "m2" } });
+  const continued = await pending;
+  assert.deepEqual(continued, { ok: true, attemptId: "a2" });
+  assert.equal(fake.calls.setModels.length, 1, "the switch is not repeated");
+  assert.deepEqual(admitted, ["a2"], "exactly one admission");
+  assert.equal(fake.prompts.length, 2, "exactly one prompt after the switch");
+  assert.equal(controller.state().modelLabel, "new/m2");
+  assert.equal(controller.state().phase, "running");
+});
+
+test("controller: expiry during a model wait refuses without prompting or consuming a round", async () => {
+  let desired: { provider: string; id: string } | undefined = {
+    provider: "old",
+    id: "m",
+  };
+  let releaseSwitch: (() => void) | undefined;
+  const fake = makeRoundChild({
+    model: { provider: "old", id: "m" },
+    setModel: () =>
+      new Promise((resolve) => {
+        releaseSwitch = () =>
+          resolve({ ok: true, model: { provider: "new", id: "m2" } });
+      }),
+  });
+  const { controller } = makeController({
+    continueGraceMs: 30,
+    desiredModel: () => desired,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+
+  desired = { provider: "new", id: "m2" };
+  const admitted: string[] = [];
+  const pending = controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      return { ok: true };
+    },
+  });
+  await waitForDeferred(() => fake.calls.setModels.length === 1, "the switch is requested");
+  await waitForDeferred(() => controller.state().phase === "idle", "grace expiry");
+  assert.equal(fake.calls.disposes, 1, "expiry released the held child once");
+  releaseSwitch!();
+  const refused = await pending;
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "superseded");
+  assert.equal(fake.prompts.length, 1, "never prompted a released child");
+  assert.deepEqual(admitted, [], "no round was consumed");
+});
+
+test("controller: a replacement child during the model wait refuses the stale continue", async () => {
+  let desired: { provider: string; id: string } | undefined = {
+    provider: "old",
+    id: "m",
+  };
+  let releaseSwitch: (() => void) | undefined;
+  const first = makeRoundChild({
+    model: { provider: "old", id: "m" },
+    setModel: () =>
+      new Promise((resolve) => {
+        releaseSwitch = () =>
+          resolve({ ok: true, model: { provider: "new", id: "m2" } });
+      }),
+  });
+  // The replacement already runs the desired model, so its own start needs no
+  // switch (and therefore never queues behind the pending lane work).
+  const second = makeRoundChild({ model: { provider: "new", id: "m2" } });
+  let created = 0;
+  const { controller } = makeController({
+    continueGraceMs: 60_000,
+    desiredModel: () => desired,
+    create: async () => {
+      created += 1;
+      const child = created === 1 ? first.child : second.child;
+      return { ok: true, child, modelLabel: child.modelLabel };
+    },
+  });
+  await controller.start(BASE);
+  first.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+
+  desired = { provider: "new", id: "m2" };
+  const admitted: string[] = [];
+  const pending = controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      return { ok: true };
+    },
+  });
+  await waitForDeferred(() => first.calls.setModels.length === 1, "the switch is requested");
+
+  const replaced = await controller.start({
+    ...BASE,
+    attemptId: "a3",
+    sessionId: "s3",
+    contractKey: "different-contract",
+  });
+  assert.equal(replaced.ok, true);
+  assert.equal(controller.state().contractKey, "different-contract");
+  assert.equal(first.calls.disposes, 1, "the retained child was released by the new round");
+
+  releaseSwitch!();
+  const refused = await pending;
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "superseded");
+  assert.deepEqual(admitted, [], "the stale round was never admitted");
+  assert.equal(first.prompts.length, 1, "the released child was never prompted");
+  assert.equal(second.prompts.length, 1, "only the replacement's own start prompted");
+});
+
+test("controller: a stale old-round callback and prompt rejection cannot touch the new round", async () => {
+  const fake = makeRoundChild();
+  const { controller, settled, errors } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  const staleListener = fake.listener(0);
+  assert.ok(staleListener, "the first round had a subscriber");
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "c1",
+    toolName: "bash",
+    args: { command: "npm test a1" },
+  });
+  fake.emit({
+    type: "agent_end",
+    messages: [
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "OLD ROUND SUMMARY" }],
+      },
+    ],
+  });
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+  assert.equal(settled.length, 1);
+  const oldPrompt = fake.prompts[0];
+  assert.ok(oldPrompt);
+
+  const continued = await controller.reenter("repair", { attemptId: "a2" });
+  assert.deepEqual(continued, { ok: true, attemptId: "a2" });
+  assert.equal(fake.prompts.length, 2);
+
+  // SDK work that was already queued for the old round arrives now.
+  staleListener({ type: "agent_settled" });
+  staleListener({
+    type: "tool_execution_start",
+    toolCallId: "c2",
+    toolName: "bash",
+    args: { command: "npm test stale" },
+  });
+  staleListener({
+    type: "agent_end",
+    messages: [
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "OLD LATE SUMMARY" }],
+      },
+    ],
+  });
+  staleListener({
+    type: "auto_retry_end",
+    success: false,
+    finalError: "old provider died",
+  });
+  // The old prompt's late rejection must not fail the new round either.
+  oldPrompt.reject(new Error("old round exploded"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.equal(controller.state().phase, "running");
+  assert.equal(controller.state().attemptId, "a2");
+  assert.deepEqual(errors, [], "the stale failure never failed the new round");
+  assert.equal(controller.state().lastError, undefined);
+  assert.equal(settled.length, 1, "the stale round woke nobody");
+  assert.equal(fake.calls.disposes, 0);
+
+  // The new round still settles normally, with ITS evidence and summary only.
+  fake.emit({
+    type: "agent_end",
+    messages: [
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "A2 SUMMARY" }],
+      },
+    ],
+  });
+  fake.prompts[1]!.settle();
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a2");
+  assert.equal(settled.length, 2);
+  const second = settled[1] as ChildSettledInput;
+  assert.equal(second.attemptId, "a2");
+  assert.equal(second.evidence.attemptId, "a2");
+  assert.equal(second.evidence.commands.length, 0, "the stale command was fenced");
+  assert.equal(second.toolCalls, 0, "the stale tool call was fenced");
+  assert.equal(second.summary, "A2 SUMMARY");
+});
+
+test("controller: an in-flight live model switch blocks the continue prompt until it settles", async () => {
+  let releaseSwitch:
+    | ((result: { ok: true; model: ChildModelRef }) => void)
+    | undefined;
+  const fake = makeRoundChild({
+    model: { provider: "old", id: "m" },
+    setModel: () =>
+      new Promise((resolve) => {
+        releaseSwitch = (result) => resolve(result);
+      }),
+  });
+  const { controller } = makeController({
+    continueGraceMs: 60_000,
+    create: async () => ({
+      ok: true,
+      child: fake.child,
+      modelLabel: fake.child.modelLabel,
+    }),
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await waitForDeferred(() => controller.state().phase === "reported", "reported a1");
+
+  const switching = controller.applyModel({ provider: "new", id: "m2" });
+  await waitForDeferred(() => fake.calls.setModels.length === 1, "the live switch is requested");
+  const admitted: string[] = [];
+  const pending = controller.reenter("repair", {
+    attemptId: "a2",
+    admit: ({ attemptId }) => {
+      admitted.push(attemptId);
+      return { ok: true };
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(fake.prompts.length, 1, "no prompt while a live switch is in flight");
+  assert.deepEqual(admitted, [], "no round is consumed while the lane is busy");
+
+  releaseSwitch!({ ok: true, model: { provider: "new", id: "m2" } });
+  await switching;
+  const continued = await pending;
+  assert.deepEqual(continued, { ok: true, attemptId: "a2" });
+  assert.equal(fake.prompts.length, 2, "exactly one prompt after the switch settles");
+  assert.equal(fake.calls.setModels.length, 1, "the switch is not repeated");
+  assert.deepEqual(admitted, ["a2"]);
+  assert.equal(controller.state().modelLabel, "new/m2");
+});
+
+test("controller: stop and abort release a reported child once and keep the report", async () => {
+  // `stop` is the operator/tool release path; `abort` is the parent's. Both must
+  // clean up the warm window without disposing a second time or dropping the
+  // recorded report.
+  const stops = makeDeferredHarness();
+  void stops.controller.start(BASE);
+  await waitForDeferred(() => stops.controller.state().phase === "running", "running");
+  stops.child.finishPrompt();
+  stops.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => stops.controller.state().phase === "reported", "reported");
+  assert.equal(stops.controller.releaseReported("stop"), true);
+  assert.equal(stops.controller.releaseReported("stop"), false, "idempotent");
+  assert.equal(stops.controller.state().phase, "idle");
+  assert.equal(stops.controller.state().lastRelease?.reason, "stop");
+  assert.equal(stops.child.disposeCalls, 1);
+  assert.equal(stops.controller.state().continueUntil, undefined);
+  assert.equal(stops.settled(), 1, "the recorded report is preserved");
+  const refused = await stops.controller.reenter("repair", { attemptId: "a2" });
+  assert.equal(refused.ok, false);
+  await stops.controller.dispose();
+
+  const aborted = makeDeferredHarness();
+  void aborted.controller.start(BASE);
+  await waitForDeferred(() => aborted.controller.state().phase === "running", "running");
+  aborted.child.finishPrompt();
+  aborted.child.emit({ type: "agent_settled" });
+  await waitForDeferred(() => aborted.controller.state().phase === "reported", "reported");
+  await aborted.controller.abort("parent stop");
+  assert.equal(aborted.controller.state().phase, "disposed");
+  assert.equal(aborted.controller.state().continueUntil, undefined);
+  assert.equal(aborted.child.disposeCalls, 1, "released exactly once");
+  assert.equal(aborted.settled(), 1, "abort never rewrites the landed report");
 });

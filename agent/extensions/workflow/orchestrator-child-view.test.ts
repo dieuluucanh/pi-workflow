@@ -159,3 +159,40 @@ test("child status: hostile content stays on one bounded line", () => {
   assert.equal(/[\r\n\t]/.test(line), false);
   assert.ok(line.length < 160, `bounded: ${line.length}`);
 });
+
+// ── Warm/released guidance: `reported` is NOT settled ─────────────────
+
+test("a report-ready child is warm, never reported as settled", () => {
+  // `settled` is the RELEASED contract (idle + task id). A retained `reported`
+  // child must not look settled to the panel or the status line, because the
+  // parent still has to accept, continue or let the grace window expire.
+  assert.equal(
+    orchestratorChildSettled({ phase: "reported", taskId: "task-2" }),
+    false,
+  );
+  assert.equal(
+    orchestratorChildSettled({ phase: "idle", taskId: "task-2" }),
+    true,
+    "only a released child is settled",
+  );
+  assert.equal(orchestratorChildSettled({ phase: "idle" }), false);
+  assert.equal(
+    orchestratorChildSettled({ phase: "running", taskId: "task-2" }),
+    false,
+  );
+  assert.equal(orchestratorChildSettled(undefined), false);
+});
+
+test("a report-ready child keeps its whole status line, without settle wording", () => {
+  const line = formatOrchestratorChildStatus(state({ phase: "reported" }));
+  assert.match(line, /report ready/);
+  assert.doesNotMatch(line, /settled|released|idle/i);
+});
+
+test("a paused child stays paused, not reported or released", () => {
+  const line = formatOrchestratorChildStatus(
+    state({ phase: "paused", pausedAt: 4_000 }),
+  );
+  assert.match(line, /paused/);
+  assert.doesNotMatch(line, /report ready|settled|released/i);
+});

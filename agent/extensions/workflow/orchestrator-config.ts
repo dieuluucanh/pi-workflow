@@ -1,21 +1,32 @@
 /**
  * Workflow Extension — `workflow.orchestrator` execution limits.
  *
- * The Orchestrator has three bounded waits. They are user-owned settings, not
- * literals in the execution path, and they live beside the other workflow
- * policy blocks instead of inventing a new settings location:
+ * The Orchestrator has bounded waits and a bounded work-round budget. They are
+ * user-owned settings, not literals in the execution path, and they live beside
+ * the other workflow policy blocks instead of inventing a new settings
+ * location:
  *
  *   { "workflow": { "orchestrator": {
  *       "childTimeoutMs": 2700000,
- *       "gitTimeoutMs": 60000
+ *       "gitTimeoutMs": 60000,
+ *       "maxAttemptsPerRow": 5,
+ *       "continueGraceMs": 900000,
+ *       "maxInstructionChars": 8000
  *   } } }
  *
+ * `maxInstructionChars` is an ADVISORY warning threshold only. It never
+ * rejects, trims or clamps an instruction: the authoritative total kickoff
+ * budget (12,000 characters) lives in the child-contract builder. A warning is
+ * diagnostic text for the tool result, not a delivery gate.
+ *
  * Precedence is the same as `workflow.handoff`/`workflow.reviewMode`: defaults
- * < global < project, merged field by field. Every value is clamped to the
- * shell guard's hard cap; a non-numeric or non-positive value is ignored WITH a
- * diagnostic instead of being silently treated as the default. This module is
- * the only reader of the settings key (`readOrchestratorLimits`), so the
- * execution path never parses settings itself.
+ * < global < project, merged field by field. Each value has a finite bound:
+ * the timeout fields clamp to the shell guard's hard cap, while the new
+ * attempt/grace/instruction fields use their own documented ceilings. A
+ * non-numeric or non-positive value is ignored WITH a diagnostic instead of
+ * being silently treated as the default. This module is the only reader of the
+ * settings key (`readOrchestratorLimits`), so the execution path never parses
+ * settings itself.
  *
  * Free of Pi/TUI imports (the defaults it re-exports are plain constants) so
  * coercion, merge, provenance, diagnostics and the disk round-trip can be
@@ -35,38 +46,81 @@ export const ORCHESTRATOR_SETTINGS_KEY = "orchestrator";
 /** A JSON object parsed from an untrusted source. */
 export type JsonObject = Record<string, unknown>;
 
+/** Five total started work rounds per row, including the initial fresh one. */
+export const DEFAULT_MAX_ATTEMPTS_PER_ROW = 5;
+/** Retain a reported child this long before a continue must go fresh. */
+export const DEFAULT_CONTINUE_GRACE_MS = 900_000;
+/** Advisory-only instruction-length warning threshold (never a rejection cap). */
+export const DEFAULT_MAX_INSTRUCTION_CHARS = 8_000;
+
+/** Sensible finite ceilings; a larger value is clamped, never widened. */
+export const MAX_ATTEMPTS_PER_ROW_CEILING = 100;
+export const MAX_INSTRUCTION_CHARS_CEILING = 1_000_000;
+
 export interface OrchestratorLimits {
   /** Wall-clock bound on one Build child turn. */
   childTimeoutMs: number;
   /** Bound on one `git` invocation in the workspace resolver path. */
   gitTimeoutMs: number;
+  /** Total started work rounds per row, including the initial fresh one. */
+  maxAttemptsPerRow: number;
+  /** Retention window for a reported child before a continue must go fresh. */
+  continueGraceMs: number;
+  /** Advisory instruction-length warning threshold; never a delivery limit. */
+  maxInstructionChars: number;
 }
 
 export const ORCHESTRATOR_LIMIT_KEYS = [
   "childTimeoutMs",
   "gitTimeoutMs",
+  "maxAttemptsPerRow",
+  "continueGraceMs",
+  "maxInstructionChars",
 ] as const;
 export type OrchestratorLimitKey = (typeof ORCHESTRATOR_LIMIT_KEYS)[number];
 
 export const DEFAULT_ORCHESTRATOR_LIMITS: Readonly<OrchestratorLimits> = {
   childTimeoutMs: DEFAULT_CHILD_TIMEOUT_MS,
   gitTimeoutMs: DEFAULT_GIT_TIMEOUT_MS,
+  maxAttemptsPerRow: DEFAULT_MAX_ATTEMPTS_PER_ROW,
+  continueGraceMs: DEFAULT_CONTINUE_GRACE_MS,
+  maxInstructionChars: DEFAULT_MAX_INSTRUCTION_CHARS,
 };
 
 interface LimitBound {
-  /** Inclusive ceiling; the shell guard's hard cap expressed in this unit. */
+  /** Inclusive floor; every limit is a positive whole number. */
+  min: number;
+  /** Inclusive ceiling; a bigger value is clamped to it. */
   max: number;
-  unit: "milliseconds" | "seconds";
+  unit: "milliseconds" | "seconds" | "attempts" | "characters";
 }
 
 const LIMIT_BOUNDS: Readonly<Record<OrchestratorLimitKey, LimitBound>> = {
   childTimeoutMs: {
+    min: 1,
     max: HARD_MAX_SHELL_TIMEOUT_SECONDS * 1_000,
     unit: "milliseconds",
   },
   gitTimeoutMs: {
+    min: 1,
     max: HARD_MAX_SHELL_TIMEOUT_SECONDS * 1_000,
     unit: "milliseconds",
+  },
+  maxAttemptsPerRow: {
+    min: 1,
+    max: MAX_ATTEMPTS_PER_ROW_CEILING,
+    unit: "attempts",
+  },
+  continueGraceMs: {
+    min: 1,
+    // The bounded 15-minute retention window is also the ceiling.
+    max: DEFAULT_CONTINUE_GRACE_MS,
+    unit: "milliseconds",
+  },
+  maxInstructionChars: {
+    min: 1,
+    max: MAX_INSTRUCTION_CHARS_CEILING,
+    unit: "characters",
   },
 };
 
@@ -88,6 +142,9 @@ export interface ResolvedOrchestratorLimits {
     project: boolean;
     childTimeout: OrchestratorLimitScopeSource;
     gitTimeout: OrchestratorLimitScopeSource;
+    maxAttempts: OrchestratorLimitScopeSource;
+    continueGrace: OrchestratorLimitScopeSource;
+    maxInstructionChars: OrchestratorLimitScopeSource;
   };
   diagnostics: OrchestratorLimitDiagnostic[];
 }
@@ -122,7 +179,7 @@ function readLimit(
     };
   }
   const whole = Math.floor(raw);
-  if (whole < 1) {
+  if (whole < bound.min) {
     return {
       value: base,
       invalid: {
@@ -265,6 +322,13 @@ export function readOrchestratorLimits(
       project: projectRaw !== undefined,
       childTimeout: orchestratorFieldSourceOf(globalRaw, projectRaw, "childTimeoutMs"),
       gitTimeout: orchestratorFieldSourceOf(globalRaw, projectRaw, "gitTimeoutMs"),
+      maxAttempts: orchestratorFieldSourceOf(globalRaw, projectRaw, "maxAttemptsPerRow"),
+      continueGrace: orchestratorFieldSourceOf(globalRaw, projectRaw, "continueGraceMs"),
+      maxInstructionChars: orchestratorFieldSourceOf(
+        globalRaw,
+        projectRaw,
+        "maxInstructionChars",
+      ),
     },
     diagnostics: [
       ...orchestratorLimitDiagnostics(globalRaw, "global"),
@@ -298,10 +362,28 @@ export function deprecatedVerificationTimeoutDiagnostics(
   ];
 }
 
+/**
+ * Advisory instruction-length warning. Returns `undefined` when the
+ * instruction is at or below the threshold. The threshold NEVER refuses
+ * delivery; row 4's assembled-kickoff builder owns the only size gate.
+ */
+export function orchestratorInstructionWarning(
+  instruction: string,
+  config: OrchestratorLimits = DEFAULT_ORCHESTRATOR_LIMITS,
+): string | undefined {
+  const length = instruction.length;
+  const threshold = config.maxInstructionChars;
+  if (!Number.isFinite(threshold) || length <= threshold) return undefined;
+  return `Instruction length ${length} exceeds advisory threshold ${threshold}; delivery is decided by the full 12000-character kickoff budget.`;
+}
+
 /** One-line display, used by status output and diagnostics. */
 export function describeOrchestratorLimits(config: OrchestratorLimits): string {
   return [
     `child ${Math.round(config.childTimeoutMs / 1_000)}s`,
     `git ${Math.round(config.gitTimeoutMs / 1_000)}s`,
+    `attempts ${config.maxAttemptsPerRow}/row`,
+    `continue grace ${Math.round(config.continueGraceMs / 1_000)}s`,
+    `instruction warn ${config.maxInstructionChars}`,
   ].join(" · ");
 }

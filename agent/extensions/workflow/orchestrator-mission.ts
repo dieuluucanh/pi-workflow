@@ -5,8 +5,9 @@
  * Orchestrator changes the badge, model and tools, so the mission must state
  * exactly how work runs: the parent reads the approved plan, binds rows with
  * `orchestrator_start`, and dispatches one in-process Build child per row. The
- * child owns its verification; the parent reads the report, marks the row done
- * through `workflow_todo` and dispatches the next one.
+ * child owns its verification; the parent reads the report, closes the row only
+ * through `orchestrator_accept` (or continues the retained warm child with
+ * `orchestrator_continue` for an in-scope repair) and dispatches the next one.
  *
  * This module is deliberately pure: the extension supplies bounded live state,
  * and tests assert the guarantees without a model or a terminal.
@@ -15,7 +16,7 @@
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
 
 export const ORCHESTRATOR_CONTEXT_ENTRY = "workflow-orchestrator-context";
-export const ORCHESTRATOR_MISSION_VERSION = 7 as const;
+export const ORCHESTRATOR_MISSION_VERSION = 9 as const;
 
 /** `unbound` means no run is bound yet; preparation is still available. */
 export type OrchestratorPhase = OrchestratorRunPhase | "unbound";
@@ -47,11 +48,11 @@ function nextLine(state: OrchestratorMissionState): string {
     case "unbound":
       return "Next action: when the user agrees, call orchestrator_start with one step per plan row and the workspaces the plan declares.";
     case "idle":
-      return "Next action: read the current row's report, mark it done (or retry it with an amended instruction), then dispatch the next pending row.";
+      return "Next action: read the current row's report, verify its evidence, then either call orchestrator_accept with the report's run/attempt ids and ROW revision (acceptance releases a retained report-ready child first), call orchestrator_continue for an in-scope repair on the warm session, or call orchestrator_retry for a fresh child. Dispatch the next pending row only after the row is accepted.";
     case "running":
       return "Next action: end your turn; the child's report wakes you (do not poll).";
     case "paused":
-      return "Next action: /orchestrator resume continues a warm paused child; otherwise orchestrator_retry re-dispatches the row with an amended instruction.";
+      return "Next action: /orchestrator resume continues a warm PAUSED invocation in the same round and consumes NO new work round; orchestrator_continue is only for a recorded report, and orchestrator_retry starts a fresh child. If the run was paused by the per-row work-round cap instead, do not retry: accept the row with evidence, ask the user to authorize re-scoping, or have the user explicitly raise workflow.orchestrator.maxAttemptsPerRow.";
     case "interrupted":
       return "Next action: explain the blocker, then orchestrator_retry re-dispatches the stored row instruction with your amendment.";
     case "cancelled":
@@ -79,23 +80,26 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "1. Read the approved plan (or the user's agreed steps) and decide the row list. One row is one repository root and one coherent change.",
     "2. Call orchestrator_start with `steps` — a string, or {text, workspace} for a non-primary root — and `workspaces` when the plan declares more than one root. The extension validates and resolves the roots; it does not compile the plan.",
     "3. Dispatch one row at a time with orchestrator_dispatch. It launches an in-process Build child with that row's root as cwd; no window or tab is opened.",
-    "4. When the child settles, its report wakes you. Read `Status:` and `Suggested:` first: they say whether the blocker is outside the row (a policy refusal such as workflow.commitPolicy: never, or an action only the user can take) or inside it (failing checks, missing code, unfinished work).",
+    "4. When the child settles, its report wakes you and the SAME child/session is retained warm for a bounded window (`reported`). Read `Status:` and `Suggested:` first: they say whether the blocker is outside the row (a policy refusal such as workflow.commitPolicy: never, or an action only the user can take) or inside it (failing checks, missing code, unfinished work).",
     "5. Run the plan's `## Verification` once with ordinary bash before the last row is marked done. Show the real command and its output; there is no hidden gate.",
     "6. Never edit the plan file. Cross-repo work is multiple rows, never one row touching two roots.",
     "",
     "Blocker routing (the report's `Suggested:` line implements this):",
-    "- External / out of scope: do not re-dispatch. The child has already been released when you read its report; if it is still live (starting/running/paused), call orchestrator_abort first. Mark the row done with workflow_todo and carry the reason and the child's status into your final report.",
-    "- Internal / in scope: retry the SAME row with orchestrator_retry and amended `instructions` that name the concrete blocker and what remains. Do not start over.",
+    "- External / out of scope: do not re-dispatch. If a child is still live (starting/running/paused/settling), call orchestrator_abort first. Mark the row done with workflow_todo and carry the reason and the child's status into your final report.",
+    "- Internal / in scope and the child is still report-ready/warm: call orchestrator_continue with the row ref and a SHORT bounded repair. It reuses the SAME child/session and task-local TODOs with a NEW attempt id; the stored row instruction stays the base, so never paste it back. It refuses unrecorded settling/paused/running work.",
+    "- Internal / in scope but the child was released (warm window expired, abort, contract/toolset change): call orchestrator_retry with amended `instructions`. Retry is always an explicit FRESH child and releases any retained reported child first. Do not start over by re-binding the run.",
+    "- Neither repair path ever accepts the row automatically. Acceptance is always the explicit orchestrator_accept gate.",
+    "- Every route (orchestrator_dispatch, orchestrator_retry, orchestrator_continue, /orchestrator retry, /orchestrator resume) draws fresh work rounds from ONE persisted per-row budget (workflow.orchestrator.maxAttemptsPerRow, default 5, counting the initial dispatch). A paused→resume of the SAME unfinished invocation consumes no round. At the cap the tool returns code attempt_cap, the run is paused with the row named, and nothing else is attempted: ask the user to accept with evidence, authorize re-scoping, or explicitly raise the setting. Never bypass the cap with another tool, a reset or an automatic plan edit; a migrated row whose history is unknown stays unknown and is refused the same way.",
     "",
-    "After orchestrator_dispatch, end your turn. The report is steered into your next step; do not poll orchestrator_status while the child works. Use orchestrator_status after a reload or when a report is unclear.",
-    "Use orchestrator_abort only for a live child that must stop (it preserves the last report and leaves the row retryable).",
+    "After orchestrator_dispatch or orchestrator_continue, end your turn. The report is steered into your next step; do not poll orchestrator_status while the child works. Use orchestrator_status after a reload or when a report is unclear.",
+    "Use orchestrator_abort only for a live child that must stop (it preserves the last report and leaves the row retryable). A report-ready child that must be dropped is released by orchestrator_retry (fresh) or orchestrator_accept, never by assuming it was already released.",
     "",
     "Reporting: when the run ends, your final message must list each row's outcome (done / done with a policy-blocked step and why / retried / aborted). Never omit an unresolved deviation.",
     "",
     "Work entry (do this instead of changing mode):",
     "- When the user agrees, call orchestrator_start. Pass planPath for an approved plan, or title + steps for a standalone run.",
     "- Use orchestrator_status to inspect the run; /orchestrator inspect shows a row's instruction and last report.",
-    "- orchestrator_retry re-dispatches the current or named row; pass `instructions` to amend it. It never accepts a row.",
+    "- orchestrator_continue re-prompts the retained report-ready child for a new round after its recorded report. orchestrator_retry always starts a fresh child; pass `instructions` to amend it. Neither accepts a row.",
     "- orchestrator_abort stops a live child. It never accepts a row and never rewrites an existing report.",
     "",
     "Interaction:",
@@ -105,7 +109,7 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "- /profile and /role switch the live Build child in place; the next child always launches on the same effective model.",
     "",
     "Permissions and limits:",
-    "- You have full Build permissions, but while a child is starting, running or settling the extension refuses your edits, writes and mutating shell commands: the child owns the worktree. Wait for its report; call orchestrator_abort only if it must stop.",
+    "- You have full Build permissions, but while a child is starting, running, settling or report-ready/reported the extension refuses your edits, writes and mutating shell commands: the child owns the worktree. Wait for its report; call orchestrator_abort only if it must stop.",
     "- The approved plan is immutable by convention. Never edit the plan file.",
     "- Folder, read, write, commit and shell policies still apply exactly as they do in Build.",
     "- You trust the child's report; you do not re-run its checks. Mark a row done only after reading the report.",

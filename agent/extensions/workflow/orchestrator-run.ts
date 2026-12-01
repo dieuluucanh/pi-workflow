@@ -2,13 +2,167 @@
  * Workflow Extension — model-driven Orchestrator run record.
  *
  * The approved plan is the source document. The parent model reads it and
- * supplies the numbered steps; this module only remembers which row is
- * dispatched, the instruction it received and the child's last report. It is
- * deliberately not an event-sourced journal: the session entry is the durable
- * record and a reload restores the last snapshot.
+ * supplies the numbered steps; this module remembers which row is dispatched,
+ * its work-round attempt history and the child's last report. It is deliberately
+ * not an event-sourced journal: the session entry is the durable record and a
+ * reload restores the last snapshot.
+ *
+ * Schema v2 adds per-row attempt history, an acceptance foundation and a row
+ * revision. The revision is the row's own monotonic state, never the
+ * `workflow_todo` list revision. A v1 snapshot migrates explicitly: legacy
+ * rows keep their text, status and report, their attempt count is UNKNOWN and
+ * their acceptance is `not_evaluated` — never an invented successful attempt.
  */
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 1 as const;
+import {
+  normalizeOrchestratorChildContract,
+  parseOrchestratorChildContract,
+} from "./orchestrator-child-contract.ts";
+import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
+
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 2 as const;
+/** The pre-attempt snapshot shape this module still loads. */
+export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
+
+export type OrchestratorAttemptKind = "fresh" | "continue";
+
+/**
+ * `unknown` is reserved for historical attempt records that predate identity
+ * capture. New rows never invent it; a migrated v1 row has no attempt entry at
+ * all and is flagged `attemptsUnknown` instead.
+ */
+export type OrchestratorAttemptOutcome =
+  | "running"
+  | "reported"
+  | "failed"
+  | "aborted"
+  | "unknown";
+
+/** A report's origin, retained so a stale callback can be rejected. */
+export interface OrchestratorReportIdentity {
+  runId: string;
+  rowRef: string;
+  attemptId: string;
+  /** Row revision the report was recorded against. */
+  revision: number;
+  recordedAt: number;
+}
+
+/** One work round. A continue round reuses `sessionId` but not `attemptId`. */
+export interface OrchestratorAttempt {
+  attemptId: string;
+  /** Retained child session for a continue round (and the original fresh one). */
+  sessionId?: string;
+  kind: OrchestratorAttemptKind;
+  instruction: string;
+  startedAt: number;
+  endedAt?: number;
+  outcome: OrchestratorAttemptOutcome;
+  /** Present once this attempt produced a recorded report. */
+  report?: OrchestratorReportIdentity;
+  /** Failure/abort reason, kept with the attempt that ended. */
+  reason?: string;
+  /**
+   * Host-observed evidence for THIS attempt. Retained structured so a bounded
+   * report excerpt never destroys the baseline, changed paths, command results
+   * or skipped-check reasons.
+   */
+  evidence?: OrchestratorAttemptEvidence;
+  /** The child's final task-local TODO counts, captured with the report. */
+  todos?: OrchestratorAttemptTodoSummary;
+}
+
+/**
+ * The child's own list, recorded as observed data. It can only BLOCK a row
+ * (open work), never satisfy a row check: a 100 % child TODO list is not row
+ * acceptance evidence.
+ */
+export interface OrchestratorAttemptTodoSummary {
+  total: number;
+  completed: number;
+  cancelled: number;
+  open: number;
+  cancelledItems: Array<{ step: number; text: string }>;
+  openItems: Array<{ step: number; text: string }>;
+}
+
+export type OrchestratorAcceptanceStatus =
+  | "pending"
+  | "accepted"
+  | "not_evaluated";
+
+export type OrchestratorAcceptanceItemState =
+  | "pending"
+  | "satisfied"
+  | "waived";
+
+/**
+ * A machine-checkable acceptance requirement. Evidence decides its state; a
+ * model-supplied "satisfied" string never does. An item without a check stays
+ * `pending` (not evaluated) and cannot pass the normal acceptance gate.
+ */
+export type OrchestratorAcceptanceCheck =
+  | { kind: "command"; match: string; exitCode: number }
+  | { kind: "path"; path: string }
+  | { kind: "coverage" };
+
+export interface OrchestratorAcceptanceItem {
+  id: string;
+  text: string;
+  state: OrchestratorAcceptanceItemState;
+  check?: OrchestratorAcceptanceCheck;
+}
+
+/**
+ * A HOST-recorded user decision. It is produced by a real confirmation port and
+ * scoped to one run/row/attempt/revision; the model's `overrideReason` or an
+ * `authorized:true` flag alone is never authorization.
+ */
+export interface OrchestratorAcceptanceAuthorization {
+  /** Host decision identity, not a model-supplied token. */
+  decisionId: string;
+  authorizedAt: number;
+  reason: string;
+  scope: {
+    runId: string;
+    rowRef: string;
+    /** null only for an identity-less migrated legacy row. */
+    attemptId: string | null;
+    revision: number;
+  };
+  reviewedItemIds?: string[];
+}
+
+/**
+ * Persisted acceptance foundation. Row 7 adds the tool and the full gate; this
+ * shape is here so a run can carry a checklist, evidence and the identity an
+ * acceptance was granted against without re-shaping the snapshot later.
+ */
+export interface OrchestratorRowAcceptance {
+  status: OrchestratorAcceptanceStatus;
+  items: OrchestratorAcceptanceItem[];
+  evidence: string[];
+  acceptedAt?: number;
+  /** The row revision that was validated when acceptance was granted. */
+  acceptedRevision?: number;
+  acceptedAttemptId?: string;
+  overrideReason?: string;
+  /** The host-recorded user decision behind an override, when one was used. */
+  authorization?: OrchestratorAcceptanceAuthorization;
+  /** A migrated legacy row: its checks were never evaluated. */
+  legacy?: boolean;
+}
+
+/**
+ * Per-row execution contract. These are the restriction SOURCE for the child
+ * tool allowlist/required set and the execution gate; they are not global
+ * settings and can only narrow the host's own policies.
+ */
+export interface OrchestratorRowContract {
+  hardConstraints: string[];
+  forbiddenTools: string[];
+  shellQuarantine: boolean;
+}
 
 export type OrchestratorRunPhase =
   | "idle"
@@ -47,12 +201,44 @@ export interface OrchestratorRunRow {
   workspaceId?: string;
   /** Absolute child cwd for this row; the row workspace root by default. */
   cwd?: string;
+  /**
+   * Monotonic row revision, independent of the `workflow_todo` list revision.
+   * New rows start at 0; every authoritative attempt/report/failure/abort,
+   * acceptance and instruction/contract change increments it exactly once.
+   */
+  revision: number;
+  /** Work-round history, oldest first. A v1 row migrates with no entries. */
+  attempts: OrchestratorAttempt[];
+  /** True only for a migrated row whose pre-v2 attempt count is unknown. */
+  attemptsUnknown?: boolean;
+  /** Persisted acceptance checklist and evidence foundation. */
+  acceptance: OrchestratorRowAcceptance;
+  /** Per-row execution restrictions enforced by the child tool/execution gates. */
+  contract: OrchestratorRowContract;
 }
 
-/** A step is either plain text or text tagged with a declared workspace id. */
-export type OrchestratorRunStep =
+/** A start-time acceptance criterion the evaluator can check against evidence. */
+export type OrchestratorRunAcceptanceCriterion =
   | string
-  | { text: string; workspace?: string };
+  | {
+      id?: string;
+      text: string;
+      check?: OrchestratorAcceptanceCheck;
+    };
+
+/** A step is either plain text or text tagged with a declared workspace id. */
+export interface OrchestratorRunStepObject {
+  text: string;
+  workspace?: string;
+  /** Row-scoped restrictions; absent fields are the empty defaults. */
+  hardConstraints?: readonly string[];
+  forbiddenTools?: readonly string[];
+  shellQuarantine?: boolean;
+  /** Persisted row acceptance criteria; absent means no checklist configured. */
+  acceptance?: readonly OrchestratorRunAcceptanceCriterion[];
+}
+
+export type OrchestratorRunStep = string | OrchestratorRunStepObject;
 
 export interface OrchestratorRun {
   schemaVersion: typeof ORCHESTRATOR_RUN_SCHEMA_VERSION;
@@ -85,12 +271,229 @@ function cleanText(value: unknown): string {
     .trim();
 }
 
-function normalizeStep(step: OrchestratorRunStep): { text: string; workspace?: string } {
-  if (typeof step === "string") return { text: cleanText(step) };
-  if (!step || typeof step !== "object") return { text: "" };
+/** Non-negative safe-integer revision gate used by creation and restore. */
+export function isRowRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function nextRevision(revision: number): number {
+  if (!isRowRevision(revision)) return 1;
+  return revision >= Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : revision + 1;
+}
+
+function emptyAcceptance(legacy = false): OrchestratorRowAcceptance {
+  return {
+    status: legacy ? "not_evaluated" : "pending",
+    items: [],
+    evidence: [],
+    ...(legacy ? { legacy: true } : {}),
+  };
+}
+
+function emptyContract(): OrchestratorRowContract {
+  return { hardConstraints: [], forbiddenTools: [], shellQuarantine: false };
+}
+
+/** Bounded, de-duplicated, whitespace-normalized evidence lines. */
+function uniqueEvidence(values: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    const text = cleanText(value).slice(0, 300);
+    if (text && !out.includes(text)) out.push(text);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
+function mergeEvidence(
+  existing: readonly string[],
+  incoming: readonly string[],
+): string[] {
+  return uniqueEvidence([...existing, ...incoming]);
+}
+
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((entry, index) => entry === right[index]);
+}
+
+function sameContract(
+  left: OrchestratorRowContract,
+  right: OrchestratorRowContract,
+): boolean {
+  return (
+    left.shellQuarantine === right.shellQuarantine &&
+    sameStringList(left.hardConstraints, right.hardConstraints) &&
+    sameStringList(left.forbiddenTools, right.forbiddenTools)
+  );
+}
+
+function sameAcceptanceItems(
+  left: readonly OrchestratorAcceptanceItem[],
+  right: readonly OrchestratorAcceptanceItem[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (item, index) =>
+        item.id === right[index]?.id &&
+        item.text === right[index]?.text &&
+        item.state === right[index]?.state &&
+        sameAcceptanceCheck(item.check, right[index]?.check),
+    )
+  );
+}
+
+function sameAcceptanceCheck(
+  left: OrchestratorAcceptanceCheck | undefined,
+  right: OrchestratorAcceptanceCheck | undefined,
+): boolean {
+  if (!left || !right) return left === right;
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "command" && right.kind === "command") {
+    return left.match === right.match && left.exitCode === right.exitCode;
+  }
+  if (left.kind === "path" && right.kind === "path") {
+    return left.path === right.path;
+  }
+  return true;
+}
+
+const MAX_ACCEPTANCE_ITEMS = 50;
+const MAX_ACCEPTANCE_MATCH_CHARS = 300;
+
+/**
+ * Parse a supplied check, refusing anything the evaluator cannot verify.
+ *
+ * This is the single authoritative decoder for acceptance checks: the parent
+ * tool boundary (`orchestrator-tool-runtime.ts`) and the persisted-row restore
+ * path both go through it, so a criterion can only reach a run when the
+ * evaluator can actually check it against host-observed evidence.
+ */
+export function parseAcceptanceCheck(
+  value: unknown,
+): OrchestratorAcceptanceCheck | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("check must be an object with a supported kind");
+  }
+  const record = value as Record<string, unknown>;
+  if (record.kind === "command") {
+    const match = cleanText(record.match).slice(0, MAX_ACCEPTANCE_MATCH_CHARS);
+    if (!match) {
+      throw new Error("a command check requires a non-empty `match`");
+    }
+    const exitCode = record.exitCode === undefined ? 0 : record.exitCode;
+    if (
+      typeof exitCode !== "number" ||
+      !Number.isSafeInteger(exitCode) ||
+      exitCode < 0 ||
+      exitCode > 255
+    ) {
+      throw new Error("a command check exitCode must be an integer 0..255");
+    }
+    return { kind: "command", match, exitCode };
+  }
+  if (record.kind === "path") {
+    const path = cleanText(record.path).slice(0, 500);
+    if (!path) throw new Error("a path check requires a non-empty `path`");
+    return { kind: "path", path };
+  }
+  if (record.kind === "coverage") {
+    return { kind: "coverage" };
+  }
+  throw new Error(
+    'check.kind must be "command", "path" or "coverage"',
+  );
+}
+
+/** Parse one persisted check without throwing; malformed data is dropped. */
+function restoreAcceptanceCheck(
+  value: unknown,
+): OrchestratorAcceptanceCheck | undefined {
+  try {
+    return parseAcceptanceCheck(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeAcceptanceCriteria(
+  criteria: readonly OrchestratorRunAcceptanceCriterion[] | undefined,
+): OrchestratorAcceptanceItem[] {
+  if (!Array.isArray(criteria)) return [];
+  const items: OrchestratorAcceptanceItem[] = [];
+  const seen = new Set<string>();
+  for (const [index, raw] of criteria.entries()) {
+    if (items.length >= MAX_ACCEPTANCE_ITEMS) break;
+    const record =
+      typeof raw === "string"
+        ? { text: raw }
+        : raw && typeof raw === "object"
+          ? (raw as { id?: unknown; text?: unknown; check?: unknown })
+          : undefined;
+    const text = cleanText(record?.text);
+    if (!text) continue;
+    const requestedId = cleanText(record?.id);
+    let id = requestedId || String(index + 1);
+    if (seen.has(id)) id = `${id}-${index + 1}`;
+    while (seen.has(id)) id = `${id}-x`;
+    seen.add(id);
+    const check = parseAcceptanceCheck(record?.check);
+    items.push({ id, text, state: "pending", ...(check ? { check } : {}) });
+  }
+  return items;
+}
+
+function normalizeStep(step: OrchestratorRunStep): {
+  text: string;
+  workspace?: string;
+  contract: OrchestratorRowContract;
+  acceptance: OrchestratorAcceptanceItem[];
+} {
+  if (typeof step === "string") {
+    return {
+      text: cleanText(step),
+      contract: emptyContract(),
+      acceptance: [],
+    };
+  }
+  if (!step || typeof step !== "object") {
+    return { text: "", contract: emptyContract(), acceptance: [] };
+  }
   const text = cleanText((step as { text?: unknown }).text);
   const workspace = cleanText((step as { workspace?: unknown }).workspace);
-  return { text, ...(workspace ? { workspace } : {}) };
+  const parsed = normalizeOrchestratorChildContract({
+    hardConstraints: step.hardConstraints,
+    forbiddenTools: step.forbiddenTools,
+    shellQuarantine: step.shellQuarantine,
+  });
+  if (!parsed.ok) {
+    // Never silently discard a supplied restriction: an invalid row contract
+    // refuses the start instead of creating a wider row than asked for.
+    throw new Error(
+      `Step${text ? ` \"${text.slice(0, 80)}\"` : ""} has an invalid row contract: ${parsed.reason}.`,
+    );
+  }
+  let acceptance: OrchestratorAcceptanceItem[];
+  try {
+    acceptance = normalizeAcceptanceCriteria(step.acceptance);
+  } catch (error) {
+    throw new Error(
+      `Step${text ? ` \"${text.slice(0, 80)}\"` : ""} has an invalid acceptance criterion: ${
+        error instanceof Error ? error.message : String(error)
+      }.`,
+    );
+  }
+  return {
+    text,
+    ...(workspace ? { workspace } : {}),
+    contract: {
+      hardConstraints: [...parsed.contract.hardConstraints],
+      forbiddenTools: [...parsed.contract.forbiddenTools],
+      shellQuarantine: parsed.contract.shellQuarantine,
+    },
+    acceptance,
+  };
 }
 
 /** Keep exactly one primary workspace so a run always has a default root. */
@@ -133,6 +536,17 @@ function buildRows(
       ref,
       text: step.text,
       ...(workspace ? { workspaceId: workspace.id, cwd: workspace.root } : {}),
+      revision: 0,
+      attempts: [],
+      acceptance:
+        step.acceptance.length > 0
+          ? {
+              status: "pending" as const,
+              items: step.acceptance,
+              evidence: [],
+            }
+          : emptyAcceptance(),
+      contract: step.contract,
     });
   }
   return rows;
@@ -175,11 +589,15 @@ export function createOrchestratorRun(
   };
 }
 
-function touch(run: OrchestratorRun, patch: Partial<OrchestratorRun>): OrchestratorRun {
+function touch(
+  run: OrchestratorRun,
+  patch: Partial<OrchestratorRun>,
+  at: number = Date.now(),
+): OrchestratorRun {
   return {
     ...run,
     ...patch,
-    updatedAt: Date.now(),
+    updatedAt: at,
   };
 }
 
@@ -189,49 +607,352 @@ function clearBlockedReason(run: OrchestratorRun): OrchestratorRun {
   return rest;
 }
 
+let attemptSequence = 0;
+
+/**
+ * A per-work-round identity. It is unique even when a continue round reuses the
+ * retained child session: the round is new, the session is not.
+ */
+export function nextAttemptId(rowRef: string, now: number = Date.now()): string {
+  attemptSequence += 1;
+  return `row-${String(rowRef)}-attempt-${now.toString(36)}-${attemptSequence.toString(36)}`;
+}
+
+/** The newest work round, or undefined for a row that never recorded one. */
+export function latestAttempt(
+  row: OrchestratorRunRow | undefined,
+): OrchestratorAttempt | undefined {
+  return row && row.attempts.length > 0
+    ? row.attempts[row.attempts.length - 1]
+    : undefined;
+}
+
+/** How many attempts were actually observed (zero for an unmigrated unknown). */
+export function knownAttemptCount(row: OrchestratorRunRow | undefined): number {
+  return row?.attempts.length ?? 0;
+}
+
+export interface StartAttemptInput {
+  rowRef: string;
+  instruction: string;
+  /** Caller-supplied identity; generated when omitted. */
+  attemptId?: string;
+  /** Defaults to `fresh`; `continue` keeps the retained session. */
+  kind?: OrchestratorAttemptKind;
+  /** Retained child session. Required for a continue round. */
+  sessionId?: string;
+  /** Legacy dispatch alias for `sessionId`. */
+  childSessionId?: string;
+  workspaceId?: string;
+  cwd?: string;
+  /** Defaults to true for a fresh round and false for a continue round. */
+  updateInstruction?: boolean;
+  now?: number;
+}
+
+export interface StartAttemptResult {
+  run: OrchestratorRun;
+  attempt: OrchestratorAttempt;
+}
+
+/**
+ * Begin one work round. Exactly one row-revision increment covers starting the
+ * attempt, storing its instruction and (for a fresh dispatch) the session.
+ * A duplicate attempt id is refused instead of silently reusing identity.
+ */
+export function startAttempt(
+  run: OrchestratorRun,
+  input: StartAttemptInput,
+): StartAttemptResult {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) throw new Error(`Unknown row ${rowRef}; cannot start an attempt.`);
+  const kind = input.kind ?? "fresh";
+  const latest = latestAttempt(row);
+  const sessionId = cleanText(input.sessionId ?? input.childSessionId) ||
+    (kind === "continue" ? cleanText(latest?.sessionId) : "");
+  if (kind === "continue" && !sessionId) {
+    throw new Error(
+      `Row ${rowRef} has no retained session; start a fresh attempt instead of continuing.`,
+    );
+  }
+  const at = input.now ?? Date.now();
+  let attemptId = cleanText(input.attemptId);
+  if (attemptId && row.attempts.some((attempt) => attempt.attemptId === attemptId)) {
+    throw new Error(
+      `Attempt id "${attemptId}" already exists on row ${rowRef}; every work round needs a unique id.`,
+    );
+  }
+  if (!attemptId) {
+    attemptId = nextAttemptId(rowRef, at);
+    while (row.attempts.some((attempt) => attempt.attemptId === attemptId)) {
+      attemptId = nextAttemptId(rowRef, at);
+    }
+  }
+  const attempt: OrchestratorAttempt = {
+    attemptId,
+    ...(sessionId ? { sessionId } : {}),
+    kind,
+    instruction: input.instruction,
+    startedAt: at,
+    outcome: "running",
+  };
+  // Only one round runs at a time. A retry/continue that starts while an old
+  // round still says `running` supersedes it; the history records the end
+  // without a second revision bump.
+  const previousAttempts = row.attempts.map((candidate) =>
+    candidate.outcome === "running"
+      ? {
+          ...candidate,
+          outcome: "aborted" as const,
+          endedAt: at,
+          reason: "superseded by a new work round",
+        }
+      : candidate,
+  );
+  const updateInstruction = input.updateInstruction ?? kind === "fresh";
+  const revision = nextRevision(row.revision);
+  const base = clearBlockedReason(run);
+  const retainedSessionId = cleanText(input.childSessionId ?? sessionId);
+  return {
+    run: touch(
+      base,
+      {
+        phase: "running",
+        currentRef: rowRef,
+        ...(retainedSessionId ? { childSessionId: retainedSessionId } : {}),
+        rows: base.rows.map((candidate) =>
+          candidate.ref === rowRef
+            ? {
+                ...candidate,
+                revision,
+                attempts: [...previousAttempts, attempt],
+                ...(updateInstruction ? { instruction: input.instruction } : {}),
+                ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+                ...(input.cwd ? { cwd: input.cwd } : {}),
+              }
+            : candidate,
+        ),
+      },
+      at,
+    ),
+    attempt,
+  };
+}
+
 export function recordDispatch(
   run: OrchestratorRun,
   input: {
     rowRef: string;
     instruction: string;
+    attemptId?: string;
     childSessionId?: string;
+    sessionId?: string;
     workspaceId?: string;
     cwd?: string;
+    now?: number;
   },
 ): OrchestratorRun {
-  const rowRef = String(input.rowRef);
-  const base = clearBlockedReason(run);
-  return touch(base, {
-    phase: "running",
-    currentRef: rowRef,
-    ...(input.childSessionId ? { childSessionId: input.childSessionId } : {}),
-    rows: base.rows.map((row) =>
-      row.ref === rowRef
-        ? {
-            ...row,
-            instruction: input.instruction,
-            ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
-            ...(input.cwd ? { cwd: input.cwd } : {}),
-          }
-        : row,
+  return startAttempt(run, { ...input, kind: "fresh" }).run;
+}
+
+export type OrchestratorEventRefusal =
+  | "unknown_row"
+  | "stale_attempt"
+  | "duplicate_attempt";
+
+export interface RecordEventResult {
+  run: OrchestratorRun;
+  recorded: boolean;
+  stale?: boolean;
+  reason?: OrchestratorEventRefusal;
+  attemptId?: string;
+}
+
+export interface RecordReportInput {
+  rowRef: string;
+  /** Pre-rendered report. Used when `render` is absent or throws. */
+  report?: string;
+  /**
+   * Render the canonical report from the identity the recording transition
+   * produced. This is how the report quotes the RECORDED row revision instead
+   * of the revision observed before recording, without a second revision bump.
+   */
+  render?: (identity: OrchestratorReportIdentity) => string;
+  /** Host-observed evidence for this attempt, retained structurally. */
+  evidence?: OrchestratorAttemptEvidence;
+  /** The child's final task-local TODO counts, captured with the report. */
+  todos?: OrchestratorAttemptTodoSummary;
+  /**
+   * Checklist/evidence transition computed from THIS attempt's evidence. It is
+   * applied inside the same transition that records the report, so the report's
+   * canonical revision covers the evaluated states (never a second bump).
+   */
+  acceptance?: {
+    items: readonly OrchestratorAcceptanceItem[];
+    evidence: readonly string[];
+  };
+  /** The attempt this callback belongs to; a mismatch is refused as stale. */
+  attemptId?: string;
+  /** Used only when the dispatch was never recorded (settle-before-dispatch). */
+  sessionId?: string;
+  instruction?: string;
+  startedAt?: number;
+  now?: number;
+}
+
+/**
+ * Render the report once, for the already-decided identity. A renderer failure
+ * is contained: the pre-rendered text is used, then a minimal identity-only
+ * block. Nothing is ever persisted as an empty report.
+ */
+function renderReportText(
+  input: { report?: string; render?: (identity: OrchestratorReportIdentity) => string },
+  identity: OrchestratorReportIdentity,
+): string {
+  if (input.render) {
+    try {
+      const rendered = input.render(identity);
+      if (typeof rendered === "string" && rendered.trim()) return rendered;
+    } catch {
+      /* fall through to the pre-rendered text */
+    }
+  }
+  if (typeof input.report === "string") {
+    return input.report.trim()
+      ? input.report
+      : `${fallbackReportText(identity)}\n(no report text was supplied)`;
+  }
+  return fallbackReportText(identity);
+}
+
+function fallbackReportText(identity: OrchestratorReportIdentity): string {
+  return [
+    "Status: recorded",
+    `Identity: run=${identity.runId} row=${identity.rowRef} attempt=${identity.attemptId} revision=${identity.revision}`,
+    "Row acceptance: not evaluated — the report could not be rendered",
+    "Suggested: Read the retained attempt record before marking the row done.",
+  ].join("\n");
+}
+
+/**
+ * Record a settle report against its originating attempt. A callback for an
+ * older attempt, or a duplicate callback for the attempt that already reported,
+ * is ignored and does not bump the row revision: the latest round wins.
+ */
+export function recordReportIfCurrent(
+  run: OrchestratorRun,
+  input: RecordReportInput,
+): RecordEventResult {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return { run, recorded: false, reason: "unknown_row" };
+  const latest = latestAttempt(row);
+  const reportedAttemptId = cleanText(input.attemptId);
+  if (reportedAttemptId && latest && latest.attemptId !== reportedAttemptId) {
+    return {
+      run,
+      recorded: false,
+      stale: true,
+      reason: "stale_attempt",
+      attemptId: reportedAttemptId,
+    };
+  }
+  if (latest?.report) {
+    return {
+      run,
+      recorded: false,
+      stale: true,
+      reason: "duplicate_attempt",
+      attemptId: latest.attemptId,
+    };
+  }
+  const at = input.now ?? Date.now();
+  let attempts = row.attempts;
+  let attemptId = reportedAttemptId || latest?.attemptId;
+  if (!latest && reportedAttemptId) {
+    // The child settled before the dispatch could be recorded. Keep the real
+    // report and materialize its observed round instead of losing either.
+    const recovered: OrchestratorAttempt = {
+      attemptId: reportedAttemptId,
+      ...(cleanText(input.sessionId ?? run.childSessionId)
+        ? { sessionId: cleanText(input.sessionId ?? run.childSessionId) }
+        : {}),
+      kind: "fresh",
+      instruction: input.instruction ?? row.instruction ?? row.text,
+      startedAt: input.startedAt ?? at,
+      outcome: "reported",
+      endedAt: at,
+    };
+    attempts = [...attempts, recovered];
+    attemptId = reportedAttemptId;
+  }
+  const revision = nextRevision(row.revision);
+  const report: OrchestratorReportIdentity | undefined = attemptId
+    ? { runId: run.runId, rowRef, attemptId, revision, recordedAt: at }
+    : undefined;
+  const reportText = report
+    ? renderReportText(input, report)
+    : "Status: record_rejected\nSuggested: The report had no attempt identity; retry the row.";
+  const nextAttempts = report
+    ? attempts.map((attempt) =>
+        attempt.attemptId === report.attemptId
+          ? {
+              ...attempt,
+              outcome: "reported" as const,
+              endedAt: at,
+              report,
+              ...(input.evidence ? { evidence: input.evidence } : {}),
+              ...(input.todos ? { todos: input.todos } : {}),
+            }
+          : attempt,
+      )
+    : attempts;
+  const evaluationItems = input.acceptance
+    ? normalizeAcceptanceItems(input.acceptance.items)
+    : undefined;
+  const evaluationEvidence = input.acceptance
+    ? uniqueEvidence(input.acceptance.evidence)
+    : [];
+  return {
+    run: touch(
+      clearBlockedReason(run),
+      {
+        phase: "idle",
+        rows: run.rows.map((candidate) =>
+          candidate.ref === rowRef
+            ? {
+                ...candidate,
+                revision,
+                attempts: nextAttempts,
+                acceptance: input.acceptance
+                  ? {
+                      ...candidate.acceptance,
+                      items: evaluationItems ?? candidate.acceptance.items,
+                      evidence: mergeEvidence(
+                        candidate.acceptance.evidence,
+                        evaluationEvidence,
+                      ),
+                    }
+                  : candidate.acceptance,
+                lastReport: reportText,
+                lastReportAt: at,
+              }
+            : candidate,
+        ),
+      },
+      at,
     ),
-  });
+    recorded: true,
+    ...(attemptId ? { attemptId } : {}),
+  };
 }
 
 export function recordReport(
   run: OrchestratorRun,
-  input: { rowRef: string; report: string; now?: number },
+  input: RecordReportInput,
 ): OrchestratorRun {
-  const rowRef = String(input.rowRef);
-  const at = input.now ?? Date.now();
-  return touch(clearBlockedReason(run), {
-    phase: "idle",
-    rows: run.rows.map((row) =>
-      row.ref === rowRef
-        ? { ...row, lastReport: input.report, lastReportAt: at }
-        : row,
-    ),
-  });
+  return recordReportIfCurrent(run, input).run;
 }
 
 /**
@@ -248,7 +969,9 @@ export function recordDispatchIfNotReported(
   input: {
     rowRef: string;
     instruction: string;
+    attemptId?: string;
     childSessionId?: string;
+    sessionId?: string;
     workspaceId?: string;
     cwd?: string;
     /** Wall-clock captured before the child was created/admitted. */
@@ -266,49 +989,617 @@ export function recordDispatchIfNotReported(
   return { run: recordDispatch(run, input), recorded: true };
 }
 
+export interface RecordAbortInput {
+  rowRef: string;
+  report?: string;
+  render?: (identity: OrchestratorReportIdentity) => string;
+  evidence?: OrchestratorAttemptEvidence;
+  reason: string;
+  attemptId?: string;
+  now?: number;
+}
+
 /**
  * The parent (or the operator) stopped the live child. The row stays retryable
- * and an existing settle report is never overwritten by the abort note.
+ * and an existing settle report is never overwritten by the abort note. A
+ * stale abort callback is ignored, and every recorded abort bumps revision.
  */
-export function recordAbort(
+export function recordAbortIfCurrent(
   run: OrchestratorRun,
-  input: { rowRef: string; report: string; reason: string; now?: number },
-): OrchestratorRun {
-  const rowRef = String(input.rowRef);
+  input: RecordAbortInput,
+): RecordEventResult {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return { run, recorded: false, reason: "unknown_row" };
+  const latest = latestAttempt(row);
+  const abortedAttemptId = cleanText(input.attemptId);
+  if (abortedAttemptId && latest && latest.attemptId !== abortedAttemptId) {
+    return {
+      run,
+      recorded: false,
+      stale: true,
+      reason: "stale_attempt",
+      attemptId: abortedAttemptId,
+    };
+  }
   const at = input.now ?? Date.now();
   const reason = cleanText(input.reason) || "child aborted";
-  return touch(run, {
-    phase: "paused",
-    blockedReason: `Aborted: ${reason}`,
-    rows: run.rows.map((row) =>
-      row.ref === rowRef && row.lastReport === undefined
-        ? { ...row, lastReport: input.report, lastReportAt: at }
-        : row,
+  const revision = nextRevision(row.revision);
+  const keepsReport = row.lastReport !== undefined;
+  const attemptId = abortedAttemptId || latest?.attemptId;
+  // A settle report already on the attempt is authoritative; an abort after
+  // it is a run-level stop, not a new attempt outcome. Otherwise the round that
+  // was aborted is recorded as such, while an older row report stays visible.
+  const endsAttempt = latest !== undefined && latest.report === undefined;
+  const report: OrchestratorReportIdentity | undefined =
+    attemptId && endsAttempt && !keepsReport
+      ? { runId: run.runId, rowRef, attemptId, revision, recordedAt: at }
+      : undefined;
+  const reportText = report
+    ? renderReportText(input, report)
+    : undefined;
+  return {
+    run: touch(
+      run,
+      {
+        phase: "paused",
+        blockedReason: `Aborted: ${reason}`,
+        rows: run.rows.map((candidate) =>
+          candidate.ref === rowRef
+            ? {
+                ...candidate,
+                revision,
+                attempts: candidate.attempts.map((attempt) =>
+                  attempt.attemptId === attemptId && endsAttempt
+                    ? {
+                        ...attempt,
+                        outcome: "aborted" as const,
+                        endedAt: at,
+                        reason,
+                        ...(report ? { report } : {}),
+                        ...(input.evidence ? { evidence: input.evidence } : {}),
+                      }
+                    : attempt,
+                ),
+                ...(keepsReport || reportText === undefined
+                  ? {}
+                  : { lastReport: reportText, lastReportAt: at }),
+              }
+            : candidate,
+        ),
+      },
+      at,
     ),
-  });
+    recorded: true,
+    ...(attemptId ? { attemptId } : {}),
+  };
+}
+
+export function recordAbort(
+  run: OrchestratorRun,
+  input: RecordAbortInput,
+): OrchestratorRun {
+  return recordAbortIfCurrent(run, input).run;
+}
+
+export interface RecordFailureInput {
+  rowRef: string;
+  report?: string;
+  render?: (identity: OrchestratorReportIdentity) => string;
+  evidence?: OrchestratorAttemptEvidence;
+  reason: string;
+  attemptId?: string;
+  now?: number;
 }
 
 /**
  * A child failure is not a normal settle: keep the row retryable, name the
- * reason and record the report so a reload still explains what happened.
+ * reason and record the report so a reload still explains what happened. A
+ * stale failure callback is ignored; a recorded failure always bumps revision.
  */
-export function recordFailure(
+export function recordFailureIfCurrent(
   run: OrchestratorRun,
-  input: { rowRef: string; report: string; reason: string; now?: number },
-): OrchestratorRun {
-  const rowRef = String(input.rowRef);
+  input: RecordFailureInput,
+): RecordEventResult {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return { run, recorded: false, reason: "unknown_row" };
+  const latest = latestAttempt(row);
+  const failedAttemptId = cleanText(input.attemptId);
+  if (failedAttemptId && latest && latest.attemptId !== failedAttemptId) {
+    return {
+      run,
+      recorded: false,
+      stale: true,
+      reason: "stale_attempt",
+      attemptId: failedAttemptId,
+    };
+  }
   const at = input.now ?? Date.now();
   const reason = cleanText(input.reason) || "the child failed";
-  return touch(run, {
-    phase: "interrupted",
-    blockedReason: reason,
-    rows: run.rows.map((row) =>
-      row.ref === rowRef
-        ? { ...row, lastReport: input.report, lastReportAt: at }
-        : row,
+  const revision = nextRevision(row.revision);
+  const attemptId = failedAttemptId || latest?.attemptId;
+  const report: OrchestratorReportIdentity | undefined = attemptId
+    ? { runId: run.runId, rowRef, attemptId, revision, recordedAt: at }
+    : undefined;
+  const reportText = report
+    ? renderReportText(input, report)
+    : "Status: failed\nSuggested: The attempt had no identity; retry the row.";
+  return {
+    run: touch(
+      run,
+      {
+        phase: "interrupted",
+        blockedReason: reason,
+        rows: run.rows.map((candidate) =>
+          candidate.ref === rowRef
+            ? {
+                ...candidate,
+                revision,
+                attempts: candidate.attempts.map((attempt) =>
+                  attempt.attemptId === attemptId
+                    ? {
+                        ...attempt,
+                        outcome: "failed" as const,
+                        endedAt: at,
+                        reason,
+                        ...(report ? { report } : {}),
+                        ...(input.evidence ? { evidence: input.evidence } : {}),
+                      }
+                    : attempt,
+                ),
+                lastReport: reportText,
+                lastReportAt: at,
+              }
+            : candidate,
+        ),
+      },
+      at,
     ),
-  });
+    recorded: true,
+    ...(attemptId ? { attemptId } : {}),
+  };
 }
+
+export function recordFailure(
+  run: OrchestratorRun,
+  input: RecordFailureInput,
+): OrchestratorRun {
+  return recordFailureIfCurrent(run, input).run;
+}
+
+/** Change the stored instruction without starting a round. One increment. */
+export function setRowInstruction(
+  run: OrchestratorRun,
+  input: { rowRef: string; instruction: string; now?: number },
+): OrchestratorRun {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row || row.instruction === input.instruction) return run;
+  const revision = nextRevision(row.revision);
+  return touch(
+    run,
+    {
+      rows: run.rows.map((candidate) =>
+        candidate.ref === rowRef
+          ? { ...candidate, revision, instruction: input.instruction }
+          : candidate,
+      ),
+    },
+    input.now,
+  );
+}
+
+function normalizeContract(contract: OrchestratorRowContract): OrchestratorRowContract {
+  const unique = (values: readonly string[]): string[] => {
+    const out: string[] = [];
+    for (const value of values) {
+      const clean = String(value ?? "").trim();
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  };
+  return {
+    hardConstraints: unique(contract.hardConstraints),
+    forbiddenTools: unique(contract.forbiddenTools),
+    shellQuarantine: contract.shellQuarantine === true,
+  };
+}
+
+/** Replace the row contract. No change means no revision bump. */
+export function setRowContract(
+  run: OrchestratorRun,
+  input: { rowRef: string; contract: OrchestratorRowContract; now?: number },
+): OrchestratorRun {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return run;
+  const contract = normalizeContract(input.contract);
+  if (sameContract(row.contract, contract)) return run;
+  const revision = nextRevision(row.revision);
+  return touch(
+    run,
+    {
+      rows: run.rows.map((candidate) =>
+        candidate.ref === rowRef ? { ...candidate, revision, contract } : candidate,
+      ),
+    },
+    input.now,
+  );
+}
+
+function normalizeAcceptanceItems(
+  items: readonly OrchestratorAcceptanceItem[],
+): OrchestratorAcceptanceItem[] {
+  const out: OrchestratorAcceptanceItem[] = [];
+  const seen = new Set<string>();
+  for (const [index, item] of items.entries()) {
+    if (out.length >= MAX_ACCEPTANCE_ITEMS) break;
+    let id = cleanText(item.id) || String(index + 1);
+    if (seen.has(id)) id = `${id}-${index + 1}`;
+    while (seen.has(id)) id = `${id}-x`;
+    seen.add(id);
+    const check = parseAcceptanceCheck(item.check);
+    out.push({
+      id,
+      text: cleanText(item.text),
+      state: item.state,
+      ...(check ? { check } : {}),
+    });
+  }
+  return out;
+}
+
+/** Define or refine the row acceptance checklist. One increment on change. */
+export function setRowAcceptanceChecklist(
+  run: OrchestratorRun,
+  input: {
+    rowRef: string;
+    items: readonly OrchestratorAcceptanceItem[];
+    now?: number;
+  },
+): OrchestratorRun {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return run;
+  const items = normalizeAcceptanceItems(input.items);
+  if (sameAcceptanceItems(row.acceptance.items, items)) return run;
+  const revision = nextRevision(row.revision);
+  return touch(
+    run,
+    {
+      rows: run.rows.map((candidate) =>
+        candidate.ref === rowRef
+          ? {
+              ...candidate,
+              revision,
+              acceptance: { ...candidate.acceptance, items },
+            }
+          : candidate,
+      ),
+    },
+    input.now,
+  );
+}
+
+export type AcceptRowRefusal =
+  | "unknown_row"
+  | "stale_revision"
+  | "stale_attempt"
+  | "report_missing"
+  | "evidence_required"
+  | "authorization_required"
+  | "authorization_invalid"
+  | "checklist_incomplete"
+  | "checklist_missing"
+  | "already_accepted"
+  | "missing_attempt_id"
+  | "report_stale"
+  | "identity_mismatch";
+
+export interface AcceptRowInput {
+  rowRef: string;
+  /** Must equal the current row revision; a stale acceptance is refused. */
+  expectedRevision: number;
+  /**
+   * The latest attempt's id. `null` is allowed ONLY for an identity-less
+   * migrated legacy row, and then only with a host-recorded authorization.
+   */
+  attemptId?: string | null;
+  /** Audit summary of the evidence; it is NEVER proof by itself. */
+  evidence?: readonly string[];
+  /** Checklist states produced by the evaluator from this attempt's evidence. */
+  items?: readonly OrchestratorAcceptanceItem[];
+  overrideReason?: string;
+  /** Host-recorded user authorization; `authorized: true` is not accepted. */
+  authorization?: OrchestratorAcceptanceAuthorization;
+  now?: number;
+}
+
+export interface AcceptRowResult {
+  run: OrchestratorRun;
+  accepted: boolean;
+  refusal?: AcceptRowRefusal;
+  rowRevision: number;
+  attemptId?: string;
+}
+
+/** True when a host authorization is well-formed and scoped to this exact event. */
+export function acceptanceAuthorizationMatches(
+  authorization: OrchestratorAcceptanceAuthorization | undefined,
+  scope: OrchestratorAcceptanceAuthorization["scope"],
+): boolean {
+  if (!authorization || typeof authorization !== "object") return false;
+  const decisionId = cleanText(authorization.decisionId);
+  if (!decisionId) return false;
+  if (
+    typeof authorization.authorizedAt !== "number" ||
+    !Number.isFinite(authorization.authorizedAt)
+  ) {
+    return false;
+  }
+  const reason = cleanText(authorization.reason);
+  if (!reason) return false;
+  const authorizationScope = authorization.scope;
+  if (!authorizationScope || typeof authorizationScope !== "object") return false;
+  return (
+    authorizationScope.runId === scope.runId &&
+    authorizationScope.rowRef === scope.rowRef &&
+    authorizationScope.attemptId === scope.attemptId &&
+    authorizationScope.revision === scope.revision
+  );
+}
+
+/**
+ * The row acceptance gate. It validates the exact run/row/attempt/revision,
+ * requires the latest attempt's own recorded report, and accepts only when the
+ * evaluator marked every required item satisfied against THIS attempt's
+ * evidence — or when a host-recorded user authorization permits an override.
+ * A migrated legacy report alone is never evidence and never invents an
+ * attempt identity.
+ */
+export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRowResult {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return { run, accepted: false, refusal: "unknown_row", rowRevision: 0 };
+  if (!isRowRevision(input.expectedRevision) || input.expectedRevision !== row.revision) {
+    return {
+      run,
+      accepted: false,
+      refusal: "stale_revision",
+      rowRevision: row.revision,
+    };
+  }
+  const latest = latestAttempt(row);
+  const legacyIdentityLess =
+    row.acceptance.legacy === true && row.attempts.length === 0;
+  const suppliedAttempt = input.attemptId;
+  let acceptedAttemptId: string | undefined;
+  if (suppliedAttempt === null || suppliedAttempt === undefined) {
+    if (suppliedAttempt === undefined) {
+      return {
+        run,
+        accepted: false,
+        refusal: "missing_attempt_id",
+        rowRevision: row.revision,
+      };
+    }
+    // `null` is legal only for a migrated row that genuinely has no identity.
+    if (!legacyIdentityLess) {
+      return {
+        run,
+        accepted: false,
+        refusal: "missing_attempt_id",
+        rowRevision: row.revision,
+      };
+    }
+  } else {
+    if (typeof suppliedAttempt !== "string" || !suppliedAttempt.trim()) {
+      return {
+        run,
+        accepted: false,
+        refusal: "missing_attempt_id",
+        rowRevision: row.revision,
+        ...(latest ? { attemptId: latest.attemptId } : {}),
+      };
+    }
+    if (!latest) {
+      return {
+        run,
+        accepted: false,
+        refusal: "report_missing",
+        rowRevision: row.revision,
+      };
+    }
+    if (latest.attemptId !== suppliedAttempt.trim()) {
+      return {
+        run,
+        accepted: false,
+        refusal: "stale_attempt",
+        rowRevision: row.revision,
+        attemptId: latest.attemptId,
+      };
+    }
+    if (latest.outcome !== "reported" || !latest.report) {
+      return {
+        run,
+        accepted: false,
+        refusal: "report_missing",
+        rowRevision: row.revision,
+        attemptId: latest.attemptId,
+      };
+    }
+    if (
+      latest.report.runId !== run.runId ||
+      latest.report.rowRef !== rowRef ||
+      latest.report.attemptId !== latest.attemptId
+    ) {
+      return {
+        run,
+        accepted: false,
+        refusal: "identity_mismatch",
+        rowRevision: row.revision,
+        attemptId: latest.attemptId,
+      };
+    }
+    acceptedAttemptId = latest.attemptId;
+  }
+
+  // Duplicate acceptance never mutates the record again. Checked BEFORE the
+  // report-revision staleness test because acceptance itself bumps the row
+  // revision while the report keeps the validated revision.
+  if (
+    row.acceptance.status === "accepted" &&
+    row.acceptance.acceptedAt !== undefined &&
+    row.acceptance.acceptedRevision !== undefined &&
+    (acceptedAttemptId === undefined
+      ? row.acceptance.legacy === true &&
+        row.acceptance.acceptedAttemptId === undefined
+      : row.acceptance.acceptedAttemptId === acceptedAttemptId &&
+        latest?.report?.revision === row.acceptance.acceptedRevision)
+  ) {
+    return {
+      run,
+      accepted: false,
+      refusal: "already_accepted",
+      rowRevision: row.revision,
+      ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+    };
+  }
+
+  // A checklist/evidence change after the report bumps the row revision; the
+  // old report then cannot be accepted as if it were current.
+  if (
+    acceptedAttemptId !== undefined &&
+    latest?.report &&
+    latest.report.revision !== row.revision
+  ) {
+    return {
+      run,
+      accepted: false,
+      refusal: "report_stale",
+      rowRevision: row.revision,
+      attemptId: acceptedAttemptId,
+    };
+  }
+
+  if (row.lastReport === undefined) {
+    return {
+      run,
+      accepted: false,
+      refusal: "report_missing",
+      rowRevision: row.revision,
+      ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+    };
+  }
+
+  const scope = {
+    runId: run.runId,
+    rowRef,
+    attemptId: acceptedAttemptId ?? null,
+    revision: row.revision,
+  };
+  const authorization =
+    input.authorization !== undefined && acceptanceAuthorizationMatches(input.authorization, scope)
+      ? input.authorization
+      : undefined;
+  if (input.authorization !== undefined && !authorization) {
+    return {
+      run,
+      accepted: false,
+      refusal: "authorization_invalid",
+      rowRevision: row.revision,
+      ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+    };
+  }
+  const overrideReason = cleanText(input.overrideReason).slice(0, 500);
+  const authorizationReason = cleanText(authorization?.reason).slice(0, 500);
+  const useOverride =
+    authorization !== undefined && (overrideReason.length > 0 || authorizationReason.length > 0);
+  const overrideText = overrideReason || authorizationReason;
+  if (legacyIdentityLess && !useOverride) {
+    // The preserved legacy report is not evidence; a new report or an
+    // explicitly authorized override is required.
+    return {
+      run,
+      accepted: false,
+      refusal: authorization ? "authorization_required" : "evidence_required",
+      rowRevision: row.revision,
+    };
+  }
+
+  const items = normalizeAcceptanceItems(input.items ?? row.acceptance.items);
+  const evidence = uniqueEvidence(input.evidence ?? []);
+  if (!useOverride) {
+    if (items.length === 0) {
+      return {
+        run,
+        accepted: false,
+        refusal: "checklist_missing",
+        rowRevision: row.revision,
+        ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+      };
+    }
+    if (items.some((item) => item.state === "pending")) {
+      return {
+        run,
+        accepted: false,
+        refusal: "checklist_incomplete",
+        rowRevision: row.revision,
+        ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+      };
+    }
+    if (evidence.length === 0) {
+      return {
+        run,
+        accepted: false,
+        refusal: "evidence_required",
+        rowRevision: row.revision,
+        ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+      };
+    }
+  }
+
+  const at = input.now ?? Date.now();
+  const revision = nextRevision(row.revision);
+  return {
+    run: touch(
+      run,
+      {
+        rows: run.rows.map((candidate) =>
+          candidate.ref === rowRef
+            ? {
+                ...candidate,
+                revision,
+                acceptance: {
+                  ...candidate.acceptance,
+                  status: "accepted",
+                  items,
+                  evidence: mergeEvidence(candidate.acceptance.evidence, evidence),
+                  acceptedAt: at,
+                  acceptedRevision: row.revision,
+                  ...(acceptedAttemptId
+                    ? { acceptedAttemptId }
+                    : {}),
+                  ...(useOverride
+                    ? {
+                        overrideReason: overrideText,
+                        ...(authorization ? { authorization } : {}),
+                      }
+                    : {}),
+                },
+              }
+            : candidate,
+        ),
+      },
+      at,
+    ),
+    accepted: true,
+    rowRevision: revision,
+    ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+  };
+}
+
 
 export function setRunPhase(
   run: OrchestratorRun,
@@ -434,9 +1725,590 @@ function restoreWorkspaces(value: unknown): OrchestratorRunWorkspace[] | undefin
   return workspaces.length > 0 ? ensureSinglePrimary(workspaces) : undefined;
 }
 
+function isRestorableAttemptOutcome(value: unknown): value is OrchestratorAttemptOutcome {
+  return (
+    value === "running" ||
+    value === "reported" ||
+    value === "failed" ||
+    value === "aborted" ||
+    value === "unknown"
+  );
+}
+
+function isRestorableAcceptanceStatus(
+  value: unknown,
+): value is OrchestratorAcceptanceStatus {
+  return value === "pending" || value === "accepted" || value === "not_evaluated";
+}
+
+function isRestorableAcceptanceItemState(
+  value: unknown,
+): value is OrchestratorAcceptanceItemState {
+  return value === "pending" || value === "satisfied" || value === "waived";
+}
+
+/** Validate a report identity against the run/row/attempt it claims to belong to. */
+function restoreReportIdentity(
+  value: unknown,
+  runId: string,
+  rowRef: string,
+  attemptId: string,
+): OrchestratorReportIdentity | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const report = value as Partial<OrchestratorReportIdentity>;
+  if (report.runId !== runId || report.rowRef !== rowRef) return undefined;
+  if (report.attemptId !== attemptId) return undefined;
+  if (!isRowRevision(report.revision)) return undefined;
+  if (typeof report.recordedAt !== "number" || !Number.isFinite(report.recordedAt)) {
+    return undefined;
+  }
+  return {
+    runId,
+    rowRef,
+    attemptId,
+    revision: report.revision,
+    recordedAt: report.recordedAt,
+  };
+}
+
+/** True for a plain object; the one narrowing step every restored record needs. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Restore retained attempt evidence. It is host-observed data, but it crosses
+ * the session-entry boundary, so every field is re-checked and a malformed
+ * record is dropped rather than trusted or used to fabricate acceptance.
+ */
+function restoreAttemptEvidence(
+  value: unknown,
+): OrchestratorAttemptEvidence | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Partial<OrchestratorAttemptEvidence>;
+  if (typeof record.capturedAt !== "number" || !Number.isFinite(record.capturedAt)) {
+    return undefined;
+  }
+  const baseline = record.baseline as Record<string, unknown> | undefined;
+  if (!baseline || typeof baseline !== "object") return undefined;
+  const kind = baseline.kind;
+  if (kind !== "git" && kind !== "plain" && kind !== "unavailable") return undefined;
+  if (typeof baseline.root !== "string") return undefined;
+  if (!Array.isArray(baseline.dirty)) return undefined;
+  const dirty: Array<{
+    path: string;
+    code: string;
+    fingerprint?: string;
+    fingerprintError?: string;
+  }> = [];
+  for (const entry of baseline.dirty) {
+    if (!entry || typeof entry !== "object") return undefined;
+    const item = entry as {
+      path?: unknown;
+      code?: unknown;
+      fingerprint?: unknown;
+      fingerprintError?: unknown;
+    };
+    if (typeof item.path !== "string" || typeof item.code !== "string") return undefined;
+    if (item.fingerprint !== undefined && typeof item.fingerprint !== "string") {
+      return undefined;
+    }
+    if (
+      item.fingerprintError !== undefined &&
+      typeof item.fingerprintError !== "string"
+    ) {
+      return undefined;
+    }
+    dirty.push({
+      path: item.path,
+      code: item.code,
+      ...(typeof item.fingerprint === "string"
+        ? { fingerprint: item.fingerprint }
+        : {}),
+      ...(typeof item.fingerprintError === "string"
+        ? { fingerprintError: item.fingerprintError }
+        : {}),
+    });
+  }
+  if (typeof baseline.dirtyTruncated !== "boolean") return undefined;
+  let fingerprints: OrchestratorAttemptEvidence["baseline"]["fingerprints"];
+  if (baseline.fingerprints !== undefined) {
+    if (!baseline.fingerprints || typeof baseline.fingerprints !== "object") {
+      return undefined;
+    }
+    const value = baseline.fingerprints as Record<string, unknown>;
+    if (
+      typeof value.total !== "number" ||
+      typeof value.hashed !== "number" ||
+      typeof value.missingState !== "number" ||
+      typeof value.unreadable !== "number" ||
+      !Number.isInteger(value.total) ||
+      !Number.isInteger(value.hashed) ||
+      !Number.isInteger(value.missingState) ||
+      !Number.isInteger(value.unreadable) ||
+      value.total < 0 ||
+      value.hashed < 0 ||
+      value.missingState < 0 ||
+      value.unreadable < 0 ||
+      typeof value.truncated !== "boolean"
+    ) {
+      return undefined;
+    }
+    fingerprints = {
+      total: value.total,
+      hashed: value.hashed,
+      missingState: value.missingState,
+      unreadable: value.unreadable,
+      truncated: value.truncated,
+    };
+  }
+  const delta = record.delta as Record<string, unknown> | undefined;
+  if (!delta || typeof delta !== "object") return undefined;
+  if (typeof delta.available !== "boolean") return undefined;
+  if (!Array.isArray(delta.changedPaths)) return undefined;
+  if (delta.changedPaths.some((path) => typeof path !== "string")) return undefined;
+  if (typeof delta.truncated !== "boolean") return undefined;
+  if (typeof delta.preExistingDirtyCount !== "number") return undefined;
+  if (!Array.isArray(delta.committedPaths)) return undefined;
+  const parseRetention = (input: unknown) => {
+    if (!input || typeof input !== "object") return undefined;
+    const entry = input as Record<string, unknown>;
+    if (
+      typeof entry.observed !== "number" ||
+      typeof entry.retained !== "number" ||
+      typeof entry.omitted !== "number" ||
+      !Number.isInteger(entry.observed) ||
+      !Number.isInteger(entry.retained) ||
+      !Number.isInteger(entry.omitted) ||
+      entry.observed < 0 ||
+      entry.retained < 0 ||
+      entry.retained > entry.observed ||
+      entry.omitted !== entry.observed - entry.retained ||
+      typeof entry.truncated !== "boolean" ||
+      entry.truncated !== entry.omitted > 0
+    ) {
+      return undefined;
+    }
+    return {
+      observed: entry.observed,
+      retained: entry.retained,
+      omitted: entry.omitted,
+      truncated: entry.truncated,
+    };
+  };
+  let coverage: OrchestratorAttemptEvidence["delta"]["coverage"];
+  if (delta.coverage !== undefined) {
+    if (!delta.coverage || typeof delta.coverage !== "object") return undefined;
+    const value = delta.coverage as Record<string, unknown>;
+    if (
+      typeof value.complete !== "boolean" ||
+      !Array.isArray(value.reasons) ||
+      value.reasons.some((reason) => typeof reason !== "string") ||
+      typeof value.baselineDirty !== "number" ||
+      typeof value.fingerprinted !== "number" ||
+      typeof value.unreadable !== "number" ||
+      typeof value.unchangedDirty !== "number" ||
+      typeof value.sameStatusChanged !== "number" ||
+      typeof value.restoredOrRemoved !== "number" ||
+      typeof value.unattributed !== "number" ||
+      typeof value.truncated !== "boolean"
+    ) {
+      return undefined;
+    }
+    const reasons = value.reasons as string[];
+    const claimedComplete =
+      value.complete === true &&
+      fingerprints !== undefined &&
+      value.truncated === false &&
+      reasons.length === 0;
+    coverage = {
+      // A record without comparable baseline fingerprints (or with truncation
+      // gaps) cannot prove a complete comparison, even if a stored flag said so.
+      complete: claimedComplete,
+      reasons:
+        value.complete === true && !claimedComplete
+          ? [
+              ...(fingerprints === undefined
+                ? ["the retained baseline has no comparable fingerprints"]
+                : []),
+              ...(value.truncated === true
+                ? ["the retained baseline comparison was truncated"]
+                : []),
+              ...(reasons.length === 0
+                ? ["the retained baseline comparison coverage was inconsistent"]
+                : []),
+              ...reasons,
+            ]
+          : [...reasons],
+      baselineDirty: value.baselineDirty,
+      fingerprinted: value.fingerprinted,
+      unreadable: value.unreadable,
+      unchangedDirty: value.unchangedDirty,
+      sameStatusChanged: value.sameStatusChanged,
+      restoredOrRemoved: value.restoredOrRemoved,
+      unattributed: value.unattributed,
+      truncated: value.truncated,
+    };
+  } else {
+    coverage = {
+      complete: false,
+      reasons: ["the retained attempt evidence predates baseline coverage recording"],
+      baselineDirty: dirty.length,
+      fingerprinted: fingerprints?.hashed ?? 0,
+      unreadable: fingerprints?.unreadable ?? dirty.length,
+      unchangedDirty: 0,
+      sameStatusChanged: 0,
+      restoredOrRemoved: 0,
+      unattributed: 0,
+      truncated: baseline.dirtyTruncated,
+    };
+  }
+  const commandRetention =
+    record.commandRetention === undefined
+      ? undefined
+      : parseRetention(record.commandRetention);
+  if (record.commandRetention !== undefined && !commandRetention) return undefined;
+  const mutationRetention =
+    record.mutationRetention === undefined
+      ? undefined
+      : parseRetention(record.mutationRetention);
+  if (record.mutationRetention !== undefined && !mutationRetention) return undefined;
+  const skippedRetention =
+    record.skippedRetention === undefined
+      ? undefined
+      : parseRetention(record.skippedRetention);
+  if (record.skippedRetention !== undefined && !skippedRetention) return undefined;
+  const commands = record.commands;
+  if (!Array.isArray(commands)) return undefined;
+  for (const command of commands) {
+    if (!isRecord(command)) return undefined;
+    const entry = command;
+    if (typeof entry.id !== "string" || typeof entry.tool !== "string") return undefined;
+    if (typeof entry.command !== "string" || typeof entry.status !== "string") {
+      return undefined;
+    }
+    if (typeof entry.observedAt !== "number") return undefined;
+    if (typeof entry.redacted !== "boolean") return undefined;
+    if (typeof entry.commandTruncated !== "boolean") return undefined;
+    if (entry.exitCode !== undefined && typeof entry.exitCode !== "number") {
+      return undefined;
+    }
+    if (entry.durationMs !== undefined && typeof entry.durationMs !== "number") {
+      return undefined;
+    }
+    if (entry.detail !== undefined && typeof entry.detail !== "string") return undefined;
+  }
+  const mutations = record.mutations;
+  if (!Array.isArray(mutations)) return undefined;
+  for (const mutation of mutations) {
+    if (!isRecord(mutation)) return undefined;
+    const entry = mutation;
+    if (typeof entry.path !== "string" || typeof entry.tool !== "string") return undefined;
+    if (typeof entry.observedAt !== "number") return undefined;
+  }
+  const skipped = record.skipped;
+  if (!Array.isArray(skipped)) return undefined;
+  for (const check of skipped) {
+    if (!isRecord(check)) return undefined;
+    const entry = check;
+    if (typeof entry.check !== "string" || typeof entry.reason !== "string") {
+      return undefined;
+    }
+    if (typeof entry.policy !== "boolean") return undefined;
+  }
+  const notes = record.notes;
+  if (!Array.isArray(notes) || notes.some((note) => typeof note !== "string")) {
+    return undefined;
+  }
+  return {
+    capturedAt: record.capturedAt,
+    baseline: {
+      kind,
+      root: baseline.root,
+      capturedAt:
+        typeof baseline.capturedAt === "number" ? baseline.capturedAt : record.capturedAt,
+      ...(typeof baseline.head === "string" ? { head: baseline.head } : {}),
+      dirty,
+      dirtyTruncated: baseline.dirtyTruncated,
+      ...(fingerprints ? { fingerprints } : {}),
+      ...(typeof baseline.reason === "string" ? { reason: baseline.reason } : {}),
+    },
+    delta: {
+      available: delta.available,
+      ...(typeof delta.reason === "string" ? { reason: delta.reason } : {}),
+      changedPaths: delta.changedPaths as string[],
+      truncated: delta.truncated,
+      preExistingDirtyCount: delta.preExistingDirtyCount,
+      ...(typeof delta.baselineHead === "string"
+        ? { baselineHead: delta.baselineHead }
+        : {}),
+      ...(typeof delta.head === "string" ? { head: delta.head } : {}),
+      committedPaths: delta.committedPaths as string[],
+      coverage,
+    },
+    commands: commands as OrchestratorAttemptEvidence["commands"],
+    ...(commandRetention ? { commandRetention } : {}),
+    mutations: mutations as OrchestratorAttemptEvidence["mutations"],
+    ...(mutationRetention ? { mutationRetention } : {}),
+    skipped: skipped as OrchestratorAttemptEvidence["skipped"],
+    ...(skippedRetention ? { skippedRetention } : {}),
+    notes: notes as string[],
+  };
+}
+
+function restoreTodoSummary(
+  value: unknown,
+): OrchestratorAttemptTodoSummary | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const count = (input: unknown): number | undefined =>
+    typeof input === "number" && Number.isSafeInteger(input) && input >= 0
+      ? input
+      : undefined;
+  const total = count(record.total);
+  const completed = count(record.completed);
+  const cancelled = count(record.cancelled);
+  const open = count(record.open);
+  if (
+    total === undefined ||
+    completed === undefined ||
+    cancelled === undefined ||
+    open === undefined ||
+    completed + cancelled + open !== total
+  ) {
+    return undefined;
+  }
+  const parseItems = (input: unknown) => {
+    if (!Array.isArray(input)) return undefined;
+    const out: Array<{ step: number; text: string }> = [];
+    for (const entry of input) {
+      if (!entry || typeof entry !== "object") return undefined;
+      const item = entry as { step?: unknown; text?: unknown };
+      if (typeof item.step !== "number" || !Number.isSafeInteger(item.step)) {
+        return undefined;
+      }
+      if (typeof item.text !== "string") return undefined;
+      out.push({ step: item.step, text: item.text });
+    }
+    return out;
+  };
+  const cancelledItems = parseItems(record.cancelledItems);
+  const openItems = parseItems(record.openItems);
+  if (!cancelledItems || !openItems) return undefined;
+  return { total, completed, cancelled, open, cancelledItems, openItems };
+}
+
+function restoreAttempt(
+  value: unknown,
+  runId: string,
+  rowRef: string,
+): OrchestratorAttempt | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const attempt = value as Partial<OrchestratorAttempt>;
+  const attemptId = typeof attempt.attemptId === "string" ? attempt.attemptId.trim() : "";
+  if (!attemptId) return undefined;
+  if (attempt.kind !== "fresh" && attempt.kind !== "continue") return undefined;
+  if (typeof attempt.instruction !== "string") return undefined;
+  if (typeof attempt.startedAt !== "number" || !Number.isFinite(attempt.startedAt)) {
+    return undefined;
+  }
+  if (
+    attempt.endedAt !== undefined &&
+    (typeof attempt.endedAt !== "number" || !Number.isFinite(attempt.endedAt))
+  ) {
+    return undefined;
+  }
+  if (!isRestorableAttemptOutcome(attempt.outcome)) return undefined;
+  if (attempt.sessionId !== undefined && typeof attempt.sessionId !== "string") {
+    return undefined;
+  }
+  if (attempt.reason !== undefined && typeof attempt.reason !== "string") {
+    return undefined;
+  }
+  const report =
+    attempt.report === undefined
+      ? undefined
+      : restoreReportIdentity(attempt.report, runId, rowRef, attemptId);
+  if (attempt.report !== undefined && !report) return undefined;
+  const evidence =
+    attempt.evidence === undefined
+      ? undefined
+      : restoreAttemptEvidence(attempt.evidence);
+  if (attempt.evidence !== undefined && !evidence) return undefined;
+  const todos =
+    attempt.todos === undefined ? undefined : restoreTodoSummary(attempt.todos);
+  if (attempt.todos !== undefined && !todos) return undefined;
+  if (attempt.outcome === "reported" && !report) return undefined;
+  if (attempt.outcome === "running" && report) return undefined;
+  if (attempt.outcome === "unknown" && report) return undefined;
+  return {
+    attemptId,
+    ...(typeof attempt.sessionId === "string" ? { sessionId: attempt.sessionId } : {}),
+    kind: attempt.kind,
+    instruction: attempt.instruction,
+    startedAt: attempt.startedAt,
+    ...(typeof attempt.endedAt === "number" ? { endedAt: attempt.endedAt } : {}),
+    outcome: attempt.outcome,
+    ...(report ? { report } : {}),
+    ...(typeof attempt.reason === "string" ? { reason: attempt.reason } : {}),
+    ...(evidence ? { evidence } : {}),
+    ...(todos ? { todos } : {}),
+  };
+}
+
+function restoreAttempts(
+  value: unknown,
+  runId: string,
+  rowRef: string,
+): OrchestratorAttempt[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const attempts: OrchestratorAttempt[] = [];
+  for (const entry of value) {
+    const attempt = restoreAttempt(entry, runId, rowRef);
+    if (!attempt || seen.has(attempt.attemptId)) return undefined;
+    seen.add(attempt.attemptId);
+    attempts.push(attempt);
+  }
+  return attempts;
+}
+
+function restoreAuthorization(
+  value: unknown,
+): OrchestratorAcceptanceAuthorization | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const authorization = value as Partial<OrchestratorAcceptanceAuthorization>;
+  const decisionId =
+    typeof authorization.decisionId === "string" ? authorization.decisionId.trim() : "";
+  if (!decisionId) return undefined;
+  if (
+    typeof authorization.authorizedAt !== "number" ||
+    !Number.isFinite(authorization.authorizedAt)
+  ) {
+    return undefined;
+  }
+  const reason =
+    typeof authorization.reason === "string" ? authorization.reason.trim() : "";
+  if (!reason) return undefined;
+  const scope = authorization.scope;
+  if (!scope || typeof scope !== "object") return undefined;
+  if (typeof scope.runId !== "string" || !scope.runId.trim()) return undefined;
+  if (typeof scope.rowRef !== "string" || !scope.rowRef.trim()) return undefined;
+  if (scope.attemptId !== null && typeof scope.attemptId !== "string") {
+    return undefined;
+  }
+  if (!isRowRevision(scope.revision)) return undefined;
+  const reviewedItemIds = Array.isArray(authorization.reviewedItemIds)
+    ? authorization.reviewedItemIds.filter(
+        (entry): entry is string => typeof entry === "string",
+      )
+    : undefined;
+  return {
+    decisionId,
+    authorizedAt: authorization.authorizedAt,
+    reason,
+    scope: {
+      runId: scope.runId,
+      rowRef: scope.rowRef,
+      attemptId: scope.attemptId,
+      revision: scope.revision,
+    },
+    ...(reviewedItemIds && reviewedItemIds.length > 0
+      ? { reviewedItemIds }
+      : {}),
+  };
+}
+
+function restoreAcceptance(value: unknown): OrchestratorRowAcceptance | undefined {
+  if (value === undefined) return emptyAcceptance();
+  if (!value || typeof value !== "object") return undefined;
+  const acceptance = value as Partial<OrchestratorRowAcceptance>;
+  if (!isRestorableAcceptanceStatus(acceptance.status)) return undefined;
+  if (!Array.isArray(acceptance.items)) return undefined;
+  if (!Array.isArray(acceptance.evidence)) return undefined;
+  const items: OrchestratorAcceptanceItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of acceptance.items) {
+    if (!entry || typeof entry !== "object") return undefined;
+    const item = entry as Partial<OrchestratorAcceptanceItem>;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const text = typeof item.text === "string" ? item.text.trim() : "";
+    if (!id || !text || seen.has(id) || !isRestorableAcceptanceItemState(item.state)) {
+      return undefined;
+    }
+    let check: OrchestratorAcceptanceCheck | undefined;
+    if (item.check !== undefined) {
+      check = restoreAcceptanceCheck(item.check);
+      if (!check) return undefined;
+    }
+    seen.add(id);
+    items.push({ id, text, state: item.state, ...(check ? { check } : {}) });
+  }
+  const evidence: string[] = [];
+  for (const entry of acceptance.evidence) {
+    if (typeof entry !== "string") return undefined;
+    evidence.push(entry);
+  }
+  if (acceptance.acceptedAt !== undefined && !Number.isFinite(acceptance.acceptedAt)) {
+    return undefined;
+  }
+  if (
+    acceptance.acceptedRevision !== undefined &&
+    !isRowRevision(acceptance.acceptedRevision)
+  ) {
+    return undefined;
+  }
+  if (
+    acceptance.acceptedAttemptId !== undefined &&
+    typeof acceptance.acceptedAttemptId !== "string"
+  ) {
+    return undefined;
+  }
+  if (acceptance.overrideReason !== undefined && typeof acceptance.overrideReason !== "string") {
+    return undefined;
+  }
+  if (acceptance.legacy !== undefined && typeof acceptance.legacy !== "boolean") {
+    return undefined;
+  }
+  const authorization =
+    acceptance.authorization === undefined
+      ? undefined
+      : restoreAuthorization(acceptance.authorization);
+  if (acceptance.authorization !== undefined && !authorization) return undefined;
+  return {
+    status: acceptance.status,
+    items,
+    evidence,
+    ...(typeof acceptance.acceptedAt === "number" ? { acceptedAt: acceptance.acceptedAt } : {}),
+    ...(isRowRevision(acceptance.acceptedRevision)
+      ? { acceptedRevision: acceptance.acceptedRevision }
+      : {}),
+    ...(typeof acceptance.acceptedAttemptId === "string"
+      ? { acceptedAttemptId: acceptance.acceptedAttemptId }
+      : {}),
+    ...(typeof acceptance.overrideReason === "string"
+      ? { overrideReason: acceptance.overrideReason }
+      : {}),
+    ...(authorization ? { authorization } : {}),
+    ...(acceptance.legacy === true ? { legacy: true } : {}),
+  };
+}
+
+function restoreContract(value: unknown): OrchestratorRowContract | undefined {
+  if (value === undefined) return emptyContract();
+  const parsed = parseOrchestratorChildContract(value);
+  if (!parsed.ok) return undefined;
+  return {
+    hardConstraints: [...parsed.contract.hardConstraints],
+    forbiddenTools: [...parsed.contract.forbiddenTools],
+    shellQuarantine: parsed.contract.shellQuarantine,
+  };
+}
+
 function restoreRow(
   entry: unknown,
   workspaceIds: ReadonlySet<string>,
+  options: { runId: string; legacy: boolean },
 ): OrchestratorRunRow | undefined {
   if (!entry || typeof entry !== "object") return undefined;
   const row = entry as Partial<OrchestratorRunRow>;
@@ -447,7 +2319,7 @@ function restoreRow(
     typeof row.workspaceId === "string" && workspaceIds.has(row.workspaceId)
       ? row.workspaceId
       : undefined;
-  return {
+  const base = {
     ref,
     text: row.text,
     ...(typeof row.instruction === "string" ? { instruction: row.instruction } : {}),
@@ -456,7 +2328,41 @@ function restoreRow(
     ...(workspaceId ? { workspaceId } : {}),
     ...(typeof row.cwd === "string" ? { cwd: row.cwd } : {}),
   };
+  if (options.legacy) {
+    // A v1 row never recorded attempts. Preserve its status/report text, but
+    // mark the count unknown and acceptance not evaluated: no invented ids,
+    // no invented evidence and no silently trusted report.
+    return {
+      ...base,
+      revision: 0,
+      attempts: [],
+      attemptsUnknown: true,
+      acceptance: emptyAcceptance(true),
+      contract: emptyContract(),
+    };
+  }
+  if (!isRowRevision(row.revision)) return undefined;
+  if (row.attemptsUnknown !== undefined && typeof row.attemptsUnknown !== "boolean") {
+    return undefined;
+  }
+  const attempts = restoreAttempts(row.attempts, options.runId, ref);
+  if (!attempts) return undefined;
+  const acceptance = restoreAcceptance(row.acceptance);
+  if (!acceptance) return undefined;
+  const contract = restoreContract(row.contract);
+  if (!contract) return undefined;
+  const latest = attempts.length > 0 ? attempts[attempts.length - 1] : undefined;
+  if (latest?.report && base.lastReport === undefined) return undefined;
+  return {
+    ...base,
+    revision: row.revision,
+    attempts,
+    ...(row.attemptsUnknown === true ? { attemptsUnknown: true } : {}),
+    acceptance,
+    contract,
+  };
 }
+
 
 function restorePhase(value: unknown): OrchestratorRunPhase {
   return value === "running" ||
@@ -471,20 +2377,23 @@ function restorePhase(value: unknown): OrchestratorRunPhase {
 export function restoreOrchestratorRun(value: unknown): OrchestratorRun | undefined {
   if (!value || typeof value !== "object") return undefined;
   const record = value as Partial<OrchestratorRun>;
-  if (record.schemaVersion !== ORCHESTRATOR_RUN_SCHEMA_VERSION) return undefined;
+  const version = (record as { schemaVersion?: unknown }).schemaVersion;
+  const legacy = version === ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION;
+  if (!legacy && version !== ORCHESTRATOR_RUN_SCHEMA_VERSION) return undefined;
   if (typeof record.runId !== "string" || !record.runId.trim()) return undefined;
+  const runId = record.runId;
   if (!Array.isArray(record.rows)) return undefined;
   // Older records have no workspaces at all; they must still restore.
   const workspaces = restoreWorkspaces(record.workspaces);
   const workspaceIds = new Set(workspaces?.map((workspace) => workspace.id) ?? []);
   const rows = record.rows
-    .map((entry) => restoreRow(entry, workspaceIds))
+    .map((entry) => restoreRow(entry, workspaceIds, { runId, legacy }))
     .filter((row): row is OrchestratorRunRow => row !== undefined);
   if (rows.length === 0) return undefined;
   const phase = restorePhase(record.phase);
   return {
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
-    runId: record.runId,
+    runId,
     ...(typeof record.planPath === "string" ? { planPath: record.planPath } : {}),
     title: typeof record.title === "string" && record.title.trim() ? record.title : "Orchestrator work",
     rows,

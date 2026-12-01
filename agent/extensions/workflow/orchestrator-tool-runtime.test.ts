@@ -1,9 +1,10 @@
 /**
  * Parent tool adapter tests.
  *
- * These pin the thin layer between the four descriptors and the extension
- * services: input normalization, the stored-instruction retry, and the
- * eligibility refusals. No SDK or terminal is involved.
+ * These pin the thin layer between the seven descriptors and the extension
+ * services: input normalization, the stored-instruction retry, the bounded
+ * continue admission, the acceptance request shape and the eligibility
+ * refusals. No SDK or terminal is involved.
  */
 
 import assert from "node:assert/strict";
@@ -54,7 +55,7 @@ function harness(overrides: Partial<ParentToolPorts> = {}) {
 }
 
 test("the adapter schema version tracks the changed surface", () => {
-  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 4);
+  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 5);
 });
 
 test("start forwards the step union and workspace declarations", async () => {
@@ -98,6 +99,64 @@ test("status is refused when this session may not orchestrate", async () => {
   if (!result.ok) assert.match(result.text, /Orchestrator mode only/);
 });
 
+test("status detail validates selectors and forwards only the requested page", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const { runtime } = harness({
+    statusDetail: (input) => {
+      seen.push({ ...input });
+      return {
+        ok: true,
+        text: `detail row ${input.rowRef} attempt ${input.attemptId ?? "latest"} page ${input.page ?? 1}/${input.pageSize ?? 20}`,
+        details: { rowRef: input.rowRef },
+      };
+    },
+  });
+  const detail = await runtime.call("orchestrator_status", {
+    rowRef: " 2 ",
+    attemptId: " attempt-1 ",
+    page: 2,
+    pageSize: 5,
+  });
+  assert.equal(detail.ok, true);
+  if (detail.ok) {
+    assert.match(detail.text, /detail row 2 attempt attempt-1 page 2\/5/);
+    assert.deepEqual(detail.details, { rowRef: "2" });
+  }
+  assert.deepEqual(seen, [
+    { rowRef: "2", attemptId: "attempt-1", page: 2, pageSize: 5 },
+  ]);
+});
+
+test("status detail refuses a missing rowRef, bad bounds and an unbound detail port", async () => {
+  const bound = harness({
+    statusDetail: () => ({ ok: true, text: "never", details: {} }),
+  });
+  const noRow = await bound.runtime.call("orchestrator_status", { page: 1 });
+  assert.equal(noRow.ok, false);
+  if (!noRow.ok) assert.match(noRow.text, /needs an explicit `rowRef`/);
+
+  for (const params of [
+    { rowRef: "1", page: 0 },
+    { rowRef: "1", page: 1.5 },
+    { rowRef: "1", pageSize: 0 },
+    { rowRef: "1", pageSize: 51 },
+  ]) {
+    const refused = await bound.runtime.call("orchestrator_status", params);
+    assert.equal(refused.ok, false, JSON.stringify(params));
+    if (!refused.ok) assert.match(refused.text, /nothing was selected/);
+  }
+
+  const unbound = harness();
+  const unavailable = await unbound.runtime.call("orchestrator_status", {
+    rowRef: "1",
+  });
+  assert.equal(unavailable.ok, false);
+  if (!unavailable.ok) {
+    assert.equal(unavailable.code, "unavailable");
+    assert.match(unavailable.text, /detail is not bound/);
+  }
+});
+
 test("dispatch requires instructions and forwards them with the row", async () => {
   const { runtime, calls } = harness();
   const missing = await runtime.call("orchestrator_dispatch", {});
@@ -128,6 +187,7 @@ test("retry re-dispatches the current row with its stored instruction", async ()
   assert.deepEqual(calls.dispatch, {
     rowRef: "1",
     instructions: "Stored instruction for row one.",
+    fresh: true,
   });
 });
 
@@ -135,7 +195,7 @@ test("retry of a named row falls back to the row text when no instruction is sto
   const { runtime, calls } = harness();
   const result = await runtime.call("orchestrator_retry", { rowRef: "2" });
   assert.equal(result.ok, true);
-  assert.deepEqual(calls.dispatch, { rowRef: "2", instructions: "second" });
+  assert.deepEqual(calls.dispatch, { rowRef: "2", instructions: "second", fresh: true });
 });
 
 test("retry accepts the legacy task-<ref> form and an explicit instruction", async () => {
@@ -145,7 +205,11 @@ test("retry accepts the legacy task-<ref> form and an explicit instruction", asy
     instructions: "Amended instruction.",
   });
   assert.equal(result.ok, true);
-  assert.deepEqual(calls.dispatch, { rowRef: "2", instructions: "Amended instruction." });
+  assert.deepEqual(calls.dispatch, {
+    rowRef: "2",
+    instructions: "Amended instruction.",
+    fresh: true,
+  });
 });
 
 test("abort requires a reason, forwards it and accepts the truthful idle result", async () => {
@@ -195,10 +259,11 @@ test("retry forwards an amended instruction so the parent can loop back", async 
   assert.deepEqual(calls.dispatch, {
     rowRef: "1",
     instructions: "The test at src/a.test.ts still fails; fix it and rerun.",
+    fresh: true,
   });
 });
 
-test("registration exposes exactly the five descriptors", () => {
+test("registration exposes exactly the seven descriptors", () => {
   const { runtime } = harness();
   const registered: string[] = [];
   const outcome = runtime.register({
@@ -210,10 +275,323 @@ test("registration exposes exactly the five descriptors", () => {
   assert.deepEqual(registered, [
     "orchestrator_start",
     "orchestrator_dispatch",
+    "orchestrator_continue",
     "orchestrator_status",
     "orchestrator_retry",
     "orchestrator_abort",
+    "orchestrator_accept",
   ]);
   assert.deepEqual(outcome.registered, registered);
   assert.equal(outcome.refused, null);
+});
+
+test("accept forwards the exact identity/revision/evidence request", async () => {
+  const calls: unknown[] = [];
+  const { runtime } = harness({
+    accept: async (input) => {
+      calls.push(input);
+      return {
+        ok: true as const,
+        text: "accepted",
+        details: { rowRevision: 5, attemptId: input.expectedAttemptId },
+      };
+    },
+  });
+  const result = await runtime.call("orchestrator_accept", {
+    rowRef: "1",
+    expectedRunId: "run-1",
+    expectedAttemptId: "a1",
+    expectedRevision: 4,
+    evidenceSummary: "read the report and its evidence",
+    overrideReason: "  ",
+    // A model-supplied flag must never reach the gate as authorization.
+    authorized: true,
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [
+    {
+      rowRef: "1",
+      expectedRunId: "run-1",
+      expectedAttemptId: "a1",
+      expectedRevision: 4,
+      evidenceSummary: "read the report and its evidence",
+    },
+  ]);
+});
+
+test("accept accepts expectedAttemptId:null for the legacy path", async () => {
+  const calls: unknown[] = [];
+  const { runtime } = harness({
+    accept: async (input) => {
+      calls.push(input);
+      return { ok: true as const, text: "accepted", details: {} };
+    },
+  });
+  const result = await runtime.call("orchestrator_accept", {
+    rowRef: "1",
+    expectedRunId: "run-1",
+    expectedAttemptId: null,
+    expectedRevision: 0,
+    evidenceSummary: "migrated legacy row",
+    overrideReason: "user authorized",
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [
+    {
+      rowRef: "1",
+      expectedRunId: "run-1",
+      expectedAttemptId: null,
+      expectedRevision: 0,
+      evidenceSummary: "migrated legacy row",
+      overrideReason: "user authorized",
+    },
+  ]);
+});
+
+test("accept refuses an incomplete identity/revision request before any port", async () => {
+  let called = 0;
+  const { runtime } = harness({
+    accept: async () => {
+      called += 1;
+      return { ok: true as const, text: "accepted", details: {} };
+    },
+  });
+  const base = {
+    rowRef: "1",
+    expectedRunId: "run-1",
+    expectedAttemptId: "a1",
+    expectedRevision: 4,
+    evidenceSummary: "reviewed",
+  };
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ ...base, rowRef: "" }, "rowRef"],
+    [{ ...base, expectedRunId: "  " }, "expectedRunId"],
+    [{ ...base, expectedAttemptId: undefined }, "expectedAttemptId"],
+    [{ ...base, expectedRevision: 1.5 }, "expectedRevision"],
+    [{ ...base, expectedRevision: -1 }, "expectedRevision"],
+    [{ ...base, expectedRevision: "4" }, "expectedRevision"],
+    [{ ...base, evidenceSummary: "   " }, "evidenceSummary"],
+  ];
+  for (const [params, label] of cases) {
+    const result = await runtime.call("orchestrator_accept", params);
+    assert.equal(result.ok, false, label);
+    if (!result.ok) assert.equal(result.code, "invalid", label);
+  }
+  assert.equal(called, 0);
+});
+
+test("accept without a bound gate is a clean refusal", async () => {
+  const { runtime } = harness();
+  const result = await runtime.call("orchestrator_accept", {
+    rowRef: "1",
+    expectedRunId: "run-1",
+    expectedAttemptId: "a1",
+    expectedRevision: 1,
+    evidenceSummary: "reviewed",
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.code, "unavailable");
+    assert.match(result.text, /nothing was accepted/);
+  }
+});
+
+test("continue forwards the bounded repair to the continuation admission", async () => {
+  const calls: Array<{ rowRef?: string; repair?: string }> = [];
+  const { runtime } = harness({
+    continueWork: async (input) => {
+      calls.push(input);
+      return { ok: true, text: "continued the warm child", details: { attemptId: "a2" } };
+    },
+  });
+  const result = await runtime.call("orchestrator_continue", {
+    rowRef: " 1 ",
+    repair: "  rerun the failing check  ",
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.tool, "orchestrator_continue");
+  assert.match(result.text, /continued the warm child/);
+  assert.deepEqual(calls, [{ rowRef: "1", repair: "rerun the failing check" }]);
+});
+
+test("continue refuses an oversized repair before the admission port", async () => {
+  let called = 0;
+  const { runtime } = harness({
+    continueWork: async () => {
+      called += 1;
+      return { ok: true, text: "unexpected", details: {} };
+    },
+  });
+  const result = await runtime.call("orchestrator_continue", {
+    repair: "r".repeat(4_001),
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.code, "invalid");
+    assert.match(result.text, /bounded to 4000/);
+  }
+  assert.equal(called, 0, "nothing reached the controller");
+});
+
+test("continue without a bound admission is a clean refusal", async () => {
+  const { runtime } = harness();
+  const result = await runtime.call("orchestrator_continue", { repair: "x" });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.code, "unavailable");
+    assert.match(result.text, /retained child was left untouched/);
+  }
+});
+
+// ── Advisory size, shared cap and the acceptance decode boundary ──────
+
+test("a long instruction only warns: the adapter forwards the advisory diagnostic", async () => {
+  const long = `BEGIN\n${"i".repeat(8_100)}\nEND`;
+  const { runtime, calls } = harness({
+    dispatch: async (input) => {
+      calls.dispatch = input;
+      return {
+        ok: true as const,
+        text: "Dispatched row 1/1 as a fresh child.",
+        details: {
+          attemptId: "a1",
+          instructionChars: String(input.instructions).length,
+          kickoffChars: 8_250,
+          instructionWarning:
+            "Instruction length 8110 exceeds advisory threshold 8000; delivery is decided by the full 12000-character kickoff budget.",
+        },
+      };
+    },
+  });
+  const result = await runtime.call("orchestrator_dispatch", {
+    rowRef: "1",
+    instructions: long,
+  });
+  assert.equal(result.ok, true, "an above-threshold instruction is delivered, not refused");
+  if (!result.ok) return;
+  const details = result.details as {
+    instructionWarning?: string;
+    instructionChars?: number;
+    kickoffChars?: number;
+  };
+  assert.match(
+    String(details.instructionWarning),
+    /advisory threshold 8000; delivery is decided by the full 12000-character kickoff budget/,
+  );
+  assert.equal(details.instructionChars, long.length);
+  // The warning is advice, never a silent slice: the full text reached the port.
+  assert.equal((calls.dispatch as { instructions: string }).instructions, long);
+});
+
+test("tool and operator routes share the cap: no adapter counts or invents a refusal", async () => {
+  const capText =
+    "Row 1 has used 5 of 5 work rounds (dispatch, retry, continue). Nothing was started.";
+  const refusals: string[] = [];
+  const { runtime } = harness({
+    dispatch: async () => {
+      return { ok: false as const, code: "attempt_cap", text: capText };
+    },
+    continueWork: async () => {
+      return { ok: false as const, code: "attempt_cap", text: capText };
+    },
+  });
+  for (const [tool, params] of [
+    ["orchestrator_dispatch", { instructions: "again" }],
+    ["orchestrator_retry", { rowRef: "1" }],
+    ["orchestrator_continue", { repair: "again" }],
+  ] as const) {
+    const result = await runtime.call(tool, params);
+    assert.equal(result.ok, false, tool);
+    if (result.ok) continue;
+    assert.equal(result.code, "attempt_cap", tool);
+    assert.equal(result.text, capText, tool);
+    refusals.push(tool);
+  }
+  assert.deepEqual(refusals, [
+    "orchestrator_dispatch",
+    "orchestrator_retry",
+    "orchestrator_continue",
+  ]);
+});
+
+test("start decodes acceptance criteria with the real check parser", async () => {
+  const { runtime, calls } = harness();
+  const accepted = await runtime.call("orchestrator_start", {
+    steps: [
+      {
+        text: "Row with machine-checkable acceptance",
+        acceptance: [
+          "a plain string criterion stays NOT EVALUATED",
+          { id: "t", text: "tests pass", check: { kind: "command", match: "npm test", exitCode: 0 } },
+          { text: "file exists", check: { kind: "path", path: "src/a.ts" } },
+          { text: "coverage checked", check: { kind: "coverage" } },
+          { text: "  " },
+        ],
+      },
+    ],
+  });
+  assert.equal(accepted.ok, true);
+  assert.deepEqual(calls.start, {
+    steps: [
+      {
+        text: "Row with machine-checkable acceptance",
+        acceptance: [
+          "a plain string criterion stays NOT EVALUATED",
+          {
+            id: "t",
+            text: "tests pass",
+            check: { kind: "command", match: "npm test", exitCode: 0 },
+          },
+          { text: "file exists", check: { kind: "path", path: "src/a.ts" } },
+          { text: "coverage checked", check: { kind: "coverage" } },
+        ],
+      },
+    ],
+  });
+});
+
+test("a malformed acceptance check is refused before start, never dropped or cast", async () => {
+  let called = 0;
+  const { runtime } = harness({
+    start: async () => {
+      called += 1;
+      return { ok: true as const, text: "started", details: {} };
+    },
+  });
+  const cases: Array<[unknown, RegExp]> = [
+    [{ kind: "command" }, /non-empty `match`/],
+    [{ kind: "command", match: "npm test", exitCode: 700 }, /integer 0\.\.255/],
+    [{ kind: "path" }, /non-empty `path`/],
+    [{ kind: "wat" }, /must be "command", "path" or "coverage"/],
+    ["not an object", /must be an object/],
+  ];
+  for (const [check, pattern] of cases) {
+    const result = await runtime.call("orchestrator_start", {
+      steps: [{ text: "row", acceptance: [{ text: "criterion", check }] }],
+    });
+    assert.equal(result.ok, false, JSON.stringify(check));
+    if (result.ok) continue;
+    assert.equal(result.code, "invalid", JSON.stringify(check));
+    assert.match(result.text, pattern, JSON.stringify(check));
+    assert.match(result.text, /invalid acceptance criterion/);
+  }
+  assert.equal(called, 0, "no run was mutated by a malformed criterion");
+});
+
+test("normalizeToolAcceptance narrows to typed criteria and refuses a bad check", async () => {
+  const { normalizeToolAcceptance } = await import("./orchestrator-tool-runtime.ts");
+  assert.deepEqual(
+    normalizeToolAcceptance([
+      "  plain  ",
+      { id: " a ", text: " checked ", check: { kind: "coverage" } },
+    ]),
+    ["plain", { id: "a", text: "checked", check: { kind: "coverage" } }],
+  );
+  assert.equal(normalizeToolAcceptance("nope"), undefined);
+  assert.equal(normalizeToolAcceptance([]), undefined);
+  assert.throws(
+    () => normalizeToolAcceptance([{ text: "bad", check: { kind: "command" } }]),
+    /non-empty `match`/,
+  );
 });
