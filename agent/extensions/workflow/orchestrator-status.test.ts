@@ -85,7 +85,7 @@ function command(
     redacted: id === "secret",
     observedAt: NOW - 5_000,
     status,
-    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(exitCode === undefined ? {} : { exitCode }),
     ...(status === "exit" ? { durationMs: 1_200 } : {}),
     ...(status === "not_run"
       ? { detail: "Shell guard refused: network is disabled" }
@@ -294,16 +294,16 @@ test("reported is labelled warm and offers continue before the checks are evalua
   const text = formatOrchestratorStatus(input);
   assert.match(text, /Child: report ready \(warm, retained\)/);
   assert.match(text, new RegExp(`attempt ${attemptId}`));
-  assert.match(text, /classification: NOT evaluated/);
+  assert.match(text, /classification: parent review required/);
   assert.match(text, /same session retained for another 900s/);
   assert.doesNotMatch(text, /Working|Verifying|already disposed/i);
   assert.match(text, /report is recorded and its Build child is retained warm/);
   assert.match(text, /orchestrator_continue/);
-  assert.match(text, /only if the remaining acceptance items are actually satisfied/);
+  assert.match(text, /You are the decision maker/);
 
   const action = selectNextAction(input);
-  assert.equal(action.kind, "continue");
-  assert.match(action.text, /never dispatch another row/i);
+  assert.equal(action.kind, "accept");
+  assert.match(action.text, /orchestrator_accept/);
 });
 
 test("reported + satisfied evidence suggests accept with copyable identity/revision", () => {

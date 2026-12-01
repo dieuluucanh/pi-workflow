@@ -28,15 +28,20 @@
  *   ## Child summary
  *   <bounded child summary>
  *
- * A 100 % child TODO list is NOT row acceptance: `Row acceptance: evaluated`
- * requires a configured checklist, all required items resolved, observed
- * current-attempt evidence with an available attempt baseline and COMPLETE
- * baseline/retention coverage, and no failed, unknown or in-scope skipped
- * check. Omitted command/skip/mutation records are a coverage gap, not a
- * presentation detail. `Suggested: Complete` is emitted only for an evaluated,
- * fully satisfied row with no external blocker; every other case
- * says `Child slice finished; row acceptance NOT evaluated — parent must review
- * evidence before marking done` (plus the concrete reason) or a policy blocker.
+ * A 100 % child TODO list is NOT row acceptance. `Row acceptance: evaluated`
+ * requires a configured all-machine checklist whose every item is satisfied by
+ * observed current-attempt evidence with an available attempt baseline and
+ * COMPLETE baseline/retention coverage, and no failed, unknown or in-scope
+ * skipped check. A checklist item without a machine `check` is REVIEW-ONLY: it
+ * is reported as `review required` until the Orchestrator parent records its
+ * own bounded rationale on `orchestrator_accept`. A row with no checklist at
+ * all is likewise `review required` against its own text. Neither is a machine
+ * failure, and neither asks the human for routine approval.
+ * Omitted command/skip/mutation records are a coverage gap, not a presentation
+ * detail. `Suggested: Complete` is emitted only for an evaluated, fully
+ * satisfied row with no external blocker; every other clean row says that the
+ * parent must review it or repair it, and an evidence/policy problem says so
+ * with the concrete reason.
  *
  * Pure and dependency-free apart from the shared `TodoItem` type/status helper
  * and type-only evidence shapes, so the whole table is unit-tested without a
@@ -72,6 +77,10 @@ export const MAX_REPORT_DELIVERY_CHARS = 12_000;
 export const NOT_EVALUATED_GUIDANCE =
   "Child slice finished; row acceptance NOT evaluated — parent must review evidence before marking done";
 
+/** The clean-row guidance when the remaining step is parent judgment. */
+export const REVIEW_REQUIRED_GUIDANCE =
+  "Child slice finished; row acceptance awaits the PARENT's review — decide and accept with orchestrator_accept (no routine user approval needed) or repair the row";
+
 export type ChildOutcome = "settled" | "failed" | "aborted";
 
 export interface ChildReportTodoItem {
@@ -93,6 +102,8 @@ export interface ChildChecklistItem {
   id: string;
   text: string;
   state: "pending" | "satisfied" | "waived";
+  /** True when the item carries a machine-checkable requirement. */
+  machine?: boolean;
 }
 
 /** Report identity, including the revision the report was RECORDED against. */
@@ -247,6 +258,7 @@ function normalizeChecklist(
     const id = cleanText((raw as { id?: unknown }).id, 60);
     const text = cleanText((raw as { text?: unknown }).text, MAX_REPORT_ITEM_CHARS);
     const state = (raw as { state?: unknown }).state;
+    const machine = (raw as { machine?: unknown }).machine;
     if (!id || !text || seen.has(id)) continue;
     seen.add(id);
     out.push({
@@ -256,20 +268,32 @@ function normalizeChecklist(
         state === "satisfied" || state === "waived" || state === "pending"
           ? state
           : "pending",
+      ...(machine === true ? { machine: true } : {}),
     });
   }
   return out;
 }
 
 export interface RowAcceptanceEvaluation {
-  status: "evaluated" | "not_evaluated";
-  /** Concrete, bounded reasons the row is not evaluated (empty when evaluated). */
+  /**
+   * `evaluated` = every machine check is satisfied (and no review-only items
+   * remain). `review_required` = the row is clean but needs the parent's own
+   * recorded judgment. `not_evaluated` = evidence/check/open-work blocker.
+   */
+  status: "evaluated" | "review_required" | "not_evaluated";
+  /** Concrete, bounded reasons the row is not evaluated (empty when clean). */
   reasons: string[];
   checklistConfigured: boolean;
   required: number;
   satisfied: number;
   waived: number;
   pending: number;
+  /** Machine-checkable items and their pending count. */
+  machineRequired: number;
+  machinePending: number;
+  /** Review-only items the parent must decide. */
+  reviewRequired: number;
+  reviewPending: ChildChecklistItem[];
   unsatisfied: ChildChecklistItem[];
   evidenceAvailable: boolean;
   commandsPassed: number;
@@ -387,6 +411,12 @@ export function evaluateRowAcceptance(
   const satisfied = checklist.filter((item) => item.state === "satisfied").length;
   const waived = checklist.filter((item) => item.state === "waived").length;
   const unsatisfied = checklist.filter((item) => item.state === "pending");
+  const machineChecklist = checklist.filter((item) => item.machine === true);
+  const reviewChecklist = checklist.filter((item) => item.machine !== true);
+  const machinePendingItems = machineChecklist.filter(
+    (item) => item.state === "pending",
+  );
+  const reviewPending = reviewChecklist.filter((item) => item.state === "pending");
   const pending = unsatisfied.length;
   const reasons: string[] = [];
   const externalBlocker = refusals.length > 0 || policySkipped > 0;
@@ -399,15 +429,14 @@ export function evaluateRowAcceptance(
   if (input.outcome !== "settled") {
     add("the child did not settle", false);
   }
-  if (checklist.length === 0) {
-    add("no row acceptance checklist is configured", false);
-  }
   if (todos.total === 0) {
     add("no child TODO list was reported", false);
   }
-  if (pending > 0) {
+  if (machinePendingItems.length > 0) {
     add(
-      `${pending} of ${checklist.length} required row ${pending === 1 ? "check is" : "checks are"} pending`,
+      `${machinePendingItems.length} of ${machineChecklist.length} machine-checkable row ${
+        machinePendingItems.length === 1 ? "check is" : "checks are"
+      } pending`,
       true,
     );
   }
@@ -459,8 +488,14 @@ export function evaluateRowAcceptance(
     );
   }
   const evidenceAvailable = baselineKind === "git";
-  const status: RowAcceptanceEvaluation["status"] =
-    reasons.length === 0 ? "evaluated" : "not_evaluated";
+  let status: RowAcceptanceEvaluation["status"];
+  if (reasons.length > 0) {
+    status = "not_evaluated";
+  } else if (checklist.length === 0 || reviewPending.length > 0) {
+    status = "review_required";
+  } else {
+    status = "evaluated";
+  }
   return {
     status,
     reasons,
@@ -469,6 +504,10 @@ export function evaluateRowAcceptance(
     satisfied,
     waived,
     pending,
+    machineRequired: machineChecklist.length,
+    machinePending: machinePendingItems.length,
+    reviewRequired: reviewChecklist.length,
+    reviewPending,
     unsatisfied,
     evidenceAvailable,
     commandsPassed,
@@ -504,27 +543,44 @@ export function suggestChildAction(
   evaluation: RowAcceptanceEvaluation,
 ): string {
   if (outcome !== "settled") {
-    return "The child did not complete. Retry the row when the blocker is resolved.";
+    return "The child did not complete. The parent may repair the row with orchestrator_continue/orchestrator_retry when the blocker is resolved, or report it blocked; never accept it as finished.";
   }
-  if (evaluation.status !== "evaluated") {
+  const external = policyRefusals.length > 0 || evaluation.policySkipped > 0;
+  if (evaluation.status === "not_evaluated") {
     const detail =
       evaluation.reasons.length > 0 ? ` (${evaluation.reasons.join("; ")}).` : "";
     if (evaluation.inScopeBlocker) {
-      return `${NOT_EVALUATED_GUIDANCE}${detail} Unfinished in-scope work remains: retry the row with an amended instruction naming the blocker${
-        evaluation.externalBlocker
-          ? "; record the policy refusal as an external deviation"
-          : ""
+      return `${NOT_EVALUATED_GUIDANCE}${detail} Unfinished in-scope work remains: repair the row with an amended instruction naming the blocker${
+        external ? "; record the policy refusal as an external deviation" : ""
       }.`;
     }
-    return `${NOT_EVALUATED_GUIDANCE}${detail}`;
+    return `${NOT_EVALUATED_GUIDANCE}${detail}${
+      external
+        ? " A policy refusal is external: record it as a deviation; do not claim the blocked step passed, and do not ask the user for routine row approval."
+        : ""
+    }`;
   }
-  if (policyRefusals.length > 0 || evaluation.policySkipped > 0) {
-    return "External blocker (policy). Do not re-dispatch; record the deviation, then accept the row only with a host-authorized override or a new current report.";
+  if (evaluation.status === "review_required") {
+    if (!evaluation.checklistConfigured) {
+      return `${REVIEW_REQUIRED_GUIDANCE}: no machine checklist is configured, so review the changed files, command exits and skipped checks against the row text. Record your decision in evidenceSummary.${external ? " A policy refusal is external: record it as a deviation, never as a pass." : ""}`;
+    }
+    const pendingIds = evaluation.reviewPending
+      .map((item) => `\`${item.id}\``)
+      .join(", ");
+    const criterionWord =
+      evaluation.reviewPending.length === 1 ? "criterion is" : "criteria are";
+    const externalNote = external
+      ? " A policy refusal is external: record it as a deviation, never as a pass."
+      : "";
+    return `${REVIEW_REQUIRED_GUIDANCE}: ${evaluation.reviewPending.length} review-only ${criterionWord} pending (${pendingIds}). Call orchestrator_accept with the \`reviews\` array (one bounded rationale per item) plus evidenceSummary; machine checks are already satisfied.${externalNote}`;
   }
   if (todos.total === 0) {
-    return "No child TODO list was reported. Read the summary before accepting.";
+    return "No child TODO list was reported. Read the summary before accepting; the parent still owns the decision.";
   }
-  return "Complete. Run the plan's verification for this row, then call orchestrator_accept with the report's run/attempt ids and ROW revision.";
+  if (external) {
+    return "External blocker (policy). Do not re-dispatch. Record the deviation, then accept the row with your evidenceSummary only if the blocked step is genuinely outside the row and every machine check is satisfied; never claim it passed or ask the user for routine approval.";
+  }
+  return "Complete. Run the plan's verification for this row if it applies, then call orchestrator_accept with the report's run/attempt ids and ROW revision. No routine user approval is needed.";
 }
 
 export interface ChildReportInput {
@@ -667,6 +723,14 @@ function acceptanceLine(evaluation: RowAcceptanceEvaluation): string {
       evaluation.waived > 0 ? `, ${evaluation.waived} waived` : "";
     return `Row acceptance: evaluated — ${evaluation.satisfied}/${evaluation.required} required row checks satisfied${waived}`;
   }
+  if (evaluation.status === "review_required") {
+    const detail = evaluation.checklistConfigured
+      ? `${evaluation.reviewPending.length} review-only criterion(s) need the parent's rationale (${evaluation.reviewPending
+          .map((item) => item.id)
+          .join(", ")})`
+      : "no machine checklist is configured; review the row text against the attempt evidence";
+    return `Row acceptance: review required — ${detail}`;
+  }
   const reason = evaluation.reasons
     .map((entry) => cleanText(entry, 160))
     .join("; ");
@@ -702,7 +766,7 @@ function evidenceExcerptLines(evidence: ChildReportEvidence | undefined): string
       const label = `${command.tool} \`${cleanText(command.command, 200)}\`${command.redacted ? " [command redacted]" : ""}${command.commandTruncated ? " [truncated]" : ""}`;
       if (command.status === "exit") {
         const ms =
-          command.durationMs !== undefined ? ` (${command.durationMs}ms)` : "";
+          command.durationMs === undefined ? "" : ` (${command.durationMs}ms)`;
         lines.push(`- ${label} → exit ${command.exitCode ?? "?"}${ms}`);
       } else {
         const detail = command.detail ? `: ${cleanText(command.detail, 200)}` : "";

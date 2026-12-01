@@ -387,6 +387,7 @@ import { buildChildReport, summarizeChildTodos, boundReportForDelivery } from ".
 import {
   captureAttemptBaseline,
   collectBaselineDelta,
+  MAX_CAPTURE_BYTES,
   type AttemptBaseline,
   type BaselineDelta,
   type ObservedCommand,
@@ -21349,7 +21350,7 @@ export default function workflowExtension(
     return captureAttemptBaseline({
       root,
       kind: workspaceKindForRow(run, row, workspaceId),
-      runGit: (args) => runGitSync([...args], root),
+      runGit: (args, stdin) => runEvidenceGitSync([...args], root, stdin),
       isPathAllowed: resolveBaselinePathGuard(root),
     });
   }
@@ -21391,7 +21392,7 @@ export default function workflowExtension(
     try {
       delta = collectBaselineDelta({
         baseline,
-        runGit: (args) => runGitSync([...args], rootForGuard),
+        runGit: (args, stdin) => runEvidenceGitSync([...args], rootForGuard, stdin),
         isPathAllowed,
       });
     } catch (error: unknown) {
@@ -22023,7 +22024,7 @@ export default function workflowExtension(
     const repairLines =
       outcome === "settled"
         ? [
-            "- In-scope blocker the same session can still repair: call `orchestrator_continue` with this row's `rowRef` and a short bounded repair. It reuses the SAME child/session and task-local TODOs with a NEW attempt id; the stored row instruction is the base, so do not paste it back. Never auto-accept.",
+            "- In-scope blocker the same session can still repair: call `orchestrator_continue` with this row's `rowRef` and a short bounded repair. It reuses the SAME child/session and task-local TODOs with a NEW attempt id; the stored row instruction is the base, so do not paste it back. Repair never commits acceptance by itself; after YOUR review call `orchestrator_accept` explicitly.",
             "- The child is retained only for a bounded warm window. If it has EXPIRED/been RELEASED (`orchestrator_status` shows no owned child and the row is still open), `orchestrator_continue` refuses with 'child released — use orchestrator_retry (fresh)': `orchestrator_retry` is the explicit FRESH-child path, and a fresh retry releases any retained reported child before creating another.",
           ]
         : [
@@ -22035,11 +22036,13 @@ export default function workflowExtension(
       boundReportForDelivery(report),
       "",
       "Read `Status:`, `Row acceptance:` and `Suggested:` first, then branch:",
-      "- `Row acceptance: evaluated` (all required row checks satisfied against real current-attempt evidence) is the ONLY state that can complete a row. A child's 100 % task-local TODO list or a prose 'row complete' is NOT row acceptance.",
-      "- `Row acceptance: not evaluated`: review the changed files, the command exit statuses and every skipped check against the plan row before marking anything done. Do not treat the child's summary as proof.",
+      "- You are the decision maker for this row. Routine acceptance needs NO user approval; escalate only a genuine scope/permission/risk change or the round cap.",
+      "- `Row acceptance: evaluated` means every machine-checkable row criterion is satisfied against real current-attempt evidence; call `orchestrator_accept`. A child's 100 % task-local TODO list or a prose 'row complete' is NOT row acceptance.",
+      "- `Row acceptance: review required` means the row is otherwise clean but YOU must decide: a criterion without a machine `check` needs your bounded `reviews` rationale, and a row with no acceptance list is a whole-row review recorded in `evidenceSummary`. Accept from the report/evidence; do not treat the child's summary as proof and do not ask the user for routine approval.",
+      "- `Row acceptance: not evaluated` means an evidence or machine-check problem: review the changed files, command exit statuses and every skipped check. Repair the row or report it blocked; never claim a failed/unrun check passed. A parent rationale never waives a failed/unrun required check.",
       "- External blocker (a policy refusal such as workflow.commitPolicy: never, a skipped check labelled `policy`, or an action only the user can take): do not re-dispatch. Record the deviation and carry it into your final report to the user.",
       ...repairLines,
-      "- To close the row, use `orchestrator_accept` with the report's run/attempt ids and ROW revision. Acceptance releases a report-ready child first and commits only when no owned child remains. A plain `workflow_todo` write cannot complete a bound run row.",
+      "- To close the row, use `orchestrator_accept` with the report's run/attempt ids, ROW revision, an `evidenceSummary`, and one `reviews` rationale per review-only criterion. Acceptance releases a report-ready child first and commits only when no owned child remains. A plain `workflow_todo` write cannot complete a bound run row.",
       "After dispatch/continue, end your turn: the report is steered into your next step, so do not poll `orchestrator_status`. Run the plan's `## Verification` once before the last row is marked done.",
     ].join("\n");
     try {
@@ -22069,6 +22072,24 @@ export default function workflowExtension(
     // invocation, so a settings change applies without a reload).
     const result = runBoundedGitSync(args, cwd, {
       timeoutMs: orchestratorLimitsFor(currentSessionCtx).config.gitTimeoutMs,
+    });
+    return { ok: result.ok, stdout: result.stdout, stderr: result.stderr };
+  }
+
+  /**
+   * Evidence capture runner: the same bounded timeout, but a capture-sized
+   * output budget and optional stdin for batched read-only queries. This keeps
+   * the 200-row presentation window from truncating the captured baseline.
+   */
+  function runEvidenceGitSync(
+    args: string[],
+    cwd: string,
+    stdin?: string,
+  ): { ok: boolean; stdout: string; stderr: string } {
+    const result = runBoundedGitSync(args, cwd, {
+      timeoutMs: orchestratorLimitsFor(currentSessionCtx).config.gitTimeoutMs,
+      maxOutputChars: MAX_CAPTURE_BYTES,
+      ...(stdin === undefined ? {} : { input: stdin }),
     });
     return { ok: result.ok, stdout: result.stdout, stderr: result.stderr };
   }

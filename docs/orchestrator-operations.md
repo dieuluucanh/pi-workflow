@@ -26,11 +26,20 @@ the tools and reports below, not by prose the child may ignore.
   actual report and retained evidence, runs the plan's `## Verification` before
   the last row is accepted, and says exactly what it ran. The parent does not
   re-run the child's row checks and does not fix the code itself.
-- **A 100 % child TODO list is not row acceptance.** `Suggested: Complete` only
-  appears when row acceptance was evaluated from host-observed evidence; a
-  narrow slice that finished its own list reports
-  `Child slice finished; row acceptance NOT evaluated — parent must review
-  evidence before marking done`.
+- **The parent is the row decision maker.** Routine acceptance needs no user
+  confirmation. Machine-checkable criteria (`check`) are proved only from
+  host-observed evidence; a criterion without a `check` takes the parent's own
+  bounded `reviews` rationale; a row with no checklist is a whole-row review
+  recorded in `evidenceSummary`. A parent rationale never waives a failed/unrun
+  machine check or lost evidence — that needs repair/blockage or a genuine,
+  host-recorded human exception.
+- **A 100 % child TODO list is not row acceptance.** `Row acceptance: evaluated`
+  appears only when every machine check is satisfied from host-observed
+  evidence. A clean row that still needs the parent's judgment says
+  `Row acceptance: review required`; an evidence/check problem says
+  `Row acceptance: not evaluated`. A narrow slice that finished its own list
+  reports `Child slice finished; row acceptance awaits the PARENT's review` or
+  `... NOT evaluated` with the concrete reason.
 - **Unavailable external gates are blocked, not retried.** Native/physical GUI
   interaction, provider authorization, missing dependencies and absent
   full-suite proof are **declared blocked and escalated to the user**. Authoring
@@ -79,9 +88,12 @@ the tools and reports below, not by prose the child may ignore.
    then enters `reported`: it is retained warm for a bounded window instead of
    being released immediately. A report is not automatic acceptance.
 5. The parent reads the report and the retained evidence. It either closes the
-   row through `orchestrator_accept`, repairs an in-scope gap with
-   `orchestrator_continue` (same session, new attempt), or starts an explicitly
-   fresh child with `orchestrator_retry`. It never marks a bound run row done
+   row through `orchestrator_accept` (with `evidenceSummary`, machine-check
+   proof where configured, and one `reviews` rationale per review-only
+   criterion), repairs an in-scope gap with `orchestrator_continue` (same
+   session, new attempt), or starts an explicitly fresh child with
+   `orchestrator_retry`. Routine acceptance opens no user dialog; `overrideReason`
+   is a genuine human exception only. It never marks a bound run row done
    through `workflow_todo`, and never dispatches the next row over an unreviewed
    report.
 6. A concrete in-scope defect is repaired in the held window with

@@ -1,3 +1,14 @@
+> **Current contract update (2026-12-01) — not a run result.** Acceptance is
+> parent-owned: routine row acceptance opens **no user confirmation**. A machine
+> `check` criterion is proved only from host-observed evidence; a criterion
+> without a `check` takes the parent's own bounded `reviews` rationale; a
+> no-checklist row is a whole-row review recorded in `evidenceSummary`. An
+> explicit `overrideReason` is a genuine human exception, not the normal route.
+> Acceptance validates identity/report/duplicates/evidence before releasing a
+> warm child. Evidence capture uses its own budget (10,000 paths / 8 MiB / 120 s)
+> while report/detail pages stay small. The manual matrix below remains
+> **NOT RUN** for this build.
+>
 > **Current contract update (2026-11-30) — not a run result.** The parent tool
 > surface is `orchestrator_start|dispatch|continue|status|retry|abort|accept`.
 > A row closes only through `orchestrator_accept`, which needs the current run

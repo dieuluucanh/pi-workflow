@@ -417,10 +417,10 @@ function rowOf(run: OrchestratorRun, ref = "1"): OrchestratorRunRow {
 }
 
 test("run v2: a new row starts at revision 0 with an empty attempt history", () => {
-  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 2);
+  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 3);
   assert.equal(ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION, 1);
   const run = createOrchestratorRun({ title: "defaults", steps: ["one"], now: 10 });
-  assert.equal(run.schemaVersion, 2);
+  assert.equal(run.schemaVersion, 3);
   const row = rowOf(run);
   assert.equal(row.revision, 0);
   assert.deepEqual(row.attempts, []);
@@ -756,17 +756,21 @@ test("run v2: acceptance requires a current revision, a report and evidence", ()
     expectedRevision: 2,
     attemptId: "a1",
     items: satisfied,
+    reviews: [
+      { itemId: "tests", rationale: "read the output" },
+      { itemId: "docs", rationale: "read the docs diff" },
+    ],
   });
   assert.equal(noEvidence.accepted, false);
   assert.equal(noEvidence.refusal, "evidence_required");
 
-  const missingChecklist = acceptRow(reported, {
+  const wholeRow = acceptRow(reported, {
     rowRef: "1",
     expectedRevision: 2,
     attemptId: "a1",
     evidence: ["tests pass"],
   });
-  assert.equal(missingChecklist.refusal, "checklist_missing");
+  assert.equal(wholeRow.accepted, true, "a no-checklist row is a whole-row parent decision");
 
   const pending = acceptRow(reported, {
     rowRef: "1",
@@ -774,8 +778,18 @@ test("run v2: acceptance requires a current revision, a report and evidence", ()
     attemptId: "a1",
     evidence: ["tests pass"],
     items: [
-      { id: "tests", text: "tests pass", state: "pending" },
-      { id: "docs", text: "docs updated", state: "satisfied" },
+      {
+        id: "tests",
+        text: "tests pass",
+        state: "pending",
+        check: { kind: "coverage" },
+      },
+      {
+        id: "docs",
+        text: "docs updated",
+        state: "satisfied",
+        check: { kind: "coverage" },
+      },
     ],
   });
   assert.equal(pending.refusal, "checklist_incomplete");
@@ -786,6 +800,10 @@ test("run v2: acceptance requires a current revision, a report and evidence", ()
     attemptId: "a1",
     evidence: ["tests pass"],
     items: satisfied,
+    reviews: [
+      { itemId: "tests", rationale: "read the output" },
+      { itemId: "docs", rationale: "read the docs diff" },
+    ],
     now: 6,
   });
   assert.equal(accepted.accepted, true);
@@ -1028,6 +1046,7 @@ test("run v2: a new current report on a legacy row creates real evidence", () =>
     attemptId: "new-2",
     evidence: ["new command output"],
     items: [{ id: "evidence", text: "new command output", state: "satisfied" }],
+    reviews: [{ itemId: "evidence", rationale: "read the new output" }],
     now: 7,
   });
   assert.equal(accepted.accepted, true);
@@ -1077,13 +1096,14 @@ test("run v2: a new snapshot round-trips every new field", () => {
     expectedRevision: rowOf(second).revision,
     attemptId: "a2",
     evidence: ["tests pass"],
+    reviews: [{ itemId: "tests", rationale: "read the focused output" }],
     now: 8,
   });
   assert.equal(accepted.accepted, true);
 
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(accepted.run)));
   assert.deepEqual(restored, accepted.run);
-  assert.equal(restored?.schemaVersion, 2);
+  assert.equal(restored?.schemaVersion, 3);
   assert.equal(restored?.rows[0]?.attempts.length, 2);
 });
 
@@ -1117,13 +1137,18 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
       `revision ${String(revision)} must be rejected`,
     );
   }
-  for (const version of [0, 3, 99, undefined, "1"]) {
+  for (const version of [0, 4, 99, undefined, "1"]) {
     assert.equal(
       restoreOrchestratorRun({ ...base, schemaVersion: version }),
       undefined,
       `schema ${String(version)} must be rejected`,
     );
   }
+  assert.equal(
+    restoreOrchestratorRun({ ...base, schemaVersion: 3 })?.schemaVersion,
+    3,
+    "a v3 snapshot loads",
+  );
 
   const attempt = {
     attemptId: "a1",

@@ -398,6 +398,7 @@ test("cap: acceptance/abort stay available and a cap never fabricates either", (
     expectedRevision: runRow(checked, "1")?.revision ?? 0,
     attemptId: lastId,
     evidence: ["reviewed"],
+    reviews: [{ itemId: "evidence", rationale: "reviewed the explicit evidence" }],
     now: 50,
   });
   assert.equal(accepted.accepted, true);

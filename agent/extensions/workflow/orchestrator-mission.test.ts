@@ -50,7 +50,7 @@ test("the mission routes external and in-scope blockers separately", () => {
   assert.match(text, /SAME child\/session/);
   assert.match(text, /orchestrator_retry with amended `instructions`/);
   assert.match(text, /explicit FRESH child/);
-  assert.match(text, /accepts the row automatically/i);
+  assert.match(text, /Repair and retry never commit acceptance/i);
   assert.match(text, /final message must list each row's outcome/i);
   assert.doesNotMatch(text, /mark it done"\s*,\s*"If it is blocked/i);
 });
@@ -75,7 +75,7 @@ test("row counts are done/total, never accepted", () => {
     taskCounts: { done: 2, total: 5 },
   });
   assert.match(text, /2\/5 rows done/);
-  assert.doesNotMatch(text, /accepted/i);
+  assert.doesNotMatch(text, /2\/5 rows accepted/);
 });
 
 test("every run phase has a next action, and unbound stays available", () => {
@@ -113,10 +113,10 @@ test("the mission teaches that a terminal run is replaceable", () => {
 });
 
 test("the mission version is bumped for the contract change", () => {
-  assert.equal(ORCHESTRATOR_MISSION_VERSION, 9);
+  assert.equal(ORCHESTRATOR_MISSION_VERSION, 10);
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
-    /mission v9/,
+    /mission v10/,
   );
 });
 

@@ -35,7 +35,7 @@ test("the parent tool surface is exactly the seven model tools", () => {
     ORCHESTRATOR_TOOLS.map((tool) => tool.name),
     [...ORCHESTRATOR_TOOL_NAMES],
   );
-  assert.equal(TOOLS_SCHEMA_VERSION, 4);
+  assert.equal(TOOLS_SCHEMA_VERSION, 5);
 });
 
 test("every descriptor is bounded, closed and has a description", () => {
@@ -108,16 +108,16 @@ test("accept advertises the identity/revision/evidence contract and no bypass", 
   const override = accept.parameters.properties.overrideReason as {
     description: string;
   };
-  assert.match(override.description, /host-recorded user authorization/i);
-  assert.match(accept.description, /authorized:true is never authorization/i);
+  assert.match(override.description, /host-recorded user decision/i);
+  assert.match(accept.description, /never authorization/i);
   assert.doesNotMatch(accept.description, /frozen row|expected files/i);
 });
 
 test("descriptors state their real guarantee, not a blanket acceptance claim", () => {
   const byName = new Map(ORCHESTRATOR_TOOLS.map((tool) => [tool.name, tool]));
   const guarantees: Array<[OrchestratorToolName, RegExp]> = [
-    ["orchestrator_start", /machine-checkable `check`/i],
-    ["orchestrator_dispatch", /Do not auto-accept anything/i],
+    ["orchestrator_start", /REVIEW-ONLY/i],
+    ["orchestrator_dispatch", /decision maker/i],
     ["orchestrator_continue", /never accepts a row/i],
     ["orchestrator_status", /Read-only/i],
     ["orchestrator_retry", /recovery, not acceptance/i],

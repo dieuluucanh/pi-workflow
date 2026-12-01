@@ -180,25 +180,39 @@ short Plan → Review → Build work keeps its current behavior.
   a bounded warm window; acceptance or a fresh retry releases it first.
 - **One panel list authority.** The session `TodoStore` is the list the pinned
   panel renders and the list `workflow_todo` mutates; a child has its own.
-- **The parent trusts the report.** A settle produces a report and retains the
-  child warmly (`reported`). The report is steered into the parent's next step (never a
-  follow-up queued behind a polling turn) and carries a deterministic
-  `Status:`/`Todos:`/`Suggested:` block built from the child's final task-local
-  list and any policy refusal. The parent reads it, and closes the row only
-  through the explicit `orchestrator_accept` gate (or repairs the retained warm
-  child with `orchestrator_continue`) before dispatching the next row. It does
-  not re-run the child's checks and does not fix code itself.
+- **The parent trusts the report, and is the decision maker.** A settle produces
+  a report and retains the child warmly (`reported`). The report is steered into
+  the parent's next step (never a follow-up queued behind a polling turn) and
+  carries a deterministic `Status:`/`Todos:`/`Suggested:` block built from the
+  child's final task-local list and any policy refusal. The parent reads it, then
+  either closes the row through the explicit `orchestrator_accept` gate or
+  repairs the retained warm child with `orchestrator_continue`. Routine row
+  acceptance is the parent's own decision and opens **no user confirmation**;
+  the user is asked only for a genuine scope/permission/risk change, a human
+  exception, or an explicit cap change. The parent does not re-run the child's
+  checks and does not fix code itself.
+- **Machine proof, parent review and human exceptions are separate.** A
+  criterion with a `check` (`command`, `path`, `coverage`) is decided only by
+  host-observed current-attempt evidence; a parent rationale can never satisfy
+  or waive it. A criterion without a `check` is review-only: the parent records
+  one bounded `reviews` rationale per item. A row with no acceptance list is a
+  whole-row parent review recorded in `evidenceSummary`. A human authorization
+  is a distinct, host-recorded exception for something the normal gate cannot
+  prove (for example an identity-less migrated legacy report); it is never the
+  routine path.
 - **Blocker routing is explicit.** An external blocker — a policy refusal such
   as `workflow.commitPolicy: never`, or an action only the user may take — is
-  never re-dispatched: release any retained child, and carry the reason plus
-  the child's status into the parent's final report. An in-scope blocker —
-  failing checks, missing code, unfinished work — is repaired with
-  **`orchestrator_continue`** (or `/orchestrator resume`) while the child is
-  report-ready/warm: the SAME session and task-local TODOs get a NEW attempt id
-  and the stored row instruction plus a short bounded repair. Once the warm
-  window expires (or on abort/contract change) the only route is an explicit
-  **fresh** `orchestrator_retry`, which releases any retained reported child
-  before creating another. Neither repair path ever auto-accepts the row.
+  never re-dispatched: release any retained child, carry the reason plus the
+  child's status into the parent's final report, and do not mark the row done
+  through `workflow_todo`. An in-scope blocker — failing checks, missing code,
+  unfinished work — is repaired with **`orchestrator_continue`** (or
+  `/orchestrator resume`) while the child is report-ready/warm: the SAME session
+  and task-local TODOs get a NEW attempt id and the stored row instruction plus a
+  short bounded repair. Once the warm window expires (or on abort/contract
+  change) the only route is an explicit **fresh** `orchestrator_retry`, which
+  releases any retained reported child before creating another. Neither repair
+  path commits acceptance by itself; the parent calls `orchestrator_accept`
+  explicitly after its review.
 - **A recorded report does not release the child immediately.** After a
   successful report the child enters `reported` and is retained for
   `continueGraceMs` (default 15 minutes). That is a real, owned state: run
@@ -423,8 +437,11 @@ verdicts.
   steers the report into the parent's next step. `onError` and `onAborted` use
   the same builder and record `interrupted`/`paused` with a reason; neither
   overwrites an existing settle report. There is no automatic accept: the parent
-  closes a row through `orchestrator_accept` with the row revision and
-  host-observed evidence, and `workflow_todo` cannot complete a bound run row.
+  closes a row through `orchestrator_accept` with the row revision, an
+  `evidenceSummary`, machine-check proof where configured, and one `reviews`
+  rationale per review-only criterion. Routine acceptance opens no user dialog;
+  an explicit `overrideReason` is a human exception, not the normal route. A
+  `workflow_todo` write cannot complete a bound run row.
 - **NOT RUN:** real provider/model turns, real terminal/Desktop rendering of the
   child transcript entries, and `/reload` in a live TUI. See
   [`../../../docs/orchestrator-live-acceptance.md`](../../../docs/orchestrator-live-acceptance.md)
