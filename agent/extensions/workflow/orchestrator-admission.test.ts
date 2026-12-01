@@ -19,7 +19,6 @@ import test from "node:test";
 import {
   ATTEMPT_CAP_CODE,
   admitWorkRound,
-  attemptCapRefusalText,
   describeRemainingAcceptance,
   describeRoundHistory,
   pauseRunAtAttemptCap,

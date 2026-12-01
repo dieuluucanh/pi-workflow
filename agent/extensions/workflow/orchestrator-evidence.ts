@@ -771,7 +771,7 @@ function resultText(result: unknown): string {
 export function commandFromEnd(
   pending: PendingCommand,
   event: unknown,
-  now: number = Date.now(),
+  _now: number = Date.now(),
 ): ObservedCommand {
   const record = asRecord(event) as ToolEvent;
   const result = record.result;

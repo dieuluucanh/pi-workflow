@@ -308,11 +308,9 @@ import {
 } from "./orchestrator-run.ts";
 import { parentMutationRefusal } from "./parent-exclusion.ts";
 import {
-  ATTEMPT_CAP_AUDIT_HINT,
   ATTEMPT_CAP_CODE,
   admitWorkRound,
   attemptCapRefusalText,
-  describeRoundHistory,
   pauseRunAtAttemptCap,
   resolveRowRoundBudget,
 } from "./orchestrator-admission.ts";
@@ -420,7 +418,6 @@ import {
 } from "./workflow-mode.ts";
 import {
   PLAN_REVISION_CORRECTIVE_PREAMBLE,
-  PLAN_REVISION_TOOL_NAME,
   buildPlanRevisionPrompt,
   createPlanRevisionDoneTool,
   type PlanRevisionResponse,
@@ -9819,7 +9816,7 @@ export default function workflowExtension(
     if (target) {
       try {
         planText = fs.readFileSync(target, "utf8");
-      } catch (_e) {
+      } catch {
         planText = undefined;
       }
     }
@@ -16123,7 +16120,7 @@ export default function workflowExtension(
       if (!target) return undefined;
       try {
         return fs.readFileSync(target, "utf8");
-      } catch (_e) {
+      } catch {
         return undefined;
       }
     },
