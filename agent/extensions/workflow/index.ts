@@ -22761,8 +22761,19 @@ export default function workflowExtension(
         if (!existing.includes("[TODO ")) {
           footerInjectedThisTurn = true;
           mutatedSinceLastTodoWrite = true;
+          // The host drops `structuredContent` when a content-only patch is
+          // returned, because it may no longer match the replaced content.
+          // The shell tools record `exit_code` there, so dropping it turned
+          // every footer-carrying bash call into an "unknown" command in
+          // Orchestrator attempt evidence (and the acceptance gate refuses
+          // unknown evidence). Carry the original structured result with the
+          // patched content: appending a footer does not change the exit
+          // status.
           return {
             content: [...(event.content ?? []), { type: "text", text: footer }],
+            ...(event.structuredContent !== undefined
+              ? { structuredContent: event.structuredContent }
+              : {}),
           } as any;
         }
       }
