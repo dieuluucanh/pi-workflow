@@ -275,10 +275,12 @@ import {
 import { createTodoStore } from "./todo-service.ts";
 import { resolveRolePolicy } from "./policy-runtime.ts";
 import { createContributionPublisher } from "./host-contributions-publisher.ts";
+import { sanitizeHandoffUrl } from "./host-contributions.ts";
 import {
   buildWorkflowContributions,
   WORKFLOW_OWNER_ID,
   type WorkflowComposerInput,
+  type WorkflowHandoffInput,
   type WorkflowPanelState,
 } from "./workflow-contributions.ts";
 import {
@@ -582,6 +584,7 @@ import {
 import {
   pendingHandoffIsStale,
   reviewHandoffRecovery,
+  reviewHandoffRef,
   shouldHandoffManualResult,
   type ReviewHandoffSource,
 } from "./review-handoff.ts";
@@ -1054,6 +1057,21 @@ export default function workflowExtension(
     | undefined;
   /** Generic host-contract publisher (step 10); absent when the host has no bus. */
   let contributionsPublisher: ReturnType<typeof createContributionPublisher> | undefined;
+  /**
+   * The last handoff the host accepted. A clear reuses its id/ref/url so the
+   * host can match it; a new cycle clears this once before publishing a new
+   * ready handoff, even when the browser reuses the same review URL.
+   */
+  let publishedHandoff:
+    | { ref: string; url: string; title: string }
+    | undefined;
+  /**
+   * Only a live handoff (a fresh request or a session-open event) may publish.
+   * A reload restores prose correlation but must clear the typed handoff.
+   */
+  let handoffPublicationArmed = false;
+  const HANDOFF_SOURCE_ACTION_ID = "handoff-source";
+  const HANDOFF_TITLE = "Plan review";
   // ── /commit flow authorization ──
   // The /commit flow is multi-turn (read diff → confirm → commit), so a
   // single-turn exemption is always disarmed before the commit runs. Instead:
@@ -8283,6 +8301,43 @@ export default function workflowExtension(
    * keeps the last valid state and reports one bounded, deduplicated diagnostic
    * (the payload itself is never logged).
    */
+  /**
+   * The typed handoff wire input. No capability → no handoff, so an old host
+   * keeps its notification + opt-in offer. No live URL → no ready handoff;
+   * a previously published one is cleared once with the same ref/url.
+   */
+  function handoffContributionInput(): WorkflowHandoffInput | undefined {
+    if (!contributionsPublisher?.canPublishHandoff()) return undefined;
+    if (awaitingDecision && handoffPublicationArmed && pendingHandoffReviewUrl !== null) {
+      const url = sanitizeHandoffUrl(pendingHandoffReviewUrl);
+      const ref = reviewHandoffRef({
+        reviewId: lastReviewId,
+        requestId: pendingHandoffRequestId,
+        planHash: pendingHandoffPlanHash,
+        cycleId: pendingHandoffCycleId || reviewCycleId,
+      });
+      if (url !== undefined && ref !== undefined) {
+        return {
+          state: "ready",
+          url,
+          title: HANDOFF_TITLE,
+          ref,
+          interaction: "auto-open",
+          ownerActionRef: HANDOFF_SOURCE_ACTION_ID,
+        };
+      }
+    }
+    if (publishedHandoff) {
+      return {
+        state: "cleared",
+        ...publishedHandoff,
+        interaction: "auto-open",
+        ownerActionRef: HANDOFF_SOURCE_ACTION_ID,
+      };
+    }
+    return undefined;
+  }
+
   function publishContributions(): void {
     if (!contributionsPublisher || inProcessChildContext) return;
     try {
@@ -8294,7 +8349,8 @@ export default function workflowExtension(
       // The footer must report the list the pinned panel is actually showing.
       const childPanel = childPanelActive();
       const panelItems = childPanel ? childPanelItems() : todos.items;
-      const result = contributionsPublisher.set(
+      const handoff = handoffContributionInput();
+      const buildSet = (handoffInput: WorkflowHandoffInput | undefined) =>
         buildWorkflowContributions({
           mode: workflowMode,
           done: panelItems.filter((item) => isDone(item)).length,
@@ -8331,8 +8387,33 @@ export default function workflowExtension(
           ...(composerContributionInput() === undefined
             ? {}
             : { composer: composerContributionInput()! }),
-        }),
-      );
+          ...(handoffInput === undefined ? {} : { handoff: handoffInput }),
+        });
+      // A new correlation must clear the old ref first: the host enforces one
+      // current ready handoff per owner/session/epoch, even for a reused URL.
+      if (
+        handoff?.state === "ready" &&
+        publishedHandoff !== undefined &&
+        publishedHandoff.ref !== handoff.ref
+      ) {
+        const previous = contributionsPublisher.set(
+          buildSet({
+            state: "cleared",
+            ...publishedHandoff,
+            interaction: "auto-open",
+            ownerActionRef: HANDOFF_SOURCE_ACTION_ID,
+          }),
+        );
+        if (!previous.ok) return;
+        publishedHandoff = undefined;
+      }
+      const result = contributionsPublisher.set(buildSet(handoff));
+      if (result.ok && result.published) {
+        publishedHandoff =
+          handoff?.state === "ready"
+            ? { ref: handoff.ref, url: handoff.url, title: handoff.title }
+            : undefined;
+      }
       if (!result.ok) {
         const reason = (result.reason ?? "publisher refused the set").slice(0, 300);
         if (reason !== lastContributionFailure) {
@@ -8936,6 +9017,9 @@ export default function workflowExtension(
     if (typeof event.url === "string" && event.url) {
       pendingHandoffReviewUrl = event.url;
     }
+    // A live session event is the only proof a restored/pending review is
+    // still open; arm the typed handoff and publish it now, not on reload.
+    handoffPublicationArmed = true;
     if (recordedHandoffReviewId !== lastReviewId) {
       recordedHandoffReviewId = lastReviewId;
       try {
@@ -8967,6 +9051,7 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
+    publishContributions();
   }
 
   /** Settle the one in-flight plan-review request exactly once. */
@@ -9058,6 +9143,7 @@ export default function workflowExtension(
       reason: "superseded by a newer handoff",
     });
     const requestId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    handoffPublicationArmed = true;
     awaitingDecision = true;
     lastHandoffAt = Date.now();
     pendingHandoffPlanPath = input.planPath;
@@ -15793,9 +15879,13 @@ export default function workflowExtension(
       /* a branch read failure must not block an ordinary session */
     }
     // Generic host contract: negotiate/announce once per session. A host that
-    // never answers keeps the statuses/widgets path only.
+    // never answers keeps the statuses/widgets path only. A rebind clears any
+    // typed handoff from the previous binding; a restored review stays prose
+    // until a live Plannotator session event re-arms it.
     try {
       contributionsPublisher?.dispose();
+      publishedHandoff = undefined;
+      handoffPublicationArmed = false;
       const bus: any = (pi as any).events;
       const sessionId =
         typeof (ctx.sessionManager as any).getSessionId === "function"
@@ -15812,21 +15902,31 @@ export default function workflowExtension(
         emit: (event, payload) => {
           bus?.emit?.(event, payload);
         },
+        // A hello with a handoff block can arrive after support was already
+        // known; republish so the new capability is reflected immediately.
+        onSupportChange: () => publishContributions(),
         ...(typeof bus?.on === "function"
           ? { listen: (event: string, handler: (payload: unknown) => void) => bus.on(event, handler) }
           : {}),
       });
+      // A session/composer rebind invalidates every composer-transform grant,
+      // job and rendezvous listener. The toggle starts off for the new binding
+      // (the renderer preserves its own draft text independently).
+      composerBindingGeneration += 1;
+      composerBindingEpoch += 1;
+      // The adapter must exist BEFORE the probe. `publishContributions()` asks
+      // `composerContributionInput()`, which returns undefined while
+      // `composerTransform` is absent, so a fresh session used to publish every
+      // Workflow contribution except the refine control. That control then
+      // appeared only after a manual `/prompt-refine` — exactly the reported
+      // fresh-session failure. This is passive: it registers no model work and
+      // starts no operation.
+      try {
+        ensureComposerTransformAdapter(ctx).rebind();
+      } catch (_e) {
+        void _e;
+      }
       contributionsPublisher.probe();
-    } catch (_e) {
-      void _e;
-    }
-    // A session/composer rebind invalidates every composer-transform grant,
-    // job and rendezvous listener. The toggle starts off for the new binding
-    // (the renderer preserves its own draft text independently).
-    composerBindingGeneration += 1;
-    composerBindingEpoch += 1;
-    try {
-      composerTransform?.rebind();
     } catch (_e) {
       void _e;
     }

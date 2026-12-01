@@ -59,6 +59,9 @@ export const HOST_CONTRIBUTION_LIMITS = {
   maxRemoved: 64,
   /** Composer controls are heavyweight; keep the row count small by contract. */
   maxComposerControls: 4,
+  /** Canonical loopback URL, including path/query/fragment. */
+  maxHandoffUrlChars: 4_096,
+  maxHandoffRefChars: 96,
 } as const;
 
 export const CONTRIBUTION_TONES = [
@@ -71,6 +74,18 @@ export const CONTRIBUTION_TONES = [
 ] as const;
 export type ContributionTone = (typeof CONTRIBUTION_TONES)[number];
 
+/**
+ * Additive v1 typed web handoff. It is presentation/navigation data only; the
+ * referenced same-owner action owns any executable command, which the host
+ * resolves separately. Old readers do not know this kind and drop it.
+ */
+export const HANDOFF_KIND = "handoff" as const;
+export const HANDOFF_SLOT = "handoff" as const;
+export const HANDOFF_STATES = ["ready", "cleared"] as const;
+export type HandoffState = (typeof HANDOFF_STATES)[number];
+export const HANDOFF_INTERACTIONS = ["auto-open", "offer-only"] as const;
+export type HandoffInteraction = (typeof HANDOFF_INTERACTIONS)[number];
+
 export const CONTRIBUTION_KINDS = [
   "mode",
   "mode-choice",
@@ -80,6 +95,7 @@ export const CONTRIBUTION_KINDS = [
   "input",
   "related-session",
   COMPOSER_CONTROL_KIND,
+  HANDOFF_KIND,
 ] as const;
 export type ContributionKind = (typeof CONTRIBUTION_KINDS)[number];
 
@@ -92,6 +108,7 @@ export const CONTRIBUTION_SLOTS = [
   "input",
   "sessions",
   COMPOSER_CONTROL_SLOT,
+  HANDOFF_SLOT,
 ] as const;
 export type ContributionSlot = (typeof CONTRIBUTION_SLOTS)[number];
 
@@ -226,6 +243,22 @@ export interface RelatedSessionContribution extends ContributionBase {
   focusable: boolean;
 }
 
+/**
+ * Every field is required, even for `cleared`, so a clear can only refer to a
+ * previously advertised ref/url. No provider name, workbook data, source path,
+ * command or command args belong on this wire shape.
+ */
+export interface HandoffContribution extends ContributionBase {
+  kind: "handoff";
+  slot: "handoff";
+  url: string;
+  title: string;
+  state: HandoffState;
+  ref: string;
+  interaction: HandoffInteraction;
+  ownerActionRef: string;
+}
+
 export type Contribution =
   | ModeContribution
   | ModeChoiceContribution
@@ -234,7 +267,20 @@ export type Contribution =
   | ActionContribution
   | InputContribution
   | RelatedSessionContribution
-  | ComposerControlContribution;
+  | ComposerControlContribution
+  | HandoffContribution;
+
+/**
+ * The closed host capability block for typed handoffs. `loopbackOnly` is a
+ * promise that the host will never navigate to a non-loopback handoff URL;
+ * `autoOpen` says the host can route a verified handoff without a renderer
+ * click. An old hello/probe payload has no block and is not an error.
+ */
+export interface HandoffCapability {
+  supported: boolean;
+  loopbackOnly: boolean;
+  autoOpen: boolean;
+}
 
 /**
  * The host's advertised support. Negotiation happens once per session bind;
@@ -252,6 +298,56 @@ export interface HostContributionCapabilities {
    * then keeps its status/action fallback and the public text command.
    */
   composerTransform?: ComposerTransformCapabilities;
+  /** Additive v1; absent means an old host that cannot accept handoffs. */
+  handoff?: HandoffCapability;
+}
+
+/** Reads a hello/probe handoff block; unknown or malformed blocks are dropped. */
+export function negotiateHandoffCapability(value: unknown): HandoffCapability | undefined {
+  if (!isRecord(value)) return undefined;
+  const { supported, loopbackOnly, autoOpen } = value;
+  if (
+    typeof supported !== "boolean" ||
+    typeof loopbackOnly !== "boolean" ||
+    typeof autoOpen !== "boolean"
+  ) {
+    return undefined;
+  }
+  return { supported, loopbackOnly, autoOpen };
+}
+
+/**
+ * Canonicalizes a handoff URL under the web-tab policy: bounded, single-line,
+ * HTTP(S) loopback without credentials. Returns undefined rather than a
+ * partially sanitized string so a bad handoff can never become a navigation.
+ * This mirrors the independent Desktop reader; the two must agree exactly.
+ */
+export function sanitizeHandoffUrl(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > HOST_CONTRIBUTION_LIMITS.maxHandoffUrlChars ||
+    CONTROL.test(trimmed)
+  ) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  const canonical = parsed.toString();
+  if (canonical.length > HOST_CONTRIBUTION_LIMITS.maxHandoffUrlChars) return undefined;
+  const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const loopback =
+    hostname === "localhost" ||
+    hostname === "::1" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname);
+  if (!loopback || parsed.username !== "" || parsed.password !== "") return undefined;
+  return canonical;
 }
 
 export interface ContributionEnvelope {
@@ -595,6 +691,61 @@ function parseContribution(raw: unknown, ownerId: string): ContributionResult<Co
         return fail(`${control.error.code}: ${control.error.message}`);
       }
       return { ok: true, value: control.value };
+    }
+    case HANDOFF_KIND: {
+      // Closed v1 shape: a command, arguments, cwd, source path, provider name
+      // or workbook data is a malformed envelope, not a dropped extra field.
+      const allowed = new Set([
+        "kind",
+        "id",
+        "tone",
+        "order",
+        "slot",
+        "url",
+        "title",
+        "state",
+        "ref",
+        "interaction",
+        "ownerActionRef",
+      ]);
+      for (const field of Object.keys(raw)) {
+        if (!allowed.has(field)) return fail(`handoff ${contributionId} has an unknown field ${field}`);
+      }
+      const url = sanitizeHandoffUrl(raw.url);
+      if (!url) return fail(`handoff ${contributionId} needs a bounded loopback url`);
+      const title = plainText(raw.title, HOST_CONTRIBUTION_LIMITS.maxLabelChars);
+      if (!title) return fail(`handoff ${contributionId} needs a title`);
+      if (!(HANDOFF_STATES as readonly unknown[]).includes(raw.state)) {
+        return fail(`handoff ${contributionId} has an invalid state`);
+      }
+      if (!(HANDOFF_INTERACTIONS as readonly unknown[]).includes(raw.interaction)) {
+        return fail(`handoff ${contributionId} has an invalid interaction`);
+      }
+      const ref = id(raw.ref);
+      if (!ref || ref.length > HOST_CONTRIBUTION_LIMITS.maxHandoffRefChars) {
+        return fail(`handoff ${contributionId} needs a valid ref`);
+      }
+      const ownerActionRef = id(raw.ownerActionRef);
+      if (
+        !ownerActionRef ||
+        ownerActionRef.length > HOST_CONTRIBUTION_LIMITS.maxHandoffRefChars
+      ) {
+        return fail(`handoff ${contributionId} needs a valid ownerActionRef`);
+      }
+      return {
+        ok: true,
+        value: {
+          ...base,
+          kind: "handoff",
+          slot: "handoff",
+          url,
+          title,
+          state: raw.state as HandoffState,
+          ref,
+          interaction: raw.interaction as HandoffInteraction,
+          ownerActionRef,
+        },
+      };
     }
     default:
       return { ok: true, value: undefined };

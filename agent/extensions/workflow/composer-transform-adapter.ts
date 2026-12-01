@@ -459,7 +459,12 @@ export function createComposerTransformAdapter(
     }
     const parsed = parseComposerTransformStartRequest(hostOperation.request);
     if (!parsed.ok) return parsed;
-    const live = deps.binding();
+    // The host-minted operation carries the host's canonical binding. When the
+    // capability hello advertised one it is authoritative: the extension has
+    // no independent counters that could ever match it. Without a negotiated
+    // binding (an older host that still sends a host operation) the adapter
+    // falls back to its own live binding, so behaviour is unchanged there.
+    const live = negotiated()?.binding ?? deps.binding();
     if (!sameBinding(parsed.value.binding, live)) {
       return fail("invalid-binding", "the host operation is not bound to this live composer");
     }

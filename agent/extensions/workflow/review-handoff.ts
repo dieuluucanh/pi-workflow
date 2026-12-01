@@ -30,6 +30,40 @@ export interface PendingReviewHandoff {
   at: number;
 }
 
+/**
+ * Stable, opaque ref for one review handoff.
+ *
+ * The typed contribution needs an id-safe reference that is identical across
+ * status refreshes and reloads, yet changes when a new cycle reuses the same
+ * review URL. It is derived only from existing review/cycle correlation —
+ * never from the URL, a plan path or a provider name — and hashed so none of
+ * those values leak into the wire frame or diagnostics.
+ */
+export function reviewHandoffRef(input: {
+  reviewId?: string | null;
+  requestId?: string | null;
+  planHash?: string | null;
+  cycleId?: number;
+}): string | undefined {
+  const reviewId = typeof input.reviewId === "string" ? input.reviewId.trim() : "";
+  const requestId = typeof input.requestId === "string" ? input.requestId.trim() : "";
+  const planHash = typeof input.planHash === "string" ? input.planHash.trim() : "";
+  const cycleId = Number.isInteger(input.cycleId) ? Math.max(0, input.cycleId ?? 0) : 0;
+  if (!reviewId && !requestId && !planHash) return undefined;
+  // Two independent FNV-1a streams widen the token without any dependency:
+  // 64 hex bits are plenty to distinguish rounds and cannot carry a path.
+  const seed = [reviewId, requestId, planHash, String(cycleId)].join("\u0000");
+  let a = 0x811c9dc5;
+  let b = 0x01000193;
+  for (let index = 0; index < seed.length; index += 1) {
+    const code = seed.charCodeAt(index);
+    a = Math.imul(a ^ code, 0x01000193);
+    b = Math.imul(b ^ code, 0x811c9dc5);
+  }
+  const hex = (value: number): string => (value >>> 0).toString(16).padStart(8, "0");
+  return `handoff.${hex(a)}${hex(b)}.c${cycleId}`;
+}
+
 export type ReviewHandoffRecovery =
   | { action: "keep"; reason: "pending" }
   | {

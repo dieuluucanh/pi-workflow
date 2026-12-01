@@ -23,13 +23,16 @@
 
 import type { ClockPort } from "./ports.ts";
 import {
+  HANDOFF_KIND,
   HOST_CONTRIBUTION_LIMITS,
   HOST_CONTRIBUTION_VERSION,
   negotiateContributionVersion,
+  negotiateHandoffCapability,
   parseContributionEnvelope,
   sortContributions,
   type Contribution,
   type ContributionEnvelope,
+  type HandoffCapability,
   type HostContributionCapabilities,
 } from "./host-contributions.ts";
 
@@ -80,6 +83,10 @@ export interface ContributionPublisher {
   unsupportedReason(): string | undefined;
   /** The host's advertised capabilities, when known. */
   capabilities(): HostContributionCapabilities | undefined;
+  /** Negotiated handoff block, or undefined for an old/malformed host. */
+  handoffCapability(): HandoffCapability | undefined;
+  /** True only when the host promised typed, loopback-only auto-open handoffs. */
+  canPublishHandoff(): boolean;
 
   /** Replace the whole contribution set (deterministic order). */
   set(contributions: readonly Contribution[]): PublishResult;
@@ -103,6 +110,18 @@ export interface ContributionPublisher {
 
 
 /**
+ * A handoff is published only when the host explicitly advertised all three
+ * promises. An old host keeps its prose notification + opt-in offer fallback;
+ * a partial or malformed block is treated as no support, never as auto-open.
+ */
+function handoffPublicationAllowed(
+  capabilities: HostContributionCapabilities | undefined,
+): boolean {
+  const handoff = capabilities?.handoff;
+  return handoff?.supported === true && handoff.loopbackOnly === true && handoff.autoOpen === true;
+}
+
+/**
  * Full content equality, not just ids: a progress count, label, enabled flag or
  * panel-state detail must reach the host. Order is deterministic (`sortContributions`),
  * and every contribution is plain JSON, so a stable serialization is exact.
@@ -113,6 +132,37 @@ function sameContributions(a: readonly Contribution[], b: readonly Contribution[
     if (JSON.stringify(a[index]) !== JSON.stringify(b[index])) return false;
   }
   return true;
+}
+
+/**
+ * A stable signature of the negotiated composer-transform capability block.
+ *
+ * The publisher must republish when this changes even if generic contribution
+ * support does not: a host that gains (or rotates) its composer capability, or
+ * a late hello that finally advertises a canonical binding, changes what the
+ * extension may publish. Comparing a signature keeps that decision synchronous
+ * and dependency-free, and an absent block is its own value.
+ */
+function composerCapabilitySignature(
+  capabilities: HostContributionCapabilities | undefined,
+): string {
+  const block = capabilities?.composerTransform;
+  if (!block) return "none";
+  return JSON.stringify({
+    contractVersion: block.contractVersion,
+    kinds: block.kinds ?? null,
+    slots: block.slots ?? null,
+    maxFrameBytes: block.maxFrameBytes ?? null,
+    icons: block.icons ?? null,
+    binding: block.binding
+      ? {
+          sessionId: block.binding.sessionId,
+          epoch: block.binding.epoch,
+          bindingId: block.binding.bindingId,
+          hostGeneration: block.binding.hostGeneration,
+        }
+      : null,
+  });
 }
 
 /**
@@ -134,6 +184,8 @@ export function createContributionPublisher(
   const setSupport = (caps: HostContributionCapabilities | undefined, reason?: string): void => {
     const next = caps ? negotiateContributionVersion(caps) : undefined;
     const wasSupported = capabilities !== undefined && supportReason === undefined;
+    const wasHandoff = handoffPublicationAllowed(capabilities);
+    const wasComposer = composerCapabilitySignature(capabilities);
     if (next?.ok) {
       capabilities = caps;
       supportReason = undefined;
@@ -142,7 +194,13 @@ export function createContributionPublisher(
       supportReason = reason ?? (next && !next.ok ? next.error : "host has not announced contribution support");
     }
     const nowSupported = capabilities !== undefined && supportReason === undefined;
-    if (nowSupported !== wasSupported) {
+    const nowHandoff = handoffPublicationAllowed(capabilities);
+    const nowComposer = composerCapabilitySignature(capabilities);
+    if (
+      nowSupported !== wasSupported ||
+      nowHandoff !== wasHandoff ||
+      nowComposer !== wasComposer
+    ) {
       try {
         deps.onSupportChange?.(nowSupported, supportReason);
       } catch {
@@ -158,6 +216,7 @@ export function createContributionPublisher(
           if (!payload || typeof payload !== "object") return;
           const record = payload as Record<string, unknown>;
           if (record.contractVersion === undefined) return;
+          const handoff = negotiateHandoffCapability(record.handoff);
           publisher.hello({
             contractVersion: Number(record.contractVersion),
             kinds: Array.isArray(record.kinds) ? (record.kinds as never) : [],
@@ -172,6 +231,7 @@ export function createContributionPublisher(
                   >,
                 }
               : {}),
+            ...(handoff === undefined ? {} : { handoff }),
           });
         }),
       );
@@ -217,11 +277,18 @@ export function createContributionPublisher(
     supported: () => supportReason === undefined,
     unsupportedReason: () => supportReason,
     capabilities: () => capabilities,
+    handoffCapability: () => negotiateHandoffCapability(capabilities?.handoff),
+    canPublishHandoff: () => handoffPublicationAllowed(capabilities),
 
     set(nextContributions) {
       if (disposed) return { ok: false, reason: "publisher disposed", published: false };
+      // The publisher is the last gate: even a caller that builds a handoff can
+      // never publish one to a host that did not negotiate auto-open support.
+      const eligible = handoffPublicationAllowed(capabilities)
+        ? nextContributions
+        : nextContributions.filter((contribution) => contribution.kind !== HANDOFF_KIND);
       const ordered = sortContributions(
-        nextContributions.map((contribution) => ({
+        eligible.map((contribution) => ({
           ownerId: deps.owner.id,
           contribution,
         })),
@@ -273,12 +340,18 @@ export function createContributionPublisher(
     revision: () => revision,
 
     hello(caps) {
+      const handoff = negotiateHandoffCapability(caps.handoff);
+      const normalized: HostContributionCapabilities = {
+        ...caps,
+        ...(handoff === undefined ? {} : { handoff }),
+      };
+      if (handoff === undefined) delete normalized.handoff;
       // A host that cannot hold our session is not a match.
-      if (caps.maxContributions !== undefined && caps.maxContributions < 1) {
-        setSupport(caps, "host accepts no contributions");
+      if (normalized.maxContributions !== undefined && normalized.maxContributions < 1) {
+        setSupport(normalized, "host accepts no contributions");
         return;
       }
-      setSupport(caps);
+      setSupport(normalized);
       // Announce the current set to a newly attached host.
       if (publisher.supported() && contributions.length > 0) {
         revision += 1;
