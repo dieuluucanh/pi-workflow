@@ -642,6 +642,16 @@ export interface ComposerTransformStartRequest {
   images?: ComposerImagePayload[];
 }
 
+/**
+ * Validates one host/extension binding. Exported because the capability hello,
+ * the typed port and the renderer all parse the same four fields.
+ */
+export function parseComposerTransformBinding(
+  raw: unknown,
+): ComposerTransformResult<ComposerTransformBinding> {
+  return parseBinding(raw);
+}
+
 function parseBinding(raw: unknown): ComposerTransformResult<ComposerTransformBinding> {
   if (!isRecord(raw)) return fail("invalid-binding", "binding must be an object");
   const sessionId = plainText(raw.sessionId, COMPOSER_TRANSFORM_LIMITS.maxSessionIdChars);
@@ -1617,6 +1627,13 @@ export interface ComposerTransformCapabilities {
   slots?: readonly string[];
   maxFrameBytes?: number;
   icons?: readonly string[];
+  /**
+   * Additive: the host's canonical binding for the live session attachment.
+   * When present it is authoritative — the extension must adopt it instead of
+   * minting its own binding id/generation, which could never match. Absent
+   * means an older host that never sends a host-minted operation.
+   */
+  binding?: ComposerTransformBinding;
 }
 
 export interface NegotiatedComposerTransform {
@@ -1624,6 +1641,8 @@ export interface NegotiatedComposerTransform {
   contract: typeof COMPOSER_TRANSFORM_CONTRACT;
   maxFrameBytes: number;
   icons: readonly ComposerControlIcon[];
+  /** The host's canonical binding, when it advertised one. */
+  binding?: ComposerTransformBinding;
 }
 
 /**
@@ -1665,6 +1684,14 @@ export function negotiateComposerTransform(
   if (capabilities.icons && icons.length === 0) {
     return fail("unsupported-icon", "host accepts no composer-control icons");
   }
+  // A malformed binding is not a partial capability: reject the whole block so
+  // no operation can start from half an identity.
+  let binding: ComposerTransformBinding | undefined;
+  if (capabilities.binding !== undefined) {
+    const parsed = parseComposerTransformBinding(capabilities.binding);
+    if (!parsed.ok) return parsed;
+    binding = parsed.value;
+  }
   return {
     ok: true,
     value: {
@@ -1672,6 +1699,7 @@ export function negotiateComposerTransform(
       contract: COMPOSER_TRANSFORM_CONTRACT,
       maxFrameBytes,
       icons,
+      ...(binding === undefined ? {} : { binding }),
     },
   };
 }

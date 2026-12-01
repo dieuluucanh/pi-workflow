@@ -235,3 +235,89 @@ test("publisher: dispose stops publishing and unsubscribes", () => {
   assert.match(result.reason ?? "", /disposed/);
   assert.equal(h.listeners.size, 0);
 });
+
+// ── Additive v1 typed handoff (ported with the staged 0.17.6 work) ────
+// A handoff may only be published to a host that negotiated all three
+// promises; anything else keeps the prose fallback and never auto-opens.
+
+const handoffContribution: Contribution = {
+  id: "handoff-review",
+  kind: "handoff",
+  slot: "handoff",
+  tone: "accent",
+  order: 39,
+  url: "http://127.0.0.1:4173/review",
+  title: "Plan review",
+  state: "ready",
+  ref: "handoff.abc.c1",
+  interaction: "auto-open",
+  ownerActionRef: "src",
+};
+
+test("handoff publisher: an old host never receives a handoff contribution", () => {
+  const h = harness();
+  h.publisher.hello({ contractVersion: HOST_CONTRIBUTION_VERSION, kinds: [], slots: [] });
+  assert.equal(h.publisher.canPublishHandoff(), false);
+  const result = h.publisher.set([handoffContribution]);
+  assert.equal(result.ok, true);
+  // The publisher is the last gate: whatever it emits, an unnegotiated host
+  // never receives a handoff contribution.
+  assert.deepEqual(
+    (h.updates().at(-1)?.contributions ?? []).filter((entry) => entry.kind === "handoff"),
+    [],
+    "an unnegotiated host must not receive a handoff",
+  );
+});
+
+test("handoff publisher: a partial capability block is treated as unsupported", () => {
+  const h = harness();
+  h.publisher.hello({
+    contractVersion: HOST_CONTRIBUTION_VERSION,
+    kinds: [],
+    slots: [],
+    handoff: { supported: true, loopbackOnly: false, autoOpen: true },
+  } as never);
+  assert.equal(h.publisher.canPublishHandoff(), false);
+  h.publisher.set([handoffContribution]);
+  assert.deepEqual(
+    (h.updates().at(-1)?.contributions ?? []).filter((entry) => entry.kind === "handoff"),
+    [],
+  );
+});
+
+test("handoff publisher: a fully negotiated host receives the handoff", () => {
+  const h = harness();
+  h.publisher.hello({
+    contractVersion: HOST_CONTRIBUTION_VERSION,
+    kinds: [],
+    slots: [],
+    handoff: { supported: true, loopbackOnly: true, autoOpen: true },
+  } as never);
+  assert.equal(h.publisher.canPublishHandoff(), true);
+  assert.deepEqual(h.publisher.handoffCapability(), {
+    supported: true,
+    loopbackOnly: true,
+    autoOpen: true,
+  });
+  h.publisher.set([status("s", "hello"), handoffContribution]);
+  assert.deepEqual(
+    h.updates().at(-1)?.contributions.map((entry) => entry.id),
+    ["s", "handoff-review"],
+  );
+});
+
+test("handoff publisher: a support change that only adds handoff republishes", () => {
+  const h = harness();
+  h.publisher.hello({ contractVersion: HOST_CONTRIBUTION_VERSION, kinds: [], slots: [] });
+  h.publisher.set([handoffContribution]);
+  const before = h.supportChanges.length;
+  // Late capability: generic support does not change, handoff support does.
+  h.publisher.hello({
+    contractVersion: HOST_CONTRIBUTION_VERSION,
+    kinds: [],
+    slots: [],
+    handoff: { supported: true, loopbackOnly: true, autoOpen: true },
+  } as never);
+  assert.ok(h.supportChanges.length > before, "handoff capability must trigger onSupportChange");
+  assert.equal(h.publisher.canPublishHandoff(), true);
+});

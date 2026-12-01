@@ -450,9 +450,9 @@ test("capabilities advertise mode-choice at contract v1", () => {
 });
 
 test("compatibility: a pre-change reader vocabulary drops mode-choice additively", () => {
-  // The contract addition is exactly one kind + one slot, so an older reader
+  // The contract additions are kinds + matching slots, so an older reader
   // (whose vocabulary lacks them) takes its documented unknown-kind path: the
-  // choice is dropped while its siblings still parse (see the case above).
+  // contribution is dropped while its siblings still parse (see the case above).
   const legacyKinds = [
     "mode",
     "progress",
@@ -464,12 +464,12 @@ test("compatibility: a pre-change reader vocabulary drops mode-choice additively
   ];
   assert.deepEqual(
     [...CONTRIBUTION_KINDS].filter((kind) => !legacyKinds.includes(kind)),
-    ["mode-choice"],
+    ["mode-choice", "handoff"],
   );
   const legacySlots = ["mode", "progress", "status", "action", "input", "sessions", "composer-actions"];
   assert.deepEqual(
     [...CONTRIBUTION_SLOTS].filter((slot) => !legacySlots.includes(slot)),
-    ["mode-choice"],
+    ["mode-choice", "handoff"],
   );
 
   const parsed = parsedContributions([
@@ -579,4 +579,93 @@ test("two unrelated fixture extensions share the generic contract without Workfl
     null,
     "fixtures must not depend on Workflow names",
   );
+});
+
+// ── Additive v1 typed handoff ────────────────────────────────────────
+// Ported alongside the staged 0.17.6 handoff work. The wire shape is closed:
+// a command, args, path, provider name or workbook data must be rejected
+// rather than silently dropped, and only loopback HTTP(S) URLs are legal.
+
+interface HandoffOverrides {
+  action?: Record<string, unknown>;
+  handoff?: Record<string, unknown>;
+}
+
+const handoffEnvelope = (overrides: HandoffOverrides = {}): unknown => ({
+  version: HOST_CONTRIBUTION_VERSION,
+  owner: { id: "o" },
+  sessionId: "s",
+  epoch: 0,
+  revision: 1,
+  removed: [],
+  contributions: [
+    {
+      kind: "action",
+      id: "src",
+      label: "Handoff status",
+      command: { name: "handoff", args: "status" },
+      ...overrides.action,
+    },
+    {
+      kind: "handoff",
+      slot: "handoff",
+      id: "handoff-review",
+      tone: "accent",
+      order: 39,
+      url: "http://127.0.0.1:4173/review?r=1",
+      title: "Plan review",
+      state: "ready",
+      ref: "handoff.abc.c1",
+      interaction: "auto-open",
+      ownerActionRef: "src",
+      ...overrides.handoff,
+    },
+  ],
+});
+
+const handoffErrors = (overrides: HandoffOverrides = {}): string => {
+  const parsed = parseContributionEnvelope(handoffEnvelope(overrides));
+  return parsed.ok ? "" : parsed.error;
+};
+
+test("handoff: a bounded loopback contribution parses and keeps its fields", () => {
+  const parsed = parseContributionEnvelope(handoffEnvelope());
+  assert.equal(parsed.ok, true, parsed.ok ? "" : parsed.error);
+  if (!parsed.ok) return;
+  const handoff = parsed.value.envelope.contributions.find((entry) => entry.kind === "handoff");
+  assert.ok(handoff);
+  if (!handoff || handoff.kind !== "handoff") return;
+  assert.equal(handoff.ownerActionRef, "src");
+  assert.equal(handoff.state, "ready");
+  assert.equal(handoff.interaction, "auto-open");
+  assert.ok((CONTRIBUTION_SLOTS as readonly string[]).includes("handoff"));
+});
+
+test("handoff: non-loopback, credential-bearing and malformed urls are refused", () => {
+  for (const url of [
+    "https://example.com/review",
+    "http://user:pw@127.0.0.1:4173/review",
+    "file:///C:/review.html",
+    "javascript:alert(1)",
+    "not a url",
+    `http://127.0.0.1:4173/${"a".repeat(HOST_CONTRIBUTION_LIMITS.maxHandoffUrlChars)}`,
+  ]) {
+    assert.match(handoffErrors({ handoff: { url } }), /bounded loopback url/, url);
+  }
+  // A CR/LF-injected URL must never become a navigation target.
+  assert.match(
+    handoffErrors({ handoff: { url: "http://127.0.0.1:4173/r\r\nX-Injected: 1" } }),
+    /bounded loopback url/,
+  );
+});
+
+test("handoff: the closed shape rejects smuggled fields and bad state/refs", () => {
+  assert.match(
+    handoffErrors({ handoff: { command: { name: "handoff" } } }),
+    /unknown field command/,
+  );
+  assert.match(handoffErrors({ handoff: { state: "open" } }), /invalid state/);
+  assert.match(handoffErrors({ handoff: { interaction: "click" } }), /invalid interaction/);
+  assert.match(handoffErrors({ handoff: { ref: "" } }), /valid ref/);
+  assert.match(handoffErrors({ handoff: { ownerActionRef: "" } }), /valid ownerActionRef/);
 });

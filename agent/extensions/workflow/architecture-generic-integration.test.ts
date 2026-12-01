@@ -59,6 +59,7 @@ const KIND_SLOT: Record<string, string> = {
   input: "input",
   "related-session": "sessions",
   "composer-control": "composer-actions",
+  handoff: "handoff",
 };
 
 /** Files allowed to read the documented desktop-host handshake. */

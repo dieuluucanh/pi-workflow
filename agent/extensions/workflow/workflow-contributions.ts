@@ -10,9 +10,13 @@
  * does not speak the contract gets the publisher's fallback (step 7).
  */
 
-import type {
-  Contribution,
-  ContributionActionGroup,
+import {
+  HANDOFF_KIND,
+  HANDOFF_SLOT,
+  type Contribution,
+  type ContributionActionGroup,
+  type HandoffInteraction,
+  type HandoffState,
 } from "./host-contributions.ts";
 import {
   MODE_PRESENTATION,
@@ -97,6 +101,12 @@ export interface WorkflowContributionInput {
    * approved and only the execution choice is missing.
    */
   handoffStage?: "review-pending" | "approved" | "routing";
+  /**
+   * Typed, owner/source-bound review handoff. Present only after the host
+   * negotiated auto-open support; absent keeps the prose notification + opt-in
+   * offer fallback. The referenced action is published by this same mapper.
+   */
+  handoff?: WorkflowHandoffInput;
   /** Panel/commit hints, optional (display only). */
   commitMode?: string;
   writeMode?: string | null;
@@ -147,6 +157,21 @@ export interface WorkflowContributionInput {
  * resolves `actionRef`/`transformActionRef` from the current registry; this
  * mapper never hard-codes a host or Desktop-specific consumer.
  */
+export interface WorkflowHandoffInput {
+  /** `ready` opens/reuses the review tab; `cleared` retracts the same ref. */
+  state: HandoffState;
+  /** Canonical loopback URL validated by the writer contract. */
+  url: string;
+  /** Bounded label with no provider, path or workbook data. */
+  title: string;
+  /** Stable ref derived from review/cycle correlation. */
+  ref: string;
+  /** `auto-open` only after the host negotiated and proved auto-open support. */
+  interaction: HandoffInteraction;
+  /** Id of the same-owner registered action published alongside it. */
+  ownerActionRef: string;
+}
+
 export interface WorkflowComposerInput {
   controlId: string;
   toggleActionId: string;
@@ -243,6 +268,34 @@ export function buildWorkflowContributions(
   const reviewing = phase !== "idle";
   const done = Math.max(0, Math.trunc(input.done));
   const total = Math.max(0, Math.trunc(input.total));
+
+  // A typed handoff is presentation/navigation data only. It never carries a
+  // command, arguments, a path or a provider name; the action it names is a
+  // normal same-owner action the host resolves to a registered command before
+  // it may claim verified auto-open authority. It is emitted before either
+  // phase branch returns so a Review-owned handoff is never skipped.
+  if (input.handoff) {
+    out.push({
+      id: input.handoff.ownerActionRef,
+      kind: "action",
+      slot: "action",
+      label: "Handoff status",
+      description: "/handoff status",
+      tone: "neutral",
+      order: 38,
+      group: { id: "handoff", label: "Handoff", order: 38, placement: "menu" },
+      command: { name: "handoff", args: "status" },
+      enabled: true,
+    });
+    out.push({
+      id: "handoff-review",
+      kind: HANDOFF_KIND,
+      slot: HANDOFF_SLOT,
+      tone: "accent",
+      order: 39,
+      ...input.handoff,
+    });
+  }
 
   /**
    * One generic cycle action per snapshot. The current-mode label references it

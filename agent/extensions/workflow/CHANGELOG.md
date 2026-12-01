@@ -2,6 +2,33 @@
 
 All notable changes to this package are documented in this file.
 
+## [0.17.7-dev.0] - 2026-11-30
+
+Local development build (not published). Fixes the Pi Desktop `/prompt`
+lifecycle that made a fresh session show no Refine control at all.
+
+### Fixed
+
+- **Fresh-session readiness.** The composer-transform adapter is now created
+  and rebound during `session_start`, before the contribution probe publishes.
+  Previously only `/prompt-refine` (and its companion) created it, so a brand
+  new session published every Workflow contribution *except* the refine
+  control; the control appeared only after a manual toggle.
+- **Canonical host binding.** The adapter adopts the binding the Desktop host
+  advertises in its capability hello instead of minting its own session id and
+  generation counters, which could never match a host-minted operation. Older
+  hosts without a negotiated binding keep the previous local behaviour.
+- **Late capability.** A hello that adds or rotates the composer-transform
+  capability now triggers a republish even when generic contribution support is
+  unchanged.
+- **Typed handoff wire support** is included from the Desktop 0.17.6 staging so
+  regenerating this artifact does not drop it (loopback-only, closed shape,
+  bounded ref/URL, never published to an unnegotiated host).
+
+Terminal behaviour is unchanged: `/prompt` still writes through the synchronous
+editor interface, and passive adapter construction performs no model, auth or
+filesystem work.
+
 ## [0.17.5] - 2026-11-28
 
 Published **2026-11-28**: **0.17.5**, the first npm release after **0.13.0**. The
