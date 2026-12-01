@@ -153,7 +153,16 @@ function describeEvaluationRemaining(
   evaluation: AcceptanceEvaluation,
 ): string {
   if (!evaluation.report.checklistConfigured) {
-    return "no acceptance checklist configured, so acceptance needs a current recorded report plus evidence (or a host-authorized override)";
+    return evaluation.report.status === "review_required"
+      ? "no machine checklist is configured; this is a whole-row PARENT review — decide from the report/evidence and accept with evidenceSummary (no routine user approval)"
+      : "no machine checklist is configured and the attempt evidence is incomplete; repair the row or report the blocker";
+  }
+  if (evaluation.reviewRequired) {
+    return `machine checks are satisfied; ${evaluation.reviewPending.length} review-only ${
+      evaluation.reviewPending.length === 1 ? "criterion needs" : "criteria need"
+    } the parent's own rationale: ${evaluation.reviewPending
+      .map((item) => `\`${item.id}\``)
+      .join(", ")}`;
   }
   const open = evaluation.itemResults.filter(
     (result) => result.state !== "satisfied",
@@ -183,7 +192,12 @@ function reportUnreviewed(row: OrchestratorRunRow): boolean {
 export function describeReportClassification(row: OrchestratorRunRow): string {
   const evaluation = evaluationOf(row);
   const report = evaluation.report;
-  const verdict = report.status === "evaluated" ? "evaluated" : "NOT evaluated";
+  const verdict =
+    report.status === "evaluated"
+      ? "evaluated"
+      : report.status === "review_required"
+        ? "parent review required"
+        : "NOT evaluated";
   const checks = report.checklistConfigured
     ? `checklist ${report.satisfied} satisfied/${report.waived} waived/${report.pending} pending`
     : "no checklist configured";
@@ -418,11 +432,11 @@ export function selectNextAction(
         }), then accept only if the checklist/evidence is genuinely complete (${args}) or ask the user to decide: accept with evidence, authorize re-scoping, or explicitly raise workflow.orchestrator.maxAttemptsPerRow. ${ATTEMPT_CAP_AUDIT_HINT}`,
       };
     }
-    if (evaluation.evaluated) {
+    if (evaluation.eligible) {
       return {
         kind: "accept",
         rowRef: row.ref,
-        text: `Row ${row.ref}'s report is recorded and its Build child is retained warm. Its checklist/evidence evaluates as satisfied, so read the report and close it with orchestrator_accept: ${args}. Acceptance releases the child first; never mark it done with workflow_todo. A bounded in-scope repair is still available through orchestrator_continue if you find a real gap.`,
+        text: `Row ${row.ref}'s report is recorded and its Build child is retained warm. ${evaluation.reviewRequired ? `Machine checks are satisfied; ${evaluation.reviewPending.length} review-only criterion(s) need YOUR rationale.` : "Every machine check is satisfied by this attempt's evidence."} You are the decision maker: read the report, then close it with orchestrator_accept (${args}) — routine row acceptance needs no user approval. Acceptance releases the child first; never mark it done with workflow_todo. A bounded in-scope repair is still available through orchestrator_continue if you find a real gap.`,
       };
     }
     return {
@@ -486,11 +500,11 @@ export function selectNextAction(
         } with an amended instruction if the remaining work is still in scope.${releaseNote}`,
       };
     }
-    if (evaluation.evaluated) {
+    if (evaluation.eligible) {
       return {
         kind: "accept",
         rowRef: reportRow.ref,
-        text: `Row ${reportRow.ref} has a recorded report whose latest attempt ${latest?.attemptId ?? "unknown"} (row revision ${reportRow.revision}) evaluates as satisfied. Read the report/evidence (${evidencePointer}), then close it with orchestrator_accept: ${args}.${releaseNote} Never accept on an incomplete checklist/evidence; never mark it done with workflow_todo.`,
+        text: `Row ${reportRow.ref} has a recorded report whose latest attempt ${latest?.attemptId ?? "unknown"} (row revision ${reportRow.revision}) ${evaluation.reviewRequired ? `has satisfied machine checks and ${evaluation.reviewPending.length} review-only criterion(s) awaiting YOUR rationale` : "evaluates as satisfied"}. Read the report/evidence (${evidencePointer}), then close it with orchestrator_accept: ${args}. Routine row acceptance needs no user approval; never accept on an incomplete machine check/evidence and never mark it done with workflow_todo.${releaseNote}`,
       };
     }
     return {

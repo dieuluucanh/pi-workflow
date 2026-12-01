@@ -6,14 +6,17 @@
  * the retained report-ready child (same session, new attempt, bounded repair)
  * while `orchestrator_retry` is always a fresh child. Acceptance is a real
  * gate: `orchestrator_accept` takes the exact run, attempt and ROW revision and
- * requires the latest recorded report plus evidence-backed row checks (or a
- * host-authorized override). `workflow_todo` cannot complete a bound run row;
- * ordinary non-orchestrator TODOs keep their existing behaviour.
+ * requires the latest recorded report; machine `check` criteria are proved from
+ * host-observed evidence, review-only criteria need the parent's own `reviews`
+ * rationale, and a human exception is a separate, host-recorded decision.
+ * Routine parent acceptance needs no user confirmation. `workflow_todo` cannot
+ * complete a bound run row; ordinary non-orchestrator TODOs keep their
+ * existing behaviour.
  *
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 4 as const;
+export const TOOLS_SCHEMA_VERSION = 5 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -48,7 +51,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_start",
     description:
-      "Bind the approved plan or the agreed steps as mutable TODO rows, then wait for the parent to dispatch row by row. Pass one step per plan row in `steps` — a string, or {text, workspace, hardConstraints, forbiddenTools, shellQuarantine, acceptance} when the row targets a declared non-primary root, carries machine-enforced restrictions (shellQuarantine/no bash removes shell from the child's tools and execution gate), or carries the row's acceptance criteria. Ordinary rows should pass `acceptance` criteria with a machine-checkable `check` ({kind:'command',match,exitCode?}, {kind:'path',path}, {kind:'coverage'}) so orchestrator_accept can prove the row from current-attempt evidence; a string-only criterion is reported NOT EVALUATED. The model reads the plan; the extension does not compile it. Call only after the user agrees.",
+      "Bind the approved plan or the agreed steps as mutable TODO rows, then wait for the parent to dispatch row by row. Pass one step per plan row in `steps` — a string, or {text, workspace, hardConstraints, forbiddenTools, shellQuarantine, acceptance} when the row targets a declared non-primary root, carries machine-enforced restrictions (shellQuarantine/no bash removes shell from the child's tools and execution gate), or carries the row's acceptance criteria. A `check` criterion ({kind:'command',match,exitCode?}, {kind:'path',path}, {kind:'coverage'}) is enforced from host-observed current-attempt evidence. A criterion without a check is REVIEW-ONLY: the Orchestrator parent decides it with a bounded rationale on `orchestrator_accept` (no routine user approval). A row with no acceptance list is reviewed against its own text. The model reads the plan; the extension does not compile it. Call only after the user agrees.",
     parameters: {
       type: "object",
       properties: {
@@ -105,7 +108,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                             check: {
                               type: "object",
                               description:
-                                "Machine-checkable proof derived from host-observed evidence. Without it the item stays NOT EVALUATED.",
+                                "Machine-checkable proof derived from host-observed evidence. Without it the item is review-only: the parent records its rationale on orchestrator_accept.",
                             },
                           },
                           required: ["text"],
@@ -114,7 +117,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                       ],
                     },
                     description:
-                      "Row acceptance criteria. A criterion with a `check` is evaluated from this attempt's real changed paths/command exits/coverage; a string-only criterion cannot pass the normal gate.",
+                      "Row acceptance criteria. A criterion with a `check` is evaluated from this attempt's real changed paths/command exits/coverage; a criterion without one is decided by the parent's recorded review rationale.",
                   },
                 },
                 required: ["text"],
@@ -156,7 +159,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_dispatch",
     description:
-      "Dispatch one run row to an in-process Build child with a comprehensive instruction derived from the plan. Omit rowRef to take the first pending row. The child owns its TODO list and verification; its report wakes the parent. Do not auto-accept anything. Each started round counts against the row's shared work-round cap (workflow.orchestrator.maxAttemptsPerRow, default 5, including the initial dispatch); at the cap it refuses with code attempt_cap, pauses the run and names the row — never work around that with another route.",
+      "Dispatch one run row to an in-process Build child with a comprehensive instruction derived from the plan. Omit rowRef to take the first pending row. The child owns its TODO list and verification; its report wakes the parent. The parent is the decision maker: review the report, then close the row with orchestrator_accept or repair it — do not ask the user for routine row approval, and never treat the child's report as committed acceptance by itself. Each started round counts against the row's shared work-round cap (workflow.orchestrator.maxAttemptsPerRow, default 5, including the initial dispatch); at the cap it refuses with code attempt_cap, pauses the run and names the row — never work around that with another route.",
     parameters: {
       type: "object",
       properties: {
@@ -283,7 +286,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_accept",
     description:
-      "Close one run row through the acceptance gate. Requires the exact current run id, the latest attempt id and the ROW revision (not the TODO-list revision) from orchestrator_status, plus an evidence summary. The tool refuses a stale/duplicate acceptance, a missing or stale report, a child whose report is still in flight, and any row whose required checks are not verified by the latest attempt's real evidence. `overrideReason` only works when the host records a genuine user authorization scoped to this run/row/attempt/revision; a model-supplied reason or authorized:true is never authorization. Use expectedAttemptId:null only for an identity-less migrated legacy row and still provide the authorized override. Refuses while the child is starting/running/paused/settling. Never marks an unaccepted row done.",
+      "Close one run row through the acceptance gate. Requires the exact current run id, the latest attempt id and the ROW revision (not the TODO-list revision) from orchestrator_status, plus an evidence summary. The parent is expected to use this gate itself after reviewing the report; routine row acceptance needs NO user approval. Machine-checkable criteria are proved only from the latest attempt's host-observed evidence; a criterion without a `check` needs your own rationale in `reviews`. A machine check cannot be satisfied or waived by a parent rationale. `overrideReason` requests a genuine HUMAN EXCEPTION and only takes effect when the host records a user decision scoped to this run/row/attempt/revision; a model-supplied reason is never authorization. Use expectedAttemptId:null only for an identity-less migrated legacy row. Refuses while the child is starting/running/paused/settling. A refusal leaves a retained report-ready child untouched. Never marks an unaccepted row done.",
     parameters: {
       type: "object",
       properties: {
@@ -309,12 +312,35 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         evidenceSummary: {
           type: "string",
           description:
-            "What you actually reviewed for this row. It is recorded for audit, but the gate uses the host-observed attempt evidence, not this string.",
+            "What you actually reviewed for this row. It is recorded as the parent's decision provenance; it is never independent proof.",
+        },
+        reviews: {
+          type: "array",
+          maxItems: 50,
+          items: {
+            type: "object",
+            properties: {
+              itemId: {
+                type: "string",
+                description:
+                  "The id of a review-only criterion (one with no machine `check`).",
+              },
+              rationale: {
+                type: "string",
+                description:
+                  "Your bounded rationale for deciding this criterion.",
+              },
+            },
+            required: ["itemId", "rationale"],
+            additionalProperties: false,
+          },
+          description:
+            "One rationale per review-only criterion. A review for a machine-checkable criterion is refused; host evidence decides those.",
         },
         overrideReason: {
           type: "string",
           description:
-            "Optional reason for an override. It takes effect only with a genuine host-recorded user authorization; without one the acceptance is refused.",
+            "Routine acceptance does NOT need this. Request a human exception only when the row cannot be proved normally (for example an identity-less migrated legacy row or a genuinely external required check). It takes effect only with a host-recorded user decision.",
         },
       },
       required: [

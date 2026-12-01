@@ -24,14 +24,19 @@ import type {
   OrchestratorRunAcceptanceCriterion,
   OrchestratorRunStep,
 } from "./orchestrator-run.ts";
-import { parseAcceptanceCheck } from "./orchestrator-run.ts";
+import {
+  MAX_ACCEPTANCE_REVIEWS,
+  MAX_ACCEPTANCE_REVIEW_CHARS,
+  normalizeAcceptanceReviews,
+  parseAcceptanceCheck,
+} from "./orchestrator-run.ts";
 import type { AcceptanceRequest } from "./orchestrator-accept.ts";
 import {
   STATUS_DETAIL_MAX_PAGE,
   STATUS_DETAIL_MAX_PAGE_SIZE,
 } from "./orchestrator-status.ts";
 
-export const TOOL_ADAPTER_SCHEMA_VERSION = 5 as const;
+export const TOOL_ADAPTER_SCHEMA_VERSION = 6 as const;
 export const MAX_TOOL_TEXT = 2_000;
 const MAX_ABORT_REASON_CHARS = 500;
 const MAX_ACCEPT_EVIDENCE_CHARS = 2_000;
@@ -272,6 +277,46 @@ export function normalizeToolAcceptance(
   return items.length > 0 ? items : undefined;
 }
 
+/**
+ * Validate the raw `reviews` input before the gate sees it. Schema validation
+ * already rejects unknown fields for a real model call; this keeps the direct
+ * runtime call (tests, other adapters) equally strict and bounded.
+ */
+export function acceptanceReviewsInputError(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return "`reviews` must be an array of {itemId, rationale}.";
+  if (raw.length > MAX_ACCEPTANCE_REVIEWS) {
+    return `\`reviews\` is bounded to ${MAX_ACCEPTANCE_REVIEWS} entries.`;
+  }
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return "Every `reviews` entry must be an {itemId, rationale} object.";
+    }
+    const record = entry as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (key !== "itemId" && key !== "rationale") {
+        return `\`reviews\` entry has an unknown field \`${key}\`.`;
+      }
+    }
+    const itemId = typeof record.itemId === "string" ? record.itemId.trim() : "";
+    const rationale =
+      typeof record.rationale === "string" ? record.rationale.trim() : "";
+    if (!itemId) return "Every `reviews` entry needs a non-empty `itemId`.";
+    if (!rationale) {
+      return `The review for \`${itemId}\` needs a non-empty \`rationale\`.`;
+    }
+    if (rationale.length > MAX_ACCEPTANCE_REVIEW_CHARS) {
+      return `The review for \`${itemId}\` exceeds ${MAX_ACCEPTANCE_REVIEW_CHARS} characters.`;
+    }
+    if (seen.has(itemId)) {
+      return `Duplicate review for \`${itemId}\`; record one rationale per criterion.`;
+    }
+    seen.add(itemId);
+  }
+  return undefined;
+}
+
 export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRuntime {
   const runtime: ParentToolRuntime = {
     async call(name, params) {
@@ -436,6 +481,11 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
           typeof input.overrideReason === "string"
             ? input.overrideReason.trim().slice(0, MAX_ACCEPT_OVERRIDE_CHARS)
             : undefined;
+        const reviewsError = acceptanceReviewsInputError(input.reviews);
+        if (reviewsError) {
+          return { ok: false, tool: name, code: "invalid", text: reviewsError };
+        }
+        const reviews = normalizeAcceptanceReviews(input.reviews);
         if (!rowRef) {
           return {
             ok: false,
@@ -486,6 +536,7 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
           expectedAttemptId,
           expectedRevision,
           evidenceSummary,
+          ...(reviews.length > 0 ? { reviews } : {}),
           ...(overrideReason ? { overrideReason } : {}),
         });
         return accepted.ok

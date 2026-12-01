@@ -1,7 +1,7 @@
 {
   "version": 1,
   "capturedAt": "2026-11-26",
-  "note": "Behavioral baseline for ordinary Plan/Build. 2026-11-26: Plan mode gains the inert-until-pending plan_revision_done tool (Planner↔Reviewer loop); Build keeps the old set. 2026-11-30: the Orchestrator parent tool surface deliberately gains orchestrator_accept (revision/identity/evidence-bound row acceptance; workflow_todo can no longer complete or replace a bound run row). 2026-11-30 (row 8): it deliberately gains orchestrator_continue (a bounded repair round on the retained report-ready child; same session, new attempt) so the pinned set has seven parent tools. ordinary Plan/Build active tool sets, roles and commands are unchanged.",
+  "note": "Behavioral baseline for ordinary Plan/Build. 2026-11-26: Plan mode gains the inert-until-pending plan_revision_done tool (Planner↔Reviewer loop); Build keeps the old set. 2026-11-30: the Orchestrator parent tool surface deliberately gains orchestrator_accept (revision/identity/evidence-bound row acceptance; workflow_todo can no longer complete or replace a bound run row). 2026-11-30 (row 8): it deliberately gains orchestrator_continue (a bounded repair round on the retained report-ready child; same session, new attempt) so the pinned set has seven parent tools. ordinary Plan/Build active tool sets, roles and commands are unchanged. 2026-12-01: Orchestrator acceptance became a parent-owned decision (review-only criteria take `reviews`, a no-checklist row is a whole-row review, a human exception is separate). The registered tools, Plan/Build active sets, roles and commands are unchanged.",
   "sdk": {
     "package": "@earendil-works/pi-coding-agent",
     "version": "1.5.0"

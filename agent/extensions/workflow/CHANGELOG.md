@@ -2,6 +2,46 @@
 
 All notable changes to this package are documented in this file.
 
+## [Unreleased]
+
+Parent-owned Orchestrator acceptance. The Orchestrator parent now decides every
+reported row itself; routine acceptance opens no user dialog.
+
+### Changed
+
+- **`orchestrator_accept` has a normal, non-privileged path.** A row with no
+  machine checklist is a whole-row parent review recorded in `evidenceSummary`;
+  a criterion without a `check` takes on, bounded `reviews` rationale. A
+  machine `check` is still decided only by host-observed current-attempt
+  evidence and cannot be satisfied or waived by a parent rationale. An explicit
+  `overrideReason` is now a genuine human exception, not the ordinary route.
+- **Acceptance is non-destructive.** Every rejectable validation (identity,
+  report, duplicate, evidence/reviews) runs before a retained report-ready
+  child is released or a user is prompted; a refusal leaves the warm child and
+  its retention window intact.
+- **Row reports distinguish `evaluated`, `review required` and `not evaluated`.**
+  A clean review-only/no-checklist row no longer masquerades as a machine
+  failure. Mission v10, status next-action, wake copy and the tool descriptions
+  say the parent is the decision maker and remove the impossible
+  `workflow_todo` advice.
+- **Evidence capture is separated from presentation.** The baseline and delta
+  keep a capture-size path budget (10,000 paths / 8 MiB / 120 s) instead of the
+  200-row report window, with batched read-only fingerprinting. A pre-existing
+  dirty tree larger than 200 paths no longer truncates the attempt record; a
+  real capture overflow still reports incomplete coverage, never `complete`.
+- **Run schema 3 (from 2/1).** Parent-decision provenance is persisted (kind,
+  validated revision/attempt, reviews, machine snapshot). Existing v1/v2
+  snapshots still load; completed/accepted rows and historical unknowns are
+  preserved, never invented.
+
+### Compatibility
+
+The registered parent tool names and ordinary Plan/Build active sets are
+unchanged (seven Orchestrator tools). Descriptor schema is now 5, the tool
+adapter schema 6 and the acceptance module schema 2. `workflow_todo` still
+cannot complete a bound run row. Live provider/terminal/native verification is
+NOT RUN for this change.
+
 ## [0.17.7-dev.0] - 2026-11-30
 
 Local development build (not published). Fixes the Pi Desktop `/prompt`

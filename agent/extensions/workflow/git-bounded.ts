@@ -29,6 +29,8 @@ export interface BoundedGitResult {
 export interface BoundedGitOptions {
   timeoutMs?: number;
   maxOutputChars?: number;
+  /** Optional stdin for batched read-only queries (e.g. `hash-object --stdin-paths`). */
+  input?: string;
   /** Injected in tests; production uses `node:child_process.spawnSync`. */
   spawnSync?: typeof spawnSync;
   killSignal?: NodeJS.Signals;
@@ -58,6 +60,7 @@ export function runBoundedGitSync(
       windowsHide: true,
       timeout: timeoutMs,
       killSignal: options.killSignal ?? "SIGKILL",
+      ...(options.input === undefined ? {} : { input: options.input }),
     });
     const stdout = boundOutput(result.stdout, max);
     const stderr = boundOutput(result.stderr, max);

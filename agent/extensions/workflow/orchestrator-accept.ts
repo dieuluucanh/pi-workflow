@@ -22,10 +22,12 @@ import {
   acceptanceAuthorizationMatches,
   isRowRevision,
   latestAttempt,
+ normalizeAcceptanceReviews,
   runRow,
   type AcceptRowRefusal,
   type OrchestratorAcceptanceAuthorization,
   type OrchestratorAcceptanceItem,
+  type OrchestratorAcceptanceReview,
   type OrchestratorRun,
   type OrchestratorRunRow,
 } from "./orchestrator-run.ts";
@@ -37,7 +39,7 @@ import {
   type RowAcceptanceEvaluation,
 } from "./orchestrator-report.ts";
 
-export const ACCEPT_SCHEMA_VERSION = 1 as const;
+export const ACCEPT_SCHEMA_VERSION = 2 as const;
 export const MAX_ACCEPT_EVIDENCE_SUMMARY_CHARS = 2_000;
 export const MAX_ACCEPT_REASON_CHARS = 500;
 const MAX_EVALUATION_EVIDENCE_LINES = 12;
@@ -52,6 +54,12 @@ export interface AcceptanceRequest {
   expectedRevision: number;
   /** Required audit summary. It is recorded, never used as proof. */
   evidenceSummary: string;
+  /** Parent reviews for review-only (no machine `check`) criteria. */
+  reviews?: readonly OrchestratorAcceptanceReview[];
+  /**
+   * Optional HUMAN EXCEPTION request. It never waives a machine check or lost
+   * evidence by itself; only a genuine host-recorded decision authorizes it.
+   */
   overrideReason?: string;
 }
 
@@ -63,8 +71,18 @@ export interface AcceptanceItemEvaluation {
 }
 
 export interface AcceptanceEvaluation {
-  /** The only state that can pass a normal (non-override) acceptance. */
+  /** Machine checks satisfied AND every review-only criterion reviewed. */
   evaluated: boolean;
+  /** Ordinary (non-exception) acceptance can pass now. */
+  eligible: boolean;
+  /** The remaining step is the parent's own recorded judgment. */
+  reviewRequired: boolean;
+  /** Review-only criteria still missing a rationale. */
+  reviewPending: OrchestratorAcceptanceItem[];
+  /** True when no checklist exists and the whole row is the decision. */
+  wholeRow: boolean;
+  machineSatisfied: boolean;
+  reviews: OrchestratorAcceptanceReview[];
   items: OrchestratorAcceptanceItem[];
   itemResults: AcceptanceItemEvaluation[];
   reasons: string[];
@@ -223,20 +241,39 @@ export function evaluateAcceptanceCriteria(input: {
   evidence: OrchestratorAttemptEvidence | undefined;
   todos: ChildTodoSummary | undefined;
   outcome: "settled" | "failed" | "aborted";
+  reviews?: readonly OrchestratorAcceptanceReview[];
 }): AcceptanceEvaluation {
   const reportEvidence = input.evidence
     ? evidenceForEvaluation(input.evidence)
     : undefined;
-  const itemResults = input.items.map((item) =>
-    reportEvidence
-      ? evaluateItem(item, reportEvidence)
-      : ({
-          item: { ...item, state: "pending" },
-          state: "pending",
-          evidence: [],
-          reason: "no current-attempt evidence was retained",
-        } satisfies AcceptanceItemEvaluation),
-  );
+  const reviews = normalizeAcceptanceReviews(input.reviews);
+  const reviewById = new Map(reviews.map((review) => [review.itemId, review]));
+  const itemResults: AcceptanceItemEvaluation[] = input.items.map((item) => {
+    if (item.check) {
+      return reportEvidence
+        ? evaluateItem(item, reportEvidence)
+        : ({
+            item: { ...item, state: "pending" },
+            state: "pending",
+            evidence: [],
+            reason: "no current-attempt evidence was retained",
+          } satisfies AcceptanceItemEvaluation);
+    }
+    const review = reviewById.get(item.id);
+    if (!review) {
+      return {
+        item: { ...item, state: "pending" },
+        state: "pending",
+        evidence: [],
+        reason: "awaiting the parent's own review rationale",
+      };
+    }
+    return {
+      item: { ...item, state: "satisfied" },
+      state: "satisfied",
+      evidence: [`review ${item.id}: ${review.rationale}`],
+    };
+  });
   const items = itemResults.map((result) => result.item);
   const report = evaluateRowAcceptance({
     outcome: input.outcome,
@@ -249,28 +286,48 @@ export function evaluateAcceptanceCriteria(input: {
         cancelledItems: [],
         openItems: [],
       },
-    checklist: items,
+    checklist: items.map((item) => ({
+      id: item.id,
+      text: item.text,
+      state: item.state,
+      ...(item.check ? { machine: true } : {}),
+    })),
     ...(reportEvidence ? { evidence: reportEvidence } : {}),
     policyRefusals: [],
   });
+  const machineResults = itemResults.filter((result) => result.item.check);
+  const machineSatisfied = machineResults.every(
+    (result) => result.state === "satisfied",
+  );
+  const reviewPending = itemResults
+    .filter((result) => !result.item.check && result.state !== "satisfied")
+    .map((result) => result.item);
+  const wholeRow = items.length === 0;
+  const reviewRequired = report.status === "review_required";
+  const evaluated = report.status === "evaluated" && machineSatisfied;
+  const eligible = wholeRow ? reviewRequired : evaluated;
   const reasons: string[] = [...report.reasons];
-  for (const result of itemResults) {
+  for (const result of machineResults) {
     if (result.state !== "satisfied" && result.reason) {
       reasons.push(`check ${result.item.id}: ${result.reason}`);
     }
   }
-  if (items.length === 0) {
-    reasons.push("no row acceptance checklist is configured");
+  if (!eligible && !reviewRequired && reviewPending.length > 0) {
+    reasons.push(
+      `awaiting parent review for ${reviewPending.map((item) => `\`${item.id}\``).join(", ")}`,
+    );
   }
-  const evaluated =
-    report.status === "evaluated" &&
-    items.length > 0 &&
-    itemResults.every((result) => result.state === "satisfied");
   const evidenceLines = itemResults
     .flatMap((result) => result.evidence)
     .slice(0, MAX_EVALUATION_EVIDENCE_LINES);
   return {
     evaluated,
+    eligible,
+    reviewRequired,
+    reviewPending,
+    wholeRow,
+    machineSatisfied,
+    reviews,
     items,
     itemResults,
     reasons: [...new Set(reasons)].slice(0, 20),
@@ -281,12 +338,13 @@ export function evaluateAcceptanceCriteria(input: {
 
 /**
  * Derive the row's acceptance state from the LATEST attempt's retained
- * evidence. Every item without a machine-checkable requirement stays pending,
- * so a string-only row is explicitly `not evaluated` rather than a vacuous
- * success.
+ * evidence. A machine-only checklist can be `evaluated`; a qualitative or
+ * absent checklist is `review_required` (the parent's decision), never a
+ * machine failure.
  */
 export function evaluateRowAcceptanceFromEvidence(
   row: OrchestratorRunRow,
+  reviews?: readonly OrchestratorAcceptanceReview[],
 ): AcceptanceEvaluation {
   const attempt = latestAttempt(row);
   return evaluateAcceptanceCriteria({
@@ -294,7 +352,95 @@ export function evaluateRowAcceptanceFromEvidence(
     evidence: attempt?.evidence,
     todos: todoSummaryOf(row),
     outcome: attempt?.outcome === "reported" ? "settled" : "failed",
+    ...(reviews ? { reviews } : {}),
   });
+}
+
+interface ReportProblem {
+  code: string;
+  detail: string;
+}
+
+function rowReportProblem(
+  runId: string,
+  rowRef: string,
+  row: OrchestratorRunRow,
+  attemptId: string | null,
+): ReportProblem | undefined {
+  if (attemptId === null) {
+    // An identity-less legacy row has no attempt report to validate; the
+    // separately authorized exception path governs it.
+    return undefined;
+  }
+  const latest = latestAttempt(row);
+  if (!latest?.report) {
+    return {
+      code: "report_missing",
+      detail: `The latest attempt (${attemptId}) has no recorded report. Wait for it or retry the row.`,
+    };
+  }
+  if (
+    latest.outcome !== "reported" ||
+    latest.report.runId !== runId ||
+    latest.report.rowRef !== rowRef ||
+    latest.report.attemptId !== attemptId
+  ) {
+    return {
+      code: "identity_mismatch",
+      detail:
+        "The latest report's identity does not match this run/row/attempt; nothing was accepted.",
+    };
+  }
+  if (latest.report.revision !== row.revision) {
+    return {
+      code: "report_stale",
+      detail:
+        "The latest recorded report is not current for this row revision (it may have been invalidated by a checklist change). Obtain a new current report.",
+    };
+  }
+  return undefined;
+}
+
+function rowAlreadyAccepted(
+  row: OrchestratorRunRow,
+  attemptId: string | null,
+): boolean {
+  if (
+    row.acceptance.status !== "accepted" ||
+    row.acceptance.acceptedAt === undefined ||
+    row.acceptance.acceptedRevision === undefined
+  ) {
+    return false;
+  }
+  if (attemptId === null) {
+    return row.acceptance.legacy === true && row.acceptance.acceptedAttemptId === undefined;
+  }
+  return (
+    row.acceptance.acceptedAttemptId === attemptId &&
+    latestAttempt(row)?.report?.revision === row.acceptance.acceptedRevision
+  );
+}
+
+/** A non-destructive refusal that explains what the parent must decide. */
+function refusalForEvaluation(
+  evaluation: AcceptanceEvaluation,
+  rowRef: string,
+  revision: number,
+  attemptId: string | null,
+): AcceptanceFailure {
+  const code = evaluation.reviewRequired ? "reviews_missing" : "evidence_not_evaluated";
+  const detail = evaluation.reviewRequired
+    ? `Row ${rowRef} is clean, but ${evaluation.reviewPending.length} review-only criterion(s) need the parent's own rationale: ${evaluation.reviewPending
+        .map((item) => `\`${item.id}\``)
+        .join(", ")}. Call orchestrator_accept with \`reviews\` and evidenceSummary; this is a parent decision, not a user approval.`
+    : `${evaluation.reasons.join("; ") || "the latest attempt's evidence does not prove this row"}. The row stays unaccepted; repair the row or report it blocked. A parent rationale never waives a failed/unrun machine check or lost evidence; a genuine exception needs a host-recorded user decision.`;
+  return {
+    ok: false,
+    code,
+    text: refusalText(code, detail),
+    rowRevision: revision,
+    ...(attemptId ? { attemptId } : {}),
+  };
 }
 
 /** A host-recorded user decision. Never constructed from model input. */
@@ -359,7 +505,7 @@ export interface AcceptanceSuccess {
   run: OrchestratorRun;
   row: OrchestratorRunRow;
   attemptId?: string;
-  evaluation: AcceptanceEvaluation;
+  evaluation?: AcceptanceEvaluation;
   authorization?: OrchestratorAcceptanceAuthorization;
   released: boolean;
   text: string;
@@ -517,58 +663,83 @@ export async function acceptOrchestratorRow(
     };
   }
 
-  // A report-ready (warm) child must be released before the commit. Row 8
-  // connects its `reported` lifecycle through this same idempotent port.
-  let released = false;
-  if (
-    initialPhase &&
-    initialPhase !== "idle" &&
-    initialPhase !== "disposed" &&
-    !ports.releaseForAcceptance
-  ) {
+  const legacyIdentityLess =
+    initialRow.acceptance.legacy === true && initialRow.attempts.length === 0;
+  if (request.expectedAttemptId === null && !legacyIdentityLess) {
     return {
       ok: false,
-      code: "child_owned",
+      code: "missing_attempt_id",
       text: refusalText(
-        "child_owned",
-        `This host still owns a child in phase ${initialPhase} and has no release-for-acceptance port; nothing was accepted.`,
+        "missing_attempt_id",
+        "`expectedAttemptId: null` is legal only for an identity-less migrated legacy row.",
       ),
       rowRevision: capturedRevision,
       ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
     };
   }
-  if (ports.releaseForAcceptance && initialPhase && initialPhase !== "idle" && initialPhase !== "disposed") {
-    const release = await ports.releaseForAcceptance({
-      runId: expectedRunId,
-      rowRef,
-      attemptId: capturedAttemptId,
-    });
-    if (!release.ok) {
-      return {
-        ok: false,
-        code: release.code,
-        text: refusalText(release.code, release.text),
-        rowRevision: capturedRevision,
-        ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
-      };
-    }
-    released = release.released;
+  if (
+    request.expectedAttemptId !== null &&
+    request.expectedAttemptId !== capturedAttemptId
+  ) {
+    return {
+      ok: false,
+      code: "stale_attempt",
+      text: refusalText(
+        "stale_attempt",
+        `\`expectedAttemptId\` must be the latest attempt (${capturedAttemptId ?? "none"}).`,
+      ),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
   }
 
-  // The legacy identity-less path always needs a separately authorized
-  // override; a normal override needs the same genuine host decision.
-  const legacyIdentityLess =
-    initialRow.acceptance.legacy === true && initialRow.attempts.length === 0;
+  // Non-destructive validation: nothing is released or prompted until the
+  // immutable request, the duplicate state, the recorded report and the
+  // evidence/review eligibility have all passed.
+  if (rowAlreadyAccepted(initialRow, capturedAttemptId)) {
+    return {
+      ok: false,
+      code: "already_accepted",
+      text: refusalText(
+        "already_accepted",
+        `Row ${rowRef} is already accepted for this attempt/report; nothing was mutated.`,
+      ),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
+  const initialReportProblem = rowReportProblem(
+    expectedRunId,
+    rowRef,
+    initialRow,
+    capturedAttemptId,
+  );
+  if (initialReportProblem) {
+    return {
+      ok: false,
+      code: initialReportProblem.code,
+      text: refusalText(initialReportProblem.code, initialReportProblem.detail),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
+
+  const initialEvaluation =
+    capturedAttemptId === null
+      ? undefined
+      : evaluateRowAcceptanceFromEvidence(initialRow, request.reviews);
   const overrideRequested = overrideReason.length > 0 || legacyIdentityLess;
+  const normalQualifies =
+    !legacyIdentityLess && initialEvaluation?.eligible === true;
   let authorization: OrchestratorAcceptanceAuthorization | undefined;
-  if (overrideRequested) {
+  if (overrideRequested && !normalQualifies) {
     if (!ports.requestUserAuthorization) {
       return {
         ok: false,
         code: "authorization_unavailable",
         text: refusalText(
           "authorization_unavailable",
-          "This host has no user-decision port, so an override cannot be authorized. Obtain a new current report with evidence, or accept only what the evidence proves.",
+          "This host has no user-decision port, so an exception cannot be authorized. Obtain a new current report whose evidence the row gate can prove; a parent rationale alone never waives a machine check or lost evidence.",
         ),
         rowRevision: capturedRevision,
         ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
@@ -635,6 +806,55 @@ export async function acceptOrchestratorRow(
         ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
       };
     }
+  } else if (
+    !overrideRequested &&
+    initialEvaluation &&
+    !initialEvaluation.eligible
+  ) {
+    return refusalForEvaluation(
+      initialEvaluation,
+      rowRef,
+      capturedRevision,
+      capturedAttemptId,
+    );
+  }
+
+  // Only now, after every rejectable validation and any genuine exception
+  // authorization, release the report-ready child. A refusal above leaves the
+  // retained child and its natural retention deadline untouched.
+  let released = false;
+  const ownsChild =
+    initialPhase !== undefined &&
+    initialPhase !== "idle" &&
+    initialPhase !== "disposed";
+  if (ownsChild && !ports.releaseForAcceptance) {
+    return {
+      ok: false,
+      code: "child_owned",
+      text: refusalText(
+        "child_owned",
+        `This host still owns a child in phase ${initialPhase} and has no release-for-acceptance port; nothing was accepted.`,
+      ),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
+  if (ownsChild && ports.releaseForAcceptance) {
+    const release = await ports.releaseForAcceptance({
+      runId: expectedRunId,
+      rowRef,
+      attemptId: capturedAttemptId,
+    });
+    if (!release.ok) {
+      return {
+        ok: false,
+        code: release.code,
+        text: refusalText(release.code, release.text),
+        rowRevision: capturedRevision,
+        ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+      };
+    }
+    released = release.released;
   }
 
   // ── Final synchronous re-check (after every await) ─────────────────
@@ -800,27 +1020,28 @@ export async function acceptOrchestratorRow(
     };
   }
 
-  const evaluation = evaluateRowAcceptanceFromEvidence(currentRow);
-  if (!authorization && !evaluation.evaluated) {
-    return {
-      ok: false,
-      code: "evidence_not_evaluated",
-      text: refusalText(
-        "evidence_not_evaluated",
-        `${evaluation.reasons.join("; ")}. Fix the evidence/checklist, obtain a new report, or ask the user to authorize an explicit override.`,
-      ),
-      rowRevision: currentRow.revision,
-      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
-    };
+  const evaluation =
+    capturedAttemptId === null
+      ? undefined
+      : evaluateRowAcceptanceFromEvidence(currentRow, request.reviews);
+  if (!authorization && evaluation && !evaluation.eligible) {
+    return refusalForEvaluation(
+      evaluation,
+      rowRef,
+      currentRow.revision,
+      capturedAttemptId,
+    );
   }
 
+  const acceptedItems = evaluation?.items ?? currentRow.acceptance.items;
   const result = acceptRow(currentRun, {
     rowRef,
     expectedRevision: currentRow.revision,
     attemptId: capturedAttemptId,
-    items: evaluation.items,
+    items: acceptedItems,
+    reviews: request.reviews,
     evidence: [
-      ...evaluation.evidence,
+      ...(evaluation?.evidence ?? []),
       `parent summary (audit only): ${evidenceSummary}`,
     ],
     ...(overrideReason ? { overrideReason } : {}),
@@ -854,7 +1075,7 @@ export async function acceptOrchestratorRow(
       `Accepted row ${rowRef} at revision ${acceptedRow.revision} (validated revision ${currentRow.revision})${attemptId ? ` for attempt ${attemptId}` : " for an identity-less migrated legacy row"}.`,
       authorization
         ? `Override recorded with host user authorization ${authorization.decisionId}${overrideReason ? `: ${overrideReason}` : ""}.`
-        : `Row checks satisfied against the current attempt's evidence: ${evaluation.items.length}.`,
+        : `Row decision recorded: ${acceptedItems.length === 0 ? "whole-row parent review" : `${acceptedItems.length} checklist item(s), machine checks evaluated from host evidence and parent reviews recorded`}.`,
       released
         ? "The report-ready child was released before the commit."
         : "No owned child remained.",
@@ -869,14 +1090,17 @@ export async function acceptOrchestratorRow(
       acceptedRevision: currentRow.revision,
       released,
       override: Boolean(authorization),
+      decision: authorization ? "human_exception" : "parent_review",
       ...(authorization ? { authorizationDecisionId: authorization.decisionId } : {}),
       checks: {
-        required: evaluation.items.length,
-        satisfied: evaluation.itemResults.filter((item) => item.state === "satisfied")
+        required: acceptedItems.length,
+        satisfied: acceptedItems.filter((item) => item.state === "satisfied")
           .length,
-        evaluated: evaluation.evaluated,
+        machineRequired: evaluation?.report.machineRequired ?? 0,
+        reviewRequired: evaluation?.report.reviewRequired ?? 0,
+        evaluated: evaluation?.evaluated ?? false,
       },
-      evidence: evaluation.evidence,
+      evidence: evaluation?.evidence ?? [],
     },
   };
 }

@@ -20,9 +20,16 @@ import {
 } from "./orchestrator-child-contract.ts";
 import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 2 as const;
-/** The pre-attempt snapshot shape this module still loads. */
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 3 as const;
+/** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
+export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
+/** Every schema version this module can migrate to the current shape. */
+const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
+  ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V2_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_SCHEMA_VERSION,
+];
 
 export type OrchestratorAttemptKind = "fresh" | "continue";
 
@@ -134,6 +141,40 @@ export interface OrchestratorAcceptanceAuthorization {
 }
 
 /**
+ * The parent's recorded judgment for one review-only (no machine `check`)
+ * criterion. It is audit provenance of the PARENT's decision, never host
+ * evidence and never a human permission.
+ */
+export interface OrchestratorAcceptanceReview {
+  itemId: string;
+  rationale: string;
+}
+
+/** Host-evaluated machine-check snapshot retained with a decision. */
+export interface OrchestratorAcceptanceMachineSnapshot {
+  required: number;
+  satisfied: number;
+  pending: number;
+  coverageComplete: boolean;
+}
+
+/**
+ * Decision provenance. `parent_review` records the Orchestrator parent's own
+ * judgment (ordinary acceptance); `human_exception` records a genuine
+ * host-authorized exception, kept distinct from the `authorization` receipt.
+ */
+export interface OrchestratorAcceptanceDecision {
+  kind: "parent_review" | "human_exception";
+  decidedAt: number;
+  validatedRevision: number;
+  attemptId: string | null;
+  /** True for a no-checklist row reviewed against its own text. */
+  wholeRow?: boolean;
+  reviews: OrchestratorAcceptanceReview[];
+  machine: OrchestratorAcceptanceMachineSnapshot;
+}
+
+/**
  * Persisted acceptance foundation. Row 7 adds the tool and the full gate; this
  * shape is here so a run can carry a checklist, evidence and the identity an
  * acceptance was granted against without re-shaping the snapshot later.
@@ -149,6 +190,8 @@ export interface OrchestratorRowAcceptance {
   overrideReason?: string;
   /** The host-recorded user decision behind an override, when one was used. */
   authorization?: OrchestratorAcceptanceAuthorization;
+  /** Provenance of the ordinary parent decision (or the human exception). */
+  decision?: OrchestratorAcceptanceDecision;
   /** A migrated legacy row: its checks were never evaluated. */
   legacy?: boolean;
 }
@@ -417,6 +460,16 @@ function restoreAcceptanceCheck(
   }
 }
 
+function acceptanceCriterionRecord(
+  raw: OrchestratorRunAcceptanceCriterion,
+): { id?: unknown; text?: unknown; check?: unknown } | undefined {
+  if (typeof raw === "string") return { text: raw };
+  if (raw && typeof raw === "object") {
+    return raw as { id?: unknown; text?: unknown; check?: unknown };
+  }
+  return undefined;
+}
+
 function normalizeAcceptanceCriteria(
   criteria: readonly OrchestratorRunAcceptanceCriterion[] | undefined,
 ): OrchestratorAcceptanceItem[] {
@@ -425,12 +478,7 @@ function normalizeAcceptanceCriteria(
   const seen = new Set<string>();
   for (const [index, raw] of criteria.entries()) {
     if (items.length >= MAX_ACCEPTANCE_ITEMS) break;
-    const record =
-      typeof raw === "string"
-        ? { text: raw }
-        : raw && typeof raw === "object"
-          ? (raw as { id?: unknown; text?: unknown; check?: unknown })
-          : undefined;
+    const record = acceptanceCriterionRecord(raw);
     const text = cleanText(record?.text);
     if (!text) continue;
     const requestedId = cleanText(record?.id);
@@ -1292,10 +1340,17 @@ export type AcceptRowRefusal =
   | "authorization_invalid"
   | "checklist_incomplete"
   | "checklist_missing"
+  | "reviews_missing"
+  | "reviews_invalid"
+  | "review_not_allowed"
   | "already_accepted"
   | "missing_attempt_id"
   | "report_stale"
   | "identity_mismatch";
+
+/** Bounds for a parent's review-only acceptance rationale. */
+export const MAX_ACCEPTANCE_REVIEWS = 50;
+export const MAX_ACCEPTANCE_REVIEW_CHARS = 2_000;
 
 export interface AcceptRowInput {
   rowRef: string;
@@ -1310,6 +1365,8 @@ export interface AcceptRowInput {
   evidence?: readonly string[];
   /** Checklist states produced by the evaluator from this attempt's evidence. */
   items?: readonly OrchestratorAcceptanceItem[];
+  /** Parent reviews for criteria that have no machine `check`. */
+  reviews?: readonly OrchestratorAcceptanceReview[];
   overrideReason?: string;
   /** Host-recorded user authorization; `authorized: true` is not accepted. */
   authorization?: OrchestratorAcceptanceAuthorization;
@@ -1348,6 +1405,86 @@ export function acceptanceAuthorizationMatches(
     authorizationScope.attemptId === scope.attemptId &&
     authorizationScope.revision === scope.revision
   );
+}
+
+/**
+ * Normalize the parent's review-only rationale entries. Malformed input is
+ * dropped here; `validateParentReviews` turns a resulting gap into a refusal.
+ */
+export function normalizeAcceptanceReviews(
+  value: unknown,
+): OrchestratorAcceptanceReview[] {
+  if (!Array.isArray(value)) return [];
+  const out: OrchestratorAcceptanceReview[] = [];
+  const seen = new Set<string>();
+  for (const raw of value.slice(0, MAX_ACCEPTANCE_REVIEWS)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const record = raw as { itemId?: unknown; rationale?: unknown };
+    const itemId = cleanText(record.itemId).slice(0, 80);
+    const rationale = cleanText(record.rationale).slice(
+      0,
+      MAX_ACCEPTANCE_REVIEW_CHARS,
+    );
+    if (!itemId || !rationale || seen.has(itemId)) continue;
+    seen.add(itemId);
+    out.push({ itemId, rationale });
+  }
+  return out;
+}
+
+function machineAcceptanceSnapshot(
+  items: readonly OrchestratorAcceptanceItem[],
+): OrchestratorAcceptanceMachineSnapshot {
+  const machine = items.filter((item) => item.check !== undefined);
+  return {
+    required: machine.length,
+    satisfied: machine.filter(
+      (item) => item.state === "satisfied" || item.state === "waived",
+    ).length,
+    pending: machine.filter((item) => item.state === "pending").length,
+    coverageComplete: true,
+  };
+}
+
+/**
+ * Validate parent reviews against the row's review-only criteria. A review can
+ * never satisfy or waive a machine-checkable requirement.
+ */
+function validateParentReviews(
+  items: readonly OrchestratorAcceptanceItem[],
+  reviews: readonly OrchestratorAcceptanceReview[],
+): { ok: true } | { ok: false; code: AcceptRowRefusal; detail: string } {
+  const reviewItems = items.filter((item) => item.check === undefined);
+  const reviewIds = new Set(reviewItems.map((item) => item.id));
+  const seen = new Set<string>();
+  for (const review of reviews) {
+    if (!reviewIds.has(review.itemId)) {
+      return {
+        ok: false,
+        code: "review_not_allowed",
+        detail: `review for \`${review.itemId}\` is not a review-only criterion; a machine-checkable requirement is decided only by host evidence`,
+      };
+    }
+    if (seen.has(review.itemId)) {
+      return {
+        ok: false,
+        code: "reviews_invalid",
+        detail: `duplicate review for \`${review.itemId}\``,
+      };
+    }
+    seen.add(review.itemId);
+  }
+  const missing = reviewItems.filter((item) => !seen.has(item.id));
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      code: "reviews_missing",
+      detail: `no parent review was recorded for ${missing
+        .map((item) => `\`${item.id}\``)
+        .join(", ")}`,
+    };
+  }
+  return { ok: true };
 }
 
 /**
@@ -1528,19 +1665,21 @@ export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRo
     };
   }
 
-  const items = normalizeAcceptanceItems(input.items ?? row.acceptance.items);
+  const normalizedItems = normalizeAcceptanceItems(input.items ?? row.acceptance.items);
+  let items = normalizedItems;
   const evidence = uniqueEvidence(input.evidence ?? []);
+  const reviews = normalizeAcceptanceReviews(input.reviews);
+  const at = input.now ?? Date.now();
+  let decision: OrchestratorAcceptanceDecision;
   if (!useOverride) {
-    if (items.length === 0) {
-      return {
-        run,
-        accepted: false,
-        refusal: "checklist_missing",
-        rowRevision: row.revision,
-        ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
-      };
-    }
-    if (items.some((item) => item.state === "pending")) {
+    // Machine criteria are host-evaluated and cannot be waived by the parent.
+    const machineUnresolved = items.filter(
+      (item) =>
+        item.check !== undefined &&
+        item.state !== "satisfied" &&
+        item.state !== "waived",
+    );
+    if (machineUnresolved.length > 0) {
       return {
         run,
         accepted: false,
@@ -1548,6 +1687,22 @@ export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRo
         rowRevision: row.revision,
         ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
       };
+    }
+    const reviewValidation = validateParentReviews(items, reviews);
+    if (!reviewValidation.ok) {
+      return {
+        run,
+        accepted: false,
+        refusal: reviewValidation.code,
+        rowRevision: row.revision,
+        ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
+      };
+    }
+    if (reviewValidation.ok && items.some((item) => item.check === undefined)) {
+      // A recorded parent review sets the qualitative item's accepted state.
+      items = items.map((item) =>
+        item.check === undefined ? { ...item, state: "satisfied" } : item,
+      );
     }
     if (evidence.length === 0) {
       return {
@@ -1558,9 +1713,27 @@ export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRo
         ...(acceptedAttemptId ? { attemptId: acceptedAttemptId } : {}),
       };
     }
+    decision = {
+      kind: "parent_review",
+      decidedAt: at,
+      validatedRevision: row.revision,
+      attemptId: acceptedAttemptId ?? null,
+      ...(items.length === 0 ? { wholeRow: true } : {}),
+      reviews,
+      machine: machineAcceptanceSnapshot(items),
+    };
+  } else {
+    decision = {
+      kind: "human_exception",
+      decidedAt: at,
+      validatedRevision: row.revision,
+      attemptId: acceptedAttemptId ?? null,
+      ...(items.length === 0 ? { wholeRow: true } : {}),
+      reviews,
+      machine: machineAcceptanceSnapshot(items),
+    };
   }
 
-  const at = input.now ?? Date.now();
   const revision = nextRevision(row.revision);
   return {
     run: touch(
@@ -1587,6 +1760,7 @@ export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRo
                         ...(authorization ? { authorization } : {}),
                       }
                     : {}),
+                  decision,
                 },
               }
             : candidate,
@@ -1777,6 +1951,84 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Restore retained baseline-comparison coverage. Absent coverage (v1/early v2)
+ * is honestly incomplete; a claimed-complete record is only complete when the
+ * retained fingerprints and truncation flags actually support it.
+ */
+function restoreAttemptCoverage(
+  value: unknown,
+  fingerprints: OrchestratorAttemptEvidence["baseline"]["fingerprints"],
+  dirtyLength: number,
+  dirtyTruncated: boolean,
+): OrchestratorAttemptEvidence["delta"]["coverage"] | undefined {
+  if (value === undefined) {
+    return {
+      complete: false,
+      reasons: ["the retained attempt evidence predates baseline coverage recording"],
+      baselineDirty: dirtyLength,
+      fingerprinted: fingerprints?.hashed ?? 0,
+      unreadable: fingerprints?.unreadable ?? dirtyLength,
+      unchangedDirty: 0,
+      sameStatusChanged: 0,
+      restoredOrRemoved: 0,
+      unattributed: 0,
+      truncated: dirtyTruncated,
+    };
+  }
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.complete !== "boolean" ||
+    !Array.isArray(record.reasons) ||
+    record.reasons.some((reason) => typeof reason !== "string") ||
+    typeof record.baselineDirty !== "number" ||
+    typeof record.fingerprinted !== "number" ||
+    typeof record.unreadable !== "number" ||
+    typeof record.unchangedDirty !== "number" ||
+    typeof record.sameStatusChanged !== "number" ||
+    typeof record.restoredOrRemoved !== "number" ||
+    typeof record.unattributed !== "number" ||
+    typeof record.truncated !== "boolean"
+  ) {
+    return undefined;
+  }
+  const reasons = record.reasons as string[];
+  const claimedComplete =
+    record.complete === true &&
+    fingerprints !== undefined &&
+    record.truncated === false &&
+    reasons.length === 0;
+  return {
+    // A record without comparable baseline fingerprints (or with truncation
+    // gaps) cannot prove a complete comparison, even if a stored flag said so.
+    complete: claimedComplete,
+    reasons:
+      record.complete === true && !claimedComplete
+        ? [
+            ...(fingerprints === undefined
+              ? ["the retained baseline has no comparable fingerprints"]
+              : []),
+            ...(record.truncated === true
+              ? ["the retained baseline comparison was truncated"]
+              : []),
+            ...(reasons.length === 0
+              ? ["the retained baseline comparison coverage was inconsistent"]
+              : []),
+            ...reasons,
+          ]
+        : [...reasons],
+    baselineDirty: record.baselineDirty as number,
+    fingerprinted: record.fingerprinted as number,
+    unreadable: record.unreadable as number,
+    unchangedDirty: record.unchangedDirty as number,
+    sameStatusChanged: record.sameStatusChanged as number,
+    restoredOrRemoved: record.restoredOrRemoved as number,
+    unattributed: record.unattributed as number,
+    truncated: record.truncated as boolean,
+  };
+}
+
+/**
  * Restore retained attempt evidence. It is host-observed data, but it crosses
  * the session-entry boundary, so every field is re-checked and a malformed
  * record is dropped rather than trusted or used to fabricate acceptance.
@@ -1896,73 +2148,13 @@ function restoreAttemptEvidence(
       truncated: entry.truncated,
     };
   };
-  let coverage: OrchestratorAttemptEvidence["delta"]["coverage"];
-  if (delta.coverage !== undefined) {
-    if (!delta.coverage || typeof delta.coverage !== "object") return undefined;
-    const value = delta.coverage as Record<string, unknown>;
-    if (
-      typeof value.complete !== "boolean" ||
-      !Array.isArray(value.reasons) ||
-      value.reasons.some((reason) => typeof reason !== "string") ||
-      typeof value.baselineDirty !== "number" ||
-      typeof value.fingerprinted !== "number" ||
-      typeof value.unreadable !== "number" ||
-      typeof value.unchangedDirty !== "number" ||
-      typeof value.sameStatusChanged !== "number" ||
-      typeof value.restoredOrRemoved !== "number" ||
-      typeof value.unattributed !== "number" ||
-      typeof value.truncated !== "boolean"
-    ) {
-      return undefined;
-    }
-    const reasons = value.reasons as string[];
-    const claimedComplete =
-      value.complete === true &&
-      fingerprints !== undefined &&
-      value.truncated === false &&
-      reasons.length === 0;
-    coverage = {
-      // A record without comparable baseline fingerprints (or with truncation
-      // gaps) cannot prove a complete comparison, even if a stored flag said so.
-      complete: claimedComplete,
-      reasons:
-        value.complete === true && !claimedComplete
-          ? [
-              ...(fingerprints === undefined
-                ? ["the retained baseline has no comparable fingerprints"]
-                : []),
-              ...(value.truncated === true
-                ? ["the retained baseline comparison was truncated"]
-                : []),
-              ...(reasons.length === 0
-                ? ["the retained baseline comparison coverage was inconsistent"]
-                : []),
-              ...reasons,
-            ]
-          : [...reasons],
-      baselineDirty: value.baselineDirty,
-      fingerprinted: value.fingerprinted,
-      unreadable: value.unreadable,
-      unchangedDirty: value.unchangedDirty,
-      sameStatusChanged: value.sameStatusChanged,
-      restoredOrRemoved: value.restoredOrRemoved,
-      unattributed: value.unattributed,
-      truncated: value.truncated,
-    };
-  } else {
-    coverage = {
-      complete: false,
-      reasons: ["the retained attempt evidence predates baseline coverage recording"],
-      baselineDirty: dirty.length,
-      fingerprinted: fingerprints?.hashed ?? 0,
-      unreadable: fingerprints?.unreadable ?? dirty.length,
-      unchangedDirty: 0,
-      sameStatusChanged: 0,
-      restoredOrRemoved: 0,
-      unattributed: 0,
-      truncated: baseline.dirtyTruncated,
-    };
-  }
+  const coverage = restoreAttemptCoverage(
+    delta.coverage,
+    fingerprints,
+    dirty.length,
+    baseline.dirtyTruncated,
+  );
+  if (!coverage) return undefined;
   const commandRetention =
     record.commandRetention === undefined
       ? undefined
@@ -2219,6 +2411,60 @@ function restoreAuthorization(
   };
 }
 
+function restoreAcceptanceDecision(
+  value: unknown,
+): OrchestratorAcceptanceDecision | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.kind !== "parent_review" && record.kind !== "human_exception") {
+    return undefined;
+  }
+  if (typeof record.decidedAt !== "number" || !Number.isFinite(record.decidedAt)) {
+    return undefined;
+  }
+  if (!isRowRevision(record.validatedRevision)) return undefined;
+  if (record.attemptId !== null && typeof record.attemptId !== "string") {
+    return undefined;
+  }
+  if (record.wholeRow !== undefined && typeof record.wholeRow !== "boolean") {
+    return undefined;
+  }
+  const reviews = normalizeAcceptanceReviews(record.reviews);
+  if (Array.isArray(record.reviews) && reviews.length !== record.reviews.length) {
+    return undefined;
+  }
+  const machine = record.machine;
+  if (!machine || typeof machine !== "object") return undefined;
+  const snapshot = machine as Record<string, unknown>;
+  const count = (input: unknown): number | undefined =>
+    typeof input === "number" && Number.isSafeInteger(input) && input >= 0
+      ? input
+      : undefined;
+  if (
+    count(snapshot.required) === undefined ||
+    count(snapshot.satisfied) === undefined ||
+    count(snapshot.pending) === undefined ||
+    typeof snapshot.coverageComplete !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    kind: record.kind,
+    decidedAt: record.decidedAt,
+    validatedRevision: record.validatedRevision,
+    attemptId: record.attemptId as string | null,
+    ...(record.wholeRow === true ? { wholeRow: true } : {}),
+    reviews,
+    machine: {
+      required: snapshot.required as number,
+      satisfied: snapshot.satisfied as number,
+      pending: snapshot.pending as number,
+      coverageComplete: snapshot.coverageComplete as boolean,
+    },
+  };
+}
+
 function restoreAcceptance(value: unknown): OrchestratorRowAcceptance | undefined {
   if (value === undefined) return emptyAcceptance();
   if (!value || typeof value !== "object") return undefined;
@@ -2275,6 +2521,8 @@ function restoreAcceptance(value: unknown): OrchestratorRowAcceptance | undefine
       ? undefined
       : restoreAuthorization(acceptance.authorization);
   if (acceptance.authorization !== undefined && !authorization) return undefined;
+  const decision = restoreAcceptanceDecision(acceptance.decision);
+  if (acceptance.decision !== undefined && !decision) return undefined;
   return {
     status: acceptance.status,
     items,
@@ -2290,6 +2538,7 @@ function restoreAcceptance(value: unknown): OrchestratorRowAcceptance | undefine
       ? { overrideReason: acceptance.overrideReason }
       : {}),
     ...(authorization ? { authorization } : {}),
+    ...(decision ? { decision } : {}),
     ...(acceptance.legacy === true ? { legacy: true } : {}),
   };
 }
@@ -2379,7 +2628,9 @@ export function restoreOrchestratorRun(value: unknown): OrchestratorRun | undefi
   const record = value as Partial<OrchestratorRun>;
   const version = (record as { schemaVersion?: unknown }).schemaVersion;
   const legacy = version === ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION;
-  if (!legacy && version !== ORCHESTRATOR_RUN_SCHEMA_VERSION) return undefined;
+  if (typeof version !== "number" || !RESTORABLE_RUN_SCHEMA_VERSIONS.includes(version)) {
+    return undefined;
+  }
   if (typeof record.runId !== "string" || !record.runId.trim()) return undefined;
   const runId = record.runId;
   if (!Array.isArray(record.rows)) return undefined;

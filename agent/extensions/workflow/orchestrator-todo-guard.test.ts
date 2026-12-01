@@ -54,7 +54,7 @@ function acceptedRun(): { run: OrchestratorRun; row: OrchestratorRunRow } {
     expectedRevision: row.revision,
     attemptId: "a1",
     evidence: ["tests pass"],
-    items: [{ id: "tests", text: "tests pass", state: "satisfied" }],
+    items: [{ id: "tests", text: "tests pass", state: "satisfied", check: { kind: "coverage" } }],
     now: 4,
   });
   assert.equal(accepted.accepted, true);

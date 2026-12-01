@@ -54,6 +54,14 @@
  * `orchestrator_retry` stays the explicit fresh-child path. Expiry releases the
  * child and makes continue refuse; accepting a row releases it first. The
  * active tool sets, roles and commands are unchanged.
+ *
+ * 2026-12-01 (parent-owned acceptance): the pinned registered-tool set is
+ * unchanged, but `orchestrator_accept` now has a normal parent-owned path.
+ * Review-only criteria take the parent's own `reviews`; a no-checklist row is a
+ * whole-row review recorded in `evidenceSummary`; a machine `check` is still
+ * proved only from host evidence and cannot be waived by a parent rationale.
+ * A human `overrideReason` is a separate exception. Routine acceptance opens no
+ * user confirmation. The active sets, roles and commands are unchanged.
  */
 
 import { test } from "node:test";

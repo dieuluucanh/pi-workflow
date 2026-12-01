@@ -116,13 +116,17 @@ export function resolveRowRoundBudget(
   const used = rounds.length;
   const unknown = row?.attemptsUnknown === true;
   const last = rounds[rounds.length - 1];
+  let state: RoundAdmissionState;
+  if (unknown) state = "unknown_history";
+  else if (used >= max) state = "at_cap";
+  else state = "ok";
   return {
     rowRef: row?.ref ?? "",
     used,
     max,
     remaining: Math.max(0, max - used),
     unknown,
-    state: unknown ? "unknown_history" : used >= max ? "at_cap" : "ok",
+    state,
     fresh: rounds.filter((round) => round.kind === "fresh").length,
     continue: rounds.filter((round) => round.kind === "continue").length,
     rounds,
@@ -159,7 +163,7 @@ export function describeRemainingAcceptance(
 ): string {
   const items = row?.acceptance?.items ?? [];
   if (items.length === 0) {
-    return "no acceptance checklist items are configured, so acceptance needs a current recorded report plus evidence (or a host-authorized override)";
+    return "no machine acceptance checklist is configured; this row is a whole-row PARENT review (accept with evidenceSummary) unless the evidence is incomplete";
   }
   const open = items.filter(
     (item) => item.state !== "satisfied" && item.state !== "waived",
@@ -338,7 +342,7 @@ export function admitWorkRound(input: AdmitWorkRoundInput): AdmitWorkRoundResult
       };
     }
   }
-  let started;
+  let started: ReturnType<typeof startAttempt>;
   try {
     started = startAttempt(run, {
       rowRef: row.ref,

@@ -414,7 +414,7 @@ test("retry with amended instructions loops back to the same row and starts a fr
       );
       assert.match(
         report,
-        /Unfinished in-scope work remains: retry the row with an amended instruction/,
+        /Unfinished in-scope work remains: repair the row with an amended instruction/,
       );
       assert.doesNotMatch(report, /^Suggested: Complete/m);
 

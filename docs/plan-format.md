@@ -138,6 +138,14 @@ is approved and executed like any other plan.
   reports exactly what it ran and what it printed, including every check it
   could not run (`NOT RUN` with the reason). A finished child TODO list is not
   row acceptance and does not close the row.
+- **Acceptance criteria are optional and two-dimensional.** A criterion with a
+  machine `check` (`command`, `path`, `coverage`) is decided only by
+  host-observed current-attempt evidence. A criterion without a `check` is
+  review-only: the Orchestrator parent records one bounded rationale per item
+  through `orchestrator_accept`'s `reviews`. A row with no acceptance list is a
+  whole-row parent review recorded in `evidenceSummary`. Routine parent
+  acceptance needs no user confirmation; an explicit human exception is a
+  separate, host-recorded decision and never the normal path.
 - **The parent owns final-plan verification.** It reads the child's actual
   report and retained evidence, runs the plan's `## Verification` as ordinary
   bash before the last row is accepted, and states exactly what it ran. The real

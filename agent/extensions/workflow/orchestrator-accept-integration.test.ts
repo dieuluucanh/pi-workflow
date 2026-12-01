@@ -1,11 +1,16 @@
 /**
- * End-to-end acceptance-path integration (real extension factory, fake host).
+ * End-to-end parent-owned acceptance integration (real extension factory, fake host).
  *
- * This is the index/start/TODO source for row 7: it proves that a normal
- * start→stored criteria→settled report→orchestrator_accept→owned TODO
- * completion path works, that every generic TODO completion/rebinding route is
- * refused for a bound run row, and that a genuine cancellation stays a
- * cancellation rather than a completed run.
+ * This is the index/start/TODO source for the parent-decision contract: a
+ * normal start→report→orchestrator_accept→owned TODO completion path works
+ * WITHOUT any user confirmation, machine checks are proved from host-observed
+ * evidence, review-only criteria take the parent's own `reviews`, a rejected
+ * report can be repaired on the warm child, and every generic TODO
+ * completion/rebinding route is refused for a bound run row.
+ *
+ * The fake child transport is a deterministic component of the REAL factory,
+ * controller, parent tool runtime, persisted run and TODO gate. It is not
+ * live-provider or human evidence; those remain separately NOT RUN.
  *
  * NOTE: this file imports `index.ts`, which imports the installed Pi SDK and
  * `typebox`. In a checkout without those peer dependencies it cannot load; that
@@ -15,6 +20,9 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 
 import workflowExtension from "./index.ts";
@@ -25,25 +33,45 @@ import {
   makeFakePi,
   submitThenFinish,
   tmpProject,
+  type FakeOrchestratorChildOptions,
 } from "./test-support.ts";
+
+interface BootOptions {
+  confirmAnswer?: boolean;
+  hasUI?: boolean;
+  gitRepo?: boolean;
+  settleOnPrompt?: boolean;
+  todos?: FakeOrchestratorChildOptions["todos"];
+}
 
 interface Boot {
   pi: ReturnType<typeof makeFakePi>;
   ctx: ReturnType<typeof makeFakeCtx>["ctx"];
   confirms: ReturnType<typeof makeFakeCtx>["confirms"];
   fake: ReturnType<typeof makeFakeOrchestratorChildFactory>;
+  cwd: string;
   cleanup(): Promise<void>;
 }
 
-async function boot(confirmAnswer = true): Promise<Boot> {
+function initGitRepo(cwd: string): void {
+  execFileSync("git", ["init", "-q"], { cwd });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd });
+  fs.writeFileSync(path.join(cwd, "seed.txt"), "seed\n");
+  execFileSync("git", ["add", "seed.txt"], { cwd });
+  execFileSync("git", ["commit", "-qm", "seed"], { cwd });
+}
+
+async function boot(options: BootOptions = {}): Promise<Boot> {
   const { cwd, agentDir } = tmpProject();
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  if (options.gitRepo) initGitRepo(cwd);
   const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
   const fake = makeFakeOrchestratorChildFactory({
-    settleOnPrompt: true,
-    todos: [{ text: "row work", status: "completed" }],
-    summary: "The authored slice is complete; row checks are not machine-proved.",
+    settleOnPrompt: options.settleOnPrompt ?? false,
+    todos: options.todos ?? [{ text: "row work", status: "completed" }],
+    summary: "The authored slice is complete.",
   });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: accept") });
   await workflowExtension(pi as never, {
@@ -55,8 +83,8 @@ async function boot(confirmAnswer = true): Promise<Boot> {
   });
   const made = makeFakeCtx({
     cwd,
-    hasUI: true,
-    confirmAnswer,
+    hasUI: options.hasUI ?? true,
+    confirmAnswer: options.confirmAnswer ?? true,
     branch: [],
   });
   await pi.emit("session_start", { reason: "startup" }, made.ctx);
@@ -66,6 +94,7 @@ async function boot(confirmAnswer = true): Promise<Boot> {
     ctx: made.ctx,
     confirms: made.confirms,
     fake,
+    cwd,
     async cleanup() {
       try {
         await pi.emit("session_shutdown", { reason: "quit" }, made.ctx);
@@ -80,7 +109,7 @@ async function boot(confirmAnswer = true): Promise<Boot> {
 
 async function settleTicks(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0));
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 25));
 }
 
 async function callTool(
@@ -113,7 +142,7 @@ interface RunRecord {
     ref: string;
     revision: number;
     attempts: Array<{ attemptId: string; report?: { revision: number } }>;
-    acceptance: { status: string; acceptedRevision?: number };
+    acceptance: { status: string; acceptedRevision?: number; decision?: { kind: string } };
   }>;
 }
 
@@ -137,32 +166,96 @@ function lastTodoStatus(b: Boot, ref: string): string | undefined {
   return items?.find((item) => String(item.ref) === ref)?.status;
 }
 
-async function startOneRow(b: Boot): Promise<void> {
+function currentChild(b: Boot) {
+  const child = b.fake.created[b.fake.created.length - 1];
+  assert.ok(child, "a fake child exists");
+  return child;
+}
+
+/** Emit a successful edit, optionally mutate the worktree, then settle. */
+async function settleWithEdit(
+  b: Boot,
+  summary: string,
+  mutate?: () => void,
+): Promise<void> {
+  const child = currentChild(b);
+  mutate?.();
+  child.emit({
+    type: "tool_execution_end",
+    toolCallId: `edit-${b.fake.created.length}`,
+    toolName: "edit",
+    args: { path: "src/row-work.ts" },
+    durationMs: 1,
+    isError: false,
+  });
+  child.settle(summary);
+  await settleTicks();
+}
+
+/** Emit one completed bash call with its structured exit status. */
+function emitCommand(b: Boot, callId: string, exitCode: number): void {
+  const child = currentChild(b);
+  child.emit({
+    type: "tool_execution_start",
+    toolCallId: callId,
+    toolName: "bash",
+    args: { command: "npm test" },
+  });
+  child.emit({
+    type: "tool_execution_end",
+    toolCallId: callId,
+    toolName: "bash",
+    args: { command: "npm test" },
+    result: { structuredContent: { exit_code: exitCode } },
+    durationMs: 5,
+    isError: exitCode !== 0,
+  });
+}
+
+async function startRows(
+  b: Boot,
+  steps: Array<string | Record<string, unknown>>,
+): Promise<void> {
   const started = await callTool(b, "orchestrator_start", {
     title: "Acceptance",
-    steps: [
-      {
-        text: "Row one",
-        acceptance: [{ id: "manual", text: "the user reviewed the manual evidence" }],
-      },
-    ],
+    steps,
   });
-  assert.match(started.text, /created with 1 row/);
+  assert.match(started.text, new RegExp(`created with ${steps.length} row`));
+}
+
+async function acceptRow(b: Boot, ref: string, extra: Record<string, unknown> = {}) {
+  const run = lastRun(b);
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  assert.ok(row, `row ${ref} exists`);
+  const attempt = row.attempts[row.attempts.length - 1];
+  assert.ok(attempt, `row ${ref} has an attempt`);
+  return callTool(b, "orchestrator_accept", {
+    rowRef: ref,
+    expectedRunId: run.runId,
+    expectedAttemptId: attempt.attemptId,
+    expectedRevision: row.revision,
+    evidenceSummary: "read the report and the retained attempt evidence",
+    ...extra,
+  });
 }
 
 test("accept: normal start→report→gate→owned TODO completion, with every bypass refused", async () => {
-  const b = await boot(true);
+  const b = await boot({ confirmAnswer: true, gitRepo: true });
   try {
-    await startOneRow(b);
+    await startRows(b, [
+      {
+        text: "Row one",
+        acceptance: [{ id: "manual", text: "the parent reviewed the manual evidence" }],
+      },
+    ]);
     await callTool(b, "orchestrator_dispatch", {
       rowRef: "1",
       instructions: "Do row one.",
     });
-    await settleTicks();
+    await settleWithEdit(b, "The authored slice is complete.");
 
     const run = lastRun(b);
     const row = run.rows[0]!;
-    const attemptId = row.attempts[row.attempts.length - 1]!.attemptId;
     assert.match(
       (await callTool(b, "orchestrator_status", {})).text,
       new RegExp(`row revision ${row.revision}`),
@@ -188,29 +281,25 @@ test("accept: normal start→report→gate→owned TODO completion, with every b
     assert.notEqual(lastTodoStatus(b, "1"), "completed");
     assert.equal(lastRun(b).rows[0]?.acceptance.status, "pending");
 
-    // The checklist has no machine-checkable requirement, so the override path
-    // needs a genuine host user decision (the fake confirmation dialog).
-    const accepted = await callTool(b, "orchestrator_accept", {
-      rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: attemptId,
-      expectedRevision: row.revision,
-      evidenceSummary: "read the report and the retained attempt record",
-      overrideReason: "the user reviewed the manual evidence",
+    // A review-only criterion is decided by the parent's own rationale. This
+    // is NOT a human exception: the host must not open a confirmation dialog.
+    const accepted = await acceptRow(b, "1", {
+      reviews: [
+        {
+          itemId: "manual",
+          rationale: "I read the report and the retained attempt evidence myself.",
+        },
+      ],
     });
     assert.match(accepted.text, /Accepted row 1/);
-    assert.equal(b.confirms.length, 1, "the host asked the user, not the model");
+    assert.equal(b.confirms.length, 0, "routine acceptance must not ask the user");
     assert.equal(lastTodoStatus(b, "1"), "completed");
     assert.equal(lastRun(b).rows[0]?.acceptance.status, "accepted");
+    assert.equal(lastRun(b).rows[0]?.acceptance.decision?.kind, "parent_review");
     assert.equal(lastRun(b).phase, "completed");
 
-    const duplicate = await callTool(b, "orchestrator_accept", {
-      rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: attemptId,
-      expectedRevision: lastRun(b).rows[0]!.revision,
-      evidenceSummary: "duplicate",
-      overrideReason: "duplicate",
+    const duplicate = await acceptRow(b, "1", {
+      reviews: [{ itemId: "manual", rationale: "duplicate" }],
     });
     assert.match(duplicate.text, /already_accepted|stale_revision/);
   } finally {
@@ -218,26 +307,213 @@ test("accept: normal start→report→gate→owned TODO completion, with every b
   }
 });
 
-test("accept: a denied user decision leaves the row unaccepted", async () => {
-  const b = await boot(false);
+test("accept: a two-row chain is closed by the parent with ZERO user prompts", async () => {
+  const b = await boot({ hasUI: true, gitRepo: true });
   try {
-    await startOneRow(b);
+    await startRows(b, ["Row one", "Row two"]);
+    for (const ref of ["1", "2"]) {
+      await callTool(b, "orchestrator_dispatch", {
+        rowRef: ref,
+        instructions: `Do row ${ref}.`,
+      });
+      await settleWithEdit(b, `report for row ${ref}`);
+      const accepted = await acceptRow(b, ref);
+      assert.match(accepted.text, new RegExp(`Accepted row ${ref}`));
+    }
+    assert.equal(b.confirms.length, 0, "a routine row chain never asks the user");
+    assert.equal(lastRun(b).phase, "completed");
+    assert.equal(lastRun(b).rows[0]?.acceptance.decision?.kind, "parent_review");
+    assert.equal(lastRun(b).rows[1]?.acceptance.decision?.kind, "parent_review");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a rejected machine check is repaired on the warm child, then accepted", async () => {
+  const b = await boot({ settleOnPrompt: false, gitRepo: true });
+  try {
+    await startRows(b, [
+      {
+        text: "Row one",
+        acceptance: [
+          {
+            id: "tests",
+            text: "the focused test command passes",
+            check: { kind: "command", match: "npm test", exitCode: 0 },
+          },
+        ],
+      },
+    ]);
     await callTool(b, "orchestrator_dispatch", {
       rowRef: "1",
       instructions: "Do row one.",
     });
-    await settleTicks();
-    const run = lastRun(b);
-    const row = run.rows[0]!;
-    const refused = await callTool(b, "orchestrator_accept", {
+    emitCommand(b, "c1", 1);
+    await settleWithEdit(b, "first report: the test failed");
+    const firstChild = currentChild(b);
+    const rejected = await acceptRow(b, "1");
+    assert.match(rejected.text, /evidence_not_evaluated/);
+    assert.equal(lastRun(b).rows[0]?.acceptance.status, "pending");
+    assert.equal(b.confirms.length, 0, "a machine failure is not a user question");
+
+    const continued = await callTool(b, "orchestrator_continue", {
       rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: row.attempts[row.attempts.length - 1]!.attemptId,
-      expectedRevision: row.revision,
-      evidenceSummary: "reviewed",
-      overrideReason: "please accept",
+      repair: "Fix the failing focused test and settle again.",
+    });
+    assert.match(continued.text, /Continued row 1/);
+    assert.equal(currentChild(b), firstChild, "the SAME warm session is reused");
+    emitCommand(b, "c2", 0);
+    await settleWithEdit(b, "second report: the test now passes");
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.equal(b.confirms.length, 0);
+    assert.equal(lastRun(b).rows[0]?.acceptance.status, "accepted");
+    assert.equal(lastRun(b).rows[0]?.attempts.length, 2);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a required check failure refuses without releasing the warm child", async () => {
+  const b = await boot({ settleOnPrompt: false, gitRepo: true });
+  try {
+    await startRows(b, [
+      {
+        text: "Row one",
+        acceptance: [
+          {
+            id: "tests",
+            text: "npm test passes",
+            check: { kind: "command", match: "npm test", exitCode: 0 },
+          },
+        ],
+      },
+    ]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    emitCommand(b, "c1", 2);
+    await settleWithEdit(b, "the test is still red");
+    const child = currentChild(b);
+    const disposeBefore = child.disposeCalls;
+    const refused = await acceptRow(b, "1");
+    assert.match(refused.text, /evidence_not_evaluated/);
+    assert.equal(b.confirms.length, 0);
+    assert.equal(child.disposeCalls, disposeBefore, "the warm child was not released");
+    assert.equal(lastRun(b).rows[0]?.acceptance.status, "pending");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a >200-path dirty tree is attributed beyond the old window", async () => {
+  const b = await boot({ settleOnPrompt: false, gitRepo: true });
+  try {
+    const dirtyDir = path.join(b.cwd, "dirty");
+    fs.mkdirSync(dirtyDir, { recursive: true });
+    for (let index = 0; index < 220; index += 1) {
+      fs.writeFileSync(
+        path.join(dirtyDir, `p${String(index).padStart(3, "0")}.ts`),
+        `export const n${index} = ${index};\n`,
+      );
+    }
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    // Change a pre-existing untracked path beyond the old 200-entry window and
+    // add one genuinely new path.
+    await settleWithEdit(b, "report after the change", () => {
+      fs.writeFileSync(
+        path.join(dirtyDir, "p219.ts"),
+        "export const n219 = 'changed';\n",
+      );
+      fs.writeFileSync(path.join(b.cwd, "src-new-after-window.ts"), "export {};\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    const report = (
+      await callTool(b, "orchestrator_status", { rowRef: "1" })
+    ).text;
+    assert.match(report, /dirty\/p219\.ts/);
+    assert.match(report, /coverage complete/i);
+    assert.equal(b.confirms.length, 0);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a source-only row is accepted as source authoring, never as executed tests", async () => {
+  const b = await boot({ gitRepo: true });
+  try {
+    await startRows(b, [
+      "Source-only: author the test module. Execution is NOT RUN; do not claim a pass.",
+    ]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Author the source only; do not run it.",
+    });
+    await settleWithEdit(b, "Authored the source; nothing was executed.");
+    const accepted = await acceptRow(b, "1", {
+      evidenceSummary:
+        "Reviewed the authored source. No command was executed and no pass is claimed; final verification remains NOT RUN.",
+    });
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.equal(b.confirms.length, 0);
+    const status = (await callTool(b, "orchestrator_status", { rowRef: "1" })).text;
+    assert.match(status, /commands 0/);
+    assert.doesNotMatch(status, /all tests passed/i);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: no-UI sessions still close an ordinary row by parent decision", async () => {
+  const b = await boot({ hasUI: false, gitRepo: true });
+  try {
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "done");
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.equal(b.confirms.length, 0);
+    assert.equal(lastRun(b).rows[0]?.acceptance.status, "accepted");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a denied human exception leaves the row unaccepted", async () => {
+  const b = await boot({ confirmAnswer: false, settleOnPrompt: false, gitRepo: true });
+  try {
+    await startRows(b, [
+      {
+        text: "Row one",
+        acceptance: [
+          {
+            id: "tests",
+            text: "npm test passes",
+            check: { kind: "command", match: "npm test", exitCode: 0 },
+          },
+        ],
+      },
+    ]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    emitCommand(b, "c1", 1);
+    await settleWithEdit(b, "red");
+    const refused = await acceptRow(b, "1", {
+      overrideReason: "please accept the red check",
     });
     assert.match(refused.text, /authorization_denied/);
+    assert.equal(b.confirms.length, 1, "an actual exception does ask the host user");
     assert.notEqual(lastTodoStatus(b, "1"), "completed");
     assert.equal(lastRun(b).rows[0]?.acceptance.status, "pending");
   } finally {
@@ -246,9 +522,9 @@ test("accept: a denied user decision leaves the row unaccepted", async () => {
 });
 
 test("cancel stays cancellation: it never completes the run as accepted work", async () => {
-  const b = await boot(true);
+  const b = await boot({ confirmAnswer: true });
   try {
-    await startOneRow(b);
+    await startRows(b, ["Row one"]);
     const cancelled = await callTool(b, "workflow_todo", {
       action: "cancel",
       step: 1,

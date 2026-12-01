@@ -201,10 +201,10 @@ test("a 100 % child TODO slice is NOT an accepted row", () => {
     },
   });
   assert.match(report, /^Todos: 3\/3 completed · 0 cancelled · 0 open$/m);
-  assert.match(report, /^Row acceptance: not evaluated/m);
-  assert.match(report, /no row acceptance checklist is configured/);
+  assert.match(report, /^Row acceptance: review required/m);
+  assert.match(report, /no machine checklist is configured/);
   assert.match(report, /^Checklist: not configured/m);
-  assert.match(report, /^Suggested: Child slice finished; row acceptance NOT evaluated/m);
+  assert.match(report, /^Suggested: Child slice finished; row acceptance awaits the PARENT's review/m);
   assert.doesNotMatch(report, /^Suggested: Complete\./m);
 });
 
@@ -215,7 +215,7 @@ test("an empty, legacy or evidence-less report is never vacuous success", () => 
     todos: [],
   });
   assert.match(empty, /^Row acceptance: not evaluated/m);
-  assert.match(empty, /no row acceptance checklist is configured/);
+  assert.match(empty, /no current-attempt evidence was collected/);
   assert.match(empty, /no child TODO list was reported/);
   assert.match(empty, /no current-attempt evidence was collected/);
   assert.doesNotMatch(empty, /^Suggested: Complete\./m);
@@ -267,7 +267,7 @@ test("a satisfied checklist with real correlated evidence is evaluated and compl
   assert.match(report, /^Identity: run=run-1 row=2 attempt=a2 revision=9$/m);
   assert.match(
     report,
-    /^Suggested: Complete\. Run the plan's verification for this row, then call orchestrator_accept/m,
+    /^Suggested: Complete\. Run the plan's verification for this row if it applies, then call orchestrator_accept/m,
   );
 });
 
@@ -397,6 +397,10 @@ test("the suggested action table never promotes a slice to Complete", () => {
     satisfied: 1,
     waived: 0,
     pending: 0,
+    machineRequired: 1,
+    machinePending: 0,
+    reviewRequired: 0,
+    reviewPending: [],
     unsatisfied: [],
     evidenceAvailable: true,
     commandsPassed: 1,
@@ -430,7 +434,7 @@ test("the suggested action table never promotes a slice to Complete", () => {
   );
   assert.equal(
     suggestChildAction("settled", complete, [], satisfiedEval),
-    "Complete. Run the plan's verification for this row, then call orchestrator_accept with the report's run/attempt ids and ROW revision.",
+    "Complete. Run the plan's verification for this row if it applies, then call orchestrator_accept with the report's run/attempt ids and ROW revision. No routine user approval is needed.",
   );
   assert.match(
     suggestChildAction("settled", complete, refused, {
@@ -446,7 +450,7 @@ test("the suggested action table never promotes a slice to Complete", () => {
       inScopeBlocker: true,
       reasons: ["1 child step is still open"],
     }),
-    /Unfinished in-scope work remains: retry the row/,
+    /Unfinished in-scope work remains: repair the row/,
   );
   assert.match(
     suggestChildAction("failed", open, refused, satisfiedEval),
@@ -467,20 +471,29 @@ test("evaluation keeps pending, waived and stale-attempt distinctions", () => {
   const pending = evaluateRowAcceptance({
     ...base,
     checklist: [
-      { id: "a", text: "a", state: "satisfied" },
-      { id: "b", text: "b", state: "pending" },
+      { id: "a", text: "a", state: "satisfied", machine: true },
+      { id: "b", text: "b", state: "pending", machine: true },
     ],
   });
   assert.equal(pending.status, "not_evaluated");
   assert.equal(pending.pending, 1);
   assert.equal(pending.unsatisfied.length, 1);
+  assert.equal(pending.machinePending, 1);
 
   const waived = evaluateRowAcceptance({
     ...base,
-    checklist: [{ id: "a", text: "a", state: "waived" }],
+    checklist: [{ id: "a", text: "a", state: "waived", machine: true }],
   });
   assert.equal(waived.status, "evaluated");
   assert.equal(waived.waived, 1);
+
+  const reviewOnly = evaluateRowAcceptance({
+    ...base,
+    checklist: [{ id: "a", text: "a", state: "pending" }],
+  });
+  assert.equal(reviewOnly.status, "review_required");
+  assert.equal(reviewOnly.reviewPending.length, 1);
+  assert.equal(reviewOnly.machinePending, 0);
 
   const plainRoot = evaluateRowAcceptance({
     ...base,
@@ -596,7 +609,7 @@ test("per-checklist-item states are visible in the never-truncated front block",
   assert.match(report, /^Checklist: .*code=satisfied/m);
   assert.match(report, /tests=pending/);
   assert.match(report, /docs=waived/);
-  assert.match(report, /^Row acceptance: not evaluated/m);
+  assert.match(report, /^Row acceptance: review required/m);
 });
 
 test("identity, acceptance and hard constraints survive summary bounding", () => {

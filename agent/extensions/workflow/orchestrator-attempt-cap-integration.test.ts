@@ -23,6 +23,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -222,8 +223,29 @@ async function startOneRow(b: Boot, title = "Attempt cap"): Promise<void> {
 async function settleCurrent(b: Boot, summary: string): Promise<void> {
   const child = b.fake.created[b.fake.created.length - 1];
   assert.ok(child, "a fake child exists");
+  // A real child edits files; emit one successful mutation so the report has
+  // current-attempt evidence to evaluate (a plain empty delta is still honest,
+  // but most cap tests also assert ordinary acceptance).
+  child.emit({
+    type: "tool_execution_end",
+    toolCallId: `edit-${b.fake.created.length}`,
+    toolName: "edit",
+    args: { path: "src/row-work.ts" },
+    durationMs: 1,
+    isError: false,
+  });
   child.settle(summary);
   await settleTicks();
+}
+
+/** Create a committed git repo in the temp project so git evidence is real. */
+function initGitRepo(cwd: string): void {
+  execFileSync("git", ["init", "-q"], { cwd });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd });
+  fs.writeFileSync(path.join(cwd, "seed.txt"), "seed\n");
+  execFileSync("git", ["add", "seed.txt"], { cwd });
+  execFileSync("git", ["commit", "-qm", "seed"], { cwd });
 }
 
 /** One fresh dispatch followed by a recorded report. */
@@ -589,4 +611,72 @@ test("cap: a migrated unknown history is refused instead of guessed", async () =
     },
     branchOf(legacyEntry),
   );
+});
+
+// ── Acceptance at the cap is a parent decision, not another round ─────────
+
+test("cap: a complete fifth report is accepted by the parent with no dialog and no extra round", async () => {
+  const b = await boot({
+    holdPrompt: true,
+    todos: [{ text: "row work", status: "completed" }],
+  });
+  try {
+    initGitRepo(b.cwd);
+    await chargeFiveMixedRounds(b);
+    const before = lastRun(b);
+    const row = before.rows[0]!;
+    const lastAttempt = row.attempts[row.attempts.length - 1]!;
+    assert.equal(lastAttempt.kind, "fresh");
+    assert.equal(b.prompts.length, 5);
+
+    const accepted = await callTool(b, "orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: before.runId,
+      expectedAttemptId: lastAttempt.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary:
+        "reviewed the fifth report, its changed files and the observed edit; the row has no machine checklist, so this is the parent's whole-row decision",
+    });
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.equal(accepted.details.decision, "parent_review");
+    assert.equal(lastRun(b).rows[0]?.acceptance?.status, "accepted");
+    assert.equal(lastRun(b).rows[0]?.attempts.length, 5, "acceptance charges no round");
+    assert.equal(b.prompts.length, 5, "nothing was re-prompted by acceptance");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("cap: an incomplete fifth report stays unaccepted and cannot force a sixth round", async () => {
+  const b = await boot({
+    holdPrompt: true,
+    todos: [{ text: "unfinished work", status: "in_progress" }],
+  });
+  try {
+    initGitRepo(b.cwd);
+    await chargeFiveMixedRounds(b);
+    const before = lastRun(b);
+    const row = before.rows[0]!;
+    const lastAttempt = row.attempts[row.attempts.length - 1]!;
+    const accepted = await callTool(b, "orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: before.runId,
+      expectedAttemptId: lastAttempt.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "reviewed the fifth report; one child step is still open",
+    });
+    assert.equal(accepted.details.code, "evidence_not_evaluated");
+    assert.notEqual(lastRun(b).rows[0]?.acceptance?.status, "accepted");
+    assert.equal(lastRun(b).rows[0]?.attempts.length, 5);
+    assert.equal(b.prompts.length, 5);
+    const continued = await callTool(b, "orchestrator_continue", {
+      rowRef: "1",
+      repair: "one more round",
+    });
+    assert.equal(continued.details.code, "attempt_cap");
+    assert.equal(lastRun(b).rows[0]?.attempts.length, 5);
+    assert.equal(b.prompts.length, 5, "the cap still refuses a sixth round");
+  } finally {
+    await b.cleanup();
+  }
 });

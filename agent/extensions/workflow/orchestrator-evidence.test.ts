@@ -58,7 +58,7 @@ function defaultHash(path: string): string {
 
 function fakeGit(script: GitScript): EvidenceGit {
   const calls: string[][] = [];
-  const run: EvidenceGit = (args) => {
+  const run: EvidenceGit = (args, stdin) => {
     calls.push([...args]);
     const [command] = args;
     if (command === "status") {
@@ -77,6 +77,28 @@ function fakeGit(script: GitScript): EvidenceGit {
         : { ok: true, stdout: script.diff ?? "", stderr: "" };
     }
     if (command === "hash-object") {
+      if (args.includes("--stdin-paths")) {
+        const paths = String(stdin ?? "")
+          .split(/\r?\n/)
+          .filter(Boolean);
+        const lines: string[] = [];
+        for (const path of paths) {
+          const spec = script.hashes?.[path];
+          if (typeof spec === "string") {
+            lines.push(spec);
+            continue;
+          }
+          if (spec) {
+            return {
+              ok: spec.ok,
+              stdout: spec.stdout ?? "",
+              stderr: spec.stderr ?? "",
+            };
+          }
+          lines.push(defaultHash(path));
+        }
+        return { ok: true, stdout: `${lines.join("\n")}\n`, stderr: "" };
+      }
       const path = args[args.length - 1] ?? "";
       const spec = script.hashes?.[path];
       if (typeof spec === "string") {
@@ -697,5 +719,143 @@ test("an explicit tool failure with a zero structured exit never passes", () => 
   assert.deepEqual(
     { status: nonzero.status, exitCode: nonzero.exitCode },
     { status: "exit", exitCode: 2 },
+  );
+});
+
+// ── Capture capacity vs presentation bounds ───────────────────────────────
+
+test("a pre-existing dirty tree beyond the old 200-path window is still fully attributed", () => {
+  const entries: Array<[string, string]> = Array.from(
+    { length: 277 },
+    (_value, index) => [" M", `src/pre-${String(index).padStart(3, "0")}.ts`] as [string, string],
+  );
+  const baseline = captureAttemptBaseline({
+    root: "/repo",
+    runGit: fakeGit({ status: porcelain(entries), head: HEAD }),
+  });
+  assert.equal(baseline.dirty.length, 277);
+  assert.equal(baseline.dirtyTruncated, false);
+  assert.equal(baseline.fingerprints?.hashed, 277);
+
+  // Change only the LAST pre-existing path (entry 277, far beyond 200) plus
+  // add one genuinely new path.
+  const changed = new Set(["src/pre-276.ts"]);
+  const finalEntries = entries.concat([["??", "src/new-after-window.ts"]]);
+  const finalStatus = finalEntries
+    .map(([code, path]) =>
+      `${changed.has(path) ? " M" : code} ${path}\0`,
+    )
+    .join("");
+  const delta = collectBaselineDelta({
+    baseline,
+    runGit: (args, stdin) => {
+      if (args[0] === "status") return { ok: true, stdout: finalStatus, stderr: "" };
+      if (args[0] === "rev-parse") return { ok: true, stdout: `${HEAD}\n`, stderr: "" };
+      if (args[0] === "hash-object") {
+        if (args.includes("--stdin-paths")) {
+          const paths = String(stdin ?? "").split(/\r?\n/).filter(Boolean);
+          return {
+            ok: true,
+            stdout: `${paths
+              .map((path) => (changed.has(path) ? "c".repeat(40) : defaultHash(path)))
+              .join("\n")}\n`,
+            stderr: "",
+          };
+        }
+        const path = args[args.length - 1] ?? "";
+        return {
+          ok: true,
+          stdout: `${changed.has(path) ? "c".repeat(40) : defaultHash(path)}\n`,
+          stderr: "",
+        };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    },
+  });
+  assert.deepEqual(delta.changedPaths.sort(), [
+    "src/new-after-window.ts",
+    "src/pre-276.ts",
+  ]);
+  assert.equal(delta.coverage.complete, true);
+  assert.equal(delta.truncated, false);
+});
+
+test("200/201 dirty paths stay complete; the presentation window is separate", () => {
+  const make = (count: number) =>
+    captureAttemptBaseline({
+      root: "/repo",
+      runGit: fakeGit({
+        status: porcelain(
+          Array.from({ length: count }, (_value, index) => [" M", `p/${index}.ts`] as [string, string]),
+        ),
+        head: HEAD,
+      }),
+    });
+  assert.equal(make(200).dirty.length, 200);
+  assert.equal(make(201).dirty.length, 201);
+  assert.equal(make(201).dirtyTruncated, false);
+});
+
+test("a rename entry's origin token is not invented as a second changed file", () => {
+  const parsed = parsePorcelainPaths(
+    `R  src/new.ts\0src/old.ts\0?? src/added.ts\0`,
+  );
+  assert.deepEqual(parsed.entries, [
+    { path: "src/new.ts", code: "R " },
+    { path: "src/added.ts", code: "??" },
+  ]);
+  assert.equal(parsed.truncated, false);
+});
+
+test("a capture-budget overflow reports incomplete coverage, never complete", () => {
+  const huge = porcelain(
+    Array.from({ length: 50 }, (_value, index) => [" M", `big/${index}.ts`] as [string, string]),
+  );
+  const oversized = `${huge}${"x".repeat(9 * 1024 * 1024)}`;
+  const baseline = captureAttemptBaseline({
+    root: "/repo",
+    runGit: fakeGit({ status: oversized, head: HEAD }),
+  });
+  assert.equal(baseline.dirtyTruncated, true);
+  const delta = collectBaselineDelta({
+    baseline,
+    runGit: fakeGit({ status: oversized, head: HEAD }),
+  });
+  assert.equal(delta.coverage.complete, false);
+  assert.match(delta.coverage.reasons.join(" "), /capture budget/);
+});
+
+test("a failed batched fingerprint falls back to per-path and keeps real errors", () => {
+  const baseline = captureAttemptBaseline({
+    root: "/repo",
+    runGit: (args, _stdin) => {
+      if (args[0] === "status") {
+        return {
+          ok: true,
+          stdout: porcelain([
+            [" M", "good.ts"],
+            [" M", "bad.ts"],
+          ]),
+          stderr: "",
+        };
+      }
+      if (args[0] === "rev-parse") return { ok: true, stdout: `${HEAD}\n`, stderr: "" };
+      if (args[0] === "hash-object") {
+        if (args.includes("--stdin-paths")) {
+          return { ok: false, stdout: "", stderr: "batch unsupported" };
+        }
+        const path = args[args.length - 1] ?? "";
+        return path === "bad.ts"
+          ? { ok: false, stdout: "", stderr: "Permission denied" }
+          : { ok: true, stdout: `${defaultHash(path)}\n`, stderr: "" };
+      }
+      return { ok: true, stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(baseline.fingerprints?.hashed, 1);
+  assert.equal(baseline.fingerprints?.unreadable, 1);
+  assert.equal(
+    baseline.dirty.find((entry) => entry.path === "bad.ts")?.fingerprintError,
+    "Permission denied",
   );
 });

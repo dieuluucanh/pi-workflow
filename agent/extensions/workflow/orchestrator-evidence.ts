@@ -34,8 +34,24 @@
 
 import { isPolicyRefusal } from "./orchestrator-report.ts";
 
+/**
+ * Presentation bounds. These are NOT capture limits: a report/detail page may
+ * show 200 rows while the full host-observed baseline/delta is retained.
+ */
 export const MAX_BASELINE_PATHS = 200;
 export const MAX_CHANGED_PATHS = 200;
+/**
+ * Capture bounds. The baseline/delta must be able to attribute an attempt in a
+ * repository with a large pre-existing dirty tree; a report-sized window used
+ * to truncate the capture itself. Exceeding a real capture bound still yields
+ * explicit incomplete coverage, never `complete: true`.
+ */
+export const MAX_CAPTURE_PATHS = 10_000;
+export const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
+/** Overall wall-clock budget for one baseline capture/delta collection. */
+export const MAX_CAPTURE_MS = 120_000;
+/** One `git hash-object --stdin-paths` call handles this many safe paths. */
+export const FINGERPRINT_BATCH_SIZE = 200;
 /**
  * Structured retention is bounded by the finite child tool-call budget, not a
  * presentation-sized window. A failed first check must survive 40+ later
@@ -54,7 +70,10 @@ export interface EvidenceGitResult {
 }
 
 /** A bounded, synchronous git port (the host supplies its own runner). */
-export type EvidenceGit = (args: readonly string[]) => EvidenceGitResult;
+export type EvidenceGit = (
+  args: readonly string[],
+  stdin?: string,
+) => EvidenceGitResult;
 
 export interface AttemptBaselineEntry {
   path: string;
@@ -221,25 +240,31 @@ export function redactCommandText(text: string): { text: string; redacted: boole
   return { text: out, redacted };
 }
 
-/** Parse `git status --porcelain=v1 -z` into bounded path/status entries. */
+/** Parse `git status --porcelain=v1 -z` with explicit rename-origin handling. */
 export function parsePorcelainPaths(
   stdout: string,
-  max = MAX_BASELINE_PATHS,
+  max = MAX_CAPTURE_PATHS,
 ): { entries: AttemptBaselineEntry[]; truncated: boolean } {
   const entries: AttemptBaselineEntry[] = [];
   let truncated = false;
-  for (const token of String(stdout ?? "").split("\0")) {
+  const tokens = String(stdout ?? "").split("\0");
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
     if (!token) continue;
-    // `XY PATH`; rename entries also emit a bare origin path token, which is
-    // not a separate changed path.
+    // `XY PATH`; rename/copy entries also emit a bare origin path token, which
+    // is the SAME path history and must not become a second changed file.
     const code = token.slice(0, 2);
+    if (token.length < 4 || token[2] !== " ") continue;
     const path = token.slice(3).trim();
-    if (token.length < 4 || token[2] !== " " || !path) continue;
+    if (!path) continue;
+    const renameOrCopy = code[0] === "R" || code[0] === "C";
     if (entries.length >= max) {
       truncated = true;
+      if (renameOrCopy) index += 1;
       continue;
     }
     entries.push({ path, code });
+    if (renameOrCopy) index += 1;
   }
   return { entries, truncated };
 }
@@ -258,7 +283,12 @@ function parseNameOnly(stdout: string): string[] {
  * without a cast or a non-null assertion.
  */
 type StatusReadResult =
-  | { ok: true; entries: AttemptBaselineEntry[]; truncated: boolean }
+  | {
+      ok: true;
+      entries: AttemptBaselineEntry[];
+      truncated: boolean;
+      truncationReason?: string;
+    }
   | {
       ok: false;
       entries: AttemptBaselineEntry[];
@@ -266,13 +296,11 @@ type StatusReadResult =
       error: string;
     };
 
-function readStatus(runGit: EvidenceGit): StatusReadResult {
-  const status = runGit([
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--untracked-files=all",
-  ]);
+function readStatus(
+  runGit: EvidenceGit,
+  maxPaths = MAX_CAPTURE_PATHS,
+): StatusReadResult {
+  const status = runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   if (!status.ok) {
     return {
       ok: false,
@@ -281,7 +309,20 @@ function readStatus(runGit: EvidenceGit): StatusReadResult {
       error: clean(status.stderr || status.stdout, 200) || "git status failed",
     };
   }
-  return { ok: true, ...parsePorcelainPaths(status.stdout) };
+  const bytesExceeded = status.stdout.length > MAX_CAPTURE_BYTES;
+  const parsed = parsePorcelainPaths(status.stdout, maxPaths);
+  const truncated = parsed.truncated || bytesExceeded;
+  const truncationReason = bytesExceeded
+    ? `the git status output exceeded the ${MAX_CAPTURE_BYTES}-byte capture budget`
+    : parsed.truncated
+      ? `the git status path list exceeded the ${maxPaths}-path capture budget`
+      : undefined;
+  return {
+    ok: true,
+    entries: parsed.entries,
+    truncated,
+    ...(truncationReason ? { truncationReason } : {}),
+  };
 }
 
 function readHead(runGit: EvidenceGit): string | undefined {
@@ -325,52 +366,131 @@ function fingerprintEntry(
   isPathAllowed?: (path: string) => boolean,
 ): AttemptBaselineEntry {
   const result: AttemptBaselineEntry = { ...entry };
-  if (!isSafeRepoPath(result.path)) {
-    result.fingerprintError = "the path is not safely inside the repository root";
+  const blocked = blockedFingerprintReason(result, isPathAllowed);
+  if (blocked) {
+    result.fingerprintError = blocked;
     return result;
-  }
-  if (isPathAllowed) {
-    let allowed = false;
-    try {
-      allowed = isPathAllowed(result.path) === true;
-    } catch {
-      result.fingerprintError = "the host path policy could not be evaluated";
-      return result;
-    }
-    if (!allowed) {
-      result.fingerprintError = "the path is excluded or sensitive under host policy";
-      return result;
-    }
   }
   if (result.code.includes("D")) {
     result.fingerprint = "state:missing";
     return result;
   }
-  const hash = runGit(["hash-object", "--no-filters", "--", result.path]);
+  const observed = hashOnePath(result.path, runGit);
+  if (observed.fingerprint) result.fingerprint = observed.fingerprint;
+  else result.fingerprintError = observed.error;
+  return result;
+}
+
+/** Why a path must not be read/fingerprinted, or undefined when it is safe. */
+function blockedFingerprintReason(
+  entry: AttemptBaselineEntry,
+  isPathAllowed?: (path: string) => boolean,
+): string | undefined {
+  if (!isSafeRepoPath(entry.path)) {
+    return "the path is not safely inside the repository root";
+  }
+  if (!isPathAllowed) return undefined;
+  try {
+    return isPathAllowed(entry.path) === true
+      ? undefined
+      : "the path is excluded or sensitive under host policy";
+  } catch {
+    return "the host path policy could not be evaluated";
+  }
+}
+
+function hashOnePath(
+  path: string,
+  runGit: EvidenceGit,
+): { fingerprint?: string; error?: string } {
+  const hash = runGit(["hash-object", "--no-filters", "--", path]);
   const sha = clean(hash.stdout, 80);
   if (hash.ok && /^[0-9a-f]{7,64}$/i.test(sha)) {
-    result.fingerprint = `sha:${sha}`;
-    return result;
+    return { fingerprint: `sha:${sha}` };
   }
-  result.fingerprintError =
-    clean(hash.stderr || hash.stdout, 200) || "git hash-object failed";
-  return result;
+  return {
+    error: clean(hash.stderr || hash.stdout, 200) || "git hash-object failed",
+  };
 }
 
 function fingerprintBaselineEntries(
   entries: readonly AttemptBaselineEntry[],
   runGit: EvidenceGit,
   isPathAllowed?: (path: string) => boolean,
+  now: () => number = Date.now,
 ): { entries: AttemptBaselineEntry[]; coverage: BaselineFingerprintCoverage } {
   const coverage = emptyFingerprintCoverage();
-  const out: AttemptBaselineEntry[] = [];
-  for (const entry of entries) {
-    const observed = fingerprintEntry(entry, runGit, isPathAllowed);
+  const startedAt = now();
+  const out: AttemptBaselineEntry[] = entries.map((entry) => ({ ...entry }));
+  const batchable: number[] = [];
+  const singles: number[] = [];
+  out.forEach((entry, index) => {
     coverage.total += 1;
-    if (observed.fingerprint?.startsWith("sha:")) coverage.hashed += 1;
-    else if (observed.fingerprint === "state:missing") coverage.missingState += 1;
+    const blocked = blockedFingerprintReason(entry, isPathAllowed);
+    if (blocked) {
+      entry.fingerprintError = blocked;
+      return;
+    }
+    if (entry.code.includes("D")) {
+      entry.fingerprint = "state:missing";
+      return;
+    }
+    // `--stdin-paths` is newline-delimited; an unusual filename containing a
+    // newline is hashed one path at a time so it cannot shift the batch.
+    if (/\r|\n/.test(entry.path)) singles.push(index);
+    else batchable.push(index);
+  });
+
+  let budgetExceeded = false;
+  for (let offset = 0; offset < batchable.length; offset += FINGERPRINT_BATCH_SIZE) {
+    if (now() - startedAt > MAX_CAPTURE_MS) {
+      budgetExceeded = true;
+      break;
+    }
+    const slice = batchable.slice(offset, offset + FINGERPRINT_BATCH_SIZE);
+    const paths = slice.map((index) => out[index]!.path);
+    const result = runGit(
+      ["hash-object", "--no-filters", "--stdin-paths"],
+      `${paths.join("\n")}\n`,
+    );
+    const lines = result.ok ? result.stdout.trim().split(/\r?\n/) : [];
+    if (result.ok && lines.length === paths.length) {
+      slice.forEach((index, position) => {
+        const sha = clean(lines[position], 80);
+        if (/^[0-9a-f]{7,64}$/i.test(sha)) out[index]!.fingerprint = `sha:${sha}`;
+        else out[index]!.fingerprintError = "git hash-object returned no object id";
+      });
+      continue;
+    }
+    // A batch failure is not allowed to hide a readable path: retry each path
+    // in this slice individually and record the real per-path error.
+    for (const index of slice) {
+      const observed = hashOnePath(out[index]!.path, runGit);
+      if (observed.fingerprint) out[index]!.fingerprint = observed.fingerprint;
+      else out[index]!.fingerprintError = observed.error;
+    }
+  }
+  for (const index of singles) {
+    if (now() - startedAt > MAX_CAPTURE_MS) {
+      budgetExceeded = true;
+      break;
+    }
+    const observed = hashOnePath(out[index]!.path, runGit);
+    if (observed.fingerprint) out[index]!.fingerprint = observed.fingerprint;
+    else out[index]!.fingerprintError = observed.error;
+  }
+  if (budgetExceeded) {
+    coverage.truncated = true;
+    for (const entry of out) {
+      if (!entry.fingerprint && !entry.fingerprintError) {
+        entry.fingerprintError = `the fingerprint capture exceeded the ${MAX_CAPTURE_MS}ms budget`;
+      }
+    }
+  }
+  for (const entry of out) {
+    if (entry.fingerprint?.startsWith("sha:")) coverage.hashed += 1;
+    else if (entry.fingerprint === "state:missing") coverage.missingState += 1;
     else coverage.unreadable += 1;
-    out.push(observed);
   }
   return { entries: out, coverage };
 }
@@ -432,7 +552,8 @@ export function captureAttemptBaseline(input: {
       reason: "the row root is a plain (non-git) workspace",
     };
   }
-  const status = readStatus(input.runGit);
+  const maxPaths = input.maxPaths ?? MAX_CAPTURE_PATHS;
+  const status = readStatus(input.runGit, maxPaths);
   if (!status.ok) {
     return {
       kind: "unavailable",
@@ -443,15 +564,17 @@ export function captureAttemptBaseline(input: {
       reason: status.error,
     };
   }
-  const maxPaths = input.maxPaths ?? MAX_BASELINE_PATHS;
   const entries = status.entries.slice(0, maxPaths);
   const fingerprinted = fingerprintBaselineEntries(
     entries,
     input.runGit,
     input.isPathAllowed,
+    () => input.now ?? Date.now(),
   );
   const dirtyTruncated =
-    status.truncated || entries.length < status.entries.length;
+    status.truncated ||
+    entries.length < status.entries.length ||
+    fingerprinted.coverage.truncated;
   fingerprinted.coverage.truncated = dirtyTruncated;
   const head = readHead(input.runGit);
   return {
@@ -505,8 +628,8 @@ export function collectBaselineDelta(input: {
       coverage: unavailableCoverage(baseline, reason),
     };
   }
-  const maxPaths = input.maxPaths ?? MAX_CHANGED_PATHS;
-  const status = readStatus(input.runGit);
+  const maxPaths = input.maxPaths ?? MAX_CAPTURE_PATHS;
+  const status = readStatus(input.runGit, maxPaths);
   if (!status.ok) {
     return {
       available: false,
@@ -567,7 +690,9 @@ export function collectBaselineDelta(input: {
     }
   }
   if (status.truncated) {
-    addReason("the final git status path list was truncated");
+    addReason(
+      status.truncationReason ?? "the final git status path list was truncated",
+    );
   }
   if (!baseline.head) {
     addReason("the attempt baseline did not record a HEAD revision");

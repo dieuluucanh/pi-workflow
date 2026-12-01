@@ -154,7 +154,7 @@ function prepared(options: {
   ports: AcceptancePorts;
 } {
   const created = {
-    schemaVersion: 2 as const,
+    schemaVersion: 3 as const,
     runId: "run-accept",
     title: "acceptance",
     rows: [
@@ -285,10 +285,12 @@ test("accept: current identity, report and evidence-backed checks commit once", 
   assert.equal(outcome.row.acceptance.status, "accepted");
   assert.equal(outcome.row.acceptance.acceptedRevision, h.request.expectedRevision);
   assert.equal(outcome.row.acceptance.acceptedAttemptId, "a1");
-  assert.equal(outcome.evaluation.evaluated, true);
+  assert.equal(outcome.evaluation?.evaluated, true);
   assert.deepEqual(outcome.details.checks, {
     required: 2,
     satisfied: 2,
+    machineRequired: 2,
+    reviewRequired: 0,
     evaluated: true,
   });
   assert.equal(outcome.details.attemptId, "a1");
@@ -414,7 +416,7 @@ test("accept: unknown/incomplete evidence and pending checks stay NOT EVALUATED"
   const stringOnly = prepared({ criteria: ["tests pass"] });
   const stringOutcome = await stringOnly.service.accept(stringOnly.request);
   assert.equal(stringOutcome.ok, false);
-  if (!stringOutcome.ok) assert.equal(stringOutcome.code, "evidence_not_evaluated");
+  if (!stringOutcome.ok) assert.equal(stringOutcome.code, "reviews_missing");
 
   const openTodos = prepared({
     todos: {
@@ -679,4 +681,111 @@ test("accept: an owned child without a release port is refused", async () => {
   assert.equal(outcome.ok, false);
   if (!outcome.ok) assert.equal(outcome.code, "child_owned");
   assert.equal(h.state.commits.length, 0);
+});
+
+// ── Parent-owned ordinary acceptance (no routine human prompt) ────────────
+
+test("accept: a no-checklist row is closed by the parent's own decision with ZERO user prompts", async () => {
+  const h = prepared({ criteria: [] });
+  const outcome = await h.service.accept(h.request);
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  assert.equal(h.state.authCalls.length, 0, "routine acceptance never asks the user");
+  assert.equal(h.state.releases.length, 0, "no idle child is released");
+  assert.equal(outcome.row.acceptance.status, "accepted");
+  assert.equal(outcome.row.acceptance.decision?.kind, "parent_review");
+  assert.equal(outcome.row.acceptance.decision?.wholeRow, true);
+  assert.equal(outcome.details.decision, "parent_review");
+  assert.equal(outcome.row.acceptance.authorization, undefined);
+});
+
+test("accept: a qualitative criterion passes with the parent's review and no user prompt", async () => {
+  const h = prepared({
+    criteria: [{ id: "ux", text: "the empty state matches the row's UX" }],
+  });
+  const refused = await h.service.accept(h.request);
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "reviews_missing");
+  assert.equal(h.state.releases.length, 0, "a review refusal leaves the warm child usable");
+  assert.equal(h.state.authCalls.length, 0);
+
+  const accepted = await h.service.accept({
+    ...h.request,
+    reviews: [{ itemId: "ux", rationale: "I read the empty-state rendering and it matches." }],
+  });
+  assert.equal(accepted.ok, true);
+  if (!accepted.ok) return;
+  assert.equal(h.state.authCalls.length, 0);
+  assert.equal(accepted.row.acceptance.decision?.kind, "parent_review");
+  assert.deepEqual(
+    accepted.row.acceptance.decision?.reviews.map((review) => review.itemId),
+    ["ux"],
+  );
+  assert.equal(accepted.row.acceptance.items[0]?.state, "satisfied");
+});
+
+test("accept: a machine-checkable criterion cannot be satisfied or waived by a review", async () => {
+  const h = prepared(); // two machine checks
+  const attempted = await h.service.accept({
+    ...h.request,
+    reviews: [{ itemId: "tests", rationale: "I believe it passed." }],
+  });
+  assert.equal(attempted.ok, false);
+  if (!attempted.ok) assert.equal(attempted.code, "review_not_allowed");
+  assert.equal(h.state.authCalls.length, 0);
+  assert.equal(h.state.commits.length, 0);
+});
+
+test("accept: a review refusal leaves the report-ready warm child untouched", async () => {
+  const h = prepared({ criteria: [{ id: "ux", text: "the row's UX is right" }] });
+  h.state.phase = "reported";
+  const outcome = await h.service.accept(h.request);
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) assert.equal(outcome.code, "reviews_missing");
+  assert.equal(h.state.releases.length, 0, "nothing is released before a rejectable check");
+  assert.equal(h.state.authCalls.length, 0, "a parent review is not a user prompt");
+  assert.equal(h.state.commits.length, 0);
+});
+
+test("accept: a genuinely failed machine check refuses without a user prompt", async () => {
+  const h = prepared({
+    evidence: attemptEvidence({
+      commands: [
+        {
+          id: "c1",
+          tool: "bash",
+          command: "npm test",
+          status: "exit",
+          exitCode: 1,
+          durationMs: 12,
+          observedAt: 11,
+          redacted: false,
+          commandTruncated: false,
+        },
+      ],
+    }),
+  });
+  const outcome = await h.service.accept(h.request);
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) assert.equal(outcome.code, "evidence_not_evaluated");
+  assert.equal(h.state.authCalls.length, 0);
+  assert.equal(h.state.releases.length, 0);
+  assert.equal(h.state.commits.length, 0);
+});
+
+test("accept: the parent decision provenance records the validated identity and machine snapshot", async () => {
+  const h = prepared({ criteria: [] });
+  const outcome = await h.service.accept(h.request);
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  const decision = outcome.row.acceptance.decision;
+  assert.ok(decision);
+  assert.equal(decision.validatedRevision, h.request.expectedRevision);
+  assert.equal(decision.attemptId, "a1");
+  assert.deepEqual(decision.machine, {
+    required: 0,
+    satisfied: 0,
+    pending: 0,
+    coverageComplete: true,
+  });
 });
