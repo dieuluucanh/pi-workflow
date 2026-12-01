@@ -22,7 +22,19 @@ import {
   type OrchestratorChildController,
   type OrchestratorChildState,
 } from "./orchestrator-child-controller.ts";
-import { orchestratorChildTools } from "./orchestrator-child-session.ts";
+import { orchestratorChildTools, resolveOrchestratorChildToolPolicy, createOrchestratorBuildChild } from "./orchestrator-child-session.ts";
+import {
+  ORCHESTRATOR_CHILD_VERSION,
+  applyNoShellContract,
+  buildOrchestratorChildKickoff,
+  buildOrchestratorChildSystemPrompt,
+  childContractKey,
+  detectNoShellInstruction,
+  emptyOrchestratorChildContract,
+  orchestratorChildToolRefusal,
+  type OrchestratorChildContext,
+  type OrchestratorChildContract,
+} from "./orchestrator-child-contract.ts";
 import {
   formatOrchestratorChildBand,
   formatOrchestratorChildStatus,
@@ -227,6 +239,252 @@ test("the child tool allowlist can never orchestrate or arm the parent questionn
     "a child may never start its own orchestration",
   );
   assert.equal(new Set(tools).size, tools.length, "the list is deduped");
+});
+
+test("the ordinary row keeps bash and the legacy required set", () => {
+  const policy = resolveOrchestratorChildToolPolicy();
+  assert.equal(policy.ok, true);
+  if (!policy.ok) return;
+  assert.ok(policy.selection.tools.includes("bash"));
+  assert.ok(policy.selection.tools.includes("explore"));
+  assert.ok(policy.selection.requiredTools.includes("bash"));
+  assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
+  assert.equal(policy.selection.shellQuarantine, false);
+  assert.deepEqual(policy.selection.forbiddenTools, []);
+});
+
+const NO_SHELL: OrchestratorChildContract = {
+  hardConstraints: ["No shell."],
+  forbiddenTools: ["bash"],
+  shellQuarantine: true,
+};
+
+test("a no-shell contract narrows the allowlist AND the required set", () => {
+  const policy = resolveOrchestratorChildToolPolicy({
+    contract: NO_SHELL,
+    extraTools: ["bash", "powershell", "explore", "my-extension-tool"],
+  });
+  assert.equal(policy.ok, true);
+  if (!policy.ok) return;
+  for (const tool of ["bash", "powershell", "explore"]) {
+    assert.equal(policy.selection.tools.includes(tool), false, `${tool} removed`);
+  }
+  assert.equal(policy.selection.requiredTools.includes("bash"), false);
+  assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
+  assert.ok(policy.selection.tools.includes("workflow_todo"));
+  assert.ok(policy.selection.tools.includes("my-extension-tool"));
+  assert.ok(policy.selection.forbiddenTools.includes("bash"));
+  assert.ok(policy.selection.forbiddenTools.includes("powershell"));
+  assert.equal(policy.selection.shellQuarantine, true);
+  // effectiveRequired must be a subset of the effective allowlist
+  for (const required of policy.selection.requiredTools) {
+    assert.ok(policy.selection.tools.includes(required), required);
+  }
+  // The exported legacy helper is contract-aware too.
+  const tools = orchestratorChildTools(["bash", "explore"], NO_SHELL);
+  assert.equal(tools.includes("bash"), false);
+  assert.equal(tools.includes("explore"), false);
+});
+
+test("a contract that forbids workflow_todo is refused, not silently widened", () => {
+  const rejected = resolveOrchestratorChildToolPolicy({
+    contract: {
+      hardConstraints: [],
+      forbiddenTools: ["workflow_todo"],
+      shellQuarantine: false,
+    },
+  });
+  assert.equal(rejected.ok, false);
+  if (rejected.ok) return;
+  assert.match(rejected.error, /workflow_todo/);
+  assert.throws(
+    () =>
+      orchestratorChildTools([], {
+        hardConstraints: [],
+        forbiddenTools: ["workflow_todo"],
+        shellQuarantine: false,
+      }),
+    /workflow_todo/,
+  );
+});
+
+test("dispatch prose maps only an explicit no-shell rule into the row contract", () => {
+  assert.equal(detectNoShellInstruction("Implement the row. ANY shell is forbidden."), true);
+  assert.equal(detectNoShellInstruction("Do not run commands; edit the files only."), true);
+  assert.equal(detectNoShellInstruction("There is no shell in this design."), true);
+  assert.equal(
+    detectNoShellInstruction("Document the shell command in the README."),
+    false,
+    "an unrelated mention never quarantines the row",
+  );
+  assert.equal(detectNoShellInstruction(undefined), false);
+  const mapped = applyNoShellContract(emptyOrchestratorChildContract());
+  assert.equal(mapped.shellQuarantine, true);
+  assert.ok(mapped.forbiddenTools.includes("bash"));
+  assert.notEqual(
+    childContractKey(emptyOrchestratorChildContract()),
+    childContractKey(mapped),
+    "a toolset-changing amendment has a different identity",
+  );
+});
+
+function childContext(contract: OrchestratorChildContract): OrchestratorChildContext {
+  return {
+    version: ORCHESTRATOR_CHILD_VERSION,
+    ...contract,
+    runId: "run-parity",
+    taskId: "task-1",
+    attemptId: "attempt-1",
+    ref: "1",
+    total: 1,
+    parentSessionRef: "parent",
+    mode: "build",
+    mayOrchestrate: false,
+    createdAt: 1,
+  };
+}
+
+/**
+ * A dependency-light SDK seam for the real `createOrchestratorBuildChild`.
+ * It records what the production factory requests; it is NOT a provider or a
+ * live child. `dropTools` simulates an allowlist that lost a required tool.
+ */
+function fakeChildSdk(input: {
+  selfExtensionPath: string;
+  dropTools?: readonly string[];
+}) {
+  const captured = {
+    createCalls: 0,
+    requestedTools: [] as string[],
+    activeTools: [] as string[],
+    entries: [] as Array<{ type: string; data: unknown }>,
+  };
+  const sdk = {
+    ModelRuntime: {
+      create: async () => ({ hasConfiguredAuth: () => true }),
+    },
+    DefaultResourceLoader: class {
+      async reload() {}
+    },
+    SessionManager: {
+      inMemory: () => ({
+        appendCustomEntry: (type: string, data: unknown) => {
+          captured.entries.push({ type, data });
+        },
+      }),
+    },
+    SettingsManager: { inMemory: () => ({}) },
+    createAgentSession: async (options: {
+      tools?: string[];
+    }) => {
+      captured.createCalls += 1;
+      captured.requestedTools = [...(options.tools ?? [])];
+      captured.activeTools = captured.requestedTools.filter(
+        (tool) => !(input.dropTools ?? []).includes(tool),
+      );
+      const session = {
+        subscribe: () => () => {},
+        prompt: async () => {},
+        followUp: async () => {},
+        abort: async () => {},
+        isStreaming: false,
+        dispose: () => {},
+        getActiveToolNames: () => [...captured.activeTools],
+        modelRuntime: { getModel: (provider: string, id: string) => ({ provider, id }) },
+      };
+      return {
+        session,
+        extensionsResult: { extensions: [{ path: input.selfExtensionPath }] },
+      };
+    },
+  };
+  return { sdk, captured };
+}
+
+test("a no-shell row STARTS without a missing-required-bash refusal", async () => {
+  const selfExtensionPath = "/fake/workflow/index.ts";
+  const { sdk, captured } = fakeChildSdk({ selfExtensionPath });
+  const result = await createOrchestratorBuildChild({
+    context: childContext(NO_SHELL),
+    cwd: "/project",
+    agentDir: "/agent",
+    modelRef: { provider: "p", id: "builder" },
+    findModel: () => ({ provider: "p", id: "builder" }),
+    selfExtensionPath,
+    extraTools: ["bash", "explore", "my-extension-tool"],
+    loadSdk: async () => sdk,
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(captured.createCalls, 1);
+  assert.equal(captured.requestedTools.includes("bash"), false);
+  assert.equal(captured.requestedTools.includes("explore"), false);
+  assert.ok(captured.requestedTools.includes("workflow_todo"));
+  // The bootstrap payload is the v3 writer: all three fields are explicit.
+  const entry = captured.entries.find((item) => item.type === "workflow-orchestrator-child");
+  assert.ok(entry, "the child context entry was written");
+  const data = entry.data as Record<string, unknown>;
+  assert.equal(data.version, 3);
+  assert.deepEqual(data.hardConstraints, ["No shell."]);
+  assert.deepEqual(data.forbiddenTools, ["bash"]);
+  assert.equal(data.shellQuarantine, true);
+  assert.doesNotMatch(
+    buildOrchestratorChildSystemPrompt(childContext(NO_SHELL)),
+    /read\/edit\/write\/bash/i,
+    "a no-shell child is not told to use bash",
+  );
+});
+
+test("a missing effective-required tool still fails bootstrap", async () => {
+  const selfExtensionPath = "/fake/workflow/index.ts";
+  const { sdk, captured } = fakeChildSdk({
+    selfExtensionPath,
+    dropTools: ["workflow_todo"],
+  });
+  const result = await createOrchestratorBuildChild({
+    context: childContext(NO_SHELL),
+    cwd: "/project",
+    agentDir: "/agent",
+    modelRef: { provider: "p", id: "builder" },
+    findModel: () => ({ provider: "p", id: "builder" }),
+    selfExtensionPath,
+    loadSdk: async () => sdk,
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /workflow_todo/);
+  assert.equal(captured.createCalls, 1);
+});
+
+test("the execution gate denies shell and explore even if they are reactivated", () => {
+  const context = childContext(NO_SHELL);
+  for (const tool of ["bash", "powershell", "explore"]) {
+    const refusal = orchestratorChildToolRefusal(context, tool);
+    assert.ok(refusal, tool);
+    assert.match(refusal, /^Permission policy:/, "the report classifier recognises it");
+  }
+  assert.equal(orchestratorChildToolRefusal(context, "read"), undefined);
+  assert.equal(orchestratorChildToolRefusal(context, "workflow_todo"), undefined);
+  // A forbidden non-shell tool is denied the same way.
+  assert.match(
+    orchestratorChildToolRefusal(
+      childContext({
+        hardConstraints: [],
+        forbiddenTools: ["write"],
+        shellQuarantine: false,
+      }),
+      "write",
+    ) ?? "",
+    /forbidden by this row's contract/,
+  );
+  // Orchestration/questionnaire stay banned for every child.
+  assert.match(orchestratorChildToolRefusal(context, "orchestrator_start") ?? "", /^Permission policy:/);
+  assert.match(orchestratorChildToolRefusal(context, "questionnaire") ?? "", /^Permission policy:/);
+  assert.doesNotMatch(
+    buildOrchestratorChildKickoff({
+      context,
+      row: { ref: "1", text: "Edit src/a.ts only." },
+    }),
+    /Use read\/edit\/write\/bash/i,
+  );
 });
 
 // ── Dispatch lifecycle ────────────────────────────────────────────────

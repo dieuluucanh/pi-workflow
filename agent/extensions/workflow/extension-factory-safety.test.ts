@@ -207,6 +207,9 @@ function childBranch(): unknown[] {
       customType: ORCHESTRATOR_CHILD_ENTRY,
       data: {
         version: ORCHESTRATOR_CHILD_VERSION,
+        hardConstraints: [],
+        forbiddenTools: [],
+        shellQuarantine: false,
         runId: "run-1",
         taskId: "task-1",
         attemptId: "attempt-1",

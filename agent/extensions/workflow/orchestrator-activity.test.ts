@@ -376,3 +376,26 @@ test("every border line stays inside its width budget", () => {
   assert.ok(runPaused);
   assert.ok(runPaused.compact.length <= MAX_RECOVERY_COMPACT);
 });
+
+test("activity: a report-ready child is warm, not Working/Verifying/released", () => {
+  const input = (child: Record<string, unknown>): OrchestratorActivityInput =>
+    ({ child: child as never, escAvailable: true }) as never;
+  const activity = orchestratorActivity(
+    input({ phase: "reported", todos: [] }),
+  );
+  assert.ok(activity);
+  assert.match(activity.line, /Report ready/);
+  assert.match(activity.line, /warm child retained/);
+  assert.match(activity.line, /\/orchestrator resume/);
+  assert.match(activity.line, /\/orchestrator retry starts a fresh child/);
+  assert.doesNotMatch(activity.line, /Working|Verifying|already released/i);
+  assert.equal(activity.busy, false);
+  assert.equal(activity.paused, false);
+  assert.equal(activity.esc, "swallow");
+
+  // Esc while report-ready never becomes an implicit pause/abort.
+  assert.equal(
+    orchestratorEscAction(input({ phase: "reported", todos: [] })),
+    "swallow",
+  );
+});

@@ -15,13 +15,20 @@
 import { FILE_WRITE_TOOLS } from "./edit-policy.ts";
 import { analyzeCommand } from "./permissions.ts";
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import { ORCHESTRATOR_CHILD_OWNED_PHASES } from "./orchestrator-child-controller.ts";
 
-/** Child phases in which the child owns the worktree. */
-export const EXCLUSIVE_CHILD_PHASES: readonly OrchestratorChildPhase[] = [
-  "starting",
-  "running",
-  "settling",
-];
+/**
+ * Child phases in which the child owns the worktree.
+ *
+ * `reported` is included deliberately: the child/session is retained warm for a
+ * bounded continuation, so a parent mutation would race that continuation and
+ * make the child's retained context stale. Release (accept or fresh retry)
+ * first. `paused` stays excluded: a paused child is not writing, and the parent
+ * may inspect/fix between rounds. The shared controller predicate is the
+ * authority for "owned"; this gate narrows it to exclusive writers.
+ */
+export const EXCLUSIVE_CHILD_PHASES: readonly OrchestratorChildPhase[] =
+  ORCHESTRATOR_CHILD_OWNED_PHASES.filter((phase) => phase !== "paused");
 
 export interface ParentMutationInput {
   /** False for the managed child (identity set) — it is never refused. */
@@ -39,7 +46,7 @@ export type ParentMutationDecision =
   | { refuse: true; reason: string };
 
 export const PARENT_MUTATION_REFUSAL =
-  "A Build child owns this worktree. Wait for its report, or run /orchestrator pause or /orchestrator abort before editing.";
+  "A Build child owns this worktree (including a report-ready warm child). Wait for its report, continue/accept it, or run /orchestrator pause or /orchestrator abort before editing.";
 
 function refuse(): ParentMutationDecision {
   return { refuse: true, reason: PARENT_MUTATION_REFUSAL };

@@ -21,19 +21,22 @@
  */
 
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import { ORCHESTRATOR_CHILD_OWNED_PHASES } from "./orchestrator-child-controller.ts";
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
 import type { WorkflowMode } from "./workflow-mode.ts";
 
 /** What is asking for a Reviewer round. */
 export type ReviewerTrigger = "auto" | "manual" | "resume";
 
-/** Child phases in which the child owns the session. */
-export const EXECUTING_CHILD_PHASES: readonly OrchestratorChildPhase[] = [
-  "starting",
-  "running",
-  "paused",
-  "settling",
-];
+/**
+ * Child phases in which the child owns the session.
+ *
+ * `reported` is included: the retained warm session still belongs to the
+ * Orchestrator (worktree + a possible continuation), so a mode switch or a
+ * Reviewer round must not take the turn from it. Release/continue first.
+ */
+export const EXECUTING_CHILD_PHASES: readonly OrchestratorChildPhase[] =
+  ORCHESTRATOR_CHILD_OWNED_PHASES;
 
 /**
  * Run phases in which the run owns the session (no child required).

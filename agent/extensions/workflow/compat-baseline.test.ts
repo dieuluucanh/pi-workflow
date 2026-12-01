@@ -38,6 +38,22 @@
  * `/review <verb>` and deleted with no aliases, so the pinned command set
  * dropped those six names deliberately. Every effect and notice channel is
  * unchanged; only the spelling moved. See CHANGELOG.md.
+ *
+ * 2026-11-30 (row acceptance gate): the pinned registered-tool set gains
+ * `orchestrator_accept` deliberately. It is the only path that closes a bound
+ * Orchestrator run row: it validates the run/row/attempt/row-revision and the
+ * latest recorded report, and requires evidence-backed checks or a
+ * host-recorded user authorization. `workflow_todo` done/update/toggle can no
+ * longer complete or replace a bound run row, while ordinary Plan/Build TODO
+ * behaviour, the active tool sets, roles and commands are unchanged.
+ *
+ * 2026-11-30 (row 8 continuation): the pinned registered-tool set gains
+ * `orchestrator_continue` deliberately. After a recorded report the child is
+ * retained in the `reported` phase for `continueGraceMs`; the tool admits a new
+ * work round on that SAME session (new attempt) with a bounded repair, while
+ * `orchestrator_retry` stays the explicit fresh-child path. Expiry releases the
+ * child and makes continue refuse; accepting a row releases it first. The
+ * active tool sets, roles and commands are unchanged.
  */
 
 import { test } from "node:test";

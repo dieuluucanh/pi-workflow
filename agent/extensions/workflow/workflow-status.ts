@@ -12,13 +12,18 @@
  * The other keys are additive.
  */
 
-import type { ChildModelRef, ChildRuntimeStats } from "./child-stats.ts";
+import type {
+  ChildModelRef,
+  ChildRuntimeStats,
+} from "./child-stats.ts";
 import {
   childPhaseWord,
   formatChildStatusLine,
   modelRefFromLabel,
   sanitizeStatLine,
 } from "./child-stats.ts";
+import { orchestratorChildOwned } from "./orchestrator-child-controller.ts";
+import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
 
 export const WORKFLOW_STATUS_KEYS = {
   mode: "workflow",
@@ -70,7 +75,12 @@ export interface WorkflowStatusInput {
     child?: {
       ref: string;
       total: number;
-      phase: string;
+      /**
+       * The child's authoritative phase. These display surfaces never accept an
+       * arbitrary string: an unknown phase must be resolved at the controller
+       * boundary, not silently treated as owned/reported here.
+       */
+      phase: OrchestratorChildPhase;
       /**
        * A pause request is still settling. The line says `pausing`, never a
        * premature `paused`.
@@ -130,11 +140,7 @@ export function buildOrchestrationSegment(
   if (!child) {
     return [runLine, blocked].filter(Boolean).join(" · ");
   }
-  const live =
-    child.phase === "starting" ||
-    child.phase === "running" ||
-    child.phase === "paused" ||
-    child.phase === "settling";
+  const live = orchestratorChildOwned(child.phase);
   const view = orchestration.view ?? "auto";
   // A parent view stays about the RUN; the child is a one-glance hint. `auto`
   // and `child` show the child's own telemetry (the whole point of the toggle).

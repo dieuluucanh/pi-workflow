@@ -89,7 +89,7 @@ export const ORCHESTRATOR_VERBS = [
   {
     name: "status",
     usage: "/orchestrator status",
-    summary: "Report the bound run, row progress, the live child and the next row.",
+    summary: "Report the bound run, per-row rounds/acceptance, the live child and the next allowed action.",
     args: "none",
     group: "run",
     requiresMode: false,
@@ -99,7 +99,7 @@ export const ORCHESTRATOR_VERBS = [
   {
     name: "inspect",
     usage: "/orchestrator inspect [rowRef]",
-    summary: "Show one run row: root, instruction, last report and child detail.",
+    summary: "Show one run row: root, instruction, rounds, acceptance, last report, retained-evidence pointer and child detail.",
     args: "rowRef?",
     group: "run",
     requiresMode: false,
@@ -109,7 +109,8 @@ export const ORCHESTRATOR_VERBS = [
   {
     name: "retry",
     usage: "/orchestrator retry [rowRef]",
-    summary: "Dispatch the named row again (or the current/next row) with its stored instruction.",
+    summary:
+      "Start a FRESH child for the named row (or the current/next row) with its stored instruction; a retained report-ready child is released first.",
     args: "rowRef?",
     group: "run",
     requiresMode: true,
@@ -129,7 +130,8 @@ export const ORCHESTRATOR_VERBS = [
   {
     name: "resume",
     usage: "/orchestrator resume",
-    summary: "Resume the paused child, or start a fresh one through the retry port.",
+    summary:
+      "Continue the warm child: a paused invocation resumes in place; a report-ready child starts a new round on the same session; with no retained child a fresh child starts.",
     args: "none",
     group: "child",
     requiresMode: true,
@@ -386,8 +388,7 @@ export function describeOrchestratorGuards(spec: OrchestratorVerbSpec): string {
         : "no run needed";
   const child = spec.requiresChild
     ? "; a live or paused child is required"
-    : "";
-  return `${mode}; ${run}${child}.`;
+    : "";  return `${mode}; ${run}${child}.`;
 }
 
 /**

@@ -3,37 +3,74 @@
  *
  * The child's final assistant message is prose, so the parent cannot reliably
  * distinguish a completed row, a policy-blocked last step, and a child that
- * gave up mid-row. This module turns the child's task-local TODO list
- * plus the policy refusals the controller observed into a small, deterministic
- * status block that `onSettled`/`onError`/`onAborted` prepend to the prose:
+ * gave up mid-row. This module turns the child's task-local TODO list, the
+ * persisted ROW acceptance checklist and the evidence the trusted host observed
+ * into a deterministic, bounded report.
+ *
+ * The report has a structured front block that is never truncated:
  *
  *   Status: settled
- *   Todos: 4/5 completed · 1 cancelled · 0 open
- *   Cancelled: 5. Commit the change (blocked: workflow.commitPolicy=never)
+ *   Identity: run=run-… row=2 attempt=row-2-attempt-… revision=7
+ *   Row acceptance: not evaluated — no row acceptance checklist is configured
+ *   Checklist: not configured
+ *   Hard constraints: No shell.
+ *   Todos: 7/7 completed · 0 cancelled · 0 open
+ *   Cancelled: —
  *   Open: —
- *   Policy refusals: Commit policy is 'never' (workflow.commitPolicy): `git add` is blocked. …
- *   Suggested: External blocker (policy). Do not re-dispatch; mark the row done and record the deviation.
+ *   Evidence: changed 2 files · commands 3 (2 exit0, 1 failed, 0 unknown) · skipped 1 (policy 0) · mutations 4
+ *   Evidence coverage: complete
+ *
+ *   ## Attempt evidence
+ *   Changed files since the attempt baseline (2): …
+ *   Commands executed: …
+ *   Skipped/blocked checks: …
  *
  *   ## Child summary
- *   <the child's own summary>
+ *   <bounded child summary>
  *
- * The `Suggested:` line is the executable version of the two-branch rule the
- * parent mission states: an external blocker (a policy refusal or a user-only
- * action) is never re-dispatched; unfinished in-scope work is retried with an
- * amended instruction. It is derived only from facts, never from the model's
- * prose, so the advice cannot contradict the list.
+ * A 100 % child TODO list is NOT row acceptance: `Row acceptance: evaluated`
+ * requires a configured checklist, all required items resolved, observed
+ * current-attempt evidence with an available attempt baseline and COMPLETE
+ * baseline/retention coverage, and no failed, unknown or in-scope skipped
+ * check. Omitted command/skip/mutation records are a coverage gap, not a
+ * presentation detail. `Suggested: Complete` is emitted only for an evaluated,
+ * fully satisfied row with no external blocker; every other case
+ * says `Child slice finished; row acceptance NOT evaluated — parent must review
+ * evidence before marking done` (plus the concrete reason) or a policy blocker.
  *
- * Pure and dependency-free (only the shared `TodoItem` type/status helper), so
- * the whole table is unit-tested without a child session.
+ * Pure and dependency-free apart from the shared `TodoItem` type/status helper
+ * and type-only evidence shapes, so the whole table is unit-tested without a
+ * child session.
  */
 
-import { itemStatus, type TodoItem } from "./utils.ts";
+import {
+  itemStatus,
+  type TodoItem,
+} from "./utils.ts";
+import type {
+  BaselineCoverage,
+  EvidenceRetention,
+  ObservedCommand,
+  ObservedMutation,
+  SkippedCheck,
+} from "./orchestrator-evidence.ts";
 
-export const MAX_REPORT_SUMMARY_CHARS = 8_000;
+export const MAX_REPORT_SUMMARY_CHARS = 6_000;
 export const MAX_REPORT_ITEM_CHARS = 120;
 export const MAX_REPORT_ITEMS = 20;
+export const MAX_REPORT_LISTED_ITEMS = 12;
+export const MAX_REPORT_CHECKLIST_ITEMS = 12;
+export const MAX_REPORT_CONSTRAINTS = 12;
 export const MAX_REPORT_POLICY_REFUSALS = 3;
 export const MAX_REPORT_POLICY_CHARS = 300;
+export const MAX_REPORT_CHANGED_PATHS = 20;
+export const MAX_REPORT_COMMANDS = 12;
+export const MAX_REPORT_SKIPPED = 8;
+export const MAX_REPORT_DELIVERY_CHARS = 12_000;
+
+/** The exact guidance the plan wants when acceptance was not evaluated. */
+export const NOT_EVALUATED_GUIDANCE =
+  "Child slice finished; row acceptance NOT evaluated — parent must review evidence before marking done";
 
 export type ChildOutcome = "settled" | "failed" | "aborted";
 
@@ -50,6 +87,42 @@ export interface ChildTodoSummary {
   open: number;
   cancelledItems: ChildReportTodoItem[];
   openItems: ChildReportTodoItem[];
+}
+
+export interface ChildChecklistItem {
+  id: string;
+  text: string;
+  state: "pending" | "satisfied" | "waived";
+}
+
+/** Report identity, including the revision the report was RECORDED against. */
+export interface ChildReportIdentity {
+  runId: string;
+  rowRef: string;
+  attemptId: string;
+  revision: number;
+}
+
+/** Host-observed evidence for the current attempt. */
+export interface ChildReportEvidence {
+  baseline: {
+    kind: "git" | "plain" | "unavailable";
+    root?: string;
+    head?: string;
+    reason?: string;
+  };
+  changedPaths: readonly string[];
+  changedPathsTruncated?: boolean;
+  preExistingDirty?: number;
+  /** Explicit baseline-comparison completeness; absent legacy evidence is not proof. */
+  coverage?: BaselineCoverage;
+  commands: readonly ObservedCommand[];
+  commandRetention?: EvidenceRetention;
+  mutations: readonly ObservedMutation[];
+  mutationRetention?: EvidenceRetention;
+  skipped: readonly SkippedCheck[];
+  skippedRetention?: EvidenceRetention;
+  notes?: readonly string[];
 }
 
 /**
@@ -139,9 +212,12 @@ export function normalizePolicyRefusals(
 }
 
 function formatItems(items: readonly ChildReportTodoItem[]): string {
-  return items.length > 0
-    ? items.map((item) => `${item.step}. ${item.text}`).join(" | ")
-    : "—";
+  if (items.length === 0) return "—";
+  const shown = items.slice(0, MAX_REPORT_LISTED_ITEMS);
+  const text = shown.map((item) => `${item.step}. ${item.text}`).join(" | ");
+  return items.length > shown.length
+    ? `${text} | … ${items.length - shown.length} more`
+    : text;
 }
 
 function statusLine(
@@ -160,39 +236,295 @@ function statusLine(
     : "settled";
 }
 
+function normalizeChecklist(
+  items: readonly ChildChecklistItem[] | undefined,
+): ChildChecklistItem[] {
+  if (!Array.isArray(items)) return [];
+  const out: ChildChecklistItem[] = [];
+  const seen = new Set<string>();
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const id = cleanText((raw as { id?: unknown }).id, 60);
+    const text = cleanText((raw as { text?: unknown }).text, MAX_REPORT_ITEM_CHARS);
+    const state = (raw as { state?: unknown }).state;
+    if (!id || !text || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      text,
+      state:
+        state === "satisfied" || state === "waived" || state === "pending"
+          ? state
+          : "pending",
+    });
+  }
+  return out;
+}
+
+export interface RowAcceptanceEvaluation {
+  status: "evaluated" | "not_evaluated";
+  /** Concrete, bounded reasons the row is not evaluated (empty when evaluated). */
+  reasons: string[];
+  checklistConfigured: boolean;
+  required: number;
+  satisfied: number;
+  waived: number;
+  pending: number;
+  unsatisfied: ChildChecklistItem[];
+  evidenceAvailable: boolean;
+  commandsPassed: number;
+  commandsFailed: number;
+  commandsUnknown: number;
+  skipped: number;
+  policySkipped: number;
+  /** Background comparison/retention coverage, independent of check outcomes. */
+  coverageComplete: boolean;
+  coverageReasons: string[];
+  commandsObserved: number;
+  commandsRetained: number;
+  commandsOmitted: number;
+  skippedObserved: number;
+  skippedRetained: number;
+  skippedOmitted: number;
+  /** An external (policy/user) gate blocks something; never re-dispatched. */
+  externalBlocker: boolean;
+  /** In-scope unfinished work: retry with an amended instruction. */
+  inScopeBlocker: boolean;
+}
+
+export interface EvaluateRowAcceptanceInput {
+  outcome: ChildOutcome;
+  todos: ChildTodoSummary;
+  checklist?: readonly ChildChecklistItem[];
+  evidence?: ChildReportEvidence;
+  policyRefusals?: readonly string[];
+}
+
+function commandPassed(command: ObservedCommand): boolean {
+  return command.status === "exit" && command.exitCode === 0;
+}
+
+function baselineKindOf(
+  evidence: ChildReportEvidence | undefined,
+): ChildReportEvidence["baseline"]["kind"] | undefined {
+  return evidence?.baseline?.kind;
+}
+
+/**
+ * Decide whether the current attempt's evidence supports the parent's row
+ * checklist. The child's task-local TODOs are informational only: they can
+ * block (open work) but can never satisfy a row check.
+ */
+export function evaluateRowAcceptance(
+  input: EvaluateRowAcceptanceInput,
+): RowAcceptanceEvaluation {
+  const checklist = normalizeChecklist(input.checklist);
+  const todos = input.todos;
+  const refusals = normalizePolicyRefusals(input.policyRefusals);
+  const evidence = input.evidence;
+  const commands = Array.isArray(evidence?.commands) ? evidence.commands : [];
+  const mutations = Array.isArray(evidence?.mutations) ? evidence.mutations : [];
+  const changedPaths = Array.isArray(evidence?.changedPaths)
+    ? evidence.changedPaths
+    : [];
+  const skipped = Array.isArray(evidence?.skipped) ? evidence.skipped : [];
+  let commandsPassed = 0;
+  let commandsFailed = 0;
+  let commandsUnknown = 0;
+  for (const command of commands) {
+    if (commandPassed(command)) commandsPassed += 1;
+    else if (command.status === "exit" && command.exitCode !== 0) commandsFailed += 1;
+    // A `not_run` call is a skipped check, classified below by the reason it
+    // carries: a policy refusal is external, anything else is in scope.
+    else if (command.status !== "not_run") commandsUnknown += 1;
+  }
+  const policySkipped = skipped.filter((entry) => entry.policy).length;
+  const nonPolicySkipped = skipped.length - policySkipped;
+  const coverage = evidence?.coverage;
+  const coverageReasons: string[] = [];
+  if (evidence && baselineKindOf(evidence) === "git" && !coverage) {
+    coverageReasons.push(
+      "the attempt baseline comparison coverage was not recorded, so a complete delta cannot be proved",
+    );
+  } else if (coverage) {
+    if (!coverage.complete) {
+      const reasons =
+        coverage.reasons.length > 0
+          ? coverage.reasons
+          : ["the baseline-to-final comparison did not establish complete coverage"];
+      for (const reason of reasons) coverageReasons.push(reason);
+    }
+    if (coverage.truncated && !coverage.reasons.some((entry) => /truncat/i.test(entry))) {
+      coverageReasons.push("the baseline comparison was truncated");
+    }
+  }
+  const commandRetention = evidence?.commandRetention;
+  if (commandRetention && commandRetention.omitted > 0) {
+    coverageReasons.push(
+      `${commandRetention.omitted} observed command outcome(s) were omitted from the retained evidence`,
+    );
+  }
+  const skippedRetention = evidence?.skippedRetention;
+  if (skippedRetention && skippedRetention.omitted > 0) {
+    coverageReasons.push(
+      `${skippedRetention.omitted} skipped-check outcome(s) were omitted from the retained evidence`,
+    );
+  }
+  const mutationRetention = evidence?.mutationRetention;
+  if (mutationRetention && mutationRetention.omitted > 0) {
+    coverageReasons.push(
+      `${mutationRetention.omitted} mutation record(s) were omitted from the retained evidence`,
+    );
+  }
+  const coverageComplete = Boolean(
+    evidence &&
+      baselineKindOf(evidence) === "git" &&
+      coverage?.complete &&
+      !commandRetention?.truncated &&
+      !skippedRetention?.truncated &&
+      !mutationRetention?.truncated,
+  );
+  const satisfied = checklist.filter((item) => item.state === "satisfied").length;
+  const waived = checklist.filter((item) => item.state === "waived").length;
+  const unsatisfied = checklist.filter((item) => item.state === "pending");
+  const pending = unsatisfied.length;
+  const reasons: string[] = [];
+  const externalBlocker = refusals.length > 0 || policySkipped > 0;
+  let inScopeBlocker = false;
+  const add = (text: string, inScope: boolean): void => {
+    reasons.push(text);
+    if (inScope) inScopeBlocker = true;
+  };
+
+  if (input.outcome !== "settled") {
+    add("the child did not settle", false);
+  }
+  if (checklist.length === 0) {
+    add("no row acceptance checklist is configured", false);
+  }
+  if (todos.total === 0) {
+    add("no child TODO list was reported", false);
+  }
+  if (pending > 0) {
+    add(
+      `${pending} of ${checklist.length} required row ${pending === 1 ? "check is" : "checks are"} pending`,
+      true,
+    );
+  }
+  if (todos.open > 0) {
+    add(`${plural(todos.open, "child step is", "child steps are")} still open`, true);
+  }
+  if (todos.cancelled > 0 && !externalBlocker) {
+    add(
+      `${plural(todos.cancelled, "child step was", "child steps were")} cancelled without an external policy reason`,
+      true,
+    );
+  }
+  const baselineKind = evidence?.baseline?.kind;
+  if (!evidence || baselineKind === undefined) {
+    add("no current-attempt evidence was collected", false);
+  } else if (baselineKind === "plain") {
+    add(
+      "the row root is a plain (non-git) workspace, so changed-file evidence is unavailable",
+      false,
+    );
+  } else if (baselineKind !== "git") {
+    add(
+      `the attempt baseline is unavailable${evidence.baseline.reason ? ` (${cleanText(evidence.baseline.reason, 160)})` : ""}`,
+      false,
+    );
+  }
+  if (evidence && changedPaths.length === 0 && commands.length === 0 && mutations.length === 0) {
+    add("no current-attempt evidence was observed", false);
+  }
+  if (coverageReasons.length > 0) {
+    add(
+      `attempt evidence coverage is incomplete (${coverageReasons.join("; ")})`,
+      false,
+    );
+  }
+  if (commandsUnknown > 0) {
+    add(
+      `${plural(commandsUnknown, "observed check has", "observed checks have")} an unknown, cancelled or errored result`,
+      true,
+    );
+  }
+  if (commandsFailed > 0) {
+    add(`${plural(commandsFailed, "observed command failed", "observed commands failed")}`, true);
+  }
+  if (nonPolicySkipped > 0) {
+    add(
+      `${plural(nonPolicySkipped, "check was", "checks were")} skipped for a non-policy reason`,
+      true,
+    );
+  }
+  const evidenceAvailable = baselineKind === "git";
+  const status: RowAcceptanceEvaluation["status"] =
+    reasons.length === 0 ? "evaluated" : "not_evaluated";
+  return {
+    status,
+    reasons,
+    checklistConfigured: checklist.length > 0,
+    required: checklist.length,
+    satisfied,
+    waived,
+    pending,
+    unsatisfied,
+    evidenceAvailable,
+    commandsPassed,
+    commandsFailed,
+    commandsUnknown,
+    skipped: skipped.length,
+    policySkipped,
+    coverageComplete,
+    coverageReasons,
+    commandsObserved: commandRetention?.observed ?? commands.length,
+    commandsRetained: commandRetention?.retained ?? commands.length,
+    commandsOmitted: commandRetention?.omitted ?? 0,
+    skippedObserved: skippedRetention?.observed ?? skipped.length,
+    skippedRetained: skippedRetention?.retained ?? skipped.length,
+    skippedOmitted: skippedRetention?.omitted ?? 0,
+    externalBlocker,
+    inScopeBlocker,
+  };
+}
+
 /**
  * The deterministic action the parent should take next.
  *
  * This is the two-branch contract: a policy refusal with no open work is an
- * external blocker (never re-dispatch), while open work is in scope (retry with
- * an amended instruction). Mixed cases retry for the open work and record the
- * policy deviation.
+ * external blocker (never re-dispatch), while in-scope unfinished work is
+ * retried with an amended instruction. `Complete` exists only for an evaluated,
+ * fully satisfied row: a 100 % child TODO list is never enough.
  */
 export function suggestChildAction(
   outcome: ChildOutcome,
   todos: ChildTodoSummary,
   policyRefusals: readonly string[],
+  evaluation: RowAcceptanceEvaluation,
 ): string {
   if (outcome !== "settled") {
     return "The child did not complete. Retry the row when the blocker is resolved.";
   }
+  if (evaluation.status !== "evaluated") {
+    const detail =
+      evaluation.reasons.length > 0 ? ` (${evaluation.reasons.join("; ")}).` : "";
+    if (evaluation.inScopeBlocker) {
+      return `${NOT_EVALUATED_GUIDANCE}${detail} Unfinished in-scope work remains: retry the row with an amended instruction naming the blocker${
+        evaluation.externalBlocker
+          ? "; record the policy refusal as an external deviation"
+          : ""
+      }.`;
+    }
+    return `${NOT_EVALUATED_GUIDANCE}${detail}`;
+  }
+  if (policyRefusals.length > 0 || evaluation.policySkipped > 0) {
+    return "External blocker (policy). Do not re-dispatch; record the deviation, then accept the row only with a host-authorized override or a new current report.";
+  }
   if (todos.total === 0) {
     return "No child TODO list was reported. Read the summary before accepting.";
   }
-  const policy = policyRefusals.length > 0;
-  if (todos.open === 0 && policy) {
-    return "External blocker (policy). Do not re-dispatch; mark the row done and record the deviation.";
-  }
-  if (todos.open === 0 && todos.cancelled > 0) {
-    return "Complete with cancelled steps. Read them; accept unless they are in-scope work (then retry).";
-  }
-  if (todos.open === 0) {
-    return "Complete. Mark the row done and dispatch the next row.";
-  }
-  if (policy) {
-    return "Mixed: retry for the open work; record the policy refusal as an external deviation.";
-  }
-  return "Work remains in this row. Retry it with an amended instruction naming the blocker.";
+  return "Complete. Run the plan's verification for this row, then call orchestrator_accept with the report's run/attempt ids and ROW revision.";
 }
 
 export interface ChildReportInput {
@@ -201,27 +533,378 @@ export interface ChildReportInput {
   summary: string;
   todos: readonly TodoItem[] | undefined;
   policyRefusals?: readonly string[];
+  /** Effective row-contract restrictions, echoed so the parent sees them. */
+  hardConstraints?: readonly string[];
+  /** The persisted row acceptance checklist (the parent's row contract). */
+  checklist?: readonly ChildChecklistItem[];
+  /** Host-observed evidence for the current attempt. */
+  evidence?: ChildReportEvidence;
+  /**
+   * Report identity including the revision the recording transition produced.
+   * Omitted only for a legacy/unrecorded render, which is then labelled.
+   */
+  identity?: ChildReportIdentity;
+}
+
+function normalizeHardConstraints(
+  values: readonly string[] | undefined,
+): string[] {
+  if (!Array.isArray(values)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const text = cleanText(raw, MAX_REPORT_ITEM_CHARS);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+    if (out.length >= MAX_REPORT_CONSTRAINTS) break;
+  }
+  return out;
+}
+
+function identityLine(identity: ChildReportIdentity | undefined): string {
+  if (!identity) {
+    return "Identity: run=unknown row=unknown attempt=unknown revision=unrecorded";
+  }
+  return `Identity: run=${cleanText(identity.runId, 120)} row=${cleanText(identity.rowRef, 20)} attempt=${cleanText(identity.attemptId, 120)} revision=${identity.revision}`;
+}
+
+function checklistLine(checklist: readonly ChildChecklistItem[]): string {
+  if (checklist.length === 0) {
+    return "Checklist: not configured (no row acceptance items)";
+  }
+  const ordered = [
+    ...checklist.filter((item) => item.state === "pending"),
+    ...checklist.filter((item) => item.state === "waived"),
+    ...checklist.filter((item) => item.state === "satisfied"),
+  ];
+  const shown = ordered.slice(0, MAX_REPORT_CHECKLIST_ITEMS);
+  const parts = shown.map(
+    (item) => `${cleanText(item.id, 40)}=${item.state} ${cleanText(item.text, 100)}`,
+  );
+  if (ordered.length > shown.length) {
+    parts.push(`… ${ordered.length - shown.length} more checks (states retained in the run record)`);
+  }
+  return `Checklist: ${parts.join(" | ")}`;
+}
+
+function retentionLabel(
+  retention: EvidenceRetention | undefined,
+  count: number,
+): string {
+  if (!retention || retention.omitted === 0) return `${count}`;
+  return `${retention.retained}/${retention.observed} retained, ${retention.omitted} omitted`;
+}
+
+function evidenceCountsLine(evidence: ChildReportEvidence | undefined): string {
+  if (!evidence) return "Evidence: unavailable (no host observation was collected)";
+  const changed = evidence.changedPaths.length;
+  const commands = evidence.commands;
+  let passed = 0;
+  let failed = 0;
+  let unknown = 0;
+  for (const command of commands) {
+    if (commandPassed(command)) passed += 1;
+    else if (command.status === "exit" && command.exitCode !== 0) failed += 1;
+    else unknown += 1;
+  }
+  const policySkipped = evidence.skipped.filter((entry) => entry.policy).length;
+  const changedLabel =
+    evidence.baseline.kind === "git"
+      ? `${changed} file${changed === 1 ? "" : "s"}${evidence.changedPathsTruncated ? " (truncated)" : ""}`
+      : `unavailable (${evidence.baseline.kind})`;
+  return `Evidence: changed ${changedLabel} · commands ${retentionLabel(evidence.commandRetention, commands.length)} (${passed} exit0, ${failed} failed, ${unknown} not passing) · skipped ${retentionLabel(evidence.skippedRetention, evidence.skipped.length)} (policy ${policySkipped}) · mutations ${retentionLabel(evidence.mutationRetention, evidence.mutations.length)}`;
+}
+
+/**
+ * The never-truncated coverage truth line. Missing legacy coverage is
+ * explicitly incomplete, never silently treated as a complete comparison.
+ */
+function coverageLine(evidence: ChildReportEvidence | undefined): string {
+  if (!evidence) return "Evidence coverage: unavailable (no host observation was collected)";
+  const coverage = evidence.coverage;
+  if (evidence.baseline.kind !== "git") {
+    return `Evidence coverage: incomplete — changed-file comparison is unavailable for a ${evidence.baseline.kind} root`;
+  }
+  if (!coverage) {
+    return "Evidence coverage: incomplete — the attempt baseline comparison coverage was not recorded";
+  }
+  if (coverage.complete) {
+    const omitted =
+      (evidence.commandRetention?.omitted ?? 0) +
+      (evidence.skippedRetention?.omitted ?? 0) +
+      (evidence.mutationRetention?.omitted ?? 0);
+    return omitted > 0
+      ? `Evidence coverage: incomplete — ${omitted} structured outcome(s) omitted from the retained record`
+      : "Evidence coverage: complete";
+  }
+  const reasons =
+    coverage.reasons.length > 0
+      ? coverage.reasons.join("; ")
+      : "the baseline-to-final comparison did not establish complete coverage";
+  return `Evidence coverage: incomplete — ${cleanText(reasons, 600)}`;
+}
+
+/** Display selection: never let later successes evict a non-passing result. */
+function commandsForDisplay(
+  commands: readonly ObservedCommand[],
+  max: number,
+): ObservedCommand[] {
+  if (commands.length <= max) return [...commands];
+  const keep = new Set<number>();
+  for (let index = 0; index < commands.length && keep.size < max; index += 1) {
+    if (!commandPassed(commands[index]!)) keep.add(index);
+  }
+  for (let index = commands.length - 1; index >= 0 && keep.size < max; index -= 1) {
+    keep.add(index);
+  }
+  return commands.filter((_command, index) => keep.has(index));
+}
+
+function acceptanceLine(evaluation: RowAcceptanceEvaluation): string {
+  if (evaluation.status === "evaluated") {
+    const waived =
+      evaluation.waived > 0 ? `, ${evaluation.waived} waived` : "";
+    return `Row acceptance: evaluated — ${evaluation.satisfied}/${evaluation.required} required row checks satisfied${waived}`;
+  }
+  const reason = evaluation.reasons
+    .map((entry) => cleanText(entry, 160))
+    .join("; ");
+  return `Row acceptance: not evaluated${reason ? ` — ${reason}` : ""}`;
+}
+
+/** Bounded evidence excerpt lines. Counts stay in the front block. */
+function evidenceExcerptLines(evidence: ChildReportEvidence | undefined): string[] {
+  if (!evidence) return [];
+  const lines: string[] = [];
+  const changed = evidence.changedPaths.slice(0, MAX_REPORT_CHANGED_PATHS);
+  if (changed.length > 0) {
+    lines.push(
+      `Changed files since the attempt baseline (${evidence.changedPaths.length}):`,
+    );
+    for (const path of changed) lines.push(`- ${cleanText(path, 240)}`);
+    if (evidence.changedPaths.length > changed.length) {
+      lines.push(
+        `- … ${evidence.changedPaths.length - changed.length} more changed files (retained in the run record)`,
+      );
+    }
+  } else if (evidence.baseline.kind !== "git") {
+    lines.push(
+      `Changed files: unavailable — ${cleanText(evidence.baseline.reason ?? evidence.baseline.kind, 200)}`,
+    );
+  }
+  const commands = commandsForDisplay(evidence.commands, MAX_REPORT_COMMANDS);
+  if (commands.length > 0) {
+    lines.push(
+      `Commands executed (${retentionLabel(evidence.commandRetention, evidence.commands.length)}):`,
+    );
+    for (const command of commands) {
+      const label = `${command.tool} \`${cleanText(command.command, 200)}\`${command.redacted ? " [command redacted]" : ""}${command.commandTruncated ? " [truncated]" : ""}`;
+      if (command.status === "exit") {
+        const ms =
+          command.durationMs !== undefined ? ` (${command.durationMs}ms)` : "";
+        lines.push(`- ${label} → exit ${command.exitCode ?? "?"}${ms}`);
+      } else {
+        const detail = command.detail ? `: ${cleanText(command.detail, 200)}` : "";
+        lines.push(`- ${label} → ${command.status}${detail}`);
+      }
+    }
+    if (evidence.commands.length > commands.length) {
+      lines.push(
+        `- … ${evidence.commands.length - commands.length} more commands (display bounded; the structured record is retained in the run record)`,
+      );
+    }
+    if (evidence.commandRetention?.omitted) {
+      lines.push(
+        `- … ${evidence.commandRetention.omitted} command outcome(s) were NOT retained; coverage is incomplete and the row is NOT evaluated`,
+      );
+    }
+  }
+  if (evidence.skipped.length > 0) {
+    lines.push(
+      `Skipped/blocked checks (${retentionLabel(evidence.skippedRetention, evidence.skipped.length)}):`,
+    );
+    for (const entry of evidence.skipped.slice(0, MAX_REPORT_SKIPPED)) {
+      lines.push(
+        `- ${cleanText(entry.check, 200)} → ${entry.policy ? "policy" : "not run"}: ${cleanText(entry.reason, 200)}`,
+      );
+    }
+    if (evidence.skipped.length > MAX_REPORT_SKIPPED) {
+      lines.push(
+        `- … ${evidence.skipped.length - MAX_REPORT_SKIPPED} more skipped checks (display bounded; the structured record is retained in the run record)`,
+      );
+    }
+    if (evidence.skippedRetention?.omitted) {
+      lines.push(
+        `- … ${evidence.skippedRetention.omitted} skipped-check outcome(s) were NOT retained; coverage is incomplete and the row is NOT evaluated`,
+      );
+    }
+  }
+  const mutations = evidence.mutations.slice(-MAX_REPORT_LISTED_ITEMS);
+  if (mutations.length > 0) {
+    lines.push(
+      `Mutations recorded by the child tools (${retentionLabel(evidence.mutationRetention, evidence.mutations.length)}): ${mutations
+        .map((mutation) => cleanText(mutation.path, 160))
+        .join(" | ")}`,
+    );
+  }
+  for (const note of (evidence.notes ?? []).slice(0, 4)) {
+    const text = cleanText(note, 200);
+    if (text) lines.push(`Note: ${text}`);
+  }
+  return lines;
+}
+
+const SUMMARY_HEADER = "## Child summary";
+const EVIDENCE_HEADER = "## Attempt evidence";
+const TRUNCATED_EVIDENCE_MARKER =
+  "[report bounded: evidence excerpts omitted to stay inside the 12,000-character delivery budget; the counts above and the full attempt evidence (retained in the run record's attempt evidence, persisted under `orchestratorRun`; the status-detail surface is deferred to the status row) are authoritative]";
+
+/**
+ * Keep `text` within `budget`, appending a visible marker when characters were
+ * omitted. The returned string never exceeds the budget.
+ */
+function fitText(
+  text: string,
+  budget: number,
+  marker: (omitted: number) => string,
+): string {
+  if (budget <= 0) return "";
+  if (text.length <= budget) return text;
+  const probe = marker(text.length);
+  if (probe.length >= budget) return `${text.slice(0, Math.max(0, budget - 1))}…`;
+  const keep = Math.max(0, budget - probe.length);
+  const omitted = text.length - keep;
+  return `${text.slice(0, keep)}${marker(omitted)}`;
+}
+
+/**
+ * Assemble the front block (never truncated), the bounded evidence excerpts and
+ * the bounded prose summary inside the delivery budget.
+ */
+function assembleReport(input: {
+  front: string[];
+  evidence: string[];
+  summary: string;
+}): string {
+  const cap = MAX_REPORT_DELIVERY_CHARS;
+  const frontText = input.front.join("\n");
+  const summaryHeader = SUMMARY_HEADER;
+  const evidenceHeader = EVIDENCE_HEADER;
+  const separators = 8;
+  const reserveSummary = 900;
+  let excerpts = [...input.evidence];
+  let excerptText =
+    excerpts.length > 0
+      ? `${evidenceHeader}\n${excerpts.join("\n")}`
+      : "";
+  while (
+    excerpts.length > 0 &&
+    frontText.length + excerptText.length + reserveSummary + separators > cap
+  ) {
+    excerpts = [];
+  }
+  if (excerpts.length === 0 && input.evidence.length > 0) {
+    excerptText = `${evidenceHeader}\n${TRUNCATED_EVIDENCE_MARKER}`;
+    if (
+      frontText.length + excerptText.length + reserveSummary + separators > cap
+    ) {
+      excerptText = TRUNCATED_EVIDENCE_MARKER;
+    }
+  }
+  const used =
+    frontText.length + excerptText.length + summaryHeader.length + separators;
+  const summaryBudget = Math.min(
+    MAX_REPORT_SUMMARY_CHARS,
+    Math.max(0, cap - used),
+  );
+  const rawSummary = input.summary.trim() || "(no final summary)";
+  const summaryText = fitText(
+    rawSummary,
+    summaryBudget,
+    (omitted) =>
+      `\n… [truncated: ${omitted} of ${rawSummary.length} summary characters omitted; the full child summary is retained in the run record]`,
+  );
+  const parts = [frontText];
+  if (excerptText) parts.push(excerptText);
+  parts.push(`${summaryHeader}\n${summaryText}`);
+  return parts.join("\n\n");
+}
+
+/**
+ * Defensive delivery bound for `wakeParentWithReport`. The structured front
+ * block (identity/acceptance/constraints/Todos/counts) is never sliced: over
+ * budget, the evidence excerpts are dropped first and only the prose summary is
+ * shortened, with a visible marker.
+ */
+export function boundReportForDelivery(
+  report: string,
+  cap = MAX_REPORT_DELIVERY_CHARS,
+): string {
+  if (report.length <= cap) return report;
+  const summaryMarker = `\n\n${SUMMARY_HEADER}\n`;
+  const evidenceMarker = `\n\n${EVIDENCE_HEADER}\n`;
+  const summaryAt = report.indexOf(summaryMarker);
+  const evidenceAt = report.indexOf(evidenceMarker);
+  const cutCandidates = [summaryAt, evidenceAt].filter((index) => index >= 0);
+  const frontEnd =
+    cutCandidates.length > 0 ? Math.min(...cutCandidates) : report.length;
+  const front = report.slice(0, frontEnd);
+  const budget = cap - front.length - summaryMarker.length;
+  if (budget <= 0) {
+    // A structured block over the whole budget is a builder defect: keep it
+    // whole and say so rather than cutting identity or acceptance.
+    return report;
+  }
+  const marker =
+    "\n[truncated: report exceeded the 12,000-character delivery budget; the structured identity/acceptance block above is intact, the evidence excerpts were omitted and the full attempt evidence is retained in the run record — retrieve it read-only with `orchestrator_status` and the rowRef/attemptId from the identity block above]";
+  const droppedEvidence = evidenceAt >= 0 && (summaryAt < 0 || evidenceAt < summaryAt);
+  const summary =
+    summaryAt >= 0
+      ? report.slice(summaryAt + summaryMarker.length)
+      : "";
+  const available = Math.max(0, budget - marker.length);
+  if (!droppedEvidence && summary.length <= budget) {
+    return `${front}${summaryMarker}${summary}`;
+  }
+  const body = fitText(summary, available, () => marker);
+  return `${front}${summaryMarker}${body}${marker}`;
 }
 
 /** Build the report that is stored in the run record and wakes the parent. */
 export function buildChildReport(input: ChildReportInput): string {
   const todos = summarizeChildTodos(input.todos);
   const refusals = normalizePolicyRefusals(input.policyRefusals);
-  const summary = String(input.summary ?? "").trim();
-  const lines = [
+  const hardConstraints = normalizeHardConstraints(input.hardConstraints);
+  const checklist = normalizeChecklist(input.checklist);
+  const evaluation = evaluateRowAcceptance({
+    outcome: input.outcome,
+    todos,
+    checklist,
+    ...(input.evidence ? { evidence: input.evidence } : {}),
+    policyRefusals: refusals,
+  });
+  const front = [
     `Status: ${statusLine(input.outcome, todos, input.reason)}`,
+    identityLine(input.identity),
+    acceptanceLine(evaluation),
+    checklistLine(checklist),
+    ...(hardConstraints.length > 0
+      ? [`Hard constraints: ${hardConstraints.join(" | ")}`]
+      : []),
     `Todos: ${todos.completed}/${todos.total} completed · ${todos.cancelled} cancelled · ${todos.open} open`,
     `Cancelled: ${formatItems(todos.cancelledItems)}`,
     `Open: ${formatItems(todos.openItems)}`,
+    evidenceCountsLine(input.evidence),
+    coverageLine(input.evidence),
     ...(refusals.length > 0
       ? [`Policy refusals: ${refusals.join(" | ")}`]
       : []),
-    `Suggested: ${suggestChildAction(input.outcome, todos, refusals)}`,
-    "",
-    "## Child summary",
-    summary
-      ? summary.slice(0, MAX_REPORT_SUMMARY_CHARS)
-      : "(no final summary)",
+    `Suggested: ${suggestChildAction(input.outcome, todos, refusals, evaluation)}`,
   ];
-  return lines.join("\n");
+  return assembleReport({
+    front,
+    evidence: evidenceExcerptLines(input.evidence),
+    summary: String(input.summary ?? ""),
+  });
 }

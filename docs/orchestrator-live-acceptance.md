@@ -1,3 +1,14 @@
+> **Current contract update (2026-11-30) — not a run result.** The parent tool
+> surface is `orchestrator_start|dispatch|continue|status|retry|abort|accept`.
+> A row closes only through `orchestrator_accept`, which needs the current run
+> id, the latest attempt id, that row's **row revision** and host-observed
+> evidence (or a host-recorded user-authorization override). A recorded report
+> retains the child warm (`reported`) for `continueGraceMs` instead of releasing
+> it immediately, and `maxAttemptsPerRow` caps the total started rounds per row.
+> Everything below is either explicitly historical or an **unexecuted** manual
+> checklist: no live verification has been run for this build. See
+> [operations](orchestrator-operations.md).
+
 > **Superseded (2026-11-24).** This document describes the removed frozen /
 > journaled Orchestrator engine and Build execution engine. It is retained as
 > historical evidence, not current behaviour. The separately labelled current
@@ -70,10 +81,10 @@ real terminal; the automated suites use fake ports and are **not** a substitute.
 
 | # | Case | Expected evidence | Status |
 | --- | --- | --- | --- |
-| C1 | External policy blocker | A row whose last step is a commit, with `workflow.commitPolicy: never`. The child marks the step `cancelled` with the policy named; the report shows `Policy refusals: Commit policy is 'never'` and `Suggested: External blocker (policy)`. The parent does **not** retry; it marks the row done and row 2 dispatches immediately. | NOT RUN |
-| C2 | In-scope blocker | A failing check the child leaves red. The report shows an open step and `Suggested: Work remains…`; the parent calls `orchestrator_retry` with amended `instructions`, and the fresh child finishes the row. | NOT RUN |
+| C1 | External policy blocker | A row whose last step is a commit, with `workflow.commitPolicy: never`. The child marks the step `cancelled` with the policy named; the report shows `Policy refusals: Commit policy is 'never'` and `Suggested: External blocker (policy)`. The parent does **not** retry and must not record false success: a policy-blocked row has no satisfying evidence, so it stays unaccepted and the blockage is reported (or a genuine host-recorded user override scoped to the run/row/attempt/revision is used). | NOT RUN |
+| C2 | In-scope blocker | A failing check the child leaves red. The report shows an open step and `Suggested: Work remains…`; the parent calls `orchestrator_continue` with a short bounded repair while the child is warm (or `orchestrator_retry` for a fresh child), and the child finishes the row. Neither route auto-accepts it. | NOT RUN |
 | C3 | Stuck child | A child held `running` (or a dead provider). `orchestrator_abort` releases it, an existing report is intact, and `orchestrator_retry` starts a fresh child. | NOT RUN |
-| C4 | Reload between rows | Settle row 1, `/reload`, then dispatch row 2. The run restores `idle` with the report; dispatch succeeds without an abort. | NOT RUN |
+| C4 | Reload between rows | Settle row 1, `/reload`, then dispatch row 2. The run restores with the recorded report (the retained child is lost; its row history remains); dispatch succeeds without an abort. | NOT RUN |
 
 ## Status update (2026-11-24, step 33 parity)
 

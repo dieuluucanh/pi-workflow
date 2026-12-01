@@ -38,7 +38,9 @@ test("regression (b) reload: a running record restores as interrupted and retry 
   });
   assert.equal(interrupted.phase, "interrupted");
 
-  let dispatched: { rowRef?: string; instructions: string } | undefined;
+  let dispatched:
+    | { rowRef?: string; instructions: string; fresh?: boolean }
+    | undefined;
   const runtime = createParentToolRuntime({
     run: () => interrupted,
     statusText: () => "interrupted",
@@ -53,6 +55,7 @@ test("regression (b) reload: a running record restores as interrupted and retry 
   assert.deepEqual(dispatched, {
     rowRef: "1",
     instructions: "Do the first row.",
+    fresh: true,
   });
 });
 
@@ -96,7 +99,7 @@ test("regression (c) no auto-accept: a child report leaves the row incomplete", 
   assert.equal(
     store.items[0]?.completed,
     false,
-    "a report is not acceptance; only workflow_todo completes a row",
+    "a report is not acceptance; only the orchestrator_accept gate completes a row",
   );
 
   store.setStatus("1", "completed");

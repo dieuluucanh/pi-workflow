@@ -320,7 +320,8 @@ test("the orchestrator segment is view-aware: parent shows the run, child shows 
   const child = {
     ref: "2",
     total: 7,
-    phase: "running",
+    // A closed phase union: the projection never takes an arbitrary string.
+    phase: "running" as const,
     model: "open/muse-spark",
     modelRef: { provider: "open", id: "muse-spark", thinking: "high" },
     stats: {
@@ -460,4 +461,82 @@ test("the orchestrator segment is always exactly one line", () => {
   });
   assert.equal(/[\r\n\t]/.test(segments.orchestrator), false);
   assert.ok(segments.orchestrator.length < 220);
+});
+
+// ── Child-phase projection: reported is warm, unknown fails closed ─────
+
+test("a report-ready child is projected as warm, never as released or running", () => {
+  const segments = buildWorkflowStatusSegments({
+    mode: "orchestrator",
+    done: 0,
+    total: 2,
+    commitMode: "never",
+    orchestration: {
+      phase: "running",
+      child: { ref: "1", total: 2, phase: "reported" },
+      view: "child",
+    },
+  });
+  assert.equal(segments.orchestrator, "child report ready");
+  assert.doesNotMatch(segments.orchestrator, /released|idle|running/i);
+});
+
+test("every owned phase projects, and an unknown phase fails closed", () => {
+  // With the child view selected, an OWNED phase renders the child's own
+  // telemetry; an unowned phase can only leave the run's plain phase hint.
+  const expected: Array<[string, string]> = [
+    ["starting", "child starting"],
+    ["running", "child running"],
+    ["paused", "child paused"],
+    ["settling", "child verifying"],
+    ["reported", "child report ready"],
+    ["idle", "run running · child idle"],
+    ["disposed", "run running · child disposed"],
+  ];
+  for (const [phase, line] of expected) {
+    const segments = buildWorkflowStatusSegments({
+      mode: "orchestrator",
+      done: 0,
+      total: 1,
+      commitMode: "never",
+      orchestration: {
+        phase: "running",
+        child: { ref: "1", total: 1, phase: phase as "running" },
+        view: "child",
+      },
+    });
+    assert.equal(segments.orchestrator, line, phase);
+  }
+
+  // An unknown phase is not live telemetry: it never borrows the child view,
+  // it degrades to the plain hint and owns no controls.
+  const unknown = "exploded" as unknown as "running";
+  const segments = buildWorkflowStatusSegments({
+    mode: "orchestrator",
+    done: 0,
+    total: 1,
+    commitMode: "never",
+    orchestration: {
+      phase: "running",
+      child: { ref: "1", total: 1, phase: unknown },
+      view: "child",
+    },
+  });
+  assert.equal(segments.orchestrator, "run running · child exploded");
+});
+
+test("the shared phase predicates fail closed on an unknown phase", async () => {
+  const {
+    orchestratorChildLive,
+    orchestratorChildOwned,
+    orchestratorChildReported,
+  } = await import("./orchestrator-child-controller.ts");
+  const unknown = "exploded" as unknown as "running";
+  assert.equal(orchestratorChildOwned(unknown), false);
+  assert.equal(orchestratorChildLive(unknown), false);
+  assert.equal(orchestratorChildReported(unknown), false);
+  assert.equal(orchestratorChildOwned(undefined), false);
+  assert.equal(orchestratorChildReported("reported"), true);
+  assert.equal(orchestratorChildOwned("reported"), true);
+  assert.equal(orchestratorChildLive("reported"), false);
 });

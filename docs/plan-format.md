@@ -105,7 +105,9 @@ a review refuses; status, pause and abort remain recovery controls.
 
 The approved plan body wins on any conflict with the appendix. Rows are the
 model's call — one plan step per row supplied to `orchestrator_start` (or
-created directly in Build) — and the Orchestrator and direct Build consume only
+created directly in Build) — and a step that is not independently verifiable
+should be split into several rows before dispatch rather than wrapped in one
+"complete" signal. The Orchestrator and direct Build consume only
 the plan's `## Steps`:
 
 - the appendix is never parsed into rows, notes or requirements;
@@ -129,11 +131,28 @@ is approved and executed like any other plan.
 ## How rows and verification work
 
 - The model supplies one step per TODO row to `orchestrator_start` (or creates
-  the rows directly in Build).
-- A row targets one repository root. Cross-repo work is multiple rows.
-- The model runs the plan's `## Verification` as ordinary bash before the last
-  row is done and states exactly what it ran. The real command and its output
-  are visible; there is no hidden gate.
+  the rows directly in Build). A row is one **independently verifiable
+  deliverable** targeting one repository root — cross-repo or multi-purpose
+  work is several rows, not one row with a single completion signal.
+- **The child owns its row checks.** It runs the commands the row names and
+  reports exactly what it ran and what it printed, including every check it
+  could not run (`NOT RUN` with the reason). A finished child TODO list is not
+  row acceptance and does not close the row.
+- **The parent owns final-plan verification.** It reads the child's actual
+  report and retained evidence, runs the plan's `## Verification` as ordinary
+  bash before the last row is accepted, and states exactly what it ran. The real
+  command and its output are visible; there is no hidden gate, no check DSL and
+  no compiled check list.
+- An Orchestrator row closes through `orchestrator_accept` with the run id, latest
+  attempt id and that row's revision, or else stays open for a bounded
+  `orchestrator_continue` or an explicitly fresh `orchestrator_retry`.
+  `workflow_todo` cannot complete a bound run row. See
+  [operations: acceptance](orchestrator-operations.md#acceptance-revisions-and-completion).
+- A check that needs something external and unavailable — a native/physical
+  GUI, provider authorization, a missing dependency, a full suite this
+  environment cannot run — is recorded as **blocked and escalated**, not
+  retried by writing more source or more tests. A simulated or mock result is
+  not an executed check.
 - Reload never auto-launches work. Current run records can be recovered with
   explicit dispatch/retry; old frozen/journaled runs must restart from the
   approved plan.

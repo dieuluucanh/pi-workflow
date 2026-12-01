@@ -113,7 +113,9 @@ function representativeInputs(): WorkflowContributionInput[] {
       orchestration: {
         phase: "running",
         nextTaskId: "row-2",
-        child: { ref: "child-1", total: 4, phase: "build", todoDone: 1, todoTotal: 3 },
+        // A real phase of the closed `OrchestratorChildPhase` union: the display
+        // projection no longer accepts an arbitrary string here.
+        child: { ref: "child-1", total: 4, phase: "running", todoDone: 1, todoTotal: 3 },
         view: "auto",
       },
     },

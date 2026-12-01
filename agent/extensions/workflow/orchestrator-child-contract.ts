@@ -8,14 +8,48 @@
  *
  * Rules:
  *  - unknown versions fail closed (no half-applied child identity);
+ *  - v2 payloads still parse and are normalized to the canonical v3 shape
+ *    with legacy empty-contract defaults, but only as a READ fallback: trusted
+ *    creation/continuation always writes and applies the persisted row
+ *    contract, so a legacy default never erases a known restriction;
  *  - a child can never opt into orchestration;
+ *  - the row contract (`hardConstraints`, `forbiddenTools`,
+ *    `shellQuarantine`) travels with the child identity and is enforced at the
+ *    execution gate, not just described in prose;
  *  - the contract is readable from either a custom entry (`data`) or a custom
  *    message (JSON text), so a host that writes either shape still works.
  */
 
 /** Custom-entry type written into the child's in-memory session. */
 export const ORCHESTRATOR_CHILD_ENTRY = "workflow-orchestrator-child";
-export const ORCHESTRATOR_CHILD_VERSION = 2 as const;
+export const ORCHESTRATOR_CHILD_VERSION = 3 as const;
+/** Legacy payload version that is still accepted and normalized to v3. */
+export const ORCHESTRATOR_CHILD_LEGACY_VERSION = 2 as const;
+
+/**
+ * The row-scoped execution restrictions the child must honour.
+ *
+ * These are NOT global settings: the persisted per-row contract is the single
+ * source of restrictions and it can only narrow the host's own policies.
+ */
+export interface OrchestratorChildContract {
+  hardConstraints: readonly string[];
+  forbiddenTools: readonly string[];
+  shellQuarantine: boolean;
+}
+
+/** `workflow_todo` is the one tool a row contract may never remove. */
+export const ORCHESTRATOR_CHILD_MANDATORY_TOOL = "workflow_todo";
+
+/** Tools that execute shell commands; a no-shell row forbids all of them. */
+export const ORCHESTRATOR_CHILD_SHELL_TOOLS = ["bash", "powershell"] as const;
+
+/** Orchestration that delegates shell access to an unrestricted subagent. */
+export const ORCHESTRATOR_CHILD_SUBAGENT_TOOL = "explore";
+
+export function emptyOrchestratorChildContract(): OrchestratorChildContract {
+  return { hardConstraints: [], forbiddenTools: [], shellQuarantine: false };
+}
 
 /** One run row as the child receives it; the parent's instruction is separate. */
 export interface ChildRow {
@@ -23,10 +57,16 @@ export interface ChildRow {
   text: string;
   instruction?: string;
   workspace?: { id: string; root: string };
+  /** Structured row-contract restrictions, rendered before any prose. */
+  hardConstraints?: readonly string[];
 }
 
 export interface OrchestratorChildContext {
   version: typeof ORCHESTRATOR_CHILD_VERSION;
+  /** Structured row-contract restrictions, effective from row 5 onward. */
+  hardConstraints: readonly string[];
+  forbiddenTools: readonly string[];
+  shellQuarantine: boolean;
   runId: string;
   taskId: string;
   attemptId: string;
@@ -70,17 +110,219 @@ function messageContentText(message: unknown): string | undefined {
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
+export type OrchestratorChildContractResult =
+  | { ok: true; contract: OrchestratorChildContract }
+  | { ok: false; reason: string };
+
+function cleanStringList(
+  raw: unknown,
+  label: string,
+  lowercase: boolean,
+): { ok: true; values: string[] } | { ok: false; reason: string } {
+  if (!Array.isArray(raw)) return { ok: false, reason: `${label} must be an array of strings` };
+  const values: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") {
+      return { ok: false, reason: `${label} must be an array of strings` };
+    }
+    const clean = entry.trim();
+    if (!clean) continue;
+    const value = lowercase ? clean.toLowerCase() : clean;
+    if (!values.includes(value)) values.push(value);
+  }
+  return { ok: true, values };
+}
+
+/**
+ * Read the three contract fields strictly: every field must be present and
+ * well-typed. Used for a v3 bootstrap payload, where an omitted field would
+ * silently widen the child's permissions.
+ */
+export function parseOrchestratorChildContract(
+  raw: unknown,
+): OrchestratorChildContractResult {
+  if (!isRecord(raw)) return { ok: false, reason: "row contract must be an object" };
+  const hardConstraints = cleanStringList(raw.hardConstraints, "hardConstraints", false);
+  if (!hardConstraints.ok) return hardConstraints;
+  const forbiddenTools = cleanStringList(raw.forbiddenTools, "forbiddenTools", true);
+  if (!forbiddenTools.ok) return forbiddenTools;
+  if (typeof raw.shellQuarantine !== "boolean") {
+    return { ok: false, reason: "shellQuarantine must be a boolean" };
+  }
+  return {
+    ok: true,
+    contract: {
+      hardConstraints: hardConstraints.values,
+      forbiddenTools: forbiddenTools.values,
+      shellQuarantine: raw.shellQuarantine,
+    },
+  };
+}
+
+/**
+ * Normalize a model-supplied row contract. Absent fields are the empty
+ * defaults; a supplied field is still validated, never silently widened. This
+ * is what the `orchestrator_start` row schema and the persisted row use.
+ */
+export function normalizeOrchestratorChildContract(
+  raw: unknown,
+): OrchestratorChildContractResult {
+  if (raw === undefined || raw === null) {
+    return { ok: true, contract: emptyOrchestratorChildContract() };
+  }
+  if (!isRecord(raw)) return { ok: false, reason: "row contract must be an object" };
+  return parseOrchestratorChildContract({
+    hardConstraints: raw.hardConstraints ?? [],
+    forbiddenTools: raw.forbiddenTools ?? [],
+    shellQuarantine: raw.shellQuarantine ?? false,
+  });
+}
+
+/** True when the row may not execute shell commands at all. */
+export function isNoShellContract(contract: OrchestratorChildContract): boolean {
+  if (contract.shellQuarantine === true) return true;
+  return contract.forbiddenTools.some(
+    (tool) => tool === "bash" || tool === "powershell",
+  );
+}
+
+/** The forbidden list AFTER no-shell normalization (bash stays the anchor). */
+export function effectiveForbiddenTools(
+  contract: OrchestratorChildContract,
+): string[] {
+  const forbidden = [...contract.forbiddenTools];
+  if (isNoShellContract(contract)) {
+    for (const tool of ORCHESTRATOR_CHILD_SHELL_TOOLS) {
+      if (!forbidden.includes(tool)) forbidden.push(tool);
+    }
+  }
+  return forbidden;
+}
+
+/**
+ * Canonical no-shell contract. Used when dispatch preparation maps an explicit
+ * prose rule into the structured row field; it only ever narrows.
+ */
+export function applyNoShellContract(
+  contract: OrchestratorChildContract,
+): OrchestratorChildContract {
+  const forbidden = [...contract.forbiddenTools];
+  for (const tool of ORCHESTRATOR_CHILD_SHELL_TOOLS) {
+    if (!forbidden.includes(tool)) forbidden.push(tool);
+  }
+  return {
+    hardConstraints: [...contract.hardConstraints],
+    forbiddenTools: forbidden,
+    shellQuarantine: true,
+  };
+}
+
+/**
+ * A stable identity for the EFFECTIVE toolset restrictions. A row-contract
+ * amendment that changes it must invalidate a warm/reused child instead of
+ * silently keeping the stronger permission set.
+ */
+export function childContractKey(contract: OrchestratorChildContract): string {
+  const forbidden = [...new Set(effectiveForbiddenTools(contract))].sort();
+  const constraints = [...new Set(contract.hardConstraints.map((value) => value.trim()))]
+    .filter(Boolean)
+    .sort();
+  return JSON.stringify({
+    hardConstraints: constraints,
+    forbiddenTools: forbidden,
+    noShell: isNoShellContract(contract),
+  });
+}
+
+/** The child's contract, read from a validated context. */
+export function childContractFromContext(
+  context: OrchestratorChildContext,
+): OrchestratorChildContract {
+  return {
+    hardConstraints: context.hardConstraints,
+    forbiddenTools: context.forbiddenTools,
+    shellQuarantine: context.shellQuarantine,
+  };
+}
+
+/**
+ * Explicit prose forms that mean "this row may not execute shell". The list is
+ * deliberately narrow: dispatch preparation only maps an unambiguously stated
+ * rule into `shellQuarantine`, and never guesses permissions from other prose.
+ */
+const NO_SHELL_PATTERNS: readonly RegExp[] = [
+  /\bno shell\b/i,
+  /\bshell (?:is )?(?:forbidden|blocked|quarantined|not allowed|unavailable)\b/i,
+  /\bwithout (?:a |any )?shell\b/i,
+  /\bdo not (?:use|run|invoke|execute) (?:a |any )?(?:shell|bash|commands?)\b/i,
+  /\bnever (?:use|run|invoke|execute) (?:a |any )?(?:shell|bash|commands?)\b/i,
+  /\b(?:bash|shell) (?:is )?(?:forbidden|blocked|not allowed)\b/i,
+  /\bno (?:bash|commands?|terminal)\b/i,
+];
+
+/** True only for an explicit "no shell" style rule in the parent's prose. */
+export function detectNoShellInstruction(text: string | undefined): boolean {
+  const value = text?.trim();
+  if (!value) return false;
+  return NO_SHELL_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+/**
+ * Execution-gate refusal for one tool call made by this child.
+ *
+ * Defence in depth: this runs on every call even if the tool was subsequently
+ * reactivated, so a contract restriction cannot be escaped by tool activation
+ * or by delegating to `explore`. It only ever denies; the host's own policies
+ * still apply on top.
+ */
+export function orchestratorChildToolRefusal(
+  context: OrchestratorChildContext,
+  toolName: string,
+): string | undefined {
+  const name = toolName.trim().toLowerCase();
+  if (!name) return undefined;
+  if (name === "questionnaire" || name.startsWith("orchestrator_")) {
+    return `Permission policy: \`${toolName}\` is not available to an Orchestrator Build child; the child may not orchestrate or arm the parent's questionnaire.`;
+  }
+  const contract = childContractFromContext(context);
+  const forbidden = effectiveForbiddenTools(contract);
+  if (forbidden.includes(name)) {
+    return `Permission policy: \`${toolName}\` is forbidden by this row's contract (forbiddenTools: ${forbidden.join(
+      ", ",
+    )}). Do not retry it; report the refusal instead.`;
+  }
+  const noShell = isNoShellContract(contract);
+  if (noShell && name === ORCHESTRATOR_CHILD_SUBAGENT_TOOL) {
+    return `Permission policy: \`${toolName}\` is unavailable for a no-shell row (shellQuarantine); it could launch an unrestricted subagent that uses shell. Do the work with the row's own tools and report honestly.`;
+  }
+  return undefined;
+}
+
 /** Validate one bootstrap payload. Extra fields are ignored. */
 export function parseOrchestratorChildContext(
   raw: unknown,
 ): OrchestratorChildReadResult {
   if (!isRecord(raw)) return { ok: false, reason: "bootstrap must be an object" };
-  if (raw.version !== ORCHESTRATOR_CHILD_VERSION) {
+  const version = raw.version;
+  if (version !== ORCHESTRATOR_CHILD_VERSION && version !== ORCHESTRATOR_CHILD_LEGACY_VERSION) {
     return {
       ok: false,
-      reason: `unsupported orchestrator-child version ${String(raw.version)}`,
+      reason: `unsupported orchestrator-child version ${String(version)}`,
     };
   }
+  // v2 predates the row contract. Normalize it to the canonical v3 in-memory
+  // shape with empty-legacy defaults; a trusted creation/continuation still
+  // applies the persisted row contract, so this default never widens a known
+  // restriction for a fresh child.
+  const contract =
+    version === ORCHESTRATOR_CHILD_LEGACY_VERSION
+      ? { ok: true as const, contract: emptyOrchestratorChildContract() }
+      : parseOrchestratorChildContract({
+          hardConstraints: raw.hardConstraints,
+          forbiddenTools: raw.forbiddenTools,
+          shellQuarantine: raw.shellQuarantine,
+        });
+  if (!contract.ok) return { ok: false, reason: contract.reason };
   const stringField = (name: string, max = 200): string | undefined => {
     const value = raw[name];
     if (typeof value !== "string") return undefined;
@@ -126,6 +368,9 @@ export function parseOrchestratorChildContext(
     source: "entry",
     context: {
       version: ORCHESTRATOR_CHILD_VERSION,
+      hardConstraints: contract.contract.hardConstraints,
+      forbiddenTools: contract.contract.forbiddenTools,
+      shellQuarantine: contract.contract.shellQuarantine,
       runId,
       taskId,
       attemptId,
@@ -212,6 +457,13 @@ export function hasLegacyManagedHistory(
 export function buildOrchestratorChildSystemPrompt(
   context: OrchestratorChildContext,
 ): string {
+  const noShell = isNoShellContract(childContractFromContext(context));
+  const forbidden = effectiveForbiddenTools(childContractFromContext(context)).filter(
+    (tool) => tool !== ORCHESTRATOR_CHILD_MANDATORY_TOOL,
+  );
+  const toolRule = noShell
+    ? "- This row is shell-quarantined: `bash`, `powershell` and `explore` are unavailable. Use read/edit/write/grep/find/ls; a shell or explore call is refused and recorded as a policy refusal."
+    : "- Use read/edit/write/bash/grep/find/ls normally. The normal write, folder, read, commit and shell policies apply.";
   return [
     "[ORCHESTRATOR BUILD CHILD]",
     `You are the Build child for row ${context.ref}/${context.total} of run ${context.runId} (${context.taskId}).`,
@@ -226,7 +478,14 @@ export function buildOrchestratorChildSystemPrompt(
     "- Do not ask the user to switch modes or to use /build. You already have full Build tools and policies.",
     "- Do not ask the user questions; if a decision is genuinely ambiguous, choose the safest reasonable assumption and state it in your final summary.",
     "- If a policy forbids a step (for example a commit under `workflow.commitPolicy: never`, or a folder/read/write denial), do not retry it and never mark it completed. Record it as `cancelled` with the policy named in the item text, leave the work uncommitted, and list it under `## Not done` in your final summary.",
-    "- Use read/edit/write/bash/grep/find/ls normally. The normal write, folder, read, commit and shell policies apply.",
+    toolRule,
+    ...(forbidden.length > 0
+      ? [
+          `- This row's contract forbids: ${forbidden
+            .map((tool) => `\`${tool}\``)
+            .join(", ")}. The restriction is enforced at the execution gate; report a refusal instead of retrying it.`,
+        ]
+      : []),
     "- When the row is done, stop with a short summary of what changed, the files touched and exactly what you ran to verify it. The parent trusts your report; do not claim acceptance.",
   ].join("\n");
 }
@@ -238,64 +497,226 @@ export interface OrchestratorChildKickoffInput {
   repair?: string;
 }
 
-const MAX_KICKOFF_CHARS = 12_000;
+/**
+ * The single authoritative delivered-prompt budget. Every fresh, continue and
+ * operator admission measures the assembled kickoff against this value; there
+ * is no earlier instruction-only cap that can disagree with it.
+ */
+export const MAX_KICKOFF_CHARS = 12_000 as const;
+/** A repair is complete or refused; it is never silently sliced. */
+export const MAX_REPAIR_CHARS = 4_000 as const;
 
-function bound(text: string, max = MAX_KICKOFF_CHARS): string {
-  return text.length <= max ? text : `${text.slice(0, max)}\n… (truncated)`;
+export type OrchestratorKickoffSectionName =
+  | "hardConstraints"
+  | "identity"
+  | "row"
+  | "instruction"
+  | "workspace"
+  | "protocol"
+  | "repair";
+
+export interface OrchestratorKickoffSection {
+  name: OrchestratorKickoffSectionName;
+  /**
+   * Characters this section contributes to the assembled text, including the
+   * newline delimiter between sections. The sizes therefore sum to `actual`.
+   */
+  chars: number;
+}
+
+export type OrchestratorKickoffOverflowReason = "kickoff" | "repair";
+
+/** A deterministic refusal from kickoff assembly; never a truncated prompt. */
+export class OrchestratorKickoffOverflowError extends Error {
+  readonly code = "instruction_too_long" as const;
+  readonly reason: OrchestratorKickoffOverflowReason;
+  /** Assembled size with the complete repair text (never a sliced copy). */
+  readonly actual: number;
+  readonly allowed: number;
+  readonly sections: readonly OrchestratorKickoffSection[];
+  readonly repairActual?: number;
+  readonly repairAllowed?: number;
+
+  constructor(input: {
+    reason: OrchestratorKickoffOverflowReason;
+    actual: number;
+    allowed: number;
+    sections: readonly OrchestratorKickoffSection[];
+    repairActual?: number;
+    repairAllowed?: number;
+    message: string;
+  }) {
+    super(input.message);
+    this.name = "OrchestratorKickoffOverflowError";
+    this.reason = input.reason;
+    this.actual = input.actual;
+    this.allowed = input.allowed;
+    this.sections = input.sections;
+    this.repairActual = input.repairActual;
+    this.repairAllowed = input.repairAllowed;
+  }
+}
+
+export function isOrchestratorKickoffOverflow(
+  error: unknown,
+): error is OrchestratorKickoffOverflowError {
+  return error instanceof OrchestratorKickoffOverflowError;
+}
+
+interface KickoffPart {
+  name: OrchestratorKickoffSectionName;
+  text: string;
+}
+
+function clean(value: string | undefined): string {
+  return value?.trim() ?? "";
+}
+
+/**
+ * Assemble named parts so the reported section sizes include every delimiter.
+ * `parts.join("\n")` is the exact delivered text, and each section owns the
+ * newline that separates it from the next one.
+ */
+function assembleKickoff(parts: readonly KickoffPart[]): {
+  text: string;
+  sections: OrchestratorKickoffSection[];
+} {
+  const sections = parts.map((part, index) => ({
+    name: part.name,
+    chars: part.text.length + (index < parts.length - 1 ? 1 : 0),
+  }));
+  return {
+    text: parts.map((part) => part.text).join("\n"),
+    sections,
+  };
+}
+
+function sectionSizes(sections: readonly OrchestratorKickoffSection[]): string {
+  return sections.map((section) => `${section.name} ${section.chars}`).join(", ");
 }
 
 /**
  * The durable first user prompt. It carries the row and nothing from the parent
  * conversation, so the child cannot drift into orchestrating the run.
+ *
+ * This is the only prompt-size refusing gate. The full assembled text (including
+ * framing/delimiters) is measured after rendering; an overflow or an oversized
+ * repair throws a typed error instead of cutting the parent's words.
  */
 export function buildOrchestratorChildKickoff(
   input: OrchestratorChildKickoffInput,
 ): string {
   const { context, row } = input;
-  const workspace = context.workspace
-    ? [
-        "## Workspace",
-        `Root: ${context.workspace.root} (id ${context.workspace.id})`,
-        "Other roots belong to other rows; do not edit them.",
-        "",
-      ].join("\n")
-    : "";
-  const instruction = row.instruction?.trim()
-    ? ["## Parent instructions", row.instruction.trim(), ""].join("\n")
-    : "";
-  const repair = input.repair?.trim()
-    ? [
-        "",
-        "## Repair round",
-        "The previous attempt did not resolve the reported blocker:",
-        input.repair.trim().slice(0, 4_000),
-        "",
-        "Address the concrete problem, then finish with a short summary. Do not start over unless the problem requires it.",
-      ].join("\n")
-    : "";
-  return bound(
-    [
+  const parts: KickoffPart[] = [];
+  const hardConstraints = (row.hardConstraints ?? [])
+    .map((constraint) => clean(constraint))
+    .filter(Boolean);
+  if (hardConstraints.length > 0) {
+    parts.push({
+      name: "hardConstraints",
+      text: [
+        "## Hard constraints",
+        ...hardConstraints.map((constraint) => `- ${constraint}`),
+      ].join("\n"),
+    });
+  }
+  parts.push({
+    name: "identity",
+    text: [
       `# Orchestrator Build child — row ${context.ref}/${context.total}`,
       "",
       `Run: ${context.runId}`,
       `Task: ${context.taskId}`,
       `Attempt: ${context.attemptId}`,
-      "",
-      "## Your row",
-      row.text,
-      "",
-      instruction,
-      workspace,
-      "## Protocol",
-      "1. Create your task-local TODO list now with `workflow_todo` — one item per real sub-step. Mutations are refused until it exists.",
-      "2. Work the list in order. Mark a step completed immediately; keep one in progress.",
-      "3. Run the verification the row or the plan names, then say exactly what you ran and what it printed.",
-      "4. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
-      "",
-      "When a policy forbids a step, do not retry it and never mark it completed: mark it `cancelled` with the policy named in the item text, leave the work uncommitted, and list it under `## Not done` in your final summary.",
-      "",
-      "Do not orchestrate, do not edit the parent run, and do not ask the user to switch modes. The parent trusts your report instead of re-verifying it.",
-      repair,
     ].join("\n"),
+  });
+  parts.push({
+    name: "row",
+    text: ["## Your row", row.text].join("\n"),
+  });
+  const instruction = clean(row.instruction);
+  if (instruction) {
+    parts.push({
+      name: "instruction",
+      text: ["## Parent instructions", instruction].join("\n"),
+    });
+  }
+  if (context.workspace) {
+    parts.push({
+      name: "workspace",
+      text: [
+        "## Workspace",
+        `Root: ${context.workspace.root} (id ${context.workspace.id})`,
+        "Other roots belong to other rows; do not edit them.",
+      ].join("\n"),
+    });
+  }
+  const noShell = isNoShellContract(childContractFromContext(context));
+  const forbidden = effectiveForbiddenTools(childContractFromContext(context)).filter(
+    (tool) => tool !== ORCHESTRATOR_CHILD_MANDATORY_TOOL,
   );
+  const protocolLines = [
+    "## Protocol",
+    "1. Create your task-local TODO list now with `workflow_todo` — one item per real sub-step. Mutations are refused until it exists.",
+    "2. Work the list in order. Mark a step completed immediately; keep one in progress.",
+    "3. Run the verification the row or the plan names, then say exactly what you ran and what it printed.",
+    "4. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
+  ];
+  if (noShell) {
+    protocolLines.push(
+      "",
+      "This row is shell-quarantined: `bash`, `powershell` and `explore` are unavailable and any such call is refused at the execution gate. Do the work with read/edit/write/grep/find/ls and report the limitation honestly.",
+    );
+  }
+  if (forbidden.length > 0) {
+    protocolLines.push(
+      "",
+      `This row's contract forbids: ${forbidden
+        .map((tool) => `\`${tool}\``)
+        .join(", ")}. A refused call is a policy refusal; report it instead of retrying.`,
+    );
+  }
+  protocolLines.push(
+    "",
+    "When a policy forbids a step, do not retry it and never mark it completed: mark it `cancelled` with the policy named in the item text, leave the work uncommitted, and list it under `## Not done` in your final summary.",
+    "",
+    "Do not orchestrate, do not edit the parent run, and do not ask the user to switch modes. The parent trusts your report instead of re-verifying it.",
+  );
+  parts.push({ name: "protocol", text: protocolLines.join("\n") });
+  const repair = clean(input.repair);
+  if (repair) {
+    parts.push({
+      name: "repair",
+      text: [
+        "## Repair round",
+        "The previous attempt did not resolve the reported blocker:",
+        repair,
+        "",
+        "Address the concrete problem, then finish with a short summary. Do not start over unless the problem requires it.",
+      ].join("\n"),
+    });
+  }
+
+  const { text, sections } = assembleKickoff(parts);
+  if (repair.length > MAX_REPAIR_CHARS) {
+    throw new OrchestratorKickoffOverflowError({
+      reason: "repair",
+      actual: text.length,
+      allowed: MAX_KICKOFF_CHARS,
+      sections,
+      repairActual: repair.length,
+      repairAllowed: MAX_REPAIR_CHARS,
+      message: `Repair text is ${repair.length} characters; maximum is ${MAX_REPAIR_CHARS}. Section sizes: ${sectionSizes(sections)}. Shorten the repair or split future work; nothing was dispatched.`,
+    });
+  }
+  if (text.length > MAX_KICKOFF_CHARS) {
+    throw new OrchestratorKickoffOverflowError({
+      reason: "kickoff",
+      actual: text.length,
+      allowed: MAX_KICKOFF_CHARS,
+      sections,
+      message: `Assembled kickoff is ${text.length} characters; maximum is ${MAX_KICKOFF_CHARS}. Section sizes: ${sectionSizes(sections)}. Shorten instructions/repair or split future work; nothing was dispatched.`,
+    });
+  }
+  return text;
 }

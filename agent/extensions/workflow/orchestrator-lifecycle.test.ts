@@ -2,9 +2,10 @@
  * End-to-end Orchestrator parent/child lifecycle.
  *
  * This is the regression test the 2026-11-24 session needed: dispatch must be a
- * short admission, a settle must record a readable report AND release the
- * child, the report must be steered (not left queued behind a polling parent),
- * and the next row must dispatch with no manual abort.
+ * short admission, a settle must record a readable report and RETAIN the child
+ * warmly (`reported`), the report must be steered (not left queued behind a
+ * polling parent), and the next row can only dispatch after the report-ready
+ * child is released (continue/retry/accept/abort).
  *
  * Everything runs against the real extension factory with a fake in-process
  * child (no provider, no terminal). The child session is the same fake the
@@ -52,7 +53,7 @@ async function boot(options: FakeOrchestratorChildOptions = {}): Promise<Boot> {
     plannotatorRecoveryTimeoutMs: 20,
     isTerminalHost: () => true,
   });
-  const made = makeFakeCtx({ cwd, hasUI: false, branch: [] });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [] });
   await pi.emit("session_start", { reason: "startup" }, made.ctx);
   await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
   return {
@@ -124,6 +125,8 @@ function lastRun(b: Boot): {
     instruction?: string;
     lastReport?: string;
     lastReportAt?: number;
+    revision: number;
+    attempts: Array<{ attemptId: string }>;
   }>;
 } {
   const entry = [...b.pi.entries]
@@ -164,7 +167,49 @@ async function startTwoRows(b: Boot): Promise<void> {
   assert.match(started.text, /created with 2 row/);
 }
 
-test("dispatch is a short admission; settle reports, releases and unblocks row 2", async () => {
+/**
+ * Close a row through the REAL acceptance gate.
+ *
+ * A bound run row never completes through `workflow_todo`, so a run reaches
+ * `completed` only by accepting every row. These hermetic plain-root tests have
+ * no machine-checkable evidence, so the fake host user decision
+ * (`ctx.ui.confirm`) is the authorized-override seam; that is host coverage of
+ * the acceptance path, never live-human proof.
+ */
+async function acceptReportedRow(b: Boot, ref: string): Promise<void> {
+  const run = lastRun(b);
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  assert.ok(row, `row ${ref} exists in the bound run`);
+  const latest = row.attempts[row.attempts.length - 1];
+  assert.ok(latest, `row ${ref} has a recorded attempt to accept`);
+  const accepted = await callTool(b, "orchestrator_accept", {
+    rowRef: ref,
+    expectedRunId: run.runId,
+    expectedAttemptId: latest.attemptId,
+    expectedRevision: row.revision,
+    evidenceSummary: "read the recorded report and its retained evidence",
+    overrideReason: "the test host user reviewed the manual evidence",
+  });
+  assert.match(accepted.text, /accept/i);
+}
+
+/** Dispatch, settle and ACCEPT every row so the run completes on its own. */
+async function completeRunByAcceptance(b: Boot): Promise<void> {
+  for (const row of lastRun(b).rows) {
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: row.ref,
+      instructions: `Do row ${row.ref}.`,
+    });
+    const child = b.fake.created[b.fake.created.length - 1];
+    assert.ok(child, "a fake child exists for the dispatched row");
+    child.settle(`row ${row.ref} reported`);
+    await settleTicks();
+    await acceptReportedRow(b, row.ref);
+  }
+  assert.equal(lastRun(b).phase, "completed");
+}
+
+test("dispatch is a short admission; settle reports, retains warm, then releases for the next row", async () => {
   await withBoot(
     {
       holdPrompt: true,
@@ -197,14 +242,34 @@ test("dispatch is a short admission; settle reports, releases and unblocks row 2
       await settleTicks();
 
       run = lastRun(b);
-      assert.equal(run.phase, "idle", "the settle released the run phase");
+      assert.equal(
+        run.phase,
+        "idle",
+        "the run record is idle; the CHILD stays owned as reported/warm",
+      );
       assert.match(run.rows[0]?.lastReport ?? "", /^Status: settled/m);
       assert.match(run.rows[0]?.lastReport ?? "", /## Child summary\nThe row is done/);
       assert.equal(
         b.fake.created[0]?.disposeCalls,
-        1,
-        "the settled child session was disposed",
+        0,
+        "a recorded report retains the child instead of disposing it",
       );
+      const status = await callTool(b, "orchestrator_status", {});
+      assert.match(status.text, /report ready \(warm, retained\)/);
+      assert.match(status.text, /orchestrator_continue/);
+
+      // Dispatching another row while the report-ready child is retained is
+      // refused; the parent must release it first (accept/retry/abort).
+      const blocked = await callTool(b, "orchestrator_dispatch", {
+        rowRef: "2",
+        instructions: "Do row two.",
+      });
+      assert.match(blocked.text, /retained warm/);
+      const released = await callTool(b, "orchestrator_abort", {
+        reason: "report reviewed",
+      });
+      assert.match(released.text, /Released the report-ready Build child/);
+      assert.equal(b.fake.created[0]?.disposeCalls, 1);
 
       const report = b.pi.sent.find(
         (item) =>
@@ -244,7 +309,11 @@ test("a child that settles inside prompt() cannot lose its report to the dispatc
       await settleTicks();
 
       const run = lastRun(b);
-      assert.equal(run.phase, "idle");
+      assert.equal(
+        run.phase,
+        "idle",
+        "the run record is idle while the reported child is still owned",
+      );
       assert.match(run.rows[0]?.lastReport ?? "", /synchronous settle/);
       assert.match(
         dispatched.text,
@@ -294,7 +363,7 @@ test("a cancelled run row is terminal and completion is refused while the child 
   });
 });
 
-test("aborting a settled child preserves the report and reports nothing to abort", async () => {
+test("aborting a reported child releases it and preserves the report", async () => {
   await withBoot({ holdPrompt: true, summary: "the real report" }, async (b) => {
     await startTwoRows(b);
     await callTool(b, "orchestrator_dispatch", {
@@ -310,12 +379,12 @@ test("aborting a settled child preserves the report and reports nothing to abort
     const aborted = await callTool(b, "orchestrator_abort", {
       reason: "already finished",
     });
-    assert.match(aborted.text, /No live Build child/);
-    assert.equal(aborted.details.aborted, false);
+    assert.match(aborted.text, /Released the report-ready Build child/);
+    assert.equal(aborted.details.released, true);
 
     const after = lastRun(b);
-    assert.equal(after.phase, "idle");
-    assert.equal(after.rows[0]?.lastReport, before, "the settle report survives");
+    assert.equal(after.phase, "idle", "the run record stays idle");
+    assert.equal(after.rows[0]?.lastReport, before, "the recorded report survives");
   });
 });
 
@@ -336,7 +405,18 @@ test("retry with amended instructions loops back to the same row and starts a fr
       await settleTicks();
 
       const report = lastRun(b).rows[0]?.lastReport ?? "";
-      assert.match(report, /^Suggested: Work remains in this row\./m);
+      // The post-fix report contract never claims Complete for a row whose
+      // acceptance was not evaluated; the open child step is named as in-scope
+      // work to retry with an amended instruction.
+      assert.match(
+        report,
+        /^Suggested: Child slice finished; row acceptance NOT evaluated/m,
+      );
+      assert.match(
+        report,
+        /Unfinished in-scope work remains: retry the row with an amended instruction/,
+      );
+      assert.doesNotMatch(report, /^Suggested: Complete/m);
 
       const retried = await callTool(b, "orchestrator_retry", {
         rowRef: "1",
@@ -392,7 +472,14 @@ test("a policy refusal with no open work is classified as an external blocker", 
       assert.match(report, /^Status: settled$/m);
       assert.match(report, /^Cancelled: 2\. Commit/m);
       assert.match(report, /^Policy refusals: Commit policy is 'never'/m);
-      assert.match(report, /^Suggested: External blocker \(policy\)/m);
+      // With no row acceptance checklist the row is NOT evaluated, so the
+      // suggestion is the slice-finished notice, never Complete and never the
+      // evaluated-row External blocker branch.
+      assert.match(
+        report,
+        /^Suggested: Child slice finished; row acceptance NOT evaluated/m,
+      );
+      assert.doesNotMatch(report, /^Suggested: Complete/m);
       assert.doesNotMatch(report, /Work remains/);
     },
   );
@@ -415,9 +502,9 @@ test("status is self-sufficient after a settle: settled child, counters and next
       await settleTicks();
 
       const status = await callTool(b, "orchestrator_status", {});
-      assert.match(status.text, /Child: settled · row 1\/2/);
+      assert.match(status.text, /Child: report ready \(warm, retained\) · row 1\/2/);
       assert.match(status.text, /todos 1\/1 · 0 cancelled · 0 open/);
-      assert.match(status.text, /Next: Read row 1's report/);
+      assert.match(status.text, /report is recorded and its Build child is retained warm/);
       assert.match(status.text, /report: Status: settled/);
     },
   );
@@ -431,44 +518,69 @@ test("status is self-sufficient after a settle: settled child, counters and next
  * rule — a live child, a failure and an abort all keep the run open/not
  * completed.
  */
-test("a run auto-completes when every row is settled and no child is live", async () => {
-  await withBoot({ holdPrompt: true }, async (b) => {
-    await startTwoRows(b);
+test("a run auto-completes when every row is accepted and no child is live", async () => {
+  await withBoot(
+    {
+      holdPrompt: true,
+      todos: [{ text: "Write the change", status: "completed" }],
+      summary: "row reported",
+    },
+    async (b) => {
+      await startTwoRows(b);
 
-    const done = await callTool(b, "workflow_todo", {
-      action: "done",
-      step: 1,
-    });
-    assert.doesNotMatch(done.text, /still being executed/);
-    assert.equal(
-      lastRun(b).phase,
-      "idle",
-      "one pending row keeps the run open",
-    );
+      // A bound run row never completes through workflow_todo, so the run can
+      // only auto-complete after a REAL acceptance. Accept row 1 first: the
+      // still-pending row 2 must keep the run open.
+      await callTool(b, "orchestrator_dispatch", {
+        rowRef: "1",
+        instructions: "Do row one.",
+      });
+      b.fake.created[0]?.settle("row one reported");
+      await settleTicks();
+      const refusedDone = await callTool(b, "workflow_todo", {
+        action: "done",
+        step: 1,
+      });
+      assert.match(
+        refusedDone.text,
+        /orchestrator_accept/,
+        "workflow_todo cannot complete a bound run row",
+      );
+      assert.doesNotMatch(refusedDone.text, /1\. Row one done/);
+      await acceptReportedRow(b, "1");
+      assert.equal(
+        lastRun(b).phase,
+        "idle",
+        "one pending row keeps the run open",
+      );
 
-    const cancelled = await callTool(b, "workflow_todo", {
-      action: "cancel",
-      step: 2,
-    });
-    assert.match(cancelled.text, /cancel/);
-    assert.equal(
-      lastRun(b).phase,
-      "completed",
-      "the last settled row completes the run without a child",
-    );
-    assert.equal(
-      lastRun(b).rows.length,
-      2,
-      "completion keeps the run record's rows",
-    );
+      // The last accepted row completes the run with no owned child left.
+      await callTool(b, "orchestrator_dispatch", {
+        rowRef: "2",
+        instructions: "Do row two.",
+      });
+      b.fake.created[1]?.settle("row two reported");
+      await settleTicks();
+      await acceptReportedRow(b, "2");
+      assert.equal(
+        lastRun(b).phase,
+        "completed",
+        "the last accepted row completes the run without a child",
+      );
+      assert.equal(
+        lastRun(b).rows.length,
+        2,
+        "completion keeps the run record's rows",
+      );
 
-    // Status must describe the sealed run, not advertise another dispatch.
-    const status = await callTool(b, "orchestrator_status", {});
-    assert.match(status.text, /No further dispatch for this completed run/);
-    assert.match(status.text, /orchestrator_start/);
-    assert.match(status.text, /replaces this run/);
-    assert.doesNotMatch(status.text, /Next: Dispatch row/);
-  });
+      // Status must describe the sealed run, not advertise another dispatch.
+      const status = await callTool(b, "orchestrator_status", {});
+      assert.match(status.text, /No further dispatch for this completed run/);
+      assert.match(status.text, /orchestrator_start/);
+      assert.match(status.text, /replaces this run/);
+      assert.doesNotMatch(status.text, /Next: Dispatch row/);
+    },
+  );
 });
 
 /**
@@ -492,13 +604,29 @@ test("auto-completion keeps the settled report on the completed run", async () =
       b.fake.created[0]?.settle("Row one landed.");
       await settleTicks();
 
-      assert.equal(lastRun(b).phase, "idle", "a pending row keeps the run open");
+      assert.equal(
+        lastRun(b).phase,
+        "idle",
+        "the run record is idle while the retained child still blocks completion",
+      );
       const report = lastRun(b).rows[0]?.lastReport ?? "";
       assert.match(report, /## Child summary\nRow one landed\./);
 
-      await callTool(b, "workflow_todo", { action: "done", step: 1 });
+      // Completion is refused while the child is retained, and workflow_todo
+      // can never complete the bounded row: acceptance releases the child and
+      // commits the owned TODO completion.
+      const blockedDone = await callTool(b, "workflow_todo", { action: "done", step: 1 });
+      assert.match(blockedDone.text, /orchestrator_accept/);
+      assert.doesNotMatch(blockedDone.text, /1\. Row one done/);
+      await acceptReportedRow(b, "1");
       assert.equal(lastRun(b).phase, "idle", "row two is still pending");
-      await callTool(b, "workflow_todo", { action: "cancel", step: 2 });
+      await callTool(b, "orchestrator_dispatch", {
+        rowRef: "2",
+        instructions: "Do row two.",
+      });
+      b.fake.created[1]?.settle("Row two landed.");
+      await settleTicks();
+      await acceptReportedRow(b, "2");
 
       const completed = lastRun(b);
       assert.equal(completed.phase, "completed");
@@ -612,12 +740,18 @@ test("a completed run releases the prompt in Orchestrator and Plan mode", async 
       await settleTicks();
 
       // The single row is still open, so the run is dormant but not terminal.
-      assert.equal(lastRun(b).phase, "idle");
-      await callTool(b, "workflow_todo", { action: "done", step: 1 });
+      assert.equal(
+        lastRun(b).phase,
+        "idle",
+        "the run record is idle while the reported child is still owned",
+      );
+      // A reported child blocks completion; acceptance releases it, commits the
+      // row and lets the one-row run auto-complete.
+      await acceptReportedRow(b, "1");
       assert.equal(
         lastRun(b).phase,
         "completed",
-        "settling the last row auto-completes the one-row run",
+        "settling the last row through acceptance auto-completes the one-row run",
       );
       const reportBefore = lastRun(b).rows[0]?.lastReport;
       assert.match(reportBefore ?? "", /Row one is done\./);
@@ -725,8 +859,17 @@ test("a running child still receives prose as a steer", async () => {
     await settleTicks();
     assert.equal(
       lastRun(b).phase,
-      "completed",
-      "once the child is gone the fully settled run completes",
+      "idle",
+      "a report-ready child is retained, so the settled run cannot seal yet",
+    );
+    // Releasing the retained child is what lets the fully settled run seal; the
+    // cancelled rows make that seal `cancelled`, never `completed`.
+    await callTool(b, "orchestrator_abort", { reason: "the rows were cancelled" });
+    await settleTicks();
+    assert.equal(
+      lastRun(b).phase,
+      "cancelled",
+      "once the child is gone the fully settled cancelled run seals as cancelled",
     );
   });
 });
@@ -757,14 +900,15 @@ test("a completed run is replaced by orchestrator_start; an active run still ref
     assert.equal(lastRun(b).rows.length, 2);
     assert.equal(lastTodos(b).length, 2, "the refused start kept the TODO list");
 
-    // Settling every row auto-completes the run.
+    // Cancelling every row seals the run as cancelled (a terminal phase), and
+    // the remaining checks prove only a terminal run is replaced.
     await callTool(b, "workflow_todo", { action: "cancel", step: 1 });
     const cancelled = await callTool(b, "workflow_todo", {
       action: "cancel",
       step: 2,
     });
     assert.match(cancelled.text, /cancel/);
-    assert.equal(lastRun(b).phase, "completed");
+    assert.equal(lastRun(b).phase, "cancelled");
 
     const restarted = await callTool(b, "orchestrator_start", {
       title: "Replacement",
@@ -805,7 +949,7 @@ test("a completed run is replaced by orchestrator_start; an active run still ref
       title: "Too soon again",
       steps: ["Nope"],
     });
-    assert.match(live.text, /live Build child \(running\)/);
+    assert.match(live.text, /still owns a Build child \(running\)/);
     assert.equal(live.details.code, "state");
     assert.equal(lastRun(b).runId, replaced.runId);
     assert.equal(lastRun(b).rows.length, 3);
@@ -816,7 +960,7 @@ test("a completed run is replaced by orchestrator_start; an active run still ref
     assert.equal(
       lastRun(b).phase,
       "idle",
-      "two pending rows keep the replacement run open after its first settle",
+      "the run record is idle; the retained child only blocks completion",
     );
   });
 });
@@ -832,7 +976,7 @@ test("the real /orchestrator start records a plan after completion without a bou
     await startTwoRows(b);
     await callTool(b, "workflow_todo", { action: "cancel", step: 1 });
     await callTool(b, "workflow_todo", { action: "cancel", step: 2 });
-    assert.equal(lastRun(b).phase, "completed");
+    assert.equal(lastRun(b).phase, "cancelled");
     const runId = lastRun(b).runId;
 
     const planPath = path.join(b.cwd, "plan.md");
@@ -879,7 +1023,7 @@ test("the real /orchestrator start records a plan after completion without a bou
       runId,
       "the terminal record stays visible until the model binds the replacement",
     );
-    assert.equal(lastRun(b).phase, "completed");
+    assert.equal(lastRun(b).phase, "cancelled");
   });
 });
 
@@ -896,13 +1040,15 @@ test("a terminal run refuses dispatch and retry with new-run guidance", async ()
     await withBoot({ holdPrompt: true }, async (b) => {
       await startTwoRows(b);
       if (phase === "completed") {
-        await callTool(b, "workflow_todo", { action: "cancel", step: 1 });
-        await callTool(b, "workflow_todo", { action: "cancel", step: 2 });
+        // A completed run needs every row ACCEPTED; cancellation would seal the
+        // record as cancelled instead.
+        await completeRunByAcceptance(b);
       } else {
         await b.pi.commands.orchestrator.handler("stop", b.ctx);
       }
       assert.equal(lastRun(b).phase, phase);
       const runId = lastRun(b).runId;
+      const createdBefore = b.fake.created.length;
 
       const explicit = await callTool(b, "orchestrator_dispatch", {
         rowRef: "1",
@@ -933,7 +1079,11 @@ test("a terminal run refuses dispatch and retry with new-run guidance", async ()
         "a refused dispatch/retry never revives the terminal run",
       );
       assert.equal(lastRun(b).runId, runId);
-      assert.equal(b.fake.created.length, 0, "no child was started");
+      assert.equal(
+        b.fake.created.length,
+        createdBefore,
+        "no child was started by a sealed run",
+      );
 
       // The status text agrees with the sealed phase: no dispatch, no stale
       // next row, and the replacement path is named.

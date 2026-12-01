@@ -1,11 +1,13 @@
 /**
  * Workflow Extension — parent tool adapters.
  *
- * `orchestrator-tools.ts` describes the four tools; this module validates the
+ * `orchestrator-tools.ts` describes the seven tools; this module validates the
  * model's input and calls the extension services. There is no event-sourced
- * fallback and no acceptance path: start binds the run, dispatch launches one
- * child, status reads the record and retry re-dispatches the stored
- * instruction.
+ * fallback: start binds the run, dispatch launches one fresh child, continue
+ * admits one bounded repair round on a retained reported child, status reads
+ * the record, retry re-dispatches the stored instruction as a fresh child,
+ * abort stops the child and accept closes one row only through the
+ * identity/revision/evidence gate.
  */
 
 import {
@@ -13,11 +15,27 @@ import {
   ORCHESTRATOR_TOOLS,
   type OrchestratorToolName,
 } from "./orchestrator-tools.ts";
-import type { OrchestratorRun, OrchestratorRunStep } from "./orchestrator-run.ts";
+import {
+  MAX_REPAIR_CHARS,
+  normalizeOrchestratorChildContract,
+} from "./orchestrator-child-contract.ts";
+import type {
+  OrchestratorRun,
+  OrchestratorRunAcceptanceCriterion,
+  OrchestratorRunStep,
+} from "./orchestrator-run.ts";
+import { parseAcceptanceCheck } from "./orchestrator-run.ts";
+import type { AcceptanceRequest } from "./orchestrator-accept.ts";
+import {
+  STATUS_DETAIL_MAX_PAGE,
+  STATUS_DETAIL_MAX_PAGE_SIZE,
+} from "./orchestrator-status.ts";
 
-export const TOOL_ADAPTER_SCHEMA_VERSION = 4 as const;
+export const TOOL_ADAPTER_SCHEMA_VERSION = 5 as const;
 export const MAX_TOOL_TEXT = 2_000;
 const MAX_ABORT_REASON_CHARS = 500;
+const MAX_ACCEPT_EVIDENCE_CHARS = 2_000;
+const MAX_ACCEPT_OVERRIDE_CHARS = 500;
 
 /** A model-supplied workspace declaration, before the resolver runs. */
 export interface WorkspaceDeclarationInput {
@@ -30,11 +48,26 @@ export interface ParentToolPorts {
   run: () => OrchestratorRun | undefined;
   /** Render the current run and its last child reports. */
   statusText: () => string;
+  /**
+   * Read-only paged retrieval of one row/attempt's retained evidence. The
+   * adapter validates the selector bounds; the formatter validates the actual
+   * row/attempt identity and never falls back to a different row.
+   */
+  statusDetail?: (input: {
+    rowRef: string;
+    attemptId?: string;
+    page?: number;
+    pageSize?: number;
+  }) =>
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string };
   /** Dispatch one row with the parent's complete instruction. */
   dispatch: (input: {
     rowRef?: string;
     instructions: string;
     cwd?: string;
+    /** Explicit fresh retry; a reported same-row child is released first. */
+    fresh?: boolean;
   }) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
@@ -52,6 +85,19 @@ export interface ParentToolPorts {
   /** Stop the live child; never accepts a row and never rewrites a report. */
   abort?: (input: { reason: string }) => Promise<
     | { ok: true; text: string; details?: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** The acceptance gate; the adapter validates shape and delegates the rest. */
+  accept?: (input: AcceptanceRequest) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /**
+   * Continue a retained report-ready child: the SAME admission the operator
+   * resume uses. The wrapper never allocates a round or bypasses validation.
+   */
+  continueWork?: (input: { rowRef?: string; repair?: string }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
   now?: () => number;
@@ -115,7 +161,45 @@ function asWorkspaces(raw: unknown): WorkspaceDeclarationInput[] | undefined {
   return workspaces.length > 0 ? workspaces.slice(0, 8) : undefined;
 }
 
-/** Accept `string` or `{text, workspace?}`; drop entries without text. */
+/** True when the step object supplied any row-contract field at all. */
+function stepSuppliesContract(record: Record<string, unknown>): boolean {
+  return (
+    record.hardConstraints !== undefined ||
+    record.forbiddenTools !== undefined ||
+    record.shellQuarantine !== undefined
+  );
+}
+
+/**
+ * A supplied row contract or acceptance checklist must never be silently
+ * dropped. Structural errors are reported by the adapter before `start` runs;
+ * the mandatory-tool rule is checked by the child tool policy at start and
+ * again at dispatch.
+ */
+export function toolStepsInputError(raw: unknown): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  for (const [index, entry] of raw.entries()) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (stepSuppliesContract(record)) {
+      const parsed = normalizeOrchestratorChildContract(record);
+      if (!parsed.ok) {
+        return `Step ${index + 1} has an invalid row contract: ${parsed.reason}.`;
+      }
+    }
+    if (record.acceptance === undefined) continue;
+    try {
+      normalizeToolAcceptance(record.acceptance);
+    } catch (error) {
+      return `Step ${index + 1} has an invalid acceptance criterion: ${
+        error instanceof Error ? error.message : String(error)
+      }.`;
+    }
+  }
+  return undefined;
+}
+
+/** Accept `string` or `{text, workspace?, contract fields?}`; drop empty text. */
 export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const steps: OrchestratorRunStep[] = [];
@@ -132,9 +216,60 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
     if (!text) continue;
     const workspace =
       typeof record.workspace === "string" ? record.workspace.trim() : "";
-    steps.push({ text, ...(workspace ? { workspace } : {}) });
+    const contract = stepSuppliesContract(record)
+      ? normalizeOrchestratorChildContract(record)
+      : undefined;
+    const acceptance = normalizeToolAcceptance(record.acceptance);
+    steps.push({
+      text,
+      ...(workspace ? { workspace } : {}),
+      ...(contract?.ok
+        ? {
+            hardConstraints: contract.contract.hardConstraints,
+            forbiddenTools: contract.contract.forbiddenTools,
+            shellQuarantine: contract.contract.shellQuarantine,
+          }
+        : {}),
+      ...(acceptance ? { acceptance } : {}),
+    });
   }
   return steps.length > 0 ? steps.slice(0, MAX_STEPS) : undefined;
+}
+
+/**
+ * Accept string or `{id?, text, check?}` acceptance criteria.
+ *
+ * The `check` is decoded with `parseAcceptanceCheck` from the run module — the
+ * same parser the restore path and the acceptance evaluator use — so a
+ * criterion only reaches the run when the evaluator can verify it. A malformed
+ * check throws; `toolStepsInputError` turns that into `code:"invalid"` before
+ * the run mutates instead of dropping the criterion silently.
+ */
+export function normalizeToolAcceptance(
+  raw: unknown,
+): OrchestratorRunAcceptanceCriterion[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: OrchestratorRunAcceptanceCriterion[] = [];
+  for (const entry of raw.slice(0, 50)) {
+    if (typeof entry === "string") {
+      const text = entry.replace(/\s+/g, " ").trim();
+      if (text) items.push(text);
+      continue;
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const text =
+      typeof record.text === "string" ? record.text.replace(/\s+/g, " ").trim() : "";
+    if (!text) continue;
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    const check = parseAcceptanceCheck(record.check);
+    items.push({
+      ...(id ? { id } : {}),
+      text,
+      ...(check ? { check } : {}),
+    });
+  }
+  return items.length > 0 ? items : undefined;
 }
 
 export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRuntime {
@@ -145,6 +280,10 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
       if (name === "orchestrator_start") {
         const blocked = ports.startEligible?.();
         if (blocked) return { ok: false, tool: name, code: "unavailable", text: blocked };
+        const contractError = toolStepsInputError(input.steps);
+        if (contractError) {
+          return { ok: false, tool: name, code: "invalid", text: contractError };
+        }
         const workspaces = asWorkspaces(input.workspaces);
         const steps = normalizeToolSteps(input.steps);
         const started = await ports.start({
@@ -162,7 +301,196 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
       if (blocked) return { ok: false, tool: name, code: "unavailable", text: blocked };
 
       if (name === "orchestrator_status") {
-        return { ok: true, tool: name, text: ports.statusText(), details: {} };
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const attemptId =
+          typeof input.attemptId === "string" ? input.attemptId.trim() : "";
+        const page = input.page;
+        const pageSize = input.pageSize;
+        const detailRequested =
+          rowRef !== "" ||
+          attemptId !== "" ||
+          page !== undefined ||
+          pageSize !== undefined;
+        // No-argument status stays exactly the bounded run overview.
+        if (!detailRequested) {
+          return { ok: true, tool: name, text: ports.statusText(), details: {} };
+        }
+        if (!rowRef) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "A detail request needs an explicit `rowRef`; call orchestrator_status with no arguments for the bounded status. Nothing was selected and no state changed.",
+          };
+        }
+        if (
+          page !== undefined &&
+          (typeof page !== "number" ||
+            !Number.isSafeInteger(page) ||
+            page < 1 ||
+            page > STATUS_DETAIL_MAX_PAGE)
+        ) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: `\`page\` must be an integer from 1 to ${STATUS_DETAIL_MAX_PAGE}; nothing was selected.`,
+          };
+        }
+        if (
+          pageSize !== undefined &&
+          (typeof pageSize !== "number" ||
+            !Number.isSafeInteger(pageSize) ||
+            pageSize < 1 ||
+            pageSize > STATUS_DETAIL_MAX_PAGE_SIZE)
+        ) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: `\`pageSize\` must be an integer from 1 to ${STATUS_DETAIL_MAX_PAGE_SIZE}; nothing was selected.`,
+          };
+        }
+        if (!ports.statusDetail) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "Retained-evidence detail is not bound in this session; the run record was left untouched. Call orchestrator_status with no arguments for the bounded overview.",
+          };
+        }
+        const detail = ports.statusDetail({
+          rowRef,
+          ...(attemptId ? { attemptId } : {}),
+          ...(typeof page === "number" ? { page } : {}),
+          ...(typeof pageSize === "number" ? { pageSize } : {}),
+        });
+        return detail.ok
+          ? { ok: true, tool: name, text: detail.text, details: detail.details }
+          : { ok: false, tool: name, code: detail.code, text: detail.text };
+      }
+
+      if (name === "orchestrator_continue") {
+        const continueWork = ports.continueWork;
+        if (!continueWork) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The continuation admission is not bound in this session; the retained child was left untouched.",
+          };
+        }
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const repair =
+          typeof input.repair === "string" ? input.repair.trim() : "";
+        // A plainly oversized repair is refused here without touching the held
+        // child or its retention window. The full assembled kickoff remains the
+        // authoritative size gate for everything that reaches admission.
+        if (repair.length > MAX_REPAIR_CHARS) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: `The repair is ${repair.length} characters; the repair field is bounded to ${MAX_REPAIR_CHARS}. Nothing was continued and the retained child is unchanged.`,
+          };
+        }
+        const continued = await continueWork({
+          ...(rowRef ? { rowRef } : {}),
+          ...(repair ? { repair } : {}),
+        });
+        return continued.ok
+          ? {
+              ok: true,
+              tool: name,
+              text: continued.text,
+              details: continued.details,
+            }
+          : { ok: false, tool: name, code: continued.code, text: continued.text };
+      }
+
+      if (name === "orchestrator_accept") {
+        const accept = ports.accept;
+        if (!accept) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The acceptance gate is not bound in this session; nothing was accepted.",
+          };
+        }
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        const expectedAttemptId =
+          input.expectedAttemptId === null
+            ? null
+            : typeof input.expectedAttemptId === "string"
+              ? input.expectedAttemptId.trim()
+              : undefined;
+        const expectedRevision = input.expectedRevision;
+        const evidenceSummary =
+          typeof input.evidenceSummary === "string"
+            ? input.evidenceSummary.trim().slice(0, MAX_ACCEPT_EVIDENCE_CHARS)
+            : "";
+        const overrideReason =
+          typeof input.overrideReason === "string"
+            ? input.overrideReason.trim().slice(0, MAX_ACCEPT_OVERRIDE_CHARS)
+            : undefined;
+        if (!rowRef) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_accept requires `rowRef`.",
+          };
+        }
+        if (!expectedRunId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_accept requires `expectedRunId` from orchestrator_status.",
+          };
+        }
+        if (expectedAttemptId === undefined) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_accept requires `expectedAttemptId`; use null only for an identity-less migrated legacy row.",
+          };
+        }
+        if (
+          typeof expectedRevision !== "number" ||
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0
+        ) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_accept requires `expectedRevision` as the row revision (a non-negative integer from orchestrator_status); it is not the TODO-list revision.",
+          };
+        }
+        if (!evidenceSummary) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_accept requires an `evidenceSummary` describing what you actually reviewed; it is not used as proof.",
+          };
+        }
+        const accepted = await accept({
+          rowRef,
+          expectedRunId,
+          expectedAttemptId,
+          expectedRevision,
+          evidenceSummary,
+          ...(overrideReason ? { overrideReason } : {}),
+        });
+        return accepted.ok
+          ? { ok: true, tool: name, text: accepted.text, details: accepted.details }
+          : { ok: false, tool: name, code: accepted.code, text: accepted.text };
       }
 
       if (name === "orchestrator_abort") {
@@ -238,6 +566,9 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         ...(typeof input.cwd === "string" && input.cwd.trim()
           ? { cwd: input.cwd.trim() }
           : {}),
+        // `orchestrator_retry` is the explicit FRESH path; `orchestrator_dispatch`
+        // never silently replaces a retained report-ready child.
+        ...(name === "orchestrator_retry" ? { fresh: true as const } : {}),
       });
       return dispatched.ok
         ? { ok: true, tool: name, text: dispatched.text, details: dispatched.details }
