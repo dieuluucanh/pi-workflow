@@ -7,6 +7,46 @@ All notable changes to this package are documented in this file.
 Parent-owned Orchestrator acceptance. The Orchestrator parent now decides every
 reported row itself; routine acceptance opens no user dialog.
 
+### Direct Build continues an authorized list (2026-12-03)
+
+A Direct Build run no longer ends at the model's first final answer while the
+approved TODO list still has open rows.
+
+- **One approved kickoff**: `enterBuildModeFromPlan` only transitions
+  mode/tools/model. The Direct Build route owner creates exactly one ticket,
+  claims it before the single send, and reuses the existing handoff receipts.
+  Pi's own busy signal decides delivery: idle → now, busy (the first approval is
+  inside the Plan run's `agent_end`) → once at a non-aborted `agent_settled`.
+  Aborts never release it and a delivered ticket is never re-sent.
+- **Explicit arming only**: `/build`/Tab, reload and restored checklists stay
+  passive. A human work request that names the current work arms one bounded
+  scope; extension, steered, quoted, negated, question and one-step text do not.
+  The approved kickoff is bound to its live ticket id (idle start or
+  `message_start` for a queued follow-up), never to a persisted lookalike.
+- **Bounded continuation**: a pure controller (`direct-build-continuation.ts`)
+  decides at `agent_before_settle`, returning
+  `{ entries: [...event.entries, draft], continue: true }` for one more in-run
+  turn. Progress uses completed-row identity, not `todoRevision`. Hard stops:
+  abort, error, `length`, queued human work, a reported blocker, 2 consecutive
+  barren continuations, 32 continuations, 90 minutes, or insufficient/unknown
+  context headroom.
+- **Honest settlement**: the Build Complete card is emitted only at true
+  settlement (`agent_settled`, not aborted) and never for an empty or
+  all-cancelled list. Completion still reflects TODO state only — verification
+  remains an ordinary tool call.
+- **`workflow_todo pause`**: a Build-only, side-effect-free action that records
+  a bounded blocker (reason + optional open ref) without changing a row.
+- **Compatibility**: Pi SDK 1.5.0+ with actionable-boundary and settled hooks.
+  A legacy adapter still receives its one approved kickoff and is told once that
+  automatic continuation is unavailable; an unknown-capability host does not
+  warn merely because the first approval precedes the first settle.
+- Tests: `direct-build-continuation.test.ts` (pure), `.integration.test.ts`
+  (hermetic fake host), `.sdk.test.ts` (real `AgentSession` + faux provider),
+  a tightened exactly-one-kickoff assertion and new settlement tests in
+  `review-negotiation.test.ts`.
+
+### Remediation after the install/build pass (2026-12-01)
+
 ### Changed
 
 - **`orchestrator_accept` has a normal, non-privileged path.** A row with no

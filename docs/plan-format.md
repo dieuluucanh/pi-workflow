@@ -59,6 +59,13 @@ plain list of commands the model runs before the last row is marked done. The
 model may also add `## Decisions`, `## Risks` or any other section it finds
 useful; nothing parses or validates them.
 
+Direct Build keeps that contract: rows are created by the model with
+`workflow_todo`, and an authorized Build run continues through the remaining
+rows after a routine stop. Verification commands are still ordinary tool calls
+— the continuation never claims a command ran, and Build completion reflects
+only the TODO list. `workflow_todo {action:"pause"}` records a genuine blocker
+without changing a row.
+
 ## Reviewer appendix and the Planner loop
 
 When Review Mode is on, the finished plan is audited by an independent
