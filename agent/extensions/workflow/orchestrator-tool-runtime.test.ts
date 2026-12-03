@@ -55,7 +55,7 @@ function harness(overrides: Partial<ParentToolPorts> = {}) {
 }
 
 test("the adapter schema version tracks the changed surface", () => {
-  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 6);
+  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 7);
 });
 
 test("start forwards the step union and workspace declarations", async () => {
@@ -280,6 +280,7 @@ test("registration exposes exactly the seven descriptors", () => {
     "orchestrator_retry",
     "orchestrator_abort",
     "orchestrator_accept",
+    "orchestrator_skip",
   ]);
   assert.deepEqual(outcome.registered, registered);
   assert.equal(outcome.refused, null);
@@ -317,6 +318,57 @@ test("accept forwards the exact identity/revision/evidence request", async () =>
       evidenceSummary: "read the report and its evidence",
     },
   ]);
+});
+
+test("skip forwards a bounded undone disposition and validates identity", async () => {
+  const calls: unknown[] = [];
+  const { runtime } = harness({
+    skip: async (input) => {
+      calls.push(input);
+      return { ok: true as const, text: "recorded", details: { kind: input.kind } };
+    },
+  });
+  const result = await runtime.call("orchestrator_skip", {
+    rowRef: " 2 ",
+    expectedRunId: " run-1 ",
+    expectedAttemptId: " a2 ",
+    expectedRevision: 7,
+    kind: "policy_undone",
+    reason: "  commitPolicy: never blocked the required commit  ",
+    remainingChecks: [" commit ", "", 3],
+    authorized: true,
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [
+    {
+      rowRef: "2",
+      expectedRunId: "run-1",
+      expectedAttemptId: "a2",
+      expectedRevision: 7,
+      kind: "policy_undone",
+      reason: "commitPolicy: never blocked the required commit",
+      remainingChecks: ["commit"],
+    },
+  ]);
+});
+
+test("skip refuses an invalid kind, revision or reason before the port runs", async () => {
+  let called = 0;
+  const { runtime } = harness({
+    skip: async () => {
+      called += 1;
+      return { ok: true as const, text: "recorded", details: {} };
+    },
+  });
+  for (const params of [
+    { rowRef: "1", expectedRunId: "run-1", expectedAttemptId: "a1", expectedRevision: 1, kind: "accepted", reason: "x" },
+    { rowRef: "1", expectedRunId: "run-1", expectedAttemptId: "a1", expectedRevision: -1, kind: "unresolved", reason: "x" },
+    { rowRef: "1", expectedRunId: "run-1", expectedAttemptId: "a1", expectedRevision: 1, kind: "unresolved", reason: "   " },
+  ]) {
+    const result = await runtime.call("orchestrator_skip", params);
+    assert.equal(result.ok, false);
+  }
+  assert.equal(called, 0);
 });
 
 test("accept accepts expectedAttemptId:null for the legacy path", async () => {

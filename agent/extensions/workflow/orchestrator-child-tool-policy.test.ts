@@ -24,12 +24,11 @@ import test from "node:test";
 
 import {
   ORCHESTRATOR_CHILD_VERSION,
-  applyNoShellContract,
   buildOrchestratorChildKickoff,
   buildOrchestratorChildSystemPrompt,
   childContractKey,
-  detectNoShellInstruction,
   emptyOrchestratorChildContract,
+  findUnstructuredNoShellDirective,
   orchestratorChildToolRefusal,
   type OrchestratorChildContext,
   type OrchestratorChildContract,
@@ -39,6 +38,7 @@ import {
   orchestratorChildTools,
   resolveOrchestratorChildToolPolicy,
 } from "./orchestrator-child-session.ts";
+import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
 
 const NO_SHELL: OrchestratorChildContract = {
   hardConstraints: ["No shell."],
@@ -125,23 +125,49 @@ test("a contract that excludes workflow_todo is refused, never widened", () => {
   );
 });
 
-test("dispatch prose maps only an explicit no-shell rule into the contract", () => {
-  assert.equal(detectNoShellInstruction("Implement the row. ANY shell is forbidden."), true);
-  assert.equal(detectNoShellInstruction("Do not run commands; edit the files only."), true);
-  assert.equal(detectNoShellInstruction("There is no shell in this design."), true);
+test("prose can only raise a diagnostic, never change the row contract", () => {
+  // The incident's scoped clause is ordinary prose: it must NOT be read as a
+  // total ban; the declared contract stays the only permission source.
   assert.equal(
-    detectNoShellInstruction("Document the shell command in the README."),
-    false,
-    "an unrelated mention never quarantines the row",
+    findUnstructuredNoShellDirective(
+      "Use read/edit/write or grep tools for source (no shell search writes or sed/cat).",
+    ),
+    undefined,
   );
-  assert.equal(detectNoShellInstruction(undefined), false);
-  const mapped = applyNoShellContract(emptyOrchestratorChildContract());
-  assert.equal(mapped.shellQuarantine, true);
-  assert.ok(mapped.forbiddenTools.includes("bash"));
+  assert.equal(findUnstructuredNoShellDirective("Implement the row. ANY shell is forbidden."), undefined);
+  assert.equal(findUnstructuredNoShellDirective("Do not run commands; edit the files only."), undefined);
+  assert.equal(findUnstructuredNoShellDirective("Document the shell command in the README."), undefined);
+  assert.equal(findUnstructuredNoShellDirective(undefined), undefined);
+  assert.deepEqual(findUnstructuredNoShellDirective("No shell."), {
+    line: 1,
+    directive: "No shell.",
+  });
+  assert.deepEqual(
+    findUnstructuredNoShellDirective("Step one\nno shell\nStep three"),
+    { line: 2, directive: "no shell" },
+  );
+  for (const example of [
+    "```text\nNo shell.\n```",
+    "> No shell.",
+    "    No shell.",
+    '"No shell."',
+    "log: No shell.",
+    "transcript:\nNo shell.\nmore",
+  ]) {
+    assert.equal(
+      findUnstructuredNoShellDirective(example),
+      undefined,
+      `an example/quote/log must not become a directive: ${example}`,
+    );
+  }
   assert.notEqual(
     childContractKey(emptyOrchestratorChildContract()),
-    childContractKey(mapped),
-    "a toolset-changing amendment has a different identity",
+    childContractKey({
+      hardConstraints: [],
+      forbiddenTools: ["bash"],
+      shellQuarantine: true,
+    }),
+    "a declared restriction still changes the toolset identity",
   );
 });
 
@@ -323,4 +349,27 @@ test("the execution gate denies shell and explore even if reactivated", () => {
     }),
     /Use read\/edit\/write\/bash/i,
   );
+});
+
+test("a declared no-shell row exposes disabled-tool facts with stable codes", () => {
+  const policy = resolveOrchestratorChildToolPolicy({ contract: NO_SHELL });
+  assert.ok(policy.ok);
+  const facts = policy.selection.disabledFacts;
+  const bash = facts.find((fact) => fact.tool === "bash");
+  const explore = facts.find((fact) => fact.tool === "explore");
+  assert.equal(bash?.source, "declared_contract");
+  assert.equal(bash?.code, HOST_REFUSAL_CODES.rowContractForbiddenTool);
+  assert.equal(
+    facts.find((fact) => fact.tool === "powershell")?.code,
+    HOST_REFUSAL_CODES.rowContractNoShell,
+  );
+  assert.equal(
+    explore?.code,
+    HOST_REFUSAL_CODES.rowContractNoShellExplore,
+  );
+  const ordinary = resolveOrchestratorChildToolPolicy({
+    contract: emptyOrchestratorChildContract(),
+  });
+  assert.ok(ordinary.ok);
+  assert.deepEqual(ordinary.selection.disabledFacts, []);
 });

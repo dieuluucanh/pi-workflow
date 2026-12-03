@@ -44,6 +44,77 @@ export type AttemptCapCode = typeof ATTEMPT_CAP_CODE;
 /** Why a row cannot be given another round. */
 export type RoundAdmissionState = "ok" | "at_cap" | "unknown_history";
 
+/**
+ * A trusted, pre-charge feasibility refusal. It names the affected row/action
+ * and a stable code, so status/inspect and the disposition path can act on the
+ * same fact instead of re-parsing report prose.
+ */
+export type RoundFeasibilitySource =
+  | "declared_contract"
+  | "legacy_restriction"
+  | "host_policy"
+  | "shell_guard"
+  | "capability"
+  | "unknown";
+
+export const ROUND_FEASIBILITY_CODES = {
+  noShellRequiredCommand: "no_shell_required_command",
+  requiredCommitForbidden: "required_commit_forbidden",
+  missingCapability: "missing_capability",
+  unknownCapability: "unknown_capability",
+  declaredPolicyRefusal: "declared_policy_refusal",
+} as const;
+
+export interface RoundFeasibilityRefusal {
+  source: RoundFeasibilitySource;
+  code: string;
+  text: string;
+  remediation: string;
+  tool?: string;
+  action?: string;
+  criterionId?: string;
+  contractKey?: string;
+}
+
+/**
+ * The one machine-identifiable contradiction this module can prove without
+ * guessing row intent: a declared shell-free row whose acceptance requires a
+ * command, while the child's effective policy exposes no shell runner.
+ */
+export function rowFeasibilityRefusal(input: {
+  rowRef: string;
+  shellQuarantine: boolean;
+  forbiddenTools: readonly string[];
+  tools: readonly string[];
+  checks?: readonly { id?: string; check?: { kind?: string } }[];
+}): RoundFeasibilityRefusal | undefined {
+  const noShell =
+    input.shellQuarantine === true ||
+    input.forbiddenTools.some((tool) =>
+      ["bash", "powershell"].includes(tool.toLowerCase()),
+    );
+  if (!noShell) return undefined;
+  const hasShellRunner = input.tools.some((tool) =>
+    ["bash", "powershell"].includes(tool.toLowerCase()),
+  );
+  if (hasShellRunner) return undefined;
+  const commandCheck = (input.checks ?? []).find(
+    (item) => item.check?.kind === "command",
+  );
+  if (!commandCheck) return undefined;
+  return {
+    source: "declared_contract",
+    code: ROUND_FEASIBILITY_CODES.noShellRequiredCommand,
+    ...(commandCheck.id ? { criterionId: commandCheck.id } : {}),
+    action: "run a required command check",
+    text: `Row ${input.rowRef} declares a shell-free contract but its acceptance requires a command check${
+      commandCheck.id ? ` (${commandCheck.id})` : ""
+    }; the child has no permitted shell runner. Nothing was dispatched and no round was charged.`,
+    remediation:
+      "Either declare a row without shell (shellQuarantine: false) if the command is intended, add a permitted non-shell check that proves the same item, or close the row undone through the disposition path after the run binds.",
+  };
+}
+
 /** One persisted round, summarised for refusal/status text. */
 export interface RoundHistoryEntry {
   attemptId: string;
@@ -206,8 +277,8 @@ export function attemptCapRefusalText(input: {
     row?.lastReport ? ", report retained" : ""
   }); run ${run.runId} is paused and no row/TODO/acceptance state was rewritten.`;
   const choices = budget.unknown
-    ? "Decide with the user: (1) accept the row through orchestrator_accept with real evidence for its current report, (2) authorize re-scoping the remaining work as a NEW run, or (3) explicitly raise workflow.orchestrator.maxAttemptsPerRow — but raising the setting does not prove unused rounds, so it cannot bypass an unknown history by itself."
-    : "Decide with the user: (1) accept the row through orchestrator_accept with evidence for its current report, (2) authorize re-scoping the remaining work, or (3) explicitly raise workflow.orchestrator.maxAttemptsPerRow and then dispatch/retry/continue again, reading the new limit at admission time. No round is added silently and nothing is auto-accepted.";
+    ? "Next permitted action: accept the row through orchestrator_accept only if its current report is genuinely complete with real evidence; otherwise call orchestrator_skip with kind \"unresolved\" and the remaining checks, then continue eligible rows. No user approval is required for a routine cap; raising the setting cannot bypass an unknown history by itself."
+    : "Next permitted action: accept the row through orchestrator_accept only if its current report is genuinely complete with evidence; otherwise call orchestrator_skip with kind \"unresolved\" and the remaining checks, then continue eligible rows. A raised workflow.orchestrator.maxAttemptsPerRow is read at the next admission; no round is added silently and nothing is auto-accepted.";
   return [
     head,
     `Remaining acceptance: ${describeRemainingAcceptance(row)}.`,
@@ -236,7 +307,13 @@ export function pauseRunAtAttemptCap(
 /** A caller-supplied identity/phase guard, evaluated before the charge. */
 export type RoundAdmissionGuard =
   | { ok: true }
-  | { ok: false; code?: string; text: string };
+  | {
+      ok: false;
+      code?: string;
+      text: string;
+      /** Same typed fact status/inspect can read; never guessed from prose. */
+      refusal?: RoundFeasibilityRefusal;
+    };
 
 export interface AdmitWorkRoundInput {
   /** The CURRENT run snapshot: the budget is re-read from it at commit time. */
@@ -275,6 +352,8 @@ export type AdmitWorkRoundResult =
       text: string;
       /** True when this refusal was the attempt cap (the run must be paused). */
       cap: boolean;
+      /** Typed pre-charge blocker, when the refusal came from one. */
+      refusal?: RoundFeasibilityRefusal;
       /** The run to persist; only a cap refusal changes it (phase/reason). */
       run: OrchestratorRun;
       budget: RowRoundBudget;
@@ -336,6 +415,7 @@ export function admitWorkRound(input: AdmitWorkRoundInput): AdmitWorkRoundResult
         ok: false,
         code: guard.code ?? "state",
         text: guard.text,
+        ...(guard.refusal ? { refusal: guard.refusal } : {}),
         cap: false,
         run,
         budget,

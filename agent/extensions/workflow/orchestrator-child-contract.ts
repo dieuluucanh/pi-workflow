@@ -8,6 +8,8 @@
  *
  * Rules:
  *  - unknown versions fail closed (no half-applied child identity);
+ *  - the declared row contract is the ONLY permission source: dispatch prose
+ *    is advisory and can never narrow or widen the child's toolset;
  *  - v2 payloads still parse and are normalized to the canonical v3 shape
  *    with legacy empty-contract defaults, but only as a READ fallback: trusted
  *    creation/continuation always writes and applies the persisted row
@@ -200,24 +202,6 @@ export function effectiveForbiddenTools(
 }
 
 /**
- * Canonical no-shell contract. Used when dispatch preparation maps an explicit
- * prose rule into the structured row field; it only ever narrows.
- */
-export function applyNoShellContract(
-  contract: OrchestratorChildContract,
-): OrchestratorChildContract {
-  const forbidden = [...contract.forbiddenTools];
-  for (const tool of ORCHESTRATOR_CHILD_SHELL_TOOLS) {
-    if (!forbidden.includes(tool)) forbidden.push(tool);
-  }
-  return {
-    hardConstraints: [...contract.hardConstraints],
-    forbiddenTools: forbidden,
-    shellQuarantine: true,
-  };
-}
-
-/**
  * A stable identity for the EFFECTIVE toolset restrictions. A row-contract
  * amendment that changes it must invalidate a warm/reused child instead of
  * silently keeping the stronger permission set.
@@ -246,25 +230,139 @@ export function childContractFromContext(
 }
 
 /**
- * Explicit prose forms that mean "this row may not execute shell". The list is
- * deliberately narrow: dispatch preparation only maps an unambiguously stated
- * rule into `shellQuarantine`, and never guesses permissions from other prose.
+ * DIAGNOSTIC ONLY. A whole prose line that literally states a total shell ban.
+ *
+ * This never changes a row contract. It exists so dispatch can REFUSE a bare
+ * instruction that asks for a permission the structured declaration never
+ * supplied, instead of silently inventing one. Only the documented literals
+ * `No shell` / `No shell.` match; a scoped clause such as
+ * "no shell search writes" or "Do not use a shell for X" does not.
  */
-const NO_SHELL_PATTERNS: readonly RegExp[] = [
-  /\bno shell\b/i,
-  /\bshell (?:is )?(?:forbidden|blocked|quarantined|not allowed|unavailable)\b/i,
-  /\bwithout (?:a |any )?shell\b/i,
-  /\bdo not (?:use|run|invoke|execute) (?:a |any )?(?:shell|bash|commands?)\b/i,
-  /\bnever (?:use|run|invoke|execute) (?:a |any )?(?:shell|bash|commands?)\b/i,
-  /\b(?:bash|shell) (?:is )?(?:forbidden|blocked|not allowed)\b/i,
-  /\bno (?:bash|commands?|terminal)\b/i,
+const UNSTRUCTURED_NO_SHELL_LITERALS: readonly RegExp[] = [
+  /^no shell$/i,
+  /^no shell\.$/i,
 ];
 
-/** True only for an explicit "no shell" style rule in the parent's prose. */
-export function detectNoShellInstruction(text: string | undefined): boolean {
-  const value = text?.trim();
-  if (!value) return false;
-  return NO_SHELL_PATTERNS.some((pattern) => pattern.test(value));
+/** A marked log/transcript line; the bare form also opens a marked block. */
+const LOG_MARKER_LINE =
+  /^(?:logs?|transcripts?|output|stdout|stderr|console|terminal|command output)\s*:/i;
+
+/**
+ * Find a literal standalone prose-only ban. Never a substring search, never
+ * quote/log-marker stripping: fenced code, indented code, blockquotes and
+ * marked log lines/blocks are examples, not directives.
+ */
+export function findUnstructuredNoShellDirective(
+  text: string | undefined,
+): { line: number; directive: string } | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  const lines = text.split(/\r?\n/);
+  let fence: string | undefined;
+  let logBlock = false;
+  for (const [index, raw] of lines.entries()) {
+    const start = raw.trimStart();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(start);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!.startsWith("`") ? "```" : "~~~";
+      if (fence === undefined) fence = marker;
+      else if (fence === marker) fence = undefined;
+      continue;
+    }
+    if (fence !== undefined) continue;
+    if (/^(?: {4,}|\t)/.test(raw)) continue;
+    if (start.startsWith(">")) continue;
+    if (!start.trim()) {
+      logBlock = false;
+      continue;
+    }
+    const logMatch = LOG_MARKER_LINE.exec(start);
+    if (logMatch) {
+      if (!start.slice(logMatch[0].length).trim()) logBlock = true;
+      continue;
+    }
+    if (logBlock) continue;
+    const line = start.trim();
+    if (UNSTRUCTURED_NO_SHELL_LITERALS.some((pattern) => pattern.test(line))) {
+      return { line: index + 1, directive: line };
+    }
+  }
+  return undefined;
+}
+
+export const ORCHESTRATOR_CHILD_REFUSAL_CODES = {
+  orchestration: "row_contract_orchestration",
+  forbiddenTool: "row_contract_forbidden_tool",
+  noShellExplore: "row_contract_no_shell_explore",
+} as const;
+
+/** A trusted row-contract refusal with stable provenance for the report. */
+export interface OrchestratorChildToolRefusalFact {
+  code: (typeof ORCHESTRATOR_CHILD_REFUSAL_CODES)[keyof typeof ORCHESTRATOR_CHILD_REFUSAL_CODES];
+  source: "declared_contract" | "legacy_restriction";
+  tool: string;
+  action: string;
+  contractKey: string;
+  text: string;
+}
+
+/** The context's contract provenance: a v2 read fallback is legacy. */
+function contractSource(
+  context: OrchestratorChildContext,
+): "declared_contract" | "legacy_restriction" {
+  return (context.version as number) === ORCHESTRATOR_CHILD_LEGACY_VERSION
+    ? "legacy_restriction"
+    : "declared_contract";
+}
+
+/**
+ * Execution-gate refusal for one tool call made by this child, with structured
+ * provenance. `orchestratorChildToolRefusal` keeps its human-facing string and
+ * delegates here so the gate, the report and status share one reason code.
+ */
+export function orchestratorChildToolRefusalFact(
+  context: OrchestratorChildContext,
+  toolName: string,
+): OrchestratorChildToolRefusalFact | undefined {
+  const name = toolName.trim().toLowerCase();
+  if (!name) return undefined;
+  const contract = childContractFromContext(context);
+  const contractKey = childContractKey(contract);
+  const source = contractSource(context);
+  if (name === "questionnaire" || name.startsWith("orchestrator_")) {
+    return {
+      code: ORCHESTRATOR_CHILD_REFUSAL_CODES.orchestration,
+      source,
+      tool: toolName,
+      action: "execute tool",
+      contractKey,
+      text: `Permission policy: \`${toolName}\` is not available to an Orchestrator Build child; the child may not orchestrate or arm the parent's questionnaire.`,
+    };
+  }
+  const forbidden = effectiveForbiddenTools(contract);
+  if (forbidden.includes(name)) {
+    return {
+      code: ORCHESTRATOR_CHILD_REFUSAL_CODES.forbiddenTool,
+      source,
+      tool: toolName,
+      action: "execute tool",
+      contractKey,
+      text: `Permission policy: \`${toolName}\` is forbidden by this row's contract (forbiddenTools: ${forbidden.join(
+        ", ",
+      )}). Do not retry it; report the refusal instead.`,
+    };
+  }
+  const noShell = isNoShellContract(contract);
+  if (noShell && name === ORCHESTRATOR_CHILD_SUBAGENT_TOOL) {
+    return {
+      code: ORCHESTRATOR_CHILD_REFUSAL_CODES.noShellExplore,
+      source,
+      tool: toolName,
+      action: "delegate shell-capable subagent",
+      contractKey,
+      text: `Permission policy: \`${toolName}\` is unavailable for a no-shell row (shellQuarantine); it could launch an unrestricted subagent that uses shell. Do the work with the row's own tools and report honestly.`,
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -279,23 +377,7 @@ export function orchestratorChildToolRefusal(
   context: OrchestratorChildContext,
   toolName: string,
 ): string | undefined {
-  const name = toolName.trim().toLowerCase();
-  if (!name) return undefined;
-  if (name === "questionnaire" || name.startsWith("orchestrator_")) {
-    return `Permission policy: \`${toolName}\` is not available to an Orchestrator Build child; the child may not orchestrate or arm the parent's questionnaire.`;
-  }
-  const contract = childContractFromContext(context);
-  const forbidden = effectiveForbiddenTools(contract);
-  if (forbidden.includes(name)) {
-    return `Permission policy: \`${toolName}\` is forbidden by this row's contract (forbiddenTools: ${forbidden.join(
-      ", ",
-    )}). Do not retry it; report the refusal instead.`;
-  }
-  const noShell = isNoShellContract(contract);
-  if (noShell && name === ORCHESTRATOR_CHILD_SUBAGENT_TOOL) {
-    return `Permission policy: \`${toolName}\` is unavailable for a no-shell row (shellQuarantine); it could launch an unrestricted subagent that uses shell. Do the work with the row's own tools and report honestly.`;
-  }
-  return undefined;
+  return orchestratorChildToolRefusalFact(context, toolName)?.text;
 }
 
 /** Validate one bootstrap payload. Extra fields are ignored. */

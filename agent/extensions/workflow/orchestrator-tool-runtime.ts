@@ -36,7 +36,7 @@ import {
   STATUS_DETAIL_MAX_PAGE_SIZE,
 } from "./orchestrator-status.ts";
 
-export const TOOL_ADAPTER_SCHEMA_VERSION = 6 as const;
+export const TOOL_ADAPTER_SCHEMA_VERSION = 7 as const;
 export const MAX_TOOL_TEXT = 2_000;
 const MAX_ABORT_REASON_CHARS = 500;
 const MAX_ACCEPT_EVIDENCE_CHARS = 2_000;
@@ -46,6 +46,16 @@ const MAX_ACCEPT_OVERRIDE_CHARS = 500;
 export interface WorkspaceDeclarationInput {
   id?: string;
   path: string;
+}
+
+export interface SkipRequest {
+  rowRef: string;
+  expectedRunId: string;
+  expectedAttemptId: string | null;
+  expectedRevision: number;
+  kind: "policy_undone" | "dependency_blocked" | "unresolved";
+  reason: string;
+  remainingChecks?: string[];
 }
 
 export interface ParentToolPorts {
@@ -94,6 +104,11 @@ export interface ParentToolPorts {
   >;
   /** The acceptance gate; the adapter validates shape and delegates the rest. */
   accept?: (input: AcceptanceRequest) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Record an authoritative undone disposition (never an acceptance). */
+  skip?: (input: SkipRequest) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
@@ -204,11 +219,23 @@ export function toolStepsInputError(raw: unknown): string | undefined {
   return undefined;
 }
 
+/** `dependsOn` accepts only earlier numeric row refs (1..index). */
+function normalizeStepDependsOn(record: Record<string, unknown>): string[] {
+  if (!Array.isArray(record.dependsOn)) return [];
+  return [
+    ...new Set(
+      record.dependsOn
+        .map((ref) => String(ref ?? "").trim())
+        .filter((ref) => /^\d+$/.test(ref) && Number(ref) > 0),
+    ),
+  ];
+}
+
 /** Accept `string` or `{text, workspace?, contract fields?}`; drop empty text. */
 export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const steps: OrchestratorRunStep[] = [];
-  for (const entry of raw) {
+  for (const [index, entry] of raw.entries()) {
     if (typeof entry === "string") {
       const text = entry.replace(/\s+/g, " ").trim();
       if (text) steps.push(text);
@@ -225,6 +252,9 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
       ? normalizeOrchestratorChildContract(record)
       : undefined;
     const acceptance = normalizeToolAcceptance(record.acceptance);
+    const dependsOn = normalizeStepDependsOn(record).filter(
+      (ref) => Number(ref) <= index,
+    );
     steps.push({
       text,
       ...(workspace ? { workspace } : {}),
@@ -236,6 +266,7 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
           }
         : {}),
       ...(acceptance ? { acceptance } : {}),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
     });
   }
   return steps.length > 0 ? steps.slice(0, MAX_STEPS) : undefined;
@@ -542,6 +573,78 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         return accepted.ok
           ? { ok: true, tool: name, text: accepted.text, details: accepted.details }
           : { ok: false, tool: name, code: accepted.code, text: accepted.text };
+      }
+
+      if (name === "orchestrator_skip") {
+        const skip = ports.skip;
+        if (!skip) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The undone-disposition gate is not bound in this session; nothing was recorded.",
+          };
+        }
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        const expectedAttemptId =
+          input.expectedAttemptId === null
+            ? null
+            : typeof input.expectedAttemptId === "string"
+              ? input.expectedAttemptId.trim()
+              : undefined;
+        const expectedRevision = input.expectedRevision;
+        const kind = input.kind;
+        const reason =
+          typeof input.reason === "string"
+            ? input.reason.trim().slice(0, 2_000)
+            : "";
+        const remainingChecks = Array.isArray(input.remainingChecks)
+          ? input.remainingChecks
+              .filter((item): item is string => typeof item === "string")
+              .map((item) => item.trim())
+              .filter(Boolean)
+              .slice(0, 50)
+          : [];
+        if (!rowRef) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_skip requires `rowRef`." };
+        }
+        if (!expectedRunId) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_skip requires `expectedRunId` from orchestrator_status." };
+        }
+        if (expectedAttemptId === undefined) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_skip requires `expectedAttemptId`; use null only for a disposition with no attempt or an identity-less migrated legacy row." };
+        }
+        if (
+          typeof expectedRevision !== "number" ||
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0
+        ) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_skip requires `expectedRevision` as the row revision (a non-negative integer from orchestrator_status), not the TODO-list revision." };
+        }
+        if (
+          kind !== "policy_undone" &&
+          kind !== "dependency_blocked" &&
+          kind !== "unresolved"
+        ) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_skip `kind` must be policy_undone, dependency_blocked or unresolved." };
+        }
+        if (!reason) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_skip requires a concrete `reason` naming the policy refusal or unmet prerequisite." };
+        }
+        const skipped = await skip({
+          rowRef,
+          expectedRunId,
+          expectedAttemptId,
+          expectedRevision,
+          kind,
+          reason,
+          ...(remainingChecks.length > 0 ? { remainingChecks } : {}),
+        });
+        return skipped.ok
+          ? { ok: true, tool: name, text: skipped.text, details: skipped.details }
+          : { ok: false, tool: name, code: skipped.code, text: skipped.text };
       }
 
       if (name === "orchestrator_abort") {

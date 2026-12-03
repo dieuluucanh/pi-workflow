@@ -172,13 +172,73 @@ export interface ObservedCommand extends PendingCommand {
   detail?: string;
 }
 
+/** Why a host-observed check could not run, as trusted structured data. */
+export type SkippedCheckSource =
+  | "declared_contract"
+  | "legacy_restriction"
+  | "host_policy"
+  | "shell_guard"
+  | "capability"
+  | "command_failure"
+  | "unknown";
+
+/** Shared reason codes for a host refusal (never parsed from model prose). */
+export const HOST_REFUSAL_CODES = {
+  rowContractForbiddenTool: "row_contract_forbidden_tool",
+  rowContractNoShell: "row_contract_no_shell",
+  rowContractNoShellExplore: "row_contract_no_shell_explore",
+  rowContractOrchestration: "row_contract_orchestration",
+  hostCommitPolicy: "host_commit_policy",
+  hostFolderPolicy: "host_folder_policy",
+  hostWritePolicy: "host_write_policy",
+  hostReadPolicy: "host_read_policy",
+  shellGuardLatched: "shell_guard_latched",
+  capabilityMissing: "capability_missing",
+  legacyUnknown: "legacy_unknown",
+} as const;
+
+export type HostRefusalCode =
+  (typeof HOST_REFUSAL_CODES)[keyof typeof HOST_REFUSAL_CODES];
+
 /** A checked-but-not-run step, with the observed reason. */
 export interface SkippedCheck {
   check: string;
   reason: string;
   /** True only for a refusal produced by a Workflow policy gate. */
   policy: boolean;
+  /** Trusted provenance. Absent on a pre-upgrade snapshot: legacy/unknown. */
+  source?: SkippedCheckSource;
+  /** Stable host reason code (see HOST_REFUSAL_CODES). */
+  code?: string;
+  /** Tool/action the host refused, when it was a specific call. */
+  tool?: string;
+  action?: string;
+  /** The acceptance criterion item this refusal affects, when known. */
+  criterionId?: string;
+  /** The effective row-contract identity at refusal time. */
+  contractKey?: string;
+  /** Bounded, non-authoritative remediation hint for the parent. */
+  remediation?: string;
 }
+
+/** A refusal the trusted host observed, in the same shape as a skipped check. */
+export type HostRefusalFact = Partial<
+  Pick<
+    SkippedCheck,
+    | "source"
+    | "code"
+    | "tool"
+    | "action"
+    | "criterionId"
+    | "contractKey"
+    | "remediation"
+  >
+> & {
+  check: string;
+  reason: string;
+  /** Workflow policy gate? Defaults to true for a host refusal. */
+  policy?: boolean;
+};
 
 interface ToolEvent {
   type?: unknown;
@@ -1093,12 +1153,36 @@ export function mutationFromEnd(
  * Derived skipped checks. Only `not_run` commands are skipped; a nonzero exit
  * ran and failed, which is different evidence. Policy refusals are labelled so
  * the parent can tell an external gate from in-scope unfinished work.
+ *
+ * `hostFacts` are trusted refusals the host observed directly (a blocked tool
+ * call, an absent tool, a shell-guard latch). They come first because they can
+ * explain work that never produced a command event.
  */
 export function retainSkippedChecks(
   commands: readonly ObservedCommand[],
   max = MAX_SKIPPED_CHECKS,
+  hostFacts: readonly HostRefusalFact[] = [],
 ): RetainedSkippedChecks {
   const all: SkippedCheck[] = [];
+  for (const fact of hostFacts) {
+    const check = clean(fact.check, 240);
+    const reason = clean(fact.reason, 400);
+    if (!check || !reason) continue;
+    all.push({
+      check,
+      reason,
+      policy: fact.policy !== false,
+      ...(fact.source ? { source: fact.source } : {}),
+      ...(fact.code ? { code: clean(fact.code, 80) } : {}),
+      ...(fact.tool ? { tool: clean(fact.tool, 80) } : {}),
+      ...(fact.action ? { action: clean(fact.action, 80) } : {}),
+      ...(fact.criterionId ? { criterionId: clean(fact.criterionId, 80) } : {}),
+      ...(fact.contractKey ? { contractKey: clean(fact.contractKey, 400) } : {}),
+      ...(fact.remediation
+        ? { remediation: clean(fact.remediation, 240) }
+        : {}),
+    });
+  }
   for (const command of commands) {
     if (command.status !== "not_run") continue;
     const reason = command.detail || "the tool call was refused before execution";
@@ -1106,19 +1190,26 @@ export function retainSkippedChecks(
       check: `${command.tool} \`${command.command}\``,
       reason,
       policy: isPolicyRefusal(reason),
+      source: "host_policy",
+      code: HOST_REFUSAL_CODES.legacyUnknown,
+      tool: command.tool,
     });
   }
   const limit = Math.max(1, Math.trunc(max));
   const checks = all.slice(0, limit);
-  return { ...retentionOf(all.length, checks.length), checks };
+  return {
+    ...retentionOf(all.length, checks.length),
+    checks,
+  };
 }
 
 /** List view; retention counts come from `retainSkippedChecks`. */
 export function skippedChecksFromCommands(
   commands: readonly ObservedCommand[],
   max = MAX_SKIPPED_CHECKS,
+  hostFacts: readonly HostRefusalFact[] = [],
 ): SkippedCheck[] {
-  return retainSkippedChecks(commands, max).checks;
+  return retainSkippedChecks(commands, max, hostFacts).checks;
 }
 
 /** Structured evidence retained with the attempt so prose bounds lose nothing. */

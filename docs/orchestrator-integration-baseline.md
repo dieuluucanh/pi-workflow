@@ -35,6 +35,21 @@ This document records the facts the integration plan (steps 7–25) must build o
 It is a baseline, not an acceptance claim: no live provider run, terminal window
 or packaged Desktop build is covered here.
 
+## 2026-12-02 — bounded continuity (current)
+
+Rechecked against the pinned SDK 1.5.0 declarations and the real factory:
+
+- `agent_end` is not final idle; `agent_settled` is. Continuity therefore keys
+  one pending decision and observes progress at `agent_settled`.
+- `pi.sendMessage({...}, {triggerTurn:true})` starts one turn when idle but is
+  fire-and-forget: delivery is not an acknowledgement. The provider-request
+  proof lives in `composed-provider.test.ts`.
+- One decision is retried at most twice while idle and unchanged, then surfaced
+  as a warning. A stale key/revision, real progress, user stop, mode exit, run
+  replacement, rewind or shutdown cancels it. A one-shot print/JSON host cannot
+  receive a report and refuses to bind a run.
+- This does not revive the superseded automatic acceptance engine.
+
 ## Working trees
 
 | Repository | State at capture |

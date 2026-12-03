@@ -89,3 +89,65 @@ test(
     }
   },
 );
+
+test(
+  "real SDK: a report sent after final idle starts exactly one response",
+  { timeout: 15_000 },
+  async () => {
+    const { cwd, agentDir } = tmpProject();
+    const faux = fauxProvider();
+    const modelRuntime = await ModelRuntime.create();
+    modelRuntime.registerNativeProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage("first response"),
+      fauxAssistantMessage("continuity response"),
+    ]);
+
+    let settled = 0;
+    const resourceLoader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      extensionFactories: [
+        (pi) => {
+          pi.on("agent_settled", () => {
+            settled += 1;
+            if (settled !== 1) return;
+            // Delivery is fire-and-forget; only the extra provider request
+            // proves the host actually started the next turn.
+            pi.sendMessage(
+              {
+                customType: "continuity-report",
+                content: "A recorded report still needs the next action.",
+                display: false,
+              },
+              { triggerTurn: true, deliverAs: "steer" },
+            );
+          });
+        },
+      ],
+    });
+    await resourceLoader.reload();
+
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime,
+      model: faux.getModel(),
+      resourceLoader,
+      sessionManager: SessionManager.inMemory(cwd),
+      settingsManager: SettingsManager.inMemory({
+        compaction: { enabled: false },
+        retry: { enabled: false },
+      }),
+      tools: [],
+    });
+
+    try {
+      await session.prompt("start");
+      assert.equal(settled >= 1, true);
+      assert.equal(faux.state.callCount, 2, "the idle wake started one more request");
+    } finally {
+      session.dispose();
+    }
+  },
+);

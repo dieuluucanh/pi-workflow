@@ -973,6 +973,8 @@ export async function driveBoundaryTurns(
 export interface FakeCtxOptions {
   cwd: string;
   hasUI?: boolean;
+  /** Host mode; one-shot print/JSON cannot receive an async report. */
+  mode?: "tui" | "rpc" | "print" | "json";
   branch?: unknown[];
   selectAnswer?: string | undefined;
   /** Per-dialog answers, consumed in order before falling back to selectAnswer. */
@@ -1057,7 +1059,7 @@ export function makeFakeCtx(over: FakeCtxOptions) {
   let pendingMessages = over.pendingMessages === true;
   const ctx = {
     cwd: over.cwd,
-    mode: "tui",
+    mode: over.mode ?? "tui",
     hasUI: over.hasUI === true,
     signal: over.signal,
     isIdle: () => idle,

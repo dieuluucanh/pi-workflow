@@ -313,7 +313,7 @@ function acceptanceArgs(run: OrchestratorRun, row: OrchestratorRunRow): string {
   }, expectedRevision ${row.revision} (the ROW revision, not the TODO-list revision)`;
 }
 
-function retryText(row: OrchestratorRunRow, budget: RowRoundBudget): string {
+function retryText(_row: OrchestratorRunRow, budget: RowRoundBudget): string {
   return `use orchestrator_retry for a FRESH child (${describeRoundHistory(budget)}; ${budget.remaining} round${
     budget.remaining === 1 ? "" : "s"
   } left)`;
@@ -419,6 +419,13 @@ export function selectNextAction(
     const budget = budgetOf(row, input.maxAttemptsPerRow);
     const evaluation = evaluationOf(row);
     const args = acceptanceArgs(run, row);
+    if (evaluation.eligible) {
+      return {
+        kind: "accept",
+        rowRef: row.ref,
+        text: `Row ${row.ref}'s report is recorded and its Build child is retained warm${budget.state !== "ok" ? ` at its ${budget.max}-round cap` : ""}. Every machine check is satisfied by this attempt's evidence. Close it with orchestrator_accept (${args}) — routine acceptance needs no user approval and is allowed on the last round. Acceptance releases the child first; never mark it done with workflow_todo.`,
+      };
+    }
     if (budget.state !== "ok") {
       return {
         kind: "escalate",
@@ -427,9 +434,9 @@ export function selectNextAction(
           budget.unknown
             ? "its work-round history is UNKNOWN (migrated pre-v2 row)"
             : `it is at its ${budget.max}-round cap (${describeRoundHistory(budget)})`
-        }. Do NOT start another repair round: inspect the retained evidence (orchestrator_status with rowRef ${row.ref}${
+        } and the report is not acceptable yet. Do NOT start another repair round: inspect the retained evidence (orchestrator_status with rowRef ${row.ref}${
           latest ? ` and attemptId ${latest.attemptId}` : ""
-        }), then accept only if the checklist/evidence is genuinely complete (${args}) or ask the user to decide: accept with evidence, authorize re-scoping, or explicitly raise workflow.orchestrator.maxAttemptsPerRow. ${ATTEMPT_CAP_AUDIT_HINT}`,
+        }), then close the row with orchestrator_skip {kind:"unresolved", reason, remainingChecks} and continue eligible rows; the run ends terminal incomplete. No user approval is required. ${ATTEMPT_CAP_AUDIT_HINT}`,
       };
     }
     if (evaluation.eligible) {
@@ -476,6 +483,13 @@ export function selectNextAction(
         text: `Row ${reportRow.ref}'s latest attempt is recorded as running but no child owns the session (reload/interruption), while an older report is still displayed. Those are different rounds: do not treat the old report as this attempt's report. Reconcile the run record (${evidencePointer}) or retry fresh if its budget allows; do not dispatch another row blindly.`,
       };
     }
+    if (evaluation.eligible) {
+      return {
+        kind: "accept",
+        rowRef: reportRow.ref,
+        text: `Row ${reportRow.ref} has a recorded report whose latest attempt ${latest?.attemptId ?? "unknown"} (row revision ${reportRow.revision}) satisfies every machine check${budget.state !== "ok" ? ` even at the ${budget.max}-round cap` : ""}. Close it with orchestrator_accept: ${args}. Routine acceptance needs no user approval; never accept incomplete evidence and never mark it done with workflow_todo.${releaseNote}`,
+      };
+    }
     if (budget.state !== "ok") {
       return {
         kind: "escalate",
@@ -486,7 +500,7 @@ export function selectNextAction(
           budget.unknown
             ? "its work-round history is UNKNOWN (migrated pre-v2 row)"
             : `the row is at its ${budget.max}-round cap (${describeRoundHistory(budget)})`
-        }. Do not start another round: inspect the retained evidence (${evidencePointer}), then accept only if the checklist/evidence is complete (${args}) or ask the user for a decision/authorized re-scope.${releaseNote} ${ATTEMPT_CAP_AUDIT_HINT}`,
+        }, and the report is not acceptable yet. Inspect the retained evidence (${evidencePointer}), then close the row with orchestrator_skip {kind:"unresolved", reason, remainingChecks} and continue eligible rows; the run ends terminal incomplete. No user approval is required.${releaseNote} ${ATTEMPT_CAP_AUDIT_HINT}`,
       };
     }
     if (failedRound) {
@@ -832,7 +846,7 @@ function boundedDetail(text: string, max: number): string {
 }
 
 function evidenceBlocks(
-  attempt: OrchestratorAttempt,
+  _attempt: OrchestratorAttempt,
   evidence: OrchestratorAttemptEvidence,
   page: number,
   pageSize: number,
@@ -929,11 +943,16 @@ function evidenceBlocks(
   const skipped = pageView(evidence.skipped, page, pageSize);
   lines.push(pageLine(skipped, page, "skipped checks"));
   for (const check of skipped.items) {
+    const provenance =
+      check.source && check.source !== "unknown"
+        ? ` · ${check.source}`
+        : " · legacy/unknown";
+    const code = check.code ? ` [${check.code}]` : "";
     lines.push(
       `- [${check.policy ? "policy refusal" : "in-scope/unavailable"}] ${oneLine(
         check.check,
         200,
-      )} — ${oneLine(check.reason, 240)}`,
+      )}${provenance}${code} — ${oneLine(check.reason, 240)}`,
     );
   }
   if (evidence.notes.length > 0) {

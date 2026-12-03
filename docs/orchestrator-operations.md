@@ -284,6 +284,14 @@ The supported start-row shape is the flattened `orchestrator_start.steps` object
   allowlist and the required set, and `explore` is removed from the allowlist so
   a no-shell row cannot launch a subagent that uses shell. `workflow_todo`
   remains mandatory and bootstrap still fails if a required tool is absent.
+- **The declared row contract is the only permission source.** Dispatch,
+  retry and repair prose is advisory and can never add or remove a tool. A bare
+  standalone line `No shell` / `No shell.` with no matching structured
+  restriction is a typed `unstructured_no_shell` preflight refusal: nothing is
+  dispatched, the row contract is not written, and no round is charged. Scoped
+  clauses (`no shell search writes`), negated sentences, quoted text, fenced or
+  indented code and marked log/transcript lines are ordinary prose. Declare an
+  intended ban at `orchestrator_start`; prose is never a permission channel.
 - Restrictions are enforced at the child's execution gate even if a tool is
   later reactivated, and refusals are reported explicitly. A contract change
   after a child was created requires a fresh child; a warm reported child with a
@@ -297,12 +305,36 @@ Independently versioned compatibility:
   `forbiddenTools: []`, `shellQuarantine: false`) without erasing a known
   persisted row contract. Malformed fields and unknown versions are refused in
   both the custom-entry and JSON-message forms.
-- Run schema `ORCHESTRATOR_RUN_SCHEMA_VERSION` is 2. A v1 snapshot migrates
-  explicitly: rows, the run phase and report text are preserved, `revision`
-  starts at 0, attempts are marked `attemptsUnknown`, and legacy acceptance stays
-  `not_evaluated`. Completed legacy rows stay completed, but an unaccepted legacy
-  report cannot pass the new acceptance gate without new evidence or a separately
-  authorized override.
+- Run schema `ORCHESTRATOR_RUN_SCHEMA_VERSION` is set by the run module and
+  bumped whenever the persisted row/disposition shape changes; supported legacy
+  readers migrate explicitly (rows, phase and report text preserved, `revision`
+  initialized, historical attempts marked unknown, legacy acceptance
+  `not_evaluated`). Completed legacy rows stay completed, but an unaccepted
+  legacy report cannot pass the acceptance gate without new evidence or a
+  separately authorized override. Check `orchestrator-run.ts` for the current
+  value rather than relying on a number in prose.
+
+## Undone dispositions and continuity
+
+`orchestrator_skip` closes ONE row as undone, never accepted: `policy_undone`
+(a public policy forbids required work, e.g. `workflow.commitPolicy: never`),
+`dependency_blocked` (an unmet declared prerequisite), or `unresolved`. It
+requires the exact run/row revision (and latest attempt id when an attempt
+exists), releases a report-ready child first, and never mints evidence or a
+completion receipt. The bound TODO row is cancelled for presentation only.
+
+Rows have optional `dependsOn` earlier refs. **Omitted means no declared
+prerequisite**, so a plain-string run keeps running after an undone row; only
+declared dependents are marked `dependency_blocked` transitively. When no
+further row can run, the run ends terminal `incomplete`, naming accepted,
+undone and not-run checks. A paused-at-cap run can still be closed this way;
+review is never blocked by the cap.
+
+Continuity is bounded: one pending decision is keyed by run/row/attempt/revision.
+The extension sends one wake, then at most two nudges when the parent is idle
+and made no progress. `sendMessage` is fire-and-forget, so delivery alone is
+not progress; a changed fingerprint cancels the nudges. One-shot print/JSON
+hosts refuse to bind a run because they exit before a report can arrive.
 
 ## Acceptance, revisions and completion
 

@@ -15,6 +15,7 @@ import {
   nextPendingRow,
   recordAbort,
   recordAbortIfCurrent,
+  recordDependentDispositions,
   recordDispatch,
   recordDispatchIfNotReported,
   recordFailure,
@@ -26,6 +27,7 @@ import {
   runRowsSettled,
   setRowAcceptanceChecklist,
   setRowContract,
+  setRowDisposition,
   setRowInstruction,
   setRunPhase,
   startAttempt,
@@ -290,8 +292,8 @@ test("run: interrupted, cancelled and paused phases survive a restore", () => {
   assert.equal(cancelledFromIdle?.phase, "cancelled", "a reload must not revive a cancelled run as idle");
 });
 
-test("run: only completed and cancelled are terminal phases", () => {
-  assert.deepEqual([...TERMINAL_RUN_PHASES], ["completed", "cancelled"]);
+test("run: completed, cancelled and incomplete are terminal phases", () => {
+  assert.deepEqual([...TERMINAL_RUN_PHASES], ["completed", "cancelled", "incomplete"]);
   for (const phase of ["completed", "cancelled"] as const) {
     assert.equal(isTerminalRunPhase(phase), true, `${phase} must be terminal`);
   }
@@ -417,10 +419,10 @@ function rowOf(run: OrchestratorRun, ref = "1"): OrchestratorRunRow {
 }
 
 test("run v2: a new row starts at revision 0 with an empty attempt history", () => {
-  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 3);
+  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 4);
   assert.equal(ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION, 1);
   const run = createOrchestratorRun({ title: "defaults", steps: ["one"], now: 10 });
-  assert.equal(run.schemaVersion, 3);
+  assert.equal(run.schemaVersion, 4);
   const row = rowOf(run);
   assert.equal(row.revision, 0);
   assert.deepEqual(row.attempts, []);
@@ -1103,7 +1105,7 @@ test("run v2: a new snapshot round-trips every new field", () => {
 
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(accepted.run)));
   assert.deepEqual(restored, accepted.run);
-  assert.equal(restored?.schemaVersion, 3);
+  assert.equal(restored?.schemaVersion, 4);
   assert.equal(restored?.rows[0]?.attempts.length, 2);
 });
 
@@ -1137,7 +1139,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
       `revision ${String(revision)} must be rejected`,
     );
   }
-  for (const version of [0, 4, 99, undefined, "1"]) {
+  for (const version of [0, 5, 99, undefined, "1"]) {
     assert.equal(
       restoreOrchestratorRun({ ...base, schemaVersion: version }),
       undefined,
@@ -1146,8 +1148,8 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
   }
   assert.equal(
     restoreOrchestratorRun({ ...base, schemaVersion: 3 })?.schemaVersion,
-    3,
-    "a v3 snapshot loads",
+    4,
+    "a v3 snapshot loads and migrates to the current shape",
   );
 
   const attempt = {
@@ -1402,6 +1404,8 @@ function sampleEvidence(): OrchestratorAttemptEvidence {
         check: "bash `git commit`",
         reason: "Commit policy is 'never'",
         policy: true,
+        source: "host_policy" as const,
+        code: "host_commit_policy",
       },
     ],
     skippedRetention: {
@@ -1436,6 +1440,50 @@ test("run v2: attempt evidence is retained and survives a snapshot round-trip", 
   );
   assert.ok(restored);
   assert.deepEqual(latestAttempt(rowOf(restored!))?.evidence, evidence);
+});
+
+test("run: pre-upgrade skipped evidence loads as legacy/unknown without discarding the attempt", () => {
+  const created = createOrchestratorRun({ title: "legacy evidence", steps: ["one"], now: 1 });
+  const dispatched = recordDispatch(created, {
+    rowRef: "1",
+    instruction: "go",
+    attemptId: "a1",
+    now: 10,
+  });
+  const evidence = sampleEvidence();
+  // The pre-upgrade shape: no source/code fields exist yet.
+  evidence.skipped = [
+    { check: "bash `git commit`", reason: "Commit policy is 'never'", policy: true },
+  ];
+  evidence.skippedRetention = {
+    observed: 1,
+    retained: 1,
+    omitted: 0,
+    truncated: false,
+  };
+  const reported = recordReportIfCurrent(dispatched, {
+    rowRef: "1",
+    attemptId: "a1",
+    report: "done",
+    evidence,
+    now: 20,
+  });
+  const restored = restoreOrchestratorRun(
+    JSON.parse(JSON.stringify(reported.run)),
+  );
+  assert.ok(restored, "an old skipped shape must not discard the run");
+  const restoredEvidence = latestAttempt(rowOf(restored!))?.evidence;
+  assert.ok(restoredEvidence, "the attempt evidence is retained");
+  const skipped = restoredEvidence.skipped[0];
+  assert.equal(skipped?.source, "unknown", "provenance is never trusted");
+  assert.equal(skipped?.code, "legacy_unknown");
+  assert.equal(skipped?.policy, true, "the historical flag is kept for display");
+  assert.equal(
+    restoredEvidence.commands.length,
+    1,
+    "the rest of the attempt survives the legacy entry",
+  );
+  assert.deepEqual(restoredEvidence.baseline, evidence.baseline);
 });
 
 test("run v2: coverage and retention omissions survive a restore truthfully", () => {
@@ -1668,4 +1716,48 @@ test("run v2: a persisted criterion with a malformed check fails closed", () => 
     intact.rows[0]?.acceptance.items.map((item) => [item.id, item.check]),
     [["tests", { kind: "coverage" }]],
   );
+});
+
+test("run v4: dispositions, explicit dependencies and incomplete restore truthfully", () => {
+  const created = createOrchestratorRun({
+    title: "dispositions",
+    steps: [
+      "one",
+      { text: "two", dependsOn: ["1"] },
+      { text: "three", dependsOn: ["2"] },
+      "four",
+    ],
+    now: 1,
+  });
+  assert.equal(created.rows[1]?.dependsOn?.[0], "1");
+  assert.equal(created.rows[3]?.dependsOn, undefined, "plain text has no declared edge");
+
+  const disposed = setRowDisposition(created, {
+    rowRef: "2",
+    kind: "policy_undone",
+    reason: "workflow.commitPolicy: never blocked the required commit",
+    basis: "report",
+    attemptId: "a2",
+    remainingChecks: ["commit"],
+    now: 10,
+  });
+  const cascaded = recordDependentDispositions(disposed, 11);
+  assert.equal(cascaded.rows[1]?.disposition?.kind, "policy_undone");
+  assert.equal(cascaded.rows[2]?.disposition?.kind, "dependency_blocked");
+  assert.equal(
+    cascaded.rows[3]?.disposition,
+    undefined,
+    "a plain/independent row is not blocked merely because an earlier row was undone",
+  );
+
+  const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(cascaded)));
+  assert.ok(restored, "v4 snapshots still load");
+  assert.equal(restored!.rows[1]?.disposition?.kind, "policy_undone");
+  assert.equal(restored!.rows[2]?.disposition?.kind, "dependency_blocked");
+  assert.deepEqual(restored!.rows[1]?.dependsOn, ["1"]);
+  assert.equal(restored!.rows[2]?.disposition?.decidedRevision, cascaded.rows[2]!.revision - 1);
+
+  const incomplete = setRunPhase(restored!, "incomplete");
+  assert.equal(isTerminalRunPhase(incomplete.phase), true);
+  assert.equal(restoreOrchestratorRun(JSON.parse(JSON.stringify(incomplete)))?.phase, "incomplete");
 });

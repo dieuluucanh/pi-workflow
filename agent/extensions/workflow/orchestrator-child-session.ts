@@ -10,6 +10,7 @@ import {
   createInProcessChildSession,
   type InProcessChildSession,
 } from "./in-process-child.ts";
+import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
 import {
   ORCHESTRATOR_CHILD_ENTRY,
   ORCHESTRATOR_CHILD_MANDATORY_TOOL,
@@ -43,6 +44,14 @@ export const ORCHESTRATOR_CHILD_REQUIRED_TOOLS = [
   "workflow_todo",
 ] as const;
 
+/** A tool the effective policy removed, with why (for preflight/report facts). */
+export interface OrchestratorChildDisabledToolFact {
+  tool: string;
+  code: string;
+  source: "declared_contract" | "legacy_restriction";
+  remediation: string;
+}
+
 /** The effective, contract-aware child tool sets. */
 export interface OrchestratorChildToolSelection {
   /** The exact allowlist passed to the SDK session. */
@@ -53,6 +62,8 @@ export interface OrchestratorChildToolSelection {
   forbiddenTools: string[];
   /** True when the row may not execute shell at all. */
   shellQuarantine: boolean;
+  /** Every tool the declared/no-shell policy removed, with reason codes. */
+  disabledFacts: OrchestratorChildDisabledToolFact[];
 }
 
 export type OrchestratorChildToolResolution =
@@ -121,8 +132,74 @@ export function resolveOrchestratorChildToolPolicy(input?: {
       requiredTools,
       forbiddenTools: forbidden,
       shellQuarantine: noShell,
+      disabledFacts: disabledToolFacts({
+        contract,
+        forbidden,
+        noShell,
+        extraTools: input?.extraTools,
+      }),
     },
   };
+}
+
+/**
+ * Every tool this policy removed, with a stable code. The row contract is the
+ * permission source, so a disabled bash is `declared_contract`; a no-shell row
+ * also removes `explore` because it could reacquire shell.
+ */
+function disabledToolFacts(input: {
+  contract: OrchestratorChildContract;
+  forbidden: readonly string[];
+  noShell: boolean;
+  extraTools?: readonly string[];
+}): OrchestratorChildDisabledToolFact[] {
+  const facts: OrchestratorChildDisabledToolFact[] = [];
+  const seen = new Set<string>();
+  const explicitlyForbidden = new Set(
+    input.contract.forbiddenTools.map((tool) => tool.trim().toLowerCase()),
+  );
+  for (const tool of input.forbidden) {
+    if (tool === ORCHESTRATOR_CHILD_MANDATORY_TOOL) continue;
+    seen.add(tool);
+    const normalized = tool.toLowerCase();
+    const implicitShell =
+      input.noShell &&
+      !explicitlyForbidden.has(normalized) &&
+      (normalized === "bash" || normalized === "powershell");
+    facts.push({
+      tool,
+      code: implicitShell
+        ? HOST_REFUSAL_CODES.rowContractNoShell
+        : HOST_REFUSAL_CODES.rowContractForbiddenTool,
+      source: "declared_contract",
+      remediation: implicitShell
+        ? "This row is declared shell-free; use read/grep/find/ls/edit/write and report any required shell check as not run."
+        : "The row contract forbids this tool; do not retry it and report the refusal.",
+    });
+  }
+  if (input.noShell) {
+    for (const tool of ["bash", "powershell"] as const) {
+      if (seen.has(tool)) continue;
+      seen.add(tool);
+      facts.push({
+        tool,
+        code: HOST_REFUSAL_CODES.rowContractNoShell,
+        source: "declared_contract",
+        remediation:
+          "This row is declared shell-free; use read/grep/find/ls/edit/write and report any required shell check as not run.",
+      });
+    }
+    if (!seen.has(ORCHESTRATOR_CHILD_SUBAGENT_TOOL)) {
+      facts.push({
+        tool: ORCHESTRATOR_CHILD_SUBAGENT_TOOL,
+        code: HOST_REFUSAL_CODES.rowContractNoShellExplore,
+        source: "declared_contract",
+        remediation:
+          "A no-shell row may not launch a shell-capable subagent; do the work with the row's own tools.",
+      });
+    }
+  }
+  return facts;
 }
 
 /** Raised when a row contract cannot produce a runnable child toolset. */

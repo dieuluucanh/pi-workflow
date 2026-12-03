@@ -154,7 +154,7 @@ function prepared(options: {
   ports: AcceptancePorts;
 } {
   const created = {
-    schemaVersion: 3 as const,
+    schemaVersion: 4 as const,
     runId: "run-accept",
     title: "acceptance",
     rows: [

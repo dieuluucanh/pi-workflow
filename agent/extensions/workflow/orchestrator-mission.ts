@@ -16,7 +16,7 @@
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
 
 export const ORCHESTRATOR_CONTEXT_ENTRY = "workflow-orchestrator-context";
-export const ORCHESTRATOR_MISSION_VERSION = 10 as const;
+export const ORCHESTRATOR_MISSION_VERSION = 11 as const;
 
 /** `unbound` means no run is bound yet; preparation is still available. */
 export type OrchestratorPhase = OrchestratorRunPhase | "unbound";
@@ -52,7 +52,7 @@ function nextLine(state: OrchestratorMissionState): string {
     case "running":
       return "Next action: end your turn; the child's report wakes you (do not poll).";
     case "paused":
-      return "Next action: /orchestrator resume continues a warm PAUSED invocation in the same round and consumes NO new work round; orchestrator_continue is only for a recorded report, and orchestrator_retry starts a fresh child. If the run was paused by the per-row work-round cap instead, do not retry: accept the row with evidence, ask the user to authorize re-scoping, or have the user explicitly raise workflow.orchestrator.maxAttemptsPerRow.";
+      return "Next action: /orchestrator resume continues a warm PAUSED invocation in the same round and consumes NO new work round; orchestrator_continue is only for a recorded report, and orchestrator_retry starts a fresh child. If the run was paused by the per-row work-round cap instead, do not retry: review and accept a genuinely complete report, or close the row with orchestrator_skip (unresolved) and finish incomplete.";
     case "interrupted":
       return "Next action: explain the blocker, then orchestrator_retry re-dispatches the stored row instruction with your amendment.";
     case "cancelled":
@@ -86,13 +86,13 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "6. Never edit the plan file. Cross-repo work is multiple rows, never one row touching two roots.",
     "",
     "Blocker routing (the report's `Suggested:` line implements this):",
-    "- External / out of scope: do not re-dispatch. If a child is still live (starting/running/paused/settling), call orchestrator_abort first. Record the deviation and carry it into your final report. Do NOT mark the row done with workflow_todo: a bound run row closes only through orchestrator_accept.",
+    "- External / public policy: do not re-dispatch and do not ask the user to unblock normal execution. If a child is still live (starting/running/paused/settling), call orchestrator_abort first. Close the row with orchestrator_skip `{kind: \"policy_undone\", reason, remainingChecks}`: it records the work as UNDONE, never accepted, and never claims an unrun check passed. Then continue the next eligible row. Declared dependents are marked dependency_blocked; plain-string rows stay eligible.",
     "- Internal / in scope and the child is still report-ready/warm: call orchestrator_continue with the row ref and a SHORT bounded repair. It reuses the SAME child/session and task-local TODOs with a NEW attempt id; the stored row instruction stays the base, so never paste it back. It refuses unrecorded settling/paused/running work.",
     "- Internal / in scope but the child was released (warm window expired, abort, contract/toolset change): call orchestrator_retry with amended `instructions`. Retry is always an explicit FRESH child and releases any retained reported child first. Do not start over by re-binding the run.",
     "- Repair and retry never commit acceptance by themselves; after YOUR review, call orchestrator_accept explicitly. That is a parent decision, not a request for user permission.",
     "- Acceptance evidence: a machine `check` is proved only from host-observed evidence and cannot be waived by your rationale. A criterion without a `check` needs your own bounded `reviews` rationale. A row with no acceptance list is a whole-row review against its text, recorded in `evidenceSummary`.",
-    "- A `check` that failed or did not run, lost/truncated evidence, or unresolved in-scope work means the row is NOT acceptable; repair it or report it blocked. A source-authoring row may be accepted as source authoring only when that is its agreed scope; authored tests are never reported as executed/passing, and an unavailable independent verification stays explicitly outstanding.",
-    "- Every route (orchestrator_dispatch, orchestrator_retry, orchestrator_continue, /orchestrator retry, /orchestrator resume) draws fresh work rounds from ONE persisted per-row budget (workflow.orchestrator.maxAttemptsPerRow, default 5, counting the initial dispatch). A paused→resume of the SAME unfinished invocation consumes no round. At the cap the tool returns code attempt_cap, the run is paused with the row named, and nothing else is attempted: review and accept the current report if it is genuinely complete; otherwise report the row blocked and ask the user only to authorize re-scoping or explicitly raise the setting. Never bypass the cap with another tool, a reset or an automatic plan edit; a migrated row whose history is unknown stays unknown and is refused the same way.",
+    "- A `check` that failed or did not run, lost/truncated evidence, or unresolved in-scope work means the row is NOT acceptable; repair it while a round remains, otherwise close it with orchestrator_skip (unresolved) and finish the run incomplete. Never ask the user to approve routine completion. A source-authoring row may be accepted as source authoring only when that is its agreed scope; authored tests are never reported as executed/passing, and an unavailable independent verification stays explicitly outstanding.",
+    "- Every route (orchestrator_dispatch, orchestrator_retry, orchestrator_continue, /orchestrator retry, /orchestrator resume) draws fresh work rounds from ONE persisted per-row budget (workflow.orchestrator.maxAttemptsPerRow, default 5, counting the initial dispatch). A paused→resume of the SAME unfinished invocation consumes no round. At the cap, review the current report first: accept it if it is genuinely complete; otherwise call orchestrator_skip with `kind: \"unresolved\"` and the remaining checks, then continue eligible rows. The run ends terminal `incomplete`, never completed, and no user approval is requested for a routine cap. Never bypass the cap with another tool, a reset or an automatic plan edit; a migrated row whose history is unknown stays unknown and follows the same route.",
     "",
     "After orchestrator_dispatch or orchestrator_continue, end your turn. The report is steered into your next step; do not poll orchestrator_status while the child works. Use orchestrator_status after a reload or when a report is unclear.",
     "Use orchestrator_abort only for a live child that must stop (it preserves the last report and leaves the row retryable). A report-ready child that must be dropped is released by orchestrator_retry (fresh) or orchestrator_accept, never by assuming it was already released.",

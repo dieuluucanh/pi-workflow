@@ -42,7 +42,7 @@ test("the mission routes external and in-scope blockers separately", () => {
   const text = buildOrchestratorMission({ phase: "idle" });
   assert.match(text, /Status:/);
   assert.match(text, /Suggested:/);
-  assert.match(text, /External \/ out of scope/i);
+  assert.match(text, /External \/ public policy/i);
   assert.match(text, /do not re-dispatch/i);
   assert.match(text, /orchestrator_abort/);
   assert.match(text, /Internal \/ in scope/i);
@@ -113,10 +113,10 @@ test("the mission teaches that a terminal run is replaceable", () => {
 });
 
 test("the mission version is bumped for the contract change", () => {
-  assert.equal(ORCHESTRATOR_MISSION_VERSION, 10);
+  assert.equal(ORCHESTRATOR_MISSION_VERSION, 11);
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
-    /mission v10/,
+    /mission v11/,
   );
 });
 

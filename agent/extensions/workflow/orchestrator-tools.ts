@@ -16,7 +16,7 @@
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 5 as const;
+export const TOOLS_SCHEMA_VERSION = 6 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -31,6 +31,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_retry",
   "orchestrator_abort",
   "orchestrator_accept",
+  "orchestrator_skip",
 ] as const;
 
 export type OrchestratorToolName = (typeof ORCHESTRATOR_TOOL_NAMES)[number];
@@ -159,7 +160,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_dispatch",
     description:
-      "Dispatch one run row to an in-process Build child with a comprehensive instruction derived from the plan. Omit rowRef to take the first pending row. The child owns its TODO list and verification; its report wakes the parent. The parent is the decision maker: review the report, then close the row with orchestrator_accept or repair it — do not ask the user for routine row approval, and never treat the child's report as committed acceptance by itself. Each started round counts against the row's shared work-round cap (workflow.orchestrator.maxAttemptsPerRow, default 5, including the initial dispatch); at the cap it refuses with code attempt_cap, pauses the run and names the row — never work around that with another route.",
+      "Dispatch one run row to an in-process Build child with a comprehensive instruction derived from the plan. Omit rowRef to take the first pending row. The child owns its TODO list and verification; its report wakes the parent. The parent is the decision maker: review the report, then close the row with orchestrator_accept or repair it — do not ask the user for routine row approval, and never treat the child's report as committed acceptance by itself. Each started round counts against the row's shared work-round cap (workflow.orchestrator.maxAttemptsPerRow, default 5, including the initial dispatch); at the cap it refuses with code attempt_cap and names the row: review the report, accept it if genuinely complete, or close the row with orchestrator_skip and continue eligible rows. Never work around the cap with another route.",
     parameters: {
       type: "object",
       properties: {
@@ -186,7 +187,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_continue",
     description:
-      "Continue the SAME retained Build child after its recorded report with a new work round (same session and task-local TODOs, new attempt id). Pass a short bounded repair naming what remains in scope; the stored row instruction is reused as the base, so do not paste it back. Only available while the child is report-ready and retained (its warm window has not expired) and its contract has not changed; after expiry or a contract change use orchestrator_retry (fresh). It never accepts a row and never starts a fresh child. The round is charged to the SAME per-row budget as dispatch/retry; at the cap it refuses with code attempt_cap and the retained child keeps its original retention window.",
+      "Continue the SAME retained Build child after its recorded report with a new work round (same session and task-local TODOs, new attempt id). Pass a short bounded repair naming what remains in scope; the stored row instruction is reused as the base, so do not paste it back. Only available while the child is report-ready and retained (its warm window has not expired) and its contract has not changed; after expiry or a contract change use orchestrator_retry (fresh). It never accepts a row and never starts a fresh child. The round is charged to the SAME per-row budget as dispatch/retry; at the cap it refuses with code attempt_cap and the retained child keeps its original retention window; review the report, then accept if complete or close the row with orchestrator_skip.",
     parameters: {
       type: "object",
       properties: {
@@ -246,7 +247,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_retry",
     description:
-      "Re-dispatch the current or named row and start a FRESH in-process Build child for it (a retained report-ready child is released first). Use orchestrator_continue instead when the child is still warm and only a bounded repair is needed. Pass `instructions` to amend the stored instruction when the previous attempt left in-scope work unfinished; the amended instruction is stored for later retries. This is recovery, not acceptance: a compliant row is still closed through orchestrator_accept with the new report's identity and row revision. A fresh round is one more charge against the row's shared cap; at the cap it refuses with code attempt_cap instead of retrying.",
+      "Re-dispatch the current or named row and start a FRESH in-process Build child for it (a retained report-ready child is released first). Use orchestrator_continue instead when the child is still warm and only a bounded repair is needed. Pass `instructions` to amend the stored instruction when the previous attempt left in-scope work unfinished; the amended instruction is stored for later retries. This is recovery, not acceptance: a compliant row is still closed through orchestrator_accept with the new report's identity and row revision. A fresh round is one more charge against the row's shared cap; at the cap it refuses with code attempt_cap instead of retrying; review the report, then accept if complete or close the row with orchestrator_skip.",
     parameters: {
       type: "object",
       properties: {
@@ -349,6 +350,63 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         "expectedAttemptId",
         "expectedRevision",
         "evidenceSummary",
+      ],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_skip",
+    description:
+      "Record an authoritative UNDONE disposition for one row without accepting it. Use `policy_undone` when a public host policy (for example workflow.commitPolicy: never) forbids a required operation, `dependency_blocked` when an explicit/later-discovered prerequisite is unmet, and `unresolved` when the row is genuinely unfinished (including at the round cap). The row is never marked completed and no acceptance receipt is minted. Requires the exact current run id, row revision and (for report/preflight kinds) the latest attempt id from orchestrator_status. It releases a report-ready child first and refuses while a child is working. Declared dependents are then skipped transitively; undeclared/plain-string rows stay eligible, and the run ends as terminal `incomplete` once nothing else can run.",
+    parameters: {
+      type: "object",
+      properties: {
+        rowRef: {
+          type: "string",
+          description: "Row ref (1..N) to close as undone.",
+        },
+        expectedRunId: {
+          type: "string",
+          description: "The current run id from orchestrator_status.",
+        },
+        expectedAttemptId: {
+          type: ["string", "null"],
+          description:
+            "The latest attempt id for the row; null ONLY for a dependency/preflight disposition with no attempt, or an identity-less migrated legacy row.",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "The ROW revision from orchestrator_status (not the TODO-list revision). A stale value is refused.",
+        },
+        kind: {
+          type: "string",
+          enum: ["policy_undone", "dependency_blocked", "unresolved"],
+          description:
+            "policy_undone = a public policy forbids required work; dependency_blocked = an unmet prerequisite; unresolved = genuinely unfinished.",
+        },
+        reason: {
+          type: "string",
+          description:
+            "Concrete reason: the policy/refusal code or unmet prerequisite ref, which required check remains, and what was verified.",
+        },
+        remainingChecks: {
+          type: "array",
+          maxItems: 50,
+          items: { type: "string" },
+          description:
+            "Checks that did not run, so the final result names them as not run.",
+        },
+      },
+      required: [
+        "rowRef",
+        "expectedRunId",
+        "expectedAttemptId",
+        "expectedRevision",
+        "kind",
+        "reason",
       ],
       additionalProperties: false,
     },

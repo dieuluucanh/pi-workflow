@@ -26,6 +26,7 @@ import {
   commandFromEnd,
   commandFromStart,
   isCommandTool,
+  HOST_REFUSAL_CODES,
   mutationFromEnd,
   normalizeObservedCommands,
   parsePorcelainPaths,
@@ -459,7 +460,7 @@ test("the baseline path cap is bounded", () => {
 
 // ── Dirty-tree delta completeness (row 6 repair) ─────────────────────
 
-function baselineWith(status: string, hashes: GitScript["hashes"] = {}) {
+function baselineWith(_status: string, hashes: GitScript["hashes"] = {}) {
   return captureAttemptBaseline({
     root: "/repo",
     runGit: fakeGit({ status: porcelain([]), head: HEAD, ...(hashes ? { hashes } : {}) }),
@@ -663,6 +664,49 @@ test("retention keeps an early failure and reports exact omission counts", () =>
   assert.equal(retained.omitted, 37);
   assert.equal(retained.truncated, true);
   assert.ok(retained.commands.some((command) => command.id === "c0"));
+});
+
+test("host refusal facts merge ahead of derived command skips", () => {
+  const commands: ObservedCommand[] = [
+    {
+      id: "s1",
+      tool: "bash",
+      command: "npm test",
+      commandTruncated: false,
+      redacted: false,
+      observedAt: 1,
+      status: "not_run",
+      durationMs: undefined,
+      detail: "the tool is not available",
+    },
+  ];
+  const retained = retainSkippedChecks(commands, 10, [
+    {
+      check: "tool `bash` (execute tool)",
+      reason: "forbidden by this row's contract",
+      source: "declared_contract",
+      code: HOST_REFUSAL_CODES.rowContractNoShell,
+      tool: "bash",
+      action: "execute tool",
+      criterionId: "check-1",
+      contractKey: '{"noShell":true}',
+      remediation: "report the refusal",
+    },
+  ]);
+  assert.equal(retained.observed, 2);
+  assert.equal(retained.retained, 2);
+  assert.equal(retained.checks[0]?.source, "declared_contract");
+  assert.equal(
+    retained.checks[0]?.code,
+    HOST_REFUSAL_CODES.rowContractNoShell,
+  );
+  assert.equal(retained.checks[0]?.criterionId, "check-1");
+  assert.equal(retained.checks[0]?.policy, true);
+  assert.equal(retained.checks[1]?.source, "host_policy");
+  assert.equal(
+    retained.checks[1]?.code,
+    HOST_REFUSAL_CODES.legacyUnknown,
+  );
 });
 
 test("skipped-check retention reports exact omissions as well", () => {

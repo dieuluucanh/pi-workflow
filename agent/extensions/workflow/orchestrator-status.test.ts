@@ -299,7 +299,7 @@ test("reported is labelled warm and offers continue before the checks are evalua
   assert.doesNotMatch(text, /Working|Verifying|already disposed/i);
   assert.match(text, /report is recorded and its Build child is retained warm/);
   assert.match(text, /orchestrator_continue/);
-  assert.match(text, /You are the decision maker/);
+  assert.match(text, /Every machine check is satisfied by this attempt's evidence/);
 
   const action = selectNextAction(input);
   assert.equal(action.kind, "accept");
@@ -323,7 +323,7 @@ test("reported + satisfied evidence suggests accept with copyable identity/revis
   assert.equal(row.ref, rowRef);
 });
 
-test("reported at the cap escalates and never recommends another repair", () => {
+test("reported at the cap accepts eligible evidence instead of asking the user", () => {
   let run = baseRun();
   for (let round = 0; round < 5; round += 1) {
     run = startAttempt(run, {
@@ -349,10 +349,10 @@ test("reported at the cap escalates and never recommends another repair", () => 
   const text = formatOrchestratorStatus(input);
   assert.match(text, /5\/5 used/);
   const action = selectNextAction(input);
-  assert.equal(action.kind, "escalate");
-  assert.match(action.text, /Do NOT start another repair round/);
-  assert.doesNotMatch(action.text, /orchestrator_continue with rowRef/);
-  assert.match(action.text, /maxAttemptsPerRow/);
+  assert.equal(action.kind, "accept");
+  assert.match(action.text, /at its 5-round cap/);
+  assert.match(action.text, /orchestrator_accept/);
+  assert.doesNotMatch(action.text, /authorize re-scoping/);
 });
 
 test("migrated history stays UNKNOWN, never rendered as 0 used", () => {
@@ -506,6 +506,32 @@ test("terminal runs are sealed; every row settled finishes without dispatch", ()
 });
 
 // ── Evidence detail ──────────────────────────────────────────────────
+
+test("detail marks pre-upgrade skipped entries legacy/unknown", () => {
+  const evidence = mixedEvidence();
+  evidence.skipped = [
+    { check: "bash `git commit`", reason: "Commit policy is 'never'", policy: true },
+  ];
+  evidence.skippedRetention = {
+    observed: 1,
+    retained: 1,
+    omitted: 0,
+    truncated: false,
+  };
+  const { run, attemptId } = runWithReport({ evidence });
+  const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(run)));
+  assert.ok(restored, "the pre-upgrade snapshot still loads");
+  const detail = formatOrchestratorStatusDetail({
+    ...statusInput(restored!),
+    request: { rowRef: "1", attemptId, page: 1, pageSize: 20 },
+  });
+  assert.equal(detail.ok, true);
+  if (!detail.ok) return;
+  assert.match(detail.text, /legacy\/unknown/);
+  assert.match(detail.text, /\[legacy_unknown\]/);
+  assert.match(detail.text, /policy refusal/);
+  assert.match(detail.text, /- src\/a\.ts/, "the rest of the evidence still renders");
+});
 
 test("detail retrieves the actual retained evidence with visible outcomes", () => {
   const { run, attemptId } = runWithReport({ evidence: mixedEvidence() });

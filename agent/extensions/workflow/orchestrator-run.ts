@@ -18,16 +18,37 @@ import {
   normalizeOrchestratorChildContract,
   parseOrchestratorChildContract,
 } from "./orchestrator-child-contract.ts";
-import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
+import type {
+  OrchestratorAttemptEvidence,
+  SkippedCheck,
+  SkippedCheckSource,
+} from "./orchestrator-evidence.ts";
+import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 3 as const;
+const SKIPPED_SOURCES: ReadonlySet<string> = new Set([
+  "declared_contract",
+  "legacy_restriction",
+  "host_policy",
+  "shell_guard",
+  "capability",
+  "command_failure",
+  "unknown",
+]);
+
+function isSkippedSource(value: unknown): value is SkippedCheckSource {
+  return typeof value === "string" && SKIPPED_SOURCES.has(value);
+}
+
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 4 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
+export const ORCHESTRATOR_RUN_V3_SCHEMA_VERSION = 3 as const;
 /** Every schema version this module can migrate to the current shape. */
 const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V2_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V3_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
@@ -213,7 +234,8 @@ export type OrchestratorRunPhase =
   | "paused"
   | "interrupted"
   | "cancelled"
-  | "completed";
+  | "completed"
+  | "incomplete";
 
 export type OrchestratorWorkspaceKind = "git" | "plain";
 
@@ -229,6 +251,24 @@ export interface OrchestratorRunWorkspace {
   displayPath: string;
   /** Exactly one workspace is the session root. */
   primary: boolean;
+}
+
+/** How a settled row ended without acceptance. Never a completion receipt. */
+export type OrchestratorRowDispositionKind =
+  | "policy_undone"
+  | "dependency_blocked"
+  | "unresolved";
+
+export interface OrchestratorRowDisposition {
+  kind: OrchestratorRowDispositionKind;
+  reason: string;
+  /** Where the decision came from: a recorded report or pre-charge facts. */
+  basis: "report" | "preflight" | "manual";
+  at: number;
+  attemptId?: string;
+  /** The row revision the parent decided against (before the bump). */
+  decidedRevision: number;
+  remainingChecks?: string[];
 }
 
 export interface OrchestratorRunRow {
@@ -258,6 +298,10 @@ export interface OrchestratorRunRow {
   acceptance: OrchestratorRowAcceptance;
   /** Per-row execution restrictions enforced by the child tool/execution gates. */
   contract: OrchestratorRowContract;
+  /** Declared earlier-row prerequisites. Absent means no declared prerequisite. */
+  dependsOn?: string[];
+  /** A settled-but-unaccepted row: policy-undone/dependency-blocked/unresolved. */
+  disposition?: OrchestratorRowDisposition;
 }
 
 /** A start-time acceptance criterion the evaluator can check against evidence. */
@@ -279,6 +323,8 @@ export interface OrchestratorRunStepObject {
   shellQuarantine?: boolean;
   /** Persisted row acceptance criteria; absent means no checklist configured. */
   acceptance?: readonly OrchestratorRunAcceptanceCriterion[];
+  /** Earlier row refs this row needs. Omitted means no declared prerequisite. */
+  dependsOn?: readonly string[];
 }
 
 export type OrchestratorRunStep = string | OrchestratorRunStepObject;
@@ -497,19 +543,26 @@ function normalizeStep(step: OrchestratorRunStep): {
   workspace?: string;
   contract: OrchestratorRowContract;
   acceptance: OrchestratorAcceptanceItem[];
+  dependsOn: string[];
 } {
   if (typeof step === "string") {
     return {
       text: cleanText(step),
       contract: emptyContract(),
       acceptance: [],
+      dependsOn: [],
     };
   }
   if (!step || typeof step !== "object") {
-    return { text: "", contract: emptyContract(), acceptance: [] };
+    return { text: "", contract: emptyContract(), acceptance: [], dependsOn: [] };
   }
   const text = cleanText((step as { text?: unknown }).text);
   const workspace = cleanText((step as { workspace?: unknown }).workspace);
+  const dependsOn = Array.isArray((step as { dependsOn?: unknown }).dependsOn)
+    ? ((step as { dependsOn?: unknown[] }).dependsOn ?? [])
+        .map((ref) => cleanText(ref))
+        .filter((ref) => /^\d+$/.test(ref))
+    : [];
   const parsed = normalizeOrchestratorChildContract({
     hardConstraints: step.hardConstraints,
     forbiddenTools: step.forbiddenTools,
@@ -541,6 +594,7 @@ function normalizeStep(step: OrchestratorRunStep): {
       shellQuarantine: parsed.contract.shellQuarantine,
     },
     acceptance,
+    dependsOn,
   };
 }
 
@@ -595,6 +649,17 @@ function buildRows(
             }
           : emptyAcceptance(),
       contract: step.contract,
+      // Only earlier refs are valid prerequisites; a forward/self ref is
+      // dropped rather than turning a plain-string run into a blocked one.
+      ...(step.dependsOn.filter((dep) => Number(dep) < Number(ref)).length > 0
+        ? {
+            dependsOn: [
+              ...new Set(
+                step.dependsOn.filter((dep) => Number(dep) < Number(ref)),
+              ),
+            ],
+          }
+        : {}),
     });
   }
   return rows;
@@ -1298,7 +1363,82 @@ function normalizeAcceptanceItems(
   return out;
 }
 
-/** Define or refine the row acceptance checklist. One increment on change. */
+/** Set an authoritative undone disposition. One revision bump. */
+export function setRowDisposition(
+  run: OrchestratorRun,
+  input: {
+    rowRef: string;
+    kind: OrchestratorRowDispositionKind;
+    reason: string;
+    basis: "report" | "preflight" | "manual";
+    attemptId?: string;
+    remainingChecks?: readonly string[];
+    now?: number;
+  },
+): OrchestratorRun {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return run;
+  const reason = cleanText(input.reason).slice(0, 2_000);
+  if (!reason) return run;
+  const disposition: OrchestratorRowDisposition = {
+    kind: input.kind,
+    reason,
+    basis: input.basis,
+    at: input.now ?? Date.now(),
+    decidedRevision: row.revision,
+    ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+    ...(input.remainingChecks && input.remainingChecks.length > 0
+      ? {
+          remainingChecks: input.remainingChecks
+            .map((item) => cleanText(item))
+            .filter(Boolean)
+            .slice(0, 50),
+        }
+      : {}),
+  };
+  return touch(
+    run,
+    {
+      rows: run.rows.map((candidate) =>
+        candidate.ref === rowRef
+          ? { ...candidate, revision: nextRevision(candidate.revision), disposition }
+          : candidate,
+      ),
+    },
+    input.now,
+  );
+}
+
+/**
+ * Transitively mark declared dependents of a disposed row as
+ * `dependency_blocked`. Only explicit `dependsOn` edges are followed; a
+ * plain-string run has no declared edges, so every later row stays eligible
+ * (the user's "report it undone and continue next step" rule).
+ */
+export function recordDependentDispositions(
+  run: OrchestratorRun,
+  now: number = Date.now(),
+): OrchestratorRun {
+  let next = run;
+  for (const row of run.rows) {
+    if (row.disposition) continue;
+    const blockedBy = (row.dependsOn ?? []).find(
+      (dep) => runRow(next, dep)?.disposition !== undefined,
+    );
+    if (!blockedBy) continue;
+    const dep = runRow(next, blockedBy);
+    next = setRowDisposition(next, {
+      rowRef: row.ref,
+      kind: "dependency_blocked",
+      reason: `Declared prerequisite row ${blockedBy} is ${dep?.disposition?.kind ?? "undone"}: ${dep?.disposition?.reason ?? "no reason recorded"}. This row was not attempted and its checks did not run.`,
+      basis: "preflight",
+      now,
+    });
+  }
+  return next;
+}
+
 export function setRowAcceptanceChecklist(
   run: OrchestratorRun,
   input: {
@@ -1793,7 +1933,7 @@ export function setRunPhase(
  * must not revive it, and a new `orchestrator_start` replaces the record
  * instead. Kept as a tuple so the operator and `index.ts` share one list.
  */
-export const TERMINAL_RUN_PHASES = ["completed", "cancelled"] as const;
+export const TERMINAL_RUN_PHASES = ["completed", "cancelled", "incomplete"] as const;
 
 export type TerminalRunPhase = (typeof TERMINAL_RUN_PHASES)[number];
 
@@ -1804,6 +1944,13 @@ export function isTerminalRunPhase(
   return (TERMINAL_RUN_PHASES as readonly (OrchestratorRunPhase | undefined)[]).includes(
     phase,
   );
+}
+
+/** True once a row has an authoritative undone disposition. */
+export function rowDisposed(
+  row: OrchestratorRunRow | undefined,
+): boolean {
+  return row?.disposition !== undefined;
 }
 
 /**
@@ -2200,6 +2347,7 @@ function restoreAttemptEvidence(
   }
   const skipped = record.skipped;
   if (!Array.isArray(skipped)) return undefined;
+  const restoredSkipped: SkippedCheck[] = [];
   for (const check of skipped) {
     if (!isRecord(check)) return undefined;
     const entry = check;
@@ -2207,6 +2355,34 @@ function restoreAttemptEvidence(
       return undefined;
     }
     if (typeof entry.policy !== "boolean") return undefined;
+    // Pre-upgrade snapshots carry only {check, reason, policy}. They are kept
+    // for display with explicit legacy/unknown provenance: their historical
+    // flag is never trusted policy proof and never discards the attempt.
+    const source = isSkippedSource(entry.source) ? entry.source : "unknown";
+    const legacy = !isSkippedSource(entry.source);
+    const optional = (value: unknown): string | undefined =>
+      typeof value === "string" && value.trim() ? value : undefined;
+    const code =
+      optional(entry.code) ??
+      (legacy ? HOST_REFUSAL_CODES.legacyUnknown : undefined);
+    restoredSkipped.push({
+      check: entry.check,
+      reason: entry.reason,
+      policy: entry.policy,
+      source,
+      ...(code ? { code } : {}),
+      ...(optional(entry.tool) ? { tool: optional(entry.tool) } : {}),
+      ...(optional(entry.action) ? { action: optional(entry.action) } : {}),
+      ...(optional(entry.criterionId)
+        ? { criterionId: optional(entry.criterionId) }
+        : {}),
+      ...(optional(entry.contractKey)
+        ? { contractKey: optional(entry.contractKey) }
+        : {}),
+      ...(optional(entry.remediation)
+        ? { remediation: optional(entry.remediation) }
+        : {}),
+    });
   }
   const notes = record.notes;
   if (!Array.isArray(notes) || notes.some((note) => typeof note !== "string")) {
@@ -2242,7 +2418,7 @@ function restoreAttemptEvidence(
     ...(commandRetention ? { commandRetention } : {}),
     mutations: mutations as OrchestratorAttemptEvidence["mutations"],
     ...(mutationRetention ? { mutationRetention } : {}),
-    skipped: skipped as OrchestratorAttemptEvidence["skipped"],
+    skipped: restoredSkipped,
     ...(skippedRetention ? { skippedRetention } : {}),
     notes: notes as string[],
   };
@@ -2602,6 +2778,17 @@ function restoreRow(
   if (!contract) return undefined;
   const latest = attempts.length > 0 ? attempts[attempts.length - 1] : undefined;
   if (latest?.report && base.lastReport === undefined) return undefined;
+  const dependsOn = Array.isArray((row as { dependsOn?: unknown }).dependsOn)
+    ? ((row as { dependsOn?: unknown[] }).dependsOn ?? [])
+        .map((ref) => String(ref ?? "").trim())
+        .filter(
+          (dep) =>
+            /^\d+$/.test(dep) && Number(dep) > 0 && Number(dep) < Number(ref),
+        )
+    : [];
+  const disposition = restoreDisposition(
+    (row as { disposition?: unknown }).disposition,
+  );
   return {
     ...base,
     revision: row.revision,
@@ -2609,6 +2796,53 @@ function restoreRow(
     ...(row.attemptsUnknown === true ? { attemptsUnknown: true } : {}),
     acceptance,
     contract,
+    ...(dependsOn.length > 0 ? { dependsOn: [...new Set(dependsOn)] } : {}),
+    ...(disposition ? { disposition } : {}),
+  };
+}
+
+function restoreDisposition(
+  value: unknown,
+): OrchestratorRowDisposition | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  const kind = record.kind;
+  if (
+    kind !== "policy_undone" &&
+    kind !== "dependency_blocked" &&
+    kind !== "unresolved"
+  ) {
+    return undefined;
+  }
+  if (typeof record.reason !== "string" || !record.reason.trim()) {
+    return undefined;
+  }
+  if (typeof record.at !== "number" || !isRowRevision(record.decidedRevision)) {
+    return undefined;
+  }
+  const basis =
+    record.basis === "report" ||
+    record.basis === "preflight" ||
+    record.basis === "manual"
+      ? record.basis
+      : "report";
+  const remainingChecks = Array.isArray(record.remainingChecks)
+    ? record.remainingChecks.filter(
+        (item): item is string => typeof item === "string",
+      )
+    : [];
+  return {
+    kind,
+    reason: record.reason,
+    basis,
+    at: record.at,
+    decidedRevision: record.decidedRevision,
+    ...(typeof record.attemptId === "string"
+      ? { attemptId: record.attemptId }
+      : {}),
+    ...(remainingChecks.length > 0
+      ? { remainingChecks: remainingChecks.slice(0, 50) }
+      : {}),
   };
 }
 
@@ -2617,6 +2851,7 @@ function restorePhase(value: unknown): OrchestratorRunPhase {
   return value === "running" ||
     value === "paused" ||
     value === "completed" ||
+    value === "incomplete" ||
     value === "interrupted" ||
     value === "cancelled"
     ? value

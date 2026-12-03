@@ -25,12 +25,11 @@ import {
 import { orchestratorChildTools, resolveOrchestratorChildToolPolicy, createOrchestratorBuildChild } from "./orchestrator-child-session.ts";
 import {
   ORCHESTRATOR_CHILD_VERSION,
-  applyNoShellContract,
   buildOrchestratorChildKickoff,
   buildOrchestratorChildSystemPrompt,
   childContractKey,
-  detectNoShellInstruction,
   emptyOrchestratorChildContract,
+  findUnstructuredNoShellDirective,
   orchestratorChildToolRefusal,
   type OrchestratorChildContext,
   type OrchestratorChildContract,
@@ -308,23 +307,28 @@ test("a contract that forbids workflow_todo is refused, not silently widened", (
   );
 });
 
-test("dispatch prose maps only an explicit no-shell rule into the row contract", () => {
-  assert.equal(detectNoShellInstruction("Implement the row. ANY shell is forbidden."), true);
-  assert.equal(detectNoShellInstruction("Do not run commands; edit the files only."), true);
-  assert.equal(detectNoShellInstruction("There is no shell in this design."), true);
+test("dispatch prose is diagnostic-only and never maps into the row contract", () => {
   assert.equal(
-    detectNoShellInstruction("Document the shell command in the README."),
-    false,
-    "an unrelated mention never quarantines the row",
+    findUnstructuredNoShellDirective("Implement row 6 (no shell search writes or sed/cat)."),
+    undefined,
+    "the incident's scoped clause is not a total ban",
   );
-  assert.equal(detectNoShellInstruction(undefined), false);
-  const mapped = applyNoShellContract(emptyOrchestratorChildContract());
-  assert.equal(mapped.shellQuarantine, true);
-  assert.ok(mapped.forbiddenTools.includes("bash"));
+  assert.equal(findUnstructuredNoShellDirective("Implement the row. ANY shell is forbidden."), undefined);
+  assert.equal(findUnstructuredNoShellDirective("Do not run commands; edit the files only."), undefined);
+  assert.equal(findUnstructuredNoShellDirective(undefined), undefined);
+  assert.deepEqual(findUnstructuredNoShellDirective("No shell."), {
+    line: 1,
+    directive: "No shell.",
+  });
+  assert.equal(findUnstructuredNoShellDirective("```\nNo shell.\n```"), undefined);
   assert.notEqual(
     childContractKey(emptyOrchestratorChildContract()),
-    childContractKey(mapped),
-    "a toolset-changing amendment has a different identity",
+    childContractKey({
+      hardConstraints: [],
+      forbiddenTools: ["bash"],
+      shellQuarantine: true,
+    }),
+    "a declared restriction still changes the toolset identity",
   );
 });
 

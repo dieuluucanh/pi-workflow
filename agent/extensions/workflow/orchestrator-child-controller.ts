@@ -26,6 +26,7 @@ import {
   retainSkippedChecks,
   unfinishedCommand,
   type EvidenceRetention,
+  type HostRefusalFact,
   type ObservedCommand,
   type ObservedMutation,
   type PendingCommand,
@@ -370,6 +371,9 @@ export interface OrchestratorChildController {
   abort(reason: string, opts?: { notify?: boolean }): Promise<void>;
   dispose(): Promise<void>;
   deliver(text: string): Promise<{ ok: boolean; queued?: boolean; error?: string }>;
+  /** Record a trusted host refusal (blocked tool/absent tool/latch) for THIS
+   * attempt's evidence. Never parsed from model prose. */
+  recordRefusal(fact: HostRefusalFact): void;
 }
 
 export const DEFAULT_CHILD_TIMEOUT_MS = 45 * 60_000;
@@ -502,6 +506,8 @@ export function createOrchestratorChildController(
   let failedOnce = false;
   /** Bounded policy refusals observed through failed tool results. */
   let policyRefusals: string[] = [];
+  /** Trusted structured refusals the host observed for THIS attempt. */
+  let policyRefusalFacts: HostRefusalFact[] = [];
   /** Commands started but not yet finalised, keyed by real call identity. */
   let pendingCommands: Array<{ key: string; pending: PendingCommand }> = [];
   /** Commands this attempt actually executed (or was refused before running). */
@@ -713,7 +719,11 @@ export function createOrchestratorChildController(
     const retained = retainObservedCommands(commands);
     // Derive skips from the full pre-retention list so the skip accounting is
     // not silently narrowed by the command retention bound.
-    const retainedSkipped = retainSkippedChecks(commands);
+    const retainedSkipped = retainSkippedChecks(
+      commands,
+      undefined,
+      policyRefusalFacts,
+    );
     const mutations = [...observedMutations];
     return {
       attemptId: state.attemptId ?? "",
@@ -745,6 +755,7 @@ export function createOrchestratorChildController(
     pendingCommands = [];
     observedCommands = [];
     observedMutations = [];
+    policyRefusalFacts = [];
     commandSequence = 0;
   };
 
@@ -1983,6 +1994,30 @@ export function createOrchestratorChildController(
         };
       }
       return { ok: true, released: false };
+    },
+
+    recordRefusal(fact) {
+      const check = fact.check.trim();
+      const reason = fact.reason.trim();
+      if (!check || !reason) return;
+      const signature = `${fact.code ?? ""}|${fact.tool ?? ""}|${check}`;
+      if (
+        policyRefusalFacts.some(
+          (entry) =>
+            `${entry.code ?? ""}|${entry.tool ?? ""}|${entry.check}` ===
+            signature,
+        )
+      ) {
+        return;
+      }
+      policyRefusalFacts.push({
+        ...fact,
+        check: check.slice(0, 240),
+        reason: reason.slice(0, 400),
+      });
+      if (policyRefusalFacts.length > MAX_CHILD_POLICY_REFUSALS * 4) {
+        policyRefusalFacts.shift();
+      }
     },
 
     async deliver(text) {

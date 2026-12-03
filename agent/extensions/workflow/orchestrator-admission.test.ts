@@ -23,6 +23,8 @@ import {
   describeRoundHistory,
   pauseRunAtAttemptCap,
   resolveRowRoundBudget,
+  ROUND_FEASIBILITY_CODES,
+  rowFeasibilityRefusal,
 } from "./orchestrator-admission.ts";
 import {
   acceptRow,
@@ -267,7 +269,7 @@ test("cap: a migrated row keeps its UNKNOWN history; it is never zero-filled or 
   assert.equal(refuseForAcceptance.cap, true);
   assert.match(
     refuseForAcceptance.text,
-    /accept the row through orchestrator_accept with real evidence/i,
+    /accept the row through orchestrator_accept only if its current report is genuinely complete with real evidence/i,
   );
 });
 
@@ -296,10 +298,10 @@ test("cap: the refusal names used/max, kinds, remaining acceptance and the audit
   assert.match(refused.text, /maxAttemptsPerRow=5/);
   assert.match(refused.text, /Remaining acceptance:/);
   assert.match(refused.text, /scripts\/audit-orchestrator-loops\.mjs/);
-  assert.match(refused.text, /accept the row through orchestrator_accept with evidence/);
-  assert.match(refused.text, /authorize re-scoping/);
-  assert.match(refused.text, /raise workflow\.orchestrator\.maxAttemptsPerRow/);
-  assert.match(refused.text, /No round is added silently and nothing is auto-accepted/);
+  assert.match(refused.text, /accept the row through orchestrator_accept only if its current report is genuinely complete with evidence/);
+  assert.match(refused.text, /orchestrator_skip/);
+  assert.match(refused.text, /raised workflow\.orchestrator\.maxAttemptsPerRow/);
+  assert.match(refused.text, /no round is added silently and nothing is auto-accepted/i);
 });
 
 test("cap: remaining acceptance items are listed without changing them", () => {
@@ -415,4 +417,60 @@ test("cap: describeRoundHistory and pauseRunAtAttemptCap are consistent", () => 
   assert.match(paused.blockedReason ?? "", /row 1 reached the 5-round attempt cap/);
   // The row is byte-identical: no revision, attempt, report or TODO change.
   assert.deepEqual(paused.rows, run.rows);
+});
+
+test("feasibility: a declared no-shell row with a required command check is refused pre-charge", () => {
+  const refusal = rowFeasibilityRefusal({
+    rowRef: "2",
+    shellQuarantine: true,
+    forbiddenTools: ["bash"],
+    tools: ["read", "grep", "find", "ls", "edit", "write", "workflow_todo"],
+    checks: [
+      { id: "tests", check: { kind: "command" } },
+      { id: "review", check: undefined },
+    ],
+  });
+  assert.ok(refusal);
+  assert.equal(refusal.code, ROUND_FEASIBILITY_CODES.noShellRequiredCommand);
+  assert.equal(refusal.source, "declared_contract");
+  assert.equal(refusal.criterionId, "tests");
+  assert.match(refusal.text, /no round was charged/i);
+
+  // Without a command criterion, a source-only row is feasible.
+  assert.equal(
+    rowFeasibilityRefusal({
+      rowRef: "2",
+      shellQuarantine: true,
+      forbiddenTools: ["bash"],
+      tools: ["read", "grep"],
+      checks: [{ id: "review" }],
+    }),
+    undefined,
+  );
+});
+
+test("feasibility: a guard refusal carries its typed fact and consumes no round", () => {
+  const run = freshRun();
+  const refusal = {
+    source: "declared_contract" as const,
+    code: ROUND_FEASIBILITY_CODES.noShellRequiredCommand,
+    text: "Row 1 requires a command check but declares no shell.",
+    remediation: "Declare shell or add a permitted check.",
+    criterionId: "tests",
+  };
+  const result = admit(run, {
+    guard: () => ({
+      ok: false,
+      code: ROUND_FEASIBILITY_CODES.noShellRequiredCommand,
+      text: refusal.text,
+      refusal,
+    }),
+  });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.refusal?.code, ROUND_FEASIBILITY_CODES.noShellRequiredCommand);
+  assert.equal(result.refusal?.criterionId, "tests");
+  assert.equal(result.cap, false);
+  assert.equal(runRow(result.run, "1")?.attempts.length, 0);
+  assert.equal(runRow(result.run, "1")?.revision, runRow(run, "1")?.revision);
 });
