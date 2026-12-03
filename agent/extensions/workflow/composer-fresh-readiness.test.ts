@@ -96,6 +96,7 @@ async function boot(options: { binding?: ComposerTransformBinding | null } = {})
             kinds: [COMPOSER_CONTROL_KIND],
             slots: ["composer-actions"],
             icons: ["sparkles"],
+            togglelessControls: true,
             ...(binding ? { binding } : {}),
           },
         }),
@@ -133,8 +134,8 @@ test("fresh session: the refine control is published with no prior command", asy
     assert.equal(control.enabled, true);
     assert.equal(control.behavior, "one-shot-return");
     assert.equal(control.operation.publicCommand, COMPOSER_PUBLIC_COMMAND);
-    // `/prompt-refine` was never invoked in this test.
-    assert.equal(typeof booted.pi.commands["prompt-refine"]?.handler, "function");
+    // The legacy toggle command is gone; the companion remains internal.
+    assert.equal(booted.pi.commands["prompt-refine"], undefined);
   } finally {
     booted.cleanup();
   }
@@ -181,6 +182,7 @@ test("a late capability hello still yields the control once", async () => {
         kinds: [COMPOSER_CONTROL_KIND],
         slots: ["composer-actions"],
         icons: ["sparkles"],
+            togglelessControls: true,
         binding: HOST_BINDING,
       },
     });
@@ -195,6 +197,7 @@ test("a late capability hello still yields the control once", async () => {
         kinds: [COMPOSER_CONTROL_KIND],
         slots: ["composer-actions"],
         icons: ["sparkles"],
+            togglelessControls: true,
         binding: HOST_BINDING,
       },
     });
@@ -222,6 +225,7 @@ test("the adapter rebinds to the session instead of keeping a stale context", as
         kinds: [COMPOSER_CONTROL_KIND],
         slots: ["composer-actions"],
         icons: ["sparkles"],
+            togglelessControls: true,
         binding: HOST_BINDING,
       },
     });

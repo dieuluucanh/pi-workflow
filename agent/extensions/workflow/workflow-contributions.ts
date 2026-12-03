@@ -184,27 +184,24 @@ export interface WorkflowHandoffInput {
 
 export interface WorkflowComposerInput {
   controlId: string;
-  toggleActionId: string;
   transformActionId: string;
   label: string;
   description?: string;
   icon?: ComposerControlIcon;
   tone?: ComposerControlTone;
   order?: number;
-  checked: boolean;
   enabled: boolean;
   disabledReason?: string;
   publicCommand: string;
   companionCommand: string;
-  /** Same-owner action command names resolved by the host. */
-  toggleCommand: string;
+  /** Same-owner action command name resolved by the host. */
   transformCommand: string;
 }
 
 /**
- * Publishes the generic `composer-control`, plus the two same-owner actions its
- * references resolve to. The transform action invokes the public input command
- * with no args: operation transport never rides on contribution args.
+ * Publishes the direct-start `composer-control` and the same-owner transform
+ * action its reference resolves to. Workflow has no arming step, so the control
+ * deliberately carries no `actionRef` and no toggle action row.
  */
 export function buildWorkflowComposerContributions(
   input: WorkflowComposerInput,
@@ -220,11 +217,10 @@ export function buildWorkflowComposerContributions(
     label: input.label,
     ...(input.description === undefined ? {} : { description: input.description }),
     ...(input.icon === undefined ? {} : { icon: input.icon }),
-    checked: input.checked === true,
+    checked: false,
     enabled,
     ...(enabled || reason === undefined ? {} : { disabledReason: reason }),
     behavior: "one-shot-return",
-    actionRef: input.toggleActionId,
     transformActionRef: input.transformActionId,
     operation: {
       contract: COMPOSER_TRANSFORM_CONTRACT,
@@ -233,17 +229,6 @@ export function buildWorkflowComposerContributions(
     },
   };
   return [
-    {
-      id: input.toggleActionId,
-      kind: "action",
-      slot: "action",
-      label: input.checked ? "Refinement armed" : "Refine prompt",
-      tone: input.checked ? "accent" : "neutral",
-      order: 13,
-      command: { name: input.toggleCommand },
-      enabled,
-      ...(enabled || reason === undefined ? {} : { disabledReason: reason }),
-    },
     {
       id: input.transformActionId,
       kind: "action",

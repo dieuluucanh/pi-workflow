@@ -5658,16 +5658,16 @@ export default function workflowExtension(
   function composerContributionInput(): WorkflowComposerInput | undefined {
     if (!composerTransform) return undefined;
     if (!composerTransform.supported()) return undefined;
+    // A host that does not advertise the additive direct-start shape must not
+    // receive a control its row-13 reader would reject as a malformed envelope.
+    if (composerTransform.negotiated()?.togglelessControls !== true) return undefined;
     const descriptor = composerTransform.descriptor();
     const state = composerTransform.state();
-    const active = state.operationId !== undefined;
-    const enabled = state.enabled && !active;
-    const disabledReason = active
-      ? "a prompt refinement is already running"
-      : (state.disabledReason ?? "this host cannot run composer refinement");
+    const enabled = state.enabled;
+    const disabledReason =
+      state.disabledReason ?? "this host cannot run composer refinement";
     return {
       controlId: descriptor.controlId,
-      toggleActionId: descriptor.toggleActionId,
       transformActionId: descriptor.transformActionId,
       label: descriptor.label,
       ...(descriptor.description === undefined
@@ -5676,12 +5676,10 @@ export default function workflowExtension(
       icon: descriptor.icon,
       tone: descriptor.tone,
       order: descriptor.order,
-      checked: state.checked,
       enabled,
       ...(enabled ? {} : { disabledReason }),
       publicCommand: descriptor.publicCommand,
       companionCommand: descriptor.companionCommand,
-      toggleCommand: descriptor.toggleCommand,
       transformCommand: descriptor.publicCommand,
     };
   }
@@ -5700,13 +5698,11 @@ export default function workflowExtension(
     const service = ensurePromptRefinement();
     const baseline = context.request.snapshot.text;
     let candidateText: string | undefined;
-    // One progress surface for the whole operation. The effective model comes
-    // from the runtime's `started` event (captured once per operation) and is
-    // repeated in every stage line so the host can show both without parsing a
-    // status glyph or reading the main session's model.
-    let effectiveModel = "the refinement model";
+    // One progress surface for the whole operation. The host renders its own
+    // single line; these typed labels are stages only and never carry the
+    // effective model or any other identity detail.
     const progress = (update: { phase: string; label: string }): void => {
-      const message = `${effectiveModel} · ${update.label}`.slice(0, 180);
+      const message = update.label.slice(0, 180);
       context.progress({ state: "running", phase: update.phase, message });
     };
     const host: PromptCommandHost = {
@@ -5737,29 +5733,44 @@ export default function workflowExtension(
         context.progress({
           state: "awaiting-input",
           phase: "question",
-          message: `${effectiveModel} · waiting for your answer`.slice(0, 180),
+          message: "waiting for your answer",
         });
         try {
-          return await presentRefinementQuestions(ctx, questions, options.signal);
+          const outcome = await presentRefinementQuestions(ctx, questions, options.signal);
+          // Any cancelled question round ends the whole operation. The pinned
+          // service already handled the `user` case; broadening it also covers
+          // a host-aborted question and keeps the runtime from composing an
+          // answer nobody asked for.
+          if (outcome.kind === "cancelled") {
+            service.cancelActive("the prompt refinement was cancelled at the questionnaire");
+          }
+          return outcome;
         } finally {
           if (!options.signal.aborted) {
             context.progress({
               state: "running",
               phase: "refining",
-              message: `${effectiveModel} · continuing after your answer`.slice(0, 180),
+              message: "continuing after your answer",
             });
           }
         }
       },
       onEvent: (event) => {
-        if (event.type === "started" && event.message) effectiveModel = event.message;
         const stage = refinementStage(event);
         if (stage) progress(stage);
       },
     };
     let result: Awaited<ReturnType<PromptRefinementCommand["run"]>>;
     try {
-      result = await service.run(baseline, host);
+      // The host owns cancellation on this path. Passing its signal into the
+      // SAME command service (and its operation controller) is what makes a
+      // cancel reach the child runtime and the questionnaire instead of only
+      // flipping adapter state.
+      result = await service.run(
+        baseline,
+        host,
+        context.signal ? { signal: context.signal } : {},
+      );
     } catch (error: unknown) {
       return {
         status: "failed",
@@ -6163,36 +6174,6 @@ export default function workflowExtension(
             void _e;
           }
         }
-      } catch (_e) {
-        void _e;
-      }
-    },
-  });
-
-  // The control action behind the published `actionRef`. It only flips the
-  // one-shot arm state and republishes; no model, session or runtime work.
-  pi.registerCommand("prompt-refine", {
-    description:
-      "Toggle one-shot prompt refinement for this composer (Send refines and returns the draft; it does not run the task).",
-    handler: async (args, ctx) => {
-      try {
-        const adapter = ensureComposerTransformAdapter(ctx);
-        const token = String(args || "")
-          .trim()
-          .toLowerCase();
-        const state =
-          token === "off"
-            ? adapter.disable("turned off by /prompt-refine off")
-            : token === "on"
-              ? adapter.setArmed(true)
-              : adapter.toggle();
-        (ctx as any)?.ui?.notify?.(
-          state.checked
-            ? "Prompt refinement armed: the next Send refines this draft and returns it here; it will not run the task."
-            : "Prompt refinement off: Send runs your draft normally.",
-          "info",
-        );
-        publishContributions();
       } catch (_e) {
         void _e;
       }

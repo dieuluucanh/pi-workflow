@@ -272,7 +272,7 @@ test("same-owner reference resolution agrees with the fixture", () => {
         assert.equal(resolved.ok, true, `${entry.name}: ${item.ownerId}`);
         if (resolved.ok) {
           assert.equal(resolved.value.operation.publicCommand, control.value.operation.publicCommand);
-          assert.notEqual(resolved.value.toggle.id, resolved.value.transform.id);
+          assert.notEqual(resolved.value.toggle?.id ?? resolved.value.transform.id, resolved.value.transform.id);
         }
       }
     } else {

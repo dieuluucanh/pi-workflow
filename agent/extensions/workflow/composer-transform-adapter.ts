@@ -69,7 +69,6 @@ export const COMPOSER_TOGGLE_ACTION_ID = "refine-prompt-toggle" as const;
 export const COMPOSER_TRANSFORM_ACTION_ID = "refine-prompt-transform" as const;
 export const COMPOSER_PUBLIC_COMMAND = "prompt" as const;
 export const COMPOSER_COMPANION_COMMAND = "prompt-refine-companion" as const;
-export const COMPOSER_TOGGLE_COMMAND = "prompt-refine" as const;
 export const COMPOSER_CONTROL_LABEL = "Refine prompt" as const;
 export const COMPOSER_CONTROL_DESCRIPTION =
   "Send refines this draft and returns it here; it will not run the task." as const;
@@ -78,14 +77,11 @@ export const COMPOSER_CONTROL_DESCRIPTION =
 export interface ComposerTransformDescriptor {
   contract: typeof COMPOSER_TRANSFORM_CONTRACT;
   controlId: string;
-  toggleActionId: string;
   transformActionId: string;
   /** Public user-facing command (`/prompt`). */
   publicCommand: string;
   /** Registered grant-only bootstrap companion. */
   companionCommand: string;
-  /** Same-owner action command that toggles the control. */
-  toggleCommand: string;
   label: string;
   description?: string;
   icon: ComposerControlIcon;
@@ -97,11 +93,9 @@ export function defaultComposerTransformDescriptor(): ComposerTransformDescripto
   return {
     contract: COMPOSER_TRANSFORM_CONTRACT,
     controlId: COMPOSER_CONTROL_ID,
-    toggleActionId: COMPOSER_TOGGLE_ACTION_ID,
     transformActionId: COMPOSER_TRANSFORM_ACTION_ID,
     publicCommand: COMPOSER_PUBLIC_COMMAND,
     companionCommand: COMPOSER_COMPANION_COMMAND,
-    toggleCommand: COMPOSER_TOGGLE_COMMAND,
     label: COMPOSER_CONTROL_LABEL,
     description: COMPOSER_CONTROL_DESCRIPTION,
     icon: "sparkles",
@@ -113,8 +107,6 @@ export function defaultComposerTransformDescriptor(): ComposerTransformDescripto
 /** Public, bounded view of the adapter for the publisher and status rows. */
 export interface ComposerTransformAdapterState {
   supported: boolean;
-  /** The user's one-shot arm state. */
-  checked: boolean;
   enabled: boolean;
   disabledReason?: string;
   /** Live operation id, when a refinement is running. */
@@ -182,12 +174,6 @@ export interface ComposerTransformAdapter {
   /** Validated `composer-control` contribution, or undefined when unsupported. */
   contribution(): ComposerControlContribution | undefined;
 
-  /** User toggle. Performs no model/runtime work. */
-  setArmed(armed: boolean): ComposerTransformAdapterState;
-  toggle(): ComposerTransformAdapterState;
-  /** Explicit user off; cancels an active operation, no apply is required. */
-  disable(reason?: string): ComposerTransformAdapterState;
-
   /** Host half: mint a grant, arm one rendezvous, return the bootstrap. */
   bootstrap(
     request: ComposerTransformStartRequest,
@@ -241,7 +227,6 @@ export function createComposerTransformAdapter(
 ): ComposerTransformAdapter {
   const descriptor = deps.descriptor ?? defaultComposerTransformDescriptor();
   const now = deps.now ?? (() => Date.now());
-  let checked = false;
   let disabledReason: string | undefined;
   let active: ActiveTransform | undefined;
   let appliedRevision: number | undefined;
@@ -263,7 +248,6 @@ export function createComposerTransformAdapter(
   function state(): ComposerTransformAdapterState {
     return {
       supported: supported(),
-      checked: checked && supported(),
       enabled: enabled(),
       ...(disabledReason === undefined ? {} : { disabledReason }),
       ...(active === undefined ? {} : { operationId: active.operation.operationId }),
@@ -328,11 +312,10 @@ export function createComposerTransformAdapter(
       label: descriptor.label,
       ...(descriptor.description === undefined ? {} : { description: descriptor.description }),
       icon: descriptor.icon,
-      checked: checked,
+      checked: false,
       enabled: enabled(),
       ...(enabled() || disabledReason === undefined ? {} : { disabledReason }),
       behavior: "one-shot-return",
-      actionRef: descriptor.toggleActionId,
       transformActionRef: descriptor.transformActionId,
       operation: {
         contract: COMPOSER_TRANSFORM_CONTRACT,
@@ -343,27 +326,6 @@ export function createComposerTransformAdapter(
     // Fail closed: an invalid descriptor must not reach the publisher.
     const parsed = parseComposerControlContribution(candidate);
     return parsed.ok ? parsed.value : undefined;
-  }
-
-  function setArmed(armed: boolean): ComposerTransformAdapterState {
-    // Arming is a UI state change, never a model start.
-    checked = supported() ? armed : false;
-    emitState();
-    return state();
-  }
-
-  function toggle(): ComposerTransformAdapterState {
-    return setArmed(!checked);
-  }
-
-  function disable(reason?: string): ComposerTransformAdapterState {
-    disabledReason = reason;
-    checked = false;
-    if (active) {
-      disposeActive(reason ?? "the user turned refinement off");
-    }
-    emitState();
-    return state();
   }
 
   function bootstrap(
@@ -391,8 +353,8 @@ export function createComposerTransformAdapter(
     if (parsed.value.controlId !== descriptor.controlId) {
       return fail("invalid-control", "request controlId does not match this adapter");
     }
-    if (parsed.value.actionId !== descriptor.toggleActionId) {
-      return fail("invalid-reference", "request actionId does not match the toggle action");
+    if (parsed.value.actionId !== undefined) {
+      return fail("invalid-reference", "request actionId is not used by this adapter");
     }
     if (parsed.value.transformActionId !== descriptor.transformActionId) {
       return fail("invalid-reference", "request transformActionId does not match this adapter");
@@ -427,7 +389,9 @@ export function createComposerTransformAdapter(
       grantId: minted.value.grantId,
       started: false,
     };
-    checked = true;
+    // A start is not an arm. The published descriptor stays exactly as the
+    // user left it so the host's contribution generation does not churn (and
+    // so a renderer never sees a phantom one-shot arm it must ignore).
     emitState();
     return {
       ok: true,
@@ -471,8 +435,8 @@ export function createComposerTransformAdapter(
     if (parsed.value.controlId !== descriptor.controlId) {
       return fail("invalid-control", "the host operation names another composer control");
     }
-    if (parsed.value.actionId !== descriptor.toggleActionId) {
-      return fail("invalid-reference", "the host operation names another toggle action");
+    if (parsed.value.actionId !== undefined) {
+      return fail("invalid-reference", "the host operation carried an unexpected toggle action");
     }
     if (parsed.value.transformActionId !== descriptor.transformActionId) {
       return fail("invalid-reference", "the host operation names another transform action");
@@ -581,8 +545,8 @@ export function createComposerTransformAdapter(
         }
         adopted = built.value;
         active = built.value;
-        checked = true;
         emitState();
+        watchHostAbort(built.value, port.operation?.signal);
         void runStructuredPort(built.value, port);
       },
     });
@@ -592,6 +556,35 @@ export function createComposerTransformAdapter(
       return fail("rendezvous-invalid", "the host rendezvous rejected this claim");
     }
     return { ok: true, value: { grantId } };
+  }
+
+  /**
+   * The host owns cancellation for a host-minted operation. When its signal
+   * aborts — a user cancel, a trust/policy invalidation, or a settle after the
+   * candidate was delivered — retire exactly this adapter record so the same
+   * composer can start the next refinement. Nothing else is disarmed: a
+   * candidate is still applied through the host's own receipt.
+   */
+  function watchHostAbort(
+    current: ActiveTransform,
+    signal: AbortSignal | undefined,
+  ): void {
+    const retire = (): void => {
+      if (active !== current) return;
+      active = undefined;
+      try {
+        current.arming.dispose();
+      } catch (_e) {
+        void _e;
+      }
+      emitState();
+    };
+    if (!signal) return;
+    if (signal.aborted) {
+      retire();
+      return;
+    }
+    signal.addEventListener?.("abort", retire, { once: true });
   }
 
   async function runStructuredPort(
@@ -677,7 +670,6 @@ export function createComposerTransformAdapter(
       void _e;
     }
     // Off only now: the host confirmed the current apply.
-    checked = false;
     disabledReason = undefined;
     emitState();
     return true;
@@ -690,7 +682,6 @@ export function createComposerTransformAdapter(
     unsubscribeApplied?.();
     unsubscribeApplied = undefined;
     appliedRevision = undefined;
-    checked = false;
     disabledReason = undefined;
     subscribeApplied();
     emitState();
@@ -701,7 +692,6 @@ export function createComposerTransformAdapter(
     disposeActive("the composer adapter was disposed");
     unsubscribeApplied?.();
     unsubscribeApplied = undefined;
-    checked = false;
     emitState();
   }
 
@@ -719,9 +709,6 @@ export function createComposerTransformAdapter(
     hostBacked: supported,
     state,
     contribution,
-    setArmed,
-    toggle,
-    disable,
     bootstrap,
     handleBootstrap,
     consumeApplied,
