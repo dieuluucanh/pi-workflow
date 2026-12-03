@@ -363,3 +363,36 @@ test("an instruction above the advisory threshold is delivered unchanged when th
   assert.ok(kickoff.includes(instruction), "the whole instruction is present");
   assert.doesNotMatch(kickoff, /advisory threshold/i, "the warning is not child prompt text");
 });
+
+test("commitPolicy is additive: old v3 markers inherit, never is explicit, invalid refuses", () => {
+  const inherited = parseOrchestratorChildContext({
+    ...V2_PAYLOAD,
+    version: 3,
+    hardConstraints: [],
+    forbiddenTools: [],
+    shellQuarantine: false,
+  });
+  assert.equal(inherited.ok, true, inherited.ok ? "" : inherited.reason);
+  if (inherited.ok) assert.equal(inherited.context.commitPolicy, "inherit");
+
+  const never = parseOrchestratorChildContext({
+    ...V2_PAYLOAD,
+    version: 3,
+    hardConstraints: [],
+    forbiddenTools: [],
+    shellQuarantine: false,
+    commitPolicy: "never",
+  });
+  assert.equal(never.ok, true, never.ok ? "" : never.reason);
+  if (never.ok) assert.equal(never.context.commitPolicy, "never");
+
+  const invalid = parseOrchestratorChildContext({
+    ...V2_PAYLOAD,
+    version: 3,
+    hardConstraints: [],
+    forbiddenTools: [],
+    shellQuarantine: false,
+    commitPolicy: "sometimes",
+  });
+  assert.equal(invalid.ok, false);
+});

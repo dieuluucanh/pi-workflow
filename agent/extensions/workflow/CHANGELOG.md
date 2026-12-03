@@ -2,6 +2,31 @@
 
 All notable changes to this package are documented in this file.
 
+## [0.19.0] — Orchestrator child commit policy
+
+### Fixed
+
+- An in-process Orchestrator child can no longer run the legacy per-step
+  auto-commit (`git add -A` + commit) on its own task-local TODO and sweep the
+  parent's staged index. `autoCommitCompletedSteps` is disabled in Orchestrator
+  mode and in a child; acceptance is the only automatic commit path.
+- The child git gate now blocks `add`, `commit`, `push`, `reset`, `restore`,
+  `checkout`, `stash` (except `list`/`show`) and `clean`, and the child's
+  `/commit` is refused. Read-only git remains available.
+- The parent commits an accepted row path-scoped only after its evidence delta
+  is available, complete and head-unchanged; a moved HEAD, a sensitive/excluded
+  candidate or a row `commitPolicy: "never"` skips the automatic commit while
+  acceptance stands. `/commit` is the recovery.
+
+### Changed
+
+- Run schema v6 (v1–v5 readers) adds the per-row `commitPolicy`
+  (`inherit`/`never`). Existing rows migrate to `inherit`; the child marker
+  stays v3 because the field is additive.
+- README/operations/integration baseline now state that the parent owns git
+  history. Full five-domain policy inheritance and child-marker v4 remain a
+  separate follow-up.
+
 ## [Unreleased] — Build parity for the in-process child
 
 ### Added

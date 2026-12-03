@@ -52,7 +52,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
   {
     name: "orchestrator_start",
     description:
-      "Bind the approved plan or the agreed steps as mutable TODO rows, then wait for the parent to dispatch row by row. Pass one step per plan row in `steps` — a string, or {text, workspace, hardConstraints, forbiddenTools, shellQuarantine, acceptance} when the row targets a declared non-primary root, carries machine-enforced restrictions (shellQuarantine/no bash removes shell from the child's tools and execution gate), or carries the row's acceptance criteria. A `check` criterion ({kind:'command',match,exitCode?}, {kind:'path',path}, {kind:'coverage'}) is enforced from host-observed current-attempt evidence. A criterion without a check is REVIEW-ONLY: the Orchestrator parent decides it with a bounded rationale on `orchestrator_accept` (no routine user approval). A row with no acceptance list is reviewed against its own text. The model reads the plan; the extension does not compile it. Call only after the user agrees.",
+      "Bind the approved plan or the agreed steps as mutable TODO rows, then wait for the parent to dispatch row by row. Pass one step per plan row in `steps` — a string, or {text, workspace, hardConstraints, forbiddenTools, shellQuarantine, commitPolicy, acceptance} when the row targets a declared non-primary root, carries machine-enforced restrictions (shellQuarantine/no bash removes shell from the child's tools and execution gate), opts out of the parent's automatic commit, or carries the row's acceptance criteria. A `check` criterion ({kind:'command',match,exitCode?}, {kind:'path',path}, {kind:'coverage'}) is enforced from host-observed current-attempt evidence. A criterion without a check is REVIEW-ONLY: the Orchestrator parent decides it with a bounded rationale on `orchestrator_accept` (no routine user approval). A row with no acceptance list is reviewed against its own text. The model reads the plan; the extension does not compile it. Call only after the user agrees.",
     parameters: {
       type: "object",
       properties: {
@@ -95,6 +95,12 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                     description:
                       "True when this row may not execute shell at all: bash/powershell are removed from the child's allowlist and required set, and explore is removed too.",
                   },
+                  commitPolicy: {
+                    type: "string",
+                    enum: ["inherit", "never"],
+                    description:
+                      "Row commit opt-out. `never` skips the parent's automatic acceptance commit; the child is told not to commit. Defaults to `inherit`.",
+                  },
                   acceptance: {
                     type: "array",
                     maxItems: 50,
@@ -127,7 +133,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
             ],
           },
           description:
-            "One step per plan row. A step names `workspace` only when it targets a non-primary root, and may carry the row contract fields (hardConstraints, forbiddenTools, shellQuarantine) that restrict only this row.",
+            "One step per plan row. A step names `workspace` only when it targets a non-primary root, and may carry the row contract fields (hardConstraints, forbiddenTools, shellQuarantine, commitPolicy) that restrict only this row.",
         },
         workspaces: {
           type: "array",

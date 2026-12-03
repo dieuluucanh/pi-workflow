@@ -374,7 +374,12 @@ test("run: an old v1 record without workspaces still restores", () => {
         evidence: [],
         legacy: true,
       },
-      contract: { hardConstraints: [], forbiddenTools: [], shellQuarantine: false },
+      contract: {
+        hardConstraints: [],
+        forbiddenTools: [],
+        shellQuarantine: false,
+        commitPolicy: "inherit",
+      },
     },
   ]);
   assert.equal(restored?.workspaces, undefined);
@@ -419,10 +424,10 @@ function rowOf(run: OrchestratorRun, ref = "1"): OrchestratorRunRow {
 }
 
 test("run v2: a new row starts at revision 0 with an empty attempt history", () => {
-  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 5);
+  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 6);
   assert.equal(ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION, 1);
   const run = createOrchestratorRun({ title: "defaults", steps: ["one"], now: 10 });
-  assert.equal(run.schemaVersion, 5);
+  assert.equal(run.schemaVersion, 6);
   const row = rowOf(run);
   assert.equal(row.revision, 0);
   assert.deepEqual(row.attempts, []);
@@ -433,6 +438,7 @@ test("run v2: a new row starts at revision 0 with an empty attempt history", () 
     hardConstraints: [],
     forbiddenTools: [],
     shellQuarantine: false,
+    commitPolicy: "inherit",
   });
   assert.equal(isRowRevision(row.revision), true);
 });
@@ -533,6 +539,7 @@ test("run v2: instruction and contract changes bump only on real change", () => 
     hardConstraints: ["no shell"],
     forbiddenTools: ["explore"],
     shellQuarantine: true,
+    commitPolicy: "inherit",
   });
   assert.equal(setRowContract(contracted, {
     rowRef: "1",
@@ -1105,7 +1112,7 @@ test("run v2: a new snapshot round-trips every new field", () => {
 
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(accepted.run)));
   assert.deepEqual(restored, accepted.run);
-  assert.equal(restored?.schemaVersion, 5);
+  assert.equal(restored?.schemaVersion, 6);
   assert.equal(restored?.rows[0]?.attempts.length, 2);
 });
 
@@ -1139,7 +1146,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
       `revision ${String(revision)} must be rejected`,
     );
   }
-  for (const version of [0, 6, 99, undefined, "1"]) {
+  for (const version of [0, 7, 99, undefined, "1"]) {
     assert.equal(
       restoreOrchestratorRun({ ...base, schemaVersion: version }),
       undefined,
@@ -1148,7 +1155,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
   }
   assert.equal(
     restoreOrchestratorRun({ ...base, schemaVersion: 3 })?.schemaVersion,
-    5,
+    6,
     "a v3 snapshot loads and migrates to the current shape",
   );
 
@@ -1760,4 +1767,23 @@ test("run v4: dispositions, explicit dependencies and incomplete restore truthfu
   const incomplete = setRunPhase(restored!, "incomplete");
   assert.equal(isTerminalRunPhase(incomplete.phase), true);
   assert.equal(restoreOrchestratorRun(JSON.parse(JSON.stringify(incomplete)))?.phase, "incomplete");
+});
+
+test("run v6: row commitPolicy never persists; an old v5 row migrates to inherit", () => {
+  const run = createOrchestratorRun({
+    title: "commit policy",
+    steps: [{ text: "one", commitPolicy: "never" }],
+    now: 1,
+  });
+  assert.equal(rowOf(run).contract.commitPolicy, "never");
+  const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(run)));
+  assert.equal(restored?.rows[0]?.contract.commitPolicy, "never");
+  assert.equal(restored?.schemaVersion, 6);
+
+  const old = JSON.parse(JSON.stringify(run));
+  old.schemaVersion = 5;
+  delete old.rows[0].contract.commitPolicy;
+  const migrated = restoreOrchestratorRun(old);
+  assert.equal(migrated?.schemaVersion, 6);
+  assert.equal(migrated?.rows[0]?.contract.commitPolicy, "inherit");
 });

@@ -42,6 +42,7 @@ interface BootOptions {
   hasUI?: boolean;
   gitRepo?: boolean;
   settleOnPrompt?: boolean;
+  commitPolicy?: "allow" | "never";
   todos?: FakeOrchestratorChildOptions["todos"];
 }
 
@@ -67,6 +68,13 @@ async function boot(options: BootOptions = {}): Promise<Boot> {
   const { cwd, agentDir } = tmpProject();
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  if (options.commitPolicy) {
+    fs.writeFileSync(
+      path.join(agentDir, "settings.json"),
+      `${JSON.stringify({ workflow: { commitPolicy: { mode: options.commitPolicy } } }, null, 2)}\n`,
+      "utf8",
+    );
+  }
   if (options.gitRepo) initGitRepo(cwd);
   const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
   const fake = makeFakeOrchestratorChildFactory({
@@ -540,6 +548,145 @@ test("cancel stays cancellation: it never completes the run as accepted work", a
     assert.equal(lastTodoStatus(b, "1"), "cancelled");
     assert.equal(lastRun(b).phase, "cancelled");
     assert.notEqual(lastRun(b).rows[0]?.acceptance.status, "accepted");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: allow-mode parent commits only the accepted row's delta paths", async () => {
+  const b = await boot({ gitRepo: true, commitPolicy: "allow" });
+  try {
+    fs.writeFileSync(path.join(b.cwd, "parent-staged.txt"), "parent\n");
+    execFileSync("git", ["add", "parent-staged.txt"], { cwd: b.cwd });
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.mkdirSync(path.join(b.cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(b.cwd, "src", "row-work.ts"), "export const row = 1;\n");
+    });
+
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Committed accepted row 1/);
+
+    const after = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    assert.notEqual(after, head, "the parent created the acceptance commit");
+    const committed = execFileSync(
+      "git",
+      ["show", "--name-only", "--format=", "HEAD"],
+      { cwd: b.cwd, encoding: "utf8" },
+    );
+    assert.match(committed, /src[\/]row-work\.ts/);
+    assert.doesNotMatch(committed, /parent-staged\.txt/);
+
+    const staged = execFileSync("git", ["diff", "--cached", "--name-only"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    });
+    assert.match(staged, /parent-staged\.txt/, "unrelated staged path is untouched");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a row commitPolicy never skips the parent commit", async () => {
+  const b = await boot({ gitRepo: true, commitPolicy: "allow" });
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    await startRows(b, [{ text: "Row one", commitPolicy: "never" }]);
+    assert.equal(
+      (lastRun(b).rows[0] as unknown as { contract?: { commitPolicy?: string } }).contract?.commitPolicy,
+      "never",
+      "the start tool persisted the row opt-out",
+    );
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.mkdirSync(path.join(b.cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(b.cwd, "src", "row-work.ts"), "export const row = 1;\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.doesNotMatch(accepted.text, /Committed accepted row/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: b.cwd, encoding: "utf8" }).trim(),
+      head,
+      "the row opt-out prevented the automatic commit",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: moved HEAD skips the automatic commit but keeps acceptance", async () => {
+  const b = await boot({ gitRepo: true, commitPolicy: "allow" });
+  try {
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.writeFileSync(path.join(b.cwd, "child-commit.txt"), "child\n");
+    });
+    // Simulate the incident: the child moved HEAD before the parent accepted.
+    execFileSync("git", ["add", "child-commit.txt"], { cwd: b.cwd });
+    execFileSync("git", ["commit", "-qm", "child commit"], { cwd: b.cwd });
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.match(accepted.text, /No automatic commit: HEAD moved/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: b.cwd, encoding: "utf8" }).trim(),
+      head,
+      "the helper did not create a second commit",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a sensitive candidate aborts the whole automatic commit", async () => {
+  const b = await boot({ gitRepo: true, commitPolicy: "allow" });
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.writeFileSync(path.join(b.cwd, ".env"), "SECRET=1\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Aborted|aborted|sensitive/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: b.cwd, encoding: "utf8" }).trim(),
+      head,
+      "no subset was committed",
+    );
   } finally {
     await b.cleanup();
   }

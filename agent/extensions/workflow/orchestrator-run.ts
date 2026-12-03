@@ -17,6 +17,7 @@
 import {
   normalizeOrchestratorChildContract,
   parseOrchestratorChildContract,
+  type OrchestratorCommitPolicy,
 } from "./orchestrator-child-contract.ts";
 import type {
   OrchestratorAttemptEvidence,
@@ -39,18 +40,20 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 5 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 6 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
 export const ORCHESTRATOR_RUN_V3_SCHEMA_VERSION = 3 as const;
 export const ORCHESTRATOR_RUN_V4_SCHEMA_VERSION = 4 as const;
+export const ORCHESTRATOR_RUN_V5_SCHEMA_VERSION = 5 as const;
 /** Every schema version this module can migrate to the current shape. */
 const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V2_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V3_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V4_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V5_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
@@ -276,6 +279,8 @@ export interface OrchestratorRowContract {
   hardConstraints: string[];
   forbiddenTools: string[];
   shellQuarantine: boolean;
+  /** `never` blocks the parent's automatic commit for this row. */
+  commitPolicy?: OrchestratorCommitPolicy;
 }
 
 export type OrchestratorRunPhase =
@@ -371,6 +376,8 @@ export interface OrchestratorRunStepObject {
   hardConstraints?: readonly string[];
   forbiddenTools?: readonly string[];
   shellQuarantine?: boolean;
+  /** `never` skips the parent's automatic acceptance commit for this row. */
+  commitPolicy?: OrchestratorCommitPolicy;
   /** Persisted row acceptance criteria; absent means no checklist configured. */
   acceptance?: readonly OrchestratorRunAcceptanceCriterion[];
   /** Earlier row refs this row needs. Omitted means no declared prerequisite. */
@@ -430,7 +437,12 @@ function emptyAcceptance(legacy = false): OrchestratorRowAcceptance {
 }
 
 function emptyContract(): OrchestratorRowContract {
-  return { hardConstraints: [], forbiddenTools: [], shellQuarantine: false };
+  return {
+    hardConstraints: [],
+    forbiddenTools: [],
+    shellQuarantine: false,
+    commitPolicy: "inherit",
+  };
 }
 
 /** Bounded, de-duplicated, whitespace-normalized evidence lines. */
@@ -461,6 +473,7 @@ function sameContract(
 ): boolean {
   return (
     left.shellQuarantine === right.shellQuarantine &&
+    left.commitPolicy === right.commitPolicy &&
     sameStringList(left.hardConstraints, right.hardConstraints) &&
     sameStringList(left.forbiddenTools, right.forbiddenTools)
   );
@@ -633,6 +646,7 @@ function normalizeStep(step: OrchestratorRunStep): {
     hardConstraints: step.hardConstraints,
     forbiddenTools: step.forbiddenTools,
     shellQuarantine: step.shellQuarantine,
+    commitPolicy: (step as { commitPolicy?: unknown }).commitPolicy,
   });
   if (!parsed.ok) {
     // Never silently discard a supplied restriction: an invalid row contract
@@ -658,6 +672,7 @@ function normalizeStep(step: OrchestratorRunStep): {
       hardConstraints: [...parsed.contract.hardConstraints],
       forbiddenTools: [...parsed.contract.forbiddenTools],
       shellQuarantine: parsed.contract.shellQuarantine,
+      commitPolicy: parsed.contract.commitPolicy,
     },
     acceptance,
     dependsOn,
@@ -1406,6 +1421,7 @@ function normalizeContract(contract: OrchestratorRowContract): OrchestratorRowCo
     hardConstraints: unique(contract.hardConstraints),
     forbiddenTools: unique(contract.forbiddenTools),
     shellQuarantine: contract.shellQuarantine === true,
+    commitPolicy: contract.commitPolicy === "never" ? "never" : "inherit",
   };
 }
 
@@ -2834,6 +2850,7 @@ function restoreContract(value: unknown): OrchestratorRowContract | undefined {
     hardConstraints: [...parsed.contract.hardConstraints],
     forbiddenTools: [...parsed.contract.forbiddenTools],
     shellQuarantine: parsed.contract.shellQuarantine,
+    commitPolicy: parsed.contract.commitPolicy,
   };
 }
 

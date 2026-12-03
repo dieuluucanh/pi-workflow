@@ -189,7 +189,8 @@ function stepSuppliesContract(record: Record<string, unknown>): boolean {
   return (
     record.hardConstraints !== undefined ||
     record.forbiddenTools !== undefined ||
-    record.shellQuarantine !== undefined
+    record.shellQuarantine !== undefined ||
+    record.commitPolicy !== undefined
   );
 }
 
@@ -266,6 +267,7 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
             hardConstraints: contract.contract.hardConstraints,
             forbiddenTools: contract.contract.forbiddenTools,
             shellQuarantine: contract.contract.shellQuarantine,
+            commitPolicy: contract.contract.commitPolicy,
           }
         : {}),
       ...(acceptance ? { acceptance } : {}),

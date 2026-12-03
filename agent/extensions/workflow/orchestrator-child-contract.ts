@@ -38,7 +38,12 @@ export interface OrchestratorChildContract {
   hardConstraints: readonly string[];
   forbiddenTools: readonly string[];
   shellQuarantine: boolean;
+  /** `never` blocks the parent's automatic commit for this row. */
+  commitPolicy?: OrchestratorCommitPolicy;
 }
+
+/** Row-level commit opt-out. The default inherits the effective policy. */
+export type OrchestratorCommitPolicy = "inherit" | "never";
 
 /** `workflow_todo` is the one tool a row contract may never remove. */
 export const ORCHESTRATOR_CHILD_MANDATORY_TOOL = "workflow_todo";
@@ -50,7 +55,12 @@ export const ORCHESTRATOR_CHILD_SHELL_TOOLS = ["bash", "powershell"] as const;
 export const ORCHESTRATOR_CHILD_SUBAGENT_TOOL = "explore";
 
 export function emptyOrchestratorChildContract(): OrchestratorChildContract {
-  return { hardConstraints: [], forbiddenTools: [], shellQuarantine: false };
+  return {
+    hardConstraints: [],
+    forbiddenTools: [],
+    shellQuarantine: false,
+    commitPolicy: "inherit",
+  };
 }
 
 /** One run row as the child receives it; the parent's instruction is separate. */
@@ -69,6 +79,8 @@ export interface OrchestratorChildContext {
   hardConstraints: readonly string[];
   forbiddenTools: readonly string[];
   shellQuarantine: boolean;
+  /** Structured commit opt-out; absent v3 markers read as `inherit`. */
+  commitPolicy?: OrchestratorCommitPolicy;
   runId: string;
   taskId: string;
   attemptId: string;
@@ -151,12 +163,17 @@ export function parseOrchestratorChildContract(
   if (typeof raw.shellQuarantine !== "boolean") {
     return { ok: false, reason: "shellQuarantine must be a boolean" };
   }
+  const commitPolicy = raw.commitPolicy ?? "inherit";
+  if (commitPolicy !== "inherit" && commitPolicy !== "never") {
+    return { ok: false, reason: `commitPolicy must be "inherit" or "never"` };
+  }
   return {
     ok: true,
     contract: {
       hardConstraints: hardConstraints.values,
       forbiddenTools: forbiddenTools.values,
       shellQuarantine: raw.shellQuarantine,
+      commitPolicy,
     },
   };
 }
@@ -177,6 +194,7 @@ export function normalizeOrchestratorChildContract(
     hardConstraints: raw.hardConstraints ?? [],
     forbiddenTools: raw.forbiddenTools ?? [],
     shellQuarantine: raw.shellQuarantine ?? false,
+    commitPolicy: raw.commitPolicy ?? "inherit",
   });
 }
 
@@ -215,6 +233,7 @@ export function childContractKey(contract: OrchestratorChildContract): string {
     hardConstraints: constraints,
     forbiddenTools: forbidden,
     noShell: isNoShellContract(contract),
+    commitPolicy: contract.commitPolicy ?? "inherit",
   });
 }
 
@@ -226,6 +245,7 @@ export function childContractFromContext(
     hardConstraints: context.hardConstraints,
     forbiddenTools: context.forbiddenTools,
     shellQuarantine: context.shellQuarantine,
+    commitPolicy: context.commitPolicy ?? "inherit",
   };
 }
 
@@ -406,6 +426,7 @@ export function parseOrchestratorChildContext(
           hardConstraints: raw.hardConstraints,
           forbiddenTools: raw.forbiddenTools,
           shellQuarantine: raw.shellQuarantine,
+          commitPolicy: raw.commitPolicy,
         });
   if (!contract.ok) return { ok: false, reason: contract.reason };
   const stringField = (name: string, max = 200): string | undefined => {
@@ -456,6 +477,7 @@ export function parseOrchestratorChildContext(
       hardConstraints: contract.contract.hardConstraints,
       forbiddenTools: contract.contract.forbiddenTools,
       shellQuarantine: contract.contract.shellQuarantine,
+      commitPolicy: contract.contract.commitPolicy,
       runId,
       taskId,
       attemptId,
@@ -747,6 +769,12 @@ export function buildOrchestratorChildKickoff(
     "3. Run the verification the row or the plan names, then say exactly what you ran and what it printed.",
     "4. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
   ];
+  if ((context.commitPolicy ?? "inherit") === "never") {
+    protocolLines.push(
+      "",
+      "This row is commit-opted-out: do not run `git add`, `git commit` or `git push`; the parent will not commit this row either. Leave the changes in the worktree and report them.",
+    );
+  }
   if (noShell) {
     protocolLines.push(
       "",

@@ -989,6 +989,116 @@ export function gitCommitPolicyHit(command: string): CommitPolicyHit | null {
   return null;
 }
 
+/**
+ * Git subcommands an Orchestrator child may never run: the parent owns the
+ * index and history. `unverified` is the fail-closed result when a wrapper
+ * cannot be resolved but the segment still looks like a git invocation.
+ */
+export type ChildGitHistoryHit =
+  | "add"
+  | "commit"
+  | "push"
+  | "reset"
+  | "restore"
+  | "checkout"
+  | "stash"
+  | "clean"
+  | "unverified";
+
+const CHILD_GIT_HISTORY_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "add",
+  "commit",
+  "push",
+  "reset",
+  "restore",
+  "checkout",
+  "clean",
+]);
+
+function gitStashIsReadOnly(words: readonly string[], gitIndex: number): boolean {
+  const sub = gitSubcommandAt([...words], gitIndex);
+  if (sub !== "stash") return false;
+  // Find the first non-global token after `stash`.
+  let i = gitIndex + 1;
+  while (i < words.length) {
+    const w = unquote(words[i] ?? "");
+    if (!w) {
+      i += 1;
+      continue;
+    }
+    if (w === "-c") {
+      i += 2;
+      continue;
+    }
+    if (w.startsWith("-c") && w.includes("=")) {
+      i += 1;
+      continue;
+    }
+    if (w.startsWith("--") && w.includes("=")) {
+      i += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_OPTIONS.has(w)) {
+      i += 2;
+      continue;
+    }
+    if (GIT_GLOBAL_FLAG_OPTIONS.has(w)) {
+      i += 1;
+      continue;
+    }
+    if (w.toLowerCase() !== "stash") return false;
+    const action = unquote(words[i + 1] ?? "").toLowerCase();
+    return action === "list" || action === "show";
+  }
+  return false;
+}
+
+function childGitHistoryInWords(
+  words: readonly { value: string }[],
+  text: string,
+  depth: number,
+): ChildGitHistoryHit | null {
+  if (depth > 3 || words.length === 0) return null;
+  const first = normalizeBinary(words[0]?.value ?? "");
+  if (first === "git") {
+    const plain = words.map((word) => word.value);
+    const sub = gitSubcommandAt(plain, 0);
+    if (!sub) return null;
+    if (sub === "stash") {
+      return gitStashIsReadOnly(plain, 0) ? null : "stash";
+    }
+    return CHILD_GIT_HISTORY_SUBCOMMANDS.has(sub)
+      ? (sub as ChildGitHistoryHit)
+      : null;
+  }
+  const wrapper = resolveWrapper(words as never, text, depth);
+  if (wrapper?.kind === "inner") {
+    return childGitHistoryInWords(wrapper.words, wrapper.text, depth + 1);
+  }
+  if (wrapper?.kind === "refused") {
+    const mentionsGit =
+      words.some((word) => normalizeBinary(word.value) === "git") ||
+      /(^|[\s"'`/\\])git(?:\.exe)?(?=[\s"'`]|$)/i.test(text);
+    return mentionsGit ? "unverified" : null;
+  }
+  return null;
+}
+
+/**
+ * Classify an index/history-mutating git command for an in-process child.
+ * Reuses `resolveWrapper` so `env`, `nice`, `timeout`, `command` and package
+ * runners expose the same inner invocation the regular policy sees. Unknown
+ * wrapper forms that still mention git fail closed as `unverified`.
+ */
+export function childGitHistoryHit(command: string): ChildGitHistoryHit | null {
+  if (typeof command !== "string" || !command.trim()) return null;
+  for (const segment of splitCommandSegments(command)) {
+    const hit = childGitHistoryInWords(tokenizeWords(segment).words, segment, 0);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 function classifyDocker(s: string): CommandClass {
   const sub = wordAt(s, 1)?.toLowerCase();
   if (!sub) return "full";

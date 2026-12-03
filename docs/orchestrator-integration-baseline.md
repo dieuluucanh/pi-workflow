@@ -200,3 +200,33 @@ Current contract:
   `orchestrator-build-parity-loop.integration.test.ts`. Stock CLI/Desktop
   adoption and live provider/TUI/Desktop smoke are **not run** here and remain
   a separate release gate.
+
+## 2026-12-03 — Orchestrator child commit policy (parent-owned history)
+
+The incident child ran the legacy per-step executor against its own task-local
+TODO and committed the parent's whole staged index. The current contract:
+
+- `autoCommitCompletedSteps` returns early in Orchestrator mode and inside an
+  in-process child. The only automatic commit is the parent's acceptance commit.
+- `commitPolicyGate` blocks a child from index/history mutation: `add`, `commit`,
+  `push`, `reset`, `restore`, `checkout`, `stash` (except `list`/`show`) and
+  `clean`. Read-only git remains available; `/commit` is refused in the child.
+- On `orchestrator_accept`, the parent commits only the accepted attempt's
+  evidence-delta paths when commit mode is `allow`, the delta is available and
+  complete, HEAD is still the baseline, and no candidate is sensitive/excluded.
+  A moved HEAD, an incomplete delta, a baseline-dirty-only candidate, a
+  sensitive/excluded path, or a row `commitPolicy: "never"` skips the automatic
+  commit; acceptance still stands and `/commit` is the recovery. The commit is
+  path-scoped (`git add -- <paths>` / `git commit -- <paths>`), never
+  `git add -A`, and baseline-dirty paths are excluded.
+- Run schema is v6 (v1–v5 readers); existing rows migrate to
+  `commitPolicy: "inherit"`. The child marker stays v3: the new field is
+  additive, and old v3 markers parse as `inherit`.
+- `orchestrator_start` accepts the row field, and the child kickoff/system
+  prompt tells a `never` row not to commit.
+
+Residual: an exotic wrapper/alias or `sh -c` form that the text classifier
+cannot resolve. The gate fails closed only when the segment still looks like a
+git invocation. Full five-domain policy inheritance and child-marker v4 remain
+a separate follow-up. Live PTY/provider acceptance and a real-history replay
+are **not run** in this worktree.

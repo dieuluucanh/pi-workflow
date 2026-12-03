@@ -107,6 +107,7 @@ import {
   WORKFLOW_ROLE_ENV,
   describeCommandPolicy,
   explainCommandRefusal,
+  childGitHistoryHit,
   gitCommitPolicyHit,
   permissionsArgumentCompletions,
   resolveSessionRole,
@@ -11332,6 +11333,13 @@ export default function workflowExtension(
   }
 
   async function handleCommitCommand(args: string, ctx: any) {
+    if (inProcessChildContext) {
+      ctx.ui.notify(
+        "The Orchestrator parent owns the index and git history. The child leaves changes in the worktree; the parent commits accepted rows. `/commit` is not available in this child.",
+        "warning",
+      );
+      return;
+    }
     if (blockWhileChildActive(ctx, "/commit")) return;
 
     const cwd = (ctx as any)?.cwd ?? process.cwd();
@@ -16596,9 +16604,18 @@ export default function workflowExtension(
     abort: async (input) => abortOrchestratorRow(input.reason),
     accept: async (input) => {
       const outcome = await orchestratorAcceptance.accept(input);
-      return outcome.ok
-        ? { ok: true as const, text: outcome.text, details: outcome.details }
-        : { ok: false as const, code: outcome.code, text: outcome.text };
+      if (!outcome.ok) {
+        return { ok: false as const, code: outcome.code, text: outcome.text };
+      }
+      const commitNote = await autoCommitAcceptedRow({
+        rowRef: input.rowRef,
+        attemptId: input.expectedAttemptId,
+      });
+      return {
+        ok: true as const,
+        text: commitNote ? `${outcome.text} ${commitNote}` : outcome.text,
+        details: outcome.details,
+      };
     },
     skip: async (input) => skipOrchestratorRow(input),
     startEligible: () => {
@@ -18783,6 +18800,19 @@ export default function workflowExtension(
     cwd: string,
   ): Promise<{ block: true; reason: string } | undefined> {
     const cmd = String(event?.input?.command ?? "");
+    if (inProcessChildContext) {
+      const childHit = childGitHistoryHit(cmd);
+      if (childHit) {
+        const label =
+          childHit === "unverified" ? "an unverified git invocation" : `git ${childHit}`;
+        return {
+          block: true,
+          reason:
+            `Orchestrator child: ${label} is blocked because the parent owns the index and git history. ` +
+            "Leave changes in the worktree; the parent commits accepted rows. Do not retry.",
+        };
+      }
+    }
     const hit = gitCommitPolicyHit(cmd);
     if (!hit) return undefined;
     const trusted = ctx?.isProjectTrusted?.() === true;
@@ -20496,6 +20526,10 @@ export default function workflowExtension(
     trigger: string,
   ): Promise<void> {
     try {
+      // The parent owns git history in Orchestrator mode. The child is also
+      // guarded here, belt-and-braces: no extension-driven `git add -A` may
+      // run in either identity; acceptance is the only automatic commit path.
+      if (workflowMode === "orchestrator" || inProcessChildContext) return;
       const cwd = ctx?.cwd ?? process.cwd();
       if (!isGitRepoSync(cwd)) return;
       seedCommittedStepRefs();
@@ -20643,6 +20677,171 @@ export default function workflowExtension(
     } catch {
       // never break the agent run on a commit hiccup
     }
+  }
+
+  /**
+   * Parent-owned automatic commit for one ACCEPTED row. It never runs while a
+   * child exists or in a child session, never commits a sensitive/excluded or
+   * still-child-committed delta, and never touches paths that were dirty before
+   * the attempt baseline. A failed commit is reported and leaves acceptance
+   * intact; `/commit` remains the recovery.
+   */
+  async function autoCommitAcceptedRow(input: {
+    rowRef: string;
+    attemptId: string | null;
+  }): Promise<string | undefined> {
+    if (workflowMode !== "orchestrator" || inProcessChildContext) return undefined;
+    const run = orchestratorRun;
+    if (!run) return undefined;
+    const row = runRow(run, input.rowRef);
+    if (!row) return undefined;
+    const latest = latestAttempt(row);
+    if (!latest || latest.attemptId !== input.attemptId) return undefined;
+    if (row.contract.commitPolicy === "never") return undefined;
+    const ctx = currentSessionCtx as any;
+    const cwd = row.cwd ?? orchestratorRoot();
+    const trusted = ctx?.isProjectTrusted?.() === true;
+    const commitConfig = readCommitPolicyConfig(cwd, getAgentDir(), {
+      trusted,
+    }).config;
+    if (commitConfig.mode !== "allow") return undefined;
+    const repoRoot = detectRepoRoot(cwd) ?? cwd;
+    const evidence = latest.evidence;
+    const delta = evidence?.delta;
+    const notify = (message: string, level: "info" | "warning" | "error"): void => {
+      try {
+        ctx?.ui?.notify?.(message, level);
+      } catch (_e) {
+        void _e;
+      }
+    };
+    if (!delta || !delta.available || !delta.coverage.complete) {
+      notify(
+        `Row ${row.ref} accepted, but no automatic commit: the attempt delta is unavailable or incomplete. Use /commit to commit manually.`,
+        "warning",
+      );
+      return "No automatic commit: the attempt delta was unavailable or incomplete; /commit remains available.";
+    }
+    if (
+      delta.committedPaths.length > 0 ||
+      !delta.baselineHead ||
+      !delta.head ||
+      delta.head !== delta.baselineHead
+    ) {
+      notify(
+        `Row ${row.ref} accepted, but no automatic commit: HEAD moved during the child run${
+          delta.committedPaths.length > 0
+            ? ` (committed: ${delta.committedPaths.join(", ")})`
+            : ""
+        }. Review the history and use /commit for any remaining changes.`,
+        "warning",
+      );
+      return "No automatic commit: HEAD moved during the child run; /commit is the recovery.";
+    }
+    const liveHead = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
+    if (!liveHead.ok || !liveHead.paths[0]) {
+      notify(
+        `Row ${row.ref} accepted, but no automatic commit: the current HEAD could not be verified. Use /commit to commit manually.`,
+        "warning",
+      );
+      return "No automatic commit: the current HEAD could not be verified; /commit remains available.";
+    }
+    if (liveHead.paths[0] !== delta.baselineHead) {
+      notify(
+        `Row ${row.ref} accepted, but no automatic commit: HEAD moved after the attempt baseline. Review the history and use /commit for any remaining changes.`,
+        "warning",
+      );
+      return "No automatic commit: HEAD moved after the attempt baseline; /commit is the recovery.";
+    }
+    const baselineDirty = new Set(
+      (evidence?.baseline.dirty ?? []).map((entry) => entry.path),
+    );
+    const candidates = [...new Set(delta.changedPaths)]
+      .filter((entry) => entry && !baselineDirty.has(entry))
+      .map((entry) => {
+        const absolute = path.isAbsolute(entry)
+          ? path.normalize(entry)
+          : path.resolve(repoRoot, entry);
+        const relative = path.isAbsolute(entry)
+          ? path.relative(repoRoot, absolute)
+          : entry;
+        return { relative, absolute };
+      })
+      .filter((entry) => entry.relative && !entry.relative.startsWith(".."));
+    if (candidates.length === 0) {
+      notify(
+        `Row ${row.ref} accepted, but no automatic commit: no row-owned changed paths remain after baseline-dirty paths are excluded.`,
+        "warning",
+      );
+      return "No automatic commit: no row-owned changed paths remained.";
+    }
+    const folderConfig = readFolderPolicyConfig(cwd, getAgentDir(), {
+      trusted,
+    }).config;
+    const evaluation = evaluateFolderTargets(
+      candidates.map((entry) => ({ path: entry.absolute, kind: "file" as const })),
+      {
+        config: folderConfig,
+        grants: commitConfig.allowedPaths,
+        cwd,
+        action: "commit",
+      },
+    );
+    if (evaluation.excluded.length > 0) {
+      const hit = evaluation.excluded[0];
+      notify(
+        `Row ${row.ref} accepted, but the automatic commit was aborted: ${hit.path} is excluded (${hit.pattern}). No subset was committed; use /commit after reviewing the path.`,
+        "warning",
+      );
+      return "No automatic commit: a candidate path is excluded; the whole commit was aborted.";
+    }
+    if (evaluation.outside.length > 0 || evaluation.uncertain.length > 0) {
+      notify(
+        `Row ${row.ref} accepted, but the automatic commit was aborted: a candidate path is outside the permitted folders or could not be verified. No subset was committed.`,
+        "warning",
+      );
+      return "No automatic commit: a candidate path was outside the permitted folders or unverified; the whole commit was aborted.";
+    }
+    const sensitive = candidates
+      .map((entry) => matchSensitivePath(entry.absolute, folderConfig, repoRoot))
+      .find((hit) => hit.sensitive);
+    if (sensitive) {
+      notify(
+        `Row ${row.ref} accepted, but the automatic commit was aborted: ${sensitive.path} is sensitive (${sensitive.pattern}). No subset was committed; remove it or add a manual exemption, then use /commit.`,
+        "warning",
+      );
+      return "No automatic commit: a candidate path is sensitive; the whole commit was aborted.";
+    }
+    const paths = candidates.map((entry) => entry.relative);
+    const add = await piExecGit(["add", "--", ...paths], repoRoot);
+    if (add.exitCode !== 0) {
+      notify(
+        `Row ${row.ref} accepted, but the automatic commit failed at git add: ${add.stderr.trim()}`,
+        "error",
+      );
+      return "No automatic commit: git add failed; the acceptance stands.";
+    }
+    const message = `step ${row.ref}: ${row.text.replace(/\s+/g, " ").trim().slice(0, 200)}`;
+    const commit = await piExecGit(["commit", "-m", message, "--", ...paths], repoRoot);
+    if (commit.exitCode !== 0) {
+      notify(
+        `Row ${row.ref} accepted, but the automatic commit failed: ${commit.stderr.trim()}`,
+        "error",
+      );
+      return "No automatic commit: git commit failed; the acceptance stands.";
+    }
+    notify(`Committed accepted row ${row.ref} — ${message}`, "info");
+    try {
+      pi.appendEntry("workflow-step-commit", {
+        refs: [row.ref],
+        message,
+        trigger: "orchestrator_accept",
+        at: Date.now(),
+      });
+    } catch (_e) {
+      void _e;
+    }
+    return `Committed accepted row ${row.ref} (${paths.length} path${paths.length === 1 ? "" : "s"}).`;
   }
 
   // Output redaction is defence in depth for channels the tool gate cannot
@@ -22648,6 +22847,7 @@ export default function workflowExtension(
         hardConstraints: [...hardConstraints],
         forbiddenTools: [...(contract?.forbiddenTools ?? [])],
         shellQuarantine: contract?.shellQuarantine === true,
+        commitPolicy: contract?.commitPolicy ?? "inherit",
         ...(workspace ? { workspace } : {}),
         createdAt: Date.now(),
       },
@@ -22773,6 +22973,7 @@ export default function workflowExtension(
             hardConstraints: [...contract.hardConstraints],
             forbiddenTools: [...contract.forbiddenTools],
             shellQuarantine: contract.shellQuarantine === true,
+            commitPolicy: contract.commitPolicy ?? "inherit",
             ...(childWorkspace(run, input.workspace)
               ? { workspace: childWorkspace(run, input.workspace) }
               : {}),

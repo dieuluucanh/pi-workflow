@@ -78,10 +78,13 @@ the tools and reports below, not by prose the child may ignore.
    in-memory session, task-local TODOs and fresh Workflow extension instance.
    There is no child tab/window or external worker/IPC chain. Separately
    installed extensions do not load in the child.
-3. The child owns implementation and the row's checks under normal Build write,
-   folder, read, commit and shell policies. Declaring a root is not a grant. The
-   parent may read, inspect and manage its TODOs, but cannot edit/write or use
-   mutating shell while the child is starting, running, settling or reported.
+3. The child owns implementation and the row's checks under the write, folder,
+   read and shell policies. It does **not** own git history: the parent owns the
+   index and commits. The child may not run `git add`/`commit`/`push`/`reset`/
+   `restore`/`checkout`/`stash`/`clean`, and `/commit` is refused in a child.
+   Declaring a root is not a grant. The parent may read, inspect and manage its
+   TODOs, but cannot edit/write or use mutating shell while the child is
+   starting, running, settling or reported.
 4. A settle records a deterministic report (`Status:`, `Todos:`, `Cancelled:`,
    `Open:`, `Policy refusals:`, `Row acceptance:` and `Suggested:`), correlated
    with the run/row/attempt identity and the recorded row revision. The child
@@ -102,9 +105,13 @@ the tools and reports below, not by prose the child may ignore.
    An external policy or user-only blocker is not retried: the row is reported
    incomplete with its reason, and the parent escalates.
 
-A child cannot delegate further or accept the parent's row. It follows normal
-Build commit policy; there is no parent-only commit ledger. Neither mode entry
-nor plan approval grants permission to bypass policy or push changes.
+A child cannot delegate further or accept the parent's row. The parent commits
+an accepted row only in `workflow.commitPolicy: allow` mode, only the accepted
+attempt's evidence-delta paths, and only when the delta is available, complete
+and HEAD is unchanged; a moved HEAD, sensitive/excluded candidate or a row
+`commitPolicy: "never"` skips the automatic commit. `/commit` remains the
+recovery for anything skipped. Neither mode entry nor plan approval grants
+permission to bypass policy or push changes.
 
 ## Tools and operator commands
 
