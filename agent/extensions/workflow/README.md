@@ -169,10 +169,12 @@ short Plan → Review → Build work keeps its current behavior.
 - **The child is an in-process Build session — no window or tab.** Each row
   runs in a second SDK session inside the same Pi process with the row's root
   as `cwd`: its own model runtime, an in-memory session and a fresh Workflow
-  extension instance. It gets the Workflow-managed Build tool set and every
-  policy gate (write, folder, read, commit, shell), creates its own task-local
-  TODO list before the first edit, and never orchestrates or edits the parent
-  run. A managed child is exempt from the parent/child worktree exclusion.
+  extension instance. It gets the host's normal Build composition (see
+  [Host Build composition](#host-build-composition)) narrowed only by the row's
+  declared contract, and every policy gate (write, folder, read, commit, shell)
+  applies at execution. It creates its own task-local TODO list before the
+  first edit, and never orchestrates or edits the parent run. A managed child is
+  exempt from the parent/child worktree exclusion.
 - **The parent has full Build permissions; the child owns the worktree while
   live or report-ready.** The parent may read, inspect and use its TODO list,
   but edit/write and mutating shell are refused while the child is
@@ -272,6 +274,53 @@ settings: they narrow that row's child toolset and execution gate only, and
 [`docs/orchestrator-operations.md`](../../../docs/orchestrator-operations.md#execution-limits-configuration).
 
 ### Host contract
+
+#### Host Build composition
+
+An Orchestrator child must be the **same Build** the host would start directly
+for that root — same executable tools, loaders, CLI/host built-ins, skills,
+project trust, policy, model and execution services. The pinned SDK cannot
+reconstruct the host's launch composition from `ExtensionContext`, so the host
+supplies and attests it through a versioned port:
+
+```ts
+import { createWorkflowHostExtension } from "@dieulc/workflow";
+
+// In the host's normal resource composition, register this factory in place of
+// the stock Workflow instance:
+createWorkflowHostExtension({
+  buildComposition: {
+    version: 1,
+    describe: () => ({ host: "my-host", capabilities: {/* all four true */} }),
+    resolve: async ({ root, agentDir, sessionId }) => ({
+      ok: true,
+      plan: {
+        version: 1,
+        generation: hostLaunchIdentity(root), // launch/profile/trust snapshot
+        capabilities: { /* persistentSession, interactivePermissionUi, perRootTrust, toolVerification */ },
+        projectTrusted: await trustForRoot(root), // never a different root's answer
+        createResourceLoader: ({ cwd, agentDir, settingsManager, appendSystemPrompt }) =>
+          new DefaultResourceLoader({ cwd, agentDir, settingsManager, appendSystemPrompt, /* host flags */ }),
+        // optional: initialTools, excludeTools, customTools, model
+      },
+    }),
+  },
+})(pi);
+```
+
+`resolve` is called before any child exists or round is charged, for every
+fresh dispatch/retry, and again for `orchestrator_continue`: the retry/continue
+keeps the child's recorded `generation`, so a launch, profile or trust change is
+refused rather than refreshing a warm child under a changed authorization
+snapshot. A host that cannot attest the four capabilities, cannot resolve
+trust for the exact root, or is a one-shot print/JSON host is refused with a
+typed `build_composition_*` code. **Direct Build and all other modes keep
+working**; a stock Pi that registers the default export has no port, so
+Orchestrator execution refuses until the host adopts the adapter. The child's
+row contract then narrows by removing forbidden tools from the registry and by
+gating every call; deferred/extension/MCP reach is not guessed or stripped.
+
+### Host contract (presentation)
 
 Plan/Build/Review/TODO presentation is published through a generic, bounded host
 contract. Pi Desktop renders arbitrary extension modes, actions, input

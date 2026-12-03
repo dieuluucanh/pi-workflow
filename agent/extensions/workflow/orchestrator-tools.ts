@@ -16,7 +16,7 @@
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 6 as const;
+export const TOOLS_SCHEMA_VERSION = 7 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;

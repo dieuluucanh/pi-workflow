@@ -39,7 +39,7 @@ import {
   type RowAcceptanceEvaluation,
 } from "./orchestrator-report.ts";
 
-export const ACCEPT_SCHEMA_VERSION = 2 as const;
+export const ACCEPT_SCHEMA_VERSION = 3 as const;
 export const MAX_ACCEPT_EVIDENCE_SUMMARY_CHARS = 2_000;
 export const MAX_ACCEPT_REASON_CHARS = 500;
 const MAX_EVALUATION_EVIDENCE_LINES = 12;
@@ -138,6 +138,52 @@ function pathMatches(changedPath: string, required: string): boolean {
   return same || under;
 }
 
+import { classifyCommandMatch } from "./orchestrator-command-match.ts";
+
+/**
+ * The latest observed invocation of a criterion, by attempt sequence, and
+ * whether it is still valid after the last observed mutation. A pass that
+ * predates a related mutation is stale: the code it verified has changed.
+ */
+function latestCriterionInvocation(
+  commands: readonly {
+    command: string;
+    status: string;
+    exitCode?: number;
+    observedAt: number;
+    seq?: number;
+  }[],
+  check: { match?: string; argv?: string[]; exitCode: number },
+  lastMutationAt: number,
+): {
+  matched: boolean;
+  masked: boolean;
+  latest?: (typeof commands)[number];
+  stale: boolean;
+} {
+  let latest: (typeof commands)[number] | undefined;
+  let masked = false;
+  let matched = false;
+  for (const command of commands) {
+    const result = classifyCommandMatch(command.command, check);
+    if (result.kind === "masked") {
+      masked = true;
+      continue;
+    }
+    if (result.kind === "none") continue;
+    matched = true;
+    if (!latest) {
+      latest = command;
+      continue;
+    }
+    const left = command.seq ?? command.observedAt;
+    const right = latest.seq ?? latest.observedAt;
+    if (left >= right) latest = command;
+  }
+  const stale = Boolean(latest && latest.observedAt < lastMutationAt);
+  return { matched, masked, ...(latest ? { latest } : {}), stale };
+}
+
 function commandLabel(command: string): string {
   return command.replace(/\s+/g, " ").trim().slice(0, 200);
 }
@@ -156,31 +202,37 @@ function evaluateItem(
     };
   }
   if (check.kind === "command") {
-    const attempted = evidence.commands.filter((command) =>
-      command.command.includes(check.match),
+    const lastMutationAt = (evidence.mutations ?? []).reduce(
+      (latest, mutation) => Math.max(latest, mutation.observedAt ?? 0),
+      0,
     );
-    const passed = attempted.find(
-      (command) =>
-        command.status === "exit" && command.exitCode === check.exitCode,
+    const observed = latestCriterionInvocation(
+      evidence.commands,
+      check,
+      lastMutationAt,
     );
-    if (passed) {
+    const latest = observed.latest;
+    const passed =
+      latest?.status === "exit" && latest.exitCode === check.exitCode;
+    if (passed && !observed.stale) {
       return {
         item: { ...item, state: "satisfied" },
         state: "satisfied",
         evidence: [
-          `check ${item.id}: command \`${commandLabel(passed.command)}\` exited ${check.exitCode}`,
+          `check ${item.id}: command \`${commandLabel(latest.command)}\` exited ${check.exitCode}`,
         ],
       };
     }
-    const reason =
-      attempted.length === 0
-        ? `the required command \`${check.match}\` was not observed`
-        : attempted.some(
-              (command) =>
-                command.status === "exit" && command.exitCode !== check.exitCode,
-            )
-          ? `the required command \`${check.match}\` did not exit ${check.exitCode}`
-          : `the required command \`${check.match}\` has no recorded exit status`;
+    const wanted = check.argv?.join(" ") ?? check.match ?? "(command)";
+    const reason = !observed.matched
+      ? observed.masked
+        ? `the required command \`${wanted}\` was only observed inside a compound/pipelined invocation, whose exit status cannot be attributed`
+        : `the required command \`${wanted}\` was not observed as a standalone invocation`
+      : observed.stale
+        ? `the required command \`${wanted}\` passed before the last observed mutation, so it must be rerun`
+        : latest?.status === "exit"
+          ? `the required command \`${wanted}\` did not exit ${check.exitCode} on its latest invocation`
+          : `the required command \`${wanted}\` has no recorded exit status on its latest invocation`;
     return {
       item: { ...item, state: "pending" },
       state: "pending",

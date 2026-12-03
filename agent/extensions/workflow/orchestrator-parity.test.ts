@@ -208,7 +208,7 @@ test("no role and no session model refuses before anything is dispatched", () =>
 
 // ── Child authority boundary ──────────────────────────────────────────
 
-test("the child tool allowlist can never orchestrate or arm the parent questionnaire", () => {
+test("the legacy child allowlist can never orchestrate or arm the parent questionnaire", () => {
   const tools = orchestratorChildTools([
     "orchestrator_start",
     "orchestrator_status",
@@ -244,8 +244,8 @@ test("the ordinary row keeps bash and the legacy required set", () => {
   const policy = resolveOrchestratorChildToolPolicy();
   assert.equal(policy.ok, true);
   if (!policy.ok) return;
-  assert.ok(policy.selection.tools.includes("bash"));
-  assert.ok(policy.selection.tools.includes("explore"));
+  assert.ok((policy.selection.tools ?? []).includes("bash"));
+  assert.ok((policy.selection.tools ?? []).includes("explore"));
   assert.ok(policy.selection.requiredTools.includes("bash"));
   assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
   assert.equal(policy.selection.shellQuarantine, false);
@@ -266,18 +266,18 @@ test("a no-shell contract narrows the allowlist AND the required set", () => {
   assert.equal(policy.ok, true);
   if (!policy.ok) return;
   for (const tool of ["bash", "powershell", "explore"]) {
-    assert.equal(policy.selection.tools.includes(tool), false, `${tool} removed`);
+    assert.equal((policy.selection.tools ?? []).includes(tool), false, `${tool} removed`);
   }
   assert.equal(policy.selection.requiredTools.includes("bash"), false);
   assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
-  assert.ok(policy.selection.tools.includes("workflow_todo"));
-  assert.ok(policy.selection.tools.includes("my-extension-tool"));
+  assert.ok((policy.selection.tools ?? []).includes("workflow_todo"));
+  assert.ok((policy.selection.tools ?? []).includes("my-extension-tool"));
   assert.ok(policy.selection.forbiddenTools.includes("bash"));
   assert.ok(policy.selection.forbiddenTools.includes("powershell"));
   assert.equal(policy.selection.shellQuarantine, true);
   // effectiveRequired must be a subset of the effective allowlist
   for (const required of policy.selection.requiredTools) {
-    assert.ok(policy.selection.tools.includes(required), required);
+    assert.ok((policy.selection.tools ?? []).includes(required), required);
   }
   // The exported legacy helper is contract-aware too.
   const tools = orchestratorChildTools(["bash", "explore"], NO_SHELL);
@@ -360,6 +360,7 @@ function fakeChildSdk(input: {
   const captured = {
     createCalls: 0,
     requestedTools: [] as string[],
+    requestedExcludeTools: [] as string[],
     activeTools: [] as string[],
     entries: [] as Array<{ type: string; data: unknown }>,
   };
@@ -380,12 +381,15 @@ function fakeChildSdk(input: {
     SettingsManager: { inMemory: () => ({}) },
     createAgentSession: async (options: {
       tools?: string[];
+      excludeTools?: string[];
     }) => {
       captured.createCalls += 1;
       captured.requestedTools = [...(options.tools ?? [])];
-      captured.activeTools = captured.requestedTools.filter(
-        (tool) => !(input.dropTools ?? []).includes(tool),
-      );
+      captured.requestedExcludeTools = [...(options.excludeTools ?? [])];
+      const excluded = new Set(options.excludeTools ?? []);
+      captured.activeTools = captured.requestedTools
+        .filter((tool) => !excluded.has(tool))
+        .filter((tool) => !(input.dropTools ?? []).includes(tool));
       const session = {
         subscribe: () => () => {},
         prompt: async () => {},
@@ -415,14 +419,27 @@ test("a no-shell row STARTS without a missing-required-bash refusal", async () =
     modelRef: { provider: "p", id: "builder" },
     findModel: () => ({ provider: "p", id: "builder" }),
     selfExtensionPath,
-    extraTools: ["bash", "explore", "my-extension-tool"],
+    composition: {
+      version: 1,
+      generation: "test",
+      capabilities: {
+        persistentSession: true,
+        interactivePermissionUi: true,
+        perRootTrust: true,
+        toolVerification: true,
+      },
+      projectTrusted: true,
+      initialTools: ["read", "bash", "explore", "my-extension-tool", "workflow_todo"],
+      createResourceLoader: () => ({ reload: async () => undefined }),
+    },
     loadSdk: async () => sdk,
   });
   assert.equal(result.ok, true, result.error);
   assert.equal(captured.createCalls, 1);
-  assert.equal(captured.requestedTools.includes("bash"), false);
-  assert.equal(captured.requestedTools.includes("explore"), false);
+  assert.ok(captured.requestedExcludeTools.includes("bash"));
+  assert.ok(captured.requestedExcludeTools.includes("explore"));
   assert.ok(captured.requestedTools.includes("workflow_todo"));
+  assert.equal(captured.activeTools.includes("bash"), false);
   // The bootstrap payload is the v3 writer: all three fields are explicit.
   const entry = captured.entries.find((item) => item.type === "workflow-orchestrator-child");
   assert.ok(entry, "the child context entry was written");
@@ -451,6 +468,19 @@ test("a missing effective-required tool still fails bootstrap", async () => {
     modelRef: { provider: "p", id: "builder" },
     findModel: () => ({ provider: "p", id: "builder" }),
     selfExtensionPath,
+    composition: {
+      version: 1,
+      generation: "test",
+      capabilities: {
+        persistentSession: true,
+        interactivePermissionUi: true,
+        perRootTrust: true,
+        toolVerification: true,
+      },
+      projectTrusted: true,
+      initialTools: ["read", "bash", "explore", "my-extension-tool", "workflow_todo"],
+      createResourceLoader: () => ({ reload: async () => undefined }),
+    },
     loadSdk: async () => sdk,
   });
   assert.equal(result.ok, false);
@@ -479,9 +509,10 @@ test("the execution gate denies shell and explore even if they are reactivated",
     ) ?? "",
     /forbidden by this row's contract/,
   );
-  // Orchestration/questionnaire stay banned for every child.
-  assert.match(orchestratorChildToolRefusal(context, "orchestrator_start") ?? "", /^Permission policy:/);
-  assert.match(orchestratorChildToolRefusal(context, "questionnaire") ?? "", /^Permission policy:/);
+  // Orchestration stays banned for every child; questionnaire is a normal
+  // Build capability scoped to the child's own UI bridge.
+  assert.match(orchestratorChildToolRefusal(context, "orchestrator_start") ??"", /^Permission policy:/);
+  assert.equal(orchestratorChildToolRefusal(context, "questionnaire"), undefined);
   assert.doesNotMatch(
     buildOrchestratorChildKickoff({
       context,
@@ -633,4 +664,53 @@ test("child visibility is a bounded display projection with no context injection
   assert.ok(line.includes("x".repeat(200)), "detail is kept up to the bound");
   assert.equal(line.includes("x".repeat(201)), false, "detail is truncated");
   assert.deepEqual(formatOrchestratorChildBand(undefined, theme), []);
+});
+
+test("the host Build composition keeps questionnaire and host tools", () => {
+  const policy = resolveOrchestratorChildToolPolicy({ composition: true });
+  assert.equal(policy.ok, true);
+  if (!policy.ok) return;
+  // The host composition decides availability; the row contract only narrows.
+  assert.equal(policy.selection.tools, undefined);
+  assert.deepEqual(policy.selection.excludeTools, []);
+  assert.deepEqual(policy.selection.requiredTools, ["workflow_todo"]);
+  assert.equal(
+    orchestratorChildToolRefusal(
+      {
+        version: 3,
+        runId: "r",
+        taskId: "t",
+        attemptId: "a",
+        ref: "1",
+        total: 1,
+        parentSessionRef: "p",
+        mode: "build",
+        mayOrchestrate: false,
+        hardConstraints: [],
+        forbiddenTools: [],
+        shellQuarantine: false,
+        createdAt: 0,
+      },
+      "questionnaire",
+    ),
+    undefined,
+    "questionnaire is a normal Build capability, scoped to the child's UI",
+  );
+});
+
+test("a composition-aware no-shell row removes every shell-capable route", () => {
+  const policy = resolveOrchestratorChildToolPolicy({
+    composition: true,
+    contract: {
+      hardConstraints: ["No shell."],
+      forbiddenTools: [],
+      shellQuarantine: true,
+    },
+  });
+  assert.equal(policy.ok, true);
+  if (!policy.ok) return;
+  for (const tool of ["bash", "powershell", "explore"]) {
+    assert.ok(policy.selection.excludeTools.includes(tool), `${tool} excluded`);
+  }
+  assert.equal(policy.selection.requiredTools.includes("bash"), false);
 });

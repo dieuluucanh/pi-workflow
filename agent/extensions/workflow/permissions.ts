@@ -133,7 +133,14 @@ export function policyForRole(role: WorkflowRole): RolePolicy {
 export function resolveSessionRole(input?: {
   envRole?: unknown;
   workflowMode?: string | null;
+  /**
+   * True inside a validated in-process Orchestrator child. The child's marker
+   * is authoritative: an inherited `PI_WORKFLOW_ROLE` from a spawned subagent
+   * must never narrow (or widen) the Build child the parent authorized.
+   */
+  childBuild?: boolean;
 }): WorkflowRole | undefined {
+  if (input?.childBuild === true) return "builder";
   const fromEnv = normalizeRole(input?.envRole);
   if (fromEnv) return fromEnv;
   if (input?.workflowMode === "plan") return "planner";

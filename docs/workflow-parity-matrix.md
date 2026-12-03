@@ -568,3 +568,16 @@ blockers.
 | 2026-11-24 | Row 31: D `tests/host/workflow-artifact-parity.test.ts` exercises the command/mode/config/policy inventory against the staged artifact. Found and fixed W `/workflow` being registered only as a `/plan`-conflict fallback (Desktop had no `/workflow`); W `compat-baseline.test.ts` + fixture and CHANGELOG updated. Pinned-artifact ledger: the v0.13.0 bundle predates that fix, so `/workflow` appears after the next re-pin. |
 | 2026-11-24 | **Row 37:** closed the matrix against the real staged artifact. §3.1 and §3.12 updated from `ABSENT` to implemented; §3.5 two-session isolation cited (W `todo-service.test.ts`, `extension-factory-safety.test.ts`). New real-artifact evidence: builtin opt-out/installed-override/safe-mode paths with the shipped bundle, and `/prompt` under Default/Plan/Build/Orchestrator including Default-mode-model inheritance in each mode. §7 records the final classification, NOT RUN ledger and accepted exceptions. No product regression required a fix; the only adjustment was fake-host `setModel` fidelity in the D cross-host suite. |
 | 2026-11-24 | **Row 40:** acceptance review of this matrix, the quality record, security/compat suites and platform evidence; re-ran all available W and D gates. Fixed one scoped failure — the step-39 evidence doc was missing from the D site navigation, breaking `tests/site/site-contract.test.ts`; added `site/src/data/nav.mjs` entry (contract test is the regression). §7.3 NOT RUN ledger unchanged; release readiness still not claimed. Results in §7.6. |
+
+## 2026-12-03 — ordinary Orchestrator child parity amendment
+
+Earlier notes said the child "gets the normal Workflow-managed Build tools".
+That was inaccurate for a host-composed Build: the ordinary child loaded only
+Workflow and a fixed allowlist, so extension tools (pi-lens diagnostics,
+deferred/`tool_search` tools, codemode, MCP) were unreachable. The current
+contract requires the host Build-composition port, so the ordinary child
+receives the same executable tool/loader/skill/trust/policy set as direct Build,
+narrowed only by the row's declared restrictions. `questionnaire` is a normal
+Build capability now (scoped to the child's own UI bridge); recursive
+`orchestrator_*` remains unavailable. The managed Director docs writer keeps its
+deliberate least-privilege contract.

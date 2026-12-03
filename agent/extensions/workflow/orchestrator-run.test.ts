@@ -419,10 +419,10 @@ function rowOf(run: OrchestratorRun, ref = "1"): OrchestratorRunRow {
 }
 
 test("run v2: a new row starts at revision 0 with an empty attempt history", () => {
-  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 4);
+  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 5);
   assert.equal(ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION, 1);
   const run = createOrchestratorRun({ title: "defaults", steps: ["one"], now: 10 });
-  assert.equal(run.schemaVersion, 4);
+  assert.equal(run.schemaVersion, 5);
   const row = rowOf(run);
   assert.equal(row.revision, 0);
   assert.deepEqual(row.attempts, []);
@@ -1105,7 +1105,7 @@ test("run v2: a new snapshot round-trips every new field", () => {
 
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(accepted.run)));
   assert.deepEqual(restored, accepted.run);
-  assert.equal(restored?.schemaVersion, 4);
+  assert.equal(restored?.schemaVersion, 5);
   assert.equal(restored?.rows[0]?.attempts.length, 2);
 });
 
@@ -1139,7 +1139,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
       `revision ${String(revision)} must be rejected`,
     );
   }
-  for (const version of [0, 5, 99, undefined, "1"]) {
+  for (const version of [0, 6, 99, undefined, "1"]) {
     assert.equal(
       restoreOrchestratorRun({ ...base, schemaVersion: version }),
       undefined,
@@ -1148,7 +1148,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
   }
   assert.equal(
     restoreOrchestratorRun({ ...base, schemaVersion: 3 })?.schemaVersion,
-    4,
+    5,
     "a v3 snapshot loads and migrates to the current shape",
   );
 

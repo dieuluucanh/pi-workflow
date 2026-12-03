@@ -25,6 +25,7 @@ import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  ExtensionFactory,
   KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -382,6 +383,15 @@ import {
   createOrchestratorBuildChild,
   resolveOrchestratorChildToolPolicy,
 } from "./orchestrator-child-session.ts";
+import {
+  BUILD_COMPOSITION_VERSION,
+  describeBuildCompositionRefusal,
+  resolveBuildComposition,
+  validateBuildCompositionPort,
+  type BuildCompositionPlan,
+  type BuildCompositionPort,
+  type BuildCompositionRefusal,
+} from "./build-composition.ts";
 import {
   DEFAULT_SETTLE_REPORT_TIMEOUT_MS,
   createOrchestratorChildController,
@@ -1038,12 +1048,20 @@ function getFinalOutput(messages: any[]): string {
 // ── Main Extension ───────────────────────────────────────────────────
 
 /**
- * Optional seams for tests. Production callers (Pi) pass only `pi`, so the
- * default remains byte-for-byte the shipped extension; tests inject a fake
- * reviewer SDK to exercise `/review` and the handoff without a provider.
+ * Optional seams for tests, plus the production Build-composition port.
+ *
+ * Production hosts register `createWorkflowHostExtension({ buildComposition })`
+ * instead of the default export; that named factory injects only the host
+ * port. The remaining fields are test seams and are never supplied by Pi.
  */
 export interface WorkflowExtensionDeps {
   loadSdk?: ReviewSdkLoader;
+  /**
+   * Production input: the host-owned Build-composition port. Its presence is
+   * what authorizes an ordinary Orchestrator Build child; without it a child
+   * would not be the same session direct Build starts, so execution refuses.
+   */
+  buildComposition?: BuildCompositionPort;
   /** Test seam: how long a plan-review request waits for Plannotator. */
   plannotatorRequestTimeoutMs?: number;
   /** Test seam: how long a reload recovery status query waits. */
@@ -1164,6 +1182,13 @@ export default function workflowExtension(
   let orchestratorPendingBaseline:
     | { attemptId: string; baseline: AttemptBaseline }
     | undefined;
+  /**
+   * The host Build composition resolved for the fresh attempt being dispatched.
+   * Keyed by attempt so a stale plan can never authorize a different child.
+   */
+  const orchestratorPendingCompositions = new Map<string, BuildCompositionPlan>();
+  /** Composition generation each live/report-ready child was created under. */
+  const orchestratorChildCompositions = new Map<string, string>();
   /** In-process Build child for the current row (no window/tab). */
   let orchestratorChild: OrchestratorChildController | undefined;
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
@@ -14559,6 +14584,19 @@ export default function workflowExtension(
         text: "Orchestrator start is available in Orchestrator mode only. Enter it with /orchestrator.",
       };
     }
+    // Ordinary execution requires a host that can attest and resolve the same
+    // Build direct execution uses. Refused before a run, child or round exists.
+    const compositionGate = validateBuildCompositionPort(
+      deps.buildComposition,
+      { persistentSession: hostKeepsSession() },
+    );
+    if (!compositionGate.ok) {
+      return {
+        ok: false,
+        code: compositionGate.code,
+        text: describeBuildCompositionRefusal(compositionGate),
+      };
+    }
     // A terminal (completed/cancelled) run, or a run whose rows are all
     // settled, no longer owns the session: starting again replaces the record.
     // An active run, or any live child, still refuses. The old record is kept
@@ -15000,7 +15038,9 @@ export default function workflowExtension(
       rowRef: row.ref,
       shellQuarantine: effectiveContract.shellQuarantine,
       forbiddenTools: effectiveContract.forbiddenTools,
-      tools: feasibilityPolicy.selection.tools,
+      tools:
+        feasibilityPolicy.selection.tools ??
+        feasibilityPolicy.selection.requiredTools,
       checks: row.acceptance.items,
     });
     if (feasibility) {
@@ -15075,6 +15115,20 @@ export default function workflowExtension(
     const sessionId = `orch-child-${attemptId}`;
     const taskId = `row-${row.ref}`;
     const total = run.rows.length;
+    const rowRoot =
+      cwd ?? row.cwd ?? run.workspaces?.[0]?.root ?? orchestratorRoot();
+    // Host composition is resolved BEFORE the child exists or a round is
+    // charged. A host that cannot supply the same Build direct execution uses
+    // gets a typed refusal; no fixed-allowlist fallback child is created.
+    const composition = await resolveRowBuildComposition(rowRoot, sessionId);
+    if (!composition.ok) {
+      return {
+        ok: false,
+        code: composition.code,
+        text: describeBuildCompositionRefusal(composition),
+      };
+    }
+    orchestratorPendingCompositions.set(attemptId, composition.plan);
     // Admission preflight: assemble and measure the ENTIRE kickoff before a
     // child exists or the run/attempt is mutated. The builder is the only
     // prompt-size gate; its typed refusal maps to instruction_too_long and
@@ -15100,12 +15154,13 @@ export default function workflowExtension(
     }
     // The persisted row contract is immutable at dispatch time: only
     // `orchestrator_start` may declare a restriction, so the child is filtered
-    // by exactly the contract it was admitted with.
+    // by exactly the contract it was admitted with. The composition generation
+    // is part of the identity: a warm child can never be continued under a
+    // different host launch/profile/trust snapshot.
     const contractKey = childContractKey(effectiveContract);
     // Immutable attempt baseline: admission validation is complete and no child
     // work exists yet. Captured here so a later report can name exactly what
     // this attempt changed instead of every pre-existing dirty path.
-    const rowRoot = cwd ?? row.cwd ?? run.workspaces?.[0]?.root ?? orchestratorRoot();
     const attemptBaseline = captureRowBaseline(run, row, rowRoot, workspaceId);
     orchestratorPendingBaseline = { attemptId, baseline: attemptBaseline };
     const instructionWarning = orchestratorInstructionWarning(
@@ -15254,6 +15309,27 @@ export default function workflowExtension(
     }
     orchestratorPendingInstruction = undefined;
     const charged = admission?.ok === true ? admission : undefined;
+    // Record the row's disabled capabilities as availability facts for THIS
+    // attempt. They are evidence, not automatically failed checks: the parent
+    // compares them with the row's declared requirements.
+    const disabledPolicy = resolveOrchestratorChildToolPolicy({
+      contract: effectiveContract,
+      composition: true,
+    });
+    if (disabledPolicy.ok) {
+      for (const fact of disabledPolicy.selection.disabledFacts) {
+        orchestratorChild?.recordRefusal({
+          check: `tool \`${fact.tool}\``,
+          reason: fact.remediation,
+          source: fact.source === "declared_contract" ? "declared_contract" : "legacy_restriction",
+          code: fact.code,
+          tool: fact.tool,
+          action: "use tool",
+          contractKey,
+          remediation: fact.remediation,
+        });
+      }
+    }
     if (!charged) {
       // Defensive: a fresh round must never prompt without its recorded
       // identity. Stop it rather than let it work unowned.
@@ -15507,7 +15583,9 @@ export default function workflowExtension(
       rowRef: ref,
       shellQuarantine: declared.contract.shellQuarantine,
       forbiddenTools: declared.contract.forbiddenTools,
-      tools: continuePolicy.selection.tools,
+      tools:
+        continuePolicy.selection.tools ??
+        continuePolicy.selection.requiredTools,
       checks: row.acceptance.items,
     });
     if (continueFeasibility) {
@@ -15556,6 +15634,30 @@ export default function workflowExtension(
       run.workspaces?.find((workspace) => workspace.id === workspaceId)?.root ??
       run.workspaces?.[0]?.root ??
       orchestratorRoot();
+    // A warm child may only be continued under the SAME host Build
+    // composition it was created with. A launch/profile/trust change is a
+    // changed authorization snapshot, not an in-scope repair.
+    const composition = await resolveRowBuildComposition(
+      rowRoot,
+      state.sessionId,
+    );
+    if (!composition.ok) {
+      return {
+        ok: false,
+        code: composition.code,
+        text: describeBuildCompositionRefusal(composition),
+      };
+    }
+    const recordedGeneration = state.sessionId
+      ? orchestratorChildCompositions.get(state.sessionId)
+      : undefined;
+    if (recordedGeneration !== composition.plan.generation) {
+      return {
+        ok: false,
+        code: "build_composition_changed",
+        text: `The retained Build child was created under a different host Build composition (${recordedGeneration ?? "unknown"} → ${composition.plan.generation}). A warm child cannot be continued or refreshed under a changed launch/profile/trust snapshot; accept its report, or release it with orchestrator_retry after the host composition is restored. Nothing was continued.`,
+      };
+    }
     const attemptBaseline = captureRowBaseline(
       run,
       row,
@@ -16029,6 +16131,19 @@ export default function workflowExtension(
       };
     }
     if (orchestratorChildReported(phase)) {
+      // Validate attempt/revision identity FIRST: a stale skip must not destroy
+      // the warm report-ready child and then report that nothing was recorded.
+      const latestForRelease = latestAttempt(row);
+      if (
+        latestForRelease &&
+        input.expectedAttemptId !== latestForRelease.attemptId
+      ) {
+        return {
+          ok: false,
+          code: "stale_attempt",
+          text: `Row ${row.ref}'s latest attempt is ${latestForRelease.attemptId}, not ${input.expectedAttemptId ?? "null"}. Re-read orchestrator_status; nothing was recorded and the retained child is unchanged.`,
+        };
+      }
       const released = orchestratorChild?.releaseReported("accept");
       if (released !== true) {
         return {
@@ -16136,7 +16251,19 @@ export default function workflowExtension(
         host?.hasUI === false &&
         (host.mode === "print" || host.mode === "json");
       if (oneShot) {
-        return "This host runs one prompt and exits (print/JSON), so it cannot receive an Orchestrator child report. No run was bound; use direct Build or a persistent TUI/RPC/SDK host.";
+        return {
+          code: "build_composition_unsupported_host",
+          text: "This host runs one prompt and exits (print/JSON), so it cannot receive an Orchestrator child report. No run was bound; use direct Build or a persistent TUI/RPC/SDK host.",
+        };
+      }
+      const gate = validateBuildCompositionPort(deps.buildComposition, {
+        persistentSession: hostKeepsSession(),
+      });
+      if (!gate.ok) {
+        return {
+          code: gate.code,
+          text: describeBuildCompositionRefusal(gate),
+        };
       }
       return undefined;
     },
@@ -19600,6 +19727,36 @@ export default function workflowExtension(
     }
   }
 
+  /**
+   * Record a host-policy denial as a typed attempt fact. Only a child attempt
+   * has evidence to attach to; a parent denial needs no child fact.
+   */
+  function recordChildHostDenial(input: {
+    code: string;
+    reason: string;
+    tool: string;
+    action: string;
+  }): void {
+    if (!inProcessChildContext) return;
+    try {
+      orchestratorChild?.recordRefusal({
+        check: `tool \`${input.tool}\` (${input.action})`,
+        reason: input.reason,
+        source: "host_policy",
+        code: input.code,
+        tool: input.tool,
+        action: input.action,
+        contractKey: childContractKey(
+          childContractFromContext(inProcessChildContext),
+        ),
+        remediation:
+          "A host policy refused this operation. Do not retry it; report the refusal and any row requirement it blocked.",
+      });
+    } catch {
+      /* evidence capture must never change the gate decision */
+    }
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     const cwd = (ctx as ExtensionContext).cwd;
     // ── Child row contract execution gate ── Defence in depth: a child may not
@@ -19654,6 +19811,9 @@ export default function workflowExtension(
     const gate = resolveRolePolicy({
       envRole: process.env[WORKFLOW_ROLE_ENV],
       workflowMode,
+      // The validated child marker is authoritative: an inherited subagent
+      // role must never make the parent-authorized Build child read-only.
+      ...(inProcessChildContext ? { childBuild: true } : {}),
     });
     const gateRole: WorkflowRole | undefined = gate.role;
     const gatePolicy = gate.policy;
@@ -19718,7 +19878,18 @@ export default function workflowExtension(
       workflowMode !== "plan"
     ) {
       const policyBlock = await commitPolicyGate(event, ctx, cwd);
-      if (policyBlock) return policyBlock as any;
+      if (policyBlock) {
+        recordChildHostDenial({
+          code: HOST_REFUSAL_CODES.hostCommitPolicy,
+          reason:
+            typeof (policyBlock as { reason?: unknown }).reason === "string"
+              ? (policyBlock as { reason: string }).reason
+              : "the commit policy refused this command",
+          tool: event.toolName,
+          action: "commit",
+        });
+        return policyBlock as any;
+      }
     }
     if (
       (event.toolName === "edit" || event.toolName === "write") &&
@@ -19798,12 +19969,34 @@ export default function workflowExtension(
     // guard so a folder/sensitive refusal wins.
     {
       const writeBlock = await writePolicyGate(event, ctx, cwd);
-      if (writeBlock) return writeBlock as any;
+      if (writeBlock) {
+        recordChildHostDenial({
+          code: HOST_REFUSAL_CODES.hostWritePolicy,
+          reason:
+            typeof (writeBlock as { reason?: unknown }).reason === "string"
+              ? (writeBlock as { reason: string }).reason
+              : "the write policy refused this operation",
+          tool: event.toolName,
+          action: "write",
+        });
+        return writeBlock as any;
+      }
     }
     // ── Read permission gate (workflow.readPolicy + shared folder floor) ──
     {
       const readBlock = await readPolicyGate(event, ctx, cwd);
-      if (readBlock) return readBlock as any;
+      if (readBlock) {
+        recordChildHostDenial({
+          code: HOST_REFUSAL_CODES.hostReadPolicy,
+          reason:
+            typeof (readBlock as { reason?: unknown }).reason === "string"
+              ? (readBlock as { reason: string }).reason
+              : "the read policy refused this operation",
+          tool: event.toolName,
+          action: "read",
+        });
+        return readBlock as any;
+      }
     }
     // In build mode, ensure todos exist before first real edit
     if (
@@ -21956,6 +22149,45 @@ export default function workflowExtension(
     }
   }
 
+  /** True when this host keeps running past one prompt. */
+  function hostKeepsSession(): boolean {
+    const host = currentSessionCtx as
+      | { hasUI?: boolean; mode?: string }
+      | null;
+    return !(
+      host?.hasUI === false &&
+      (host.mode === "print" || host.mode === "json")
+    );
+  }
+
+  /**
+   * The single authorization gate for ordinary Orchestrator execution. A host
+   * that cannot attest and resolve a normal Build composition gets a typed
+   * refusal before any child allocation or round charge; direct Build and all
+   * other modes are unaffected.
+   */
+  async function resolveRowBuildComposition(
+    root: string,
+    sessionId?: string,
+  ): Promise<
+    | { ok: true; plan: BuildCompositionPlan }
+    | BuildCompositionRefusal
+  > {
+    const validated = validateBuildCompositionPort(deps.buildComposition, {
+      persistentSession: hostKeepsSession(),
+    });
+    if (!validated.ok) return validated;
+    return resolveBuildComposition({
+      port: validated.port,
+      request: {
+        root,
+        agentDir: getAgentDir(),
+        purpose: "orchestrator_child",
+        ...(sessionId ? { sessionId } : {}),
+      },
+    });
+  }
+
   /**
    * HEAD-aware diff for the current attempt: committed work plus new dirty
    * paths since the pre-work baseline. The attempt baseline is never replaced,
@@ -21969,19 +22201,25 @@ export default function workflowExtension(
     const selfPath =
       deps.selfExtensionPath ?? fileURLToPath(import.meta.url);
     const createChild = deps.createOrchestratorChild ?? createOrchestratorBuildChild;
-    orchestratorChildUi = createChildUiBridge(
-      (ctx as any).ui,
-      {
-        ref: "1",
-        total: 1,
-      },
-      {
-        onDialogActivity: (active) => {
-          orchestratorDialogActive = active;
-          updateStatusIfBound();
-        },
-      },
-    );
+    // Honest headless parity: a headless parent gives the child no UI bridge, so
+    // the child reports `hasUI: false` exactly like a direct headless Build
+    // (interactive permissions deny rather than pretending a dialog exists).
+    orchestratorChildUi =
+      (ctx as { hasUI?: boolean }).hasUI === false
+        ? undefined
+        : createChildUiBridge(
+            (ctx as any).ui,
+            {
+              ref: "1",
+              total: 1,
+            },
+            {
+              onDialogActivity: (active) => {
+                orchestratorDialogActive = active;
+                updateStatusIfBound();
+              },
+            },
+          );
     let lastBandPhase: string | undefined;
     const runContext = (input: {
       ref: string;
@@ -22008,6 +22246,16 @@ export default function workflowExtension(
             ok: false,
             error:
               "no Builder model is configured — set /role set builder <provider/model> or choose a profile",
+          };
+        }
+        const composition = orchestratorPendingCompositions.get(
+          input.attemptId,
+        );
+        if (!composition) {
+          return {
+            ok: false,
+            error:
+              "the host Build composition for this attempt is missing, so the child would not be a normal Build session; nothing was created",
           };
         }
         const built = await createChild({
@@ -22040,11 +22288,13 @@ export default function workflowExtension(
             (currentSessionCtx as any)?.modelRegistry?.find?.(provider, id),
           parentProviders: findParentProviderSurface(currentSessionCtx),
           selfExtensionPath: selfPath,
+          composition,
           ...(orchestratorChildUi
             ? { uiContext: orchestratorChildUi.uiContext }
             : {}),
           sessionId: input.sessionId,
           onDispose: () => {
+            orchestratorChildCompositions.delete(input.sessionId);
             const teardown = orchestratorChildTeardowns.take(input.sessionId);
             try {
               teardown?.();
@@ -22054,8 +22304,15 @@ export default function workflowExtension(
           },
         });
         return built.ok && built.child
-          ? { ok: true, child: built.child, modelLabel: built.modelLabel }
-          : { ok: false, error: built.error ?? "child creation failed" };
+          ? (() => {
+              orchestratorChildCompositions.set(input.sessionId, composition.generation);
+              return {
+                ok: true as const,
+                child: built.child,
+                modelLabel: built.modelLabel,
+              };
+            })()
+          : { ok: false as const, error: built.error ?? "child creation failed" };
       },
       buildPrompt: (input) => {
         const { run, row } = runContext(input);
@@ -22240,7 +22497,14 @@ export default function workflowExtension(
         }
         updateStatusIfBound();
       },
-      onError: async ({ error, attemptId, todos, policyRefusals, evidence: attempt }) => {
+      onError: async ({
+        error,
+        attemptId,
+        failureKind,
+        todos,
+        policyRefusals,
+        evidence: attempt,
+      }) => {
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -22268,6 +22532,7 @@ export default function workflowExtension(
           }): string =>
             buildChildReport({
               outcome: "failed",
+              ...(failureKind ? { failureKind } : {}),
               reason: error,
               summary: "",
               todos,
@@ -22282,6 +22547,7 @@ export default function workflowExtension(
             render,
             evidence,
             reason: error,
+            ...(failureKind ? { failureKind } : {}),
             attemptId,
           });
           orchestratorRun = applied.run;
@@ -24223,3 +24489,30 @@ export default function workflowExtension(
     }
   }
 }
+
+/**
+ * The production host entry point.
+ *
+ * A host that wants ordinary Orchestrator execution to run a real Build child
+ * registers THIS factory in its normal resource composition (in place of the
+ * stock Workflow instance) and supplies its Build-composition port. The port is
+ * the only production input; test seams are not exposed here.
+ *
+ * Hosts that keep the default export can still use direct Build and every other
+ * Workflow mode. Orchestrator execution refuses before allocating a child or
+ * charging a round, because the child could not be the same Build session.
+ */
+export function createWorkflowHostExtension(input: {
+  buildComposition: BuildCompositionPort;
+}): ExtensionFactory {
+  if (!input || !input.buildComposition) {
+    throw new Error(
+      "createWorkflowHostExtension requires a buildComposition port; without it an Orchestrator Build child cannot match direct Build",
+    );
+  }
+  return (pi: ExtensionAPI) =>
+    workflowExtension(pi, { buildComposition: input.buildComposition });
+}
+
+/** The version an external host adapter must advertise for the port. */
+export { BUILD_COMPOSITION_VERSION };

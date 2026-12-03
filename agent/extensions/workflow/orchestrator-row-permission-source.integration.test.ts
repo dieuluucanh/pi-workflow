@@ -39,6 +39,7 @@ import {
   submitThenFinish,
   tmpProject,
   type FakeOrchestratorChildOptions,
+  supportedBuildCompositionPort,
 } from "./test-support.ts";
 
 interface Boot {
@@ -65,6 +66,7 @@ async function boot(options: FakeOrchestratorChildOptions = {}): Promise<Boot> {
   });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: permission source") });
   await workflowExtension(pi as never, {
+    buildComposition: supportedBuildCompositionPort(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,
@@ -325,9 +327,9 @@ test("a declared shellQuarantine row still loses and refuses shell", async () =>
 
     const policy = resolveOrchestratorChildToolPolicy({ contract: row.contract });
     assert.ok(policy.ok);
-    assert.equal(policy.selection.tools.includes("bash"), false);
+    assert.equal((policy.selection.tools ?? []).includes("bash"), false);
     assert.equal(policy.selection.requiredTools.includes("bash"), false);
-    assert.equal(policy.selection.tools.includes("explore"), false);
+    assert.equal((policy.selection.tools ?? []).includes("explore"), false);
 
     const refusal = orchestratorChildToolRefusal(
       {

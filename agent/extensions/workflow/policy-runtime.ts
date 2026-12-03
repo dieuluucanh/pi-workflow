@@ -74,6 +74,8 @@ export interface PolicyInputs {
   envRole?: unknown;
   /** The live workflow mode (`null` = Default). */
   workflowMode?: "plan" | "build" | "orchestrator" | null;
+  /** True inside a validated in-process Orchestrator child (marker wins). */
+  childBuild?: boolean;
   folder: FolderPolicyConfig;
   write: WritePolicyConfig;
   shellLimits?: ShellLimits;
@@ -99,6 +101,7 @@ export interface PolicySnapshot {
 export function resolveRolePolicy(inputs: {
   envRole?: unknown;
   workflowMode?: "plan" | "build" | "orchestrator" | null;
+  childBuild?: boolean;
 }): {
   role: WorkflowRole | undefined;
   policy: RolePolicy | undefined;
@@ -108,6 +111,7 @@ export function resolveRolePolicy(inputs: {
   const role = resolveSessionRole({
     envRole: inputs.envRole,
     workflowMode: inputs.workflowMode ?? null,
+    ...(inputs.childBuild === undefined ? {} : { childBuild: inputs.childBuild }),
   });
   const policy = role ? policyForRole(role) : undefined;
   return {
@@ -127,6 +131,7 @@ export function resolvePolicySnapshot(inputs: PolicyInputs): PolicySnapshot {
   const role = resolveSessionRole({
     envRole: inputs.envRole,
     workflowMode: inputs.workflowMode ?? null,
+    ...(inputs.childBuild === undefined ? {} : { childBuild: inputs.childBuild }),
   });
   const policy = role ? policyForRole(role) : undefined;
   return {

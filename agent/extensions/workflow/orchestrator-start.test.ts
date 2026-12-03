@@ -19,6 +19,7 @@ import {
   makeFakePi,
   submitThenFinish,
   tmpProject,
+  supportedBuildCompositionPort,
 } from "./test-support.ts";
 
 const PLAN = [
@@ -54,6 +55,7 @@ async function withSeam<T>(fn: (seam: Seam) => Promise<T>): Promise<T> {
   const fake = makeFakeOrchestratorChildFactory();
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: seam") });
   await workflowExtension(pi as never, {
+    buildComposition: supportedBuildCompositionPort(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,

@@ -52,6 +52,7 @@ import {
   itemStatus,
   type TodoItem,
 } from "./utils.ts";
+import { classifyCommandMatch } from "./orchestrator-command-match.ts";
 import type {
   BaselineCoverage,
   EvidenceRetention,
@@ -104,6 +105,14 @@ export interface ChildChecklistItem {
   state: "pending" | "satisfied" | "waived";
   /** True when the item carries a machine-checkable requirement. */
   machine?: boolean;
+  /** Structural copy of the row acceptance check (used for scoping). */
+  check?: {
+    kind: "command" | "path" | "coverage";
+    match?: string;
+    argv?: string[];
+    exitCode?: number;
+    path?: string;
+  };
 }
 
 /** Report identity, including the revision the report was RECORDED against. */
@@ -261,6 +270,7 @@ function normalizeChecklist(
     const machine = (raw as { machine?: unknown }).machine;
     if (!id || !text || seen.has(id)) continue;
     seen.add(id);
+    const check = (raw as { check?: unknown }).check;
     out.push({
       id,
       text,
@@ -269,6 +279,9 @@ function normalizeChecklist(
           ? state
           : "pending",
       ...(machine === true ? { machine: true } : {}),
+      ...(check && typeof check === "object"
+        ? { check: check as ChildChecklistItem["check"] }
+        : {}),
     });
   }
   return out;
@@ -328,6 +341,36 @@ function commandPassed(command: ObservedCommand): boolean {
   return command.status === "exit" && command.exitCode === 0;
 }
 
+function commandFailureScopes(
+  checklist: readonly ChildChecklistItem[],
+): Array<{ match?: string; argv?: string[] }> | undefined {
+  const checks = checklist
+    .map((item) => item.check)
+    .filter(
+      (check): check is NonNullable<ChildChecklistItem["check"]> =>
+        check?.kind === "command",
+    );
+  return checks.length > 0 ? checks : undefined;
+}
+
+function latestInvocationFor(
+  commands: readonly ObservedCommand[],
+  check: { match?: string; argv?: string[] },
+): ObservedCommand | undefined {
+  let latest: ObservedCommand | undefined;
+  for (const command of commands) {
+    if (classifyCommandMatch(command.command, check).kind === "none") continue;
+    if (!latest) {
+      latest = command;
+      continue;
+    }
+    const left = command.seq ?? command.observedAt;
+    const right = latest.seq ?? latest.observedAt;
+    if (left >= right) latest = command;
+  }
+  return latest;
+}
+
 function baselineKindOf(
   evidence: ChildReportEvidence | undefined,
 ): ChildReportEvidence["baseline"]["kind"] | undefined {
@@ -339,6 +382,24 @@ function baselineKindOf(
  * checklist. The child's task-local TODOs are informational only: they can
  * block (open work) but can never satisfy a row check.
  */
+const HOST_FAILURE_LABEL: Record<string, string> = {
+  bootstrap: "child bootstrap/session creation",
+  provider: "provider/auth or retry exhaustion",
+  execution_timeout: "child execution deadline",
+  tool_budget: "child tool-call budget",
+  report_timeout: "report persistence deadline",
+};
+
+/** Guidance for a host/infrastructure failure, or undefined for a code cause. */
+export function describeHostFailure(
+  kind: string | undefined,
+): string | undefined {
+  if (!kind) return undefined;
+  const label = HOST_FAILURE_LABEL[kind];
+  if (!label) return undefined;
+  return `Host/infrastructure failure (${label}). Remediate the host/provider; amending the row instruction cannot fix it, so do not start another autonomous repair round for the same blocker.`;
+}
+
 export function evaluateRowAcceptance(
   input: EvaluateRowAcceptanceInput,
 ): RowAcceptanceEvaluation {
@@ -355,12 +416,42 @@ export function evaluateRowAcceptance(
   let commandsPassed = 0;
   let commandsFailed = 0;
   let commandsUnknown = 0;
-  for (const command of commands) {
-    if (commandPassed(command)) commandsPassed += 1;
-    else if (command.status === "exit" && command.exitCode !== 0) commandsFailed += 1;
-    // A `not_run` call is a skipped check, classified below by the reason it
-    // carries: a policy refusal is external, anything else is in scope.
-    else if (command.status !== "not_run") commandsUnknown += 1;
+  let residualFailed = 0;
+  let residualUnknown = 0;
+  const scopedChecks = commandFailureScopes(checklist);
+  if (scopedChecks) {
+    // Criterion-aware: only the latest invocation of a DECLARED command check
+    // can block. An unrelated probe (a grep miss, a baseline comparison, an
+    // earlier failed run replaced by a valid rerun) stays visible as residual
+    // and does not veto a different proven requirement.
+    for (const check of scopedChecks) {
+      const latest = latestInvocationFor(commands, check);
+      if (!latest) continue;
+      if (latest.status === "exit" && latest.exitCode !== 0) commandsFailed += 1;
+      else if (latest.status !== "exit" && latest.status !== "not_run") {
+        commandsUnknown += 1;
+      }
+    }
+    for (const command of commands) {
+      if (commandPassed(command)) {
+        commandsPassed += 1;
+        continue;
+      }
+      const relevant = scopedChecks.some(
+        (check) => classifyCommandMatch(command.command, check).kind !== "none",
+      );
+      if (relevant) continue;
+      if (command.status === "exit") residualFailed += 1;
+      else if (command.status !== "not_run") residualUnknown += 1;
+    }
+  } else {
+    for (const command of commands) {
+      if (commandPassed(command)) commandsPassed += 1;
+      else if (command.status === "exit" && command.exitCode !== 0) commandsFailed += 1;
+      // A `not_run` call is a skipped check, classified below by the reason it
+      // carries: a policy refusal is external, anything else is in scope.
+      else if (command.status !== "not_run") commandsUnknown += 1;
+    }
   }
   const policySkipped = skipped.filter((entry) => entry.policy).length;
   const nonPolicySkipped = skipped.length - policySkipped;
@@ -479,7 +570,25 @@ export function evaluateRowAcceptance(
     );
   }
   if (commandsFailed > 0) {
-    add(`${plural(commandsFailed, "observed command failed", "observed commands failed")}`, true);
+    add(
+      scopedChecks
+        ? `${plural(commandsFailed, "required command failed", "required commands failed")}`
+        : `${plural(commandsFailed, "observed command failed", "observed commands failed")}`,
+      true,
+    );
+  }
+  if (residualFailed > 0 || residualUnknown > 0) {
+    // Visible, not blocking: these did not match any declared check, so the
+    // parent reviews them against the row text. They are never promoted into a
+    // pass or silently removed from the report.
+    add(
+      `${plural(
+        residualFailed + residualUnknown,
+        "incidental command did not exit 0",
+        "incidental commands did not exit 0",
+      )} (not a declared check; shown for review)`,
+      false,
+    );
   }
   if (nonPolicySkipped > 0) {
     add(
@@ -585,6 +694,8 @@ export function suggestChildAction(
 
 export interface ChildReportInput {
   outcome: ChildOutcome;
+  /** Typed host/infrastructure failure cause, when the controller knows it. */
+  failureKind?: string;
   reason?: string;
   summary: string;
   todos: readonly TodoItem[] | undefined;
@@ -964,7 +1075,10 @@ export function buildChildReport(input: ChildReportInput): string {
     ...(refusals.length > 0
       ? [`Policy refusals: ${refusals.join(" | ")}`]
       : []),
-    `Suggested: ${suggestChildAction(input.outcome, todos, refusals, evaluation)}`,
+    `Suggested: ${
+      describeHostFailure(input.failureKind) ??
+      suggestChildAction(input.outcome, todos, refusals, evaluation)
+    }`,
   ];
   return assembleReport({
     front,

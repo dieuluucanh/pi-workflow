@@ -70,8 +70,8 @@ test("the ordinary child keeps bash and the legacy required set", () => {
   const policy = resolveOrchestratorChildToolPolicy();
   assert.equal(policy.ok, true);
   if (!policy.ok) return;
-  assert.ok(policy.selection.tools.includes("bash"));
-  assert.ok(policy.selection.tools.includes("explore"));
+  assert.ok((policy.selection.tools ?? []).includes("bash"));
+  assert.ok((policy.selection.tools ?? []).includes("explore"));
   assert.ok(policy.selection.requiredTools.includes("bash"));
   assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
   assert.equal(policy.selection.shellQuarantine, false);
@@ -87,17 +87,17 @@ test("a no-shell contract narrows the allowlist and the required set together", 
   assert.equal(policy.ok, true);
   if (!policy.ok) return;
   for (const tool of ["bash", "powershell", "explore"]) {
-    assert.equal(policy.selection.tools.includes(tool), false, `${tool} removed`);
+    assert.equal((policy.selection.tools ?? []).includes(tool), false, `${tool} removed`);
   }
   assert.equal(policy.selection.requiredTools.includes("bash"), false);
   assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
-  assert.ok(policy.selection.tools.includes("workflow_todo"));
-  assert.ok(policy.selection.tools.includes("my-extension-tool"));
+  assert.ok((policy.selection.tools ?? []).includes("workflow_todo"));
+  assert.ok((policy.selection.tools ?? []).includes("my-extension-tool"));
   assert.ok(policy.selection.forbiddenTools.includes("bash"));
   assert.ok(policy.selection.forbiddenTools.includes("powershell"));
   assert.equal(policy.selection.shellQuarantine, true);
   for (const required of policy.selection.requiredTools) {
-    assert.ok(policy.selection.tools.includes(required), required);
+    assert.ok((policy.selection.tools ?? []).includes(required), required);
   }
   assert.equal(orchestratorChildTools([], NO_SHELL).includes("bash"), false);
   assert.equal(orchestratorChildTools([], NO_SHELL).includes("explore"), false);
@@ -181,6 +181,7 @@ function fakeChildSdk(input: { dropTools?: readonly string[] } = {}) {
   const captured = {
     createCalls: 0,
     requestedTools: [] as string[],
+    requestedExcludeTools: [] as string[],
     activeTools: [] as string[],
     entries: [] as Array<{ type: string; data: unknown }>,
     prompts: [] as string[],
@@ -201,12 +202,17 @@ function fakeChildSdk(input: { dropTools?: readonly string[] } = {}) {
       }),
     },
     SettingsManager: { inMemory: () => ({}) },
-    createAgentSession: async (options: { tools?: string[] }) => {
+    createAgentSession: async (options: {
+      tools?: string[];
+      excludeTools?: string[];
+    }) => {
       captured.createCalls += 1;
       captured.requestedTools = [...(options.tools ?? [])];
-      captured.activeTools = captured.requestedTools.filter(
-        (tool) => !(input.dropTools ?? []).includes(tool),
-      );
+      captured.requestedExcludeTools = [...(options.excludeTools ?? [])];
+      const excluded = new Set(options.excludeTools ?? []);
+      captured.activeTools = captured.requestedTools
+        .filter((tool) => !excluded.has(tool))
+        .filter((tool) => !(input.dropTools ?? []).includes(tool));
       const session = {
         subscribe: () => () => {},
         prompt: async (text: string) => {
@@ -240,7 +246,30 @@ function factoryInput(context: OrchestratorChildContext, sdk: unknown) {
     modelRef: { provider: "p", id: "builder" },
     findModel: () => ({ provider: "p", id: "builder" }),
     selfExtensionPath: SELF_EXTENSION_PATH,
-    extraTools: ["bash", "explore", "my-extension-tool"],
+    composition: {
+      version: 1 as const,
+      generation: "test",
+      capabilities: {
+        persistentSession: true,
+        interactivePermissionUi: true,
+        perRootTrust: true,
+        toolVerification: true,
+      },
+      projectTrusted: true,
+      initialTools: [
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "grep",
+        "find",
+        "ls",
+        "explore",
+        "my-extension-tool",
+        "workflow_todo",
+      ],
+      createResourceLoader: () => ({ reload: async () => undefined }),
+    },
     loadSdk: async () => sdk,
   };
 }
@@ -252,9 +281,10 @@ test("a no-shell row STARTS without a missing-required-bash refusal", async () =
   );
   assert.equal(result.ok, true, result.error);
   assert.equal(captured.createCalls, 1);
-  assert.equal(captured.requestedTools.includes("bash"), false);
-  assert.equal(captured.requestedTools.includes("explore"), false);
+  assert.ok(captured.requestedExcludeTools.includes("bash"));
+  assert.ok(captured.requestedExcludeTools.includes("explore"));
   assert.ok(captured.requestedTools.includes("workflow_todo"));
+  assert.equal(captured.activeTools.includes("bash"), false);
   const entry = captured.entries.find(
     (item) => item.type === "workflow-orchestrator-child",
   );
@@ -275,7 +305,7 @@ test("an ordinary row still STARTS with bash and writes empty contract fields", 
   const { sdk, captured } = fakeChildSdk();
   const result = await createOrchestratorBuildChild(factoryInput(ordinaryContext(), sdk));
   assert.equal(result.ok, true, result.error);
-  assert.ok(captured.requestedTools.includes("bash"));
+  assert.ok(captured.activeTools.includes("bash"));
   const entry = captured.entries.find(
     (item) => item.type === "workflow-orchestrator-child",
   );
@@ -338,9 +368,10 @@ test("the execution gate denies shell and explore even if reactivated", () => {
     orchestratorChildToolRefusal(context, "orchestrator_start") ?? "",
     /^Permission policy:/,
   );
-  assert.match(
-    orchestratorChildToolRefusal(context, "questionnaire") ?? "",
-    /^Permission policy:/,
+  assert.equal(
+    orchestratorChildToolRefusal(context, "questionnaire"),
+    undefined,
+    "questionnaire is a normal Build capability, scoped to the child's UI",
   );
   assert.doesNotMatch(
     buildOrchestratorChildKickoff({

@@ -48,6 +48,7 @@ import {
   scriptedReviewer,
   submitReviewRound,
   submitThenFinish,
+  supportedBuildCompositionPort,
   tmpProject,
   type FakeCapture,
   type FakeOrchestratorChildOptions,
@@ -1344,6 +1345,7 @@ test("loop e2e revert: Orchestrator rows ignore the appendix and the child kicko
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: revert") });
   try {
     await workflowExtension(pi as never, {
+      buildComposition: supportedBuildCompositionPort(),
       loadSdk: async () => sdk as never,
       createOrchestratorChild: child.factory as never,
       plannotatorRequestTimeoutMs: 20,

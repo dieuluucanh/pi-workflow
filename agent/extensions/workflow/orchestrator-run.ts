@@ -39,20 +39,61 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 4 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 5 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
 export const ORCHESTRATOR_RUN_V3_SCHEMA_VERSION = 3 as const;
+export const ORCHESTRATOR_RUN_V4_SCHEMA_VERSION = 4 as const;
 /** Every schema version this module can migrate to the current shape. */
 const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V2_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V3_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V4_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
 export type OrchestratorAttemptKind = "fresh" | "continue";
+
+/**
+ * Why an attempt ended without a report. Distinguishing a host/infrastructure
+ * failure from a real code failure is what lets the parent stop rewriting
+ * instructions for a blocker no instruction can fix.
+ */
+export type OrchestratorFailureKind =
+  | "bootstrap"
+  | "provider"
+  | "execution_timeout"
+  | "tool_budget"
+  | "report_timeout"
+  | "policy"
+  | "operator_stop"
+  | "unknown";
+
+const FAILURE_KINDS: ReadonlySet<string> = new Set([
+  "bootstrap",
+  "provider",
+  "execution_timeout",
+  "tool_budget",
+  "report_timeout",
+  "policy",
+  "operator_stop",
+  "unknown",
+]);
+
+/** True when the failure is host/infrastructure, not a code-quality miss. */
+export function isHostFailureKind(
+  kind: OrchestratorFailureKind | undefined,
+): boolean {
+  return (
+    kind === "bootstrap" ||
+    kind === "provider" ||
+    kind === "execution_timeout" ||
+    kind === "tool_budget" ||
+    kind === "report_timeout"
+  );
+}
 
 /**
  * `unknown` is reserved for historical attempt records that predate identity
@@ -90,6 +131,8 @@ export interface OrchestratorAttempt {
   report?: OrchestratorReportIdentity;
   /** Failure/abort reason, kept with the attempt that ended. */
   reason?: string;
+  /** Typed cause of a failed attempt (host vs code). Absent on legacy rows. */
+  failureKind?: OrchestratorFailureKind;
   /**
    * Host-observed evidence for THIS attempt. Retained structured so a bounded
    * report excerpt never destroys the baseline, changed paths, command results
@@ -130,7 +173,14 @@ export type OrchestratorAcceptanceItemState =
  * `pending` (not evaluated) and cannot pass the normal acceptance gate.
  */
 export type OrchestratorAcceptanceCheck =
-  | { kind: "command"; match: string; exitCode: number }
+  | {
+      kind: "command";
+      /** Legacy text identity; tokenized and compared as an argv prefix. */
+      match?: string;
+      /** Preferred structured identity; must equal the invocation's argv. */
+      argv?: string[];
+      exitCode: number;
+    }
   | { kind: "path"; path: string }
   | { kind: "coverage" };
 
@@ -439,7 +489,11 @@ function sameAcceptanceCheck(
   if (!left || !right) return left === right;
   if (left.kind !== right.kind) return false;
   if (left.kind === "command" && right.kind === "command") {
-    return left.match === right.match && left.exitCode === right.exitCode;
+    return (
+      left.match === right.match &&
+      left.exitCode === right.exitCode &&
+      JSON.stringify(left.argv ?? []) === JSON.stringify(right.argv ?? [])
+    );
   }
   if (left.kind === "path" && right.kind === "path") {
     return left.path === right.path;
@@ -468,8 +522,15 @@ export function parseAcceptanceCheck(
   const record = value as Record<string, unknown>;
   if (record.kind === "command") {
     const match = cleanText(record.match).slice(0, MAX_ACCEPTANCE_MATCH_CHARS);
-    if (!match) {
-      throw new Error("a command check requires a non-empty `match`");
+    const argv = Array.isArray(record.argv)
+      ? record.argv
+          .map((word) => cleanText(word).slice(0, MAX_ACCEPTANCE_MATCH_CHARS))
+          .filter((word) => word.length > 0)
+      : undefined;
+    if (!match && (!argv || argv.length === 0)) {
+      throw new Error(
+        "a command check requires a non-empty `match` or `argv`",
+      );
     }
     const exitCode = record.exitCode === undefined ? 0 : record.exitCode;
     if (
@@ -480,7 +541,12 @@ export function parseAcceptanceCheck(
     ) {
       throw new Error("a command check exitCode must be an integer 0..255");
     }
-    return { kind: "command", match, exitCode };
+    return {
+      kind: "command",
+      ...(match ? { match } : {}),
+      ...(argv && argv.length > 0 ? { argv } : {}),
+      exitCode,
+    };
   }
   if (record.kind === "path") {
     const path = cleanText(record.path).slice(0, 500);
@@ -872,7 +938,8 @@ export function recordDispatch(
 export type OrchestratorEventRefusal =
   | "unknown_row"
   | "stale_attempt"
-  | "duplicate_attempt";
+  | "duplicate_attempt"
+  | "row_disposed";
 
 export interface RecordEventResult {
   run: OrchestratorRun;
@@ -960,6 +1027,18 @@ export function recordReportIfCurrent(
   const rowRef = cleanText(input.rowRef);
   const row = runRow(run, rowRef);
   if (!row) return { run, recorded: false, reason: "unknown_row" };
+  // A disposed row is terminal: a late report cannot mutate it or its evidence.
+  if (row.disposition) {
+    return {
+      run,
+      recorded: false,
+      stale: true,
+      reason: "row_disposed",
+      ...(row.disposition.attemptId
+        ? { attemptId: row.disposition.attemptId }
+        : {}),
+    };
+  }
   const latest = latestAttempt(row);
   const reportedAttemptId = cleanText(input.attemptId);
   if (reportedAttemptId && latest && latest.attemptId !== reportedAttemptId) {
@@ -1124,6 +1203,9 @@ export function recordAbortIfCurrent(
   const rowRef = cleanText(input.rowRef);
   const row = runRow(run, rowRef);
   if (!row) return { run, recorded: false, reason: "unknown_row" };
+  if (row.disposition) {
+    return { run, recorded: false, stale: true, reason: "row_disposed" };
+  }
   const latest = latestAttempt(row);
   const abortedAttemptId = cleanText(input.attemptId);
   if (abortedAttemptId && latest && latest.attemptId !== abortedAttemptId) {
@@ -1201,6 +1283,8 @@ export interface RecordFailureInput {
   render?: (identity: OrchestratorReportIdentity) => string;
   evidence?: OrchestratorAttemptEvidence;
   reason: string;
+  /** Host/infrastructure vs code cause; stored with the failed attempt. */
+  failureKind?: OrchestratorFailureKind;
   attemptId?: string;
   now?: number;
 }
@@ -1217,6 +1301,9 @@ export function recordFailureIfCurrent(
   const rowRef = cleanText(input.rowRef);
   const row = runRow(run, rowRef);
   if (!row) return { run, recorded: false, reason: "unknown_row" };
+  if (row.disposition) {
+    return { run, recorded: false, stale: true, reason: "row_disposed" };
+  }
   const latest = latestAttempt(row);
   const failedAttemptId = cleanText(input.attemptId);
   if (failedAttemptId && latest && latest.attemptId !== failedAttemptId) {
@@ -1251,11 +1338,14 @@ export function recordFailureIfCurrent(
                 revision,
                 attempts: candidate.attempts.map((attempt) =>
                   attempt.attemptId === attemptId
-                    ? {
+                      ? {
                         ...attempt,
                         outcome: "failed" as const,
                         endedAt: at,
                         reason,
+                        ...(input.failureKind
+                          ? { failureKind: input.failureKind }
+                          : {}),
                         ...(report ? { report } : {}),
                         ...(input.evidence ? { evidence: input.evidence } : {}),
                       }
@@ -1486,7 +1576,8 @@ export type AcceptRowRefusal =
   | "already_accepted"
   | "missing_attempt_id"
   | "report_stale"
-  | "identity_mismatch";
+  | "identity_mismatch"
+  | "row_disposed";
 
 /** Bounds for a parent's review-only acceptance rationale. */
 export const MAX_ACCEPTANCE_REVIEWS = 50;
@@ -1639,6 +1730,16 @@ export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRo
   const rowRef = cleanText(input.rowRef);
   const row = runRow(run, rowRef);
   if (!row) return { run, accepted: false, refusal: "unknown_row", rowRevision: 0 };
+  // An authoritative undone disposition is terminal: a late report or a new
+  // revision must never turn it into an acceptance receipt.
+  if (row.disposition) {
+    return {
+      run,
+      accepted: false,
+      refusal: "row_disposed",
+      rowRevision: row.revision,
+    };
+  }
   if (!isRowRevision(input.expectedRevision) || input.expectedRevision !== row.revision) {
     return {
       run,
@@ -2493,6 +2594,11 @@ function restoreAttempt(
   if (attempt.reason !== undefined && typeof attempt.reason !== "string") {
     return undefined;
   }
+  const failureKind =
+    typeof attempt.failureKind === "string" &&
+    FAILURE_KINDS.has(attempt.failureKind)
+      ? (attempt.failureKind as OrchestratorFailureKind)
+      : undefined;
   const report =
     attempt.report === undefined
       ? undefined
@@ -2519,6 +2625,7 @@ function restoreAttempt(
     outcome: attempt.outcome,
     ...(report ? { report } : {}),
     ...(typeof attempt.reason === "string" ? { reason: attempt.reason } : {}),
+    ...(failureKind ? { failureKind } : {}),
     ...(evidence ? { evidence } : {}),
     ...(todos ? { todos } : {}),
   };

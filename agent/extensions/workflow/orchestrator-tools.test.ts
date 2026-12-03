@@ -36,7 +36,7 @@ test("the parent tool surface is exactly the eight model tools", () => {
     ORCHESTRATOR_TOOLS.map((tool) => tool.name),
     [...ORCHESTRATOR_TOOL_NAMES],
   );
-  assert.equal(TOOLS_SCHEMA_VERSION, 6);
+  assert.equal(TOOLS_SCHEMA_VERSION, 7);
 });
 
 test("every descriptor is bounded, closed and has a description", () => {

@@ -2,7 +2,40 @@
 
 All notable changes to this package are documented in this file.
 
-## [Unreleased]
+## [Unreleased] — Build parity for the in-process child
+
+### Added
+
+- `createWorkflowHostExtension({ buildComposition })`: the production host
+  adapter. A versioned port supplies the same Build recipe direct execution uses
+  (loader/factories/built-ins, tools, per-root trust, model, teardown) plus an
+  opaque `generation`. Without a compatible port, ordinary Orchestrator
+  execution refuses with a typed `build_composition_*` code before a child or
+  round exists; direct Build and every other mode are unchanged.
+- Structured `argv` command criteria, native command identity (tool, call id,
+  attempt, sequence) and residual (non-vetoing) unrelated probes.
+- Typed attempt `failureKind` and host-failure guidance that tells the parent to
+  remediate the host instead of rewriting instructions.
+- Terminal row dispositions: late report/failure/abort and acceptance are
+  refused after `orchestrator_skip`.
+
+### Changed
+
+- The ordinary Build child uses the host composition; row restrictions narrow by
+  registry exclusion plus the execution gate. `questionnaire` is available to
+  the child through its scoped UI bridge.
+- Provider backoff is excluded from the child execution deadline; a continuity
+  wake that lands while the parent is busy re-arms for the next idle boundary.
+- Schemas: run 5 (v1–v4 readers), accept 3, tools 7, adapter 8, mission 12.
+  Child marker stays v3.
+
+### Fixed
+
+- A benign exploratory command (grep miss, baseline comparison, earlier failed
+  run replaced by a valid rerun) no longer vetoes a different proven criterion.
+- A piped/masked command can no longer satisfy a check with the pipe's status.
+
+## [Unreleased — earlier]
 
 Parent-owned Orchestrator acceptance. The Orchestrator parent now decides every
 reported row itself; routine acceptance opens no user dialog.

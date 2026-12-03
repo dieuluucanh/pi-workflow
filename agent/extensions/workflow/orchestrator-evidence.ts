@@ -163,6 +163,10 @@ export interface PendingCommand {
   commandTruncated: boolean;
   redacted: boolean;
   observedAt: number;
+  /** Monotonic start order within the attempt (proof ordering). */
+  seq?: number;
+  /** The row root/cwd the invocation ran in, when the host recorded it. */
+  workspace?: string;
 }
 
 export interface ObservedCommand extends PendingCommand {

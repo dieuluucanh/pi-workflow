@@ -17,6 +17,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import type { BuildCompositionPlan } from "./build-composition.ts";
 import type { ProviderSeedResult } from "./review-providers.ts";
 import { seedChildRuntimeProviders } from "./review-providers.ts";
 import {
@@ -134,6 +135,19 @@ export interface CreateInProcessChildSessionOptions {
   /** Skip ambient AGENTS.md/CLAUDE.md context files. */
   noContextFiles?: boolean;
   /**
+   * Host-resolved Build composition. When present, the child uses the host's
+   * direct-Build recipe (loader/factories/built-ins/trust) instead of
+   * `noExtensions` isolation, and `tools` is optional (host defaults apply).
+   */
+  composition?: BuildCompositionPlan;
+  /** Shutdown-capable host runtime disposal (see composition.disposeSession). */
+  runtimeDispose?: (session: unknown) => void | Promise<void>;
+  /**
+   * Trust decision inherited from the host for this exact root. Only used for
+   * the child SettingsManager; a composition plan carries its own value.
+   */
+  projectTrusted?: boolean;
+  /**
    * Assert that the child's active tool set is EXACTLY `tools` — no missing and
    * no unexpected tool, and an SDK that cannot report its set fails too. Only
    * exact names are accepted; patterns/modifiers are refused before creation.
@@ -162,8 +176,8 @@ export interface CreateInProcessChildSessionOptions {
   noPromptTemplates?: boolean;
   noThemes?: boolean;
 
-  /** Exact global tool allowlist (built-in + custom names). */
-  tools: string[];
+  /** Exact initial tool selection (built-in + custom names). Omit for host defaults. */
+  tools?: string[];
   customTools?: unknown[];
   /** Names that MUST be active after creation; a missing one fails the child. */
   requiredTools?: string[];
@@ -190,6 +204,8 @@ export interface CreateInProcessChildSessionOptions {
     session: unknown;
     extensionsResult: unknown;
     activeTools: string[] | undefined;
+    /** Every registered callable tool, including deferred/inactive ones. */
+    callableTools: string[] | undefined;
   }) => { ok: true } | { ok: false; error: string };
   /** Custom message for a missing registry model. */
   missingModelError?: (modelLabel: string) => string;
@@ -331,8 +347,22 @@ export function disposeRawSession(raw: unknown): void {
 function discardCreatedSession(
   raw: unknown,
   onDispose: (() => void) | undefined,
+  runtimeDispose?: (session: unknown) => void | Promise<void>,
 ): void {
-  disposeRawSession(raw);
+  if (runtimeDispose) {
+    // SAFETY: the plan's shutdown hook is host-supplied and only ever receives
+    // the raw session it was created for; a throw is contained below.
+    try {
+      const result = runtimeDispose(raw);
+      if (result && typeof (result as Promise<unknown>).catch === "function") {
+        void (result as Promise<unknown>).catch(() => undefined);
+      }
+    } catch {
+      /* teardown is best-effort */
+    }
+  } else {
+    disposeRawSession(raw);
+  }
   try {
     onDispose?.();
   } catch {
@@ -378,9 +408,23 @@ export function describeModelFallback(
  * caller can tell "cannot verify" apart from a verifiably empty tool set.
  */
 export function readActiveToolNames(session: unknown): string[] | undefined {
+  return readToolNames(session, "getActiveToolNames");
+}
+
+/**
+ * Every registered callable tool, including deferred/inactive ones. `undefined`
+ * means the SDK cannot report it; an empty array is a verifiably empty registry.
+ */
+export function readCallableToolNames(session: unknown): string[] | undefined {
+  return readToolNames(session, "getCallableToolNames");
+}
+
+function readToolNames(
+  session: unknown,
+  accessor: "getActiveToolNames" | "getCallableToolNames",
+): string[] | undefined {
   try {
-    const get = (session as { getActiveToolNames?: unknown } | undefined)
-      ?.getActiveToolNames;
+    const get = (session as Record<string, unknown> | undefined)?.[accessor];
     if (typeof get !== "function") return undefined;
     const names = (get as () => unknown).call(session);
     if (!Array.isArray(names)) return undefined;
@@ -400,6 +444,11 @@ export interface ChildSettingsOptions {
   inMemory?: boolean;
   /** Initial settings for the in-memory manager. */
   settings?: Record<string, unknown>;
+  /**
+   * Trust decision resolved for this exact root. Omitted keeps the SDK default
+   * for non-Orchestrator (isolated) consumers.
+   */
+  projectTrusted?: boolean;
 }
 
 /** Apply the runtime-only retry override to any SettingsManager surface. */
@@ -467,7 +516,14 @@ export function createChildSettingsManager(
     }
     const create = SettingsManager.create;
     if (typeof create !== "function") return undefined;
-    const manager = create.call(SettingsManager, cwd, agentDir);
+    const manager = create.call(
+      SettingsManager,
+      cwd,
+      agentDir,
+      options.projectTrusted === undefined
+        ? undefined
+        : { projectTrusted: options.projectTrusted },
+    );
     return applyChildRetryOverride(manager, providerRetries);
   } catch {
     return undefined;
@@ -662,6 +718,7 @@ export function wrapAgentSession(
   modelLabel: string,
   sessionId: string,
   onDispose?: () => void,
+  runtimeDispose?: (session: unknown) => void | Promise<void>,
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
@@ -741,12 +798,20 @@ export function wrapAgentSession(
           /* ignore */
         }
       }
-      // Release the SDK session when it exposes a disposer. Older SDKs may not;
-      // aborting is still the caller's responsibility for an in-flight turn.
+      // Release the SDK session through the host runtime when it supplies a
+      // shutdown-capable disposer (session_shutdown handlers, MCP/subprocesses),
+      // otherwise fall back to the SDK session's own disposer.
       try {
-        const result = s.dispose?.();
-        if (result && typeof (result as Promise<unknown>).catch === "function") {
-          void (result as Promise<unknown>).catch(() => undefined);
+        if (runtimeDispose) {
+          const result = runtimeDispose(raw);
+          if (result && typeof (result as Promise<unknown>).catch === "function") {
+            void (result as Promise<unknown>).catch(() => undefined);
+          }
+        } else {
+          const result = s.dispose?.();
+          if (result && typeof (result as Promise<unknown>).catch === "function") {
+            void (result as Promise<unknown>).catch(() => undefined);
+          }
         }
       } catch {
         /* ignore */
@@ -791,7 +856,7 @@ export async function createInProcessChildSession(
     // Exact-name tools only: a wildcard or `+name`/`-name` entry cannot be
     // asserted as an exact active set, so refuse it before creating anything.
     if (options.exactTools === true) {
-      const invalid = options.tools.filter(
+      const invalid = (options.tools ?? []).filter(
         (name) => !isExactToolSelectionName(name),
       );
       if (invalid.length > 0) {
@@ -856,38 +921,6 @@ export async function createInProcessChildSession(
       }
     }
 
-    const loaderOptions: Record<string, unknown> = {
-      cwd: options.cwd,
-      agentDir: options.agentDir,
-    };
-    if (options.noExtensions === true) loaderOptions.noExtensions = true;
-    if (options.additionalExtensionPaths?.length) {
-      loaderOptions.additionalExtensionPaths = [
-        ...options.additionalExtensionPaths,
-      ];
-    }
-    if (options.noSkills === true) loaderOptions.noSkills = true;
-    if (options.noPromptTemplates === true) {
-      loaderOptions.noPromptTemplates = true;
-    }
-    if (options.noThemes === true) loaderOptions.noThemes = true;
-    if (options.noContextFiles === true) {
-      loaderOptions.noContextFiles = true;
-    }
-    if (options.systemPrompt !== undefined) {
-      loaderOptions.systemPrompt = options.systemPrompt;
-    }
-    if (options.appendSystemPrompt && options.appendSystemPrompt.length > 0) {
-      loaderOptions.appendSystemPrompt = [...options.appendSystemPrompt];
-    }
-
-    const loader = new sdk.DefaultResourceLoader(loaderOptions);
-    try {
-      await loader.reload?.();
-    } catch {
-      /* a reload failure must not abort the child; defaults still apply */
-    }
-
     const sessionManager = options.sessionManager(sdk, sessionId);
     const settingsManager = createChildSettingsManager(
       sdk,
@@ -899,8 +932,88 @@ export async function createInProcessChildSession(
         ...(options.settings === undefined
           ? {}
           : { settings: options.settings }),
+        ...(options.composition
+          ? { projectTrusted: options.composition.projectTrusted }
+          : options.projectTrusted === undefined
+            ? {}
+            : { projectTrusted: options.projectTrusted }),
       },
     );
+
+    // The host composition creates the SAME loader direct Build would use for
+    // this root. A loader failure is a composition failure, never a silent
+    // fallback to a Workflow-only child.
+    let loader: unknown;
+    if (options.composition) {
+      try {
+        loader = options.composition.createResourceLoader({
+          cwd: options.cwd,
+          agentDir: options.agentDir,
+          settingsManager,
+          ...(options.appendSystemPrompt && options.appendSystemPrompt.length > 0
+            ? { appendSystemPrompt: [...options.appendSystemPrompt] }
+            : {}),
+        });
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          modelLabel,
+          providerSeed,
+          error: `the host Build composition could not create a child resource loader: ${
+            error instanceof Error ? error.message : String(error)
+          }. Nothing was dispatched.`,
+        };
+      }
+      const reload = (loader as { reload?: unknown } | undefined)?.reload;
+      if (typeof reload === "function") {
+        try {
+          await (reload as () => Promise<void>).call(loader);
+        } catch (error: unknown) {
+          return {
+            ok: false,
+            modelLabel,
+            providerSeed,
+            error: `the host Build composition resource loader failed to load: ${
+              error instanceof Error ? error.message : String(error)
+            }. Nothing was dispatched.`,
+          };
+        }
+      }
+    } else {
+      const loaderOptions: Record<string, unknown> = {
+        cwd: options.cwd,
+        agentDir: options.agentDir,
+      };
+      if (options.noExtensions === true) loaderOptions.noExtensions = true;
+      if (options.additionalExtensionPaths?.length) {
+        loaderOptions.additionalExtensionPaths = [
+          ...options.additionalExtensionPaths,
+        ];
+      }
+      if (options.noSkills === true) loaderOptions.noSkills = true;
+      if (options.noPromptTemplates === true) {
+        loaderOptions.noPromptTemplates = true;
+      }
+      if (options.noThemes === true) loaderOptions.noThemes = true;
+      if (options.noContextFiles === true) {
+        loaderOptions.noContextFiles = true;
+      }
+      if (options.systemPrompt !== undefined) {
+        loaderOptions.systemPrompt = options.systemPrompt;
+      }
+      if (options.appendSystemPrompt && options.appendSystemPrompt.length > 0) {
+        loaderOptions.appendSystemPrompt = [...options.appendSystemPrompt];
+      }
+      loader = new sdk.DefaultResourceLoader(loaderOptions);
+      const reload = (loader as { reload?: unknown }).reload;
+      if (typeof reload === "function") {
+        try {
+          await (reload as () => Promise<void>).call(loader);
+        } catch {
+          /* a reload failure must not abort the child; defaults still apply */
+        }
+      }
+    }
 
     if (options.markerEnv !== undefined) {
       process.env[options.markerEnv] = "1";
@@ -910,6 +1023,13 @@ export async function createInProcessChildSession(
       extensionsResult?: unknown;
       modelFallbackMessage?: string;
     };
+    const initialTools = options.composition
+      ? options.composition.initialTools
+      : options.tools;
+    const excludeTools = options.composition?.excludeTools;
+    const customTools = options.composition
+      ? options.composition.customTools
+      : options.customTools;
     try {
       created = await sdk.createAgentSession({
         cwd: options.cwd,
@@ -919,10 +1039,9 @@ export async function createInProcessChildSession(
         ...(options.modelRef.thinking === undefined
           ? {}
           : { thinkingLevel: options.modelRef.thinking }),
-        tools: [...options.tools],
-        ...(options.customTools === undefined
-          ? {}
-          : { customTools: options.customTools }),
+        ...(initialTools === undefined ? {} : { tools: [...initialTools] }),
+        ...(excludeTools === undefined ? {} : { excludeTools: [...excludeTools] }),
+        ...(customTools === undefined ? {} : { customTools }),
         resourceLoader: loader,
         sessionManager,
         ...(settingsManager ? { settingsManager } : {}),
@@ -953,7 +1072,11 @@ export async function createInProcessChildSession(
     if (options.rejectModelFallback === true) {
       const fallback = describeModelFallback(created, options.modelRef);
       if (fallback) {
-        discardCreatedSession(created.session, options.onDispose);
+        discardCreatedSession(
+          created.session,
+          options.onDispose,
+          options.composition?.disposeSession,
+        );
         return {
           ok: false,
           modelLabel,
@@ -968,13 +1091,17 @@ export async function createInProcessChildSession(
     // Exact-set assertion first: a missing or unexpected tool means the child
     // is not the session the caller asked for, so it must not escape alive.
     if (options.exactTools === true) {
-      const mismatch = compareExactToolSet(options.tools, activeTools);
+      const mismatch = compareExactToolSet(options.tools ?? [], activeTools);
       if (
         mismatch.unverifiable ||
         mismatch.missing.length > 0 ||
         mismatch.unexpected.length > 0
       ) {
-        discardCreatedSession(created.session, options.onDispose);
+        discardCreatedSession(
+          created.session,
+          options.onDispose,
+          options.composition?.disposeSession,
+        );
         return {
           ok: false,
           modelLabel,
@@ -994,7 +1121,11 @@ export async function createInProcessChildSession(
     if (activeTools && required.length > 0) {
       const missing = required.filter((name) => !activeTools.includes(name));
       if (missing.length > 0) {
-        discardCreatedSession(created.session, options.onDispose);
+        discardCreatedSession(
+          created.session,
+          options.onDispose,
+          options.composition?.disposeSession,
+        );
         return {
           ok: false,
           modelLabel,
@@ -1013,9 +1144,14 @@ export async function createInProcessChildSession(
         session: created.session,
         extensionsResult: created.extensionsResult,
         activeTools,
+        callableTools: readCallableToolNames(created.session),
       });
       if (!validated.ok) {
-        discardCreatedSession(created.session, options.onDispose);
+        discardCreatedSession(
+          created.session,
+          options.onDispose,
+          options.composition?.disposeSession,
+        );
         return {
           ok: false,
           modelLabel,
@@ -1059,13 +1195,18 @@ export async function createInProcessChildSession(
         modelLabel,
         sessionId,
         options.onDispose,
+        options.composition?.disposeSession ?? options.runtimeDispose,
       ),
     };
   } catch (e: unknown) {
     // A throw after creation (e.g. a caller validation hook or a bind failure
     // surfacing unexpectedly) must not leave the raw child alive.
     if (createdSession !== undefined) {
-      discardCreatedSession(createdSession, options.onDispose);
+      discardCreatedSession(
+        createdSession,
+        options.onDispose,
+        options.composition?.disposeSession,
+      );
     }
     return {
       ok: false,

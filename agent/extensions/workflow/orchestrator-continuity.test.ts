@@ -136,3 +136,21 @@ test("a new decision supersedes the old key and the stale timer is cancelled", (
   h.fireLast();
   assert.deepEqual(h.sent, ["first", "second", "new nudge"]);
 });
+
+test("a busy parent keeps the decision and it lands at the next idle boundary", () => {
+  const h = harness({ idle: false });
+  h.continuity.wake({
+    key: KEY,
+    fingerprint: "f1",
+    send: () => h.sent.push("wake"),
+    nudge: "review row 1",
+  });
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake"], "no nudge while the parent is busy");
+  assert.equal(h.exhausted.length, 0, "being busy does not consume the budget");
+  // A new timer was armed for the same decision.
+  assert.equal(h.timers.length, 2);
+  h.setIdle(true);
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake", "review row 1"]);
+});

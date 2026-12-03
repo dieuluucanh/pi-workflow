@@ -112,8 +112,13 @@ export function createOrchestratorContinuity(
     pending.timer = schedule(() => {
       if (!pending || pending.timer === undefined) return;
       pending.timer = undefined;
-      // A stale decision is never re-sent.
-      if (!options.isIdle()) return;
+      // A stale decision is never re-sent. A busy parent is not a lost wake:
+      // re-arm for the same decision without consuming a delivery attempt, so
+      // the nudge lands at the next supported idle boundary.
+      if (!options.isIdle()) {
+        arm();
+        return;
+      }
       if (pending.attempts >= maxRetries) {
         const key = pending.key;
         const attempts = pending.attempts;

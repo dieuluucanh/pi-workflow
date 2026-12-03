@@ -18,6 +18,7 @@ import {
   runBoundary,
   submitThenFinish,
   tmpProject,
+  supportedBuildCompositionPort,
 } from "./test-support.ts";
 
 async function boot(over: { hasUI: boolean; mode: "tui" | "rpc" | "print" | "json" }) {
@@ -28,6 +29,7 @@ async function boot(over: { hasUI: boolean; mode: "tui" | "rpc" | "print" | "jso
   const fake = makeFakeOrchestratorChildFactory({ holdPrompt: true });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: continuity") });
   await workflowExtension(pi as never, {
+    buildComposition: supportedBuildCompositionPort(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,
@@ -79,7 +81,7 @@ test("a one-shot print/JSON host refuses to bind an Orchestrator run", async () 
         title: "one-shot",
         steps: ["one"],
       });
-      assert.equal(started.details.code, "unavailable");
+      assert.equal(started.details.code, "build_composition_unsupported_host");
       assert.match(started.text, /one prompt and exits/);
       assert.equal(b.fake.startCount, 0, "no child was created");
     } finally {

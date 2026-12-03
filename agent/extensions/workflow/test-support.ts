@@ -16,6 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { WorkflowTabEditor } from "./tab-editor.ts";
+import type { BuildCompositionPort } from "./build-composition.ts";
 
 // ── Plan fixtures ────────────────────────────────────────────────────
 
@@ -1580,6 +1581,55 @@ export function makeFakeOrchestratorChildFactory(
     modelRefs,
     get startCount() {
       return startCount;
+    },
+  };
+}
+
+/**
+ * A supported host Build-composition port for Orchestrator tests.
+ *
+ * Deliberately explicit: the plan's parity gate must not be silently exempted
+ * for every test. Suites that posit a supported persistent host pass this port;
+ * a suite that exercises an unsupported/older host omits it (or overrides
+ * `describe`/`resolve`) and asserts the typed refusal.
+ */
+export function supportedBuildCompositionPort(over: {
+  generation?: string;
+  tools?: string[];
+  projectTrusted?: boolean;
+  resolveError?: string;
+  capabilities?: Partial<{
+    persistentSession: boolean;
+    interactivePermissionUi: boolean;
+    perRootTrust: boolean;
+    toolVerification: boolean;
+  }>;
+} = {}): BuildCompositionPort {
+  const capabilities = {
+    persistentSession: true,
+    interactivePermissionUi: true,
+    perRootTrust: true,
+    toolVerification: true,
+    ...(over.capabilities ?? {}),
+  };
+  return {
+    version: 1,
+    describe: () => ({ host: "test-supported-host", capabilities }),
+    resolve: () => {
+      if (over.resolveError) {
+        return { ok: false, code: "build_composition_unresolved", reason: over.resolveError };
+      }
+      return {
+        ok: true,
+        plan: {
+          version: 1,
+          generation: over.generation ?? "test-generation",
+          capabilities,
+          projectTrusted: over.projectTrusted ?? true,
+          ...(over.tools ? { initialTools: over.tools } : {}),
+          createResourceLoader: () => ({ reload: async () => undefined }),
+        },
+      };
     },
   };
 }

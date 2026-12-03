@@ -37,6 +37,7 @@ import {
   submitThenFinish,
   tmpProject,
   type FakeOrchestratorChildOptions,
+  supportedBuildCompositionPort,
 } from "./test-support.ts";
 
 interface Boot {
@@ -77,6 +78,7 @@ async function boot(
   });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: attempt cap") });
   await workflowExtension(pi as never, {
+    buildComposition: supportedBuildCompositionPort(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,

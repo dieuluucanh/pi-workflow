@@ -33,6 +33,7 @@ import {
   type SkippedCheck,
 } from "./orchestrator-evidence.ts";
 import type { TodoItem } from "./utils.ts";
+import type { OrchestratorFailureKind } from "./orchestrator-run.ts";
 
 export type OrchestratorChildPhase =
   | "idle"
@@ -271,6 +272,8 @@ export interface OrchestratorChildPorts {
     taskId: string;
     attemptId: string;
     error: string;
+    /** Host/infrastructure vs code cause, when known. */
+    failureKind?: OrchestratorFailureKind;
     todos: TodoItem[];
     policyRefusals: string[];
     evidence: ChildAttemptEvidence;
@@ -913,7 +916,9 @@ export function createOrchestratorChildController(
       expectedAbort = "abort";
       void child?.abort();
       release();
-      fail(`the child did not finish within ${Math.round(timeoutMs / 1000)}s`);
+      fail(`the child did not finish within ${Math.round(timeoutMs / 1000)}s`, {
+        kind: "execution_timeout",
+      });
     }, remainingMs);
     // SAFETY: Node's Timeout carries `unref()`; the DOM-style numeric handle a
     // non-Node host may return does not, and the optional call keeps it safe.
@@ -1048,7 +1053,10 @@ export function createOrchestratorChildController(
    * rewrite the recorded/recording report. Only the settle-report failure path
    * may still fail the round after that point.
    */
-  const fail = (reason: string, opts?: { settleFailure?: boolean }): void => {
+  const fail = (
+    reason: string,
+    opts?: { settleFailure?: boolean; kind?: OrchestratorFailureKind },
+  ): void => {
     if (failedOnce) return;
     if (settledOnce && opts?.settleFailure !== true) return;
     const taskId = state.taskId;
@@ -1074,6 +1082,7 @@ export function createOrchestratorChildController(
         taskId,
         attemptId,
         error: reason,
+        ...(opts?.kind ? { failureKind: opts.kind } : {}),
         todos,
         policyRefusals: refusals,
         evidence,
@@ -1169,6 +1178,7 @@ export function createOrchestratorChildController(
         if (gen !== generation) return;
         fail(error instanceof Error ? error.message : String(error), {
           settleFailure: true,
+          kind: "report_timeout",
         });
       })
       .finally(() => {
@@ -1192,7 +1202,9 @@ export function createOrchestratorChildController(
         expectedAbort = "abort";
         void child.abort();
         release();
-        fail(`the child exceeded the ${maxToolCalls}-tool-call budget`);
+        fail(`the child exceeded the ${maxToolCalls}-tool-call budget`, {
+          kind: "tool_budget",
+        });
       }
       return;
     }
@@ -1259,6 +1271,9 @@ export function createOrchestratorChildController(
     }
     if (type === "auto_retry_start") {
       const message = typeof event.errorMessage === "string" ? event.errorMessage : "";
+      // Provider backoff is not child execution time: freeze the deadline so a
+      // long retry never becomes a fake "execution timeout" and burns a round.
+      suspendDeadline();
       publish({ retrying: true });
       ops([
         {
@@ -1273,7 +1288,11 @@ export function createOrchestratorChildController(
     }
     if (type === "auto_retry_end") {
       publish({ retrying: false });
-      if (event.success !== false) return;
+      if (event.success !== false) {
+        // Resume the SAME attempt's remaining budget after a successful retry.
+        armDeadline(generation);
+        return;
+      }
       const detail =
         typeof event.finalError === "string" ? event.finalError : "";
       if (!settledOnce) {
@@ -1283,6 +1302,7 @@ export function createOrchestratorChildController(
           detail
             ? `provider retry budget exhausted: ${detail.slice(0, 400)}`
             : "provider retry budget exhausted",
+          { kind: "provider" },
         );
       }
     }
@@ -1474,7 +1494,9 @@ export function createOrchestratorChildController(
           return { ok: false, error: "superseded" };
         }
         if (!created.ok || !created.child) {
-          fail(created.error ?? "the child session could not be created");
+          fail(created.error ?? "the child session could not be created", {
+            kind: "bootstrap",
+          });
           return { ok: false, error: created.error ?? "child creation failed" };
         }
         adopted = created.child;
@@ -1573,7 +1595,7 @@ export function createOrchestratorChildController(
         // The round IS admitted and recorded; a synchronous provider throw is
         // that round's failure, recorded exactly once and never rolled back.
         const text = error instanceof Error ? error.message : String(error);
-        fail(`the child prompt failed: ${text}`);
+        fail(`the child prompt failed: ${text}`, { kind: "provider" });
         return { ok: false, code: "prompt_failed", error: text };
       }
       void launched.catch((error: unknown) => {
@@ -1583,7 +1605,7 @@ export function createOrchestratorChildController(
         if (pauseState !== "none") return;
         if (expectedAbort !== undefined) return;
         const text = error instanceof Error ? error.message : String(error);
-        fail(`the child prompt failed: ${text}`);
+        fail(`the child prompt failed: ${text}`, { kind: "provider" });
       });
       return { ok: true };
     },
@@ -1799,7 +1821,9 @@ export function createOrchestratorChildController(
         launched = child.prompt(prompt);
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        fail(`the child could not be re-prompted: ${message}`);
+        fail(`the child could not be re-prompted: ${message}`, {
+          kind: "provider",
+        });
         return {
           ok: false,
           code: "prompt_failed",
@@ -1811,7 +1835,9 @@ export function createOrchestratorChildController(
         if (pauseState !== "none") return;
         if (expectedAbort !== undefined) return;
         const message = error instanceof Error ? error.message : String(error);
-        fail(`the child could not be re-prompted: ${message}`);
+        fail(`the child could not be re-prompted: ${message}`, {
+          kind: "provider",
+        });
       });
       return { ok: true, attemptId: attemptForPrompt };
     },
@@ -1851,7 +1877,9 @@ export function createOrchestratorChildController(
         if (pauseState !== "none") return;
         if (expectedAbort !== undefined) return;
         const message = error instanceof Error ? error.message : String(error);
-        fail(`the child could not resume: ${message}`);
+        fail(`the child could not resume: ${message}`, {
+          kind: "provider",
+        });
       });
       return true;
     },

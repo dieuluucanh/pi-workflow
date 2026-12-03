@@ -55,7 +55,7 @@ function harness(overrides: Partial<ParentToolPorts> = {}) {
 }
 
 test("the adapter schema version tracks the changed surface", () => {
-  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 7);
+  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 8);
 });
 
 test("start forwards the step union and workspace declarations", async () => {

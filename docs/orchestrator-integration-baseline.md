@@ -169,3 +169,29 @@ worker with no authorization performs no wake and no mutation.
   (see the plan's Exploration Summary).
 - Active LSP probe coverage for the three checked mode/contribution files was
   inconclusive; typecheck is the confirmed type evidence.
+
+## 2026-12-03 — host Build-composition port (ordinary child parity)
+
+The pinned SDK (1.5.0) exposes loaders, CLI built-in factories and runtime
+APIs, but not the host's launch flags/loader, Desktop built-ins, per-root trust
+or full UI/lifecycle from `ExtensionContext`. Reconstructing a child from the
+parent's active tool names would produce a session that *looks* like Build but
+silently lacks pi-lens/MCP/deferred tools.
+
+Current contract:
+
+- The host registers `createWorkflowHostExtension({ buildComposition })` and
+  resolves a version-1 plan for the exact row root: `projectTrusted`,
+  `createResourceLoader`, optional `initialTools`/`excludeTools`/`customTools`/
+  `model`, a shutdown-capable `disposeSession`, and an opaque `generation`.
+- The port must affirm persistent session, child-scoped permission UI, per-root
+  trust and tool verification. Otherwise execution refuses before allocation or
+  charge with `build_composition_missing|incompatible|unsupported_host|
+  unresolved|trust_unresolved|changed`.
+- `generation` is part of warm-continue identity; a changed composition is not
+  silently adopted.
+- Reference-host proof lives in `build-composition.test.ts`,
+  `orchestrator-composition-gate.integration.test.ts` and
+  `orchestrator-build-parity-loop.integration.test.ts`. Stock CLI/Desktop
+  adoption and live provider/TUI/Desktop smoke are **not run** here and remain
+  a separate release gate.

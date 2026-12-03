@@ -328,16 +328,19 @@ export function orchestratorChildToolRefusalFact(
   const contract = childContractFromContext(context);
   const contractKey = childContractKey(contract);
   const source = contractSource(context);
-  if (name === "questionnaire" || name.startsWith("orchestrator_")) {
+  if (name.startsWith("orchestrator_")) {
     return {
       code: ORCHESTRATOR_CHILD_REFUSAL_CODES.orchestration,
       source,
       tool: toolName,
       action: "execute tool",
       contractKey,
-      text: `Permission policy: \`${toolName}\` is not available to an Orchestrator Build child; the child may not orchestrate or arm the parent's questionnaire.`,
+      text: `Permission policy: \`${toolName}\` is not available to an Orchestrator Build child; the child may not orchestrate the parent's run.`,
     };
   }
+  // `questionnaire` is a normal Build capability. The child has its own
+  // extension instance and a scoped UI bridge, so a child prompt can never arm
+  // the parent's questionnaire; do not strip it from parity.
   const forbidden = effectiveForbiddenTools(contract);
   if (forbidden.includes(name)) {
     return {

@@ -583,3 +583,42 @@ released or live-verified.
   Desktop behavior remain human acceptance work. The SDK event bus is not
   publisher authentication and extensions are trusted executable code, not an OS
   sandbox.
+
+## 2026-12-03 — host Build composition and criterion identity
+
+- **Ordinary Orchestrator execution requires a host Build-composition port.**
+  The child must be the same Build direct execution starts (tools, loaders,
+  host/CLI built-ins, skills, per-root trust, model, policy and teardown). The
+  host registers `createWorkflowHostExtension({ buildComposition })` and
+  supplies a versioned recipe; the extension validates the version, the four
+  required capabilities (persistent session, scoped permission UI, per-root
+  trust, tool verification) and the trust decision for the exact row root.
+  Without a port, `orchestrator_start`/dispatch/retry/continue refuse with a
+  typed `build_composition_*` code **before** a child is allocated or a round
+  charged. Direct Build and all other modes are unaffected. A one-shot
+  print/JSON host is refused in the same way.
+- **Warm identity is explicit.** Each attempt records the composition
+  generation it was created under; a continue under a changed launch/profile/
+  trust snapshot is refused instead of refreshing the child.
+- **Command criteria are argv identities, not substrings.** A `check` may use
+  `argv` (preferred) or the legacy `match`, tokenized and compared at the
+  executable boundary. A quoted `echo "npm test"` is not proof; a compound or
+  piped invocation (`npm test | tail`) is `masked` and can never satisfy the
+  check. The latest matching invocation decides, must exit the declared code
+  (including a declared nonzero), and must be newer than the last observed
+  mutation. Unrelated failing probes are reported as residual and do not veto a
+  different proven criterion; a declared required check that fails still blocks.
+- **Dispositions are terminal.** `orchestrator_skip` writes an authoritative
+  undone disposition; a late report, failure or abort cannot mutate that row and
+  acceptance is refused as `row_disposed`. A stale skip validates the attempt
+  before releasing the warm child.
+- **Host failures are typed and do not invite instruction rewrites.** Failed
+  attempts carry `failureKind` (bootstrap, provider, execution timeout, tool
+  budget, report timeout, policy, operator stop, unknown). The report tells the
+  parent to remediate a host/infrastructure failure instead of starting another
+  autonomous repair round. Provider backoff no longer counts as child execution
+  time, and a continuity wake that lands while the parent is busy re-arms for
+  the next idle boundary without consuming the delivery budget.
+- **Persistence versions:** run schema 5 (v1–v4 readers retained), accept schema
+  3, tools 7, adapter 8, mission 12; child marker stays v3 with its legacy
+  reader.

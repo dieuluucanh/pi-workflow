@@ -36,7 +36,7 @@ import {
   STATUS_DETAIL_MAX_PAGE_SIZE,
 } from "./orchestrator-status.ts";
 
-export const TOOL_ADAPTER_SCHEMA_VERSION = 7 as const;
+export const TOOL_ADAPTER_SCHEMA_VERSION = 8 as const;
 export const MAX_TOOL_TEXT = 2_000;
 const MAX_ABORT_REASON_CHARS = 500;
 const MAX_ACCEPT_EVIDENCE_CHARS = 2_000;
@@ -124,7 +124,10 @@ export interface ParentToolPorts {
   /** Why this session may not orchestrate right now. */
   eligible?: () => string | undefined;
   /** Why starting is unavailable (works before a run is bound). */
-  startEligible?: () => string | undefined;
+  startEligible?: () =>
+    | string
+    | { code: string; text: string }
+    | undefined;
 }
 
 export type ParentToolOutcome =
@@ -355,7 +358,11 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
 
       if (name === "orchestrator_start") {
         const blocked = ports.startEligible?.();
-        if (blocked) return { ok: false, tool: name, code: "unavailable", text: blocked };
+        if (blocked) {
+          return typeof blocked === "string"
+            ? { ok: false, tool: name, code: "unavailable", text: blocked }
+            : { ok: false, tool: name, code: blocked.code, text: blocked.text };
+        }
         const contractError = toolStepsInputError(input.steps);
         if (contractError) {
           return { ok: false, tool: name, code: "invalid", text: contractError };

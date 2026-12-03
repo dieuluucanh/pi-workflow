@@ -1238,6 +1238,7 @@ async function bootChildHost(
     makeFakeOrchestratorChildFactory,
     makeFakePi,
     submitThenFinish,
+    supportedBuildCompositionPort,
     tmpProject,
   } = await import("./test-support.ts");
   const { cwd, agentDir } = tmpProject();
@@ -1261,6 +1262,7 @@ async function bootChildHost(
     envelopes.push(payload as ChildHostBoot["envelopes"][number]);
   });
   await workflowExtension(pi as never, {
+    buildComposition: supportedBuildCompositionPort(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,

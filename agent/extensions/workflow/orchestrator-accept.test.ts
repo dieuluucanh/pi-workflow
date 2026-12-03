@@ -112,7 +112,7 @@ function attemptEvidence(
           status: "exit",
           exitCode: 0,
           durationMs: 12,
-          observedAt: 11,
+          observedAt: 13,
           redacted: false,
           commandTruncated: false,
         },
@@ -154,7 +154,7 @@ function prepared(options: {
   ports: AcceptancePorts;
 } {
   const created = {
-    schemaVersion: 4 as const,
+    schemaVersion: 5 as const,
     runId: "run-accept",
     title: "acceptance",
     rows: [
