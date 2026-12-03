@@ -34,7 +34,7 @@ import {
   submitThenFinish,
   tmpProject,
   type FakeOrchestratorChildOptions,
-  supportedBuildCompositionPort,
+  supportedParentToolSurface,
 } from "./test-support.ts";
 
 interface BootOptions {
@@ -76,7 +76,7 @@ async function boot(options: BootOptions = {}): Promise<Boot> {
   });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: accept") });
   await workflowExtension(pi as never, {
-    buildComposition: supportedBuildCompositionPort(),
+    parentToolSurface: supportedParentToolSurface(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,
@@ -179,6 +179,7 @@ async function settleWithEdit(
   b: Boot,
   summary: string,
   mutate?: () => void,
+  afterEdit?: () => void,
 ): Promise<void> {
   const child = currentChild(b);
   mutate?.();
@@ -190,6 +191,9 @@ async function settleWithEdit(
     durationMs: 1,
     isError: false,
   });
+  // Evidence ordering is deterministic only when a passing command is
+  // observed after the final edit of the round.
+  afterEdit?.();
   child.settle(summary);
   await settleTicks();
 }
@@ -364,8 +368,9 @@ test("accept: a rejected machine check is repaired on the warm child, then accep
     });
     assert.match(continued.text, /Continued row 1/);
     assert.equal(currentChild(b), firstChild, "the SAME warm session is reused");
-    emitCommand(b, "c2", 0);
-    await settleWithEdit(b, "second report: the test now passes");
+    await settleWithEdit(b, "second report: the test now passes", undefined, () =>
+      emitCommand(b, "c2", 0),
+    );
     const accepted = await acceptRow(b, "1");
     assert.match(accepted.text, /Accepted row 1/);
     assert.equal(b.confirms.length, 0);

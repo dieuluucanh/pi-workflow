@@ -40,6 +40,8 @@ import {
   type OrchestratorChildBandData,
 } from "./orchestrator-child-view.ts";
 import { resolveModelPlan } from "./orchestrator-model-plan.ts";
+import { parentToolNames } from "./parent-tool-composition.ts";
+import { supportedParentToolSurface } from "./test-support.ts";
 import type { InProcessChildSession } from "./in-process-child.ts";
 
 // ── Fakes ─────────────────────────────────────────────────────────────
@@ -398,6 +400,7 @@ function fakeChildSdk(input: {
         isStreaming: false,
         dispose: () => {},
         getActiveToolNames: () => [...captured.activeTools],
+        getCallableToolNames: () => [...captured.activeTools],
         modelRuntime: { getModel: (provider: string, id: string) => ({ provider, id }) },
       };
       return {
@@ -419,19 +422,7 @@ test("a no-shell row STARTS without a missing-required-bash refusal", async () =
     modelRef: { provider: "p", id: "builder" },
     findModel: () => ({ provider: "p", id: "builder" }),
     selfExtensionPath,
-    composition: {
-      version: 1,
-      generation: "test",
-      capabilities: {
-        persistentSession: true,
-        interactivePermissionUi: true,
-        perRootTrust: true,
-        toolVerification: true,
-      },
-      projectTrusted: true,
-      initialTools: ["read", "bash", "explore", "my-extension-tool", "workflow_todo"],
-      createResourceLoader: () => ({ reload: async () => undefined }),
-    },
+    parentToolSurface: supportedParentToolSurface({ tools: ["my-extension-tool"] }),
     loadSdk: async () => sdk,
   });
   assert.equal(result.ok, true, result.error);
@@ -468,19 +459,7 @@ test("a missing effective-required tool still fails bootstrap", async () => {
     modelRef: { provider: "p", id: "builder" },
     findModel: () => ({ provider: "p", id: "builder" }),
     selfExtensionPath,
-    composition: {
-      version: 1,
-      generation: "test",
-      capabilities: {
-        persistentSession: true,
-        interactivePermissionUi: true,
-        perRootTrust: true,
-        toolVerification: true,
-      },
-      projectTrusted: true,
-      initialTools: ["read", "bash", "explore", "my-extension-tool", "workflow_todo"],
-      createResourceLoader: () => ({ reload: async () => undefined }),
-    },
+    parentToolSurface: supportedParentToolSurface({ tools: ["my-extension-tool"] }),
     loadSdk: async () => sdk,
   });
   assert.equal(result.ok, false);
@@ -666,14 +645,19 @@ test("child visibility is a bounded display projection with no context injection
   assert.deepEqual(formatOrchestratorChildBand(undefined, theme), []);
 });
 
-test("the host Build composition keeps questionnaire and host tools", () => {
-  const policy = resolveOrchestratorChildToolPolicy({ composition: true });
+test("the parent surface keeps questionnaire and host tools", () => {
+  const surface = supportedParentToolSurface();
+  const names = parentToolNames(surface);
+  const policy = resolveOrchestratorChildToolPolicy({
+    parentToolSurface: true,
+    activeDirect: names.activeDirect,
+    callable: names.callable,
+  });
   assert.equal(policy.ok, true);
   if (!policy.ok) return;
-  // The host composition decides availability; the row contract only narrows.
-  assert.equal(policy.selection.tools, undefined);
+  assert.ok(policy.selection.tools?.includes("questionnaire"));
   assert.deepEqual(policy.selection.excludeTools, []);
-  assert.deepEqual(policy.selection.requiredTools, ["workflow_todo"]);
+  assert.ok(policy.selection.requiredTools.includes("workflow_todo"));
   assert.equal(
     orchestratorChildToolRefusal(
       {
@@ -698,9 +682,13 @@ test("the host Build composition keeps questionnaire and host tools", () => {
   );
 });
 
-test("a composition-aware no-shell row removes every shell-capable route", () => {
+test("a parent-surface no-shell row removes every shell-capable route", () => {
+  const surface = supportedParentToolSurface();
+  const names = parentToolNames(surface);
   const policy = resolveOrchestratorChildToolPolicy({
-    composition: true,
+    parentToolSurface: true,
+    activeDirect: names.activeDirect,
+    callable: names.callable,
     contract: {
       hardConstraints: ["No shell."],
       forbiddenTools: [],

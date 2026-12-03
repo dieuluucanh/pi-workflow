@@ -277,48 +277,19 @@ settings: they narrow that row's child toolset and execution gate only, and
 
 #### Host Build composition
 
-An Orchestrator child must be the **same Build** the host would start directly
-for that root — same executable tools, loaders, CLI/host built-ins, skills,
-project trust, policy, model and execution services. The pinned SDK cannot
-reconstruct the host's launch composition from `ExtensionContext`, so the host
-supplies and attests it through a versioned port:
+An Orchestrator child must have the same executable tools direct Build has
+for that root. The default extension captures the parent's callable surface from
+the first `orchestrator_*` tool call: executable tool definitions, source
+metadata, active direct names, codemode/deferred names, settings, trust and UI
+facts. The child loads the parent's real extension files (fresh instances) and
+shares definitions for `builtin:mcp`, `<inline:N>` and `<sdk:*>` tools; MCP
+definitions reuse the parent-owned MCP connection. The child's active/callable
+sets, required tools, source identities and row exclusions are verified before
+the first provider request. A missing, mismatched or parent-only tool refuses
+with a `build_tools_*` code; a changed surface is not silently adopted for a
+warm continue. There is no host Build-composition port; the default export is
+the production entry. **Direct Build and all other modes keep working.**
 
-```ts
-import { createWorkflowHostExtension } from "@dieulc/workflow";
-
-// In the host's normal resource composition, register this factory in place of
-// the stock Workflow instance:
-createWorkflowHostExtension({
-  buildComposition: {
-    version: 1,
-    describe: () => ({ host: "my-host", capabilities: {/* all four true */} }),
-    resolve: async ({ root, agentDir, sessionId }) => ({
-      ok: true,
-      plan: {
-        version: 1,
-        generation: hostLaunchIdentity(root), // launch/profile/trust snapshot
-        capabilities: { /* persistentSession, interactivePermissionUi, perRootTrust, toolVerification */ },
-        projectTrusted: await trustForRoot(root), // never a different root's answer
-        createResourceLoader: ({ cwd, agentDir, settingsManager, appendSystemPrompt }) =>
-          new DefaultResourceLoader({ cwd, agentDir, settingsManager, appendSystemPrompt, /* host flags */ }),
-        // optional: initialTools, excludeTools, customTools, model
-      },
-    }),
-  },
-})(pi);
-```
-
-`resolve` is called before any child exists or round is charged, for every
-fresh dispatch/retry, and again for `orchestrator_continue`: the retry/continue
-keeps the child's recorded `generation`, so a launch, profile or trust change is
-refused rather than refreshing a warm child under a changed authorization
-snapshot. A host that cannot attest the four capabilities, cannot resolve
-trust for the exact root, or is a one-shot print/JSON host is refused with a
-typed `build_composition_*` code. **Direct Build and all other modes keep
-working**; a stock Pi that registers the default export has no port, so
-Orchestrator execution refuses until the host adopts the adapter. The child's
-row contract then narrows by removing forbidden tools from the registry and by
-gating every call; deferred/extension/MCP reach is not guessed or stripped.
 
 ### Host contract (presentation)
 

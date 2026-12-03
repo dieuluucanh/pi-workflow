@@ -40,7 +40,7 @@ import {
   makeFakeOrchestratorChildFactory,
   makeFakePi,
   submitThenFinish,
-  supportedBuildCompositionPort,
+  supportedParentToolSurface,
   tmpProject,
   type FakeCapture,
 } from "./test-support.ts";
@@ -137,7 +137,7 @@ async function boot(over: {
   });
   const childFactory = makeFakeOrchestratorChildFactory({ holdPrompt: true });
   await workflowExtension(pi as never, {
-    buildComposition: supportedBuildCompositionPort(),
+    parentToolSurface: supportedParentToolSurface(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: childFactory.factory as never,
     selfExtensionPath: "/fake/index.ts",

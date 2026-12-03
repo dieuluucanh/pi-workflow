@@ -39,6 +39,7 @@ import {
   resolveOrchestratorChildToolPolicy,
 } from "./orchestrator-child-session.ts";
 import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
+import { supportedParentToolSurface } from "./test-support.ts";
 
 const NO_SHELL: OrchestratorChildContract = {
   hardConstraints: ["No shell."],
@@ -225,6 +226,7 @@ function fakeChildSdk(input: { dropTools?: readonly string[] } = {}) {
           captured.disposed += 1;
         },
         getActiveToolNames: () => [...captured.activeTools],
+        getCallableToolNames: () => [...captured.activeTools],
         modelRuntime: {
           getModel: (provider: string, id: string) => ({ provider, id }),
         },
@@ -246,30 +248,9 @@ function factoryInput(context: OrchestratorChildContext, sdk: unknown) {
     modelRef: { provider: "p", id: "builder" },
     findModel: () => ({ provider: "p", id: "builder" }),
     selfExtensionPath: SELF_EXTENSION_PATH,
-    composition: {
-      version: 1 as const,
-      generation: "test",
-      capabilities: {
-        persistentSession: true,
-        interactivePermissionUi: true,
-        perRootTrust: true,
-        toolVerification: true,
-      },
-      projectTrusted: true,
-      initialTools: [
-        "read",
-        "bash",
-        "edit",
-        "write",
-        "grep",
-        "find",
-        "ls",
-        "explore",
-        "my-extension-tool",
-        "workflow_todo",
-      ],
-      createResourceLoader: () => ({ reload: async () => undefined }),
-    },
+    parentToolSurface: supportedParentToolSurface({
+      tools: ["my-extension-tool"],
+    }),
     loadSdk: async () => sdk,
   };
 }

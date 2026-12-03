@@ -19,7 +19,7 @@ import {
   makeFakeOrchestratorChildFactory,
   makeFakePi,
   submitThenFinish,
-  supportedBuildCompositionPort,
+  supportedParentToolSurface,
   tmpProject,
 } from "./test-support.ts";
 
@@ -47,7 +47,7 @@ async function boot(): Promise<Boot> {
   });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: parity loop") });
   await workflowExtension(pi as never, {
-    buildComposition: supportedBuildCompositionPort(),
+    parentToolSurface: supportedParentToolSurface(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,
@@ -128,7 +128,7 @@ function emitCommand(
   });
 }
 
-function settle(b: Boot, summary: string): void {
+function settle(b: Boot, summary: string, afterEdit?: () => void): void {
   const child = b.fake.created[b.fake.created.length - 1];
   assert.ok(child);
   child.emit({
@@ -139,6 +139,8 @@ function settle(b: Boot, summary: string): void {
     durationMs: 1,
     isError: false,
   });
+  // A passing command must be observed after the round's final edit.
+  afterEdit?.();
   child.settle(summary);
 }
 
@@ -184,8 +186,7 @@ test("a required failure repairs once, passes, and the row is accepted", async (
     assert.equal(continued.details.code, undefined);
 
     // Round 2 on the SAME child: the required test now passes.
-    emitCommand(b, "c3", "npm test", 0);
-    settle(b, "second attempt");
+    settle(b, "second attempt", () => emitCommand(b, "c3", "npm test", 0));
     await ticks();
 
     const after = await callTool(b, "orchestrator_status", {});

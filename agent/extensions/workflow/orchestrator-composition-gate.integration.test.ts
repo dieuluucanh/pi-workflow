@@ -1,25 +1,23 @@
 /**
- * Host Build-composition gate integration.
+ * Parent tool-surface gate integration.
  *
- * The production extension must not create a "looks like Build" child from a
- * fixed Workflow-only allowlist. A host either attests/resolves the same Build
- * composition direct execution uses, or ordinary Orchestrator execution refuses
- * before a run/child/round exists. Direct Build and every other mode are
- * unaffected.
+ * The default Workflow extension has no host composition port. An ordinary
+ * Orchestrator child is built from the parent's captured callable tool surface;
+ * without that surface, execution refuses before a run/child/round exists.
  */
 
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import workflowExtension from "./index.ts";
-import type { BuildCompositionPort } from "./build-composition.ts";
+import type { ParentToolSurface } from "./parent-tool-composition.ts";
 import {
   fakeSdk,
   makeFakeCtx,
   makeFakeOrchestratorChildFactory,
   makeFakePi,
   submitThenFinish,
-  supportedBuildCompositionPort,
+  supportedParentToolSurface,
   tmpProject,
 } from "./test-support.ts";
 
@@ -32,7 +30,7 @@ interface Boot {
 }
 
 async function boot(input: {
-  composition?: BuildCompositionPort;
+  parentToolSurface?: ParentToolSurface;
   mode?: "tui" | "rpc" | "print" | "json";
   hasUI?: boolean;
 }): Promise<Boot> {
@@ -41,9 +39,11 @@ async function boot(input: {
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
   const fake = makeFakeOrchestratorChildFactory();
-  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: composition") });
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: parent tools") });
   await workflowExtension(pi as never, {
-    ...(input.composition ? { buildComposition: input.composition } : {}),
+    ...(input.parentToolSurface
+      ? { parentToolSurface: input.parentToolSurface }
+      : {}),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,
@@ -100,39 +100,16 @@ async function callTool(
   };
 }
 
-test("a stock host without the port refuses to start a run", async () => {
+test("a host with no captured parent surface refuses to start a run", async () => {
   const b = await boot({});
   try {
     const started = await callTool(b, "orchestrator_start", {
-      title: "No port",
+      title: "No surface",
       steps: ["Implement row one"],
     });
-    assert.equal(started.details.code, "build_composition_missing");
-    assert.match(started.text, /createWorkflowHostExtension/);
-    assert.equal(b.pi.tools.orchestrator_dispatch !== undefined, true);
-    const dispatched = await callTool(b, "orchestrator_dispatch", {
-      instructions: "Do the work",
-    });
-    assert.equal(dispatched.details.code, "unavailable");
+    assert.equal(started.details.code, "build_tools_unavailable");
+    assert.match(started.text, /parent callable tool surface/);
     assert.equal(b.fake.startCount, 0, "no child was created");
-  } finally {
-    await b.cleanup();
-  }
-});
-
-test("an incompatible or incomplete port is refused, not downgraded", async () => {
-  const oldVersion = {
-    ...supportedBuildCompositionPort(),
-    version: 0,
-  } as unknown as BuildCompositionPort;
-  const b = await boot({ composition: oldVersion });
-  try {
-    const started = await callTool(b, "orchestrator_start", {
-      title: "Old port",
-      steps: ["Implement row one"],
-    });
-    assert.equal(started.details.code, "build_composition_incompatible");
-    assert.equal(b.fake.startCount, 0);
   } finally {
     await b.cleanup();
   }
@@ -140,7 +117,7 @@ test("an incompatible or incomplete port is refused, not downgraded", async () =
 
 test("an unsupported one-shot host is refused before a run exists", async () => {
   const b = await boot({
-    composition: supportedBuildCompositionPort(),
+    parentToolSurface: supportedParentToolSurface(),
     mode: "print",
     hasUI: false,
   });
@@ -149,38 +126,15 @@ test("an unsupported one-shot host is refused before a run exists", async () => 
       title: "One shot",
       steps: ["Implement row one"],
     });
-    assert.equal(started.details.code, "build_composition_unsupported_host");
+    assert.equal(started.details.code, "build_tools_unsupported_host");
     assert.equal(b.fake.startCount, 0);
   } finally {
     await b.cleanup();
   }
 });
 
-test("a resolution failure refuses the row before any round is charged", async () => {
-  const b = await boot({
-    composition: supportedBuildCompositionPort({
-      resolveError: "provider profile could not be snapshotted",
-    }),
-  });
-  try {
-    const started = await callTool(b, "orchestrator_start", {
-      title: "Unresolved",
-      steps: ["Implement row one"],
-    });
-    assert.match(started.text, /created with 1 row/);
-    const dispatched = await callTool(b, "orchestrator_dispatch", {
-      instructions: "Do the work",
-    });
-    assert.equal(dispatched.details.code, "build_composition_unresolved");
-    assert.match(dispatched.text, /provider profile could not be snapshotted/);
-    assert.equal(b.fake.startCount, 0, "no child was created");
-  } finally {
-    await b.cleanup();
-  }
-});
-
-test("a supported host starts one real Build child", async () => {
-  const b = await boot({ composition: supportedBuildCompositionPort() });
+test("a supported parent surface starts and dispatches one real Build child", async () => {
+  const b = await boot({ parentToolSurface: supportedParentToolSurface() });
   try {
     const started = await callTool(b, "orchestrator_start", {
       title: "Supported",
@@ -192,64 +146,6 @@ test("a supported host starts one real Build child", async () => {
     });
     assert.equal(dispatched.details.code, undefined);
     assert.equal(b.fake.startCount, 1);
-  } finally {
-    await b.cleanup();
-  }
-});
-
-test("a warm child cannot be continued under a changed host composition", async () => {
-  let generation = "generation-a";
-  const port: BuildCompositionPort = {
-    version: 1,
-    describe: () => ({
-      host: "test-mutable-host",
-      capabilities: {
-        persistentSession: true,
-        interactivePermissionUi: true,
-        perRootTrust: true,
-        toolVerification: true,
-      },
-    }),
-    resolve: () =>
-      ({
-        ok: true,
-        plan: {
-          version: 1,
-          generation,
-          capabilities: {
-            persistentSession: true,
-            interactivePermissionUi: true,
-            perRootTrust: true,
-            toolVerification: true,
-          },
-          projectTrusted: true,
-          createResourceLoader: () => ({ reload: async () => undefined }),
-        },
-      }) as never,
-  };
-  const b = await boot({ composition: port });
-  try {
-    await callTool(b, "orchestrator_start", {
-      title: "Composition identity",
-      steps: ["Implement row one"],
-    });
-    const dispatched = await callTool(b, "orchestrator_dispatch", {
-      instructions: "Do the work",
-    });
-    assert.equal(dispatched.details.code, undefined);
-    const child = b.fake.created[0];
-    assert.ok(child);
-    // Settle so the child becomes report-ready and warm.
-    await child.settle?.("report one");
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    generation = "generation-b";
-    const continued = await callTool(b, "orchestrator_continue", {
-      rowRef: "1",
-      repair: "Finish the remaining work.",
-    });
-    assert.equal(continued.details.code, "build_composition_changed");
-    assert.match(continued.text, /generation-a/);
-    assert.match(continued.text, /generation-b/);
   } finally {
     await b.cleanup();
   }

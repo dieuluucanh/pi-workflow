@@ -22,7 +22,7 @@ import {
   makeFakePi,
   submitThenFinish,
   tmpProject,
-  supportedBuildCompositionPort,
+  supportedParentToolSurface,
 } from "./test-support.ts";
 
 async function boot() {
@@ -43,7 +43,7 @@ async function boot() {
   execFileSync("git", ["commit", "-qm", "seed"], { cwd });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: dispositions") });
   await workflowExtension(pi as never, {
-    buildComposition: supportedBuildCompositionPort(),
+    parentToolSurface: supportedParentToolSurface(),
     loadSdk: async () => sdk as never,
     createOrchestratorChild: fake.factory as never,
     plannotatorRequestTimeoutMs: 20,

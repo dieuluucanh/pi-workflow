@@ -6,12 +6,12 @@ All notable changes to this package are documented in this file.
 
 ### Added
 
-- `createWorkflowHostExtension({ buildComposition })`: the production host
-  adapter. A versioned port supplies the same Build recipe direct execution uses
-  (loader/factories/built-ins, tools, per-root trust, model, teardown) plus an
-  opaque `generation`. Without a compatible port, ordinary Orchestrator
-  execution refuses with a typed `build_composition_*` code before a child or
-  round exists; direct Build and every other mode are unchanged.
+- The ordinary Orchestrator child shares the parent's callable tool surface:
+  the default extension captures executable definitions, source metadata and
+  active/callable names, loads the parent's real extension files in the child,
+  and shares `builtin:mcp`/inline/synthetic definitions. The removed
+  host-composition port is no longer required; a missing/mismatched
+  surface refuses with a `build_tools_*` code before a child or round exists.
 - Structured `argv` command criteria, native command identity (tool, call id,
   attempt, sequence) and residual (non-vetoing) unrelated probes.
 - Typed attempt `failureKind` and host-failure guidance that tells the parent to

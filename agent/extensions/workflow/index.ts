@@ -25,7 +25,6 @@ import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
   ExtensionContext,
-  ExtensionFactory,
   KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -396,16 +395,13 @@ import {
 import {
   createOrchestratorBuildChild,
   resolveOrchestratorChildToolPolicy,
+  resolveParentToolComposition,
 } from "./orchestrator-child-session.ts";
 import {
-  BUILD_COMPOSITION_VERSION,
-  describeBuildCompositionRefusal,
-  resolveBuildComposition,
-  validateBuildCompositionPort,
-  type BuildCompositionPlan,
-  type BuildCompositionPort,
-  type BuildCompositionRefusal,
-} from "./build-composition.ts";
+  captureParentToolSurface,
+  parentToolNames,
+  type ParentToolSurface,
+} from "./parent-tool-composition.ts";
 import {
   DEFAULT_SETTLE_REPORT_TIMEOUT_MS,
   createOrchestratorChildController,
@@ -1062,20 +1058,13 @@ function getFinalOutput(messages: any[]): string {
 // ── Main Extension ───────────────────────────────────────────────────
 
 /**
- * Optional seams for tests, plus the production Build-composition port.
- *
- * Production hosts register `createWorkflowHostExtension({ buildComposition })`
- * instead of the default export; that named factory injects only the host
- * port. The remaining fields are test seams and are never supplied by Pi.
+ * Optional test seams. Production hosts load the default export; the parent
+ * callable tool surface is captured from the first Orchestrator tool call.
  */
 export interface WorkflowExtensionDeps {
   loadSdk?: ReviewSdkLoader;
-  /**
-   * Production input: the host-owned Build-composition port. Its presence is
-   * what authorizes an ordinary Orchestrator Build child; without it a child
-   * would not be the same session direct Build starts, so execution refuses.
-   */
-  buildComposition?: BuildCompositionPort;
+  /** Test seam: a captured parent tool surface (production captures it live). */
+  parentToolSurface?: ParentToolSurface;
   /** Test seam: how long a plan-review request waits for Plannotator. */
   plannotatorRequestTimeoutMs?: number;
   /** Test seam: how long a reload recovery status query waits. */
@@ -1135,6 +1124,8 @@ export default function workflowExtension(
   let childPanelScope: string | null = null;
   /** Model-driven run record: the plan path, rows, instructions and reports. */
   let orchestratorRun: OrchestratorRun | undefined;
+  /** Captured parent callable tool surface (production) or a test seam. */
+  let parentToolSurface: ParentToolSurface | undefined = deps.parentToolSurface;
   /** Bounded parent continuity for the ONE current report decision. */
   let orchestratorContinuity: OrchestratorContinuity | undefined;
 
@@ -1204,11 +1195,6 @@ export default function workflowExtension(
   let orchestratorPendingBaseline:
     | { attemptId: string; baseline: AttemptBaseline }
     | undefined;
-  /**
-   * The host Build composition resolved for the fresh attempt being dispatched.
-   * Keyed by attempt so a stale plan can never authorize a different child.
-   */
-  const orchestratorPendingCompositions = new Map<string, BuildCompositionPlan>();
   /** Composition generation each live/report-ready child was created under. */
   const orchestratorChildCompositions = new Map<string, string>();
   /** In-process Build child for the current row (no window/tab). */
@@ -14945,17 +14931,11 @@ export default function workflowExtension(
         text: "Orchestrator start is available in Orchestrator mode only. Enter it with /orchestrator.",
       };
     }
-    // Ordinary execution requires a host that can attest and resolve the same
-    // Build direct execution uses. Refused before a run, child or round exists.
-    const compositionGate = validateBuildCompositionPort(
-      deps.buildComposition,
-      { persistentSession: hostKeepsSession() },
-    );
-    if (!compositionGate.ok) {
+    if (!parentToolSurface) {
       return {
         ok: false,
-        code: compositionGate.code,
-        text: describeBuildCompositionRefusal(compositionGate),
+        code: "build_tools_unavailable",
+        text: "The parent callable tool surface is not captured in this session, so an Orchestrator child cannot be built with the same tools. Call orchestrator_start from the model and try again; nothing was dispatched.",
       };
     }
     // A terminal (completed/cancelled) run, or a run whose rows are all
@@ -15478,18 +15458,13 @@ export default function workflowExtension(
     const total = run.rows.length;
     const rowRoot =
       cwd ?? row.cwd ?? run.workspaces?.[0]?.root ?? orchestratorRoot();
-    // Host composition is resolved BEFORE the child exists or a round is
-    // charged. A host that cannot supply the same Build direct execution uses
-    // gets a typed refusal; no fixed-allowlist fallback child is created.
-    const composition = await resolveRowBuildComposition(rowRoot, sessionId);
-    if (!composition.ok) {
+    if (!parentToolSurface) {
       return {
         ok: false,
-        code: composition.code,
-        text: describeBuildCompositionRefusal(composition),
+        code: "build_tools_unavailable",
+        text: "The parent callable tool surface is not captured in this session, so an Orchestrator child cannot be built with the same tools. Nothing was dispatched.",
       };
     }
-    orchestratorPendingCompositions.set(attemptId, composition.plan);
     // Admission preflight: assemble and measure the ENTIRE kickoff before a
     // child exists or the run/attempt is mutated. The builder is the only
     // prompt-size gate; its typed refusal maps to instruction_too_long and
@@ -15673,9 +15648,14 @@ export default function workflowExtension(
     // Record the row's disabled capabilities as availability facts for THIS
     // attempt. They are evidence, not automatically failed checks: the parent
     // compares them with the row's declared requirements.
+    const parentNames = parentToolSurface
+      ? parentToolNames(parentToolSurface)
+      : { activeDirect: [], callable: [] };
     const disabledPolicy = resolveOrchestratorChildToolPolicy({
       contract: effectiveContract,
-      composition: true,
+      parentToolSurface: true,
+      activeDirect: parentNames.activeDirect,
+      callable: parentNames.callable,
     });
     if (disabledPolicy.ok) {
       for (const fact of disabledPolicy.selection.disabledFacts) {
@@ -15995,28 +15975,50 @@ export default function workflowExtension(
       run.workspaces?.find((workspace) => workspace.id === workspaceId)?.root ??
       run.workspaces?.[0]?.root ??
       orchestratorRoot();
-    // A warm child may only be continued under the SAME host Build
-    // composition it was created with. A launch/profile/trust change is a
-    // changed authorization snapshot, not an in-scope repair.
-    const composition = await resolveRowBuildComposition(
-      rowRoot,
-      state.sessionId,
-    );
+    // A warm child may only be continued under the SAME parent tool surface it
+    // was created with. A changed surface is a changed authorization snapshot,
+    // not an in-scope repair.
+    if (!parentToolSurface) {
+      return {
+        ok: false,
+        code: "build_tools_unavailable",
+        text: "The parent callable tool surface is not captured in this session, so the retained child cannot be continued. Nothing was continued.",
+      };
+    }
+    const continueModel = builderModelPlan();
+    if (!continueModel) {
+      return {
+        ok: false,
+        code: "unavailable",
+        text: "No Builder model is configured — set /role set builder <provider/model> or choose a profile. Nothing was continued.",
+      };
+    }
+    const composition = resolveParentToolComposition({
+      surface: parentToolSurface,
+      root: rowRoot,
+      selfPath: deps.selfExtensionPath ?? fileURLToPath(import.meta.url),
+      contract: row.contract ?? emptyOrchestratorChildContract(),
+      modelRef: {
+        provider: continueModel.provider,
+        id: continueModel.id,
+        ...(continueModel.thinking ? { thinking: continueModel.thinking } : {}),
+      },
+    });
     if (!composition.ok) {
       return {
         ok: false,
         code: composition.code,
-        text: describeBuildCompositionRefusal(composition),
+        text: composition.reason,
       };
     }
     const recordedGeneration = state.sessionId
       ? orchestratorChildCompositions.get(state.sessionId)
       : undefined;
-    if (recordedGeneration !== composition.plan.generation) {
+    if (recordedGeneration && recordedGeneration !== composition.plan.generation) {
       return {
         ok: false,
-        code: "build_composition_changed",
-        text: `The retained Build child was created under a different host Build composition (${recordedGeneration ?? "unknown"} → ${composition.plan.generation}). A warm child cannot be continued or refreshed under a changed launch/profile/trust snapshot; accept its report, or release it with orchestrator_retry after the host composition is restored. Nothing was continued.`,
+        code: "build_tools_changed",
+        text: `The retained Build child was created under a different parent tool surface (${recordedGeneration ?? "unknown"} → ${composition.plan.generation}). A warm child cannot be continued or refreshed under a changed launch/profile/trust snapshot; accept its report, or release it with orchestrator_retry after the tool surface is restored. Nothing was continued.`,
       };
     }
     const attemptBaseline = captureRowBaseline(
@@ -16613,17 +16615,14 @@ export default function workflowExtension(
         (host.mode === "print" || host.mode === "json");
       if (oneShot) {
         return {
-          code: "build_composition_unsupported_host",
+          code: "build_tools_unsupported_host",
           text: "This host runs one prompt and exits (print/JSON), so it cannot receive an Orchestrator child report. No run was bound; use direct Build or a persistent TUI/RPC/SDK host.",
         };
       }
-      const gate = validateBuildCompositionPort(deps.buildComposition, {
-        persistentSession: hostKeepsSession(),
-      });
-      if (!gate.ok) {
+      if (!parentToolSurface) {
         return {
-          code: gate.code,
-          text: describeBuildCompositionRefusal(gate),
+          code: "build_tools_unavailable",
+          text: "The parent callable tool surface is not captured yet. Call orchestrator_start from the model; that tool call captures the surface. No run was bound.",
         };
       }
       return undefined;
@@ -16661,8 +16660,10 @@ export default function workflowExtension(
           params: Record<string, unknown>,
           _signal: unknown,
           _onUpdate: unknown,
-          _ctx: any,
+          ctx: any,
         ) {
+          const captured = captureParentToolSurface(ctx, pi);
+          if (captured) parentToolSurface = captured;
           const result = await parentTools.call(definition.name as never, params);
           return {
             content: [{ type: "text" as const, text: result.text }],
@@ -17625,6 +17626,7 @@ export default function workflowExtension(
     // Managed worker identity first: every later handler (prompt context, the
     // readiness gate, handoff suppression) reads it.
     resetOrchestratorComposition();
+    parentToolSurface = deps.parentToolSurface;
     // In-process Orchestrator child identity first: it decides the mode and
     // suppresses every parent-only surface (contributions, handoff, review).
     inProcessChildContext = undefined;
@@ -22690,45 +22692,6 @@ export default function workflowExtension(
     }
   }
 
-  /** True when this host keeps running past one prompt. */
-  function hostKeepsSession(): boolean {
-    const host = currentSessionCtx as
-      | { hasUI?: boolean; mode?: string }
-      | null;
-    return !(
-      host?.hasUI === false &&
-      (host.mode === "print" || host.mode === "json")
-    );
-  }
-
-  /**
-   * The single authorization gate for ordinary Orchestrator execution. A host
-   * that cannot attest and resolve a normal Build composition gets a typed
-   * refusal before any child allocation or round charge; direct Build and all
-   * other modes are unaffected.
-   */
-  async function resolveRowBuildComposition(
-    root: string,
-    sessionId?: string,
-  ): Promise<
-    | { ok: true; plan: BuildCompositionPlan }
-    | BuildCompositionRefusal
-  > {
-    const validated = validateBuildCompositionPort(deps.buildComposition, {
-      persistentSession: hostKeepsSession(),
-    });
-    if (!validated.ok) return validated;
-    return resolveBuildComposition({
-      port: validated.port,
-      request: {
-        root,
-        agentDir: getAgentDir(),
-        purpose: "orchestrator_child",
-        ...(sessionId ? { sessionId } : {}),
-      },
-    });
-  }
-
   /**
    * HEAD-aware diff for the current attempt: committed work plus new dirty
    * paths since the pre-work baseline. The attempt baseline is never replaced,
@@ -22789,14 +22752,11 @@ export default function workflowExtension(
               "no Builder model is configured — set /role set builder <provider/model> or choose a profile",
           };
         }
-        const composition = orchestratorPendingCompositions.get(
-          input.attemptId,
-        );
-        if (!composition) {
+        if (!parentToolSurface) {
           return {
             ok: false,
             error:
-              "the host Build composition for this attempt is missing, so the child would not be a normal Build session; nothing was created",
+              "the parent callable tool surface is not captured, so the child would not have the same tools as direct Build; nothing was created",
           };
         }
         const built = await createChild({
@@ -22829,7 +22789,7 @@ export default function workflowExtension(
             (currentSessionCtx as any)?.modelRegistry?.find?.(provider, id),
           parentProviders: findParentProviderSurface(currentSessionCtx),
           selfExtensionPath: selfPath,
-          composition,
+          parentToolSurface,
           ...(orchestratorChildUi
             ? { uiContext: orchestratorChildUi.uiContext }
             : {}),
@@ -22846,7 +22806,7 @@ export default function workflowExtension(
         });
         return built.ok && built.child
           ? (() => {
-              orchestratorChildCompositions.set(input.sessionId, composition.generation);
+              orchestratorChildCompositions.set(input.sessionId, built.generation ?? "");
               return {
                 ok: true as const,
                 child: built.child,
@@ -25009,29 +24969,3 @@ export default function workflowExtension(
   }
 }
 
-/**
- * The production host entry point.
- *
- * A host that wants ordinary Orchestrator execution to run a real Build child
- * registers THIS factory in its normal resource composition (in place of the
- * stock Workflow instance) and supplies its Build-composition port. The port is
- * the only production input; test seams are not exposed here.
- *
- * Hosts that keep the default export can still use direct Build and every other
- * Workflow mode. Orchestrator execution refuses before allocating a child or
- * charging a round, because the child could not be the same Build session.
- */
-export function createWorkflowHostExtension(input: {
-  buildComposition: BuildCompositionPort;
-}): ExtensionFactory {
-  if (!input || !input.buildComposition) {
-    throw new Error(
-      "createWorkflowHostExtension requires a buildComposition port; without it an Orchestrator Build child cannot match direct Build",
-    );
-  }
-  return (pi: ExtensionAPI) =>
-    workflowExtension(pi, { buildComposition: input.buildComposition });
-}
-
-/** The version an external host adapter must advertise for the port. */
-export { BUILD_COMPOSITION_VERSION };

@@ -17,7 +17,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { BuildCompositionPlan } from "./build-composition.ts";
 import type { ProviderSeedResult } from "./review-providers.ts";
 import { seedChildRuntimeProviders } from "./review-providers.ts";
 import {
@@ -135,16 +134,15 @@ export interface CreateInProcessChildSessionOptions {
   /** Skip ambient AGENTS.md/CLAUDE.md context files. */
   noContextFiles?: boolean;
   /**
-   * Host-resolved Build composition. When present, the child uses the host's
-   * direct-Build recipe (loader/factories/built-ins/trust) instead of
-   * `noExtensions` isolation, and `tools` is optional (host defaults apply).
+   * Tools removed from the child registry entirely (row restrictions).
+   * Forwarded to the SDK's `createAgentSession({ excludeTools })`.
    */
-  composition?: BuildCompositionPlan;
-  /** Shutdown-capable host runtime disposal (see composition.disposeSession). */
+  excludeTools?: string[];
+  /** Shutdown-capable host runtime disposal, when the host supplies one. */
   runtimeDispose?: (session: unknown) => void | Promise<void>;
   /**
    * Trust decision inherited from the host for this exact root. Only used for
-   * the child SettingsManager; a composition plan carries its own value.
+   * the child SettingsManager.
    */
   projectTrusted?: boolean;
   /**
@@ -932,86 +930,43 @@ export async function createInProcessChildSession(
         ...(options.settings === undefined
           ? {}
           : { settings: options.settings }),
-        ...(options.composition
-          ? { projectTrusted: options.composition.projectTrusted }
-          : options.projectTrusted === undefined
-            ? {}
-            : { projectTrusted: options.projectTrusted }),
+        ...(options.projectTrusted === undefined
+          ? {}
+          : { projectTrusted: options.projectTrusted }),
       },
     );
 
-    // The host composition creates the SAME loader direct Build would use for
-    // this root. A loader failure is a composition failure, never a silent
-    // fallback to a Workflow-only child.
-    let loader: unknown;
-    if (options.composition) {
+    const loaderOptions: Record<string, unknown> = {
+      cwd: options.cwd,
+      agentDir: options.agentDir,
+    };
+    if (options.noExtensions === true) loaderOptions.noExtensions = true;
+    if (options.additionalExtensionPaths?.length) {
+      loaderOptions.additionalExtensionPaths = [
+        ...options.additionalExtensionPaths,
+      ];
+    }
+    if (options.noSkills === true) loaderOptions.noSkills = true;
+    if (options.noPromptTemplates === true) {
+      loaderOptions.noPromptTemplates = true;
+    }
+    if (options.noThemes === true) loaderOptions.noThemes = true;
+    if (options.noContextFiles === true) {
+      loaderOptions.noContextFiles = true;
+    }
+    if (options.systemPrompt !== undefined) {
+      loaderOptions.systemPrompt = options.systemPrompt;
+    }
+    if (options.appendSystemPrompt && options.appendSystemPrompt.length > 0) {
+      loaderOptions.appendSystemPrompt = [...options.appendSystemPrompt];
+    }
+    const loader = new sdk.DefaultResourceLoader(loaderOptions);
+    const reload = (loader as { reload?: unknown }).reload;
+    if (typeof reload === "function") {
       try {
-        loader = options.composition.createResourceLoader({
-          cwd: options.cwd,
-          agentDir: options.agentDir,
-          settingsManager,
-          ...(options.appendSystemPrompt && options.appendSystemPrompt.length > 0
-            ? { appendSystemPrompt: [...options.appendSystemPrompt] }
-            : {}),
-        });
-      } catch (error: unknown) {
-        return {
-          ok: false,
-          modelLabel,
-          providerSeed,
-          error: `the host Build composition could not create a child resource loader: ${
-            error instanceof Error ? error.message : String(error)
-          }. Nothing was dispatched.`,
-        };
-      }
-      const reload = (loader as { reload?: unknown } | undefined)?.reload;
-      if (typeof reload === "function") {
-        try {
-          await (reload as () => Promise<void>).call(loader);
-        } catch (error: unknown) {
-          return {
-            ok: false,
-            modelLabel,
-            providerSeed,
-            error: `the host Build composition resource loader failed to load: ${
-              error instanceof Error ? error.message : String(error)
-            }. Nothing was dispatched.`,
-          };
-        }
-      }
-    } else {
-      const loaderOptions: Record<string, unknown> = {
-        cwd: options.cwd,
-        agentDir: options.agentDir,
-      };
-      if (options.noExtensions === true) loaderOptions.noExtensions = true;
-      if (options.additionalExtensionPaths?.length) {
-        loaderOptions.additionalExtensionPaths = [
-          ...options.additionalExtensionPaths,
-        ];
-      }
-      if (options.noSkills === true) loaderOptions.noSkills = true;
-      if (options.noPromptTemplates === true) {
-        loaderOptions.noPromptTemplates = true;
-      }
-      if (options.noThemes === true) loaderOptions.noThemes = true;
-      if (options.noContextFiles === true) {
-        loaderOptions.noContextFiles = true;
-      }
-      if (options.systemPrompt !== undefined) {
-        loaderOptions.systemPrompt = options.systemPrompt;
-      }
-      if (options.appendSystemPrompt && options.appendSystemPrompt.length > 0) {
-        loaderOptions.appendSystemPrompt = [...options.appendSystemPrompt];
-      }
-      loader = new sdk.DefaultResourceLoader(loaderOptions);
-      const reload = (loader as { reload?: unknown }).reload;
-      if (typeof reload === "function") {
-        try {
-          await (reload as () => Promise<void>).call(loader);
-        } catch {
-          /* a reload failure must not abort the child; defaults still apply */
-        }
+        await (reload as () => Promise<void>).call(loader);
+      } catch {
+        /* a reload failure must not abort the child; defaults still apply */
       }
     }
 
@@ -1023,13 +978,9 @@ export async function createInProcessChildSession(
       extensionsResult?: unknown;
       modelFallbackMessage?: string;
     };
-    const initialTools = options.composition
-      ? options.composition.initialTools
-      : options.tools;
-    const excludeTools = options.composition?.excludeTools;
-    const customTools = options.composition
-      ? options.composition.customTools
-      : options.customTools;
+    const initialTools = options.tools;
+    const excludeTools = options.excludeTools;
+    const customTools = options.customTools;
     try {
       created = await sdk.createAgentSession({
         cwd: options.cwd,
@@ -1075,7 +1026,7 @@ export async function createInProcessChildSession(
         discardCreatedSession(
           created.session,
           options.onDispose,
-          options.composition?.disposeSession,
+          options.runtimeDispose,
         );
         return {
           ok: false,
@@ -1100,7 +1051,7 @@ export async function createInProcessChildSession(
         discardCreatedSession(
           created.session,
           options.onDispose,
-          options.composition?.disposeSession,
+          options.runtimeDispose,
         );
         return {
           ok: false,
@@ -1124,7 +1075,7 @@ export async function createInProcessChildSession(
         discardCreatedSession(
           created.session,
           options.onDispose,
-          options.composition?.disposeSession,
+          options.runtimeDispose,
         );
         return {
           ok: false,
@@ -1150,7 +1101,7 @@ export async function createInProcessChildSession(
         discardCreatedSession(
           created.session,
           options.onDispose,
-          options.composition?.disposeSession,
+          options.runtimeDispose,
         );
         return {
           ok: false,
@@ -1195,7 +1146,7 @@ export async function createInProcessChildSession(
         modelLabel,
         sessionId,
         options.onDispose,
-        options.composition?.disposeSession ?? options.runtimeDispose,
+        options.runtimeDispose ?? options.runtimeDispose,
       ),
     };
   } catch (e: unknown) {
@@ -1205,7 +1156,7 @@ export async function createInProcessChildSession(
       discardCreatedSession(
         createdSession,
         options.onDispose,
-        options.composition?.disposeSession,
+        options.runtimeDispose,
       );
     }
     return {

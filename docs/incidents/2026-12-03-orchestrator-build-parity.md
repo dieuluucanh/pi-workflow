@@ -3,6 +3,7 @@
 **Date:** 2026-12-03
 **Status:** fixed on `fix/orchestrator-build-parity` (worktree `pi-orchestrator-build-parity`), baseline `22fc6c5`
 **Evidence:** `C:/Users/Lenovo/.pi/agent/sessions/--C--Users-Lenovo-Projects-pi--/2026-12-03T02-42-20-531Z_01a239c8-08f2-7042-8c4a-b95c2bda6216.jsonl` (JSONL line numbers below; the private transcript itself is not copied)
+**Superseded:** 2026-12-03 — the host Build-composition port was removed in favor of parent callable-tool-surface sharing; see `docs/incidents/2026-12-03-orchestrator-continuation-regression.md`.
 
 ## What happened
 

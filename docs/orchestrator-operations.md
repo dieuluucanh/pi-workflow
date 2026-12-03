@@ -586,21 +586,20 @@ released or live-verified.
 
 ## 2026-12-03 — host Build composition and criterion identity
 
-- **Ordinary Orchestrator execution requires a host Build-composition port.**
-  The child must be the same Build direct execution starts (tools, loaders,
-  host/CLI built-ins, skills, per-root trust, model, policy and teardown). The
-  host registers `createWorkflowHostExtension({ buildComposition })` and
-  supplies a versioned recipe; the extension validates the version, the four
-  required capabilities (persistent session, scoped permission UI, per-root
-  trust, tool verification) and the trust decision for the exact row root.
-  Without a port, `orchestrator_start`/dispatch/retry/continue refuse with a
-  typed `build_composition_*` code **before** a child is allocated or a round
-  charged. Direct Build and all other modes are unaffected. A one-shot
-  print/JSON host is refused in the same way.
-- **Warm identity is explicit.** Each attempt records the composition
-  generation it was created under; a continue under a changed launch/profile/
-  trust snapshot is refused instead of refreshing the child.
-- **Command criteria are argv identities, not substrings.** A `check` may use
+- **Ordinary Orchestrator execution uses the parent callable tool surface.**
+  The child must have the same executable tools direct Build has. The default
+  extension captures the parent's surface from the first `orchestrator_*` tool
+  call, loads the parent's real extension files in the child, and shares
+  `builtin:mcp`/inline/synthetic definitions. The child's active/callable sets
+  and source identities are verified before the first provider request. Without
+  a captured surface, `orchestrator_start`/dispatch/retry/continue refuse with
+  `build_tools_unavailable` **before** a child is allocated or a round charged.
+  Direct Build and all other modes are unaffected. A one-shot print/JSON host is
+  refused with `build_tools_unsupported_host`.
+- **Warm identity is explicit.** Each attempt records the parent surface
+  generation it was created under; a continue under a changed surface is refused
+  instead of refreshing the child.
+, not substrings.** A `check` may use
   `argv` (preferred) or the legacy `match`, tokenized and compared at the
   executable boundary. A quoted `echo "npm test"` is not proof; a compound or
   piped invocation (`npm test | tail`) is `masked` and can never satisfy the

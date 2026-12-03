@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { WorkflowTabEditor } from "./tab-editor.ts";
-import type { BuildCompositionPort } from "./build-composition.ts";
+import type { ParentToolSurface } from "./parent-tool-composition.ts";
 
 // ── Plan fixtures ────────────────────────────────────────────────────
 
@@ -1586,50 +1586,79 @@ export function makeFakeOrchestratorChildFactory(
 }
 
 /**
- * A supported host Build-composition port for Orchestrator tests.
+ * A supported parent tool surface for Orchestrator tests.
  *
- * Deliberately explicit: the plan's parity gate must not be silently exempted
- * for every test. Suites that posit a supported persistent host pass this port;
- * a suite that exercises an unsupported/older host omits it (or overrides
- * `describe`/`resolve`) and asserts the typed refusal.
+ * The production extension captures this from the first tool call. Suites that
+ * posit a persistent host pass this surface; a suite that exercises an
+ * unsupported host omits it and asserts `build_tools_unavailable`.
  */
-export function supportedBuildCompositionPort(over: {
-  generation?: string;
-  tools?: string[];
+export function supportedParentToolSurface(over: {
   projectTrusted?: boolean;
-  resolveError?: string;
-  capabilities?: Partial<{
-    persistentSession: boolean;
-    interactivePermissionUi: boolean;
-    perRootTrust: boolean;
-    toolVerification: boolean;
-  }>;
-} = {}): BuildCompositionPort {
-  const capabilities = {
-    persistentSession: true,
-    interactivePermissionUi: true,
-    perRootTrust: true,
-    toolVerification: true,
-    ...(over.capabilities ?? {}),
-  };
-  return {
-    version: 1,
-    describe: () => ({ host: "test-supported-host", capabilities }),
-    resolve: () => {
-      if (over.resolveError) {
-        return { ok: false, code: "build_composition_unresolved", reason: over.resolveError };
-      }
-      return {
-        ok: true,
-        plan: {
-          version: 1,
-          generation: over.generation ?? "test-generation",
-          capabilities,
-          projectTrusted: over.projectTrusted ?? true,
-          ...(over.tools ? { initialTools: over.tools } : {}),
-          createResourceLoader: () => ({ reload: async () => undefined }),
-        },
-      };
+  tools?: string[];
+  hasUI?: boolean;
+  cwd?: string;
+  selfPath?: string;
+} = {}): ParentToolSurface {
+  const selfPath = over.selfPath ?? "/test/workflow/index.ts";
+  const base = [
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "workflow_todo",
+    "questionnaire",
+    "explore",
+    "orchestrator_start",
+    "orchestrator_dispatch",
+    "orchestrator_continue",
+    "orchestrator_status",
+    "orchestrator_retry",
+    "orchestrator_abort",
+    "orchestrator_accept",
+    "orchestrator_skip",
+    "plan_revision_done",
+  ];
+  const names = [...new Set([...base, ...(over.tools ?? [])])];
+  const parentOwned = (name: string): boolean =>
+    name.startsWith("orchestrator_") ||
+    ["workflow_todo", "questionnaire", "explore", "plan_revision_done"].includes(name);
+  const tool = (name: string) => ({
+    name,
+    label: name,
+    description: name,
+    parameters: {},
+    execute: (
+      _id: string,
+      _params: unknown,
+      _signal: unknown,
+      _onUpdate: unknown,
+      _ctx: unknown,
+    ) => ({ content: [] }),
+  });
+  const info = names.map((name) => ({
+    name,
+    description: name,
+    parameters: {},
+    exposure: "direct",
+    sourceInfo: {
+      path: parentOwned(name) ? selfPath : `builtin:${name}`,
+      source: parentOwned(name) ? "test" : "builtin",
+      scope: "user",
+      origin: "top-level",
     },
+  }));
+  return {
+    sessionId: "test-parent",
+    cwd: over.cwd ?? process.cwd(),
+    hasUI: over.hasUI ?? true,
+    projectTrusted: over.projectTrusted ?? true,
+    tools: names.map(tool) as never,
+    info: info as never,
+    settings: {},
+    activeTools: names,
+    capturedAt: Date.now(),
   };
 }

@@ -10,7 +10,15 @@ import {
   createInProcessChildSession,
   type InProcessChildSession,
 } from "./in-process-child.ts";
-import type { BuildCompositionPlan } from "./build-composition.ts";
+import {
+  PARENT_ONLY_TOOL_NAMES,
+  buildParentToolComposition,
+  parentToolNames,
+  validateChildToolSurface,
+  type ParentToolCompositionPlan,
+  type ParentToolCompositionResult,
+  type ParentToolSurface,
+} from "./parent-tool-composition.ts";
 import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
 import {
   ORCHESTRATOR_CHILD_ENTRY,
@@ -60,6 +68,10 @@ export interface OrchestratorChildToolSelection {
    * composition supplies its normal Build defaults (the parity path).
    */
   tools?: string[];
+  /** Active direct names (parent tool surface mode). */
+  activeDirect?: string[];
+  /** Every callable name expected in the child (active + codemode/deferred). */
+  callable?: string[];
   /** Tools removed from the child registry entirely (row restrictions). */
   excludeTools: string[];
   /** The subset bootstrap must fail on when absent. */
@@ -90,11 +102,14 @@ export function resolveOrchestratorChildToolPolicy(input?: {
   extraTools?: readonly string[];
   contract?: OrchestratorChildContract | undefined;
   /**
-   * True when a host Build-composition plan supplies the real Build tool set.
-   * The row contract then narrows through `excludeTools` + the execution gate
-   * instead of replacing the host composition with a fixed allowlist.
+   * True when the parent's captured tool surface supplies the real Build tool
+   * set. The row contract narrows through `excludeTools` + the execution gate.
    */
-  composition?: boolean;
+  parentToolSurface?: boolean;
+  /** Parent active direct names, when `parentToolSurface` is true. */
+  activeDirect?: readonly string[];
+  /** Parent callable names (codemode/deferred included). */
+  callable?: readonly string[];
 }): OrchestratorChildToolResolution {
   const contract = input?.contract ?? emptyOrchestratorChildContract();
   const forbidden = effectiveForbiddenTools(contract);
@@ -115,23 +130,61 @@ export function resolveOrchestratorChildToolPolicy(input?: {
         name === "powershell" ||
         name === ORCHESTRATOR_CHILD_SUBAGENT_TOOL));
   const extra = input?.extraTools ?? [];
-  if (input?.composition === true) {
-    // Parity path: the host composition decides what exists; the row contract
-    // only removes what it forbids. `questionnaire` and recursive
-    // `orchestrator_*` are not part of a Build session anyway.
-    const exclude = new Set<string>([...forbidden]);
+  if (input?.parentToolSurface === true) {
+    // The parent surface supplies the real Build tool set. The row contract
+    // only removes what it forbids; the child's own Workflow tools are added
+    // explicitly and parent-only tools never cross the boundary.
+    const parentOwned = (name: string): boolean =>
+      name.startsWith("orchestrator_") ||
+      name === "plan_revision_done" ||
+      PARENT_ONLY_TOOL_NAMES.has(name);
+    const recursiveParent = (name: string): boolean =>
+      name.startsWith("orchestrator_") || name === "plan_revision_done";
+    const exclude = new Set<string>();
+    for (const name of forbidden) {
+      if (name !== ORCHESTRATOR_CHILD_MANDATORY_TOOL) exclude.add(name);
+    }
     if (noShell) {
       for (const tool of ["bash", "powershell", ORCHESTRATOR_CHILD_SUBAGENT_TOOL]) {
-        exclude.add(tool);
+        if (tool !== ORCHESTRATOR_CHILD_MANDATORY_TOOL) exclude.add(tool);
       }
     }
-    const requiredTools = [ORCHESTRATOR_CHILD_MANDATORY_TOOL];
+    const blocked = (name: string): boolean =>
+      forbiddenSet.has(name.toLowerCase()) || exclude.has(name);
+    const activeDirect = [...new Set(input.activeDirect ?? [])].filter(
+      (name) => !parentOwned(name) && !blocked(name),
+    );
+    const childTools = [
+      ORCHESTRATOR_CHILD_MANDATORY_TOOL,
+      "questionnaire",
+      ...(noShell ? [] : [ORCHESTRATOR_CHILD_SUBAGENT_TOOL]),
+    ].filter((name) => !blocked(name));
+    const tools = [...new Set([...activeDirect, ...childTools])];
+    const callable = [
+      ...new Set([
+        ...tools,
+        ...(input.callable ?? []).filter((name) => !recursiveParent(name)),
+      ]),
+    ].filter((name) => !blocked(name));
+    const requiredTools = ORCHESTRATOR_CHILD_REQUIRED_TOOLS.filter(
+      (name) =>
+        !forbiddenSet.has(name) &&
+        !(noShell && name === "bash") &&
+        tools.includes(name),
+    );
+    if (!requiredTools.includes(ORCHESTRATOR_CHILD_MANDATORY_TOOL)) {
+      return {
+        ok: false,
+        error: `\`${ORCHESTRATOR_CHILD_MANDATORY_TOOL}\` is mandatory and cannot be excluded by the row contract`,
+      };
+    }
     return {
       ok: true,
       selection: {
-        excludeTools: [...exclude].filter(
-          (name) => name !== ORCHESTRATOR_CHILD_MANDATORY_TOOL,
-        ),
+        tools,
+        activeDirect,
+        callable,
+        excludeTools: [...exclude],
         requiredTools,
         forbiddenTools: forbidden,
         shellQuarantine: noShell,
@@ -282,12 +335,10 @@ export interface CreateOrchestratorChildInput {
   /** This extension's own file, loaded by the child's resource loader. */
   selfExtensionPath: string;
   /**
-   * Host-resolved Build composition for the row root. Required on the
-   * production path: the child must be the same Build direct execution uses.
-   * When absent the factory refuses rather than falling back to a fixed
-   * Workflow-only allowlist.
+   * Captured parent tool surface for the row root. Required on the production
+   * path: the child must have the same callable tools direct Build has.
    */
-  composition?: BuildCompositionPlan;
+  parentToolSurface?: ParentToolSurface;
   /** Parent UI bridge; permission dialogs only. */
   uiContext?: unknown;
   /** Extra active tools from the parent session's non-Workflow set. */
@@ -303,7 +354,48 @@ export interface CreateOrchestratorChildResult {
   ok: boolean;
   child?: InProcessChildSession;
   modelLabel?: string;
+  generation?: string;
+  composition?: ParentToolCompositionPlan;
+  code?: string;
   error?: string;
+}
+
+/**
+ * The single composition resolver used by both the parent admission check and
+ * the child factory, so the warm-continuation generation cannot drift from the
+ * child that was actually created.
+ */
+export function resolveParentToolComposition(input: {
+  surface: ParentToolSurface;
+  root: string;
+  selfPath: string;
+  contract: OrchestratorChildContract;
+  modelRef: { provider: string; id: string; thinking?: string };
+}): ParentToolCompositionResult {
+  const names = parentToolNames(input.surface);
+  const policy = resolveOrchestratorChildToolPolicy({
+    contract: input.contract,
+    parentToolSurface: true,
+    activeDirect: names.activeDirect,
+    callable: names.callable,
+  });
+  if (!policy.ok) {
+    return {
+      ok: false,
+      code: "build_tools_incomplete",
+      reason: policy.error,
+    };
+  }
+  return buildParentToolComposition(input.surface, {
+    root: input.root,
+    selfPath: input.selfPath,
+    allowNames: policy.selection.tools ?? [],
+    allowCallable: policy.selection.callable ?? names.callable,
+    excludeNames: policy.selection.excludeTools,
+    requiredTools: policy.selection.requiredTools,
+    modelRef: input.modelRef,
+    contractKey: JSON.stringify(input.contract),
+  });
 }
 
 /**
@@ -313,39 +405,31 @@ export interface CreateOrchestratorChildResult {
 export async function createOrchestratorBuildChild(
   input: CreateOrchestratorChildInput,
 ): Promise<CreateOrchestratorChildResult> {
-  const composition = input.composition;
-  if (!composition) {
+  const surface = input.parentToolSurface;
+  if (!surface) {
     return {
       ok: false,
+      code: "build_tools_unavailable",
       error:
-        "The host did not resolve a Build composition for this row, so an Orchestrator child would not be a normal Build session. Nothing was dispatched.",
+        "The parent callable tool surface is not captured in this session, so an Orchestrator child cannot be built with the same tools. Call orchestrator_start from the model and try again; nothing was dispatched.",
     };
   }
   const contract = childContractFromContext(input.context);
-  const policy = resolveOrchestratorChildToolPolicy({
+  const composition = resolveParentToolComposition({
+    surface,
+    root: input.cwd,
+    selfPath: input.selfExtensionPath,
     contract,
-    composition: true,
+    modelRef: input.modelRef,
   });
-  if (!policy.ok) {
+  if (!composition.ok) {
     return {
       ok: false,
-      error: `The row contract cannot produce a Build child: ${policy.error}. Nothing was dispatched.`,
+      code: composition.code,
+      error: composition.reason,
     };
   }
-  // Row restrictions narrow by removing tools from the registry; the host
-  // composition's own exclusions are preserved. The rest of the host Build
-  // surface stays available (including deferred/MCP/tool-search reach), which
-  // the execution gate then narrows per call.
-  const excludeTools = [
-    ...new Set([
-      ...(composition.excludeTools ?? []),
-      ...policy.selection.excludeTools,
-    ]),
-  ];
-  const childComposition: BuildCompositionPlan = {
-    ...composition,
-    ...(excludeTools.length > 0 ? { excludeTools } : {}),
-  };
+  const plan = composition.plan;
 
   const result = await createInProcessChildSession({
     cwd: input.cwd,
@@ -354,11 +438,16 @@ export async function createOrchestratorBuildChild(
     findModel: input.findModel,
     parentProviders: input.parentProviders,
     providerRetries: input.providerRetries,
-    composition: childComposition,
+    noExtensions: true,
+    additionalExtensionPaths: plan.extensionPaths,
+    tools: plan.activeDirect,
+    customTools: plan.customTools,
+    excludeTools: plan.excludeTools,
+    requiredTools: plan.requiredTools,
+    projectTrusted: plan.projectTrusted,
     appendSystemPrompt: [
       buildOrchestratorChildSystemPrompt(input.context),
     ],
-    requiredTools: [...policy.selection.requiredTools],
     sessionManager: (sdk, sessionId) => {
       const manager = sdk.SessionManager.inMemory(input.cwd, {
         id: sessionId,
@@ -388,7 +477,7 @@ export async function createOrchestratorBuildChild(
         )}. Configure auth or choose another Builder model; nothing was dispatched.`,
       };
     },
-    validate: ({ extensionsResult, activeTools }) => {
+    validate: ({ extensionsResult, activeTools, callableTools, session }) => {
       const loaded = Array.isArray(
         (extensionsResult as { extensions?: unknown[] } | undefined)
           ?.extensions,
@@ -422,6 +511,18 @@ export async function createOrchestratorBuildChild(
           error: `the Build child does not expose \`${ORCHESTRATOR_CHILD_MANDATORY_TOOL}\`, so row progress could not be tracked; refusing to run it`,
         };
       }
+      const validated = validateChildToolSurface({
+        plan,
+        activeTools,
+        callableTools,
+        childInfo:
+          typeof (session as { getAllTools?: unknown }).getAllTools === "function"
+            ? (session as { getAllTools: () => never[] }).getAllTools()
+            : undefined,
+      });
+      if (!validated.ok) {
+        return { ok: false, error: validated.reason };
+      }
       return { ok: true };
     },
     loadSdk: input.loadSdk,
@@ -438,6 +539,8 @@ export async function createOrchestratorBuildChild(
     ok: true,
     child: result.session,
     modelLabel: result.modelLabel,
+    generation: plan.generation,
+    composition: plan,
   };
 }
 

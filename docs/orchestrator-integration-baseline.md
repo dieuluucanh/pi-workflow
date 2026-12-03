@@ -180,17 +180,22 @@ silently lacks pi-lens/MCP/deferred tools.
 
 Current contract:
 
-- The host registers `createWorkflowHostExtension({ buildComposition })` and
-  resolves a version-1 plan for the exact row root: `projectTrusted`,
-  `createResourceLoader`, optional `initialTools`/`excludeTools`/`customTools`/
-  `model`, a shutdown-capable `disposeSession`, and an opaque `generation`.
-- The port must affirm persistent session, child-scoped permission UI, per-root
-  trust and tool verification. Otherwise execution refuses before allocation or
-  charge with `build_composition_missing|incompatible|unsupported_host|
-  unresolved|trust_unresolved|changed`.
-- `generation` is part of warm-continue identity; a changed composition is not
-  silently adopted.
-- Reference-host proof lives in `build-composition.test.ts`,
+- The default Workflow extension captures the parent's callable tool surface
+  from the first `orchestrator_*` tool call: executable definitions plus
+  `getAllTools()` source metadata, active direct names, callable
+  codemode/deferred names, settings, trust and UI facts.
+- The child loads the parent's real extension files (fresh instances) and shares
+  `builtin:mcp`, `<inline:N>` and `<sdk:*>` definitions. MCP definitions reuse
+  the parent-owned MCP connection; the child does not instantiate a second MCP
+  extension.
+- The child's active-direct allowlist, callable set, required tools and row
+  exclusions are derived from the captured surface and the row contract.
+  `validateChildToolSurface` checks the child's reported sets and source
+  identities before the first provider request; a missing/mismatched/parent-only
+  tool refuses with a `build_tools_*` code.
+- A surface generation is part of warm-continue identity; a changed surface is
+  not silently adopted. The host-composition port was removed.
+- Reference proof lives in `parent-tool-composition.test.ts`,
   `orchestrator-composition-gate.integration.test.ts` and
   `orchestrator-build-parity-loop.integration.test.ts`. Stock CLI/Desktop
   adoption and live provider/TUI/Desktop smoke are **not run** here and remain
