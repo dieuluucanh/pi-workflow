@@ -335,8 +335,8 @@ export interface ComposerControlContribution {
   enabled: boolean;
   disabledReason?: string;
   behavior: ComposerControlBehavior;
-  /** Same-owner top-level action that toggles the control (arm/disarm). */
-  actionRef: string;
+  /** Same-owner action that toggles the control; omitted for direct-start controls. */
+  actionRef?: string;
   /** Same-owner top-level action that starts the transform operation. */
   transformActionRef: string;
   operation: ComposerTransformOperationMetadata;
@@ -411,8 +411,13 @@ export function parseComposerControlContribution(
   if (!(COMPOSER_CONTROL_BEHAVIORS as readonly unknown[]).includes(behavior)) {
     return fail("invalid-behavior", `composer-control ${id} needs a known behavior`);
   }
-  const actionRef = safeId(raw.actionRef, COMPOSER_TRANSFORM_LIMITS.maxActionIdChars);
-  if (!actionRef) return fail("invalid-reference", `composer-control ${id} actionRef is invalid`);
+  const actionRef =
+    raw.actionRef === undefined
+      ? undefined
+      : safeId(raw.actionRef, COMPOSER_TRANSFORM_LIMITS.maxActionIdChars);
+  if (raw.actionRef !== undefined && !actionRef) {
+    return fail("invalid-reference", `composer-control ${id} actionRef is invalid`);
+  }
   const transformActionRef = safeId(
     raw.transformActionRef,
     COMPOSER_TRANSFORM_LIMITS.maxActionIdChars,
@@ -420,7 +425,7 @@ export function parseComposerControlContribution(
   if (!transformActionRef) {
     return fail("invalid-reference", `composer-control ${id} transformActionRef is invalid`);
   }
-  if (actionRef === transformActionRef) {
+  if (actionRef !== undefined && actionRef === transformActionRef) {
     return fail("invalid-reference", `composer-control ${id} references must differ`);
   }
   const enabled = raw.enabled !== false;
@@ -456,7 +461,7 @@ export function parseComposerControlContribution(
       enabled,
       ...(enabled || disabledReason === undefined ? {} : { disabledReason }),
       behavior: behavior as ComposerControlBehavior,
-      actionRef,
+      ...(actionRef === undefined ? {} : { actionRef }),
       transformActionRef,
       operation: operation.value,
     },
@@ -486,7 +491,7 @@ export interface ComposerProjectedAction {
 }
 
 export interface ComposerControlTargets {
-  toggle: ComposerProjectedAction;
+  toggle?: ComposerProjectedAction;
   transform: ComposerProjectedAction;
   operation: ComposerTransformOperationMetadata;
 }
@@ -504,8 +509,10 @@ export function resolveComposerControlTargets(
   const ownerActions = entries.filter(
     (entry) => entry.ownerId === ownerId && entry.kind === "action",
   );
-  const toggle = ownerActions.find((entry) => entry.id === control.actionRef);
-  if (!toggle) {
+  const toggle = control.actionRef
+    ? ownerActions.find((entry) => entry.id === control.actionRef)
+    : undefined;
+  if (control.actionRef !== undefined && !toggle) {
     const foreign = entries.find((entry) => entry.id === control.actionRef);
     return fail(
       foreign ? "foreign-action" : "unresolved-action",
@@ -520,7 +527,7 @@ export function resolveComposerControlTargets(
       `composer-control ${control.id} transformActionRef does not resolve to a same-owner action`,
     );
   }
-  if (!toggle.command || !transform.command) {
+  if ((toggle && !toggle.command) || !transform.command) {
     return fail("invalid-reference", "resolved composer actions need a command");
   }
   if (transform.command.name !== control.operation.publicCommand) {
@@ -531,7 +538,11 @@ export function resolveComposerControlTargets(
   }
   return {
     ok: true,
-    value: { toggle, transform, operation: control.operation },
+    value: {
+      ...(toggle === undefined ? {} : { toggle }),
+      transform,
+      operation: control.operation,
+    },
   };
 }
 
@@ -633,7 +644,7 @@ export interface ComposerTransformStartRequest {
   requestId: string;
   ownerId: string;
   controlId: string;
-  actionId: string;
+  actionId?: string;
   transformActionId: string;
   contributionRevision: number;
   binding: ComposerTransformBinding;
@@ -823,8 +834,13 @@ export function parseComposerTransformStartRequest(
   if (!ownerId) return fail("not-owner", "ownerId is required");
   const controlId = safeId(raw.controlId, COMPOSER_TRANSFORM_LIMITS.maxControlIdChars);
   if (!controlId) return fail("invalid-control", "controlId is invalid");
-  const actionId = safeId(raw.actionId, COMPOSER_TRANSFORM_LIMITS.maxActionIdChars);
-  if (!actionId) return fail("invalid-reference", "actionId is invalid");
+  const actionId =
+    raw.actionId === undefined
+      ? undefined
+      : safeId(raw.actionId, COMPOSER_TRANSFORM_LIMITS.maxActionIdChars);
+  if (raw.actionId !== undefined && !actionId) {
+    return fail("invalid-reference", "actionId is invalid");
+  }
   const transformActionId = safeId(
     raw.transformActionId,
     COMPOSER_TRANSFORM_LIMITS.maxActionIdChars,
@@ -845,7 +861,7 @@ export function parseComposerTransformStartRequest(
     requestId: requestIdValue,
     ownerId,
     controlId,
-    actionId,
+    ...(actionId === undefined ? {} : { actionId }),
     transformActionId,
     contributionRevision,
     binding: binding.value,
@@ -1634,6 +1650,8 @@ export interface ComposerTransformCapabilities {
    * means an older host that never sends a host-minted operation.
    */
   binding?: ComposerTransformBinding;
+  /** Additive: this host accepts a direct-start control with no actionRef. */
+  togglelessControls?: boolean;
 }
 
 export interface NegotiatedComposerTransform {
@@ -1643,6 +1661,8 @@ export interface NegotiatedComposerTransform {
   icons: readonly ComposerControlIcon[];
   /** The host's canonical binding, when it advertised one. */
   binding?: ComposerTransformBinding;
+  /** True only when the host advertised the toggle-less control capability. */
+  togglelessControls?: true;
 }
 
 /**
@@ -1700,6 +1720,7 @@ export function negotiateComposerTransform(
       maxFrameBytes,
       icons,
       ...(binding === undefined ? {} : { binding }),
+      ...(capabilities.togglelessControls === true ? { togglelessControls: true } : {}),
     },
   };
 }

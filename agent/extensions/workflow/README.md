@@ -71,7 +71,7 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/role` | Config screen: one model + thinking per role (planner/explorer/builder/reviewer tabs, custom roles included; type to filter models by `provider/id` or display name). CLI: `list`, `set <role> <provider/model> [thinking]`, `use <role\|auto>`, `add/remove/reset` |
 | `/profile` | Switch or manage model profiles (named role-model combinations). Picker: activate / edit / rename / delete / New profile… / Default… (fuzzy type-to-filter; completed actions close the picker). CLI: `list`, `show <name>`, `use <name\|none>`, `create <name>`, `edit <name>`, `rename <old> <new>`, `delete <name>`, `default [name\|none] [global\|project]`, `retarget-provider <old> <new> [global\|project] [--apply]` |
 | `/prompt <draft>` | Refine the drafted request in an isolated child session and return it to the composer without sending or running it. Literal arguments; empty shows usage. Handled by the host on a Desktop build that advertises the structured composer capability (use the composer's **Refine prompt** control there); the Terminal path writes only the editor. Never starts a task, mode, plan, todo, checkpoint, review, handoff or Orchestrator dispatch |
-| `/prompt-refine [on\|off]` | Toggle the one-shot composer arm (the control a `composer-control` publisher exposes). Armed means the next **Send** refines the draft and returns it in place; it does not run the task. `off` cancels/disarms a live operation. No model, session or runtime work happens on the toggle itself |
+|off]` | Toggle the one-shot composer arm (the control a `composer-control` publisher exposes). Armed means the next **Send** refines the draft and returns it in place; it does not run the task. `off` cancels/disarms a live operation. No model, session or runtime work happens on the toggle itself |
 | `/prompt-model [status]` | Show the effective prompt-refinement model and thinking level, its source (trusted project / global / Default-mode inherit) and any shadowed scope. `set <provider/model> [thinking] [global\|project]` saves a validated override; `inherit [global\|project]` writes an explicit inherit sentinel (a trusted project inherit suppresses a global override); `reset [global\|project]` removes only that scope. Never changes the main session model |
 | `/review [path]` | Run a one-shot review round now, **in Plan mode only**. Without a path it uses this run's plan write, then the session's latest plan write; works with Review Mode on or off (mode stays OFF). Outside Plan it refuses with guidance (`/plan`, then `/review`) and never switches modes implicitly. An explicit path must be under `.pi/plans/` |
 | `/review status` | Report the current review round: phase, round, snapshotted model, plan hash, findings, any error and pause state. This is the **round**; `/review mode status` reports configuration instead |
@@ -1141,9 +1141,7 @@ profiles and Pi's default-model mirror are never modified.
 On a host that advertises the `composer-transform-v1` capability (Pi Desktop),
 refinement is an armed **composer control**, not a slash command. Arming is
 one-shot: the next Send refines the draft and returns it **in place**, without
-running the task. `/prompt-refine on|off` toggles the same arm state and does no
-model, session or runtime work itself; explicit `off` cancels/disarms a live
-operation. The adapter disarms only after the host acknowledges the apply.
+running the task. `/prompt` starts a refinement directly. The adapter disarms only after the host acknowledges the apply.
 
 ### Busy behaviour
 

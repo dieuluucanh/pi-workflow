@@ -1085,22 +1085,19 @@ import {
 function composerInput(overrides: Partial<WorkflowComposerInput> = {}): WorkflowComposerInput {
   return {
     controlId: "refine-prompt",
-    toggleActionId: "refine-prompt-toggle",
     transformActionId: "refine-prompt-transform",
     label: "Refine prompt",
     description: "Send refines this draft and returns it here; it will not run the task.",
     icon: "sparkles",
-    checked: false,
     enabled: true,
     publicCommand: "prompt",
     companionCommand: "prompt-refine-companion",
-    toggleCommand: "prompt-refine",
     transformCommand: "prompt",
     ...overrides,
   };
 }
 
-test("composer control publishes same-owner action refs and companion metadata", () => {
+test("composer control publishes the transform action and companion metadata", () => {
   const contributions = buildWorkflowContributions({
     mode: null,
     done: 0,
@@ -1117,6 +1114,7 @@ test("composer control publishes same-owner action refs and companion metadata",
   assert.equal(validated.ok, true, validated.ok ? "" : validated.error.message);
   if (!validated.ok) return;
   assert.equal(validated.value.checked, false);
+  assert.equal(validated.value.actionRef, undefined);
   assert.equal(validated.value.enabled, true);
   assert.equal(validated.value.operation.contract, COMPOSER_TRANSFORM_CONTRACT);
   assert.equal(validated.value.operation.companionCommand, "prompt-refine-companion");
@@ -1139,25 +1137,11 @@ test("composer control publishes same-owner action refs and companion metadata",
   assert.equal(resolved.ok, true, resolved.ok ? "" : resolved.error.message);
   if (resolved.ok) {
     assert.deepEqual(resolved.value.transform.command, { name: "prompt" });
-    assert.deepEqual(resolved.value.toggle.command, { name: "prompt-refine" });
+    assert.equal(resolved.value.toggle, undefined);
   }
 });
 
-test("composer control reflects checked, disabled and no-composer states", () => {
-  const armed = buildWorkflowContributions({
-    mode: null,
-    done: 0,
-    total: 0,
-    composer: composerInput({ checked: true }),
-  });
-  const control = armed.find((entry) => entry.kind === "composer-control");
-  assert.ok(control && control.kind === "composer-control");
-  assert.equal(control?.checked, true);
-  assert.equal(
-    armed.find((entry) => entry.id === "refine-prompt-toggle")?.kind,
-    "action",
-  );
-
+test("composer control reflects disabled and no-composer states", () => {
   const disabled = buildWorkflowContributions({
     mode: null,
     done: 0,
@@ -1173,7 +1157,7 @@ test("composer control reflects checked, disabled and no-composer states", () =>
   // the status/action fallback and `/prompt`).
   const none = buildWorkflowContributions({ mode: null, done: 0, total: 0 });
   assert.equal(none.some((entry) => entry.kind === "composer-control"), false);
-  assert.equal(none.some((entry) => entry.id === "refine-prompt-toggle"), false);
+  assert.equal(none.some((entry) => entry.id === "refine-prompt-transform"), false);
 });
 
 test("review mode owns input and publishes no composer control", () => {
@@ -1182,7 +1166,7 @@ test("review mode owns input and publishes no composer control", () => {
     done: 0,
     total: 0,
     reviewPhase: "running",
-    composer: composerInput({ checked: true }),
+    composer: composerInput(),
   });
   assert.equal(contributions.some((entry) => entry.kind === "composer-control"), false);
 });
@@ -1191,11 +1175,9 @@ test("composer publication is generic: two publishers build the same shape", () 
   const a = buildWorkflowComposerContributions(composerInput());
   const b = buildWorkflowComposerContributions(
     composerInput({
-      controlId: "other-control",
-      toggleActionId: "other-toggle",
+      controlId: "other-control",
       transformActionId: "other-transform",
-      label: "Rewrite",
-      toggleCommand: "other-toggle",
+      label: "Rewrite",
       transformCommand: "other-rewrite",
       publicCommand: "other-rewrite",
       companionCommand: "other-companion",
@@ -1207,8 +1189,8 @@ test("composer publication is generic: two publishers build the same shape", () 
     assert.ok(control);
     assert.equal(parseComposerControlContribution(control).ok, true);
   }
-  assert.equal(a.length, 3);
-  assert.equal(b.length, 3);
+  assert.equal(a.length, 2);
+  assert.equal(b.length, 2);
 });
 
 // ── Desktop working message + active-panel progress ──────────────────

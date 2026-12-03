@@ -1,6 +1,41 @@
+## 0.17.9-dev.0
+
+- Removed the legacy `/prompt-refine` toggle and its published toggle action. A
+  capable host now receives one direct-start composer control and its transform
+  action; the control is never armed.
+- Questionnaire ESC cancellation now cancels the whole refinement.
+
 # Changelog
 
 All notable changes to this package are documented in this file.
+
+## [Unreleased] — Stable composer publication and host-owned cancellation
+
+### Fixed
+
+- The published `composer-control` and its two same-owner actions no longer
+  change while an operation is live. Busy state used to disable the descriptor,
+  which bumped the owner revision and made a structured host cancel its own
+  record as a stale descriptor while the refinement kept running.
+- A host-minted start no longer flips the legacy one-shot arm. A typed
+  `/prompt` or a host `composer.transform` is already an explicit request, so
+  the published control stays exactly as the user left it.
+- Cancellation reaches the refinement: the host's operation signal is linked to
+  the same command-service controller used by the child runtime and the
+  questionnaire, so a cancel during bootstrap, a model request or a question
+  aborts once instead of only flipping adapter state.
+- The adapter retires exactly its own record when the host aborts, including a
+  settle after a candidate was delivered, so the same composer can start the
+  next refinement without a rebind.
+- A repeated `host-contributions:hello` with an unchanged contract and binding
+  no longer re-emits an identical contribution set or bumps the owner revision.
+  A genuine capability/binding change still announces immediately.
+
+### Unchanged
+
+- The legacy `/prompt-refine` toggle and the direct Terminal `/prompt` editor
+  path keep their existing behaviour; hosts without `composer-transform-v1`
+  still get the status/widgets surface and the text fallback.
 
 ## [Unreleased] — Build parity for the in-process child
 

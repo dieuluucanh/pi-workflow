@@ -143,6 +143,24 @@ function sameContributions(a: readonly Contribution[], b: readonly Contribution[
  * extension may publish. Comparing a signature keeps that decision synchronous
  * and dependency-free, and an absent block is its own value.
  */
+/**
+ * Identity of the whole negotiated contract, not just composer-transform: a
+ * hello repeating the same contract/binding pair announces nothing new.
+ */
+function capabilitySignature(
+  capabilities: HostContributionCapabilities | undefined,
+): string {
+  if (!capabilities) return "none";
+  return JSON.stringify({
+    contractVersion: capabilities.contractVersion,
+    kinds: capabilities.kinds ?? null,
+    slots: capabilities.slots ?? null,
+    maxContributions: capabilities.maxContributions ?? null,
+    handoff: capabilities.handoff ?? null,
+    composer: composerCapabilitySignature(capabilities),
+  });
+}
+
 function composerCapabilitySignature(
   capabilities: HostContributionCapabilities | undefined,
 ): string {
@@ -154,6 +172,7 @@ function composerCapabilitySignature(
     slots: block.slots ?? null,
     maxFrameBytes: block.maxFrameBytes ?? null,
     icons: block.icons ?? null,
+    togglelessControls: block.togglelessControls === true,
     binding: block.binding
       ? {
           sessionId: block.binding.sessionId,
@@ -179,6 +198,9 @@ export function createContributionPublisher(
   let epoch = deps.epoch ?? 0;
   let contributions: Contribution[] = [];
   let disposed = false;
+  /** The last set/capability pair actually announced to the host. */
+  let announcedCapabilities: string | undefined;
+  let announcedContributions: readonly Contribution[] = [];
   const unsubscribe: Array<() => void> = [];
 
   const setSupport = (caps: HostContributionCapabilities | undefined, reason?: string): void => {
@@ -310,6 +332,8 @@ export function createContributionPublisher(
 
       revision += 1;
       contributions = ordered;
+      announcedCapabilities = capabilitySignature(capabilities);
+      announcedContributions = ordered;
 
       if (!publisher.supported()) {
         fallback(ordered);
@@ -352,14 +376,23 @@ export function createContributionPublisher(
         return;
       }
       setSupport(normalized);
-      // Announce the current set to a newly attached host.
-      if (publisher.supported() && contributions.length > 0) {
-        revision += 1;
-        try {
-          deps.emit(CONTRIBUTION_EVENTS.update, envelopeFor(contributions, []));
-        } catch {
-          /* the next set() retries */
-        }
+      // Announce the current set to a newly attached host. A repeated hello
+      // with the same capability+binding pair and an unchanged set is not a new
+      // generation: re-emitting it bumped the owner revision, and a renderer
+      // treats an in-flight owner revision bump as a stale descriptor.
+      if (!publisher.supported() || contributions.length === 0) return;
+      const signature = capabilitySignature(normalized);
+      const unchanged =
+        signature === announcedCapabilities &&
+        sameContributions(contributions, announcedContributions);
+      announcedCapabilities = signature;
+      announcedContributions = contributions;
+      if (unchanged) return;
+      revision += 1;
+      try {
+        deps.emit(CONTRIBUTION_EVENTS.update, envelopeFor(contributions, []));
+      } catch {
+        /* the next set() retries */
       }
     },
 

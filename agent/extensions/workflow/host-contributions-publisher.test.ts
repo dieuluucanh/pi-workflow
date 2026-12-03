@@ -321,3 +321,49 @@ test("handoff publisher: a support change that only adds handoff republishes", (
   assert.ok(h.supportChanges.length > before, "handoff capability must trigger onSupportChange");
   assert.equal(h.publisher.canPublishHandoff(), true);
 });
+
+test("publisher: a repeated identical hello does not bump the revision", () => {
+  const h = harness();
+  const caps = { contractVersion: 1, kinds: [], slots: [], maxContributions: 32 };
+  h.publisher.hello(caps);
+  h.publisher.set([status("s", "hello")]);
+  const revision = h.publisher.revision();
+  const updates = h.updates().length;
+
+  // The host re-announces the same contract (a repeated hello, or a late
+  // duplicate). It is not a new generation: re-emitting bumped the owner
+  // revision and made a renderer cancel a live operation as stale.
+  h.publisher.hello({ ...caps });
+  h.publisher.hello({ ...caps });
+
+  assert.equal(h.publisher.revision(), revision);
+  assert.equal(h.updates().length, updates);
+});
+
+test("publisher: a hello with a new capability or binding still announces", () => {
+  const h = harness();
+  h.publisher.hello({ contractVersion: 1, kinds: [], slots: [] });
+  h.publisher.set([status("s", "hello")]);
+  const before = h.publisher.revision();
+
+  h.publisher.hello({
+    contractVersion: 1,
+    kinds: [],
+    slots: [],
+    composerTransform: {
+      contractVersion: 1,
+      kinds: ["composer-control"],
+      slots: ["composer-actions"],
+      maxFrameBytes: 1024,
+      icons: ["sparkles"],
+      binding: {
+        sessionId: "session-a",
+        epoch: 1,
+        bindingId: "binding-a",
+        hostGeneration: 1,
+      },
+    },
+  });
+
+  assert.equal(h.publisher.revision(), before + 1);
+});

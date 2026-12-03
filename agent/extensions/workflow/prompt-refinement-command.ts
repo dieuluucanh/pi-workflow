@@ -262,9 +262,10 @@ export function refinementProgressLabel(
 ): string | undefined {
   switch (event.type) {
     case "started":
-      return event.message
-        ? `Refining prompt with ${event.message}…`
-        : "Refining prompt…";
+      // The progress line never includes a model name. The effective model is
+      // an internal resolution fact; exposing it here made the Desktop and
+      // Terminal strips diverge from the requested single-line contract.
+      return "Refining prompt…";
     case "provider-request":
       return "Refining prompt — waiting for the refinement model…";
     case "inspection":
@@ -362,11 +363,25 @@ export interface PromptCommandResult {
   review?: RefinementReview;
 }
 
+export interface PromptRefinementRunOptions {
+  /**
+   * Host-owned cancellation for a typed (composer-transform) start. It aborts
+   * the SAME operation controller as `cancelActive`, so a cancel during
+   * bootstrap, the model request or a questionnaire disposes the child and the
+   * question once — never a second, parallel abort path.
+   */
+  signal?: AbortSignal;
+}
+
 export interface PromptRefinementCommand {
   readonly name: typeof PROMPT_COMMAND_NAME;
   readonly usage: string;
   readonly reviewStore: RefinementReviewStore;
-  run(args: unknown, host: PromptCommandHost): Promise<PromptCommandResult>;
+  run(
+    args: unknown,
+    host: PromptCommandHost,
+    options?: PromptRefinementRunOptions,
+  ): Promise<PromptCommandResult>;
   activeOperationId(): string | undefined;
   /** Abort the live operation. Returns false when nothing was running. */
   cancelActive(reason?: string): boolean;
@@ -485,6 +500,7 @@ export function createPromptRefinementCommand(
   async function run(
     args: unknown,
     host: PromptCommandHost,
+    options: PromptRefinementRunOptions = {},
   ): Promise<PromptCommandResult> {
     const parsed = parsePromptCommandArgs(args);
     if (!parsed.ok) {
@@ -542,6 +558,34 @@ export function createPromptRefinementCommand(
       cancelled: false,
     };
     active = operation;
+    // Host-backed starts are cancelled from outside this service. Link the
+    // host signal to the operation's own controller BEFORE any runtime work, so
+    // bootstrap, the model request and the questionnaire all observe one abort.
+    const external = options.signal;
+    const forwardExternalAbort = (): void => {
+      try {
+        operation.controller.abort("the host cancelled the operation");
+      } catch (_e) {
+        void _e;
+      }
+    };
+    if (external) {
+      if (external.aborted) forwardExternalAbort();
+      else external.addEventListener?.("abort", forwardExternalAbort, { once: true });
+    }
+    if (external?.aborted) {
+      // The host already cancelled this request: settle without starting any
+      // model, inspection or questionnaire work.
+      if (active?.id === operation.id) active = undefined;
+      external.removeEventListener?.("abort", forwardExternalAbort);
+      return {
+        status: "cancelled",
+        operationId: operation.id,
+        message: "the host cancelled the refinement before it started",
+        restored: false,
+        recoveryKept: false,
+      };
+    }
     const progress = host.progress;
     let progressDisposed = false;
     const finishProgress = (): void => {
@@ -552,6 +596,30 @@ export function createPromptRefinementCommand(
       } catch (_e) {
         void _e;
       }
+    };
+    /**
+     * One canonical cancellation result for every abort path. A thrown abort
+     * during bootstrap or the runtime start is a cancellation, not a failure:
+     * it restores the original prompt exactly once and keeps the same wording
+     * Terminal uses.
+     */
+    const finishCancelled = (): PromptCommandResult => {
+      const reason = "the prompt refinement was cancelled";
+      const outcome = restoreOrPreserveWithComposer(
+        operation,
+        host.composer,
+        reason,
+      );
+      const message = outcome.restored
+        ? `${reason}. Your original prompt was restored in the composer; nothing was sent or run.`
+        : `${reason}. Your current draft was left untouched; the original prompt is kept (operation ${operation.id}).`;
+      host.notify(message, "info");
+      return {
+        status: "cancelled",
+        operationId: operation.id,
+        message,
+        ...outcome,
+      };
     };
 
     try {
@@ -597,6 +665,9 @@ export function createPromptRefinementCommand(
         });
       } catch (error: unknown) {
         finishProgress();
+        if (operation.controller.signal.aborted || operation.cancelled) {
+          return finishCancelled();
+        }
         const reason = `the refinement could not start: ${
           error instanceof Error ? error.message : String(error)
         }`;
@@ -622,6 +693,9 @@ export function createPromptRefinementCommand(
         result = await runtime.start();
       } catch (error: unknown) {
         finishProgress();
+        if (operation.controller.signal.aborted || operation.cancelled) {
+          return finishCancelled();
+        }
         const reason = `the refinement failed: ${
           error instanceof Error ? error.message : String(error)
         }`;
@@ -652,25 +726,11 @@ export function createPromptRefinementCommand(
       // A late success after cancellation is still a cancellation. Nothing may
       // be applied once the operation-owned controller aborted.
       if (operation.controller.signal.aborted || operation.cancelled) {
-        const reason = "the prompt refinement was cancelled";
-        const outcome = restoreOrPreserveWithComposer(
-          operation,
-          host.composer,
-          reason,
-        );
-        const message = outcome.restored
-          ? `${reason}. Your original prompt was restored in the composer; nothing was sent or run.`
-          : `${reason}. Your current draft was left untouched; the original prompt is kept (operation ${operation.id}).`;
-        host.notify(message, "info");
-        return {
-          status: "cancelled",
-          operationId: operation.id,
-          message,
-          ...outcome,
-        };
+        return finishCancelled();
       }
 
       if (!result.ok) {
+        if (result.reason === "cancelled") return finishCancelled();
         const reason = `the prompt was not refined: ${result.message}`;
         const outcome = restoreOrPreserveWithComposer(
           operation,
@@ -680,12 +740,9 @@ export function createPromptRefinementCommand(
         const message = outcome.restored
           ? `${reason}. Your original prompt was restored in the composer; nothing was sent or run.`
           : `${reason}. Your current draft was left untouched; the original prompt is kept (operation ${operation.id}).`;
-        host.notify(
-          message,
-          result.reason === "cancelled" ? "info" : "warning",
-        );
+        host.notify(message, "warning");
         return {
-          status: result.reason === "cancelled" ? "cancelled" : "failed",
+          status: "failed",
           operationId: operation.id,
           message,
           ...outcome,
@@ -799,6 +856,7 @@ export function createPromptRefinementCommand(
         review,
       };
     } finally {
+      external?.removeEventListener?.("abort", forwardExternalAbort);
       finishProgress();
       if (active?.id === operation.id) active = undefined;
     }

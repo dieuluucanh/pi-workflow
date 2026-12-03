@@ -16,6 +16,7 @@ import {
   createPromptRefinementCommand,
   evaluateRefinementEligibility,
   parsePromptCommandArgs,
+  refinementProgressLabel,
   type PromptCommandHost,
   type RefinementEligibilityFacts,
   type RefinementProgressPort,
@@ -763,4 +764,158 @@ test("an ignored abort still cannot apply a late success after cancellation", as
   assert.equal(result.status, "cancelled");
   assert.equal(composer.text, ORIGINAL);
   assert.equal(cmd.reviewStore.size, 0);
+});
+
+// ── Host-owned cancellation ──────────────────────────────────────────
+
+test("a host signal aborts the same operation controller before the runtime starts", async () => {
+  const external = new AbortController();
+  let built = 0;
+  const cmd = service((request) => {
+    built += 1;
+    assert.equal(request.signal.aborted, false, "the runtime is built before the abort");
+    return makeRuntime(candidateResult(), async () => {
+      external.abort("host cancelled");
+      assert.equal(request.signal.aborted, true, "the host abort reaches the runtime signal");
+    }).runtime;
+  });
+  const composer = makeComposer("keep me");
+  const host = makeHost({ composer: composer.composer, progress: makeProgress().progress });
+
+  const result = await cmd.run("keep me", host, { signal: external.signal });
+
+  assert.equal(result.status, "cancelled");
+  assert.equal(built, 1);
+  // A late success after the host abort never replaces the draft; only the
+  // unchanged original is restored.
+  assert.deepEqual(
+    composer.writes.filter((text) => text !== "keep me"),
+    [],
+  );
+});
+
+test("an already-aborted host signal settles without building a runtime", async () => {
+  const external = new AbortController();
+  external.abort("host cancelled before start");
+  let built = 0;
+  const cmd = service(() => {
+    built += 1;
+    return makeRuntime(candidateResult()).runtime;
+  });
+  const composer = makeComposer("keep me");
+  const host = makeHost({ composer: composer.composer, progress: makeProgress().progress });
+
+  const result = await cmd.run("keep me", host, { signal: external.signal });
+
+  assert.equal(result.status, "cancelled");
+  assert.equal(built, 0, "no runtime work starts for an already-cancelled request");
+  assert.deepEqual(composer.writes, []);
+  // The service lock is released: a later start is not refused.
+  assert.equal(cmd.activeOperationId(), undefined);
+});
+
+test("an unrecognised host-signal start still owns Esc through the service lock", async () => {
+  // The adapter passes a fresh request-scoped signal per operation; the service
+  // must observe it for the whole life of that operation, not only at start.
+  const external = new AbortController();
+  let release: (() => void) | undefined;
+  const cmd = service((request) =>
+    makeRuntime(candidateResult(), async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      assert.equal(request.signal.aborted, true);
+    }).runtime,
+  );
+  const composer = makeComposer("keep me");
+  const host = makeHost({ composer: composer.composer, progress: makeProgress().progress });
+  const running = cmd.run("keep me", host, { signal: external.signal });
+  // Let the runtime reach its awaiting boundary before aborting.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  // The service exposes exactly one live operation while the runtime waits.
+  assert.equal(typeof cmd.activeOperationId(), "string");
+  external.abort("host cancelled mid-flight");
+  release?.();
+  const result = await running;
+  assert.equal(result.status, "cancelled");
+  assert.deepEqual(
+    composer.writes.filter((text) => text !== "keep me"),
+    [],
+  );
+  assert.equal(cmd.activeOperationId(), undefined);
+});
+
+// ── Canonical cancellation and progress labels ───────────────────────
+
+test("the progress label never exposes the refinement model", () => {
+  assert.equal(
+    refinementProgressLabel({
+      type: "started",
+      operationId: "op-1",
+      at: 1,
+      message: "test/model",
+    }),
+    "Refining prompt…",
+  );
+});
+
+test("a cancel during bootstrap that rejects the builder returns the canonical cancellation", async () => {
+  let rejectBuild: ((error: Error) => void) | undefined;
+  const cmd = service(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectBuild = reject;
+      }),
+  );
+  const composer = makeComposer("");
+  const host = makeHost({ composer: composer.composer, progress: makeProgress().progress });
+  const pending = cmd.run(ORIGINAL, host);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(cmd.cancelActive(), true);
+  rejectBuild?.(new Error("aborted while building"));
+  const result = await pending;
+  assert.equal(result.status, "cancelled");
+  assert.match(
+    result.message,
+    /^the prompt refinement was cancelled\. Your original prompt was restored in the composer; nothing was sent or run\.$/,
+  );
+  assert.equal(composer.text, ORIGINAL);
+});
+
+test("a thrown abort while the runtime starts returns the canonical cancellation", async () => {
+  let releaseStart: (() => void) | undefined;
+  const cmd = service((request) =>
+    cancellableRuntime(request, async () => {
+      await new Promise<void>((resolve) => {
+        releaseStart = resolve;
+      });
+      throw new Error("aborted during start");
+    }),
+  );
+  const composer = makeComposer("");
+  const host = makeHost({ composer: composer.composer, progress: makeProgress().progress });
+  const pending = cmd.run(ORIGINAL, host);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(cmd.cancelActive(), true);
+  releaseStart?.();
+  const result = await pending;
+  assert.equal(result.status, "cancelled");
+  assert.match(result.message, /^the prompt refinement was cancelled\./);
+  assert.equal(composer.text, ORIGINAL);
+});
+
+test("a runtime cancellation result without a controller abort is still canonical", async () => {
+  const cmd = service(() =>
+    makeRuntime(failureResult("cancelled", "the refinement was cancelled")).runtime,
+  );
+  const composer = makeComposer("");
+  const host = makeHost({ composer: composer.composer, progress: makeProgress().progress });
+  const result = await cmd.run(ORIGINAL, host);
+  assert.equal(result.status, "cancelled");
+  assert.match(
+    result.message,
+    /^the prompt refinement was cancelled\. Your original prompt was restored in the composer; nothing was sent or run\.$/,
+  );
+  assert.equal(composer.text, ORIGINAL);
 });

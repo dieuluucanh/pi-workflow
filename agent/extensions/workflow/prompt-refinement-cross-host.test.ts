@@ -38,7 +38,6 @@ import {
 } from "./composer-transform.ts";
 import {
   COMPOSER_CONTROL_ID,
-  COMPOSER_TOGGLE_ACTION_ID,
   COMPOSER_TRANSFORM_ACTION_ID,
   createComposerTransformAdapter,
   defaultComposerTransformDescriptor,
@@ -603,7 +602,6 @@ function requestFor(scenario: TranscriptCase, overrides: Record<string, unknown>
     requestId: "req-cross-host-0001",
     ownerId: "@dieulc/workflow",
     controlId: COMPOSER_CONTROL_ID,
-    actionId: COMPOSER_TOGGLE_ACTION_ID,
     transformActionId: COMPOSER_TRANSFORM_ACTION_ID,
     contributionRevision: 3,
     binding: { ...BINDING },
@@ -678,8 +676,7 @@ test("host-minted grant: the real EventBus rendezvous adopts the typed operation
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(refineCalls, 1);
   assert.equal(candidates.length, 1);
-  assert.equal(candidates[0]?.text, scenario.expect.candidateText);
-  assert.equal(adapter.state().checked, true, "a host-minted operation arms the one-shot control");
+  assert.equal(candidates[0]?.text, scenario.expect.candidateText);
 
   // Duplicate companion claim: no second runtime, no second rendezvous.
   const duplicate = adapter.handleBootstrap(formatComposerBootstrapArgs(grant));
@@ -695,8 +692,7 @@ test("host-minted grant: the real EventBus rendezvous adopts the typed operation
     appliedRevision: 1,
     disposition: "replaced",
     appliedAt: 1,
-  });
-  assert.equal(adapter.state().checked, true);
+  });
 
   // The current host receipt is the only automatic disarm.
   bus.emit(COMPOSER_TRANSFORM_EVENTS.applied, {
@@ -706,8 +702,7 @@ test("host-minted grant: the real EventBus rendezvous adopts the typed operation
     appliedRevision: 1,
     disposition: "replaced",
     appliedAt: 2,
-  });
-  assert.equal(adapter.state().checked, false);
+  });
   assert.equal(failures.length, 0);
   adapter.dispose();
   assert.equal(bus.listenerCount(armed.value.channel), 0, "rendezvous listener is released");

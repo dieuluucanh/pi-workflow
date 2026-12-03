@@ -27,8 +27,6 @@ import {
   COMPOSER_COMPANION_COMMAND,
   COMPOSER_CONTROL_ID,
   COMPOSER_PUBLIC_COMMAND,
-  COMPOSER_TOGGLE_ACTION_ID,
-  COMPOSER_TOGGLE_COMMAND,
   COMPOSER_TRANSFORM_ACTION_ID,
   createComposerTransformAdapter,
 } from "./composer-transform-adapter.ts";
@@ -84,8 +82,7 @@ function request(
     contract: COMPOSER_TRANSFORM_CONTRACT,
     requestId: "req_adapter_0001",
     ownerId: "@dieulc/workflow",
-    controlId: COMPOSER_CONTROL_ID,
-    actionId: COMPOSER_TOGGLE_ACTION_ID,
+    controlId: COMPOSER_CONTROL_ID,
     transformActionId: COMPOSER_TRANSFORM_ACTION_ID,
     contributionRevision: 7,
     binding: BINDING,
@@ -141,18 +138,6 @@ function harness(
   return { bus, adapter, refineCalls, advance, request };
 }
 
-test("toggling the control performs no model/runtime work", () => {
-  const { adapter, refineCalls } = harness();
-  assert.equal(adapter.state().checked, false);
-  assert.equal(adapter.state().enabled, true);
-
-  const armed = adapter.toggle();
-  assert.equal(armed.checked, true);
-  const off = adapter.toggle();
-  assert.equal(off.checked, false);
-  assert.equal(refineCalls.length, 0, "toggle must never start a refinement");
-});
-
 test("the published control is valid, checked-aware and names the companion", () => {
   const { adapter } = harness();
   const contributed = adapter.contribution();
@@ -164,13 +149,9 @@ test("the published control is valid, checked-aware and names the companion", ()
   assert.equal(parsed.value.slot, "composer-actions");
   assert.equal(parsed.value.behavior, "one-shot-return");
   assert.equal(parsed.value.checked, false);
-  assert.equal(parsed.value.actionRef, COMPOSER_TOGGLE_ACTION_ID);
   assert.equal(parsed.value.transformActionRef, COMPOSER_TRANSFORM_ACTION_ID);
   assert.equal(parsed.value.operation.publicCommand, COMPOSER_PUBLIC_COMMAND);
   assert.equal(parsed.value.operation.companionCommand, COMPOSER_COMPANION_COMMAND);
-
-  adapter.setArmed(true);
-  assert.equal(adapter.contribution()?.checked, true);
 });
 
 test("a bootstrap carries the grant only and starts exactly one runtime", async () => {
@@ -187,8 +168,7 @@ test("a bootstrap carries the grant only and starts exactly one runtime", async 
     "contract",
     "grant",
   ]);
-  assert.equal(started.value.bootstrapArgs.includes(requestValue.snapshot.text), false);
-  assert.equal(adapter.state().checked, true);
+  assert.equal(started.value.bootstrapArgs.includes(requestValue.snapshot.text), false);
   assert.equal(refineCalls.length, 0, "arming/bootstrap alone must not model");
 
   const first = adapter.handleBootstrap(started.value.bootstrapArgs);
@@ -228,8 +208,7 @@ test("a candidate reaches the port and the toggle turns off only on the current 
   adapter.handleBootstrap(started.value.bootstrapArgs);
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(candidates.length, 1);
-  assert.equal(candidates[0]?.text, "Please improve the lifecycle prompt.");
-  assert.equal(adapter.state().checked, true, "a candidate does not disarm by itself");
+  assert.equal(candidates[0]?.text, "Please improve the lifecycle prompt.");
 
   // A foreign/stale receipt must not disarm the current operation.
   const foreign = adapter.consumeApplied({
@@ -240,8 +219,7 @@ test("a candidate reaches the port and the toggle turns off only on the current 
     disposition: "replaced",
     appliedAt: 1,
   });
-  assert.equal(foreign, false);
-  assert.equal(adapter.state().checked, true);
+  assert.equal(foreign, false);
 
   // The matching receipt for the current operation disarms exactly once.
   bus.emit(COMPOSER_TRANSFORM_EVENTS.applied, {
@@ -251,8 +229,7 @@ test("a candidate reaches the port and the toggle turns off only on the current 
     appliedRevision: 1,
     disposition: "replaced",
     appliedAt: 2,
-  });
-  assert.equal(adapter.state().checked, false);
+  });
   assert.equal(adapter.state().appliedRevision, 1);
   assert.equal(adapter.state().operationId, undefined);
 
@@ -269,7 +246,7 @@ test("a candidate reaches the port and the toggle turns off only on the current 
   adapter.dispose();
 });
 
-test("cancellation/failure leaves the arm state intact", async () => {
+test("cancellation/failure leaves the published arm state untouched", async () => {
   for (const outcome of ["cancelled", "failed"] as const) {
     const { adapter } = harness({ outcome });
     const failures: string[] = [];
@@ -281,26 +258,9 @@ test("cancellation/failure leaves the arm state intact", async () => {
     adapter.handleBootstrap(started.value.bootstrapArgs);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(failures.length, 1, outcome);
-    assert.equal(adapter.state().checked, true, `${outcome} must not disarm`);
+    assert.equal(adapter.state().operationId, undefined, `${outcome} retires the live record`);
     adapter.dispose();
   }
-});
-
-test("explicit disable cancels the active operation without an apply", async () => {
-  const { adapter, refineCalls } = harness();
-  const started = adapter.bootstrap(request());
-  assert.equal(started.ok, true);
-  if (!started.ok) return;
-  adapter.handleBootstrap(started.value.bootstrapArgs);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(refineCalls.length, 1);
-
-  const state = adapter.disable("user turned it off");
-  assert.equal(state.checked, false);
-  assert.equal(state.disabledReason, "user turned it off");
-  assert.equal(state.operationId, undefined);
-  assert.equal(refineCalls[0]?.signal.aborted, true);
-  adapter.dispose();
 });
 
 test("rebind clears grants, jobs and listeners and starts off", async () => {
@@ -308,19 +268,15 @@ test("rebind clears grants, jobs and listeners and starts off", async () => {
   const started = adapter.bootstrap(request());
   assert.equal(started.ok, true);
   if (!started.ok) return;
-  adapter.setArmed(true);
-  assert.equal(adapter.state().checked, true);
 
-  adapter.rebind();
-  assert.equal(adapter.state().checked, false);
+  adapter.rebind();
   assert.equal(adapter.state().operationId, undefined);
   // The old grant no longer resolves to an armed operation. It is also not a
   // host-minted grant this adapter may adopt, so the claim is refused (no host
   // rendezvous accepts it) instead of starting a runtime for the old binding.
   const stale = adapter.handleBootstrap(started.value.bootstrapArgs);
   assert.equal(stale.ok, false);
-  if (!stale.ok) assert.match(stale.error.code, /unauthorized|rendezvous-invalid/);
-  assert.equal(adapter.state().checked, false);
+  if (!stale.ok) assert.match(stale.error.code, /unauthorized|rendezvous-invalid/);
   assert.equal(adapter.state().operationId, undefined);
   adapter.dispose();
 });
@@ -348,7 +304,6 @@ test("a request bound to another session/composer generation is refused", () => 
     requestId: "req_adapter_0002",
     ownerId: "@dieulc/workflow",
     controlId: COMPOSER_CONTROL_ID,
-    actionId: COMPOSER_TOGGLE_ACTION_ID,
     transformActionId: COMPOSER_TRANSFORM_ACTION_ID,
     contributionRevision: 7,
     binding: { ...BINDING, epoch: 99 },
@@ -395,4 +350,137 @@ test("raw rendezvous listeners are cleared on claim, expiry and teardown", () =>
   assert.equal(bus.listenerCount(armed.value.channel), 0);
   claimComposerRendezvous({ bus, grant, accept: (port) => accepted.push(port) });
   assert.equal(accepted.length, 1);
+});
+
+test("a host-minted start never publishes an armed control", async () => {
+  const bus = new TestBus();
+  const refineCalls: AbortSignal[] = [];
+  const adapter = createComposerTransformAdapter({
+    bus,
+    binding: () => BINDING,
+    capabilities: () => CAPABILITIES,
+    randomBytes: deterministicRandom(),
+    now: () => 1_000,
+    refine: async (context) => {
+      refineCalls.push(context.signal);
+      return {
+        status: "candidate",
+        candidateText: "Please improve the lifecycle prompt.",
+        candidateRevision: 1,
+      };
+    },
+  });
+  const requestValue = request();
+  const minted = mintComposerGrant(deterministicRandom());
+  assert.equal(minted.ok, true);
+  if (!minted.ok) return;
+  const grant = formatComposerGrant(minted.value);
+  const hostAbort = new AbortController();
+  const armed = armComposerRendezvous({
+    bus,
+    grant,
+    operation: {
+      request: requestValue,
+      operationId: "op_host_minted_0001",
+      binding: requestValue.binding,
+      signal: hostAbort.signal,
+    },
+  });
+  assert.equal(armed.ok, true);
+  if (!armed.ok) return;
+
+  const claimed = adapter.handleBootstrap(
+    JSON.stringify({ contract: COMPOSER_TRANSFORM_CONTRACT, grant }),
+  );
+  assert.equal(claimed.ok, true, claimed.ok ? "" : claimed.error.message);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(refineCalls.length, 1);
+  // The typed start is not an arm: the published descriptor stays unchecked
+  // so the host's owner revision does not churn mid-refinement.
+  assert.equal(
+    adapter.contribution()?.enabled,
+    true,
+    "a live operation is not a capability change",
+  );
+  assert.equal(adapter.state().operationId, "op_host_minted_0001");
+
+  // The host owns cancellation. Retiring exactly this record is what lets the
+  // same composer start the next refinement after a cancel.
+  hostAbort.abort("cancelled by the host");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(adapter.state().operationId, undefined);
+  adapter.dispose();
+});
+
+test("a host cancel after a candidate retires the adapter record and allows a later start", async () => {
+  const bus = new TestBus();
+  const refineCalls: AbortSignal[] = [];
+  const adapter = createComposerTransformAdapter({
+    bus,
+    binding: () => BINDING,
+    capabilities: () => CAPABILITIES,
+    randomBytes: deterministicRandom(),
+    now: () => 1_000,
+    refine: async (context) => {
+      refineCalls.push(context.signal);
+      return {
+        status: "candidate",
+        candidateText: "Please improve the lifecycle prompt.",
+        candidateRevision: 1,
+      };
+    },
+  });
+  const minted = mintComposerGrant(deterministicRandom());
+  assert.equal(minted.ok, true);
+  if (!minted.ok) return;
+  const grant = formatComposerGrant(minted.value);
+  const hostAbort = new AbortController();
+  const armed = armComposerRendezvous({
+    bus,
+    grant,
+    operation: {
+      request: request(),
+      operationId: "op_after_candidate_0001",
+      binding: BINDING,
+      signal: hostAbort.signal,
+    },
+  });
+  assert.equal(armed.ok, true);
+  if (!armed.ok) return;
+  const claimed = adapter.handleBootstrap(
+    JSON.stringify({ contract: COMPOSER_TRANSFORM_CONTRACT, grant }),
+  );
+  assert.equal(claimed.ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(refineCalls.length, 1);
+  // The candidate is delivered but the operation stays open for the host's
+  // apply receipt; it must not be treated as live work forever.
+  assert.equal(adapter.state().operationId, "op_after_candidate_0001");
+  hostAbort.abort("settled by the host");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(adapter.state().operationId, undefined);
+
+  // A later host-minted start is accepted again (no stale `active` latch).
+  const second = mintComposerGrant(deterministicRandom());
+  assert.equal(second.ok, true);
+  if (!second.ok) return;
+  const grantTwo = formatComposerGrant(second.value);
+  const rearmed = armComposerRendezvous({
+    bus,
+    grant: grantTwo,
+    operation: {
+      request: request({ requestId: "req_adapter_0002" }),
+      operationId: "op_after_candidate_0002",
+      binding: BINDING,
+      signal: new AbortController().signal,
+    },
+  });
+  assert.equal(rearmed.ok, true);
+  const claimedAgain = adapter.handleBootstrap(
+    JSON.stringify({ contract: COMPOSER_TRANSFORM_CONTRACT, grant: grantTwo }),
+  );
+  assert.equal(claimedAgain.ok, true, claimedAgain.ok ? "" : claimedAgain.error.message);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(refineCalls.length, 2, "a second refinement can start after settle");
+  adapter.dispose();
 });
