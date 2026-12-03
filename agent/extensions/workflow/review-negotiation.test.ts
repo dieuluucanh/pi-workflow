@@ -840,12 +840,12 @@ test("loop seam: the Build kickoff seeds the execution row, Plan never does", as
         (entry.content as { customType?: string } | null)?.customType ===
         "workflow-plan-execute",
     );
-    // The approve → execute route can queue more than one kickoff (the route
-    // enters Build and then sends the execute messages); the seed must stay
-    // idempotent instead of adding a row per kickoff.
-    assert.ok(
-      executeMessages.length >= 1,
-      `approve → execute sends the Build kickoff, got ${JSON.stringify(
+    // Exactly ONE kickoff per approved decision: mode entry only transitions
+    // mode/tools/model, and the single route owner creates the ticket once.
+    assert.equal(
+      executeMessages.length,
+      1,
+      `approve → execute sends exactly one Build kickoff, got ${JSON.stringify(
         booted.pi.sent.map((entry) => entry.content),
       )}`,
     );
@@ -859,6 +859,90 @@ test("loop seam: the Build kickoff seeds the execution row, Plan never does", as
       `the Build kickoff seeds exactly one execution row, got ${JSON.stringify(
         workflowState(booted).todos,
       )}`,
+    );
+  } finally {
+    booted.cleanup();
+  }
+});
+
+test("direct build kickoff: busy Pi parks the ticket and releases it once at settlement", async () => {
+  const reviewer = scriptedReviewer([
+    async (capture) => {
+      await submitReviewRound(capture, { verdict: "approve", findings: [] });
+    },
+  ]);
+  const booted = await bootLoop({ reviewer: reviewer.pass1 });
+  const executes = () =>
+    booted.pi.sent.filter(
+      (entry: any) => entry.content?.customType === "workflow-plan-execute",
+    );
+  try {
+    await plannerWrotePlan(booted);
+    const handoff = handoffs(booted)[0] as
+      | { content?: { content?: unknown } }
+      | undefined;
+    const decisionId = String(handoff?.content?.content ?? "").match(
+      /\/handoff approve (\S+)/,
+    )?.[1];
+    assert.ok(decisionId, "the handoff names its decision id");
+
+    await booted.pi.commands.handoff.handler(
+      `approve ${decisionId}`,
+      booted.ctx,
+    );
+    // Pi is still busy: the first approval is inside the Plan run's agent_end.
+    await booted.pi.commands.handoff.handler(
+      `execute ${decisionId} build`,
+      booted.ctx,
+    );
+    assert.equal(
+      executes().length,
+      0,
+      "a busy host parks the approved kickoff instead of queueing a follow-up",
+    );
+
+    await booted.pi.emit("agent_settled", { aborted: false }, booted.ctx);
+    assert.equal(executes().length, 1, "released exactly once at settlement");
+
+    // A late/double settlement must never re-send the same decision.
+    await booted.pi.emit("agent_settled", { aborted: false }, booted.ctx);
+    assert.equal(executes().length, 1, "no replay after delivery");
+  } finally {
+    booted.cleanup();
+  }
+});
+
+test("direct build kickoff: an aborted settlement never releases", async () => {
+  const reviewer = scriptedReviewer([
+    async (capture) => {
+      await submitReviewRound(capture, { verdict: "approve", findings: [] });
+    },
+  ]);
+  const booted = await bootLoop({ reviewer: reviewer.pass1 });
+  try {
+    await plannerWrotePlan(booted);
+    const handoff = handoffs(booted)[0] as
+      | { content?: { content?: unknown } }
+      | undefined;
+    const decisionId = String(handoff?.content?.content ?? "").match(
+      /\/handoff approve (\S+)/,
+    )?.[1];
+    assert.ok(decisionId);
+    await booted.pi.commands.handoff.handler(
+      `approve ${decisionId}`,
+      booted.ctx,
+    );
+    await booted.pi.commands.handoff.handler(
+      `execute ${decisionId} build`,
+      booted.ctx,
+    );
+    await booted.pi.emit("agent_settled", { aborted: true }, booted.ctx);
+    assert.equal(
+      booted.pi.sent.filter(
+        (entry: any) => entry.content?.customType === "workflow-plan-execute",
+      ).length,
+      0,
+      "an aborted run keeps the approval but starts nothing",
     );
   } finally {
     booted.cleanup();

@@ -91,6 +91,20 @@ import {
   type PlanPathSource,
 } from "./utils.ts";
 import {
+  BUILD_CONTINUE_CUSTOM_TYPE,
+  BUILD_CONTINUATION_COMPAT_NOTICE,
+  BUILD_CONTINUATION_UNSUPPORTED_NOTICE,
+  BUILD_MISSION_CUSTOM_TYPE,
+  BUILD_START_CUSTOM_TYPE,
+  buildContinuationDraft,
+  buildMissionBlock,
+  buildPauseNotice,
+  createBuildContinuationController,
+  detectBuildContinuationIntent,
+  type BuildScopeSnapshot,
+  type BuildStopReason,
+} from "./direct-build-continuation.ts";
+import {
   WORKFLOW_ROLE_ENV,
   describeCommandPolicy,
   explainCommandRefusal,
@@ -1079,6 +1093,14 @@ export interface WorkflowExtensionDeps {
   createOrchestratorChild?: typeof createOrchestratorBuildChild;
   /** Test seam: this extension's own path loaded by the child. */
   selfExtensionPath?: string;
+
+  /**
+   * Test/composition seam: an adapter that has `ctx.isIdle` but explicitly
+   * declares it cannot emit `agent_settled` or actionable boundaries. The
+   * shipped Pi host (1.5.0+) supports both, so the default is `supported`.
+   * This is a declared capability, never inferred from a missing event.
+   */
+  hostSettlement?: { settledHooks: boolean };
 }
 
 export default function workflowExtension(
@@ -9115,14 +9137,9 @@ export default function workflowExtension(
       );
       toolsBeforePlanMode = undefined;
       // The approved plan is context, not a compiled list: keep any rows the
-      // model already created and queue one plain kickoff. The model reads the
-      // plan, creates its TODO list with workflow_todo, and runs the plan's
-      // `## Verification` before the last row is marked done.
-      requestExecutionKickoff(ctx, {
-        planPath,
-        ...(opts?.planText !== undefined ? { planText: opts.planText } : {}),
-        source: opts?.fromReview === true ? "review" : "build",
-      });
+      // model already created. The ONE kickoff is created by the route owner
+      // (`enterDirectBuildRoute`), which also derives its source. This function
+      // only transitions mode/tools/model.
       try {
         await applyModeModel(ctx);
       } catch (_e) {
@@ -10019,7 +10036,8 @@ export default function workflowExtension(
       findingCount?: number;
     },
   ): Promise<"browser" | "native" | "none"> {
-    pendingExecutionKickoff = null;
+    // A new presentation supersedes any un-sent approved kickoff.
+    executionKickoffTicket = null;
     // Consume the non-convergence line here, not at the call site: this is the
     // ONE presentation per decision, so the note appears exactly once and
     // never outlives the handoff it describes.
@@ -10318,12 +10336,44 @@ export default function workflowExtension(
   };
 
   /**
-   * A direct-Build kickoff is held until the agent is idle. The execution
-   * chooser is presented from `agent_end`, where Pi is still streaming; a
-   * follow-up queued at that moment can wait for the next user prompt instead
-   * of starting the work.
+   * Exactly one approved-plan kickoff per decision. The ticket is created here,
+   * claimed before the single send, and never re-sent after a failure. Pi's
+   * existing rule still decides *when*: idle → send now, busy → release once at
+   * a non-aborted `agent_settled`.
    */
-  let pendingExecutionKickoff: ExecutionKickoff | null = null;
+  type ExecutionKickoffTicket = ExecutionKickoff & {
+    ticketId: string;
+    createdAt: number;
+    state: "queued" | "sent" | "failed";
+  };
+
+  let executionKickoffTicket: ExecutionKickoffTicket | null = null;
+  let kickoffTicketSeq = 0;
+  let kickoffCompatNoticeShown = false;
+
+  function hostSettlementSupported(): boolean {
+    return deps.hostSettlement?.settledHooks !== false;
+  }
+
+  function newExecutionKickoffTicket(
+    kickoff: ExecutionKickoff,
+  ): ExecutionKickoffTicket {
+    kickoffTicketSeq += 1;
+    return {
+      ...kickoff,
+      ticketId: `kickoff-${Date.now().toString(36)}-${kickoffTicketSeq}`,
+      createdAt: Date.now(),
+      state: "queued",
+    };
+  }
+
+  /** Claim the live ticket. Only the claimer may send; a second claim gets null. */
+  function claimExecutionKickoff(): ExecutionKickoffTicket | null {
+    const ticket = executionKickoffTicket;
+    if (!ticket || ticket.state !== "queued") return null;
+    executionKickoffTicket = null;
+    return ticket;
+  }
 
   /** One plain kickoff: the approved plan is context, not a compiled row list. */
   function buildPlanKickoffMessage(kickoff: ExecutionKickoff): string {
@@ -10396,38 +10446,43 @@ export default function workflowExtension(
     }
   }
 
-  function deliverExecutionKickoff(
-    ctx: ExtensionContext,
-    kickoff: ExecutionKickoff,
-  ): boolean {
-    pendingExecutionKickoff = null;
+  function deliverExecutionKickoff(ctx: ExtensionContext): boolean {
+    const ticket = claimExecutionKickoff();
+    if (!ticket) return false;
     // The execution list is created here, never during Plan/Review. Never let
     // this seed stand between the approved plan and the kickoff send.
-    seedExecutionTodoOnBuild(ctx, kickoff);
+    seedExecutionTodoOnBuild(ctx, ticket);
     try {
       if (typeof (pi as any).sendMessage !== "function") {
         throw new Error("the host has no sendMessage");
       }
       (pi as any).sendMessage(
         {
-          customType: "workflow-plan-execute",
-          content: buildPlanKickoffMessage(kickoff),
+          customType: BUILD_START_CUSTOM_TYPE,
+          content: buildPlanKickoffMessage(ticket),
           display: true,
+          details: {
+            ticketId: ticket.ticketId,
+            buildGeneration: modeSessionGeneration,
+          },
         },
         { triggerTurn: true, deliverAs: "followUp" },
       );
+      ticket.state = "sent";
       try {
         pi.appendEntry("workflow-handoff-result", {
           at: Date.now(),
           choice: "execute",
-          source: kickoff.source,
-          planPath: kickoff.planPath,
+          source: ticket.source,
+          planPath: ticket.planPath,
+          ticketId: ticket.ticketId,
         });
       } catch (_e) {
         void _e;
       }
       return true;
     } catch (error: unknown) {
+      ticket.state = "failed";
       const message = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(
         `The Build kickoff could not be delivered (${message}); create the TODO list manually and continue.`,
@@ -10437,52 +10492,250 @@ export default function workflowExtension(
     }
   }
 
-  function requestExecutionKickoff(
+  /**
+   * Create/claim the one kickoff for an approved plan, then let Pi's own busy
+   * signal decide when it is delivered. A queued ticket is not proof that a
+   * provider run started: only `sendMessage` returning is observed here.
+   */
+  function queueExecutionKickoff(
     ctx: ExtensionContext,
     kickoff: ExecutionKickoff,
   ): boolean {
-    pendingExecutionKickoff = kickoff;
-    // Unknown hosts are treated as idle (send now); only an explicit false is
-    // deferred, so fake/older hosts keep the previous behaviour.
-    const isIdle =
-      typeof (ctx as any).isIdle === "function" ? (ctx as any).isIdle() === true : true;
-    return isIdle ? deliverExecutionKickoff(ctx, kickoff) : true;
+    if (executionKickoffTicket) {
+      if (executionKickoffTicket.planPath === kickoff.planPath) return true;
+      // A different plan supersedes an un-sent ticket; never send both.
+      executionKickoffTicket.state = "failed";
+      executionKickoffTicket = null;
+    }
+    const ticket = newExecutionKickoffTicket(kickoff);
+    executionKickoffTicket = ticket;
+    const host = ctx as any;
+    const hasIdleSignal = typeof host.isIdle === "function";
+    const idle = hasIdleSignal ? host.isIdle() === true : true;
+    // Legacy adapter without `isIdle`: one-shot follow-up delivery. Never park
+    // a ticket for an event the host may not emit, and never skip the plan.
+    if (!hasIdleSignal) {
+      if (!kickoffCompatNoticeShown) {
+        kickoffCompatNoticeShown = true;
+        try {
+          ctx.ui.notify(BUILD_CONTINUATION_COMPAT_NOTICE, "info");
+        } catch (_e) {
+          void _e;
+        }
+      }
+      return deliverExecutionKickoff(ctx);
+    }
+    // An adapter that DECLARES it cannot settle is explicitly unsupported: its
+    // approved kickoff still starts once, but no autonomous continuation will
+    // be offered on it.
+    if (!hostSettlementSupported()) {
+      if (!kickoffCompatNoticeShown) {
+        kickoffCompatNoticeShown = true;
+        try {
+          ctx.ui.notify(BUILD_CONTINUATION_UNSUPPORTED_NOTICE, "info");
+        } catch (_e) {
+          void _e;
+        }
+      }
+      return deliverExecutionKickoff(ctx);
+    }
+    // The first approval happens inside the first Plan run's `agent_end`, so
+    // `isIdle()` is false and the ticket is parked for THAT run's settlement —
+    // no earlier `agent_settled` is required as an admission ticket.
+    return idle ? deliverExecutionKickoff(ctx) : true;
   }
 
-  function sendExecuteMessages(
-    ctx: ExtensionContext,
-    planPath: string,
-    feedback?: string,
-    source: "plannotator" | "native" = "plannotator",
-  ): boolean {
-    // Defense in depth: an execute turn must never run while Plan mode still
-    // refuses writes (the 2026-11-15 "starts building but stays in plan" bug).
-    if (workflowMode !== "build") {
+  // ── Direct Build continuation (one armed scope, in-memory only) ──────
+  //
+  // A normal model stop ends a Pi run; this controller decides whether to ask
+  // the host for ONE more in-run turn while the same authorized list still has
+  // open rows. It is never persisted, never replayed after a restore, and it
+  // never mutates the TODO list, the mode, tools or approvals.
+  const buildContinuation = createBuildContinuationController();
+  let armedKickoffTicketId: string | null = null;
+  let buildArmedPlanPath: string | null = null;
+  let buildPauseNoticeShown = false;
+  /**
+   * True while the NEXT user run is the human resume request that armed the
+   * scope. That run must keep the arm; any other user prompt supersedes it.
+   */
+  let resumeArmPending = false;
+
+  /**
+   * Why the plan reached Build. Derived from the recorded approval/route — not
+   * from the destination chooser's presenter and never hard-coded.
+   */
+  function kickoffSourceFor(
+    routing: HandoffDecision,
+  ): "plannotator" | "native" | "review" {
+    if (routing.reviewOwned === true) return "review";
+    if (routing.approval?.via === "browser") return "plannotator";
+    return "native";
+  }
+
+  function buildScopeSnapshot(): BuildScopeSnapshot {
+    const firstOpen = todos.items.find(
+      (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+    );
+    const doneItems = todos.items.filter((item) => isDone(item));
+    return {
+      mode: workflowMode,
+      owner: todos.owner,
+      planPath: buildArmedPlanPath ?? todos.planPath ?? currentPlanFile ?? null,
+      totalRows: todos.items.length,
+      remainingRows: todos.items.filter(
+        (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+      ).length,
+      firstOpenRef: firstOpen ? todoRef(firstOpen) : null,
+      doneSignature: doneItems
+        .map((item) => `${todoRef(item)}:${itemStatus(item)}:${item.text}`)
+        .join("|"),
+      sessionRef: sessionRefFor(),
+      generation: modeSessionGeneration,
+    };
+  }
+
+  /** Only a genuine work start arms continuation — never mode entry/restore. */
+  function armBuildContinuation(planPath: string | null): boolean {
+    if (workflowMode !== "build") return false;
+    if (inProcessChildContext) return false;
+    const scope = buildScopeSnapshot();
+    if (scope.owner !== "ordinary") return false;
+    buildArmedPlanPath = planPath;
+    buildContinuation.arm({ ...scope, planPath }, Date.now());
+    buildPauseNoticeShown = false;
+    return true;
+  }
+
+  function disarmBuildContinuation(reason: BuildStopReason | null = null): void {
+    buildContinuation.disarm(reason);
+    armedKickoffTicketId = null;
+    buildArmedPlanPath = null;
+    buildPauseNoticeShown = false;
+  }
+
+  /** Context headroom facts. Unknown usage is treated as inadequate. */
+  function readContextUsage(ctx: unknown): {
+    tokens: number | null;
+    limit: number | null;
+  } {
+    let tokens: number | null = null;
+    let limit: number | null = null;
+    try {
+      const usage = (ctx as any)?.getContextUsage?.();
+      if (usage && typeof usage.tokens === "number") tokens = usage.tokens;
+    } catch (_e) {
+      void _e;
+    }
+    try {
+      const model = (ctx as any)?.model;
+      if (typeof model?.contextWindow === "number") limit = model.contextWindow;
+    } catch (_e) {
+      void _e;
+    }
+    if (limit === null) {
       try {
-        pi.appendEntry("workflow-handoff-blocked-build", {
-          at: Date.now(),
-          planPath,
-          mode: workflowMode,
-        });
-      } catch (_e) {
-        void _e;
-      }
-      try {
-        ctx.ui.notify(
-          `Plan execute blocked — the session is still in ${workflowMode ?? "Default"} mode. Switch with /build or Tab, then continue.`,
-          "warning",
+        const fromCtx = registryLimitsFor(
+          (ctx as any)?.model ?? ({} as any),
         );
+        if (typeof fromCtx?.contextWindow === "number") limit = fromCtx.contextWindow;
       } catch (_e) {
         void _e;
       }
+    }
+    return { tokens, limit };
+  }
+
+  function hasPendingHostMessages(ctx: unknown): boolean {
+    try {
+      return (ctx as any)?.hasPendingMessages?.() === true;
+    } catch {
       return false;
     }
-    return requestExecutionKickoff(ctx, {
-      planPath,
-      ...(feedback ? { feedback } : {}),
-      source,
-    });
   }
+
+  /** One visible pause per armed run; never starts a turn. */
+  function pauseBuildContinuation(
+    ctx: ExtensionContext,
+    reason: BuildStopReason,
+  ): void {
+    const scope = buildScopeSnapshot();
+    const detail = buildContinuation.pausedReason();
+    disarmBuildContinuation(reason);
+    if (buildPauseNoticeShown) return;
+    if (
+      reason === "mode-left-build" ||
+      reason === "foreign-owner" ||
+      reason === "scope-changed" ||
+      reason === "aborted" ||
+      reason === "error" ||
+      reason === "not-armed"
+    ) {
+      return;
+    }
+    buildPauseNoticeShown = true;
+    try {
+      ctx.ui.notify(
+        buildPauseNotice({
+          reason,
+          done: Math.max(0, scope.totalRows - scope.remainingRows),
+          remaining: scope.remainingRows,
+          firstOpenRef: scope.firstOpenRef,
+          detail,
+        }),
+        "warning",
+      );
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  /** Build-complete card. Emitted at TRUE settlement only, never per attempt. */
+  function emitBuildCompletionCard(ctx: unknown): void {
+    if (todos.items.length === 0) return;
+    const remaining = todos.items.filter(
+      (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+    ).length;
+    if (remaining > 0) return;
+    const doneCount = todos.items.filter((item) => isDone(item)).length;
+    if (doneCount === 0) return;
+    const signature = todoCompletionSignature(todos.items);
+    if (signature === todos.completedSignature) return;
+    todos.completedSignature = signature;
+    try {
+      (pi as any).sendMessage?.(
+        {
+          customType: "workflow-complete",
+          content: `**Build Complete! \u2713**\n\n${todos.items.map((t) => `~~${todoRef(t)}. ${t.text}~~`).join("\n")}`,
+          display: true,
+        },
+        { triggerTurn: false },
+      );
+    } catch (_e) {
+      void _e;
+    }
+    todoStale = false;
+    try {
+      updateStatus(ctx as any);
+    } catch (_e) {
+      void _e;
+    }
+    persistState();
+  }
+
+  /** Bind the arm to the LIVE kickoff message, not to a persisted lookalike. */
+  function noteKickoffMessage(custom: any): void {
+    if (!custom || custom.customType !== BUILD_START_CUSTOM_TYPE) return;
+    const ticketId = custom?.details?.ticketId;
+    if (typeof ticketId !== "string" || ticketId.length === 0) return;
+    if (armedKickoffTicketId === ticketId) return;
+    armedKickoffTicketId = ticketId;
+    if (workflowMode !== "build") return;
+    armBuildContinuation(
+      currentPlanFile ?? todos.planPath ?? null,
+    );
+  }
+
 
   async function handlePlannotatorApprove(
     planFilePath: string,
@@ -11321,7 +11574,7 @@ export default function workflowExtension(
     name: "workflow_todo",
     label: "Workflow Todo",
     description:
-      "Manage the plan todo list. Steps are numbered GLOBALLY 1..N — use these numbers as refs. Actions: list, update (send the COMPLETE list; items you omit are removed), done/pending/cancel (set one item's status by ref), add (new ad-hoc item), toggle, sync (re-read the plan file), clear.",
+      "Manage the plan todo list. Steps are numbered GLOBALLY 1..N — use these numbers as refs. Actions: list, update (send the COMPLETE list; items you omit are removed), done/pending/cancel (set one item's status by ref), add (new ad-hoc item), toggle, sync (re-read the plan file), clear, pause (Build only: record a genuine blocker without changing the list).",
     promptGuidelines: [
       "workflow_todo: update existing tasks with their returned `id` (or current `ref`); never rewrite the whole plan with shortened text-only entries — that creates duplicate tasks.",
       "workflow_todo: send the COMPLETE todo list to `update`; a step you omit is removed and stays removed (explicit `sync` may restore it).",
@@ -11332,6 +11585,7 @@ export default function workflowExtension(
       "workflow_todo: cancel a step a policy forbids (name the policy in the step text) — never mark it completed.",
       "workflow_todo: reference steps by their GLOBAL number (shown before the text), never the plan's per-phase label.",
       "workflow_todo: Plan mode is read-only for the list — only `list` is accepted; execution steps are created and completed only in Build.",
+      "workflow_todo: `pause` is Build-only and side-effect free — use it to record a genuine external blocker (bounded reason, optional open ref) instead of repeating a refused action; it never changes a row or ends the list.",
     ],
     parameters: Type.Object({
       action: StringEnum([
@@ -11343,6 +11597,7 @@ export default function workflowExtension(
         "add",
         "toggle",
         "clear",
+        "pause",
       ] as const),
       todos: Type.Optional(
         Type.Array(
@@ -11442,6 +11697,112 @@ export default function workflowExtension(
         };
       }
       switch (params.action) {
+        case "pause": {
+          // A genuine blocker the model reports, without manufacturing a list
+          // mutation. Only an active top-level Build run may pause itself.
+          if (workflowMode !== "build" || inProcessChildContext) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text:
+                    "`pause` is only available in an active top-level Build run; the list was not changed.",
+                },
+              ],
+              details: {
+                action: "pause",
+                todos: [...todos.items],
+                nextStep: todos.items.length + 1,
+                error: "not-build-scope",
+              } as TodoDetails,
+            };
+          }
+          const reason = String(params.text ?? "").trim().slice(0, 500);
+          if (reason.length === 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "`pause` needs a bounded reason in `text` (what is blocking the work).",
+                },
+              ],
+              details: {
+                action: "pause",
+                todos: [...todos.items],
+                nextStep: todos.items.length + 1,
+                error: "reason-required",
+              } as TodoDetails,
+            };
+          }
+          let ref: string | undefined;
+          if (params.step !== undefined || params.label !== undefined) {
+            const resolved = resolveTodoRef(
+              todos.items,
+              String(params.step ?? params.label),
+            );
+            if (!resolved.item) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: refError(String(params.step ?? params.label), resolved) }],
+                details: {
+                  action: "pause",
+                  todos: [...todos.items],
+                  nextStep: todos.items.length + 1,
+                  error: "ref-not-found",
+                } as TodoDetails,
+              };
+            }
+            if (
+              isDone(resolved.item) ||
+              itemStatus(resolved.item) === "cancelled"
+            ) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `Todo "${String(params.step ?? params.label)}" is already closed; pause names an open row or no row at all.`,
+                  },
+                ],
+                details: {
+                  action: "pause",
+                  todos: [...todos.items],
+                  nextStep: todos.items.length + 1,
+                  error: "ref-closed",
+                } as TodoDetails,
+              };
+            }
+            ref = todoRef(resolved.item);
+          }
+          buildContinuation.notePause(reason);
+          try {
+            pi.appendEntry("workflow-build-pause", {
+              at: Date.now(),
+              reason,
+              ...(ref === undefined ? {} : { ref }),
+              remaining: buildScopeSnapshot().remainingRows,
+            });
+          } catch (_e) {
+            void _e;
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Direct Build paused: ${reason}${ref ? ` (row ${ref})` : ""}. The list is unchanged (${buildScopeSnapshot().remainingRows} open).`,
+              },
+            ],
+            details: {
+              action: "pause",
+              reason,
+              ...(ref === undefined ? {} : { ref }),
+              todos: [...todos.items],
+              nextStep: todos.items.length + 1,
+            } as TodoDetails,
+          };
+        }
         case "list":
           return {
             content: [
@@ -17127,6 +17488,39 @@ export default function workflowExtension(
         void _e;
       }
     }
+    // Direct Build resume: a real human request to keep the current list going
+    // arms the bounded in-run continuation for the NEXT run. Extension/
+    // steering inputs never arm it, and mode entry alone never does.
+    if (
+      event.source !== "extension" &&
+      event.streamingBehavior === undefined &&
+      workflowMode === "build" &&
+      !inProcessChildContext &&
+      !buildContinuation.isArmed()
+    ) {
+      const intent = detectBuildContinuationIntent(String(event.text ?? ""));
+      if (intent === "resume") {
+        const scope = buildScopeSnapshot();
+        if (
+          scope.owner === "ordinary" &&
+          scope.remainingRows > 0 &&
+          armBuildContinuation(scope.planPath)
+        ) {
+          resumeArmPending = true;
+          try {
+            pi.appendEntry("workflow-build-continuation", {
+              at: Date.now(),
+              trigger: "human-resume",
+              remaining: scope.remainingRows,
+              planPath: scope.planPath,
+              text: String(event.text ?? "").slice(0, 500),
+            });
+          } catch (_e) {
+            void _e;
+          }
+        }
+      }
+    }
     if (typeof event.text === "string" && event.text.startsWith("/btw ")) {
       const note = event.text.slice(5).trim();
       if (note) {
@@ -17993,7 +18387,8 @@ export default function workflowExtension(
         void _e;
       }
     }
-    pendingExecutionKickoff = null;
+    executionKickoffTicket = null;
+    disarmBuildContinuation("aborted");
     // Abort any live `/prompt` operation and remove its progress surface; the
     // composer itself belongs to the host and is not touched on shutdown.
     try {
@@ -20426,7 +20821,7 @@ export default function workflowExtension(
     }
   });
 
-  pi.on("agent_settled", async (_event, settledCtx) => {
+  pi.on("agent_settled", async (event, settledCtx) => {
     // Real progress (or a consumed decision) cancels pending nudges. A parent
     // turn that took no action leaves the fingerprint unchanged and the
     // bounded nudge timer stays armed.
@@ -20437,13 +20832,30 @@ export default function workflowExtension(
     } catch {
       /* continuity is best-effort */
     }
-    // The run is settled and the agent is idle now: release a direct-Build
-    // kickoff that was queued while the chooser was still inside `agent_end`.
-    if (pendingExecutionKickoff && workflowMode === "build") {
+    const aborted = (event as any)?.aborted === true;
+    // Release the ONE approved kickoff that was parked because Pi was busy (the
+    // first approval happens inside the Plan run's `agent_end`). Never release
+    // it after an abort.
+    if (!aborted && executionKickoffTicket && workflowMode === "build") {
       deliverExecutionKickoff(
         (settledCtx ?? currentSessionCtx) as ExtensionContext,
-        pendingExecutionKickoff,
       );
+    }
+    // True settlement is the only place completion may be claimed.
+    if (buildContinuation.isArmed()) {
+      const scope = buildScopeSnapshot();
+      if (aborted) {
+        disarmBuildContinuation("aborted");
+      } else {
+        const completion = buildContinuation.completion(scope, {
+          aborted: false,
+          outcome: "completed",
+        });
+        if (completion.settled) {
+          emitBuildCompletionCard(settledCtx ?? currentSessionCtx);
+        }
+        disarmBuildContinuation();
+      }
     }
     // The run is over (completed, aborted or errored). The /commit flow lives
     // within one run, so both the armed exemption and any unconfirmed flow are
@@ -20540,9 +20952,23 @@ export default function workflowExtension(
       // follow-up matches again. `resolvePlanRevisionTurn` consumes both.
       planRevisionRunStarted = true;
     }
-    // A new user prompt supersedes a queued direct-Build kickoff.
+    // A new user prompt supersedes a queued direct-Build kickoff and ends any
+    // armed continuation scope: the user is driving the next turn.
     if (messageType === "user") {
-      pendingExecutionKickoff = null;
+      executionKickoffTicket = null;
+      if (resumeArmPending) {
+        // This run IS the resume request that armed the scope.
+        resumeArmPending = false;
+      } else {
+        // Any other user prompt supersedes the armed scope.
+        disarmBuildContinuation();
+      }
+    }
+    // The approved kickoff is consumed by the run carrying THIS ticket. A
+    // queued fallback delivered as a follow-up has no new `before_agent_start`,,
+    // so `message_start` covers that path below.
+    if (messageType === "custom") {
+      noteKickoffMessage((event as any).message);
     }
     // A bridge can load after workflow (or after /reload): re-detect before
     // registering so `auto` reflects the real presence at handoff time.
@@ -20729,6 +21155,21 @@ export default function workflowExtension(
         },
       } as any;
     }
+    // ── Authoritative Build mission (armed scope only) ────────────────
+    if (workflowMode === "build" && buildContinuation.isArmed()) {
+      const scope = buildScopeSnapshot();
+      const pendingBtw = takePendingBtwNotes();
+      const notes = pendingBtw.length
+        ? `\n\n[BTW notes from user]\n${pendingBtw.map((n) => `- ${n}`).join("\n")}`
+        : "";
+      return {
+        message: {
+          customType: BUILD_MISSION_CUSTOM_TYPE,
+          content: `${buildMissionBlock(scope)}${notes}`,
+          display: false,
+        },
+      } as any;
+    }
     const pendingBtw = takePendingBtwNotes();
     if (pendingBtw.length) {
       return {
@@ -20741,12 +21182,96 @@ export default function workflowExtension(
     }
   });
 
+  // ── Direct Build: one bounded continuation at the actionable boundary ──
+  //
+  // `agent_end` fires before retries/compaction/queued work; this boundary is
+  // the final actionable one. The draft is RETURNED (never pushed into
+  // `event.entries`): Pi commits returned entries even when it declines the
+  // continuation.
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (!buildContinuation.isArmed()) return undefined;
+    // A live actionable boundary is itself the positive capability evidence
+    // for this run; a declared-unsupported adapter never reaches this point.
+    const scope = buildScopeSnapshot();
+    const hostContext: any = (event as any)?.context ?? {};
+    const contextMessages: any[] = Array.isArray(hostContext.contextMessages)
+      ? hostContext.contextMessages
+      : [];
+    const lastAssistant = [...contextMessages]
+      .reverse()
+      .find((m) => m && m.role === "assistant");
+    const usage = readContextUsage(ctx);
+    const decision = buildContinuation.decide(scope, {
+      outcome: ((event as any)?.outcome ?? "completed") as
+        | "completed"
+        | "aborted"
+        | "error",
+      stopReason:
+        typeof lastAssistant?.stopReason === "string"
+          ? lastAssistant.stopReason
+          : null,
+      hasPendingMessages: Array.isArray(hostContext.pendingMessages)
+        ? hostContext.pendingMessages.length > 0
+        : hasPendingHostMessages(ctx),
+      continueAlreadyRequested: (event as any)?.continue === true,
+      usageTokens: usage.tokens,
+      contextLimitTokens: usage.limit,
+      nowMs: Date.now(),
+      pausedReason: buildContinuation.pausedReason(),
+    });
+    if (decision.action !== "continue") {
+      if (decision.action === "stop") {
+        pauseBuildContinuation(ctx, decision.reason);
+      }
+      return undefined;
+    }
+    const draft = buildContinuationDraft({
+      planPath: scope.planPath,
+      remainingRows: decision.remaining,
+      firstOpenRef: decision.firstOpenRef,
+      recover: decision.reason === "recover",
+      lastReason: buildContinuation.pausedReason(),
+    });
+    return {
+      entries: [
+        ...(((event as any).entries as unknown[]) ?? []),
+        {
+          type: "custom_message",
+          customType: BUILD_CONTINUE_CUSTOM_TYPE,
+          content: draft,
+          display: false,
+        },
+      ],
+      continue: true,
+    } as any;
+  });
+
+  // A queued fallback kickoff can enter an already-running session without a
+  // new `before_agent_start`; bind the arm to that exact live message.
+  pi.on("message_start", async (event) => {
+    const message: any = (event as any)?.message;
+    if (!message || message.role !== "custom") return;
+    noteKickoffMessage(message);
+  });
+
   // Context filter when not in plan
   pi.on("context", async (event) => {
     const isPlan = workflowMode === "plan";
     const isOrchestrator = workflowMode === "orchestrator";
+    const messages = event.messages as any[];
+    const lastContinueIndex = messages.reduce(
+      (last, m, index) =>
+        m?.customType === BUILD_CONTINUE_CUSTOM_TYPE ? index : last,
+      -1,
+    );
     // Drop stale workflow context injections; a fresh one is appended below.
-    const filtered = (event.messages as any[]).filter((m: any) => {
+    const filtered = messages.filter((m: any, index: number) => {
+      if (m.customType === BUILD_MISSION_CUSTOM_TYPE) return false;
+      // Keep only the NEWEST continuation instruction: an older one must not
+      // compete with (or survive compaction past) the live armed scope.
+      if (m.customType === BUILD_CONTINUE_CUSTOM_TYPE) {
+        return index === lastContinueIndex;
+      }
       if (m.customType === "workflow-build-context") return false;
       if (m.customType === "workflow-todo-context") return false;
       if (m.customType === "workflow-plan-context") return isPlan;
@@ -20788,6 +21313,20 @@ export default function workflowExtension(
         });
         turnsSinceLastReminder = 0;
         if (misses) lastRefMisses = undefined; // consumed
+      }
+    }
+    // Armed Direct Build: one authoritative mission per request, replacing any
+    // stale Build context the filter above dropped.
+    if (workflowMode === "build" && buildContinuation.isArmed()) {
+      const scope = buildScopeSnapshot();
+      if (scope.remainingRows > 0) {
+        filtered.push({
+          role: "custom",
+          customType: BUILD_MISSION_CUSTOM_TYPE,
+          content: buildMissionBlock(scope),
+          display: false,
+          timestamp: Date.now(),
+        });
       }
     }
     return { messages: filtered } as any;
@@ -21408,12 +21947,14 @@ export default function workflowExtension(
     }
     // `enterBuildModeFromPlan` clears the handoff; restore the routing record so
     // the receipt is recorded against the decision that authorized it.
-    const kickoffSent = sendExecuteMessages(
-      ctx,
-      routing.planPath,
-      routing.approval?.feedback,
-      "native",
-    );
+    const kickoffSent = queueExecutionKickoff(ctx, {
+      planPath: routing.planPath,
+      planText,
+      ...(routing.approval?.feedback
+        ? { feedback: routing.approval.feedback }
+        : {}),
+      source: kickoffSourceFor(routing),
+    });
     await finishHandoffRoute(ctx, routing, {
       route: "direct-build",
       ...(kickoffSent
@@ -23808,36 +24349,14 @@ export default function workflowExtension(
       } catch (_e) {
         void _e;
       }
-      // Build completion: every non-cancelled TODO row is done. There is no
-      // final gate here — the model runs the plan's `## Verification` as an
-      // ordinary command, and the card reflects only TODO state.
-      if (workflowMode === "build" && todos.items.length > 0) {
-        const remaining = todos.items.filter(
-          (item) => !isDone(item) && itemStatus(item) !== "cancelled",
-        ).length;
-        const doneCount = todos.items.filter((item) => isDone(item)).length;
-        if (remaining === 0 && doneCount > 0) {
-          const signature = todoCompletionSignature(todos.items);
-          if (signature !== todos.completedSignature) {
-            todos.completedSignature = signature;
-            try {
-              (pi as any).sendMessage?.(
-                {
-                  customType: "workflow-complete",
-                  content: `**Build Complete! \u2713**\n\n${todos.items.map((t) => `~~${todoRef(t)}. ${t.text}~~`).join("\n")}`,
-                  display: true,
-                },
-                { triggerTurn: false },
-              );
-            } catch (_e) {
-              void _e;
-            }
-          }
-          todoStale = false;
-          updateStatus(ctx as any);
-          persistState();
-        } else if (todos.completedSignature !== null) {
-          todos.completedSignature = null;
+      // Direct Build completion is emitted at TRUE settlement (`agent_settled`),
+      // never from this retryable low-level `agent_end`.
+      if (workflowMode === "build") {
+        if (todos.items.length > 0 && todos.completedSignature !== null) {
+          const stillOpen = todos.items.some(
+            (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+          );
+          if (stillOpen) todos.completedSignature = null;
         }
         return;
       }

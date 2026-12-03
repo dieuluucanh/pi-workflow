@@ -298,7 +298,11 @@ Fixed in this change:
 - Orchestrator handoffs consume again (`orchestrator-start`, legacy receipts
   still parse).
 - Direct Build and Orchestrator choices report/act at the right boundary; the
-  Direct Build kickoff is released at `agent_settled`.
+  Direct Build kickoff is created once by the route owner, parked while Pi is
+  busy (including the first approval inside the Plan run's `agent_end`) and
+  released exactly once at a non-aborted `agent_settled` — never re-sent after
+  delivery or an abort. Automatic continuation of the remaining rows is a
+  separate bounded mechanism (`agent_before_settle`), not a second kickoff.
 
 Manual cases (must still be run in a real Terminal; NOT RUN here):
 
