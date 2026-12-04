@@ -37,6 +37,10 @@ import {
   type ReviewNote,
 } from "./utils.ts";
 import { HANDOFF_PLAN_ENTRY_TYPE } from "./handoff-view.ts";
+import {
+  BUILD_MISSION_CUSTOM_TYPE,
+  BUILD_SETUP_CUSTOM_TYPE,
+} from "./direct-build-continuation.ts";
 import { REVIEW_MODE_ENTRY_TYPE } from "./review-ui.ts";
 import { PLAN_REVISION_CORRECTIVE_PREAMBLE } from "./plan-revision.ts";
 import workflowExtension from "./index.ts";
@@ -789,7 +793,7 @@ test("loop seam: a revision turn sends exactly one follow-up and no todo-list me
       "no todo-list custom message",
     );
     // The placeholder is NOT synthesized during Plan: execution TODOs become
-    // live only at the Build kickoff (`seedExecutionTodoOnBuild`).
+    // live only when the model publishes the first batch at the Build kickoff.
     assert.deepEqual(
       workflowState(booted).todos ?? [],
       [],
@@ -800,7 +804,7 @@ test("loop seam: a revision turn sends exactly one follow-up and no todo-list me
   }
 });
 
-test("loop seam: the Build kickoff seeds the execution row, Plan never does", async () => {
+test("loop seam: the Build kickoff seeds no row and asks for the initial batch", async () => {
   // `bootLoop`'s default reviewer always revises, so an approve-only script is
   // required to reach the handoff decision that Build can be started from.
   const reviewer = scriptedReviewer([
@@ -849,16 +853,134 @@ test("loop seam: the Build kickoff seeds the execution row, Plan never does", as
         booted.pi.sent.map((entry) => entry.content),
       )}`,
     );
-    const seeded = ((workflowState(booted).todos ?? []) as Array<{
-      source?: string;
-      text?: string;
-    }>).filter((item) => item.source === "synthesized");
-    assert.equal(
-      seeded.length,
-      1,
-      `the Build kickoff seeds exactly one execution row, got ${JSON.stringify(
+    // No title placeholder: the kickoff explicitly asks for one complete batch
+    // and the list stays empty until the model publishes it.
+    const kickoffContent = executeMessages[0]?.content as {
+      content?: unknown;
+    };
+    assert.doesNotMatch(
+      String(kickoffContent?.content ?? ""),
+      /create your TODO list/,
+      "the kickoff no longer tells the model to recreate a seeded list",
+    );
+    assert.deepEqual(
+      workflowState(booted).todos ?? [],
+      [],
+      `the Build kickoff seeds no execution row, got ${JSON.stringify(
         workflowState(booted).todos,
       )}`,
+    );
+  } finally {
+    booted.cleanup();
+  }
+});
+
+test("direct build kickoff: the first batch publishes atomically, then arms", async () => {
+  const reviewer = scriptedReviewer([
+    async (capture) => {
+      await submitReviewRound(capture, { verdict: "approve", findings: [] });
+    },
+  ]);
+  const booted = await bootLoop({ reviewer: reviewer.pass1 });
+  try {
+    await plannerWrotePlan(booted);
+    const handoff = handoffs(booted)[0] as
+      | { content?: { content?: unknown } }
+      | undefined;
+    const decisionId = String(handoff?.content?.content ?? "").match(
+      /\/handoff approve (\S+)/,
+    )?.[1];
+    assert.ok(decisionId, "the handoff names its decision id");
+    await booted.pi.commands.handoff.handler(
+      `approve ${decisionId}`,
+      booted.ctx,
+    );
+    booted.fake.setIdle(true);
+    await booted.pi.commands.handoff.handler(
+      `execute ${decisionId} build`,
+      booted.ctx,
+    );
+
+    const kickoff = booted.pi.sent.find(
+      (entry: any) =>
+        entry.content?.customType === "workflow-plan-execute",
+    ) as any;
+    assert.ok(kickoff, "the approved kickoff is delivered");
+    assert.deepEqual(
+      workflowState(booted).todos ?? [],
+      [],
+      "no row exists before the model publishes the batch",
+    );
+
+    // The live kickoff run is bound to the issued ticket.
+    await booted.pi.emit(
+      "before_agent_start",
+      { messageType: "custom", message: kickoff.content },
+      booted.ctx,
+    );
+    const setupContext = contextMessages(
+      (await booted.pi.emit("context", { messages: [] }, booted.ctx)) as any[],
+    );
+    assert.ok(
+      setupContext.some((m) => m.customType === BUILD_SETUP_CUSTOM_TYPE),
+      "the kickoff run receives the initial-batch instruction",
+    );
+    assert.equal(
+      setupContext.some((m) => m.customType === BUILD_MISSION_CUSTOM_TYPE),
+      false,
+      "continuation is not armed before publication",
+    );
+
+    // Ordinary mutations and premature edits are refused. The old list (none
+    // here) is never treated as this plan's work.
+    const premature = await callTodo(booted, {
+      action: "add",
+      text: "premature row",
+    });
+    assert.equal(premature.isError, true);
+    assert.equal(premature.details.error, "build-setup-required");
+
+    // Invalid batches are refused as a whole and leave the list unchanged.
+    const badRef = await callTodo(booted, {
+      action: "update",
+      todos: [{ ref: "2", text: "wrong position" }],
+    });
+    assert.equal(badRef.isError, true);
+    assert.equal(badRef.details.error, "wrong-ref");
+    const badStatus = await callTodo(booted, {
+      action: "update",
+      todos: [{ text: "already done", status: "completed" }],
+    });
+    assert.equal(badStatus.isError, true);
+    assert.equal(badStatus.details.error, "pre-closed-row");
+    const empty = await callTodo(booted, { action: "update", todos: [] });
+    assert.equal(empty.isError, true);
+    assert.equal(empty.details.error, "empty-batch");
+    assert.deepEqual(workflowState(booted).todos ?? [], []);
+
+    // A valid batch publishes and is the only path that arms continuation.
+    const published = await callTodo(booted, {
+      action: "update",
+      todos: [{ text: "row one" }, { text: "row two" }],
+    });
+    assert.equal(published.isError, undefined);
+    assert.equal(published.details.revision, 1);
+    const rows = (workflowState(booted).todos ?? []) as any[];
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].ref, "1");
+    assert.equal(rows[1].ref, "2");
+
+    const armedContext = contextMessages(
+      (await booted.pi.emit("context", { messages: [] }, booted.ctx)) as any[],
+    );
+    assert.equal(
+      armedContext.some((m) => m.customType === BUILD_SETUP_CUSTOM_TYPE),
+      false,
+      "setup guidance is filtered once published",
+    );
+    assert.ok(
+      armedContext.some((m) => m.customType === BUILD_MISSION_CUSTOM_TYPE),
+      "the existing-list mission replaces setup after publication",
     );
   } finally {
     booted.cleanup();

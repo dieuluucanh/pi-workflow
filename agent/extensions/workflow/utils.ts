@@ -842,16 +842,6 @@ export function shouldRemind(state: RemindState): boolean {
 export const TURNS_SINCE_WRITE = 3;
 export const TURNS_BETWEEN_REMINDERS = 3;
 
-/** Single placeholder step from a plan title when no steps could be parsed. */
-export function synthesizeFromPlanTitle(md: string): TodoItem | null {
-  const src = String(md ?? "");
-  const m = src.match(/^#\s+Plan[:\s]+(.+)$/im) || src.match(/^#\s+(.+)$/m);
-  if (!m) return null;
-  const text = normalizeStepText(m[1]).slice(0, 120);
-  if (!text) return null;
-  return { step: 1, text, completed: false, label: "1", source: "synthesized" };
-}
-
 export function isPlanWritePath(p: string, cwd: string): boolean {
   const norm = p.replace(/\\/g, "/").toLowerCase();
   const cwdNorm = cwd.replace(/\\/g, "/").toLowerCase();

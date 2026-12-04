@@ -51,7 +51,6 @@ import {
   resolveTodoRef,
   applyTodoUpdate,
   ensureTodoLabels,
-  synthesizeFromPlanTitle,
   normalizeStepText,
   todoKey,
   isPlanWritePath,
@@ -94,6 +93,8 @@ import {
   BUILD_CONTINUATION_COMPAT_NOTICE,
   BUILD_CONTINUATION_UNSUPPORTED_NOTICE,
   BUILD_MISSION_CUSTOM_TYPE,
+  BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
+  BUILD_SETUP_CUSTOM_TYPE,
   BUILD_START_CUSTOM_TYPE,
   buildContinuationDraft,
   buildMissionBlock,
@@ -8934,6 +8935,10 @@ export default function workflowExtension(
     opts?: ModeSwitchOptions,
   ): Promise<void> {
     const target = typeof next === "function" ? next(workflowMode) : next;
+    if (target !== "build") {
+      // Leaving Build ends any pending/blocked/issued kickoff authority.
+      clearKickoffAuthority();
+    }
     if (target === "plan") await setPlanMode(ctx, opts);
     else if (target === "orchestrator") await setOrchestratorMode(ctx, opts);
     else if (target === "build") await setBuildMode(ctx, opts);
@@ -10004,8 +10009,8 @@ export default function workflowExtension(
       findingCount?: number;
     },
   ): Promise<"browser" | "native" | "none"> {
-    // A new presentation supersedes any un-sent approved kickoff.
-    executionKickoffTicket = null;
+    // A new presentation supersedes any un-sent or pending approved kickoff.
+    clearKickoffAuthority();
     // Consume the non-convergence line here, not at the call site: this is the
     // ONE presentation per decision, so the note appears exactly once and
     // never outlives the handoff it describes.
@@ -10312,12 +10317,64 @@ export default function workflowExtension(
   type ExecutionKickoffTicket = ExecutionKickoff & {
     ticketId: string;
     createdAt: number;
-    state: "queued" | "sent" | "failed";
+    /**
+     * One lifecycle for the approved kickoff, never persisted:
+     *
+     *   queued → sent → setup-pending → initialized
+     *
+     * `failed` releases the record; `blocked` is never stored here (the
+     * unverified path uses a run-local refusal flag instead of a setup record).
+     */
+    state:
+      | "queued"
+      | "sent"
+      | "setup-pending"
+      | "initialized"
+      | "failed";
+    /** Session identity captured when the kickoff is issued. */
+    issuedSessionRef: string | null;
+    /** Mode generation captured when the kickoff is issued. */
+    issuedGeneration: number | null;
   };
 
   let executionKickoffTicket: ExecutionKickoffTicket | null = null;
   let kickoffTicketSeq = 0;
   let kickoffCompatNoticeShown = false;
+  /** Run-local refusal flag for an approved kickoff that could not be matched. */
+  let buildKickoffBlocked = false;
+
+  const KICKOFF_UNVERIFIED_NOTICE =
+    "Build kickoff could not be verified. Previous TODOs were not changed. " +
+    "Start again from the approved plan, or send a new user request to read it " +
+    "and submit a complete TODO update before editing.";
+  const KICKOFF_INCOMPLETE_NOTICE =
+    "Build setup is incomplete — no initial TODO batch was published, so no " +
+    "continuation was armed. Submit the complete list with " +
+    "`workflow_todo {action:\"update\", todos:[...]}` and continue, or start " +
+    "again from the approved plan.";
+
+  /** The Direct Build startup phase that gates execution affordances. */
+  type BuildSetupPhase = "none" | "pending" | "blocked";
+
+  function buildSetupPhase(): BuildSetupPhase {
+    if (workflowMode !== "build" || inProcessChildContext) return "none";
+    if (buildKickoffBlocked) return "blocked";
+    if (executionKickoffTicket?.state === "setup-pending") return "pending";
+    return "none";
+  }
+
+  /** Request-local instruction for the one initial batch (never persisted). */
+  function buildBuildSetupBlock(planPath: string): string {
+    return [
+      "[BUILD SETUP — initial TODO list required]",
+      `Plan: ${planPath}`,
+      "Before any edit/write, send ONE `workflow_todo {action:\"update\"}` batch with one pending row per approved plan step, in plan order.",
+      "Use plan BODY steps only: no plan title, no reviewer appendix, no Verification commands.",
+      "Text-only rows (omit ref/id) are preferred; positional refs 1..N are accepted.",
+      "If the kickoff excerpt was truncated, read the full approved plan first; do not use the excerpt as the list.",
+      "Do not reuse or advance previous TODOs: they are prior work, not this plan's rows.",
+    ].join("\n");
+  }
 
   function hostSettlementSupported(): boolean {
     return deps.hostSettlement?.settledHooks !== false;
@@ -10332,15 +10389,26 @@ export default function workflowExtension(
       ticketId: `kickoff-${Date.now().toString(36)}-${kickoffTicketSeq}`,
       createdAt: Date.now(),
       state: "queued",
+      issuedSessionRef: null,
+      issuedGeneration: null,
     };
   }
 
-  /** Claim the live ticket. Only the claimer may send; a second claim gets null. */
+  /**
+   * Claim the live ticket. Only the claimer may send; a second claim gets null.
+   * The record itself survives the claim: it is the single authority for the
+   * later setup-pending / initialized phases.
+   */
   function claimExecutionKickoff(): ExecutionKickoffTicket | null {
     const ticket = executionKickoffTicket;
     if (!ticket || ticket.state !== "queued") return null;
-    executionKickoffTicket = null;
     return ticket;
+  }
+
+  /** Drop every transient kickoff/setup authority (never touches TODO rows). */
+  function clearKickoffAuthority(): void {
+    executionKickoffTicket = null;
+    buildKickoffBlocked = false;
   }
 
   /** One plain kickoff: the approved plan is context, not a compiled row list. */
@@ -10349,7 +10417,7 @@ export default function workflowExtension(
       "[APPROVED PLAN]",
       `Plan: ${kickoff.planPath}`,
       "",
-      "Read the approved plan, create your TODO list with `workflow_todo`, then implement it. Do not edit the plan.",
+      "Read the approved plan and implement it. Do not edit the plan.",
       "Run the plan's `## Verification` with ordinary bash before the last row is marked done.",
       "Do not stop for a routine checkpoint or a self-assessed context limit; continue until the work is complete or a genuine blocker remains.",
       ...(kickoff.feedback ? ["", `Feedback: ${kickoff.feedback}`] : []),
@@ -10357,69 +10425,14 @@ export default function workflowExtension(
     ].join("\n");
   }
 
-  /**
-   * Seed one visible execution row when Build starts from an approved plan.
-   *
-   * Execution TODOs are live only in the execution phase: Plan and Review never
-   * synthesize a row. This is the fallback when the approved plan reaches Build
-   * with an empty list, so the Build gate still has a step to show.
-   *
-   * Best-effort and non-throwing: the whole body is wrapped so a plan-file read,
-   * a todos write, `updateStatus` or `persistState` failure can neither prevent
-   * the `workflow-plan-execute` send nor roll back the Build entry.
-   */
-  function seedExecutionTodoOnBuild(
-    ctx: ExtensionContext,
-    kickoff: ExecutionKickoff,
-  ): void {
-    if (workflowMode !== "build") return;
-    try {
-      const cwd = (ctx as any)?.cwd ?? process.cwd();
-      if (
-        todos.planPath &&
-        !samePlanPath(todos.planPath, kickoff.planPath, cwd)
-      ) {
-        // The list belongs to a different plan: it must not become this
-        // plan's execution state.
-        todos.items = [];
-        todos.completedSignature = null;
-      }
-      if (todos.items.length > 0) return;
-      let planText = kickoff.planText;
-      if (!planText) {
-        try {
-          const abs = path.isAbsolute(kickoff.planPath)
-            ? kickoff.planPath
-            : path.join(cwd, kickoff.planPath);
-          if (fs.existsSync(abs)) planText = fs.readFileSync(abs, "utf8");
-        } catch (_e) {
-          void _e;
-        }
-      }
-      const synth = planText ? synthesizeFromPlanTitle(planText) : null;
-      todos.items = ensureTodoLabels([
-        {
-          step: 1,
-          text: synth?.text || "Review and execute the plan",
-          completed: false,
-          label: "1",
-          source: "synthesized",
-        },
-      ]);
-      todos.planPath = kickoff.planPath;
-      updateStatus(ctx);
-      persistState();
-    } catch (_e) {
-      void _e;
-    }
-  }
-
   function deliverExecutionKickoff(ctx: ExtensionContext): boolean {
     const ticket = claimExecutionKickoff();
     if (!ticket) return false;
-    // The execution list is created here, never during Plan/Review. Never let
-    // this seed stand between the approved plan and the kickoff send.
-    seedExecutionTodoOnBuild(ctx, ticket);
+    // No row is synthesized: the approved plan is context, and the model's
+    // first `workflow_todo update` publishes the execution list atomically.
+    ticket.state = "sent";
+    ticket.issuedSessionRef = sessionRefFor();
+    ticket.issuedGeneration = modeSessionGeneration;
     try {
       if (typeof (pi as any).sendMessage !== "function") {
         throw new Error("the host has no sendMessage");
@@ -10431,7 +10444,7 @@ export default function workflowExtension(
           display: true,
           details: {
             ticketId: ticket.ticketId,
-            buildGeneration: modeSessionGeneration,
+            buildGeneration: ticket.issuedGeneration,
           },
         },
         { triggerTurn: true, deliverAs: "followUp" },
@@ -10451,6 +10464,7 @@ export default function workflowExtension(
       return true;
     } catch (error: unknown) {
       ticket.state = "failed";
+      executionKickoffTicket = null;
       const message = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(
         `The Build kickoff could not be delivered (${message}); create the TODO list manually and continue.`,
@@ -10470,13 +10484,20 @@ export default function workflowExtension(
     kickoff: ExecutionKickoff,
   ): boolean {
     if (executionKickoffTicket) {
-      if (executionKickoffTicket.planPath === kickoff.planPath) return true;
-      // A different plan supersedes an un-sent ticket; never send both.
+      const live = executionKickoffTicket.state;
+      if (
+        executionKickoffTicket.planPath === kickoff.planPath &&
+        (live === "queued" || live === "sent" || live === "setup-pending")
+      ) {
+        return true;
+      }
+      // A different plan (or a finished setup) supersedes the old ticket.
       executionKickoffTicket.state = "failed";
       executionKickoffTicket = null;
     }
     const ticket = newExecutionKickoffTicket(kickoff);
     executionKickoffTicket = ticket;
+    buildKickoffBlocked = false;
     const host = ctx as any;
     const hasIdleSignal = typeof host.isIdle === "function";
     const idle = hasIdleSignal ? host.isIdle() === true : true;
@@ -10520,7 +10541,6 @@ export default function workflowExtension(
   // open rows. It is never persisted, never replayed after a restore, and it
   // never mutates the TODO list, the mode, tools or approvals.
   const buildContinuation = createBuildContinuationController();
-  let armedKickoffTicketId: string | null = null;
   let buildArmedPlanPath: string | null = null;
   let buildPauseNoticeShown = false;
   /**
@@ -10577,9 +10597,14 @@ export default function workflowExtension(
 
   function disarmBuildContinuation(reason: BuildStopReason | null = null): void {
     buildContinuation.disarm(reason);
-    armedKickoffTicketId = null;
     buildArmedPlanPath = null;
     buildPauseNoticeShown = false;
+    // A published setup is finished with the run; pending/blocked authority is
+    // cleared by the explicit lifecycle paths, never by a bare disarm.
+    if (executionKickoffTicket?.state === "initialized") {
+      executionKickoffTicket = null;
+    }
+    buildKickoffBlocked = false;
   }
 
   /** Context headroom facts. Unknown usage is treated as inadequate. */
@@ -10691,17 +10716,46 @@ export default function workflowExtension(
     persistState();
   }
 
-  /** Bind the arm to the LIVE kickoff message, not to a persisted lookalike. */
+  /**
+   * Match the LIVE kickoff message to the issued ticket. Receipt only starts
+   * the setup phase; it never arms continuation. A message that cannot be
+   * matched to this factory's issued record fails closed for the run.
+   */
   function noteKickoffMessage(custom: any): void {
     if (!custom || custom.customType !== BUILD_START_CUSTOM_TYPE) return;
+    if (workflowMode !== "build" || inProcessChildContext) return;
     const ticketId = custom?.details?.ticketId;
-    if (typeof ticketId !== "string" || ticketId.length === 0) return;
-    if (armedKickoffTicketId === ticketId) return;
-    armedKickoffTicketId = ticketId;
-    if (workflowMode !== "build") return;
-    armBuildContinuation(
-      currentPlanFile ?? todos.planPath ?? null,
-    );
+    const ticket = executionKickoffTicket;
+    const sameId =
+      typeof ticketId === "string" &&
+      ticketId.length > 0 &&
+      ticket !== null &&
+      ticket.ticketId === ticketId;
+    if (sameId) {
+      // Duplicate hook for the same live run, or a message after publication.
+      if (ticket.state === "setup-pending" || ticket.state === "initialized") {
+        return;
+      }
+      const matches =
+        ticket.state === "sent" &&
+        custom?.details?.buildGeneration === ticket.issuedGeneration &&
+        ticket.issuedGeneration === modeSessionGeneration &&
+        ticket.issuedSessionRef === sessionRefFor();
+      if (matches) {
+        ticket.state = "setup-pending";
+        return;
+      }
+    }
+    // A live kickoff with no matching issued record (superseded, restored,
+    // stripped metadata or a replay) is never authority to continue old rows.
+    if (!buildKickoffBlocked) {
+      buildKickoffBlocked = true;
+      try {
+        currentSessionCtx?.ui?.notify?.(KICKOFF_UNVERIFIED_NOTICE, "warning");
+      } catch (_e) {
+        void _e;
+      }
+    }
   }
 
 
@@ -11549,10 +11603,11 @@ export default function workflowExtension(
     name: "workflow_todo",
     label: "Workflow Todo",
     description:
-      "Manage the plan todo list. Steps are numbered GLOBALLY 1..N — use these numbers as refs. Actions: list, update (send the COMPLETE list; items you omit are removed), done/pending/cancel (set one item's status by ref), add (new ad-hoc item), toggle, sync (re-read the plan file), clear, pause (Build only: record a genuine blocker without changing the list).",
+      "Manage the plan todo list. Steps are numbered GLOBALLY 1..N — use these numbers as refs. Actions: list, update (send the COMPLETE list; items you omit are removed), done/pending/cancel (set one item's status by ref), add (new ad-hoc item), toggle, clear, pause (Build only: record a genuine blocker without changing the list).",
     promptGuidelines: [
       "workflow_todo: update existing tasks with their returned `id` (or current `ref`); never rewrite the whole plan with shortened text-only entries — that creates duplicate tasks.",
-      "workflow_todo: send the COMPLETE todo list to `update`; a step you omit is removed and stays removed (explicit `sync` may restore it).",
+      "workflow_todo: send the COMPLETE todo list to `update`; a step you omit is removed and stays removed.",
+      "workflow_todo: at the start of an approved Direct Build, publish ONE complete batch with one pending row per plan step before editing; the extension does not parse the plan for you.",
       "workflow_todo: mark a step `completed` IMMEDIATELY after finishing it (never batch completions at the end).",
       "workflow_todo: keep exactly one step `in_progress`; set it before starting a step and clear it when that step is done.",
       "workflow_todo: never mark a step `completed` unless the work is fully done (Claude Code rule: never based on intent).",
@@ -11658,8 +11713,9 @@ export default function workflowExtension(
               type: "text",
               text:
                 "Plan mode is read-only for `workflow_todo`: only `list` is accepted. " +
-                "Plan/Review edits the plan and never executes it. The Build kickoff creates " +
-                "the execution list from the approved plan; `plan_revision_done` is the revision settlement path.\n\n" +
+                "Plan/Review edits the plan and never executes it. The Build kickoff asks the " +
+                "model for one initial batch that creates the execution list from the approved plan; " +
+                "`plan_revision_done` is the revision settlement path.\n\n" +
                 renderList(todos.items),
             },
           ],
@@ -11671,6 +11727,165 @@ export default function workflowExtension(
           } as TodoDetails,
         };
       }
+      // ── Direct Build startup gate ──────────────────────────────────
+      // Until the approved kickoff publishes one complete batch, the list
+      // belongs to previous work: no mutation may treat it as this plan.
+      const setupPhase = buildSetupPhase();
+      if (
+        setupPhase === "blocked" &&
+        params.action !== "list" &&
+        params.action !== "pause"
+      ) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: KICKOFF_UNVERIFIED_NOTICE }],
+          details: {
+            action: params.action,
+            todos: [...todos.items],
+            nextStep: todos.items.length + 1,
+            revision: todos.revision,
+            error: "build-kickoff-unverified",
+          } as TodoDetails,
+        };
+      }
+      if (
+        setupPhase === "pending" &&
+        params.action !== "list" &&
+        params.action !== "pause" &&
+        params.action !== "update"
+      ) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text:
+                "Build setup is pending: submit the complete initial TODO list first " +
+                'with `workflow_todo {action:"update", todos:[...]}`. Previous rows are prior work, not this plan.',
+            },
+          ],
+          details: {
+            action: params.action,
+            todos: [...todos.items],
+            nextStep: todos.items.length + 1,
+            revision: todos.revision,
+            error: "build-setup-required",
+          } as TodoDetails,
+        };
+      }
+      const initialBatchRefusal = (text: string, error: string): any => ({
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text:
+              `${text}\n\nThe list was not changed. Send one complete batch, for example:\n` +
+              'workflow_todo {action:"update", todos:[{text:"Add the route"},{text:"Cover the error path"}]}',
+          },
+        ],
+        details: {
+          action: "update",
+          todos: [...todos.items],
+          nextStep: todos.items.length + 1,
+          revision: todos.revision,
+          error,
+        } as TodoDetails,
+      });
+      /** Publish the one initial batch atomically; never merges old rows. */
+      const publishInitialBatch = (): any => {
+        const ticket = executionKickoffTicket;
+        if (!ticket || ticket.state !== "setup-pending") return null;
+        if (
+          typeof params.expectedRevision === "number" &&
+          params.expectedRevision !== todos.revision
+        ) {
+          return initialBatchRefusal(
+            `The list changed (revision ${todos.revision}, expected ${params.expectedRevision}); re-read it and retry.`,
+            "stale-revision",
+          );
+        }
+        const raw = Array.isArray(params.todos) ? params.todos : [];
+        if (raw.length === 0) {
+          return initialBatchRefusal(
+            "The initial TODO batch is empty.",
+            "empty-batch",
+          );
+        }
+        const entries: TodoUpdateEntry[] = [];
+        const seen = new Set<string>();
+        for (let index = 0; index < raw.length; index += 1) {
+          const entry: any = raw[index] ?? {};
+          if (entry.id !== undefined && String(entry.id).trim() !== "") {
+            return initialBatchRefusal(
+              "The initial batch must not carry ids from a previous list.",
+              "unexpected-id",
+            );
+          }
+          const ref =
+            entry.ref === undefined ? "" : String(entry.ref).trim();
+          if (ref !== "" && ref !== String(index + 1)) {
+            return initialBatchRefusal(
+              `Entry ${index + 1} carries ref "${ref}", but the initial batch is positional 1..N. Omit refs, or use "${index + 1}".`,
+              "wrong-ref",
+            );
+          }
+          const status =
+            entry.status === undefined ? "pending" : String(entry.status);
+          if (status !== "pending") {
+            return initialBatchRefusal(
+              "Initial rows must be pending (omit status).",
+              "pre-closed-row",
+            );
+          }
+          const text = normalizeStepText(String(entry.text ?? ""));
+          if (!text) {
+            return initialBatchRefusal(
+              `Entry ${index + 1} has no usable text.`,
+              "blank-row",
+            );
+          }
+          const key = todoKey({ text });
+          if (seen.has(key)) {
+            return initialBatchRefusal(
+              `Duplicate initial row: "${text}".`,
+              "duplicate-row",
+            );
+          }
+          seen.add(key);
+          entries.push({ text });
+        }
+        const preview = applyTodoUpdate([], entries);
+        if (preview.items.length !== entries.length) {
+          return initialBatchRefusal(
+            "The initial batch could not be normalized into distinct rows.",
+            "invalid-batch",
+          );
+        }
+        // Atomic publication through the store: dedupe/labels/revision stay in
+        // `TodoStore`, never a raw `todos.items =` assignment.
+        todos.replace(preview.items);
+        todos.planPath = ticket.planPath;
+        todos.completedSignature = null;
+        onTodoWrite();
+        ticket.state = "initialized";
+        if (currentSessionCtx) updateStatus(currentSessionCtx);
+        persistState();
+        armBuildContinuation(ticket.planPath);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Initialized ${todos.items.length} execution row(s). Revision ${todos.revision}.\n${renderList(todos.items)}`,
+            },
+          ],
+          details: {
+            action: "update",
+            todos: [...todos.items],
+            nextStep: todos.items.length + 1,
+            revision: todos.revision,
+          } as TodoDetails,
+        };
+      };
       switch (params.action) {
         case "pause": {
           // A genuine blocker the model reports, without manufacturing a list
@@ -11795,6 +12010,8 @@ export default function workflowExtension(
             } as TodoDetails,
           };
         case "update": {
+          const initial = publishInitialBatch();
+          if (initial !== null) return initial;
           const incoming: TodoUpdateEntry[] = (params.todos ?? []).map((t) => ({
             id: t.id,
             ref: t.ref,
@@ -12232,6 +12449,16 @@ export default function workflowExtension(
         if (activeTodoPanel((ctx as any)?.cwd ?? process.cwd()).isChild) {
           ctx.ui.notify(
             "Cannot clear child todos. Run /orchestrator view parent, then /todos clear.",
+            "warning",
+          );
+          return;
+        }
+        const setup = buildSetupPhase();
+        if (setup !== "none") {
+          ctx.ui.notify(
+            setup === "pending"
+              ? "Build setup is pending — publish the initial TODO batch before clearing the list."
+              : KICKOFF_UNVERIFIED_NOTICE,
             "warning",
           );
           return;
@@ -17621,6 +17848,8 @@ export default function workflowExtension(
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
     modeSessionGeneration += 1;
+    // A reload never replays an approval: the issued/setup record is memory-only.
+    clearKickoffAuthority();
     // Managed worker identity first: every later handler (prompt context, the
     // readiness gate, handoff suppression) reads it.
     resetOrchestratorComposition();
@@ -18387,7 +18616,7 @@ export default function workflowExtension(
         void _e;
       }
     }
-    executionKickoffTicket = null;
+    clearKickoffAuthority();
     disarmBuildContinuation("aborted");
     // Abort any live `/prompt` operation and remove its progress surface; the
     // composer itself belongs to the host and is not touched on shutdown.
@@ -18500,6 +18729,7 @@ export default function workflowExtension(
       void _e;
     }
     // reconstruct after rewind
+    clearKickoffAuthority();
     todos.items = [];
     todos.planPath = undefined;
     btwNotes = [];
@@ -20406,20 +20636,25 @@ export default function workflowExtension(
         return readBlock as any;
       }
     }
-    // In build mode, ensure todos exist before first real edit
+    // In build mode, no edit/write before a real execution list exists. During
+    // approved-kickoff setup the previous rows do NOT satisfy this gate.
+    const setupPhase = buildSetupPhase();
     if (
       (event.toolName === "edit" || event.toolName === "write") &&
       workflowMode === "build" &&
-      todos.items.length === 0
+      (setupPhase !== "none" || todos.items.length === 0)
     ) {
       const p =
         (event.input as any).path || (event.input as any).file_path || "";
       if (!isPlanWritePath(p, cwd)) {
-        // not blocking, but warn and create placeholder todo
-        // block until todo list is created
         return {
           block: true,
-          reason: `Build mode: create todos first. Use workflow_todo {action:"add", text:"..."} or ensure plan file exists. Then retry the edit.`,
+          reason:
+            setupPhase === "pending"
+              ? "Build setup is pending: publish the initial TODO batch with workflow_todo {action:\"update\", todos:[...]} (one row per approved plan step) before editing."
+              : setupPhase === "blocked"
+                ? KICKOFF_UNVERIFIED_NOTICE
+                : "Build mode: create todos first. Use workflow_todo {action:\"update\", todos:[...]} with the complete list. Then retry the edit.",
         } as any;
       }
     }
@@ -21017,8 +21252,20 @@ export default function workflowExtension(
     const aborted = (event as any)?.aborted === true;
     // Release the ONE approved kickoff that was parked because Pi was busy (the
     // first approval happens inside the Plan run's `agent_end`). Never release
-    // it after an abort.
-    if (!aborted && executionKickoffTicket && workflowMode === "build") {
+    // it after an abort, and never re-send an issued ticket.
+    if (aborted) {
+      // An aborted run never keeps (or later releases) kickoff authority.
+      if (
+        executionKickoffTicket?.state === "queued" ||
+        executionKickoffTicket?.state === "setup-pending"
+      ) {
+        executionKickoffTicket.state = "failed";
+      }
+      clearKickoffAuthority();
+    } else if (
+      executionKickoffTicket?.state === "queued" &&
+      workflowMode === "build"
+    ) {
       deliverExecutionKickoff(
         (settledCtx ?? currentSessionCtx) as ExtensionContext,
       );
@@ -21038,6 +21285,26 @@ export default function workflowExtension(
         }
         disarmBuildContinuation();
       }
+    }
+    // A kickoff that ended without publishing its initial batch keeps the
+    // previous rows untouched and never arms continuation. Tell the human
+    // once, then release the transient record.
+    if (!aborted && executionKickoffTicket?.state === "setup-pending") {
+      try {
+        (settledCtx ?? currentSessionCtx)?.ui?.notify?.(
+          KICKOFF_INCOMPLETE_NOTICE,
+          "warning",
+        );
+      } catch (_e) {
+        void _e;
+      }
+      clearKickoffAuthority();
+    }
+    if (executionKickoffTicket?.state === "initialized") {
+      clearKickoffAuthority();
+    } else if (buildKickoffBlocked) {
+      // The blocked notice is emitted at the kickoff hook; this run is over.
+      buildKickoffBlocked = false;
     }
     // The run is over (completed, aborted or errored). The /commit flow lives
     // within one run, so both the armed exemption and any unconfirmed flow are
@@ -21137,7 +21404,9 @@ export default function workflowExtension(
     // A new user prompt supersedes a queued direct-Build kickoff and ends any
     // armed continuation scope: the user is driving the next turn.
     if (messageType === "user") {
-      executionKickoffTicket = null;
+      // A user prompt supersedes the kickoff/setup scope; a blocked run only
+      // exits through this explicit new request.
+      clearKickoffAuthority();
       if (resumeArmPending) {
         // This run IS the resume request that armed the scope.
         resumeArmPending = false;
@@ -21446,13 +21715,15 @@ export default function workflowExtension(
         m?.customType === BUILD_CONTINUE_CUSTOM_TYPE ? index : last,
       -1,
     );
+    const setupPhase = buildSetupPhase();
     // Drop stale workflow context injections; a fresh one is appended below.
     const filtered = messages.filter((m: any, index: number) => {
       if (m.customType === BUILD_MISSION_CUSTOM_TYPE) return false;
-      // Keep only the NEWEST continuation instruction: an older one must not
-      // compete with (or survive compaction past) the live armed scope.
+      if (m.customType === BUILD_SETUP_CUSTOM_TYPE) return false;
+      if (m.customType === BUILD_SETUP_BLOCKED_CUSTOM_TYPE) return false;
+      // A continuation draft is live authority only while the scope is armed.
       if (m.customType === BUILD_CONTINUE_CUSTOM_TYPE) {
-        return index === lastContinueIndex;
+        return buildContinuation.isArmed() && index === lastContinueIndex;
       }
       if (m.customType === "workflow-build-context") return false;
       if (m.customType === "workflow-todo-context") return false;
@@ -21469,11 +21740,26 @@ export default function workflowExtension(
         );
       return true;
     });
+    // A legacy kickoff message may still carry the removed create-list
+    // sentence; strip it from provider input without rewriting the transcript.
+    const normalized = filtered.map((m: any) => {
+      if (m?.customType !== BUILD_START_CUSTOM_TYPE) return m;
+      if (typeof m.content !== "string") return m;
+      const content = m.content.replace(
+        "Read the approved plan, create your TODO list with `workflow_todo`, then implement it. Do not edit the plan.",
+        "Read the approved plan and implement it. Do not edit the plan.",
+      );
+      return content === m.content ? m : { ...m, content };
+    });
     // Throttled passive reminder (Claude Code cadence) whenever an execution
     // list exists — execution modes only; Plan/Review never re-adds one.
     // Unresolved refs from the previous turn bypass the throttle once so the
     // model can learn the right numbers.
-    if (todoExecutionLive(workflowMode) && todos.items.length > 0) {
+    if (
+      setupPhase === "none" &&
+      todoExecutionLive(workflowMode) &&
+      todos.items.length > 0
+    ) {
       const remaining = todos.items.filter(
         (t) => !isDone(t) && itemStatus(t) !== "cancelled",
       );
@@ -21484,7 +21770,7 @@ export default function workflowExtension(
       });
       const misses = lastRefMisses?.refs?.length ? lastRefMisses : undefined;
       if ((remind || misses) && remaining.length > 0) {
-        filtered.push({
+        normalized.push({
           role: "custom",
           customType: "workflow-todo-context",
           content: buildTodoContextBlock(todos.items, {
@@ -21497,12 +21783,35 @@ export default function workflowExtension(
         if (misses) lastRefMisses = undefined; // consumed
       }
     }
+    // Startup guidance is request-local: one initial batch before any row work.
+    if (setupPhase === "pending" && executionKickoffTicket) {
+      normalized.push({
+        role: "custom",
+        customType: BUILD_SETUP_CUSTOM_TYPE,
+        content: buildBuildSetupBlock(executionKickoffTicket.planPath),
+        display: false,
+        timestamp: Date.now(),
+      });
+    }
+    if (setupPhase === "blocked") {
+      normalized.push({
+        role: "custom",
+        customType: BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
+        content: KICKOFF_UNVERIFIED_NOTICE,
+        display: false,
+        timestamp: Date.now(),
+      });
+    }
     // Armed Direct Build: one authoritative mission per request, replacing any
     // stale Build context the filter above dropped.
-    if (workflowMode === "build" && buildContinuation.isArmed()) {
+    if (
+      setupPhase === "none" &&
+      workflowMode === "build" &&
+      buildContinuation.isArmed()
+    ) {
       const scope = buildScopeSnapshot();
       if (scope.remainingRows > 0) {
-        filtered.push({
+        normalized.push({
           role: "custom",
           customType: BUILD_MISSION_CUSTOM_TYPE,
           content: buildMissionBlock(scope),
@@ -21511,7 +21820,7 @@ export default function workflowExtension(
         });
       }
     }
-    return { messages: filtered } as any;
+    return { messages: normalized } as any;
   });
 
   // Track progress (all modes, whenever todos exist)
@@ -21526,6 +21835,14 @@ export default function workflowExtension(
     // commit. Keep the reminder counters advancing so the next live turn
     // starts from a correct cadence.
     if (!todoExecutionLive(workflowMode)) {
+      turnsSinceLastTodoWrite += 1;
+      turnsSinceLastReminder += 1;
+      updateStatus(ctx as any);
+      return;
+    }
+    // During approved-kickoff setup (or a blocked run) the visible list is
+    // previous work: `[DONE:n]` prose must not advance it.
+    if (buildSetupPhase() !== "none") {
       turnsSinceLastTodoWrite += 1;
       turnsSinceLastReminder += 1;
       updateStatus(ctx as any);
@@ -24067,6 +24384,7 @@ export default function workflowExtension(
     // Execution affordances are live only while execution is: Plan mode never
     // sees a footer, so a plan edit cannot be mistaken for a work item.
     if (!todoExecutionLive(workflowMode)) return;
+    if (buildSetupPhase() !== "none") return;
     if (
       !event.isError &&
       (event.toolName === "edit" ||
@@ -24468,6 +24786,7 @@ export default function workflowExtension(
           (t) => !isDone(t) && itemStatus(t) !== "cancelled",
         ).length;
         if (
+          buildSetupPhase() === "none" &&
           todoExecutionLive(workflowMode) &&
           todos.items.length > 0 &&
           remainingCount > 0 &&

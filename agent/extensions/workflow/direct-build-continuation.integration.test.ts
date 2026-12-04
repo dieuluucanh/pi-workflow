@@ -356,7 +356,7 @@ test("Direct Build: the armed mission replaces stale Build context", async () =>
   }
 });
 
-test("Direct Build: only the live approved ticket arms execution", async () => {
+test("Direct Build: an unmatched kickoff is blocked, not armed", async () => {
   const booted = await boot();
   try {
     await booted.pi.commands.build!.handler("", booted.ctx);
@@ -377,7 +377,8 @@ test("Direct Build: only the live approved ticket arms execution", async () => {
       "a message without the live ticket never arms",
     );
 
-    // The real ticket: the run that carries it arms exactly one scope.
+    // A fabricated ticket id that this factory never issued is rejected: the
+    // previous rows must not become the new kickoff's execution scope.
     await booted.pi.emit(
       "before_agent_start",
       {
@@ -391,26 +392,23 @@ test("Direct Build: only the live approved ticket arms execution", async () => {
       booted.ctx,
     );
     const first = await runBoundary(booted.pi, booted.ctx, stopTurn());
-    assert.equal(first.continue, true, "the live ticket arms the scope");
-    // The same ticket cannot arm twice or inject a second draft.
-    await booted.pi.emit(
-      "message_start",
-      {
-        message: {
-          role: "custom",
-          customType: "workflow-plan-execute",
-          details: { ticketId: "kickoff-test-1", buildGeneration: 1 },
-        },
-      },
+    assert.equal(first.continue, false, "an unissued ticket never arms");
+
+    // The run is blocked: prior rows cannot be mutated or treated as a list.
+    const refused = (await booted.pi.tools.workflow_todo!.execute(
+      "blocked-add",
+      { action: "add", text: "should not land" },
+      undefined,
+      undefined,
       booted.ctx,
-    );
-    const second = await runBoundary(booted.pi, booted.ctx, stopTurn());
-    assert.equal(
-      second.entries.filter(
-        (entry: any) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
-      ).length,
-      1,
-      "one draft per boundary",
+    )) as any;
+    assert.equal(refused.isError, true);
+    assert.equal(refused.details?.error, "build-kickoff-unverified");
+    assert.ok(
+      booted.notifies.some((note) =>
+        note.message.includes("Build kickoff could not be verified"),
+      ),
+      "the blocked state is visible once",
     );
   } finally {
     await booted.cleanup();

@@ -2,6 +2,30 @@
 
 All notable changes to this package are documented in this file.
 
+## [Unreleased] — Direct Build initializes before continuing
+
+### Fixed
+
+- An approved Direct Build no longer seeds a synthesized title row. The kickoff
+  run stays in a setup phase until the model publishes ONE atomic
+  `workflow_todo {action:"update"}` batch (one pending row per plan step).
+  Text-only rows and positional refs `1..N` are accepted; ids, pre-closed rows,
+  misnumbered refs, duplicates and blank rows refuse the whole batch without
+  touching the list, and publication goes through `TodoStore.replace` so the
+  revision advances and refs renumber `1..N`.
+- Continuation is armed only after that batch is stored. The request-local
+  existing-list mission and TODO reminders are withheld while setup is pending;
+  the kickoff run receives a setup instruction instead of the contradictory
+  "create the list" plus "do not recreate it" pair.
+- Previous rows are prior work during setup and a blocked kickoff: they cannot
+  satisfy the Build edit/write gate, be advanced by `[DONE:n]`, or be mutated
+  through `workflow_todo`. An unmatched or superseded kickoff fails closed with
+  one notice and recovers only through a new user request or a fresh approved
+  start; reload does not replay it.
+- The stale `sync` action claim is removed from the tool surface and docs; the
+  Direct Build panel still starts at the next open row, with bare `/todos`
+  listing every row (lowercase command name is matched exactly).
+
 ## [0.19.0] — Orchestrator child commit policy
 
 ### Fixed

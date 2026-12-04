@@ -3,7 +3,7 @@
 > **Current (2026-11-24).** A plan is a normal markdown document. There is no
 > schema, no compiler, no lint, no freeze gate and no executable-check block.
 > In execution, the model supplies rows to `orchestrator_start` for Orchestrator
-> or creates them with `workflow_todo` in direct Build, and runs
+> or publishes one initial `workflow_todo` batch in direct Build, and runs
 > `## Verification` commands as ordinary bash. Plan/Review only reads the
 > execution TODO list; it cannot mutate it.
 
@@ -60,7 +60,11 @@ model may also add `## Decisions`, `## Risks` or any other section it finds
 useful; nothing parses or validates them.
 
 Direct Build keeps that contract: rows are created by the model with
-`workflow_todo`, and an authorized Build run continues through the remaining
+`workflow_todo`. The approved kickoff asks for **one atomic initial batch** (one
+pending row per plan step); no title row is synthesized and the extension never
+parses the plan. Until that batch is published, previous rows are prior work:
+they cannot satisfy the Build edit gate or be advanced. An authorized Build run
+continues through the remaining
 rows after a routine stop. Verification commands are still ordinary tool calls
 — the continuation never claims a command ran, and Build completion reflects
 only the TODO list. `workflow_todo {action:"pause"}` records a genuine blocker

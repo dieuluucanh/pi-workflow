@@ -31,6 +31,16 @@ export const BUILD_START_CUSTOM_TYPE = "workflow-plan-execute";
 export const BUILD_MISSION_CUSTOM_TYPE = "workflow-build-mission";
 
 /**
+ * Request-local guidance for the one initial TODO batch. Filtered out of every
+ * request once the batch is published, so the kickoff run cannot later see
+ * "create the list" next to "use the existing list".
+ */
+export const BUILD_SETUP_CUSTOM_TYPE = "workflow-build-setup";
+
+/** Request-local notice for an approved kickoff that could not be verified. */
+export const BUILD_SETUP_BLOCKED_CUSTOM_TYPE = "workflow-build-setup-blocked";
+
+/**
  * Bounded limits. These only ever *stop* autonomous work; a human prompt is
  * always still accepted. A single already-running tool is never interrupted.
  */

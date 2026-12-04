@@ -15,7 +15,6 @@ import {
   parseDoneRefs,
   resolveTodoRef,
   markCompletedRefs,
-  synthesizeFromPlanTitle,
   itemStatus,
   setTodoStatus,
   mergeStatusByRank,
@@ -350,13 +349,6 @@ test("shouldRemind throttles like Claude Code", () => {
 test("parseDoneRefs accepts group-qualified refs", () => {
   assert.deepEqual(parseDoneRefs("[DONE:Phase 2/1]"), ["Phase 2/1"]);
   assert.deepEqual(parseDoneRefs("[DONE:1,2]"), ["1", "2"]);
-});
-
-test("synthesizeFromPlanTitle", () => {
-  const synth = synthesizeFromPlanTitle("# Plan: Some title\n\nbody");
-  assert.equal(synth?.text, "Some title");
-  assert.equal(synth?.source, "synthesized");
-  assert.equal(synthesizeFromPlanTitle("no title here"), null);
 });
 
 // ── Regression: plan → build ref duplication (2026-09-15 office session) ──
