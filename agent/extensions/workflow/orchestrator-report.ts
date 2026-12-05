@@ -327,6 +327,24 @@ export interface RowAcceptanceEvaluation {
   externalBlocker: boolean;
   /** In-scope unfinished work: retry with an amended instruction. */
   inScopeBlocker: boolean;
+  /**
+   * Bounded, non-blocking observations the parent may acknowledge
+   * (`todo:<step>` / `command:<n>`). They never satisfy a machine check and
+   * never hide required work; they only stop optional diagnostics from
+   * forcing `not_evaluated`.
+   */
+  diagnostics: string[];
+}
+
+/**
+ * One PRIOR warm attempt's external-policy facts. A canonical child TODO that
+ * survives a warm reenter is not fresh in-scope work when the same item was
+ * cancelled under this recorded refusal.
+ */
+export interface PriorPolicyFact {
+  attemptId: string;
+  refusals: readonly string[];
+  cancelled: ReadonlyArray<{ step: number; text: string }>;
 }
 
 export interface EvaluateRowAcceptanceInput {
@@ -335,6 +353,14 @@ export interface EvaluateRowAcceptanceInput {
   checklist?: readonly ChildChecklistItem[];
   evidence?: ChildReportEvidence;
   policyRefusals?: readonly string[];
+  priorPolicyFacts?: readonly PriorPolicyFact[];
+  /**
+   * Diagnostic ids the parent acknowledged with a rationale on this exact
+   * report (`todo:<step>` for an optional cancelled child step, `command:<n>`
+   * for a known incidental command). Unknown/required ids stay blocking; this
+   * never satisfies a machine check.
+   */
+  reviewedDiagnostics?: readonly string[];
 }
 
 function commandPassed(command: ObservedCommand): boolean {
@@ -409,6 +435,11 @@ export function evaluateRowAcceptance(
   const evidence = input.evidence;
   const commands = Array.isArray(evidence?.commands) ? evidence.commands : [];
   const mutations = Array.isArray(evidence?.mutations) ? evidence.mutations : [];
+  const reviewedDiagnostics = new Set(
+    (Array.isArray(input.reviewedDiagnostics) ? input.reviewedDiagnostics : []).map(
+      (entry) => String(entry ?? "").trim(),
+    ),
+  );
   const changedPaths = Array.isArray(evidence?.changedPaths)
     ? evidence.changedPaths
     : [];
@@ -418,6 +449,7 @@ export function evaluateRowAcceptance(
   let commandsUnknown = 0;
   let residualFailed = 0;
   let residualUnknown = 0;
+  const diagnostics: string[] = [];
   const scopedChecks = commandFailureScopes(checklist);
   if (scopedChecks) {
     // Criterion-aware: only the latest invocation of a DECLARED command check
@@ -445,13 +477,24 @@ export function evaluateRowAcceptance(
       else if (command.status !== "not_run") residualUnknown += 1;
     }
   } else {
-    for (const command of commands) {
-      if (commandPassed(command)) commandsPassed += 1;
-      else if (command.status === "exit" && command.exitCode !== 0) commandsFailed += 1;
+    commands.forEach((command, index) => {
+      if (commandPassed(command)) {
+        commandsPassed += 1;
+        return;
+      }
+      if (command.status === "exit" && command.exitCode !== 0) {
+        const id = `command:${index + 1}`;
+        if (reviewedDiagnostics.has(id)) {
+          diagnostics.push(`${id} acknowledged as an incidental non-required command`);
+          return;
+        }
+        commandsFailed += 1;
+        return;
+      }
       // A `not_run` call is a skipped check, classified below by the reason it
       // carries: a policy refusal is external, anything else is in scope.
-      else if (command.status !== "not_run") commandsUnknown += 1;
-    }
+      if (command.status !== "not_run") commandsUnknown += 1;
+    });
   }
   const policySkipped = skipped.filter((entry) => entry.policy).length;
   const nonPolicySkipped = skipped.length - policySkipped;
@@ -535,10 +578,41 @@ export function evaluateRowAcceptance(
     add(`${plural(todos.open, "child step is", "child steps are")} still open`, true);
   }
   if (todos.cancelled > 0 && !externalBlocker) {
-    add(
-      `${plural(todos.cancelled, "child step was", "child steps were")} cancelled without an external policy reason`,
-      true,
-    );
+    const cancelledItems = Array.isArray(todos.cancelledItems)
+      ? todos.cancelledItems
+      : [];
+    const allKnown = cancelledItems.length === todos.cancelled;
+    const priorFacts: readonly PriorPolicyFact[] = Array.isArray(
+      input.priorPolicyFacts,
+    )
+      ? input.priorPolicyFacts
+      : [];
+    const coveredByPriorPolicy = (item: { step: number; text: string }): boolean =>
+      priorFacts.some(
+        (fact) =>
+          fact.refusals.length > 0 &&
+          fact.cancelled.some(
+            (cancelled) =>
+              cancelled.step === item.step && cancelled.text === item.text,
+          ),
+      );
+    const allReviewed =
+      allKnown &&
+      cancelledItems.every(
+        (item) =>
+          reviewedDiagnostics.has(`todo:${item.step}`) ||
+          coveredByPriorPolicy(item),
+      );
+    if (!allReviewed) {
+      add(
+        `${plural(todos.cancelled, "child step was", "child steps were")} cancelled without an external policy reason`,
+        true,
+      );
+    } else {
+      diagnostics.push(
+        `${plural(todos.cancelled, "cancelled child step was", "cancelled child steps were")} acknowledged as optional or external-policy work`,
+      );
+    }
   }
   const baselineKind = evidence?.baseline?.kind;
   if (!evidence || baselineKind === undefined) {
@@ -581,13 +655,12 @@ export function evaluateRowAcceptance(
     // Visible, not blocking: these did not match any declared check, so the
     // parent reviews them against the row text. They are never promoted into a
     // pass or silently removed from the report.
-    add(
+    diagnostics.push(
       `${plural(
         residualFailed + residualUnknown,
         "incidental command did not exit 0",
         "incidental commands did not exit 0",
       )} (not a declared check; shown for review)`,
-      false,
     );
   }
   if (nonPolicySkipped > 0) {
@@ -634,6 +707,7 @@ export function evaluateRowAcceptance(
     skippedOmitted: skippedRetention?.omitted ?? 0,
     externalBlocker,
     inScopeBlocker,
+    diagnostics,
   };
 }
 
@@ -1047,6 +1121,26 @@ export function boundReportForDelivery(
 }
 
 /** Build the report that is stored in the run record and wakes the parent. */
+/**
+ * Bounded ids the parent may acknowledge as optional: cancelled child steps
+ * and failed commands that are not declared checks. Never a machine check.
+ */
+function reviewableDiagnostics(
+  todos: ChildTodoSummary,
+  evidence: ChildReportEvidence | undefined,
+  checklist: readonly ChildChecklistItem[],
+): string[] {
+  const ids: string[] = [...todos.cancelledItems].map((item) => `todo:${item.step}`);
+  const commands = Array.isArray(evidence?.commands) ? evidence.commands : [];
+  const declared = checklist.some((item) => item.check?.kind === "command");
+  commands.forEach((command, index) => {
+    if (command.status === "exit" && command.exitCode !== 0) {
+      if (!declared) ids.push(`command:${index + 1}`);
+    }
+  });
+  return [...new Set(ids)].slice(0, 8);
+}
+
 export function buildChildReport(input: ChildReportInput): string {
   const todos = summarizeChildTodos(input.todos);
   const refusals = normalizePolicyRefusals(input.policyRefusals);
@@ -1072,6 +1166,18 @@ export function buildChildReport(input: ChildReportInput): string {
     `Open: ${formatItems(todos.openItems)}`,
     evidenceCountsLine(input.evidence),
     coverageLine(input.evidence),
+    ...(reviewableDiagnostics(todos, input.evidence, checklist).length > 0
+      ? [
+          `Diagnostics (optional; review with orchestrator_accept \`reviews: [{diagnosticId, rationale}]\` if not required): ${reviewableDiagnostics(
+            todos,
+            input.evidence,
+            checklist,
+          ).join(", ")}`,
+        ]
+      : []),
+    ...(evaluation.diagnostics.length > 0
+      ? [`Diagnostics: ${evaluation.diagnostics.join(" | ")}`]
+      : []),
     ...(refusals.length > 0
       ? [`Policy refusals: ${refusals.join(" | ")}`]
       : []),

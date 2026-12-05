@@ -1003,6 +1003,19 @@ export type ChildGitHistoryHit =
   | "checkout"
   | "stash"
   | "clean"
+  | "merge"
+  | "rebase"
+  | "cherry-pick"
+  | "revert"
+  | "am"
+  | "apply"
+  | "update-ref"
+  | "update-index"
+  | "symbolic-ref"
+  | "filter-branch"
+  | "replace"
+  | "tag"
+  | "branch"
   | "unverified";
 
 const CHILD_GIT_HISTORY_SUBCOMMANDS: ReadonlySet<string> = new Set([
@@ -1013,7 +1026,100 @@ const CHILD_GIT_HISTORY_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "restore",
   "checkout",
   "clean",
+  "merge",
+  "rebase",
+  "cherry-pick",
+  "revert",
+  "am",
+  "update-ref",
+  "update-index",
+  "filter-branch",
+  "replace",
 ]);
+
+/** Tokens after the subcommand (not counting the `git` binary or globals). */
+function gitSubcommandArgs(words: readonly string[], gitIndex: number): string[] {
+  let i = gitIndex + 1;
+  while (i < words.length) {
+    const w = unquote(words[i] ?? "");
+    if (!w) {
+      i += 1;
+      continue;
+    }
+    if (w === "-c") {
+      i += 2;
+      continue;
+    }
+    if (w.startsWith("-c") && w.includes("=")) {
+      i += 1;
+      continue;
+    }
+    if (w.startsWith("--") && w.includes("=")) {
+      i += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_OPTIONS.has(w)) {
+      i += 2;
+      continue;
+    }
+    if (GIT_GLOBAL_FLAG_OPTIONS.has(w)) {
+      i += 1;
+      continue;
+    }
+    return words.slice(i + 1).map((entry) => unquote(entry));
+  }
+  return [];
+}
+
+/** `git tag` is read-only only for listing/verification forms. */
+function gitTagIsReadOnly(args: readonly string[]): boolean {
+  const readOnly = [
+    "-l",
+    "--list",
+    "-v",
+    "--verify",
+    "--contains",
+    "--points-at",
+    "--merged",
+    "--no-merged",
+  ];
+  if (args.some((arg) => readOnly.includes(arg))) return true;
+  // No positional name: `git tag` lists tags.
+  return !args.some((arg) => !arg.startsWith("-"));
+}
+
+/** `git branch` is read-only for listing/showing forms. */
+function gitBranchIsReadOnly(args: readonly string[]): boolean {
+  const readOnly = [
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-l",
+    "--list",
+    "-v",
+    "-vv",
+    "--verbose",
+    "--contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+    "--show-current",
+    "--format",
+  ];
+  if (args.some((arg) => readOnly.includes(arg))) return true;
+  return !args.some((arg) => !arg.startsWith("-"));
+}
+
+/** `git symbolic-ref HEAD` reads; two positional args write the ref. */
+function gitSymbolicRefWrites(args: readonly string[]): boolean {
+  return args.filter((arg) => !arg.startsWith("-")).length >= 2;
+}
+
+/** Only `git apply --index/--cached` touches the index; plain apply edits files. */
+function gitApplyTouchesIndex(args: readonly string[]): boolean {
+  return args.some((arg) => arg === "--index" || arg === "--cached");
+}
 
 function gitStashIsReadOnly(words: readonly string[], gitIndex: number): boolean {
   const sub = gitSubcommandAt([...words], gitIndex);
@@ -1067,6 +1173,13 @@ function childGitHistoryInWords(
     if (sub === "stash") {
       return gitStashIsReadOnly(plain, 0) ? null : "stash";
     }
+    const args = gitSubcommandArgs(plain, 0);
+    if (sub === "tag") return gitTagIsReadOnly(args) ? null : "tag";
+    if (sub === "branch") return gitBranchIsReadOnly(args) ? null : "branch";
+    if (sub === "symbolic-ref") {
+      return gitSymbolicRefWrites(args) ? "symbolic-ref" : null;
+    }
+    if (sub === "apply") return gitApplyTouchesIndex(args) ? "apply" : null;
     return CHILD_GIT_HISTORY_SUBCOMMANDS.has(sub)
       ? (sub as ChildGitHistoryHit)
       : null;
@@ -1080,6 +1193,24 @@ function childGitHistoryInWords(
       words.some((word) => normalizeBinary(word.value) === "git") ||
       /(^|[\s"'`/\\])git(?:\.exe)?(?=[\s"'`]|$)/i.test(text);
     return mentionsGit ? "unverified" : null;
+  }
+  return null;
+}
+
+/**
+ * Parent-only guard: any recognized `git merge` (including `--no-commit`,
+ * `--continue` and `--abort`) mutates the index/history, so an Orchestrator
+ * parent must use the typed Git handoff instead. Direct Build is unaffected.
+ * `git merge-base` is a different subcommand and stays allowed.
+ */
+export function orchestratorParentMergeHit(command: string): "merge" | null {
+  if (typeof command !== "string" || !command.trim()) return null;
+  for (const segment of splitCommandSegments(command)) {
+    const words = wordsOf(segment);
+    for (let g = 0; g < words.length; g++) {
+      if (normalizeBinary(words[g]) !== "git") continue;
+      if (gitSubcommandAt(words, g) === "merge") return "merge";
+    }
   }
   return null;
 }

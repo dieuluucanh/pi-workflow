@@ -42,7 +42,9 @@ interface BootOptions {
   hasUI?: boolean;
   gitRepo?: boolean;
   settleOnPrompt?: boolean;
-  commitPolicy?: "allow" | "never";
+  commitPolicy?: "allow" | "ask" | "never";
+  selectAnswer?: string;
+  gitSetup?: (cwd: string) => void;
   todos?: FakeOrchestratorChildOptions["todos"];
 }
 
@@ -76,6 +78,7 @@ async function boot(options: BootOptions = {}): Promise<Boot> {
     );
   }
   if (options.gitRepo) initGitRepo(cwd);
+  options.gitSetup?.(cwd);
   const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
   const fake = makeFakeOrchestratorChildFactory({
     settleOnPrompt: options.settleOnPrompt ?? false,
@@ -95,6 +98,7 @@ async function boot(options: BootOptions = {}): Promise<Boot> {
     cwd,
     hasUI: options.hasUI ?? true,
     confirmAnswer: options.confirmAnswer ?? true,
+    ...(options.selectAnswer !== undefined ? { selectAnswer: options.selectAnswer } : {}),
     branch: [],
   });
   await pi.emit("session_start", { reason: "startup" }, made.ctx);
@@ -687,6 +691,352 @@ test("accept: a sensitive candidate aborts the whole automatic commit", async ()
       head,
       "no subset was committed",
     );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: ask-mode approves one prompt and commits the accepted row", async () => {
+  const b = await boot({
+    gitRepo: true,
+    commitPolicy: "ask",
+    selectAnswer: "Allow once",
+  });
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.mkdirSync(path.join(b.cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(b.cwd, "src", "row-work.ts"), "export const row = 1;\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.match(accepted.text, /Committed accepted row 1/);
+    assert.notEqual(
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: b.cwd,
+        encoding: "utf8",
+      }).trim(),
+      head,
+      "the approved ask commit moved HEAD",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: ask-mode denial leaves the accepted row uncommitted", async () => {
+  const b = await boot({
+    gitRepo: true,
+    commitPolicy: "ask",
+    selectAnswer: "Deny",
+  });
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.mkdirSync(path.join(b.cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(b.cwd, "src", "row-work.ts"), "export const row = 1;\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.match(accepted.text, /not approved|left uncommitted/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: b.cwd,
+        encoding: "utf8",
+      }).trim(),
+      head,
+      "a denial writes no commit",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: never-mode advances and records the changes as uncommitted", async () => {
+  const b = await boot({ gitRepo: true, commitPolicy: "never" });
+  try {
+    const head = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    await startRows(b, ["Row one"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.mkdirSync(path.join(b.cwd, "src"), { recursive: true });
+      fs.writeFileSync(path.join(b.cwd, "src", "row-work.ts"), "export const row = 1;\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.match(accepted.text, /policy is never/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: b.cwd,
+        encoding: "utf8",
+      }).trim(),
+      head,
+      "never writes no commit",
+    );
+    const portabled = JSON.stringify(lastRun(b));
+    assert.match(portabled, /uncommitted/);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: a required merge verifies, then finalize proves and completes it", async () => {
+  let branch = "";
+  let firstParent = "";
+  let source = "";
+  const b = await boot({
+    gitRepo: true,
+    commitPolicy: "ask",
+    selectAnswer: "Allow once",
+    gitSetup: (cwd) => {
+      branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["checkout", "-q", "-b", "conflict"], { cwd });
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "conflict\n");
+      execFileSync("git", ["commit", "-qam", "conflict change"], { cwd });
+      source = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["checkout", "-q", branch], { cwd });
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "base change\n");
+      execFileSync("git", ["commit", "-qam", "base change"], { cwd });
+      firstParent = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+    },
+  });
+  try {
+    await startRows(b, [
+      { text: "Merge conflict", requiredGit: { branch, firstParent, source } },
+    ]);
+    const run = lastRun(b);
+    const prepared = await callTool(b, "orchestrator_git_handoff", {
+      action: "prepare",
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: null,
+      expectedRevision: run.rows[0].revision,
+    });
+    assert.match(prepared.text, /Prepared the merge/);
+
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Resolve the merge.",
+    });
+    await settleWithEdit(b, "merge resolved", () => {
+      fs.writeFileSync(path.join(b.cwd, "seed.txt"), "resolved\n");
+    });
+
+    const verified = await acceptRow(b, "1");
+    assert.match(verified.text, /pending|NOT accepted/);
+    assert.doesNotMatch(verified.text, /Accepted row 1 at revision/);
+
+    const afterVerify = lastRun(b);
+    const attempt = afterVerify.rows[0].attempts.at(-1);
+    assert.ok(attempt, "the verified attempt exists");
+    const finalized = await callTool(b, "orchestrator_git_handoff", {
+      action: "finalize",
+      rowRef: "1",
+      expectedRunId: afterVerify.runId,
+      expectedAttemptId: attempt.attemptId,
+      expectedRevision: afterVerify.rows[0].revision,
+      evidenceSummary: "resolved the conflict and proved the exact merge",
+    });
+    assert.match(finalized.text, /Finalized the required merge/);
+    assert.match(finalized.text, /Accepted row 1/);
+
+    const second = execFileSync("git", ["rev-parse", "HEAD^2"], {
+      cwd: b.cwd,
+      encoding: "utf8",
+    }).trim();
+    assert.equal(second, source, "HEAD^2 is the approved merge source");
+    assert.equal(lastTodoStatus(b, "1"), "completed");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: prepare refuses a retained child and never releases inline", async () => {
+  let branch = "";
+  let firstParent = "";
+  let source = "";
+  const b = await boot({
+    gitRepo: true,
+    commitPolicy: "allow",
+    gitSetup: (cwd) => {
+      branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["checkout", "-q", "-b", "side"], { cwd });
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "side\n");
+      execFileSync("git", ["commit", "-qam", "side"], { cwd });
+      source = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["checkout", "-q", branch], { cwd });
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "base\n");
+      execFileSync("git", ["commit", "-qam", "base"], { cwd });
+      firstParent = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+    },
+  });
+  try {
+    await startRows(b, [
+      { text: "Merge side", requiredGit: { branch, firstParent, source } },
+    ]);
+    const run = lastRun(b);
+    // Prepare first (clean, idle), then dispatch so a report-ready child exists.
+    await callTool(b, "orchestrator_git_handoff", {
+      action: "prepare",
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: null,
+      expectedRevision: run.rows[0].revision,
+    });
+    // A second prepare must not run another merge.
+    const duplicate = await callTool(b, "orchestrator_git_handoff", {
+      action: "prepare",
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: null,
+      expectedRevision: run.rows[0].revision,
+    });
+    assert.match(duplicate.text, /already has a required-Git handoff/);
+    assert.doesNotMatch(duplicate.text, /Prepared the merge/);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: finalize unblocks the next row at the cap boundary", async () => {
+  let branch = "";
+  let firstParent = "";
+  let source = "";
+  const b = await boot({
+    gitRepo: true,
+    commitPolicy: "allow",
+    gitSetup: (cwd) => {
+      branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["checkout", "-q", "-b", "merge-src"], { cwd });
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "source\n");
+      execFileSync("git", ["commit", "-qam", "source"], { cwd });
+      source = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+      execFileSync("git", ["checkout", "-q", branch], { cwd });
+      fs.writeFileSync(path.join(cwd, "seed.txt"), "base\n");
+      execFileSync("git", ["commit", "-qam", "base"], { cwd });
+      firstParent = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd,
+        encoding: "utf8",
+      }).trim();
+    },
+  });
+  try {
+    await startRows(b, [
+      { text: "Merge source", requiredGit: { branch, firstParent, source } },
+      "Follow-up row",
+    ]);
+    const run = lastRun(b);
+    await callTool(b, "orchestrator_git_handoff", {
+      action: "prepare",
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: null,
+      expectedRevision: run.rows[0].revision,
+    });
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Resolve the merge.",
+    });
+    await settleWithEdit(b, "merge resolved", () => {
+      fs.writeFileSync(path.join(b.cwd, "seed.txt"), "resolved\n");
+    });
+    await acceptRow(b, "1");
+    const afterVerify = lastRun(b);
+    const attempt = afterVerify.rows[0].attempts.at(-1);
+    assert.ok(attempt);
+    await callTool(b, "orchestrator_git_handoff", {
+      action: "finalize",
+      rowRef: "1",
+      expectedRunId: afterVerify.runId,
+      expectedAttemptId: attempt.attemptId,
+      expectedRevision: afterVerify.rows[0].revision,
+      evidenceSummary: "proved the exact merge",
+    });
+    assert.equal(lastTodoStatus(b, "1"), "completed");
+    assert.equal(lastTodoStatus(b, "2"), "pending", "row 2 stays eligible");
+
+    const dispatched = await callTool(b, "orchestrator_dispatch", {
+      rowRef: "2",
+      instructions: "Do the follow-up row.",
+    });
+    assert.match(dispatched.text, /Dispatched row 2/);
+    await settleWithEdit(b, "follow-up done", () => {
+      fs.writeFileSync(path.join(b.cwd, "follow-up.txt"), "done\n");
+    });
+    const accepted = await acceptRow(b, "2");
+    assert.match(accepted.text, /Accepted row 2/);
+    assert.equal(lastTodoStatus(b, "2"), "completed");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("accept: an ordinary never-mode row advances and leaves row 2 eligible", async () => {
+  const b = await boot({ gitRepo: true, commitPolicy: "never" });
+  try {
+    await startRows(b, ["Row one", "Row two"]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    await settleWithEdit(b, "row one done", () => {
+      fs.writeFileSync(path.join(b.cwd, "one.txt"), "one\n");
+    });
+    const accepted = await acceptRow(b, "1");
+    assert.match(accepted.text, /policy is never/);
+    assert.equal(lastTodoStatus(b, "1"), "completed");
+    assert.equal(lastTodoStatus(b, "2"), "pending");
+    const dispatched = await callTool(b, "orchestrator_dispatch", {
+      rowRef: "2",
+      instructions: "Do row two.",
+    });
+    assert.match(dispatched.text, /Dispatched row 2/);
   } finally {
     await b.cleanup();
   }

@@ -21,7 +21,7 @@ import {
 } from "./orchestrator-tools.ts";
 import { normalizeToolSteps } from "./orchestrator-tool-runtime.ts";
 
-test("the parent tool surface is exactly the eight model tools", () => {
+test("the parent tool surface is exactly the nine model tools", () => {
   assert.deepEqual([...ORCHESTRATOR_TOOL_NAMES], [
     "orchestrator_start",
     "orchestrator_dispatch",
@@ -30,13 +30,14 @@ test("the parent tool surface is exactly the eight model tools", () => {
     "orchestrator_retry",
     "orchestrator_abort",
     "orchestrator_accept",
+    "orchestrator_git_handoff",
     "orchestrator_skip",
   ]);
   assert.deepEqual(
     ORCHESTRATOR_TOOLS.map((tool) => tool.name),
     [...ORCHESTRATOR_TOOL_NAMES],
   );
-  assert.equal(TOOLS_SCHEMA_VERSION, 7);
+  assert.equal(TOOLS_SCHEMA_VERSION, 8);
 });
 
 test("every descriptor is bounded, closed and has a description", () => {
@@ -124,6 +125,7 @@ test("descriptors state their real guarantee, not a blanket acceptance claim", (
     ["orchestrator_retry", /recovery, not acceptance/i],
     ["orchestrator_abort", /never marks the row done/i],
     ["orchestrator_accept", /row revision/i],
+    ["orchestrator_git_handoff", /child never commits|prove the exact two-parent commit/i],
     ["orchestrator_skip", /never marked completed|never marks it done|UNDONE/i],
   ];
   // Exactly one guarantee entry per registered descriptor: a new tool cannot

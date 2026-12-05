@@ -119,6 +119,8 @@ export interface OrchestratorChildState {
   settlingAt?: number;
   /** Bounded policy refusals the child hit (commit/folder/write/read/shell). */
   policyRefusals?: string[];
+  /** Absolute end of the current attempt's active execution budget. */
+  deadlineAt?: number;
   /** When the post-report warm retention started (phase `reported`). */
   reportedAt?: number;
   /** When the warm retention expires and the child is released. */
@@ -132,6 +134,7 @@ export interface OrchestratorChildState {
       | "fresh_retry"
       | "abort"
       | "stop"
+      | "handoff"
       | "dispose";
     at: number;
   };
@@ -233,6 +236,20 @@ export interface ChildSettledInput {
   policyRefusals: string[];
   /** Host-observed commands/mutations/skipped checks for THIS attempt. */
   evidence: ChildAttemptEvidence;
+  /**
+   * Bounded external-policy facts from PRIOR warm rounds: origin attempt,
+   * refusals, and the child steps it cancelled. Kept separate from this
+   * attempt's evidence so a carried cancellation is not mistaken for fresh
+   * in-scope work (or for a current refusal).
+   */
+  priorPolicyFacts?: OrchestratorPriorPolicyFact[];
+}
+
+/** One prior attempt's external-policy facts, carried across a warm reenter. */
+export interface OrchestratorPriorPolicyFact {
+  attemptId: string;
+  refusals: string[];
+  cancelled: Array<{ step: number; text: string }>;
 }
 
 /**
@@ -360,7 +377,9 @@ export interface OrchestratorChildController {
    * fenced path the grace timer uses. Idempotent: false when no owned child is
    * held. Fresh retry/accept call this before creating or closing anything.
    */
-  releaseReported(reason?: "accept" | "fresh_retry" | "stop" | "abort"): boolean;
+  releaseReported(
+    reason?: "accept" | "fresh_retry" | "stop" | "abort" | "handoff",
+  ): boolean;
   /**
    * Idempotent release-for-acceptance seam. Row 7 accepts only when no owned
    * child remains; a `reported` child is released here and the exact attempt is
@@ -509,6 +528,8 @@ export function createOrchestratorChildController(
   let failedOnce = false;
   /** Bounded policy refusals observed through failed tool results. */
   let policyRefusals: string[] = [];
+  /** Prior warm rounds' external-policy facts (bounded, newest last). */
+  let priorPolicyFacts: OrchestratorPriorPolicyFact[] = [];
   /** Trusted structured refusals the host observed for THIS attempt. */
   let policyRefusalFacts: HostRefusalFact[] = [];
   /** Commands started but not yet finalised, keyed by real call identity. */
@@ -523,6 +544,8 @@ export function createOrchestratorChildController(
   let summary = "";
   let startedAt = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** One bounded, pre-deadline nudge per round. */
+  let preDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
   /**
    * Post-report warm-retention timer. Captures the generation AND the attempt
    * id, so a stale callback can never release a newer continue round.
@@ -821,6 +844,10 @@ export function createOrchestratorChildController(
       clearTimeout(timer);
       timer = undefined;
     }
+    if (preDeadlineTimer !== undefined) {
+      clearTimeout(preDeadlineTimer);
+      preDeadlineTimer = undefined;
+    }
     deadlineStartedAt = undefined;
   };
 
@@ -910,6 +937,7 @@ export function createOrchestratorChildController(
     if (remainingMs <= 0) return;
     deadlineStartedAt = now();
     deadlineGen = gen;
+    publish({ deadlineAt: deadlineStartedAt + remainingMs });
     timer = setTimeout(() => {
       if (gen !== generation || settledOnce) return;
       if (state.phase === "paused") return;
@@ -920,6 +948,36 @@ export function createOrchestratorChildController(
         kind: "execution_timeout",
       });
     }, remainingMs);
+    // One bounded nudge at 75 % of the budget: prefer reporting current
+    // evidence or one targeted check over starting another broad suite.
+    const leadMs = Math.floor(remainingMs * 0.75);
+    if (leadMs > 0 && remainingMs - leadMs > 5_000) {
+      preDeadlineTimer = setTimeout(() => {
+        if (gen !== generation || settledOnce) return;
+        if (state.phase !== "running") return;
+        const left = Math.max(0, Math.round((remainingMs - leadMs) / 1000));
+        ops([
+          {
+            op: "new",
+            kind: "notice",
+            text: `deadline: about ${left}s remain; prefer a report or one targeted check`,
+          },
+        ]);
+        void child
+          ?.prompt(
+            `[deadline] About ${left}s remain in this work round. Do not start another broad suite. Prefer recording your report with the evidence you already have, or run one narrow targeted check, then settle.`,
+          )
+          .catch(() => undefined);
+      }, leadMs);
+      // SAFETY: a Node Timeout may expose unref(); a non-Node host may return
+      // a numeric handle, so the optional call is guarded.
+      const leadHandle = preDeadlineTimer as unknown as { unref?: () => void };
+      try {
+        leadHandle.unref?.();
+      } catch {
+        /* display-only */
+      }
+    }
     // SAFETY: Node's Timeout carries `unref()`; the DOM-style numeric handle a
     // non-Node host may return does not, and the optional call keeps it safe.
     const handle = timer as unknown as { unref?: () => void };
@@ -1152,6 +1210,9 @@ export function createOrchestratorChildController(
         todos,
         policyRefusals: refusals,
         evidence,
+        ...(priorPolicyFacts.length > 0
+          ? { priorPolicyFacts: [...priorPolicyFacts] }
+          : {}),
       }),
     );
     // A stuck persistence/UI port must never wedge the run in `settling`: the
@@ -1788,6 +1849,26 @@ export function createOrchestratorChildController(
       expectedAbort = undefined;
       settledOnce = false;
       failedOnce = false;
+      // Carry bounded external-policy facts from the round that just settled:
+      // the retained TODO list survives the reenter, so a cancellation the
+      // policy caused must not be re-read as fresh in-scope work.
+      if (policyRefusals.length > 0) {
+        const cancelledNow = (state.todos ?? [])
+          .filter(
+            (item) =>
+              (item.status ?? (item.completed ? "completed" : "pending")) ===
+              "cancelled",
+          )
+          .map((item) => ({ step: item.step, text: item.text.slice(0, 200) }));
+        priorPolicyFacts = [
+          ...priorPolicyFacts,
+          {
+            attemptId: state.attemptId ?? "",
+            refusals: [...policyRefusals],
+            cancelled: cancelledNow,
+          },
+        ].slice(-4);
+      }
       policyRefusals = [];
       clearAttemptEvidence();
       toolCalls = 0;

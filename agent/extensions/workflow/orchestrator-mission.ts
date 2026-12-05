@@ -16,7 +16,7 @@
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
 
 export const ORCHESTRATOR_CONTEXT_ENTRY = "workflow-orchestrator-context";
-export const ORCHESTRATOR_MISSION_VERSION = 12 as const;
+export const ORCHESTRATOR_MISSION_VERSION = 13 as const;
 
 /** `unbound` means no run is bound yet; preparation is still available. */
 export type OrchestratorPhase = OrchestratorRunPhase | "unbound";
@@ -104,6 +104,7 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "- Use orchestrator_status to inspect the run; /orchestrator inspect shows a row's instruction and last report.",
     "- orchestrator_continue re-prompts the retained report-ready child for a new round after its recorded report. orchestrator_retry always starts a fresh child; pass `instructions` to amend it. Neither accepts a row.",
     "- orchestrator_abort stops a live child. It never accepts a row and never rewrites an existing report.",
+    "- orchestrator_git_handoff is the ONLY parent Git route: `release` frees a report-ready child without spending a round; `prepare` starts an approved required merge only from idle, clean custody (release first, never inline); `finalize` stages the reviewed resolutions and completes the row only after host proof of the exact two-parent commit. Never run `git merge` yourself.",
     "",
     "Interaction:",
     "- User prompts while a child runs are forwarded to that child. Do not answer them yourself and do not ask the user to switch modes.",
@@ -115,6 +116,7 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "- You have full Build permissions, but while a child is starting, running, settling or report-ready/reported the extension refuses your edits, writes and mutating shell commands: the child owns the worktree. Wait for its report; call orchestrator_abort only if it must stop.",
     "- The approved plan is immutable by convention. Never edit the plan file.",
     "- Folder, read, write, commit and shell policies still apply exactly as they do in Build.",
+    "- The child never commits. After you accept a row, `allow` commits eligible row-owned changes, `ask` asks you once through the host UI, and `never` leaves the changes uncommitted and advances. A required-Git row is different: verify the child work with orchestrator_accept, then finalize the artifact, and only then is the row complete.",
     "- You trust the child's report; you do not re-run its checks. Read it, then make and record the row decision with orchestrator_accept (or repair it). Routine acceptance needs no user confirmation.",
     "",
     ...(state.workspaces ? [`Workspace roots: ${state.workspaces}`] : []),

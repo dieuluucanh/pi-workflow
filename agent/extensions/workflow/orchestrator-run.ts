@@ -40,13 +40,14 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 6 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 7 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
 export const ORCHESTRATOR_RUN_V3_SCHEMA_VERSION = 3 as const;
 export const ORCHESTRATOR_RUN_V4_SCHEMA_VERSION = 4 as const;
 export const ORCHESTRATOR_RUN_V5_SCHEMA_VERSION = 5 as const;
+export const ORCHESTRATOR_RUN_V6_SCHEMA_VERSION = 6 as const;
 /** Every schema version this module can migrate to the current shape. */
 const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
@@ -54,6 +55,7 @@ const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_V3_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V4_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V5_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V6_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
@@ -220,8 +222,45 @@ export interface OrchestratorAcceptanceAuthorization {
  * evidence and never a human permission.
  */
 export interface OrchestratorAcceptanceReview {
+  /** Review-only criterion id. Empty for a diagnostic acknowledgement. */
   itemId: string;
+  /** Bounded diagnostic id (`todo:<step>` / `command:<n>`), when acknowledged. */
+  diagnosticId?: string;
   rationale: string;
+}
+
+/** A real Git artifact the approved row must produce (e.g. an exact merge). */
+export interface OrchestratorRequiredGit {
+  /** Target branch the artifact must land on. */
+  branch: string;
+  /** Expected first-parent commit (the branch HEAD at prepare time). */
+  firstParent: string;
+  /** Commit merged in as the second parent. */
+  source: string;
+}
+
+/** Durable parent commit outcome for an accepted row (never child state). */
+export type OrchestratorCommitOutcome =
+  | { state: "pending"; at: number }
+  | { state: "committed"; head: string; paths: string[]; at: number }
+  | { state: "no_change"; at: number }
+  | { state: "uncommitted"; reason: string; at: number }
+  | { state: "failed"; reason: string; at: number };
+
+/** Parent-only required-merge handoff state. Never child authority. */
+export interface OrchestratorGitHandoff {
+  phase: "prepared" | "verified_pending_git" | "proof";
+  attemptId?: string;
+  revision?: number;
+  mergeHead?: string;
+  candidate?: string[];
+  /** Parent reviews recorded at verification, replayed by finalize. */
+  reviews?: OrchestratorAcceptanceReview[];
+  preparedAt?: number;
+  verifiedAt?: number;
+  proof?: { head: string; firstParent: string; secondParent: string; at: number };
+  /** Intent is persisted before a finalizing Git write. */
+  commitIntent?: { candidate: string[]; at: number };
 }
 
 /** Host-evaluated machine-check snapshot retained with a decision. */
@@ -357,6 +396,12 @@ export interface OrchestratorRunRow {
   dependsOn?: string[];
   /** A settled-but-unaccepted row: policy-undone/dependency-blocked/unresolved. */
   disposition?: OrchestratorRowDisposition;
+  /** A real Git artifact this row's approved outcome requires. */
+  requiredGit?: OrchestratorRequiredGit;
+  /** Parent-only required-merge handoff state. */
+  gitHandoff?: OrchestratorGitHandoff;
+  /** Durable result of the parent's accepted-row commit attempt. */
+  commitOutcome?: OrchestratorCommitOutcome;
 }
 
 /** A start-time acceptance criterion the evaluator can check against evidence. */
@@ -382,6 +427,8 @@ export interface OrchestratorRunStepObject {
   acceptance?: readonly OrchestratorRunAcceptanceCriterion[];
   /** Earlier row refs this row needs. Omitted means no declared prerequisite. */
   dependsOn?: readonly string[];
+  /** A real Git artifact this row requires the parent to produce. */
+  requiredGit?: OrchestratorRequiredGit;
 }
 
 export type OrchestratorRunStep = string | OrchestratorRunStepObject;
@@ -617,12 +664,23 @@ function normalizeAcceptanceCriteria(
   return items;
 }
 
+function normalizeRequiredGit(value: unknown): OrchestratorRequiredGit | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const branch = cleanText(record.branch).slice(0, 200);
+  const firstParent = cleanText(record.firstParent).slice(0, 80);
+  const source = cleanText(record.source).slice(0, 80);
+  if (!branch || !firstParent || !source) return undefined;
+  return { branch, firstParent, source };
+}
+
 function normalizeStep(step: OrchestratorRunStep): {
   text: string;
   workspace?: string;
   contract: OrchestratorRowContract;
   acceptance: OrchestratorAcceptanceItem[];
   dependsOn: string[];
+  requiredGit?: OrchestratorRequiredGit;
 } {
   if (typeof step === "string") {
     return {
@@ -665,6 +723,9 @@ function normalizeStep(step: OrchestratorRunStep): {
       }.`,
     );
   }
+  const requiredGit = normalizeRequiredGit(
+    (step as { requiredGit?: unknown }).requiredGit,
+  );
   return {
     text,
     ...(workspace ? { workspace } : {}),
@@ -676,6 +737,7 @@ function normalizeStep(step: OrchestratorRunStep): {
     },
     acceptance,
     dependsOn,
+    ...(requiredGit ? { requiredGit } : {}),
   };
 }
 
@@ -741,6 +803,7 @@ function buildRows(
             ],
           }
         : {}),
+      ...(step.requiredGit ? { requiredGit: step.requiredGit } : {}),
     });
   }
   return rows;
@@ -1666,15 +1729,26 @@ export function normalizeAcceptanceReviews(
   const seen = new Set<string>();
   for (const raw of value.slice(0, MAX_ACCEPTANCE_REVIEWS)) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const record = raw as { itemId?: unknown; rationale?: unknown };
+    const record = raw as {
+      itemId?: unknown;
+      diagnosticId?: unknown;
+      rationale?: unknown;
+    };
     const itemId = cleanText(record.itemId).slice(0, 80);
+    const diagnosticId = cleanText(record.diagnosticId).slice(0, 80);
     const rationale = cleanText(record.rationale).slice(
       0,
       MAX_ACCEPTANCE_REVIEW_CHARS,
     );
-    if (!itemId || !rationale || seen.has(itemId)) continue;
-    seen.add(itemId);
-    out.push({ itemId, rationale });
+    // Exactly one target: a review-only criterion or a diagnostic. Mixed or
+    // empty entries are dropped; the adapter reports them before this point.
+    if (!rationale) continue;
+    if (itemId && diagnosticId) continue;
+    if (!itemId && !diagnosticId) continue;
+    const key = itemId || `diagnostic:${diagnosticId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ itemId, ...(diagnosticId ? { diagnosticId } : {}), rationale });
   }
   return out;
 }
@@ -1704,7 +1778,9 @@ function validateParentReviews(
   const reviewItems = items.filter((item) => item.check === undefined);
   const reviewIds = new Set(reviewItems.map((item) => item.id));
   const seen = new Set<string>();
-  for (const review of reviews) {
+  // Diagnostic acknowledgements (`diagnosticId`) never target a criterion and
+  // are evaluated against the report's optional observations, not here.
+  for (const review of reviews.filter((entry) => entry.itemId)) {
     if (!reviewIds.has(review.itemId)) {
       return {
         ok: false,

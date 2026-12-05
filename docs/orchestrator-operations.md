@@ -105,26 +105,42 @@ the tools and reports below, not by prose the child may ignore.
    An external policy or user-only blocker is not retried: the row is reported
    incomplete with its reason, and the parent escalates.
 
-A child cannot delegate further or accept the parent's row. The parent commits
-an accepted row only in `workflow.commitPolicy: allow` mode, only the accepted
-attempt's evidence-delta paths, and only when the delta is available, complete
-and HEAD is unchanged; a moved HEAD, sensitive/excluded candidate or a row
-`commitPolicy: "never"` skips the automatic commit. `/commit` remains the
-recovery for anything skipped. Neither mode entry nor plan approval grants
-permission to bypass policy or push changes.
+A child cannot delegate further, accept the parent's row, or commit in any
+mode. After the parent accepts a verified row, the effective commit policy
+decides: `allow` commits the accepted attempt's eligible evidence-delta paths
+(only when the delta is available, complete and HEAD is unchanged); `ask` asks
+the user once through the host UI and commits only on approval; `never` writes
+no Git state and advances. A moved HEAD, a sensitive/excluded candidate, a
+denied/unavailable consent or a Git failure leaves the row accepted and records
+an `uncommitted` outcome; `/commit` remains the recovery. Refused paths are
+never committed as a subset.
+
+A row whose approved outcome is a real Git artifact (for example an exact
+integration merge) is different. The parent prepares it from clean, idle
+custody with `orchestrator_git_handoff action:"prepare"`; a report-ready child
+must be released first (`action:"release"`) and is never released inline. The
+child resolves conflicts in the worktree. `orchestrator_accept` then records a
+**verification-only** checkpoint (the row is not complete and its TODO is not
+completed). `action:"finalize"` stages only the reviewed resolutions, refuses
+while unmerged entries remain, re-checks policy/consent, and completes the row
+only after host proof that HEAD's first parent is the approved base and its
+second parent is the approved source. `never` or a denied `ask` leaves the
+prepared state intact and stops for user instruction; it never creates merge
+state speculatively. A raw `git merge` by the Orchestrator parent is refused.
 
 ## Tools and operator commands
 
-Parent tools (`TOOLS_SCHEMA_VERSION` 4):
+Parent tools (`TOOLS_SCHEMA_VERSION` 8):
 
 ```
-orchestrator_start     bind rows/roots from the approved plan (launches nothing)
-orchestrator_dispatch  start one row in a fresh in-process child (one round)
-orchestrator_continue  new work round on the SAME retained reported child
-orchestrator_status    bounded status, or paged retained evidence for one row
-orchestrator_retry     explicitly FRESH child for the row (releases a retained one)
-orchestrator_abort     abort the live child; row stays retryable
-orchestrator_accept    the row acceptance gate (see below)
+orchestrator_start       bind rows/roots from the approved plan (launches nothing)
+orchestrator_dispatch    start one row in a fresh in-process child (one round)
+orchestrator_continue    new work round on the SAME retained reported child
+orchestrator_status      bounded status, or paged retained evidence for one row
+orchestrator_retry       explicitly FRESH child for the row (releases a retained one)
+orchestrator_abort       abort the live child; row stays retryable
+orchestrator_accept      the row acceptance gate (see below)
+orchestrator_git_handoff parent-only custody release and required-Git prepare/finalize
 ```
 
 ```text

@@ -2,6 +2,42 @@
 
 All notable changes to this package are documented in this file.
 
+## [Unreleased] — Orchestrator commit handoff
+
+### Fixed
+
+- The Orchestrator parent now honours `workflow.commitPolicy` for an accepted
+  row: `allow` commits the eligible row-owned delta, `ask` asks once through the
+  host UI and commits only on approval, and `never` advances without writing Git
+  and records an `uncommitted` outcome. The allow-only silent skip is gone, and
+  the outcome is persisted on the row (`commitOutcome`) and shown in status.
+- A required Git artifact (for example an exact integration merge) has an
+  explicit parent handoff: `orchestrator_git_handoff` `release`/`prepare`/
+  `finalize`. `orchestrator_accept` records a verification-only checkpoint; only
+  `finalize`, after host proof of the two parents and the reviewed resolutions,
+  completes the row and its TODO. `never`/denied consent stops without creating
+  speculative merge state.
+- The Orchestrator child can no longer run `merge`, `rebase`, `cherry-pick`,
+  `revert`, `am`, index/ref writers, or mutating `tag`/`branch`/`symbolic-ref`/
+  `apply --index`; read-only forms stay available. The parent's own `git merge`
+  is refused under every mode.
+- Optional diagnostics no longer veto a whole-row review by themselves: a
+  cancelled optional child step or a known incidental command can be
+  acknowledged with an `orchestrator_accept` `diagnosticId` review, while
+  required work, failed required checks and stale evidence still block. Warm
+  continuation carries bounded prior policy facts so a policy-cancelled TODO is
+  not re-read as fresh in-scope work.
+- The child controller surfaces its deadline and sends one bounded pre-deadline
+  notice so a round prefers reporting or one targeted check over another broad
+  suite.
+
+### Compatibility
+
+- Run schema 7 adds `requiredGit`, `gitHandoff` and `commitOutcome` (migrated
+  rows have none). Accept schema 4 adds the `verified_for_git` checkpoint.
+  `TOOLS_SCHEMA_VERSION` 8 and mission 13 add `orchestrator_git_handoff`.
+  Ordinary Plan/Build tools, roles and commands are unchanged.
+
 ## [Unreleased] — Direct Build initializes before continuing
 
 ### Fixed

@@ -233,6 +233,24 @@ function describeDelivery(
   return `${instruction} · ${assembled} · ${note}`;
 }
 
+/** One bounded line for the durable accepted-row commit outcome. */
+function describeCommitOutcome(
+  outcome: NonNullable<OrchestratorRunRow["commitOutcome"]>,
+): string {
+  switch (outcome.state) {
+    case "committed":
+      return `committed ${outcome.head.slice(0, 12)}${outcome.paths.length > 0 ? ` (${outcome.paths.length} path${outcome.paths.length === 1 ? "" : "s"})` : ""}`;
+    case "no_change":
+      return "no row-owned change to commit";
+    case "uncommitted":
+      return `uncommitted (${outcome.reason})`;
+    case "failed":
+      return `commit failed (${outcome.reason.slice(0, 120)})`;
+    default:
+      return "commit pending";
+  }
+}
+
 function describeElapsed(row: OrchestratorRunRow, now: number): string {
   const attempt = latestAttempt(row);
   if (!attempt) return "round elapsed unknown (no recorded round)";
@@ -688,6 +706,9 @@ export function formatOrchestratorStatus(
         now,
       )}`,
     );
+    if (row.commitOutcome) {
+      lines.push(`   commit: ${describeCommitOutcome(row.commitOutcome)}`);
+    }
     if (row.lastReport !== undefined) {
       const stale = latest !== undefined && latest.report === undefined;
       const text =

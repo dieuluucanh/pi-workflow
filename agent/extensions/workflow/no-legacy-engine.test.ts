@@ -109,7 +109,12 @@ test("no-legacy: every package.json files/test path exists", () => {
   for (const entry of pkg.files) {
     assert.ok(fs.existsSync(path.join(HERE, entry)), `files[] missing: ${entry}`);
   }
-  const tests = pkg.scripts.test.replace(/^node --test\s+/, "").trim().split(/\s+/);
+  // The suite may opt into the TypeScript transform loader; the path list is
+  // everything after `node [--experimental-transform-types] --test`.
+  const tests = pkg.scripts.test
+    .replace(/^node (?:--experimental-transform-types )?--test\s+/, "")
+    .trim()
+    .split(/\s+/);
   for (const entry of tests) {
     assert.ok(fs.existsSync(path.join(HERE, entry)), `test script missing: ${entry}`);
   }

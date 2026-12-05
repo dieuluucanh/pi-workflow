@@ -48,6 +48,16 @@ export interface WorkspaceDeclarationInput {
   path: string;
 }
 
+/** Parent-only custody / required-Git handoff request. */
+export interface GitHandoffRequest {
+  action: "release" | "prepare" | "finalize";
+  rowRef: string;
+  expectedRunId?: string;
+  expectedAttemptId?: string | null;
+  expectedRevision?: number;
+  evidenceSummary?: string;
+}
+
 export interface SkipRequest {
   rowRef: string;
   expectedRunId: string;
@@ -104,6 +114,11 @@ export interface ParentToolPorts {
   >;
   /** The acceptance gate; the adapter validates shape and delegates the rest. */
   accept?: (input: AcceptanceRequest) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Parent-only custody / required-Git handoff (never a child route). */
+  gitHandoff?: (input: GitHandoffRequest) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
@@ -223,6 +238,20 @@ export function toolStepsInputError(raw: unknown): string | undefined {
   return undefined;
 }
 
+/** Normalize a step's declared required Git artifact (all three fields). */
+function normalizeToolRequiredGit(
+  raw: unknown,
+): { branch: string; firstParent: string; source: string } | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const branch = typeof record.branch === "string" ? record.branch.trim() : "";
+  const firstParent =
+    typeof record.firstParent === "string" ? record.firstParent.trim() : "";
+  const source = typeof record.source === "string" ? record.source.trim() : "";
+  if (!branch || !firstParent || !source) return undefined;
+  return { branch, firstParent, source };
+}
+
 /** `dependsOn` accepts only earlier numeric row refs (1..index). */
 function normalizeStepDependsOn(record: Record<string, unknown>): string[] {
   if (!Array.isArray(record.dependsOn)) return [];
@@ -259,9 +288,11 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
     const dependsOn = normalizeStepDependsOn(record).filter(
       (ref) => Number(ref) <= index,
     );
+    const requiredGit = normalizeToolRequiredGit(record.requiredGit);
     steps.push({
       text,
       ...(workspace ? { workspace } : {}),
+      ...(requiredGit ? { requiredGit } : {}),
       ...(contract?.ok
         ? {
             hardConstraints: contract.contract.hardConstraints,
@@ -320,35 +351,51 @@ export function normalizeToolAcceptance(
  */
 export function acceptanceReviewsInputError(raw: unknown): string | undefined {
   if (raw === undefined) return undefined;
-  if (!Array.isArray(raw)) return "`reviews` must be an array of {itemId, rationale}.";
+  if (!Array.isArray(raw)) {
+    return "`reviews` must be an array of {itemId, rationale} or {diagnosticId, rationale}.";
+  }
   if (raw.length > MAX_ACCEPTANCE_REVIEWS) {
     return `\`reviews\` is bounded to ${MAX_ACCEPTANCE_REVIEWS} entries.`;
   }
   const seen = new Set<string>();
   for (const entry of raw) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      return "Every `reviews` entry must be an {itemId, rationale} object.";
+      return "Every `reviews` entry must be an {itemId, rationale} or {diagnosticId, rationale} object.";
     }
     const record = entry as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (key !== "itemId" && key !== "rationale") {
+      if (key !== "itemId" && key !== "diagnosticId" && key !== "rationale") {
         return `\`reviews\` entry has an unknown field \`${key}\`.`;
       }
     }
     const itemId = typeof record.itemId === "string" ? record.itemId.trim() : "";
+    const diagnosticId =
+      typeof record.diagnosticId === "string" ? record.diagnosticId.trim() : "";
     const rationale =
       typeof record.rationale === "string" ? record.rationale.trim() : "";
-    if (!itemId) return "Every `reviews` entry needs a non-empty `itemId`.";
+    if (record.itemId !== undefined && record.diagnosticId !== undefined) {
+      return "A `reviews` entry must name exactly one of `itemId` or `diagnosticId`, not both.";
+    }
+    if (record.itemId === undefined && record.diagnosticId === undefined) {
+      return "A `reviews` entry must name exactly one of `itemId` or `diagnosticId`.";
+    }
+    if (record.itemId !== undefined && !itemId) {
+      return "Every criterion review needs a non-empty `itemId`.";
+    }
+    if (record.diagnosticId !== undefined && !diagnosticId) {
+      return "Every diagnostic review needs a non-empty `diagnosticId`.";
+    }
+    const target = itemId || diagnosticId;
     if (!rationale) {
-      return `The review for \`${itemId}\` needs a non-empty \`rationale\`.`;
+      return `The review for \`${target}\` needs a non-empty \`rationale\`.`;
     }
     if (rationale.length > MAX_ACCEPTANCE_REVIEW_CHARS) {
-      return `The review for \`${itemId}\` exceeds ${MAX_ACCEPTANCE_REVIEW_CHARS} characters.`;
+      return `The review for \`${target}\` exceeds ${MAX_ACCEPTANCE_REVIEW_CHARS} characters.`;
     }
-    if (seen.has(itemId)) {
-      return `Duplicate review for \`${itemId}\`; record one rationale per criterion.`;
+    if (seen.has(target)) {
+      return `Duplicate review for \`${target}\`; record one rationale per target.`;
     }
-    seen.add(itemId);
+    seen.add(target);
   }
   return undefined;
 }
@@ -582,6 +629,81 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         return accepted.ok
           ? { ok: true, tool: name, text: accepted.text, details: accepted.details }
           : { ok: false, tool: name, code: accepted.code, text: accepted.text };
+      }
+
+      if (name === "orchestrator_git_handoff") {
+        const handoff = ports.gitHandoff;
+        if (!handoff) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The parent Git handoff is not bound in this session; nothing changed.",
+          };
+        }
+        const action = input.action;
+        if (action !== "release" && action !== "prepare" && action !== "finalize") {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_git_handoff `action` must be release, prepare or finalize.",
+          };
+        }
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        if (!rowRef) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_git_handoff requires `rowRef`.",
+          };
+        }
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        const expectedAttemptId =
+          input.expectedAttemptId === null
+            ? null
+            : typeof input.expectedAttemptId === "string"
+              ? input.expectedAttemptId.trim()
+              : undefined;
+        const expectedRevision = input.expectedRevision;
+        if (action !== "prepare" && !expectedRunId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_git_handoff requires `expectedRunId` from orchestrator_status.",
+          };
+        }
+        if (
+          expectedRevision !== undefined &&
+          (typeof expectedRevision !== "number" ||
+            !Number.isSafeInteger(expectedRevision) ||
+            expectedRevision < 0)
+        ) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "`expectedRevision` must be the ROW revision (a non-negative integer from orchestrator_status).",
+          };
+        }
+        const evidenceSummary =
+          typeof input.evidenceSummary === "string"
+            ? input.evidenceSummary.trim().slice(0, MAX_ACCEPT_EVIDENCE_CHARS)
+            : undefined;
+        const outcome = await handoff({
+          action,
+          rowRef,
+          ...(expectedRunId ? { expectedRunId } : {}),
+          ...(expectedAttemptId !== undefined ? { expectedAttemptId } : {}),
+          ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
+          ...(evidenceSummary ? { evidenceSummary } : {}),
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
       }
 
       if (name === "orchestrator_skip") {

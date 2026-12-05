@@ -36,10 +36,11 @@ import {
   evaluateRowAcceptance,
   type ChildReportEvidence,
   type ChildTodoSummary,
+  type PriorPolicyFact,
   type RowAcceptanceEvaluation,
 } from "./orchestrator-report.ts";
 
-export const ACCEPT_SCHEMA_VERSION = 3 as const;
+export const ACCEPT_SCHEMA_VERSION = 4 as const;
 export const MAX_ACCEPT_EVIDENCE_SUMMARY_CHARS = 2_000;
 export const MAX_ACCEPT_REASON_CHARS = 500;
 const MAX_EVALUATION_EVIDENCE_LINES = 12;
@@ -56,6 +57,13 @@ export interface AcceptanceRequest {
   evidenceSummary: string;
   /** Parent reviews for review-only (no machine `check`) criteria. */
   reviews?: readonly OrchestratorAcceptanceReview[];
+  /**
+   * Host-selected verification-only acceptance for a required-Git row: record
+   * the verified report/evidence as a `verified_pending_git` checkpoint
+   * WITHOUT minting a final receipt or completing the bound TODO. Only
+   * `orchestrator_git_handoff` finalize may finish such a row.
+   */
+  verificationOnly?: boolean;
   /**
    * Optional HUMAN EXCEPTION request. It never waives a machine check or lost
    * evidence by itself; only a genuine host-recorded decision authorizes it.
@@ -224,15 +232,18 @@ function evaluateItem(
       };
     }
     const wanted = check.argv?.join(" ") ?? check.match ?? "(command)";
-    const reason = !observed.matched
-      ? observed.masked
+    let reason: string;
+    if (!observed.matched) {
+      reason = observed.masked
         ? `the required command \`${wanted}\` was only observed inside a compound/pipelined invocation, whose exit status cannot be attributed`
-        : `the required command \`${wanted}\` was not observed as a standalone invocation`
-      : observed.stale
-        ? `the required command \`${wanted}\` passed before the last observed mutation, so it must be rerun`
-        : latest?.status === "exit"
-          ? `the required command \`${wanted}\` did not exit ${check.exitCode} on its latest invocation`
-          : `the required command \`${wanted}\` has no recorded exit status on its latest invocation`;
+        : `the required command \`${wanted}\` was not observed as a standalone invocation`;
+    } else if (observed.stale) {
+      reason = `the required command \`${wanted}\` passed before the last observed mutation, so it must be rerun`;
+    } else if (latest?.status === "exit") {
+      reason = `the required command \`${wanted}\` did not exit ${check.exitCode} on its latest invocation`;
+    } else {
+      reason = `the required command \`${wanted}\` has no recorded exit status on its latest invocation`;
+    }
     return {
       item: { ...item, state: "pending" },
       state: "pending",
@@ -294,12 +305,17 @@ export function evaluateAcceptanceCriteria(input: {
   todos: ChildTodoSummary | undefined;
   outcome: "settled" | "failed" | "aborted";
   reviews?: readonly OrchestratorAcceptanceReview[];
+  /** Bounded external-policy facts from prior warm rounds. */
+  priorPolicyFacts?: readonly PriorPolicyFact[];
 }): AcceptanceEvaluation {
   const reportEvidence = input.evidence
     ? evidenceForEvaluation(input.evidence)
     : undefined;
   const reviews = normalizeAcceptanceReviews(input.reviews);
-  const reviewById = new Map(reviews.map((review) => [review.itemId, review]));
+  const criterionReviews = reviews.filter((review) => review.itemId);
+  const reviewById = new Map(
+    criterionReviews.map((review) => [review.itemId, review]),
+  );
   const itemResults: AcceptanceItemEvaluation[] = input.items.map((item) => {
     if (item.check) {
       return reportEvidence
@@ -346,6 +362,12 @@ export function evaluateAcceptanceCriteria(input: {
     })),
     ...(reportEvidence ? { evidence: reportEvidence } : {}),
     policyRefusals: [],
+    ...(input.priorPolicyFacts && input.priorPolicyFacts.length > 0
+      ? { priorPolicyFacts: input.priorPolicyFacts }
+      : {}),
+    reviewedDiagnostics: reviews
+      .map((review) => review.diagnosticId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0),
   });
   const machineResults = itemResults.filter((result) => result.item.check);
   const machineSatisfied = machineResults.every(
@@ -536,6 +558,21 @@ export interface AcceptancePorts {
     rowRef: string;
     attemptId: string | null;
   }) => Promise<AcceptanceReleaseOutcome>;
+  /**
+   * Host-side verification-only checkpoint for a required-Git row. It must NOT
+   * accept the row or complete the TODO; it records the exact verified report
+   * so `orchestrator_git_handoff` finalize can consume it after Git proof.
+   */
+  recordVerifiedForGit?: (input: {
+    run: OrchestratorRun;
+    rowRef: string;
+    attemptId: string | null;
+    revision: number;
+    items: readonly OrchestratorAcceptanceItem[];
+    reviews: readonly OrchestratorAcceptanceReview[];
+    evidence: readonly string[];
+    evidenceSummary: string;
+  }) => void;
   /** The captured TODO-list binding and list revision for one row. */
   todoBinding?: (rowRef: string) => AcceptanceTodoBinding;
   /**
@@ -1086,6 +1123,49 @@ export async function acceptOrchestratorRow(
   }
 
   const acceptedItems = evaluation?.items ?? currentRow.acceptance.items;
+  if (request.verificationOnly) {
+    if (!ports.recordVerifiedForGit) {
+      return {
+        ok: false,
+        code: "unavailable",
+        text: refusalText(
+          "unavailable",
+          "This host cannot record a verification-only checkpoint; nothing was changed.",
+        ),
+        rowRevision: currentRow.revision,
+        ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+      };
+    }
+    ports.recordVerifiedForGit({
+      run: currentRun,
+      rowRef,
+      attemptId: capturedAttemptId,
+      revision: currentRow.revision,
+      items: acceptedItems,
+      reviews: request.reviews ?? [],
+      evidence: evaluation?.evidence ?? [],
+      evidenceSummary,
+    });
+    return {
+      ok: true,
+      run: currentRun,
+      row: currentRow,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+      ...(evaluation ? { evaluation } : {}),
+      released,
+      text: `Verified the child work for row ${rowRef} at revision ${currentRow.revision}${
+        capturedAttemptId ? ` (attempt ${capturedAttemptId})` : ""
+      }; the required Git artifact is still pending. The row is NOT accepted yet: report it complete only after orchestrator_git_handoff finalize proves the exact commit.`,
+      details: {
+        runId: currentRun.runId,
+        rowRef,
+        attemptId: capturedAttemptId,
+        rowRevision: currentRow.revision,
+        verificationOnly: true,
+        released,
+      },
+    };
+  }
   const result = acceptRow(currentRun, {
     rowRef,
     expectedRevision: currentRow.revision,

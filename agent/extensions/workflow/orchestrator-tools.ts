@@ -16,7 +16,7 @@
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 7 as const;
+export const TOOLS_SCHEMA_VERSION = 8 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -31,6 +31,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_retry",
   "orchestrator_abort",
   "orchestrator_accept",
+  "orchestrator_git_handoff",
   "orchestrator_skip",
 ] as const;
 
@@ -100,6 +101,27 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                     enum: ["inherit", "never"],
                     description:
                       "Row commit opt-out. `never` skips the parent's automatic acceptance commit; the child is told not to commit. Defaults to `inherit`.",
+                  },
+                  requiredGit: {
+                    type: "object",
+                    description:
+                      "Declares that this row's approved outcome is a real Git artifact (for example an exact integration merge) that the PARENT must prepare and finalize. Ordinary rows omit it.",
+                    properties: {
+                      branch: {
+                        type: "string",
+                        description: "Target branch the artifact must land on.",
+                      },
+                      firstParent: {
+                        type: "string",
+                        description: "Expected first-parent commit (the current HEAD).",
+                      },
+                      source: {
+                        type: "string",
+                        description: "Commit to merge in as the second parent.",
+                      },
+                    },
+                    required: ["branch", "firstParent", "source"],
+                    additionalProperties: false,
                   },
                   acceptance: {
                     type: "array",
@@ -325,24 +347,45 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
           type: "array",
           maxItems: 50,
           items: {
-            type: "object",
-            properties: {
-              itemId: {
-                type: "string",
-                description:
-                  "The id of a review-only criterion (one with no machine `check`).",
+            oneOf: [
+              {
+                type: "object",
+                properties: {
+                  itemId: {
+                    type: "string",
+                    description:
+                      "The id of a review-only criterion (one with no machine `check`).",
+                  },
+                  rationale: {
+                    type: "string",
+                    description:
+                      "Your bounded rationale for deciding this criterion.",
+                  },
+                },
+                required: ["itemId", "rationale"],
+                additionalProperties: false,
               },
-              rationale: {
-                type: "string",
-                description:
-                  "Your bounded rationale for deciding this criterion.",
+              {
+                type: "object",
+                properties: {
+                  diagnosticId: {
+                    type: "string",
+                    description:
+                      "A bounded status id (`todo:<step>` or `command:<n>`) for one optional cancelled child step or one known incidental command.",
+                  },
+                  rationale: {
+                    type: "string",
+                    description:
+                      "Why this diagnostic is not required work for the approved row.",
+                  },
+                },
+                required: ["diagnosticId", "rationale"],
+                additionalProperties: false,
               },
-            },
-            required: ["itemId", "rationale"],
-            additionalProperties: false,
+            ],
           },
           description:
-            "One rationale per review-only criterion. A review for a machine-checkable criterion is refused; host evidence decides those.",
+            "Either one rationale per review-only criterion (`itemId`), or a bounded diagnostic acknowledgement (`diagnosticId`) for one optional cancelled child step or one incidental command. A machine-checkable criterion is refused; host evidence decides those.",
         },
         overrideReason: {
           type: "string",
@@ -357,6 +400,45 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         "expectedRevision",
         "evidenceSummary",
       ],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_git_handoff",
+    description:
+      "Parent-only custody and Git-artifact handoff. `action: \"release\"` releases a report-ready child (no work round; report/TODO/evidence preserved) so the parent can act on the worktree. `action: \"prepare\"` starts an approved required merge from an idle, clean, unprepared required-Git row; it refuses a retained child (release it first) and never runs Git inline. `action: \"finalize\"` consumes a verified_pending_git checkpoint: it stages only reviewed resolutions and must prove the exact two-parent commit before the row can complete. The child never commits.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["release", "prepare", "finalize"],
+          description: "Which parent-owned handoff step to run.",
+        },
+        rowRef: { type: "string", description: "Row ref (1..N)." },
+        expectedRunId: {
+          type: "string",
+          description: "The current run id from orchestrator_status.",
+        },
+        expectedAttemptId: {
+          type: ["string", "null"],
+          description:
+            "The latest attempt id for release/finalize; null only for prepare on an unprepared required-Git row with no attempt.",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "The ROW revision from orchestrator_status (not the TODO-list revision).",
+        },
+        evidenceSummary: {
+          type: "string",
+          description:
+            "For finalize: what you actually reviewed before completing the row.",
+        },
+      },
+      required: ["action", "rowRef"],
       additionalProperties: false,
     },
     bounded: true,

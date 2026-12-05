@@ -113,10 +113,10 @@ test("the mission teaches that a terminal run is replaceable", () => {
 });
 
 test("the mission version is bumped for the contract change", () => {
-  assert.equal(ORCHESTRATOR_MISSION_VERSION, 12);
+  assert.equal(ORCHESTRATOR_MISSION_VERSION, 13);
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
-    /mission v12/,
+    /mission v13/,
   );
 });
 

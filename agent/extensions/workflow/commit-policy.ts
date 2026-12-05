@@ -368,6 +368,43 @@ export function stepCommitDecision(
   };
 }
 
+/**
+ * The parent's accepted-row commit decision (Orchestrator only).
+ *
+ * This is deliberately NOT `stepCommitDecision`: an accepted row is verified
+ * work, so its commit is a policy decision, not a per-step progress trigger.
+ * `ask` requires a real host consent port (`hasUI`); `never` (or a row's
+ * `commitPolicy: "never"`) records an uncommitted outcome and advances. A
+ * merge/sequencer or unmerged index refuses the ordinary path before staging.
+ */
+export type AcceptedRowCommitAction = "commit" | "ask" | "skip";
+
+export interface AcceptedRowCommitDecision {
+  action: AcceptedRowCommitAction;
+  /** Set when `action` is `skip`; a stable machine reason. */
+  skipReason?:
+    | "row_policy_never"
+    | "policy_never"
+    | "no_ui"
+    | "merge_in_progress"
+    | "unmerged_index";
+}
+
+export function decideAcceptedRowCommit(input: {
+  policy: CommitPolicyMode;
+  rowPolicy?: "inherit" | "never";
+  hasUI: boolean;
+  mergeInProgress?: boolean;
+  unmergedIndex?: boolean;
+}): AcceptedRowCommitDecision {
+  if (input.rowPolicy === "never") return { action: "skip", skipReason: "row_policy_never" };
+  if (input.policy === "never") return { action: "skip", skipReason: "policy_never" };
+  if (input.mergeInProgress) return { action: "skip", skipReason: "merge_in_progress" };
+  if (input.unmergedIndex) return { action: "skip", skipReason: "unmerged_index" };
+  if (input.policy === "ask" && !input.hasUI) return { action: "skip", skipReason: "no_ui" };
+  return { action: input.policy === "ask" ? "ask" : "commit" };
+}
+
 // ── /commit authorization (scoped exemption from the gate) ───────────
 //
 // The /commit flow is multi-turn (read diff → confirm via questionnaire →

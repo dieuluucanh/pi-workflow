@@ -219,6 +219,7 @@ short Plan → Review → Build work keeps its current behavior.
   releases any retained reported child before creating another. Neither repair
   path commits acceptance by itself; the parent calls `orchestrator_accept`
   explicitly after its review.
+- **Git custody is explicit.** The child never commits. `orchestrator_git_handoff` is the parent-only route: `action:"release"` frees a report-ready child without spending a work round or rewriting its report; `action:"prepare"` starts an approved required merge only from idle, clean custody (release first — it never releases a child inline); `action:"finalize"` stages only the reviewed resolutions and completes the row only after host proof of the exact first/second parents. A raw `git merge` by the Orchestrator parent is refused. Ordinary accepted rows follow the effective commit policy: `allow` commits eligible row-owned changes, `ask` prompts once through the host UI, and `never` advances with an `uncommitted` outcome.
 - **A recorded report does not release the child immediately.** After a
   successful report the child enters `reported` and is retained for
   `continueGraceMs` (default 15 minutes). That is a real, owned state: run

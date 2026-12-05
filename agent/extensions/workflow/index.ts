@@ -110,6 +110,7 @@ import {
   explainCommandRefusal,
   childGitHistoryHit,
   gitCommitPolicyHit,
+  orchestratorParentMergeHit,
   permissionsArgumentCompletions,
   resolveSessionRole,
   type WorkflowRole,
@@ -129,6 +130,7 @@ import {
   buildCommitPrompt,
   commitConfigPaths,
   commitPolicyArgumentCompletions,
+  decideAcceptedRowCommit,
   decideCommitGate,
   describeCommitPolicyMode,
   isAuthorizationActive,
@@ -352,7 +354,11 @@ import {
   boundRunUpdateRefusal as boundRunUpdateRefusalFor,
   rowTagCompletionAllowed,
 } from "./orchestrator-todo-guard.ts";
-import { createParentToolRuntime, type SkipRequest } from "./orchestrator-tool-runtime.ts";
+import {
+  createParentToolRuntime,
+  type GitHandoffRequest,
+  type SkipRequest,
+} from "./orchestrator-tool-runtime.ts";
 import {
   createOrchestratorContinuity,
   type OrchestratorContinuity,
@@ -6188,6 +6194,7 @@ export default function workflowExtension(
     description:
       "View or set the commit policy (what the agent may git add/commit/push): /commit-policy never|ask|allow [global|project]",
     handler: async (args, ctx) => {
+      await Promise.resolve();
       const cwd = (ctx as any)?.cwd ?? process.cwd();
       const agentDir = getAgentDir();
       const tokens = String(args || "")
@@ -16644,6 +16651,36 @@ export default function workflowExtension(
     },
     todoBinding: (ref) => orchestratorTodoBinding(ref),
     requestUserAuthorization: requestAcceptanceAuthorization,
+    recordVerifiedForGit: (input) => {
+      const run = orchestratorRun;
+      if (!run) return;
+      const row = runRow(run, input.rowRef);
+      if (!row) return;
+      const attempt = latestAttempt(row);
+      const candidate = [...(attempt?.evidence?.delta?.changedPaths ?? [])];
+      orchestratorRun = {
+        ...run,
+        rows: run.rows.map((candidateRow) =>
+          candidateRow.ref === input.rowRef
+            ? {
+                ...candidateRow,
+                gitHandoff: {
+                  phase: "verified_pending_git",
+                  ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+                  revision: input.revision,
+                  ...(candidate.length > 0 ? { candidate } : {}),
+                  ...(input.reviews.length > 0
+                    ? { reviews: [...input.reviews] }
+                    : {}),
+                  verifiedAt: Date.now(),
+                },
+              }
+            : candidateRow,
+        ),
+      };
+      persistState();
+      updateStatusIfBound();
+    },
   });
 
   /**
@@ -16803,6 +16840,493 @@ export default function workflowExtension(
     };
   }
 
+  /** True when Git reports an in-progress merge. */
+  function mergeInProgressAt(repoRoot: string): boolean {
+    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    return mergeHead.ok && mergeHead.paths.length > 0;
+  }
+
+  /** Read the effective commit policy for a row root. */
+  function rowCommitPolicy(cwd: string): {
+    mode: "allow" | "ask" | "never";
+    hasUI: boolean;
+    trusted: boolean;
+  } {
+    const ctx = currentSessionCtx as any;
+    const trusted = ctx?.isProjectTrusted?.() === true;
+    const mode = readCommitPolicyConfig(cwd, getAgentDir(), { trusted }).config.mode;
+    const hasUI = ctx?.hasUI === true && typeof ctx?.ui?.select === "function";
+    return { mode, hasUI, trusted };
+  }
+
+  /**
+   * Prepare an approved required merge from a clean, idle custody state. It
+   * never releases a child inline and never runs from a retained report.
+   */
+  async function prepareRequiredMerge(
+    input: GitHandoffRequest,
+  ): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    const row = run ? runRow(run, input.rowRef) : undefined;
+    if (!run || !row) {
+      return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
+    }
+    if (!row.requiredGit) {
+      return {
+        ok: false,
+        code: "not_required",
+        text: `Row ${row.ref} has no required Git artifact; use orchestrator_accept for ordinary work.`,
+      };
+    }
+    if (row.gitHandoff) {
+      return {
+        ok: true,
+        text: `Row ${row.ref} already has a required-Git handoff in phase ${row.gitHandoff.phase}; no Git command was run.`,
+        details: { runId: run.runId, rowRef: row.ref, phase: row.gitHandoff.phase },
+      };
+    }
+    if (input.expectedAttemptId !== null) {
+      return {
+        ok: false,
+        code: "invalid",
+        text: "prepare requires `expectedAttemptId: null` because no attempt exists yet. Nothing was run.",
+      };
+    }
+    const phase = orchestratorChild?.state().phase;
+    if (phase === "reported") {
+      return {
+        ok: false,
+        code: "child_owned",
+        text: `A report-ready child owns row ${row.ref}. Release it with orchestrator_git_handoff action:"release" first; prepare never releases inline.`,
+      };
+    }
+    if (phase && phase !== "idle" && phase !== "disposed") {
+      return {
+        ok: false,
+        code: "child_busy",
+        text: `The child is ${phase}; prepare requires idle custody. Wait for its report or use orchestrator_abort.`,
+      };
+    }
+    const cwd = row.cwd ?? orchestratorRoot();
+    const { mode, hasUI } = rowCommitPolicy(cwd);
+    if (mode === "never") {
+      return {
+        ok: false,
+        code: "policy_never",
+        text: `Commit policy is never, so the required Git artifact for row ${row.ref} cannot be created. Stop for user instruction; no merge state was created.`,
+      };
+    }
+    if (mode === "ask" && !hasUI) {
+      return {
+        ok: false,
+        code: "no_ui",
+        text: `Commit policy is ask but no user UI is available, so the required merge cannot be authorized. Stop for user instruction; no merge state was created.`,
+      };
+    }
+    const repoRoot = detectRepoRoot(cwd) ?? cwd;
+    if (mergeInProgressAt(repoRoot)) {
+      return {
+        ok: false,
+        code: "merge_in_progress",
+        text: "A merge is already in progress; prepare will not start another one. Resolve or abort it manually.",
+      };
+    }
+    const status = runGitZ(repoRoot, ["status", "--porcelain"]);
+    if (!status.ok) {
+      return {
+        ok: false,
+        code: "git_unavailable",
+        text: "The row's Git status could not be read; nothing was prepared.",
+      };
+    }
+    if (status.paths.length > 0) {
+      return {
+        ok: false,
+        code: "dirty_worktree",
+        text: `prepare requires a clean index/worktree; ${status.paths.length} entr${status.paths.length === 1 ? "y is" : "ies are"} dirty. Nothing was run.`,
+      };
+    }
+    const branch = runGitZ(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (!branch.ok || branch.paths[0] !== row.requiredGit.branch) {
+      return {
+        ok: false,
+        code: "wrong_branch",
+        text: `Expected branch ${row.requiredGit.branch}, found ${branch.paths[0] ?? "unknown"}. Nothing was run.`,
+      };
+    }
+    const head = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
+    if (!head.ok || head.paths[0] !== row.requiredGit.firstParent) {
+      return {
+        ok: false,
+        code: "wrong_parent",
+        text: `Expected first parent ${row.requiredGit.firstParent}, found ${head.paths[0] ?? "unknown"}. Nothing was run.`,
+      };
+    }
+    const merge = runBoundedGitSync(
+      ["merge", "--no-ff", "--no-commit", row.requiredGit.source],
+      repoRoot,
+      { timeoutMs: 60_000 },
+    );
+    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    const inProgress = mergeHead.ok && mergeHead.paths.length > 0;
+    if (!inProgress && !merge.ok) {
+      return {
+        ok: false,
+        code: "merge_failed",
+        text: `git merge failed without leaving a merge in progress: ${merge.stderr.trim().slice(0, 300)}`,
+      };
+    }
+    orchestratorRun = {
+      ...run,
+      rows: run.rows.map((candidate) =>
+        candidate.ref === row.ref
+          ? {
+              ...candidate,
+              gitHandoff: {
+                phase: "prepared",
+                ...(mergeHead.paths[0] ? { mergeHead: mergeHead.paths[0] } : {}),
+                preparedAt: Date.now(),
+              },
+            }
+          : candidate,
+      ),
+    };
+    persistState();
+    updateStatusIfBound();
+    return {
+      ok: true,
+      text: inProgress
+        ? `Prepared the merge for row ${row.ref}: ${row.requiredGit.source} into ${row.requiredGit.branch}. Conflicts (if any) are in the worktree; dispatch the child to resolve/verify, then verify the work and finalize.`
+        : `Prepared the merge for row ${row.ref}: ${row.requiredGit.source} into ${row.requiredGit.branch}. Dispatch the child to verify the merged result, then finalize.`,
+      details: {
+        runId: run.runId,
+        rowRef: row.ref,
+        phase: "prepared",
+        mergeInProgress: inProgress,
+      },
+    };
+  }
+
+  /**
+   * Finalize a verified required merge. Only this path may prove and complete
+   * the row; it re-validates policy, reviews and the exact parents.
+   */
+  async function finalizeRequiredMerge(
+    input: GitHandoffRequest,
+  ): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    const row = run ? runRow(run, input.rowRef) : undefined;
+    if (!run || !row || !row.requiredGit) {
+      return { ok: false, code: "not_required", text: `Row ${input.rowRef} has no required Git artifact.` };
+    }
+    const handoff = row.gitHandoff;
+    if (!handoff || handoff.phase !== "verified_pending_git") {
+      return {
+        ok: false,
+        code: "not_verified",
+        text: `Row ${row.ref} has no verified_pending_git checkpoint; call orchestrator_accept after the child's report to verify the work first.`,
+      };
+    }
+    if (input.expectedAttemptId !== (handoff.attemptId ?? null)) {
+      return {
+        ok: false,
+        code: "stale_attempt",
+        text: `The verified attempt is ${handoff.attemptId ?? "null"}, not ${input.expectedAttemptId ?? "null"}. Nothing was finalized.`,
+      };
+    }
+    if (
+      input.expectedRevision !== undefined &&
+      input.expectedRevision !== (handoff.revision ?? row.revision)
+    ) {
+      return {
+        ok: false,
+        code: "stale_revision",
+        text: `The verified revision is ${handoff.revision ?? row.revision}, not ${input.expectedRevision}. Nothing was finalized.`,
+      };
+    }
+    const cwd = row.cwd ?? orchestratorRoot();
+    const { mode, hasUI } = rowCommitPolicy(cwd);
+    if (mode === "never") {
+      return {
+        ok: false,
+        code: "policy_never",
+        text: "Commit policy is never, so the verified merge cannot be committed. The prepared merge state was left intact; stop for user instruction.",
+      };
+    }
+    const phase = orchestratorChild?.state().phase;
+    if (phase === "starting" || phase === "running" || phase === "paused" || phase === "settling") {
+      return {
+        ok: false,
+        code: "child_busy",
+        text: `The child is ${phase}; finalize requires idle custody. Nothing was finalized.`,
+      };
+    }
+    if (phase === "reported") {
+      const released = orchestratorChild?.releaseReported("handoff") === true;
+      if (!released) {
+        return {
+          ok: false,
+          code: "release_failed",
+          text: "The report-ready child changed while being released; nothing was finalized.",
+        };
+      }
+    }
+    if (mode === "ask") {
+      if (!hasUI) {
+        return {
+          ok: false,
+          code: "no_ui",
+          text: "Commit policy is ask but no user UI is available; the prepared merge was left intact. Stop for user instruction.",
+        };
+      }
+      const choice = await (currentSessionCtx as any).ui.select(
+        `Finalize the required merge for row ${row.ref}?`,
+        ["Allow once", "Deny"],
+      );
+      if (choice !== "Allow once") {
+        return {
+          ok: false,
+          code: "denied",
+          text: `The required merge for row ${row.ref} was not approved. The prepared merge and reviewed resolutions were left intact.`,
+        };
+      }
+    }
+    const repoRoot = detectRepoRoot(cwd) ?? cwd;
+    const candidate = [...(handoff.candidate ?? [])];
+    if (candidate.length > 0) {
+      const add = await piExecGit(["add", "--", ...candidate], repoRoot);
+      if (add.exitCode !== 0) {
+        return {
+          ok: false,
+          code: "git_add_failed",
+          text: `Staging the reviewed resolutions failed: ${add.stderr.trim().slice(0, 300)}`,
+        };
+      }
+    }
+    const unmerged = runGitZ(repoRoot, ["ls-files", "-u"]);
+    if (!unmerged.ok || unmerged.paths.length > 0) {
+      return {
+        ok: false,
+        code: "unmerged_index",
+        text: `The index still has ${unmerged.paths.length} unmerged path(s); resolve them before finalizing. The prepared merge was left intact.`,
+      };
+    }
+    const stagedCheck = runGitZ(repoRoot, ["diff", "--cached", "--check"]);
+    if (!stagedCheck.ok) {
+      return {
+        ok: false,
+        code: "staged_diff_invalid",
+        text: "The staged diff has whitespace/conflict-marker errors; nothing was committed.",
+      };
+    }
+    // Persist intent BEFORE the write so a reload can reconcile a partial state.
+    orchestratorRun = {
+      ...orchestratorRun!,
+      rows: orchestratorRun!.rows.map((candidateRow) =>
+        candidateRow.ref === row.ref
+          ? {
+              ...candidateRow,
+              gitHandoff: {
+                ...(candidateRow.gitHandoff ?? { phase: "verified_pending_git" }),
+                commitIntent: { candidate, at: Date.now() },
+              },
+            }
+          : candidateRow,
+      ),
+    };
+    persistState();
+    const commit = await piExecGit(["commit", "--no-edit"], repoRoot);
+    if (commit.exitCode !== 0) {
+      return {
+        ok: false,
+        code: "commit_failed",
+        text: `The merge commit failed: ${commit.stderr.trim().slice(0, 300)}. The prepared merge was left intact.`,
+      };
+    }
+    const head = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
+    const first = runGitZ(repoRoot, ["rev-parse", "HEAD^1"]);
+    const second = runGitZ(repoRoot, ["rev-parse", "HEAD^2"]);
+    if (
+      !head.ok ||
+      !first.ok ||
+      !second.ok ||
+      first.paths[0] !== row.requiredGit.firstParent ||
+      second.paths[0] !== row.requiredGit.source
+    ) {
+      return {
+        ok: false,
+        code: "proof_failed",
+        text: `HEAD does not prove the exact merge (first ${first.paths[0] ?? "?"}, second ${second.paths[0] ?? "?"}). The commit exists; inspect it manually.`,
+      };
+    }
+    orchestratorRun = {
+      ...orchestratorRun!,
+      rows: orchestratorRun!.rows.map((candidateRow) =>
+        candidateRow.ref === row.ref
+          ? {
+              ...candidateRow,
+              gitHandoff: {
+                ...(candidateRow.gitHandoff ?? { phase: "proof" }),
+                phase: "proof",
+                proof: {
+                  head: head.paths[0],
+                  firstParent: first.paths[0],
+                  secondParent: second.paths[0],
+                  at: Date.now(),
+                },
+              },
+            }
+          : candidateRow,
+      ),
+    };
+    persistState();
+    updateStatusIfBound();
+    const revision = runRow(orchestratorRun!, row.ref)?.revision ?? row.revision;
+    const accepted = await orchestratorAcceptance.accept({
+      rowRef: row.ref,
+      expectedRunId: run.runId,
+      expectedAttemptId: handoff.attemptId ?? null,
+      expectedRevision: revision,
+      evidenceSummary:
+        input.evidenceSummary ??
+        `Finalized the exact required merge ${first.paths[0]} + ${second.paths[0]}.`,
+      ...(handoff.reviews && handoff.reviews.length > 0
+        ? { reviews: handoff.reviews }
+        : {}),
+    });
+    if (!accepted.ok) {
+      return {
+        ok: false,
+        code: accepted.code,
+        text: `The merge commit is proved, but final acceptance refused: ${accepted.text} The row is NOT complete.`,
+      };
+    }
+    return {
+      ok: true,
+      text: `Finalized the required merge for row ${row.ref}: ${head.paths[0]} (first ${first.paths[0]}, second ${second.paths[0]}). ${accepted.text}`,
+      details: {
+        runId: run.runId,
+        rowRef: row.ref,
+        phase: "proof",
+        head: head.paths[0],
+        firstParent: first.paths[0],
+        secondParent: second.paths[0],
+      },
+    };
+  }
+
+  /**
+   * Parent-only custody / required-Git handoff. `release` frees the worktree
+   * from a report-ready child without accepting, skipping or charging a round.
+   * `prepare`/`finalize` own a required Git artifact.
+   */
+  async function gitHandoffOrchestratorRow(
+    input: GitHandoffRequest,
+  ): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    if (!run) {
+      return { ok: false, code: "unavailable", text: "No Orchestrator run is bound." };
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      return {
+        ok: false,
+        code: "terminal",
+        text: `Run ${run.runId} is ${run.phase}; a terminal run cannot hand off Git work.`,
+      };
+    }
+    if (input.expectedRunId && input.expectedRunId !== run.runId) {
+      return {
+        ok: false,
+        code: "stale_run",
+        text: `Expected run ${input.expectedRunId}, but the bound run is ${run.runId}. Nothing changed.`,
+      };
+    }
+    const row = runRow(run, input.rowRef);
+    if (!row) {
+      return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
+    }
+    if (
+      input.expectedRevision !== undefined &&
+      input.expectedRevision !== row.revision
+    ) {
+      return {
+        ok: false,
+        code: "stale_revision",
+        text: `Row ${row.ref} is at revision ${row.revision}, not ${input.expectedRevision}. Re-read orchestrator_status; nothing changed.`,
+      };
+    }
+    if (input.action === "release") {
+      if (input.expectedAttemptId === undefined) {
+        return {
+          ok: false,
+          code: "invalid",
+          text: "A release needs `expectedAttemptId` from orchestrator_status.",
+        };
+      }
+      const latest = latestAttempt(row);
+      const expected = input.expectedAttemptId;
+      if (latest && expected !== latest.attemptId) {
+        return {
+          ok: false,
+          code: "stale_attempt",
+          text: `Row ${row.ref}'s latest attempt is ${latest.attemptId}, not ${expected ?? "null"}. Nothing changed.`,
+        };
+      }
+      if (!latest && expected !== null && !row.attemptsUnknown) {
+        return {
+          ok: false,
+          code: "missing_attempt",
+          text: `Row ${row.ref} has no recorded attempt; pass expectedAttemptId:null.`,
+        };
+      }
+      const phase = orchestratorChild?.state().phase;
+      if (phase === "reported") {
+        const released = orchestratorChild?.releaseReported("handoff") === true;
+        updateStatusIfBound();
+        return {
+          ok: true,
+          text: released
+            ? `Released the report-ready Build child for row ${row.ref}. Its report, TODOs, evidence and work-round budget are preserved; the child owns nothing now, so the parent may perform the required Git work. Nothing was accepted or skipped.`
+            : `The report-ready child for row ${row.ref} changed while it was being released; nothing was accepted. Re-read orchestrator_status.`,
+          details: {
+            runId: run.runId,
+            rowRef: row.ref,
+            revision: row.revision,
+            released,
+          },
+        };
+      }
+      if (phase === "idle" || phase === "disposed" || phase === undefined) {
+        return {
+          ok: true,
+          text: `No retained Build child for row ${row.ref}; it is already released and its recorded report is preserved. The parent may act on the worktree.`,
+          details: { runId: run.runId, rowRef: row.ref, released: false },
+        };
+      }
+      return {
+        ok: false,
+        code: "child_busy",
+        text: `The child is ${phase}; only a report-ready child can be released for handoff. Wait for its report, or use orchestrator_abort for a live child.`,
+      };
+    }
+    if (input.action === "prepare") return prepareRequiredMerge(input);
+    if (input.action === "finalize") return finalizeRequiredMerge(input);
+    return {
+      ok: false,
+      code: "invalid",
+      text: `Unknown action ${String(input.action)}.`,
+    };
+  }
+
   const parentTools = createParentToolRuntime({
     run: () => orchestratorRun,
     statusText: () => orchestratorStatusText(),
@@ -16811,9 +17335,22 @@ export default function workflowExtension(
     continueWork: async (input) => continueOrchestratorRow(input),
     abort: async (input) => abortOrchestratorRow(input.reason),
     accept: async (input) => {
-      const outcome = await orchestratorAcceptance.accept(input);
+      const run = orchestratorRun;
+      const row = run ? runRow(run, input.rowRef) : undefined;
+      // A required-Git row records verified work first; only finalize (after
+      // host proof of the exact commit) may mint the final receipt.
+      const verificationOnly = Boolean(
+        row?.requiredGit && row.gitHandoff?.phase !== "proof",
+      );
+      const outcome = await orchestratorAcceptance.accept({
+        ...input,
+        ...(verificationOnly ? { verificationOnly: true } : {}),
+      });
       if (!outcome.ok) {
         return { ok: false as const, code: outcome.code, text: outcome.text };
+      }
+      if (verificationOnly) {
+        return { ok: true as const, text: outcome.text, details: outcome.details };
       }
       const commitNote = await autoCommitAcceptedRow({
         rowRef: input.rowRef,
@@ -16825,6 +17362,7 @@ export default function workflowExtension(
         details: outcome.details,
       };
     },
+    gitHandoff: async (input) => gitHandoffOrchestratorRow(input),
     skip: async (input) => skipOrchestratorRow(input),
     startEligible: () => {
       if (workflowMode !== "orchestrator") {
@@ -20437,6 +20975,19 @@ export default function workflowExtension(
         return { block: true, reason: exclusion.reason } as any;
       }
     }
+    // ── Parent Orchestrator Git custody ── The parent owns index/history, but a
+    // raw `git merge` would bypass the typed handoff (and its policy/consent
+    // preflight). Refuse it under every commit mode; Direct Build is unchanged.
+    if (!inProcessChildContext && workflowMode === "orchestrator") {
+      const gateCommand = (event?.input as { command?: unknown } | undefined)?.command;
+      if (orchestratorParentMergeHit(String(gateCommand ?? ""))) {
+        return {
+          block: true,
+          reason:
+            "Orchestrator parent: `git merge` is blocked. The parent owns index/history only through `orchestrator_git_handoff` (prepare/finalize), which enforces policy and verified artifacts. Read-only git stays available; the child resolves conflicts in the worktree.",
+        } as any;
+      }
+    }
     // ── Managed worker readiness ── A worker reads its assignment first; a
     // mutation or shell call before acknowledgement is refused with a reason,
     // not silently allowed. Read-only inspection and its own TODOs stay open.
@@ -20895,12 +21446,28 @@ export default function workflowExtension(
     }
   }
 
+  /** Persist the parent commit outcome on the row (metadata, no revision bump). */
+  function recordCommitOutcome(
+    rowRef: string,
+    outcome: NonNullable<OrchestratorRunRow["commitOutcome"]>,
+  ): void {
+    const run = orchestratorRun;
+    if (!run) return;
+    orchestratorRun = {
+      ...run,
+      rows: run.rows.map((candidate) =>
+        candidate.ref === rowRef ? { ...candidate, commitOutcome: outcome } : candidate,
+      ),
+    };
+    persistState();
+    updateStatusIfBound();
+  }
+
   /**
-   * Parent-owned automatic commit for one ACCEPTED row. It never runs while a
-   * child exists or in a child session, never commits a sensitive/excluded or
-   * still-child-committed delta, and never touches paths that were dirty before
-   * the attempt baseline. A failed commit is reported and leaves acceptance
-   * intact; `/commit` remains the recovery.
+   * Parent commit policy for one ACCEPTED row: `allow` commits, `ask` asks a
+   * real host consent once, and `never` records an uncommitted outcome and
+   * advances. The child never commits. A required-Git row is committed only by
+   * `orchestrator_git_handoff` finalize, never here.
    */
   async function autoCommitAcceptedRow(input: {
     rowRef: string;
@@ -20913,14 +21480,123 @@ export default function workflowExtension(
     if (!row) return undefined;
     const latest = latestAttempt(row);
     if (!latest || latest.attemptId !== input.attemptId) return undefined;
-    if (row.contract.commitPolicy === "never") return undefined;
+    if (row.requiredGit) return undefined;
+    const ctx = currentSessionCtx as any;
+    const cwd = row.cwd ?? orchestratorRoot();
+    const trusted = ctx?.isProjectTrusted?.() === true;
+    const commitConfig = readCommitPolicyConfig(cwd, getAgentDir(), { trusted }).config;
+    const repoRoot = detectRepoRoot(cwd) ?? cwd;
+    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    const unmerged = runGitZ(repoRoot, ["ls-files", "-u"]);
+    const decision = decideAcceptedRowCommit({
+      policy: commitConfig.mode,
+      rowPolicy: row.contract.commitPolicy === "never" ? "never" : "inherit",
+      hasUI: ctx?.hasUI === true && typeof ctx?.ui?.select === "function",
+      mergeInProgress: mergeHead.ok && mergeHead.paths.length > 0,
+      unmergedIndex: unmerged.ok && unmerged.paths.length > 0,
+    });
+    const notify = (message: string, level: "info" | "warning" | "error"): void => {
+      try {
+        ctx?.ui?.notify?.(message, level);
+      } catch (_e) {
+        void _e;
+      }
+    };
+    if (decision.action === "skip") {
+      const reason = decision.skipReason ?? "policy";
+      const at = Date.now();
+      const note =
+        reason === "policy_never"
+          ? `Row ${row.ref} accepted; commit policy is never, so its changes were left uncommitted.`
+          : reason === "row_policy_never"
+            ? `Row ${row.ref} accepted; the row opts out of committing, so its changes were left uncommitted.`
+            : reason === "no_ui"
+              ? `Row ${row.ref} accepted; commit policy is ask but no user UI is available, so its changes were left uncommitted.`
+              : reason === "merge_in_progress"
+                ? `Row ${row.ref} accepted; a merge is in progress, so the ordinary commit was not attempted. Finish the merge before committing.`
+                : `Row ${row.ref} accepted; the index has unmerged paths, so the ordinary commit was not attempted.`;
+      recordCommitOutcome(input.rowRef, { state: "uncommitted", reason, at });
+      notify(note, reason === "merge_in_progress" || reason === "unmerged_index" ? "warning" : "info");
+      return note;
+    }
+    if (decision.action === "ask") {
+      const choice = await ctx.ui.select(`Commit accepted row ${row.ref}?`, [
+        "Allow once",
+        "Deny",
+      ]);
+      if (choice !== "Allow once") {
+        const note = `Row ${row.ref} accepted; the commit was not approved, so its changes were left uncommitted.`;
+        recordCommitOutcome(input.rowRef, {
+          state: "uncommitted",
+          reason: "denied",
+          at: Date.now(),
+        });
+        notify(note, "info");
+        return note;
+      }
+    }
+    const headBefore = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
+    recordCommitOutcome(input.rowRef, { state: "pending", at: Date.now() });
+    const note = await legacyAutoCommitAcceptedRow({ ...input, force: true });
+    const headAfter = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
+    const before = headBefore.ok ? headBefore.paths[0] : undefined;
+    const after = headAfter.ok ? headAfter.paths[0] : undefined;
+    if (after && after !== before) {
+      const changed = runGitZ(repoRoot, [
+        "diff-tree",
+        "--no-commit-id",
+        "--name-only",
+        "-r",
+        "HEAD",
+      ]);
+      recordCommitOutcome(input.rowRef, {
+        state: "committed",
+        head: after,
+        paths: changed.ok ? changed.paths : [],
+        at: Date.now(),
+      });
+      return note;
+    }
+    if (note?.includes("no row-owned changed paths")) {
+      recordCommitOutcome(input.rowRef, { state: "no_change", at: Date.now() });
+      return note;
+    }
+    recordCommitOutcome(input.rowRef, {
+      state: "uncommitted",
+      reason: note ? "commit_not_applied" : "no_commit_note",
+      at: Date.now(),
+    });
+    return note;
+  }
+
+  /**
+   * Parent-owned path-scoped commit for one ACCEPTED row. `autoCommitAcceptedRow`
+   * owns policy/consent; this runs only after that decision. It never runs in a
+   * child session, never commits a sensitive/excluded or still-child-committed
+   * delta, and never touches paths dirty before the attempt baseline. A failed
+   * commit is reported and leaves acceptance intact; `/commit` remains the
+   * recovery.
+   */
+  async function legacyAutoCommitAcceptedRow(input: {
+    rowRef: string;
+    attemptId: string | null;
+    force?: boolean;
+  }): Promise<string | undefined> {
+    if (workflowMode !== "orchestrator" || inProcessChildContext) return undefined;
+    const run = orchestratorRun;
+    if (!run) return undefined;
+    const row = runRow(run, input.rowRef);
+    if (!row) return undefined;
+    const latest = latestAttempt(row);
+    if (!latest || latest.attemptId !== input.attemptId) return undefined;
+    if (row.contract.commitPolicy === "never" && !input.force) return undefined;
     const ctx = currentSessionCtx as any;
     const cwd = row.cwd ?? orchestratorRoot();
     const trusted = ctx?.isProjectTrusted?.() === true;
     const commitConfig = readCommitPolicyConfig(cwd, getAgentDir(), {
       trusted,
     }).config;
-    if (commitConfig.mode !== "allow") return undefined;
+    if (commitConfig.mode !== "allow" && !input.force) return undefined;
     const repoRoot = detectRepoRoot(cwd) ?? cwd;
     const evidence = latest.evidence;
     const delta = evidence?.delta;
@@ -23445,6 +24121,9 @@ export default function workflowExtension(
             evidence,
             todos: summarizeChildTodos(settled.todos),
             outcome: "settled",
+            ...(settled.priorPolicyFacts && settled.priorPolicyFacts.length > 0
+              ? { priorPolicyFacts: settled.priorPolicyFacts }
+              : {}),
           });
           // Render from the RECORDED identity so the report quotes the row
           // revision the recording transition produced, not the pre-record one.

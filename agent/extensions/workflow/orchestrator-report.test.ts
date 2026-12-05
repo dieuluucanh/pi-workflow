@@ -418,6 +418,7 @@ test("the suggested action table never promotes a slice to Complete", () => {
     skippedOmitted: 0,
     externalBlocker: false,
     inScopeBlocker: false,
+    diagnostics: [],
   };
   const notEvaluatedEval: RowAcceptanceEvaluation = {
     ...satisfiedEval,
