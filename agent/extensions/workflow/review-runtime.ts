@@ -51,6 +51,7 @@ import {
   type ReviewSubmitPayloadLike,
   type ReviewTranscriptOp,
   type ReviewVerdict,
+  type ScopeAudit,
   ReviewTranscript as Transcript,
 } from "./review.ts";
 import { appendProviderAuthHint } from "./review-providers.ts";
@@ -154,6 +155,7 @@ export interface ReviewRuntimeDeps {
     findings: ReviewFinding[];
     round: number;
     modelLabel: string;
+    scopeAudit?: ScopeAudit;
   }) => { ok: boolean; path?: string; error?: string };
   log: (message: string, level?: "info" | "warning" | "error") => void;
   notify: (message: string, level?: "info" | "warning" | "error") => void;
@@ -406,6 +408,27 @@ export function buildPass1Prompt(input: {
     "`approve` means no required changes; use `revise` (or drop them). An approve",
     "that carries required changes is refused.",
     "",
+    "## Scope and simplicity audit (do this first)",
+    "",
+    "Before you look for defects, answer these against the USER's requirements —",
+    "not the plan's own scope claims:",
+    "",
+    "1. Restate the goal in one sentence.",
+    "2. Name the smallest viable change that would meet it.",
+    "3. List every new step, public tool, persisted state field or schema version,",
+    "   config flag and dependency, and say which requirement each serves ('none'",
+    "   is a finding).",
+    "4. Name any step removable without losing requirement coverage.",
+    "5. Name one different plausible shape (one row, many rows, another session,",
+    "   a restored run, a different caller) and whether the plan still holds.",
+    "6. List incident-specific constants and whether each is test-only or runtime.",
+    "",
+    "Put the audit in `review_submit.scopeAudit`. A materially over-built or",
+    "incident-tailored plan is a `revise` finding even when it is otherwise",
+    "correct; approve is refused unless the audit says `fits` and names no",
+    "removable step. The plan's 'Scope decision' or 'Target contract' text is the",
+    "author's claim, not authority.",
+    "",
     "## Additional reviewer guidance",
     "",
     "This guidance supplements the fixed review criteria in your system prompt and",
@@ -533,10 +556,11 @@ export function buildPass2Prompt(input: {
     "2. Did any revision drop or weaken a requirement, step, invariant, or verification",
     "   item that was present in the original plan? List anything lost — this is the",
     "   most important check.",
-    "3. Over-engineering check — do the required revisions add work the stated",
-    "   requirements do not need: extra layers, abstractions, configuration flags,",
-    "   dependencies, phases, or steps? Delete such a revision or mark it `deferred`",
-    "   instead of prescribing it.",
+    "3. Scope check — re-run the scope audit against the plan as revised. Did your",
+    "   revisions add work the requirements do not need (extra layers, abstractions,",
+    "   configuration flags, dependencies, phases, or steps), or did they leave an",
+    "   over-built or incident-specific plan in place? Delete the excess (or mark",
+    "   it `deferred`) and resubmit `scopeAudit` with the corrected verdict.",
     "4. Does the plan, with those revisions applied, still describe work that can be",
     "   executed without guessing?",
     "",
@@ -580,18 +604,27 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * created with the parent's model object; switching back to that same target
    * reuses it rather than resolving the same reference twice.
    */
-  const resolvedParentModels = new Map<string, unknown>();
-  const findParentModel = (provider: string, id: string): unknown => {
+  const resolvedParentModels = new Map<string, object | null>();
+  const findParentModel = (
+    provider: string,
+    id: string,
+  ): object | undefined => {
     const key = `${provider}\u0000${id}`;
-    if (resolvedParentModels.has(key)) return resolvedParentModels.get(key);
-    let found: unknown;
+    if (resolvedParentModels.has(key)) {
+      return resolvedParentModels.get(key) ?? undefined;
+    }
+    let found: object | null = null;
     try {
-      found = deps.findModel(provider, id);
+      // The parent registry hands back an opaque provider model object. A
+      // non-object answer is treated as "not pre-resolved" so the child
+      // resolves the model in its own runtime (the supported fallback path).
+      const value: unknown = deps.findModel(provider, id);
+      found = value !== null && typeof value === "object" ? value : null;
     } catch {
-      found = undefined;
+      found = null;
     }
     resolvedParentModels.set(key, found);
-    return found;
+    return found ?? undefined;
   };
   /** True while `runRound` is in flight (gates prompt routing). */
   let roundActive = false;
@@ -1044,6 +1077,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
                 findings: payload.findings,
                 round: state?.round ?? 1,
                 modelLabel: session?.modelLabel ?? "reviewer",
+                ...(payload.scopeAudit
+                  ? { scopeAudit: payload.scopeAudit }
+                  : {}),
               });
               if (!written.ok) return { ok: false, error: written.error };
               if (state) {
@@ -1053,6 +1089,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
                 // The submitted count, not the parsed note count: the round
                 // decision needs to tell "asked for N, parsed 0" apart.
                 state.requiredChanges = payload.requiredChanges;
+                if (payload.scopeAudit) state.scopeAudit = payload.scopeAudit;
               }
               gate.notifySubmitted(payload);
               return { ok: true, path: written.path };

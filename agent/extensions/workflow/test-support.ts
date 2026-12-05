@@ -662,6 +662,8 @@ export interface ScriptedReviewSubmission {
     change: string;
   }>;
   summary?: string;
+  /** Explicit scope audit; the helper supplies a bounded `fits` default. */
+  scopeAudit?: Record<string, unknown>;
 }
 
 /**
@@ -673,6 +675,19 @@ export async function submitReviewRound(
   submission: ScriptedReviewSubmission,
 ): Promise<void> {
   const findings = [...(submission.findings ?? [])];
+  // The scripted reviewer exercises the lifecycle, not plan scope. Supply a
+  // bounded `fits` audit so `approve` reaches the path under test instead of
+  // being refused by the scope gate every scripted approval would otherwise hit.
+  const scopeAudit = submission.scopeAudit ?? {
+    goal: "Meet the plan requirement under test.",
+    smallestViable: "The submitted plan steps.",
+    addedSurface: [],
+    removableSteps: [],
+    secondShape: "The same plan holds for a different caller or restored run.",
+    incidentSpecific: [],
+    verdict: "fits",
+    rationale: "Scripted review fixture; scope is fixed by the test.",
+  };
   await capture.tools.review_submit.execute(
     "submit",
     {
@@ -680,6 +695,7 @@ export async function submitReviewRound(
       verdict: submission.verdict,
       summary: submission.summary ?? `${submission.verdict} submission`,
       ...(submission.revisions ? { revisions: submission.revisions } : {}),
+      scopeAudit,
     },
     undefined,
     undefined,

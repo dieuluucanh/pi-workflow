@@ -26,6 +26,19 @@ const HIGH_FINDING = {
   disposition: "accepted" as const,
 };
 
+const SCOPE_AUDIT_FITS = {
+  goal: "Export rows to CSV.",
+  smallestViable: "One writer step and one route step.",
+  addedSurface: [],
+  removableSteps: [],
+  secondShape:
+    "The same two steps hold for one row or many rows and for a restored run.",
+  incidentSpecific: [],
+  verdict: "fits" as const,
+  rationale:
+    "Both steps map to the stated requirement and add no speculative surface.",
+};
+
 test("review_submit appends Reviewer Revisions and never replaces the body", async () => {
   const writes: Array<Record<string, unknown>> = [];
   const tool = createReviewSubmitTool({
@@ -168,6 +181,7 @@ test("approve with a required change is refused and writes nothing", async () =>
       verdict: "approve",
       summary: "Looks good — one small fix.",
       revisions: [{ step: "2", change: "Register the route in the app." }],
+      scopeAudit: SCOPE_AUDIT_FITS,
     },
     undefined,
     undefined,
@@ -191,7 +205,12 @@ test("approve with no required changes is accepted", async () => {
 
   const result = await tool.execute(
     "id",
-    { findings: [], verdict: "approve", summary: "Plan is sound." },
+    {
+      findings: [],
+      verdict: "approve",
+      summary: "Plan is sound.",
+      scopeAudit: SCOPE_AUDIT_FITS,
+    },
     undefined,
     undefined,
     {},
@@ -202,6 +221,114 @@ test("approve with no required changes is accepted", async () => {
   assert.equal(writes[0]!.verdict, "approve");
   assert.ok(!result.content[0].text.includes("nothing to revise"));
   assert.ok(result.content[0].text.includes("Now call review_pass_done"));
+});
+
+test("approve without a scope audit is refused and writes nothing", async () => {
+  const writes: ReviewSubmitPayload[] = [];
+  const tool = makeTool(async (payload) => {
+    writes.push(payload);
+  });
+
+  const result = await tool.execute(
+    "id",
+    { findings: [], verdict: "approve", summary: "Plan is sound." },
+    undefined,
+    undefined,
+    {},
+  );
+
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /approve refused.*scopeAudit/s);
+  assert.equal(writes.length, 0, "no plan write without a scope audit");
+});
+
+test("approve is refused when the audit says the plan is over-built", async () => {
+  const writes: ReviewSubmitPayload[] = [];
+  const tool = makeTool(async (payload) => {
+    writes.push(payload);
+  });
+
+  const result = await tool.execute(
+    "id",
+    {
+      findings: [],
+      verdict: "approve",
+      summary: "Correct, but too large.",
+      scopeAudit: { ...SCOPE_AUDIT_FITS, verdict: "over-built" },
+    },
+    undefined,
+    undefined,
+    {},
+  );
+
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /over-built/);
+  assert.match(result.content[0].text, /Use revise/);
+  assert.equal(writes.length, 0);
+});
+
+test("approve is refused while the audit names a removable step", async () => {
+  const writes: ReviewSubmitPayload[] = [];
+  const tool = makeTool(async (payload) => {
+    writes.push(payload);
+  });
+
+  const result = await tool.execute(
+    "id",
+    {
+      findings: [],
+      verdict: "approve",
+      summary: "Correct.",
+      scopeAudit: { ...SCOPE_AUDIT_FITS, removableSteps: ["2"] },
+    },
+    undefined,
+    undefined,
+    {},
+  );
+
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /removable step\(s\) 2/);
+  assert.equal(writes.length, 0);
+});
+
+test("a non-fits revise must name the cut in at least one revision", async () => {
+  const writes: ReviewSubmitPayload[] = [];
+  const tool = makeTool(async (payload) => {
+    writes.push(payload);
+  });
+
+  const refused = await tool.execute(
+    "id",
+    {
+      findings: [HIGH_FINDING],
+      verdict: "revise",
+      summary: "Too large.",
+      scopeAudit: { ...SCOPE_AUDIT_FITS, verdict: "over-built" },
+    },
+    undefined,
+    undefined,
+    {},
+  );
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /no required revision names the cut/);
+  assert.equal(writes.length, 0);
+
+  const accepted = await tool.execute(
+    "id-2",
+    {
+      findings: [HIGH_FINDING],
+      verdict: "revise",
+      summary: "Too large.",
+      scopeAudit: { ...SCOPE_AUDIT_FITS, verdict: "over-built" },
+      revisions: [{ step: "2", change: "Drop the speculative cache layer." }],
+    },
+    undefined,
+    undefined,
+    {},
+  );
+  assert.equal(accepted.isError, undefined, accepted.content[0].text);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0]!.scopeAudit?.verdict, "over-built");
 });
 
 for (const verdict of ["revise", "block"] as const) {

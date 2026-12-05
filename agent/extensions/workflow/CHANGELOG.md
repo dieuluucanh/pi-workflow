@@ -87,6 +87,19 @@ All notable changes to this package are documented in this file.
 
 ## [Unreleased] — Direct Build initializes before continuing
 
+### Changed
+
+- Review Mode now requires an explicit scope/simplicity audit with every
+  `review_submit` (`scopeAudit`). The reviewer restates the user's goal, names
+  the smallest viable change, lists every added step/tool/state/schema/config/
+  dependency and the requirement it serves, names removable steps, tests a
+  different plausible run shape, and lists incident-specific constants. An
+  `approve` is refused unless the audit says `fits` and names no removable step;
+  an over-built or incident-tailored plan must be `revise`d with the cut. The
+  fixed criteria gain a sixth, **Generality and incident fit**, and criterion 5
+  now requires the explicit smallest-viable-change comparison. The audit is
+  persisted on the review state and the `workflow-review-submitted` entry.
+
 ### Fixed
 
 - An approved Direct Build no longer seeds a synthesized title row. The kickoff
@@ -108,6 +121,9 @@ All notable changes to this package are documented in this file.
 - The stale `sync` action claim is removed from the tool surface and docs; the
   Direct Build panel still starts at the next open row, with bare `/todos`
   listing every row (lowercase command name is matched exactly).
+- A review `approve` can no longer be submitted without a scope audit, so a
+  plan that is merely correct but materially over-built (or keyed to one
+  incident) cannot pass as reviewed.
 
 ## [0.19.0] — Orchestrator child commit policy
 

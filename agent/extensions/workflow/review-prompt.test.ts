@@ -80,11 +80,11 @@ test("Review settings: legacy chunkedSubmit/chunkChars keys are ignored, not fat
   assert.ok(!("chunkChars" in junk));
 });
 
-test("REVIEW_CRITERIA has exactly five numbered criteria in priority order", () => {
+test("REVIEW_CRITERIA has exactly six numbered criteria in priority order", () => {
   const numbered = CRITERIA_TEXT.split("\n").filter((line) =>
     /^\d+\. /.test(line),
   );
-  assert.equal(numbered.length, 5, `expected 5 numbered criteria, got:\n${CRITERIA_TEXT}`);
+  assert.equal(numbered.length, 6, `expected 6 numbered criteria, got:\n${CRITERIA_TEXT}`);
 
   assert.match(CRITERIA_TEXT, /Framework alignment/);
   assert.match(CRITERIA_TEXT, /Industry best practice/);
@@ -94,9 +94,16 @@ test("REVIEW_CRITERIA has exactly five numbered criteria in priority order", () 
   const fifth = numbered[4] ?? "";
   assert.match(fifth, /simplicity/i);
   assert.match(fifth, /over-engineering/i);
+  assert.match(CRITERIA_TEXT, /smallest viable change/i);
+  assert.match(CRITERIA_TEXT, /persisted state/i);
+
+  const sixth = numbered[5] ?? "";
+  assert.match(sixth, /Generality and incident fit/i);
+  assert.match(sixth, /incident/i);
+  assert.match(CRITERIA_TEXT, /confine the specifics to tests/i);
 });
 
-test("REVIEW_SYSTEM_PROMPT embeds the fixed criteria heading and criterion 5", () => {
+test("REVIEW_SYSTEM_PROMPT embeds the fixed criteria heading and both scope criteria", () => {
   assert.ok(
     REVIEW_SYSTEM_PROMPT.includes(
       "## Review criteria (fixed; in priority order)",
@@ -104,6 +111,17 @@ test("REVIEW_SYSTEM_PROMPT embeds the fixed criteria heading and criterion 5", (
   );
   assert.ok(REVIEW_SYSTEM_PROMPT.includes(CRITERIA_TEXT));
   assert.match(REVIEW_SYSTEM_PROMPT, /5\. Simplicity and over-engineering/);
+  assert.match(REVIEW_SYSTEM_PROMPT, /6\. Generality and incident fit/);
+});
+
+test("REVIEW_SYSTEM_PROMPT makes the scope audit a required pre-finding step", () => {
+  assert.ok(
+    REVIEW_SYSTEM_PROMPT.includes("## Scope and simplicity audit (required)"),
+  );
+  assert.match(REVIEW_SYSTEM_PROMPT, /scopeAudit\.verdict = 'fits'/);
+  assert.match(REVIEW_SYSTEM_PROMPT, /author's claim, not authority/);
+  // The old restraint must not forbid the reviewer from naming a cut.
+  assert.match(REVIEW_SYSTEM_PROMPT, /required revision, not a replacement/);
 });
 
 test("resolveReviewPrompt returns project/global guidance and never replaces the criteria", () => {
@@ -161,6 +179,12 @@ test("buildPass1Prompt emits the guidance under Additional reviewer guidance", (
 
   assert.ok(prompt.includes("## Additional reviewer guidance"));
   assert.ok(prompt.includes(guidance));
+  // The scope audit is placed where the reviewer reads before finding defects.
+  assert.ok(prompt.includes("## Scope and simplicity audit (do this first)"));
+  assert.ok(prompt.includes("Put the audit in `review_submit.scopeAudit`"));
+  assert.ok(prompt.includes("smallest viable change"));
+  assert.ok(prompt.includes("incident-specific constants"));
+  assert.ok(prompt.includes("different plausible shape"));
   assert.ok(!prompt.includes("## Your review guidance (authoritative)"));
   // The prompt states the criteria cannot be removed (they live in the system prompt).
   assert.ok(
@@ -170,14 +194,15 @@ test("buildPass1Prompt emits the guidance under Additional reviewer guidance", (
   );
 });
 
-test("buildPass2Prompt diffs the appended revisions and keeps the over-engineering check", () => {
+test("buildPass2Prompt diffs the appended revisions and keeps the scope check", () => {
   const base = buildPass2Prompt({
     planPath: ".pi/plans/x.md",
     originalPlan: PLAN,
     rewrittenPlan: PLAN,
     findings: [FINDING],
   });
-  assert.ok(base.includes("Over-engineering check"));
+  assert.ok(base.includes("Scope check"));
+  assert.ok(base.includes("resubmit `scopeAudit`"));
   assert.ok(base.includes("(no differences)"));
 
   const appended = `${PLAN}\n\n## Reviewer Revisions (round 1)\n\n- change`;
@@ -187,7 +212,7 @@ test("buildPass2Prompt diffs the appended revisions and keeps the over-engineeri
     rewrittenPlan: appended,
     findings: [FINDING],
   });
-  assert.ok(changed.includes("Over-engineering check"));
+  assert.ok(changed.includes("Scope check"));
   assert.ok(changed.includes("Reviewer Revisions"));
   assert.ok(!changed.includes("(no differences)"));
 });
@@ -333,7 +358,7 @@ test("buildPass2Prompt carries the same previous-round section", () => {
     ),
   );
   // Still the verifying pass, and still diffing the revisions.
-  assert.ok(prompt.includes("Over-engineering check"));
+  assert.ok(prompt.includes("Scope check"));
   assert.ok(prompt.includes("Reviewer Revisions"));
 });
 
