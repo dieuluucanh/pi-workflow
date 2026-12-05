@@ -21,6 +21,7 @@ import {
   DEFAULT_COMMIT_POLICY_CONFIG,
   WORKFLOW_SETTINGS_KEY,
   armCommitAuthorization,
+  commitScopeMatches,
   buildCommitPrompt,
   coerceCommitPolicyConfig,
   commitConfigPaths,
@@ -733,4 +734,32 @@ test("decideCommitGate: an excluded path blocks before the authorization exempti
     }),
     "allow",
   );
+});
+
+test("commitScopeMatches: approval binds HEAD + index tree, and fails closed", () => {
+  const scope = { repoRoot: "C:/repo", head: "a".repeat(40), indexTree: "b".repeat(40) };
+  assert.equal(commitScopeMatches(undefined, { head: "x", indexTree: "y" }), true);
+  assert.equal(commitScopeMatches(scope, undefined), false);
+  assert.equal(
+    commitScopeMatches(scope, { head: scope.head, indexTree: scope.indexTree }),
+    true,
+  );
+  assert.equal(
+    commitScopeMatches(scope, { head: scope.head, indexTree: "c".repeat(40) }),
+    false,
+    "content staged after consent must not match",
+  );
+  assert.equal(
+    commitScopeMatches(scope, { head: "d".repeat(40), indexTree: scope.indexTree }),
+    false,
+  );
+});
+
+test("armCommitAuthorization carries the scope and a one-use cap", () => {
+  const scope = { repoRoot: "C:/repo", head: "a".repeat(40), indexTree: "b".repeat(40) };
+  const auth = armCommitAuthorization({ flowId: "f", now: 10, maxCommits: 1, scope });
+  assert.deepEqual(auth.scope, scope);
+  assert.equal(auth.maxCommits, 1);
+  assert.equal(isAuthorizationActive(auth, 10), true);
+  assert.equal(isAuthorizationActive({ ...auth, commits: 1 }, 10), false);
 });

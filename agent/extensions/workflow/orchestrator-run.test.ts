@@ -424,10 +424,10 @@ function rowOf(run: OrchestratorRun, ref = "1"): OrchestratorRunRow {
 }
 
 test("run v2: a new row starts at revision 0 with an empty attempt history", () => {
-  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 7);
+  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 8);
   assert.equal(ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION, 1);
   const run = createOrchestratorRun({ title: "defaults", steps: ["one"], now: 10 });
-  assert.equal(run.schemaVersion, 7);
+  assert.equal(run.schemaVersion, 8);
   const row = rowOf(run);
   assert.equal(row.revision, 0);
   assert.deepEqual(row.attempts, []);
@@ -1112,7 +1112,7 @@ test("run v2: a new snapshot round-trips every new field", () => {
 
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(accepted.run)));
   assert.deepEqual(restored, accepted.run);
-  assert.equal(restored?.schemaVersion, 7);
+  assert.equal(restored?.schemaVersion, 8);
   assert.equal(restored?.rows[0]?.attempts.length, 2);
 });
 
@@ -1146,7 +1146,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
       `revision ${String(revision)} must be rejected`,
     );
   }
-  for (const version of [0, 8, 99, undefined, "1"]) {
+  for (const version of [0, 9, 99, undefined, "1"]) {
     assert.equal(
       restoreOrchestratorRun({ ...base, schemaVersion: version }),
       undefined,
@@ -1155,7 +1155,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
   }
   assert.equal(
     restoreOrchestratorRun({ ...base, schemaVersion: 3 })?.schemaVersion,
-    7,
+    8,
     "a v3 snapshot loads and migrates to the current shape",
   );
 
@@ -1778,12 +1778,127 @@ test("run v6: row commitPolicy never persists; an old v5 row migrates to inherit
   assert.equal(rowOf(run).contract.commitPolicy, "never");
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(run)));
   assert.equal(restored?.rows[0]?.contract.commitPolicy, "never");
-  assert.equal(restored?.schemaVersion, 7);
+  assert.equal(restored?.schemaVersion, 8);
 
   const old = JSON.parse(JSON.stringify(run));
   old.schemaVersion = 5;
   delete old.rows[0].contract.commitPolicy;
   const migrated = restoreOrchestratorRun(old);
-  assert.equal(migrated?.schemaVersion, 7);
+  assert.equal(migrated?.schemaVersion, 8);
   assert.equal(migrated?.rows[0]?.contract.commitPolicy, "inherit");
+});
+
+test("run v8: requiredGit, gitHandoff and commitOutcome survive a reload", () => {
+  const run = createOrchestratorRun({ title: "git", steps: ["merge"], now: 1 });
+  const first = "a".repeat(40);
+  const source = "b".repeat(40);
+  const tree = "c".repeat(40);
+  const base = {
+    ...run,
+    rows: [
+      {
+        ...run.rows[0]!,
+        requiredGit: { branch: "main", firstParent: first, source },
+        gitHandoff: {
+          phase: "artifact_verified" as const,
+          attemptId: "a1",
+          revision: 0,
+          reviewedSnapshot: {
+            repoRoot: "/repo",
+            branch: "main",
+            head: first,
+            mergeHead: source,
+            tree,
+            paths: [{ path: "src/a.ts", mode: "100644", blob: tree }],
+            at: 5,
+          },
+          writeIntent: {
+            operation: "merge_commit" as const,
+            tree,
+            firstParent: first,
+            secondParent: source,
+            branch: "main",
+            at: 6,
+          },
+          artifactProof: {
+            head: tree,
+            tree,
+            firstParent: first,
+            secondParent: source,
+            branch: "main",
+            at: 7,
+          },
+        },
+        commitOutcome: { state: "committed" as const, head: tree, paths: ["src/a.ts"], at: 8 },
+      },
+    ],
+  };
+  const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(base)));
+  assert.ok(restored);
+  const row = restored.rows[0]!;
+  assert.deepEqual(row.requiredGit, { branch: "main", firstParent: first, source });
+  assert.equal(row.gitHandoff?.phase, "artifact_verified");
+  assert.equal(row.gitHandoff?.reviewedSnapshot?.tree, tree);
+  assert.equal(row.gitHandoff?.artifactProof?.head, tree);
+  assert.deepEqual(row.commitOutcome, {
+    state: "committed",
+    head: tree,
+    paths: ["src/a.ts"],
+    at: 8,
+  });
+});
+
+test("run v7: legacy handoff phases are held for review, never upgraded to proof", () => {
+  const run = createOrchestratorRun({ title: "legacy", steps: ["merge"], now: 1 });
+  const first = "a".repeat(40);
+  const source = "b".repeat(40);
+  const legacy = (handoff: Record<string, unknown>) => ({
+    ...JSON.parse(JSON.stringify(run)),
+    schemaVersion: 7,
+    rows: [
+      {
+        ...run.rows[0]!,
+        requiredGit: { branch: "main", firstParent: first, source },
+        gitHandoff: handoff,
+      },
+    ],
+  });
+
+  const prepared = restoreOrchestratorRun(legacy({ phase: "prepared" }));
+  assert.equal(prepared?.rows[0]?.gitHandoff?.phase, "repair_needed");
+  assert.match(String(prepared?.rows[0]?.gitHandoff?.repairReason), /fingerprint|preflight/i);
+
+  const proof = restoreOrchestratorRun(
+    legacy({
+      phase: "proof",
+      proof: { head: first, firstParent: first, secondParent: source, at: 3 },
+    }),
+  );
+  assert.equal(proof?.rows[0]?.gitHandoff?.phase, "repair_needed");
+  assert.equal(proof?.rows[0]?.gitHandoff?.proof?.head, first);
+
+  const verified = restoreOrchestratorRun(
+    legacy({ phase: "verified_pending_git", candidate: ["src/a.ts"] }),
+  );
+  assert.equal(verified?.rows[0]?.gitHandoff?.phase, "verified_pending_git");
+  assert.match(String(verified?.rows[0]?.gitHandoff?.repairReason), /fresh candidate review/i);
+});
+
+test("run v8: a Git-bearing row that cannot be reconciled is salvaged with a reason", () => {
+  const run = createOrchestratorRun({ title: "salvage", steps: ["merge"], now: 1 });
+  const broken = {
+    ...JSON.parse(JSON.stringify(run)),
+    rows: [
+      {
+        ...run.rows[0]!,
+        revision: -1,
+        requiredGit: { branch: "main", firstParent: "a".repeat(40), source: "b".repeat(40) },
+      },
+    ],
+  };
+  const restored = restoreOrchestratorRun(broken);
+  assert.ok(restored);
+  assert.equal(restored.rows.length, 1);
+  assert.match(String(restored.rows[0]?.repairReason), /reconciled|restored/i);
+  assert.equal(restored.rows[0]?.requiredGit?.branch, "main");
 });

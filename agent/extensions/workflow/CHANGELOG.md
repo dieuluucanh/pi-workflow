@@ -1,3 +1,19 @@
+## 0.20.0 — terminal-run merge recovery (2026-12-05)
+
+- Run schema 8 round-trips `requiredGit`, the full `gitHandoff` state and
+  `commitOutcome`; unreconcilable records are held in `repair_needed` and a
+  Git-bearing row is never silently dropped on restore.
+- Handoff phases now cover `prepare_intent`, `pending_consent`, `write_intent`,
+  `artifact_verified`, `stopped` and `repair_needed`; write intent is persisted
+  before the first live Git write and a reload reconciles it instead of replaying.
+- New parent-only `orchestrator_git_recovery` tool: read-only `preview`, explicit
+  `adopt`, and one proved `finalize` for a merge left open by a terminal run.
+  It never reopens the run, accepts a row or dispatches later rows.
+- Reviewed candidates are built in a scratch index and every would-be staged
+  path is shown; unrelated paths and stale consent are refused.
+- `runBoundedGitSync` accepts an invocation-only `env`; recovery reads refuse
+  inherited Git redirection.
+
 # Changelog
 
 All notable changes to this package are documented in this file.

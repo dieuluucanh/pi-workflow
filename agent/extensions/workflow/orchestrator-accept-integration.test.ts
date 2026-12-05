@@ -882,7 +882,10 @@ test("accept: a required merge verifies, then finalize proves and completes it",
   }
 });
 
-test("accept: prepare refuses a retained child and never releases inline", async () => {
+// The fixture below prepares twice without a live child: it proves duplicate
+// preparation is inert, NOT that a retained child is refused. Keep the title
+// honest until a fixture with a real report-ready child covers that case.
+test("accept: a second prepare is inert and never releases a child inline", async () => {
   let branch = "";
   let firstParent = "";
   let source = "";
@@ -938,7 +941,9 @@ test("accept: prepare refuses a retained child and never releases inline", async
   }
 });
 
-test("accept: finalize unblocks the next row at the cap boundary", async () => {
+// This row's budget is not exhausted in this fixture, so the title names the
+// behaviour it proves (finalize unblocks the next row), not a cap boundary.
+test("accept: finalize unblocks the next row after proof", async () => {
   let branch = "";
   let firstParent = "";
   let source = "";

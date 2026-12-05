@@ -58,6 +58,19 @@ export interface GitHandoffRequest {
   evidenceSummary?: string;
 }
 
+export interface GitRecoveryRequest {
+  action: "preview" | "adopt" | "finalize";
+  runId: string;
+  rowRef: string;
+  attemptId: string | null;
+  revision: number;
+  branch?: string;
+  firstParent?: string;
+  source?: string;
+  previewToken?: string;
+  evidenceSummary?: string;
+}
+
 export interface SkipRequest {
   rowRef: string;
   expectedRunId: string;
@@ -119,6 +132,15 @@ export interface ParentToolPorts {
   >;
   /** Parent-only custody / required-Git handoff (never a child route). */
   gitHandoff?: (input: GitHandoffRequest) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /**
+   * Parent-only recovery of a merge left open by a TERMINAL run. It is a
+   * separate route from the run-bound handoff so a terminal run is honoured
+   * while the exact open merge can still be previewed and adopted.
+   */
+  gitRecovery?: (input: GitRecoveryRequest) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
@@ -629,6 +651,86 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         return accepted.ok
           ? { ok: true, tool: name, text: accepted.text, details: accepted.details }
           : { ok: false, tool: name, code: accepted.code, text: accepted.text };
+      }
+
+      if (name === "orchestrator_git_recovery") {
+        const recovery = ports.gitRecovery;
+        if (!recovery) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "Terminal-run Git recovery is not bound in this session; nothing changed.",
+          };
+        }
+        const action = input.action;
+        if (action !== "preview" && action !== "adopt" && action !== "finalize") {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_git_recovery `action` must be preview, adopt or finalize.",
+          };
+        }
+        const runId = typeof input.runId === "string" ? input.runId.trim() : "";
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const attemptId =
+          input.attemptId === null
+            ? null
+            : typeof input.attemptId === "string"
+              ? input.attemptId.trim()
+              : undefined;
+        const revision = input.revision;
+        if (!runId) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_git_recovery requires the terminal `runId`." };
+        }
+        if (!rowRef) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_git_recovery requires `rowRef`." };
+        }
+        if (attemptId === undefined) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_git_recovery requires `attemptId`; null only when the row never recorded an attempt." };
+        }
+        if (
+          typeof revision !== "number" ||
+          !Number.isSafeInteger(revision) ||
+          revision < 0
+        ) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_git_recovery requires `revision` as the sealed ROW revision (a non-negative integer).",
+          };
+        }
+        const outcome = await recovery({
+          action,
+          runId,
+          rowRef,
+          attemptId,
+          revision,
+          ...(typeof input.branch === "string" && input.branch.trim()
+            ? { branch: input.branch.trim() }
+            : {}),
+          ...(typeof input.firstParent === "string" && input.firstParent.trim()
+            ? { firstParent: input.firstParent.trim() }
+            : {}),
+          ...(typeof input.source === "string" && input.source.trim()
+            ? { source: input.source.trim() }
+            : {}),
+          ...(typeof input.previewToken === "string" && input.previewToken.trim()
+            ? { previewToken: input.previewToken.trim() }
+            : {}),
+          ...(typeof input.evidenceSummary === "string" && input.evidenceSummary.trim()
+            ? {
+                evidenceSummary: input.evidenceSummary
+                  .trim()
+                  .slice(0, MAX_ACCEPT_EVIDENCE_CHARS),
+              }
+            : {}),
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
       }
 
       if (name === "orchestrator_git_handoff") {

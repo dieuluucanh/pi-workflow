@@ -644,3 +644,30 @@ released or live-verified.
 - **Persistence versions:** run schema 5 (v1–v4 readers retained), accept schema
   3, tools 7, adapter 8, mission 12; child marker stays v3 with its legacy
   reader.
+
+## Recovering a merge left open by a terminal run
+
+A terminal run (`incomplete`, `cancelled`, `completed`) cannot hand off Git work.
+That is deliberate: the run's rounds, dispositions and TODOs are sealed.
+
+If an approved merge is still open, use the separate parent-only recovery route:
+
+1. `orchestrator_git_recovery` `action:"preview"` with the sealed
+   `runId`/`rowRef`/`attemptId`/`revision` and the exact `branch`,
+   `firstParent`, `source`. It is read-only and prints the branch, both parents,
+   the candidate tree and every path it would commit. Unrelated staged or
+   untracked paths, unresolved conflicts, a foreign sequencer operation and any
+   inherited `GIT_DIR`/`GIT_INDEX_FILE`/config redirection are refused.
+2. `action:"adopt"` with that `previewToken` and the same identity. It requires a
+   real host decision and records a `workflow-git-recovery` session entry; it
+   performs no Git write.
+3. `action:"finalize"` re-verifies the exact candidate, applies
+   `allow`/`ask`/`never`, and commits only the reviewed paths. It proves the
+   exact two-parent commit, the candidate tree and cleared merge state, and
+   records a Git receipt.
+
+Recovery never reopens the run, accepts a row, charges a work round or
+dispatches later rows. A proved artifact is not acceptance of the sealed row.
+Under `never` stop for user instruction; under `ask` the user sees the exact
+scope once. If the repository changes after the review or consent, the approval
+is stale and nothing is written.

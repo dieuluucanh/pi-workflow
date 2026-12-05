@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_GIT_TIMEOUT_MS,
   MAX_GIT_OUTPUT_CHARS,
+  redirectingGitEnvKey,
   runBoundedGitSync,
   type BoundedGitOptions,
 } from "./git-bounded.ts";
@@ -82,4 +83,41 @@ test("git-bounded: output is truncated at the configured bound", () => {
 test("git-bounded: defaults are bounded constants", () => {
   assert.equal(DEFAULT_GIT_TIMEOUT_MS, 60_000);
   assert.equal(MAX_GIT_OUTPUT_CHARS, 64_000);
+});
+
+test("git-bounded: an injected env is passed to the child without mutating process.env", () => {
+  const before = process.env.GIT_OPTIONAL_LOCKS;
+  let seen: Record<string, string | undefined> | undefined;
+  const spawnSync = ((_cmd: string, _args: string[], options: any) => {
+    seen = options.env;
+    return { status: 0, stdout: "", stderr: "" };
+  }) as unknown as NonNullable<BoundedGitOptions["spawnSync"]>;
+  runBoundedGitSync(["status"], "C:/repo", {
+    spawnSync,
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_INDEX_FILE: "C:/tmp/idx" },
+  });
+  assert.equal(seen?.GIT_OPTIONAL_LOCKS, "0");
+  assert.equal(seen?.GIT_INDEX_FILE, "C:/tmp/idx");
+  assert.equal(process.env.GIT_OPTIONAL_LOCKS, before);
+});
+
+test("git-bounded: recovery reads refuse an inherited redirecting variable", () => {
+  assert.equal(redirectingGitEnvKey({}), undefined);
+  for (const key of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+  ]) {
+    assert.equal(
+      redirectingGitEnvKey({ [key]: "x" }),
+      key,
+      `${key} must be refused before any git process starts`,
+    );
+  }
+  assert.equal(redirectingGitEnvKey({ GIT_DIR: "" }), undefined);
 });

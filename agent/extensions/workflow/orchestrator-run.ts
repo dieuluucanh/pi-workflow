@@ -40,7 +40,7 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 7 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 8 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
@@ -48,6 +48,7 @@ export const ORCHESTRATOR_RUN_V3_SCHEMA_VERSION = 3 as const;
 export const ORCHESTRATOR_RUN_V4_SCHEMA_VERSION = 4 as const;
 export const ORCHESTRATOR_RUN_V5_SCHEMA_VERSION = 5 as const;
 export const ORCHESTRATOR_RUN_V6_SCHEMA_VERSION = 6 as const;
+export const ORCHESTRATOR_RUN_V7_SCHEMA_VERSION = 7 as const;
 /** Every schema version this module can migrate to the current shape. */
 const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
@@ -56,6 +57,7 @@ const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_V4_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V5_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V6_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V7_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
@@ -247,9 +249,66 @@ export type OrchestratorCommitOutcome =
   | { state: "uncommitted"; reason: string; at: number }
   | { state: "failed"; reason: string; at: number };
 
+/**
+ * Parent-only required-merge handoff phases. Every phase that can be observed
+ * across a reload is durable; the child never reads or writes any of them.
+ *
+ * - `prepare_intent`  — persisted BEFORE the merge write, so a partial write is
+ *                       recoverable as observed state instead of "nothing ran".
+ * - `prepared`        — the exact open merge was verified after prepare.
+ * - `verified_pending_git` — the row's work was verified; the merge is unproven.
+ * - `pending_consent` — a reviewed candidate waits for the one `ask` decision.
+ * - `write_intent`    — persisted BEFORE the merge commit.
+ * - `artifact_verified` — a proof receipt exists (the row still needs its
+ *                       acceptance gate; this phase is never acceptance).
+ * - `stopped`         — policy/UI/user refused; nothing was written.
+ * - `repair_needed`   — state could not be reconciled safely; operator review.
+ */
+export type OrchestratorGitHandoffPhase =
+  | "prepare_intent"
+  | "prepared"
+  | "verified_pending_git"
+  | "pending_consent"
+  | "write_intent"
+  | "artifact_verified"
+  | "stopped"
+  | "repair_needed";
+
+/** One exact staged path of the reviewed candidate tree. */
+export interface OrchestratorReviewedPath {
+  path: string;
+  /** Octal file mode as Git stores it (`100644`, `100755`, `120000`, `160000`). */
+  mode: string;
+  /** Blob/tree object id written to the index for this path. */
+  blob: string;
+}
+
+/** The reviewed, reload-safe candidate a finalize is authorized against. */
+export interface OrchestratorReviewedSnapshot {
+  repoRoot: string;
+  branch: string;
+  head: string;
+  mergeHead: string;
+  /** The exact tree the reviewed index would produce. */
+  tree: string;
+  paths: OrchestratorReviewedPath[];
+  at: number;
+}
+
+/**
+ * The host decision that authorized one live write. It records provenance only;
+ * it is never reusable authority and is never replayed after a reload.
+ */
+export interface OrchestratorConsentScope {
+  decisionId: string;
+  policy: "allow" | "ask";
+  reviewedAt: number;
+  at: number;
+}
+
 /** Parent-only required-merge handoff state. Never child authority. */
 export interface OrchestratorGitHandoff {
-  phase: "prepared" | "verified_pending_git" | "proof";
+  phase: OrchestratorGitHandoffPhase;
   attemptId?: string;
   revision?: number;
   mergeHead?: string;
@@ -258,9 +317,45 @@ export interface OrchestratorGitHandoff {
   reviews?: OrchestratorAcceptanceReview[];
   preparedAt?: number;
   verifiedAt?: number;
+  /**
+   * Legacy (v7) proof. Kept as historical evidence only: it has no authorized
+   * tree, so a migrated record is held in `repair_needed` and cannot mint a
+   * receipt or silently retry.
+   */
   proof?: { head: string; firstParent: string; secondParent: string; at: number };
-  /** Intent is persisted before a finalizing Git write. */
+  /** Legacy (v7) intent; never treated as the v8 write intent. */
   commitIntent?: { candidate: string[]; at: number };
+  /** Exact merged-clean state observed after prepare (v8). */
+  prepareFingerprint?: {
+    branch: string;
+    head: string;
+    mergeHead: string;
+    at: number;
+  };
+  /** The reviewed candidate the next write is authorized against (v8). */
+  reviewedSnapshot?: OrchestratorReviewedSnapshot;
+  /** Provenance of the host decision for the current reviewed candidate. */
+  consentScope?: OrchestratorConsentScope;
+  /** Persisted BEFORE the first live Git mutation. */
+  writeIntent?: {
+    operation: "merge_commit";
+    tree: string;
+    firstParent: string;
+    secondParent: string;
+    branch: string;
+    at: number;
+  };
+  /** Proved artifact: commit, tree, exact parents and cleared merge state. */
+  artifactProof?: {
+    head: string;
+    tree: string;
+    firstParent: string;
+    secondParent: string;
+    branch: string;
+    at: number;
+  };
+  /** Why the handoff cannot proceed without operator review. */
+  repairReason?: string;
 }
 
 /** Host-evaluated machine-check snapshot retained with a decision. */
@@ -402,6 +497,12 @@ export interface OrchestratorRunRow {
   gitHandoff?: OrchestratorGitHandoff;
   /** Durable result of the parent's accepted-row commit attempt. */
   commitOutcome?: OrchestratorCommitOutcome;
+  /**
+   * Set when persisted state could not be reconciled safely on restore. It is
+   * visible in status and blocks acceptance/handoff until an operator reviews
+   * the row; it is never a silent downgrade to an ordinary row.
+   */
+  repairReason?: string;
 }
 
 /** A start-time acceptance criterion the evaluator can check against evidence. */
@@ -2933,7 +3034,7 @@ function restoreContract(value: unknown): OrchestratorRowContract | undefined {
 function restoreRow(
   entry: unknown,
   workspaceIds: ReadonlySet<string>,
-  options: { runId: string; legacy: boolean },
+  options: { runId: string; legacy: boolean; schemaVersion: number },
 ): OrchestratorRunRow | undefined {
   if (!entry || typeof entry !== "object") return undefined;
   const row = entry as Partial<OrchestratorRunRow>;
@@ -2989,6 +3090,34 @@ function restoreRow(
   const disposition = restoreDisposition(
     (row as { disposition?: unknown }).disposition,
   );
+  // ── Required-Git obligations, handoff state and commit outcome ──────
+  // These fields must survive every reload: dropping them would turn a
+  // required merge row into an ordinary accept-able one. Anything that cannot
+  // be reconciled is preserved as `repair_needed` with a visible reason.
+  const rawRequiredGit = row.requiredGit;
+  let requiredGit: OrchestratorRequiredGit | undefined;
+  let repairReason: string | undefined;
+  if (rawRequiredGit !== undefined) {
+    const parsed = restoreRequiredGit(rawRequiredGit);
+    if (parsed.ok) requiredGit = parsed.value;
+    else repairReason = `The required Git artifact could not be restored: ${parsed.reason}.`;
+  }
+  let gitHandoff: OrchestratorGitHandoff | undefined;
+  if (row.gitHandoff !== undefined) {
+    const parsed = restoreGitHandoff(row.gitHandoff, options.schemaVersion);
+    if (parsed.ok) {
+      gitHandoff = parsed.value;
+      if (parsed.value.repairReason) repairReason = parsed.value.repairReason;
+    } else {
+      repairReason = `The Git handoff state could not be restored: ${parsed.reason}.`;
+    }
+  }
+  let commitOutcome: OrchestratorCommitOutcome | undefined;
+  if (row.commitOutcome !== undefined) {
+    const parsed = restoreCommitOutcome(row.commitOutcome);
+    if (parsed.ok) commitOutcome = parsed.value;
+    else repairReason = `The commit outcome could not be restored: ${parsed.reason}.`;
+  }
   return {
     ...base,
     revision: row.revision,
@@ -2998,6 +3127,10 @@ function restoreRow(
     contract,
     ...(dependsOn.length > 0 ? { dependsOn: [...new Set(dependsOn)] } : {}),
     ...(disposition ? { disposition } : {}),
+    ...(requiredGit ? { requiredGit } : {}),
+    ...(gitHandoff ? { gitHandoff } : {}),
+    ...(commitOutcome ? { commitOutcome } : {}),
+    ...(repairReason ? { repairReason } : {}),
   };
 }
 
@@ -3047,6 +3180,420 @@ function restoreDisposition(
 }
 
 
+const GIT_HANDOFF_PHASES: readonly OrchestratorGitHandoffPhase[] = [
+  "prepare_intent",
+  "prepared",
+  "verified_pending_git",
+  "pending_consent",
+  "write_intent",
+  "artifact_verified",
+  "stopped",
+  "repair_needed",
+];
+
+const FULL_COMMIT_ID = /^[0-9a-f]{40}$/;
+
+function isCommitId(value: unknown): value is string {
+  return typeof value === "string" && FULL_COMMIT_ID.test(value);
+}
+
+function isObjectId(value: unknown): value is string {
+  // Trees may be SHA-256 in a compatible repository; accept both widths.
+  return (
+    typeof value === "string" &&
+    (/^[0-9a-f]{40}$/.test(value) || /^[0-9a-f]{64}$/.test(value))
+  );
+}
+
+function isIsoPath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 4096 &&
+    !value.startsWith("/") &&
+    !/^[A-Za-z]:[\\/]/.test(value) &&
+    !value.split("/").includes("..")
+  );
+}
+
+/** Validate the declared required Git artifact. */
+export function restoreRequiredGit(
+  value: unknown,
+): { ok: true; value: OrchestratorRequiredGit } | { ok: false; reason: string } {
+  if (!value || typeof value !== "object") {
+    return { ok: false, reason: "requiredGit is not an object" };
+  }
+  const record = value as Record<string, unknown>;
+  const { branch, firstParent, source } = record;
+  if (typeof branch !== "string" || !branch.trim()) {
+    return { ok: false, reason: "requiredGit.branch is missing" };
+  }
+  if (!isCommitId(firstParent)) {
+    return { ok: false, reason: "requiredGit.firstParent is not a full commit id" };
+  }
+  if (!isCommitId(source)) {
+    return { ok: false, reason: "requiredGit.source is not a full commit id" };
+  }
+  const extra = Object.keys(record).filter(
+    (key) => key !== "branch" && key !== "firstParent" && key !== "source",
+  );
+  if (extra.length > 0) {
+    return {
+      ok: false,
+      reason: `requiredGit has unknown field(s): ${extra.slice(0, 5).join(", ")}`,
+    };
+  }
+  return { ok: true, value: { branch, firstParent, source } };
+}
+
+/** Validate the durable result of a parent accepted-row commit. */
+export function restoreCommitOutcome(
+  value: unknown,
+): { ok: true; value: OrchestratorCommitOutcome } | { ok: false; reason: string } {
+  if (!value || typeof value !== "object") {
+    return { ok: false, reason: "commitOutcome is not an object" };
+  }
+  const record = value as Record<string, unknown>;
+  const at = record.at;
+  if (typeof at !== "number" || !Number.isFinite(at)) {
+    return { ok: false, reason: "commitOutcome.at is not a timestamp" };
+  }
+  switch (record.state) {
+    case "pending":
+      return { ok: true, value: { state: "pending", at } };
+    case "no_change":
+      return { ok: true, value: { state: "no_change", at } };
+    case "committed": {
+      if (!isCommitId(record.head)) {
+        return { ok: false, reason: "commitOutcome.head is not a full commit id" };
+      }
+      const paths = record.paths;
+      if (!Array.isArray(paths) || !paths.every(isIsoPath)) {
+        return { ok: false, reason: "commitOutcome.paths is not a path list" };
+      }
+      return {
+        ok: true,
+        value: { state: "committed", head: record.head, paths: [...paths], at },
+      };
+    }
+    case "uncommitted":
+    case "failed":
+      return {
+        ok: true,
+        value: {
+          state: record.state,
+          reason: typeof record.reason === "string" ? record.reason : "unknown",
+          at,
+        },
+      };
+    default:
+      return { ok: false, reason: "commitOutcome.state is unknown" };
+  }
+}
+
+function restoreReviewedSnapshot(
+  value: unknown,
+): OrchestratorReviewedSnapshot | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.repoRoot !== "string" || !record.repoRoot.trim()) return undefined;
+  if (typeof record.branch !== "string" || !record.branch.trim()) return undefined;
+  if (!isCommitId(record.head) || !isCommitId(record.mergeHead)) return undefined;
+  if (!isObjectId(record.tree)) return undefined;
+  if (typeof record.at !== "number" || !Number.isFinite(record.at)) return undefined;
+  if (!Array.isArray(record.paths) || record.paths.length === 0) return undefined;
+  const paths: OrchestratorReviewedPath[] = [];
+  const seen = new Set<string>();
+  for (const entry of record.paths) {
+    if (!entry || typeof entry !== "object") return undefined;
+    const item = entry as Record<string, unknown>;
+    if (!isIsoPath(item.path) || seen.has(item.path)) return undefined;
+    if (typeof item.mode !== "string" || !/^[0-7]{6}$/.test(item.mode)) return undefined;
+    if (!isObjectId(item.blob)) return undefined;
+    seen.add(item.path);
+    paths.push({ path: item.path, mode: item.mode, blob: item.blob });
+  }
+  return {
+    repoRoot: record.repoRoot,
+    branch: record.branch,
+    head: record.head,
+    mergeHead: record.mergeHead,
+    tree: record.tree,
+    paths,
+    at: record.at,
+  };
+}
+
+/**
+ * Restore one durable handoff. A record that cannot be reconciled is never
+ * dropped (that would turn a required row into an ordinary accept-able one) and
+ * never upgraded into a proof: it is held in `repair_needed` with a reason.
+ */
+export function restoreGitHandoff(
+  value: unknown,
+  schemaVersion: number,
+): { ok: true; value: OrchestratorGitHandoff } | { ok: false; reason: string } {
+  if (!value || typeof value !== "object") {
+    return { ok: false, reason: "gitHandoff is not an object" };
+  }
+  const record = value as Record<string, unknown>;
+  const rawPhase = record.phase;
+  if (typeof rawPhase !== "string") {
+    return { ok: false, reason: "gitHandoff.phase is missing" };
+  }
+  const legacy = schemaVersion < ORCHESTRATOR_RUN_SCHEMA_VERSION;
+  const attemptId =
+    typeof record.attemptId === "string" && record.attemptId.trim()
+      ? record.attemptId
+      : undefined;
+  const revision = isRowRevision(record.revision) ? record.revision : undefined;
+  const mergeHead = isCommitId(record.mergeHead) ? record.mergeHead : undefined;
+  const candidate = Array.isArray(record.candidate)
+    ? record.candidate.filter(isIsoPath)
+    : undefined;
+  const preparedAt =
+    typeof record.preparedAt === "number" ? record.preparedAt : undefined;
+  const verifiedAt =
+    typeof record.verifiedAt === "number" ? record.verifiedAt : undefined;
+  const base: OrchestratorGitHandoff = {
+    phase: "repair_needed",
+    ...(attemptId ? { attemptId } : {}),
+    ...(revision !== undefined ? { revision } : {}),
+    ...(mergeHead ? { mergeHead } : {}),
+    ...(candidate ? { candidate } : {}),
+    ...(preparedAt !== undefined ? { preparedAt } : {}),
+    ...(verifiedAt !== undefined ? { verifiedAt } : {}),
+  };
+
+  if (legacy && rawPhase === "proof") {
+    return {
+      ok: true,
+      value: {
+        ...base,
+        phase: "repair_needed",
+        ...(record.proof && typeof record.proof === "object"
+          ? { proof: record.proof as OrchestratorGitHandoff["proof"] }
+          : {}),
+        repairReason:
+          "Legacy proof has no authorized tree binding; it is preserved as historical evidence and needs operator review.",
+      },
+    };
+  }
+  if (legacy && rawPhase === "prepared") {
+    return {
+      ok: true,
+      value: {
+        ...base,
+        phase: "repair_needed",
+        repairReason:
+          "Legacy prepared checkpoint has no verification fingerprint; re-run the read-only preflight and re-review before finalizing.",
+      },
+    };
+  }
+  if (!GIT_HANDOFF_PHASES.includes(rawPhase as OrchestratorGitHandoffPhase)) {
+    return { ok: false, reason: `gitHandoff.phase ${rawPhase} is unknown` };
+  }
+  const phase = rawPhase as OrchestratorGitHandoffPhase;
+  if (phase === "verified_pending_git" && legacy) {
+    // The phase is meaningful, but a v7 `candidate`/`commitIntent` is not
+    // current verification. Keep the phase and require a fresh review.
+    return {
+      ok: true,
+      value: {
+        ...base,
+        phase,
+        repairReason:
+          "Legacy verified checkpoint needs a fresh candidate review and consent before any Git write.",
+      },
+    };
+  }
+  const reviewedSnapshot = restoreReviewedSnapshot(record.reviewedSnapshot);
+  if (record.reviewedSnapshot !== undefined && !reviewedSnapshot) {
+    return { ok: true, value: { ...base, phase: "repair_needed", repairReason: "reviewedSnapshot is malformed" } };
+  }
+  let consentScope: OrchestratorConsentScope | undefined;
+  if (record.consentScope !== undefined) {
+    const scope = record.consentScope as Record<string, unknown>;
+    if (
+      !scope ||
+      typeof scope !== "object" ||
+      typeof scope.decisionId !== "string" ||
+      !scope.decisionId.trim() ||
+      (scope.policy !== "allow" && scope.policy !== "ask") ||
+      typeof scope.reviewedAt !== "number" ||
+      typeof scope.at !== "number"
+    ) {
+      return { ok: true, value: { ...base, phase: "repair_needed", repairReason: "consentScope is malformed" } };
+    }
+    consentScope = {
+      decisionId: scope.decisionId,
+      policy: scope.policy,
+      reviewedAt: scope.reviewedAt,
+      at: scope.at,
+    };
+  }
+  let writeIntent: OrchestratorGitHandoff["writeIntent"];
+  if (record.writeIntent !== undefined) {
+    const intent = record.writeIntent as Record<string, unknown>;
+    if (
+      !intent ||
+      typeof intent !== "object" ||
+      intent.operation !== "merge_commit" ||
+      !isObjectId(intent.tree) ||
+      !isCommitId(intent.firstParent) ||
+      !isCommitId(intent.secondParent) ||
+      typeof intent.branch !== "string" ||
+      typeof intent.at !== "number"
+    ) {
+      return { ok: true, value: { ...base, phase: "repair_needed", repairReason: "writeIntent is malformed" } };
+    }
+    writeIntent = {
+      operation: "merge_commit",
+      tree: intent.tree,
+      firstParent: intent.firstParent,
+      secondParent: intent.secondParent,
+      branch: intent.branch,
+      at: intent.at,
+    };
+  }
+  let artifactProof: OrchestratorGitHandoff["artifactProof"];
+  if (record.artifactProof !== undefined) {
+    const proof = record.artifactProof as Record<string, unknown>;
+    if (
+      !proof ||
+      typeof proof !== "object" ||
+      !isCommitId(proof.head) ||
+      !isObjectId(proof.tree) ||
+      !isCommitId(proof.firstParent) ||
+      !isCommitId(proof.secondParent) ||
+      typeof proof.branch !== "string" ||
+      typeof proof.at !== "number"
+    ) {
+      return { ok: true, value: { ...base, phase: "repair_needed", repairReason: "artifactProof is malformed" } };
+    }
+    artifactProof = {
+      head: proof.head,
+      tree: proof.tree,
+      firstParent: proof.firstParent,
+      secondParent: proof.secondParent,
+      branch: proof.branch,
+      at: proof.at,
+    };
+  }
+  let prepareFingerprint: OrchestratorGitHandoff["prepareFingerprint"];
+  if (record.prepareFingerprint !== undefined) {
+    const fingerprint = record.prepareFingerprint as Record<string, unknown>;
+    if (
+      !fingerprint ||
+      typeof fingerprint !== "object" ||
+      typeof fingerprint.branch !== "string" ||
+      !isCommitId(fingerprint.head) ||
+      !isCommitId(fingerprint.mergeHead) ||
+      typeof fingerprint.at !== "number"
+    ) {
+      return { ok: true, value: { ...base, phase: "repair_needed", repairReason: "prepareFingerprint is malformed" } };
+    }
+    prepareFingerprint = {
+      branch: fingerprint.branch,
+      head: fingerprint.head,
+      mergeHead: fingerprint.mergeHead,
+      at: fingerprint.at,
+    };
+  }
+  const reviews = Array.isArray(record.reviews)
+    ? normalizeAcceptanceReviews(record.reviews)
+    : undefined;
+  const repairReason =
+    typeof record.repairReason === "string" && record.repairReason.trim()
+      ? record.repairReason.trim()
+      : undefined;
+  if (phase === "artifact_verified" && (!artifactProof || !writeIntent)) {
+    return {
+      ok: true,
+      value: {
+        ...base,
+        phase: "repair_needed",
+        ...(artifactProof ? { artifactProof } : {}),
+        repairReason:
+          "artifact_verified needs both a write intent and a proved artifact; the record is incomplete.",
+      },
+    };
+  }
+  if (phase === "pending_consent" && !reviewedSnapshot) {
+    return {
+      ok: true,
+      value: { ...base, phase: "repair_needed", repairReason: "pending_consent has no reviewed snapshot" },
+    };
+  }
+  if (phase === "write_intent" && (!writeIntent || !reviewedSnapshot)) {
+    return {
+      ok: true,
+      value: {
+        ...base,
+        phase: "repair_needed",
+        ...(writeIntent ? { writeIntent } : {}),
+        ...(reviewedSnapshot ? { reviewedSnapshot } : {}),
+        repairReason: "write_intent has no reviewed snapshot or write intent",
+      },
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      ...base,
+      phase,
+      ...(reviews && reviews.length > 0 ? { reviews } : {}),
+      ...(prepareFingerprint ? { prepareFingerprint } : {}),
+      ...(reviewedSnapshot ? { reviewedSnapshot } : {}),
+      ...(consentScope ? { consentScope } : {}),
+      ...(writeIntent ? { writeIntent } : {}),
+      ...(artifactProof ? { artifactProof } : {}),
+      ...(repairReason ? { repairReason } : {}),
+    },
+  };
+}
+
+/**
+ * Preserve a Git-bearing row that could not be fully reconciled. Dropping it
+ * would hide a required merge/handoff after a reload; the row is kept with a
+ * visible repair reason so acceptance and handoff refuse it explicitly.
+ */
+function salvageGitRow(entry: unknown): OrchestratorRunRow | undefined {
+  if (!entry || typeof entry !== "object") return undefined;
+  const row = entry as Partial<OrchestratorRunRow>;
+  if (typeof row.text !== "string" || !row.text.trim()) return undefined;
+  const ref = String(row.ref ?? "").trim();
+  if (!ref) return undefined;
+  const carriesGit =
+    row.requiredGit !== undefined ||
+    row.gitHandoff !== undefined ||
+    row.commitOutcome !== undefined;
+  if (!carriesGit) return undefined;
+  const parsedRequired =
+    row.requiredGit === undefined ? undefined : restoreRequiredGit(row.requiredGit);
+  const parsedHandoff =
+    row.gitHandoff === undefined
+      ? undefined
+      : restoreGitHandoff(row.gitHandoff, ORCHESTRATOR_RUN_SCHEMA_VERSION);
+  const reason =
+    parsedRequired && !parsedRequired.ok
+      ? `The required Git artifact could not be restored: ${parsedRequired.reason}.`
+      : parsedHandoff && !parsedHandoff.ok
+        ? `The Git handoff state could not be restored: ${parsedHandoff.reason}.`
+        : "The persisted row could not be fully reconciled; review it before accepting or finalizing.";
+  return {
+    ref,
+    text: row.text,
+    revision: isRowRevision(row.revision) ? row.revision : 0,
+    attempts: [],
+    acceptance: emptyAcceptance(true),
+    contract: emptyContract(),
+    ...(parsedRequired && parsedRequired.ok ? { requiredGit: parsedRequired.value } : {}),
+    ...(parsedHandoff && parsedHandoff.ok ? { gitHandoff: parsedHandoff.value } : {}),
+    repairReason: reason,
+  };
+}
+
 function restorePhase(value: unknown): OrchestratorRunPhase {
   return value === "running" ||
     value === "paused" ||
@@ -3072,9 +3619,22 @@ export function restoreOrchestratorRun(value: unknown): OrchestratorRun | undefi
   // Older records have no workspaces at all; they must still restore.
   const workspaces = restoreWorkspaces(record.workspaces);
   const workspaceIds = new Set(workspaces?.map((workspace) => workspace.id) ?? []);
-  const rows = record.rows
-    .map((entry) => restoreRow(entry, workspaceIds, { runId, legacy }))
-    .filter((row): row is OrchestratorRunRow => row !== undefined);
+  const rows: OrchestratorRunRow[] = [];
+  for (const entry of record.rows) {
+    const restored = restoreRow(entry, workspaceIds, {
+      runId,
+      legacy,
+      schemaVersion: version,
+    });
+    if (restored) {
+      rows.push(restored);
+      continue;
+    }
+    // Never drop a row that carries Git state: a dropped required-merge row is
+    // exactly how a handoff becomes silently invisible after a reload.
+    const salvaged = salvageGitRow(entry);
+    if (salvaged) rows.push(salvaged);
+  }
   if (rows.length === 0) return undefined;
   const phase = restorePhase(record.phase);
   return {

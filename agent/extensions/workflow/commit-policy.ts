@@ -433,12 +433,25 @@ export interface PendingCommitFlow {
 }
 
 /** An armed exemption from the commit gate, created at the user's confirmation. */
+/**
+ * The exact staged candidate a `/commit` approval covers. A later gate must
+ * re-observe the same HEAD and index tree, so content staged after consent is
+ * never committed under the old approval.
+ */
+export interface CommitAuthorizationScope {
+  repoRoot: string;
+  head: string;
+  indexTree: string;
+}
+
 export interface CommitAuthorizationState {
   flowId: string;
   armedAt: number;
   expiresAt: number;
   commits: number;
   maxCommits: number;
+  /** Present when the staged candidate was readable at consent time. */
+  scope?: CommitAuthorizationScope;
 }
 
 /** Start a new /commit flow (id is unique within the process). */
@@ -460,6 +473,7 @@ export function armCommitAuthorization(input: {
   now: number;
   ttlMs?: number;
   maxCommits?: number;
+  scope?: CommitAuthorizationScope;
 }): CommitAuthorizationState {
   const ttlMs = input.ttlMs ?? COMMIT_AUTH_TTL_MS;
   return {
@@ -468,7 +482,18 @@ export function armCommitAuthorization(input: {
     expiresAt: input.now + ttlMs,
     commits: 0,
     maxCommits: input.maxCommits ?? COMMIT_AUTH_MAX_COMMITS,
+    ...(input.scope ? { scope: input.scope } : {}),
   };
+}
+
+/** True when the live HEAD/index still match the approved candidate exactly. */
+export function commitScopeMatches(
+  scope: CommitAuthorizationScope | undefined,
+  observed: { head: string; indexTree: string } | undefined,
+): boolean {
+  if (!scope) return true;
+  if (!observed) return false;
+  return scope.head === observed.head && scope.indexTree === observed.indexTree;
 }
 
 /** True only while an authorization is present, unexpired and under its cap. */

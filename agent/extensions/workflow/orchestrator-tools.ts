@@ -16,7 +16,7 @@
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 8 as const;
+export const TOOLS_SCHEMA_VERSION = 9 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -32,6 +32,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_abort",
   "orchestrator_accept",
   "orchestrator_git_handoff",
+  "orchestrator_git_recovery",
   "orchestrator_skip",
 ] as const;
 
@@ -439,6 +440,61 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         },
       },
       required: ["action", "rowRef"],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_git_recovery",
+    description:
+      "Parent-only recovery for a merge that a TERMINAL Orchestrator run left open. The run is never reopened, no row is accepted, no work round is charged and no later row is dispatched. `action: \"preview\"` is read-only and returns the exact branch/parents/tree/paths it would commit. `action: \"adopt\"` requires the preview token and a real host user decision, then records a recovery entry bound to the sealed run/row/attempt/revision and the exact repository. `action: \"finalize\"` re-verifies that exact candidate, asks once under `ask`, commits only the reviewed paths, proves the two-parent commit and records a Git receipt. Ordinary required merges of an active run use orchestrator_git_handoff instead.",
+    parameters: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["preview", "adopt", "finalize"],
+          description: "Which recovery step to run.",
+        },
+        runId: {
+          type: "string",
+          description: "The terminal run id from orchestrator_status.",
+        },
+        rowRef: { type: "string", description: "Row ref (1..N) that owns the merge." },
+        attemptId: {
+          type: ["string", "null"],
+          description:
+            "The sealed attempt id for the row; null only when the row never recorded an attempt.",
+        },
+        revision: {
+          type: "integer",
+          minimum: 0,
+          description: "The sealed ROW revision from orchestrator_status (not the TODO-list revision).",
+        },
+        branch: {
+          type: "string",
+          description: "The exact target branch the merge must land on.",
+        },
+        firstParent: {
+          type: "string",
+          description: "The exact first-parent commit (the branch HEAD when the merge was opened).",
+        },
+        source: {
+          type: "string",
+          description: "The exact commit that must be the second parent.",
+        },
+        previewToken: {
+          type: "string",
+          description:
+            "For adopt: the token returned by preview. It proves the same identity and candidate are still current.",
+        },
+        evidenceSummary: {
+          type: "string",
+          description:
+            "For finalize: what you actually reviewed. It is recorded as provenance, never as proof.",
+        },
+      },
+      required: ["action", "runId", "rowRef", "attemptId", "revision"],
       additionalProperties: false,
     },
     bounded: true,

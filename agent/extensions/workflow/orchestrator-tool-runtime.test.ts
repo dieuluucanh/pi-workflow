@@ -281,6 +281,7 @@ test("registration exposes exactly the seven descriptors", () => {
     "orchestrator_abort",
     "orchestrator_accept",
     "orchestrator_git_handoff",
+    "orchestrator_git_recovery",
     "orchestrator_skip",
   ]);
   assert.deepEqual(outcome.registered, registered);
