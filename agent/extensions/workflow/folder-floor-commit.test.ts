@@ -28,6 +28,8 @@ interface BootOptions {
   projectTrusted?: boolean;
   selectAnswer?: string;
   selectAnswers?: Array<string | undefined>;
+  /** Value returned by `ui.custom` (the /commit confirmation questionnaire). */
+  customAnswer?: unknown;
 }
 
 async function boot(
@@ -53,6 +55,9 @@ async function boot(
     projectTrusted: options.projectTrusted !== false,
     selectAnswer: options.selectAnswer,
     selectAnswers: options.selectAnswers,
+    ...(options.customAnswer !== undefined
+      ? { customAnswer: options.customAnswer }
+      : {}),
   });
   await pi.emit("session_start", { reason: "startup" }, ctx);
   const cleanup = async () => {
@@ -497,6 +502,68 @@ test("commit: a broad root leaves an outside repo as an ordinary folder ask", as
     assert.match(String((result as any).reason), /^Folder policy 'ask'/);
     assert.doesNotMatch(String((result as any).reason), /excluded/i);
     assert.equal(selects.length, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("commit: /commit binds one staged candidate and message, then expires", async () => {
+  const { cwd, pi, ctx, cleanup } = await boot(
+    { workflow: { commitPolicy: { mode: "never" } } },
+    { customAnswer: { answers: [{ answer: "✅ Commit", header: "Commit", question: "Commit these staged changes?" }], cancelled: false } },
+  );
+  try {
+    git(cwd, ["init", "-q"]);
+    git(cwd, ["config", "user.email", "test@example.com"]);
+    git(cwd, ["config", "user.name", "Test"]);
+    fs.writeFileSync(path.join(cwd, "a.txt"), "a\n");
+    git(cwd, ["add", "a.txt"]);
+    git(cwd, ["commit", "-qm", "init"]);
+
+    const arm = async (message: string) => {
+      await (pi.commands.commit.handler(message, ctx) as Promise<void>);
+      await (pi.tools.questionnaire.execute as Function)(
+        "q",
+        {
+          questions: [
+            {
+              header: "Commit",
+              question: "Commit these staged changes?",
+              options: [{ label: "✅ Commit" }, { label: "❌ Cancel" }],
+            },
+          ],
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+    };
+
+    // The model cannot commit under `never` before the user arms /commit.
+    assert.ok(await commitCall(pi, ctx, 'git commit -m "fix: one"'));
+
+    // Stage a reviewable candidate and confirm the commit.
+    fs.writeFileSync(path.join(cwd, "a.txt"), "a2\n");
+    git(cwd, ["add", "a.txt"]);
+    await arm("fix: one");
+    assert.equal(
+      await commitCall(pi, ctx, 'git commit -m "fix: one"'),
+      undefined,
+      "the confirmed candidate is allowed once",
+    );
+    // One use only: the same approval cannot authorize a second commit.
+    assert.ok(await commitCall(pi, ctx, 'git commit -m "fix: one"'));
+
+    // Confirmation is a real gate: without arming, `never` still blocks.
+    // (Scope/message drift is covered by the pure decideCommitGate and
+    // commitScopeMatches/commitMessageMatches tests, which exercise the same
+    // values this gate re-observes.)
+    const unconfirmed = (await commitCall(
+      pi,
+      ctx,
+      'git commit -m "fix: unconfirmed"',
+    )) as { reason?: string } | undefined;
+    assert.match(String(unconfirmed?.reason ?? ""), /never|blocked/i);
   } finally {
     await cleanup();
   }

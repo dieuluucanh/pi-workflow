@@ -1103,3 +1103,67 @@ test("a terminal run refuses dispatch and retry with new-run guidance", async ()
     });
   }
 });
+
+test("parent work and delegation alternate with an explicit no-round release", async () => {
+  await withBoot({ holdPrompt: true }, async (b) => {
+    await startTwoRows(b);
+    // Parent work before delegating.
+    const added = await callTool(b, "workflow_todo", {
+      action: "add",
+      text: "Parent reviewed the merge",
+    });
+    assert.match(added.text, /Parent reviewed the merge/);
+
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    b.fake.created[0]?.settle("row one reported");
+    await settleTicks();
+
+    // A retained report-ready child owns the worktree.
+    const blocked = await b.pi.emit(
+      "tool_call",
+      { toolName: "edit", input: { path: "parent.txt" } },
+      b.ctx,
+    );
+    assert.ok(
+      (blocked as Array<{ block?: boolean }>).some((entry) => entry?.block === true),
+      "a retained child blocks a parent write",
+    );
+
+    const run = lastRun(b);
+    const row = run.rows[0]!;
+    const released = await callTool(b, "orchestrator_release", {
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: row.attempts.at(-1)!.attemptId,
+      expectedRevision: row.revision,
+    });
+    assert.match(released.text, /Released the report-ready Build child/);
+    assert.equal(
+      lastRun(b).rows[0]!.attempts.length,
+      1,
+      "release spends no work round and keeps the report",
+    );
+
+    const allowed = await b.pi.emit(
+      "tool_call",
+      { toolName: "edit", input: { path: "parent.txt" } },
+      b.ctx,
+    );
+    assert.equal(
+      (allowed as Array<{ block?: boolean }>).some((entry) => entry?.block === true),
+      false,
+      "after the release the parent may edit",
+    );
+
+    // Delegating again starts a fresh round against the same run.
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Continue row one.",
+    });
+    assert.equal(lastRun(b).rows[0]!.attempts.length, 2);
+    assert.equal(lastRun(b).runId, run.runId, "still the same delegation run");
+  });
+});
