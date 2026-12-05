@@ -826,6 +826,55 @@ export type ReviewPhase =
 /** The reviewer's overall judgement of the plan. */
 export type ReviewVerdict = "approve" | "revise" | "block";
 
+/** A reviewer's explicit scope judgement, submitted with an approval. */
+export type ScopeAuditVerdict =
+  | "fits"
+  | "over-built"
+  | "under-built"
+  | "incident-tailored";
+
+/** Kind of new surface a plan adds, for the scope audit. */
+export type ScopeSurfaceKind =
+  | "step"
+  | "tool"
+  | "state"
+  | "schema"
+  | "config"
+  | "dependency"
+  | "other";
+
+export interface ScopeSurface {
+  kind: ScopeSurfaceKind;
+  name: string;
+  /** The stated requirement this surface serves; "none" means speculative. */
+  requiredBy: string;
+}
+
+/**
+ * The reviewer's mandatory scope/simplicity judgement.
+ *
+ * `approve` is refused unless `verdict` is `fits` and `removableSteps` is
+ * empty, so a plan that is merely correct but materially over-built (or keyed
+ * to one incident) cannot be approved. `smallestViable` and `secondShape`
+ * force an explicit comparison instead of a generic "looks good".
+ */
+export interface ScopeAudit {
+  /** The user requirement restated without the plan's own scope claim. */
+  goal: string;
+  /** The smallest change that would satisfy that goal. */
+  smallestViable: string;
+  /** New surface the plan adds, and what requirement each item serves. */
+  addedSurface: ScopeSurface[];
+  /** Step refs removable without losing requirement coverage. */
+  removableSteps: string[];
+  /** A different plausible run/usage shape and whether the plan holds. */
+  secondShape: string;
+  /** Incident-specific constants and whether each is test-only or runtime. */
+  incidentSpecific: string[];
+  verdict: ScopeAuditVerdict;
+  rationale: string;
+}
+
 /** Where a review transcript line came from. */
 export type ReviewLineKind =
   | "text"
@@ -877,6 +926,13 @@ export interface ReviewState {
    * the pre-fix "unknown", never a fake 0.
    */
   requiredChanges?: number;
+  /**
+   * The reviewer's explicit scope/simplicity audit for the submitted plan.
+   * Persisted so a later round, status view or audit entry can prove what the
+   * reviewer compared the plan against (smallest viable change, different
+   * shape, removable steps), not just the verdict it reached.
+   */
+  scopeAudit?: ScopeAudit;
   /**
    * The submitted plan text once submitted: the author's body plus the
    * `## Reviewer Revisions` appendix. Kept under this name because it is
@@ -1310,6 +1366,8 @@ export interface ApplySubmittedPlanOptions {
   findings: ReviewFinding[];
   round: number;
   modelLabel: string;
+  /** The reviewer's explicit scope/simplicity audit, when supplied. */
+  scopeAudit?: ScopeAudit;
   pi: ReviewEntrySink;
   notify?: (message: string, level?: "info" | "warning" | "error") => void;
 }
@@ -1381,6 +1439,7 @@ export function applySubmittedPlan(
       modelLabel: options.modelLabel,
       planHash: planHash(options.planBody),
       planChars: options.planText.length,
+      ...(options.scopeAudit ? { scopeAudit: options.scopeAudit } : {}),
       findings: options.findings.map((f) => ({
         id: f.id,
         severity: f.severity,
@@ -2594,10 +2653,20 @@ export const REVIEW_CRITERIA: readonly string[] = [
   "4. Executability — each step must be concrete enough to implement without",
   "   guessing: file paths, symbols, and a verifiable outcome.",
   "5. Simplicity and over-engineering — prefer the smallest change that satisfies",
-  "   the stated requirements and this repository's conventions. Flag unnecessary",
-  "   steps, speculative abstractions, extra layers, configuration or dependencies",
-  "   nobody asked for, and work that is out of scope for the stated goal. Solving",
-  "   more than the requirement asks for is a finding, not extra value.",
+  "   the stated requirements and this repository's conventions. Before looking",
+  "   for defects, name the smallest viable change and compare the plan with it.",
+  "   Flag every step, public tool, persisted state field or schema version,",
+  "   configuration flag, dependency or abstraction the stated requirement does",
+  "   not need, and every step that can be removed without losing requirement",
+  "   coverage. Solving more than the requirement asks for is a finding, not",
+  "   extra value.",
+  "6. Generality and incident fit — a repair must state the general invariant it",
+  "   restores and must not be keyed to one incident, run, session or",
+  "   reproduction. Flag incident constants (run/row ids, exact counts, a named",
+  "   session) in production logic, a design that only works for the observed",
+  "   shape, and a general framework built for a single use case. The plan must",
+  "   say what is deliberately deferred. If one incident really is the whole",
+  "   scope, the plan must say so and confine the specifics to tests.",
 ];
 
 /**
@@ -2625,6 +2694,28 @@ export const REVIEW_SYSTEM_PROMPT = [
   "## Review criteria (fixed; in priority order)",
   "",
   ...REVIEW_CRITERIA,
+  "",
+  "## Scope and simplicity audit (required)",
+  "",
+  "Before you record findings, audit the plan's scope explicitly:",
+  "",
+  "- Restate the goal from the user's requirements. The plan's own 'Scope",
+  "  decision', 'Target contract', 'Out of scope' or 'required' prose is the",
+  "  author's claim, not authority.",
+  "- Name the smallest viable change that would meet that goal.",
+  "- List every new step, public tool, persisted state field or schema version,",
+  "  configuration flag and dependency. Say which requirement each serves;",
+  "  'none' is a finding.",
+  "- Name any step that can be removed without losing requirement coverage.",
+  "- Name one different plausible shape (one row, many rows, another session, a",
+  "  restored run, a different caller) and say whether the plan still holds.",
+  "- List incident-specific constants and say whether each is test-only or in",
+  "  production code.",
+  "",
+  "Put this in `review_submit.scopeAudit`. `approve` requires",
+  "`scopeAudit.verdict = 'fits'` and no removable steps. A correct plan that is",
+  "over-built, under-built or incident-tailored must be `revise` with a required",
+  "change that names the cut or the generalisation.",
   "",
   "## Tools",
   "",
@@ -2671,8 +2762,9 @@ export const REVIEW_SYSTEM_PROMPT = [
   "- If the plan is sound, submit it unchanged and say so. Never invent findings to",
   "  appear useful — a false finding costs the user more than a missed nit.",
   "- Adjust the plan through required revisions; do not replace it with a different",
-  "  plan of your own. Preserve the author's structure, step numbering, and heading",
-  "  style so the plan stays machine-extractable.",
+  "  plan of your own. Naming a smaller viable change, or a cut to a step, is a",
+  "  required revision, not a replacement. Preserve the author's structure, step",
+  "  numbering, and heading style so the plan stays machine-extractable.",
   "- Never invent files, symbols, APIs, or conventions. If you cannot verify",
   "  something, say so in the finding rather than asserting it.",
 ].join("\n");

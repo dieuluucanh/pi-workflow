@@ -49,6 +49,9 @@ import type {
     PiCodingAgentSdk,
     ReviewPassResult,
     ReviewVerdict,
+    ScopeAudit,
+    ScopeAuditVerdict,
+    ScopeSurfaceKind,
 } from "./review.ts";
 import { sanitizeFindings } from "./review.ts";
 import {
@@ -587,6 +590,8 @@ export interface ReviewSubmitPayload {
     summary: string;
     /** The rendered changelog section. */
     changelog: string;
+    /** The reviewer's explicit scope/simplicity audit, when supplied. */
+    scopeAudit?: ScopeAudit;
 }
 
 export interface ReviewSubmitDeps {
@@ -633,6 +638,226 @@ const VERDICT_SCHEMA = Type.Union([
     Type.Literal("revise"),
     Type.Literal("block"),
 ]);
+
+const SCOPE_SURFACE_SCHEMA = Type.Object({
+    kind: Type.Union(
+        [
+            Type.Literal("step"),
+            Type.Literal("tool"),
+            Type.Literal("state"),
+            Type.Literal("schema"),
+            Type.Literal("config"),
+            Type.Literal("dependency"),
+            Type.Literal("other"),
+        ],
+        { description: "What kind of new surface this is." },
+    ),
+    name: Type.String({
+        description: "Concrete name, path or step ref.",
+    }),
+    requiredBy: Type.String({
+        description:
+            "The stated requirement it serves, or 'none' when it is speculative.",
+    }),
+});
+
+/**
+ * The mandatory scope/simplicity judgement.
+ *
+ * Without this, a reviewer that only checks correctness can approve a plan
+ * that is twice the smallest viable change or keyed to the one incident it
+ * was written for. `approve` is refused unless the audit says `fits` and
+ * names no removable step.
+ */
+const SCOPE_AUDIT_SCHEMA = Type.Object({
+    goal: Type.String({
+        description:
+            "The user requirement restated in one sentence, without the plan's own scope claim.",
+    }),
+    smallestViable: Type.String({
+        description:
+            "The smallest change that would satisfy that goal (steps, tools, state, schema, dependencies).",
+    }),
+    addedSurface: Type.Array(SCOPE_SURFACE_SCHEMA, {
+        description:
+            "Every new step/tool/state/schema/config/dependency, and what requirement each serves.",
+    }),
+    removableSteps: Type.Array(Type.String(), {
+        description:
+            "Step refs that can be removed without losing requirement coverage. Empty when none.",
+    }),
+    secondShape: Type.String({
+        description:
+            "A different plausible run/usage shape (one row, many rows, another session, a restored run) and whether the plan still holds.",
+    }),
+    incidentSpecific: Type.Array(Type.String(), {
+        description:
+            "Incident-specific constants and whether each is test-only or runtime.",
+    }),
+    verdict: Type.Union(
+        [
+            Type.Literal("fits"),
+            Type.Literal("over-built"),
+            Type.Literal("under-built"),
+            Type.Literal("incident-tailored"),
+        ],
+        {
+            description:
+                "approve requires 'fits' and no removable steps; otherwise use revise.",
+        },
+    ),
+    rationale: Type.String({
+        description:
+            "Why this verdict, citing the requirement and the concrete excess or gap.",
+    }),
+});
+
+const SCOPE_AUDIT_VERDICTS: readonly ScopeAuditVerdict[] = [
+    "fits",
+    "over-built",
+    "under-built",
+    "incident-tailored",
+];
+
+const SCOPE_SURFACE_KINDS: readonly ScopeSurfaceKind[] = [
+    "step",
+    "tool",
+    "state",
+    "schema",
+    "config",
+    "dependency",
+    "other",
+];
+
+function boundedAuditText(value: unknown, max = 500): string {
+    return (typeof value === "string" ? value : "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, max);
+}
+
+/**
+ * Validate and bound the model's scope audit.
+ *
+ * The audit is the gate that stops a correct-but-over-built plan from being
+ * approved. A missing or malformed audit is refused for `approve`; a
+ * non-`fits` verdict is only accepted with an actual required change.
+ */
+function normalizeScopeAudit(
+    raw: unknown,
+): { audit?: ScopeAudit; error?: string } {
+    if (!raw || typeof raw !== "object") {
+        return {
+            error:
+                "review_submit requires scopeAudit (goal, smallestViable, addedSurface, removableSteps, secondShape, incidentSpecific, verdict, rationale).",
+        };
+    }
+    const input = raw as Record<string, unknown>;
+    const verdict = input.verdict;
+    if (
+        typeof verdict !== "string" ||
+        !SCOPE_AUDIT_VERDICTS.includes(verdict as ScopeAuditVerdict)
+    ) {
+        return {
+            error:
+                "scopeAudit.verdict must be one of fits, over-built, under-built or incident-tailored.",
+        };
+    }
+    const goal = boundedAuditText(input.goal);
+    const smallestViable = boundedAuditText(input.smallestViable);
+    const secondShape = boundedAuditText(input.secondShape);
+    const rationale = boundedAuditText(input.rationale, 1_000);
+    if (!goal) return { error: "scopeAudit.goal is required (the user requirement, not the plan's scope claim)." };
+    if (!smallestViable) return { error: "scopeAudit.smallestViable is required." };
+    if (!secondShape) return { error: "scopeAudit.secondShape is required." };
+    if (!rationale) return { error: "scopeAudit.rationale is required." };
+
+    const addedSurface = Array.isArray(input.addedSurface)
+        ? input.addedSurface
+              .slice(0, 50)
+              .flatMap((entry) => {
+                  if (!entry || typeof entry !== "object") return [];
+                  const surface = entry as Record<string, unknown>;
+                  const kind = surface.kind;
+                  const name = boundedAuditText(surface.name, 200);
+                  if (
+                      typeof kind !== "string" ||
+                      !SCOPE_SURFACE_KINDS.includes(kind as ScopeSurfaceKind) ||
+                      !name
+                  ) {
+                      return [];
+                  }
+                  return [
+                      {
+                          kind: kind as ScopeSurfaceKind,
+                          name,
+                          requiredBy:
+                              boundedAuditText(surface.requiredBy) || "none",
+                      },
+                  ];
+              })
+        : [];
+    const removableSteps = Array.isArray(input.removableSteps)
+        ? input.removableSteps
+              .map((step) => boundedAuditText(step, 40))
+              .filter(Boolean)
+              .slice(0, 50)
+        : [];
+    const incidentSpecific = Array.isArray(input.incidentSpecific)
+        ? input.incidentSpecific
+              .map((item) => boundedAuditText(item))
+              .filter(Boolean)
+              .slice(0, 50)
+        : [];
+
+    return {
+        audit: {
+            goal,
+            smallestViable,
+            addedSurface,
+            removableSteps,
+            secondShape,
+            incidentSpecific,
+            verdict: verdict as ScopeAuditVerdict,
+            rationale,
+        },
+    };
+}
+
+/**
+ * Why a submission fails the scope gate, or undefined when it passes.
+ *
+ * Split from the tool body so the rule is unit-testable and the tool's own
+ * complexity stays bounded.
+ */
+function scopeAuditRefusal(
+    verdict: ReviewVerdict,
+    scope: { audit?: ScopeAudit; error?: string },
+    revisionCount: number,
+): string | undefined {
+    if (verdict === "approve") {
+        if (scope.error) {
+            return `review_submit: approve refused — ${scope.error} A plan cannot be approved without an explicit scope/simplicity audit.`;
+        }
+        const audit = scope.audit!;
+        if (audit.verdict !== "fits") {
+            return `review_submit: approve refused — scopeAudit.verdict is '${audit.verdict}'. Use revise with a required change that names the cut or generalisation.`;
+        }
+        if (audit.removableSteps.length > 0) {
+            return `review_submit: approve refused — scopeAudit names removable step(s) ${audit.removableSteps.join(", ")}. Remove or defer them (or use revise) before approving.`;
+        }
+        return undefined;
+    }
+    if (
+        verdict === "revise" &&
+        scope.audit &&
+        scope.audit.verdict !== "fits" &&
+        revisionCount === 0
+    ) {
+        return `review_submit: the scope audit says '${scope.audit.verdict}' but no required revision names the cut. Add that revision, or use block when the plan cannot proceed.`;
+    }
+    return undefined;
+}
 
 const FINDING_SCHEMA = Type.Object({
     id: Type.Optional(
@@ -697,8 +922,9 @@ export function createReviewSubmitTool(deps: ReviewSubmitDeps): {
         name: "review_submit",
         label: "Submit Review",
         description:
-            "Submit your findings and required revisions. Do NOT rewrite the plan: the harness appends one '## Reviewer Revisions' section to the plan file and keeps the original body unchanged. Call review_pass_done afterwards. `approve` means no required changes — if you have any, use `revise` (or drop them), because an approve that carries revisions is refused.",
+            "Submit your findings and required revisions. Do NOT rewrite the plan: the harness appends one '## Reviewer Revisions' section to the plan file and keeps the original body unchanged. Call review_pass_done afterwards. `approve` means no required changes — if you have any, use `revise` (or drop them), because an approve that carries revisions is refused. `scopeAudit` is mandatory for `approve`: it must say `fits` and name no removable step, otherwise use `revise` with the cut.",
         parameters: Type.Object({
+            scopeAudit: SCOPE_AUDIT_SCHEMA,
             findings: Type.Array(FINDING_SCHEMA, {
                 description:
                     "Every issue you found. Use an empty array if the plan is sound.",
@@ -750,6 +976,7 @@ export function createReviewSubmitTool(deps: ReviewSubmitDeps): {
                     verdict?: unknown;
                     summary?: unknown;
                     revisions?: unknown;
+                    scopeAudit?: unknown;
                 },
             ];
             const verdict: ReviewVerdict =
@@ -776,6 +1003,23 @@ export function createReviewSubmitTool(deps: ReviewSubmitDeps): {
                 };
             }
             const revisions = normalized.revisions;
+            const scope = normalizeScopeAudit(rawParams?.scopeAudit);
+
+            // Scope gate: a correct plan can still be the wrong size. `approve`
+            // is refused unless the reviewer explicitly judged the plan the
+            // smallest viable change for the stated requirement. A non-fits
+            // audit is only useful if it names an actual required revision.
+            const scopeRefusal = scopeAuditRefusal(
+                verdict,
+                scope,
+                revisions.length,
+            );
+            if (scopeRefusal) {
+                return {
+                    content: [{ type: "text", text: scopeRefusal }],
+                    isError: true,
+                };
+            }
 
             // Convergence gate: `approve` is the reviewer's "nothing left to
             // change" signal, so it cannot carry required changes. Refuse BEFORE
@@ -863,6 +1107,7 @@ export function createReviewSubmitTool(deps: ReviewSubmitDeps): {
                 requiredChanges: revisions.length,
                 summary,
                 changelog,
+                ...(scope.audit ? { scopeAudit: scope.audit } : {}),
             };
 
             let result: { ok: boolean; path?: string; error?: string };
@@ -900,6 +1145,13 @@ export function createReviewSubmitTool(deps: ReviewSubmitDeps): {
                             `- verdict: ${verdict}`,
                             `- findings: ${findings.length}`,
                             `- revisions: ${revisions.length}`,
+                            scope.audit
+                                ? `- scope audit: ${scope.audit.verdict}${
+                                      scope.audit.removableSteps.length > 0
+                                          ? ` (removable: ${scope.audit.removableSteps.join(", ")})`
+                                          : ""
+                                  }`
+                                : "",
                             summary ? `- summary: ${summary}` : "",
                             convergedWithoutNotes
                                 ? "No required changes — the Planner has nothing to revise; the host treats this round as converged."
@@ -917,6 +1169,9 @@ export function createReviewSubmitTool(deps: ReviewSubmitDeps): {
                     findings: findings.length,
                     revisions: revisions.length,
                     round,
+                    ...(scope.audit
+                        ? { scopeAudit: scope.audit.verdict }
+                        : {}),
                 },
             };
         },
@@ -1005,7 +1260,10 @@ function findingIdsEqual(a: string[] | undefined, b: string[] | undefined): bool
     return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-function fieldValue(shape: NoteShape, field: NoteField): unknown {
+function fieldValue(
+    shape: NoteShape,
+    field: NoteField,
+): string | string[] | undefined {
     return shape[field];
 }
 

@@ -729,13 +729,16 @@ Roles load from `~/.pi/agent/roles.json` (with a `<cwd>/.pi/roles.json` project 
 
 ### Reviewer guidance
 
-The five review criteria are **fixed in the reviewer's system prompt** (`REVIEW_CRITERIA`, embedded in `REVIEW_SYSTEM_PROMPT`). No file can override them:
+The six review criteria are **fixed in the reviewer's system prompt** (`REVIEW_CRITERIA`, embedded in `REVIEW_SYSTEM_PROMPT`). No file can override them:
 
 1. **Framework alignment** — follow the conventions, module layout, naming, error handling and dependency choices this repository already established; call out every divergence.
 2. **Industry best practice** — correctness, security, error handling, testability, observability, performance, migration/rollback safety.
 3. **Requirement coverage** — every requirement maps to at least one plan step (a requirement with no step is a Critical finding).
 4. **Executability** — each step is concrete enough to implement without guessing: file paths, symbols, a verifiable outcome.
-5. **Simplicity and over-engineering** — prefer the smallest change that satisfies the requirements; flags unnecessary steps, speculative abstractions, extra layers, dependencies nobody asked for, and out-of-scope work. Solving more than the requirement asks for is a finding, not extra value.
+5. **Simplicity and over-engineering** — name the smallest viable change and compare the plan with it; flags unnecessary steps, public tools, persisted state/schema versions, configuration flags, speculative abstractions, dependencies nobody asked for, and steps removable without losing requirement coverage. Solving more than the requirement asks for is a finding, not extra value.
+6. **Generality and incident fit** — the plan must state the general invariant it restores and must not be keyed to one incident, run, session or reproduction. Incident constants in production logic, a design that only works for the observed shape, and a general framework built for a single use case are findings. The plan must say what is deliberately deferred; if one incident really is the whole scope, the specifics belong in tests.
+
+Before findings, the reviewer performs a mandatory **scope/simplicity audit**: it restates the user's goal, names the smallest viable change, lists every added surface with the requirement it serves, names removable steps, tests one different run/usage shape, and lists incident-specific constants. It submits this as `review_submit.scopeAudit`. `approve` is refused unless the audit says `fits` and names no removable step; an over-built, under-built or incident-tailored plan must be `revise`d with a required change naming the cut or the generalisation.
 
 `.pi/review-prompt.md` (project) wins over `~/.pi/agent/review-prompt.md` (global), which wins over the built-in default text. Edit it with `/review prompt`. Either file is **additional guidance appended to the fixed criteria**, never a replacement — so an override cannot remove or weaken a criterion, it can only add emphasis or project-specific rules.
 
@@ -752,7 +755,7 @@ Plan Mode and Review Mode share one role-based command policy (`permissions.ts`)
 | `read`, `grep`, `find`, `ls` | Inspect the repository |
 | `review_bash` | Shell access on the same shared classifier as Plan Mode: read-only inspection plus **test/lint/typecheck** runners (`npm test`, `npm run lint/typecheck`, `eslint`, `tsc --noEmit`, `node --test`, `pytest`, `cargo clippy`, …), and the supported `sed` print/select subset (for example `sed -n '1,5p' f`). Harmless fd/null redirects (`2>/dev/null`, `2>&1`) are allowed; real file redirects, `sed -i`/`-f`, arbitrary `awk`, `rm`/`mv`/`cp`/`mkdir`/`touch`, `sudo`, package installs, builds and `git add/commit/push` are refused |
 | `review_explore` | Read-only reconnaissance subagents on the **explorer** role's model, capped by `exploreBudget` per round |
-| `review_submit` | The **only** write path, and it is append-only: one call carries the findings, verdict, summary and required revisions, and the harness appends a single `## Reviewer Revisions (round N)` section to Plan Mode's own `.pi/plans/<UTC-date>-<UTC-time>-<slug>.md` (an existing plan keeps its name). The plan body is never modified |
+| `review_submit` | The **only** write path, and it is append-only: one call carries the findings, verdict, summary, required revisions and the mandatory `scopeAudit`, and the harness appends a single `## Reviewer Revisions (round N)` section to Plan Mode's own `.pi/plans/<UTC-date>-<UTC-time>-<slug>.md` (an existing plan keeps its name). The plan body is never modified |
 | `review_pass_done` | Ends a pass with a verdict (refused if nothing was submitted) |
 
 The policy classifies commands into three classes and maps them to roles:
