@@ -24,6 +24,7 @@ import {
   latestAttempt,
  normalizeAcceptanceReviews,
   runRow,
+  stopIsUnproved,
   type AcceptRowRefusal,
   type OrchestratorAcceptanceAuthorization,
   type OrchestratorAcceptanceItem,
@@ -750,6 +751,48 @@ export async function acceptOrchestratorRow(
       text: refusalText(
         "stale_revision",
         `Row ${rowRef} is at revision ${capturedRevision}, not ${request.expectedRevision}. Re-read orchestrator_status; the row changed since you looked.`,
+      ),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
+
+  // A row that cannot be accepted at all is refused BEFORE any child release:
+  // a hold is a wait, a repair reason needs reconciliation, and an unproven
+  // stop blocks every transition on the run. The retained child is untouched.
+  if (initialRow.hold) {
+    return {
+      ok: false,
+      code: "row_held",
+      text: refusalText(
+        "row_held",
+        `Row ${rowRef} is held (${initialRow.hold.cause}: ${
+          initialRow.hold.outstanding.join(", ") || "waiting"
+        }). Clear the hold with orchestrator_resume_row before accepting; nothing was released or accepted.`,
+      ),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
+  if (initialRow.repairReason) {
+    return {
+      ok: false,
+      code: "repair_required",
+      text: refusalText(
+        "repair_required",
+        `Row ${rowRef} needs reconciliation before acceptance: ${initialRow.repairReason}. Nothing was released or accepted.`,
+      ),
+      rowRevision: capturedRevision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
+  if (stopIsUnproved(initialRun)) {
+    return {
+      ok: false,
+      code: "stop_unproved",
+      text: refusalText(
+        "stop_unproved",
+        `Run ${initialRun.runId} has an unproven stop intent. Reconcile it before accepting anything; nothing was released or accepted.`,
       ),
       rowRevision: capturedRevision,
       ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),

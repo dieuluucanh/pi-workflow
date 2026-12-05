@@ -312,15 +312,23 @@ import {
   markRunInterrupted,
   nextAttemptId,
   nextPendingRow,
+  beginStop,
   recordAbortIfCurrent,
   recordDependentDispositions,
   recordFailureIfCurrent,
   recordReportIfCurrent,
-  restoreOrchestratorRun as restoreOrchestratorRunRecord,
+  recordRecoveryRow,
+  createSuccessorRunForRecovery,
+  recordStopRecheck,
+  restoreOrchestratorRunOutcome,
+  rowActionRefusal,
+  rowAuthority,
   runAcceptsNewStart,
   runRow,
   runRowsSettled,
   setRowDisposition,
+  setRowHold,
+  clearRowHold,
   setRunPhase,
   workspaceForRow,
   type OrchestratorRun,
@@ -330,7 +338,10 @@ import {
 import { runBoundedGitSync } from "./git-bounded.ts";
 import {
   createParentCustodyFence,
+  custodyScope,
+  PARENT_CUSTODY_REFUSAL,
   parentMutationRefusal,
+  shellCommandMayMutate,
 } from "./parent-exclusion.ts";
 import {
   ATTEMPT_CAP_CODE,
@@ -1149,6 +1160,10 @@ export default function workflowExtension(
   let childPanelScope: string | null = null;
   /** Model-driven run record: the plan path, rows, instructions and reports. */
   let orchestratorRun: OrchestratorRun | undefined;
+  /** A persisted run this build could not read; never start over it silently. */
+  let orchestratorRunUnreadable:
+    | { reason: string; version?: number }
+    | undefined;
   /**
    * Separate, session-visible recovery record for a merge left open by a
    * TERMINAL run. It is never a run row, never acceptance and never replayed
@@ -2509,6 +2524,19 @@ export default function workflowExtension(
   }
 
   /**
+   * Project the authoritative row transition onto the delegated TODO list. A
+   * disposition is never a completion, so dependents that were cascaded to
+   * `dependency_blocked` are cancelled too. Acceptance is projected as done.
+   */
+  function projectRunRowStatuses(run: OrchestratorRun | undefined): void {
+    for (const row of run?.rows ?? []) {
+      const authority = rowAuthority(row);
+      if (authority === "disposed") runTodos.setStatus(row.ref, "cancelled");
+      else if (authority === "accepted") runTodos.setStatus(row.ref, "completed");
+    }
+  }
+
+  /**
    * Close the run when nothing is left to dispatch.
    *
    * Auto-completion is phase-based, not time-based: it fires only when every
@@ -2706,7 +2734,20 @@ export default function workflowExtension(
         child.phase !== "idle" &&
         child.phase !== "disposed";
       return orchestratorActivity({
-        ...(run ? { runPhase: run.phase } : {}),
+        ...(run
+          ? {
+              runPhase: run.phase,
+              ...(run.stopIntent
+                ? { stopIntentState: run.stopIntent.state }
+                : {}),
+              ...(run.phaseUnsupported !== undefined
+                ? { phaseUnsupported: run.phaseUnsupported }
+                : {}),
+              ...(run.rows.find((row) => row.hold)
+                ? { heldRowRef: run.rows.find((row) => row.hold)!.ref }
+                : {}),
+            }
+          : {}),
         ...(run?.blockedReason ? { blockedReason: run.blockedReason } : {}),
         ...(childLive ? { child } : {}),
         awaitingDialog: orchestratorDialogActive,
@@ -15245,20 +15286,13 @@ export default function workflowExtension(
     if (existingRun) {
       const existingChild = orchestratorChild?.state();
       const childLive = orchestratorChildOwned(existingChild?.phase);
-      const existingSettled = settledRunRefs();
-      if (
-        !runAcceptsNewStart(
-          existingRun,
-          (ref) => existingSettled.has(ref),
-          childLive,
-        )
-      ) {
+      if (!runAcceptsNewStart(existingRun, { childLive })) {
         return {
           ok: false,
           code: "state",
           text: childLive
             ? `Run ${existingRun.runId} still owns a Build child (${existingChild?.phase}${orchestratorChildReported(existingChild?.phase) ? " — report ready and retained warm" : ""}). Continue/accept it, or release it with orchestrator_retry/stop, before starting another run; orchestrator_start replaces only a completed or cancelled run.`
-            : `Run ${existingRun.runId} is still active (${existingRun.phase}) with rows left to settle. Retry or stop it before starting another run; orchestrator_start replaces a completed or cancelled run.`,
+            : `Run ${existingRun.runId} is still active (${existingRun.phase}) with rows left to settle or review. Retry, hold, accept or stop it before starting another run; orchestrator_start replaces only a run whose rows are closed in the run record.`,
         };
       }
     }
@@ -15512,6 +15546,13 @@ export default function workflowExtension(
     | { ok: false; code: string; text: string }
   > {
     const run = orchestratorRun;
+    if (orchestratorRunUnreadable) {
+      return {
+        ok: false,
+        code: "unreadable",
+        text: `A persisted Orchestrator run could not be read: ${orchestratorRunUnreadable.reason}. Do not start over it: re-run the build that wrote it (or reconcile the session entry) before creating new work.`,
+      };
+    }
     if (!run) {
       return {
         ok: false,
@@ -15569,6 +15610,13 @@ export default function workflowExtension(
         // accept, or an explicit retry instead of silently racing the held child.
         const heldRef = childState?.ref;
         const targetRef = input.rowRef?.trim() || run.currentRef;
+        const targetRefusal = rowActionRefusal(
+          run,
+          targetRef ? runRow(run, targetRef) : undefined,
+        );
+        if (targetRefusal) {
+          return { ok: false, code: "state", text: targetRefusal };
+        }
         if (input.fresh === true && heldRef && targetRef === heldRef) {
           // The cap is decided BEFORE the held child is released so the
           // original retention window survives for a user-authorized increase.
@@ -15613,7 +15661,18 @@ export default function workflowExtension(
     }
     const settled = (ref: string) => {
       const row = runRow(run, ref);
-      if (row?.disposition) return true;
+      if (row) {
+        const authority = rowAuthority(row);
+        // Closed rows are settled by the run record; a held row is a wait, not
+        // an eligible no-ref target.
+        if (
+          authority === "accepted" ||
+          authority === "disposed" ||
+          authority === "held"
+        ) {
+          return true;
+        }
+      }
       const item = todos.items.find((candidate) => todoRef(candidate) === ref);
       if (!item) return false;
       const status = itemStatus(item);
@@ -15638,6 +15697,14 @@ export default function workflowExtension(
         ok: false,
         code: "done",
         text: "Every row is completed. Run the plan's final verification if it has one.",
+      };
+    }
+    const rowRefusal = rowActionRefusal(run, runRow(run, rowRef));
+    if (rowRefusal) {
+      return {
+        ok: false,
+        code: "state",
+        text: `${rowRefusal} No round was charged and nothing was dispatched.`,
       };
     }
     const row = runRow(run, rowRef);
@@ -16122,6 +16189,13 @@ export default function workflowExtension(
     | { ok: false; code: string; text: string }
   > {
     const run = orchestratorRun;
+    if (orchestratorRunUnreadable) {
+      return {
+        ok: false,
+        code: "unreadable",
+        text: `A persisted Orchestrator run could not be read: ${orchestratorRunUnreadable.reason}. Do not start over it: re-run the build that wrote it (or reconcile the session entry) before continuing work.`,
+      };
+    }
     if (!run) {
       return {
         ok: false,
@@ -16813,6 +16887,292 @@ export default function workflowExtension(
    * declared dependents as `dependency_blocked`. A plain-string run has no
    * declared edges, so the next row stays eligible.
    */
+  /**
+   * Register a linked recovery row for work that was closed by mistake. It
+   * appends a new open row (or a successor run for a sealed run), binds the
+   * delegated TODO item to that exact ref, launches nothing and charges no
+   * round. The closed row and its history are never reopened or relabelled.
+   */
+  async function recoverOrchestratorRow(input: {
+    sourceRunId: string;
+    sourceRef: string;
+    sourceAttemptId: string | null;
+    sourceRevision: number;
+    remainingWork: string;
+  }): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    if (!run || run.runId !== input.sourceRunId) {
+      return {
+        ok: false,
+        code: "unknown_source",
+        text: `The bound run is ${run?.runId ?? "none"}, not ${input.sourceRunId}. Recovery must name the live run record from orchestrator_status.`,
+      };
+    }
+    const request = {
+      sourceRunId: run.runId,
+      sourceRef: input.sourceRef,
+      sourceAttemptId: input.sourceAttemptId,
+      sourceRevision: input.sourceRevision,
+      remainingWork: input.remainingWork,
+      now: Date.now(),
+    };
+    if (isTerminalRunPhase(run.phase)) {
+      const result = createSuccessorRunForRecovery(run, request);
+      if (!result.ok) return { ok: false, code: result.code, text: result.reason };
+      const previous = [...runTodos.items];
+      runTodos.replace([
+        {
+          step: 1,
+          text: result.row.text,
+          group: "Recovery",
+          source: "agent",
+          completed: false,
+        },
+      ]);
+      if (runTodos.items.length !== 1 || runTodos.items[0]?.ref !== result.row.ref) {
+        runTodos.replace(previous);
+        return {
+          ok: false,
+          code: "binding_mismatch",
+          text: "The successor run's recovery row could not be bound to exactly one delegated TODO item; nothing was registered.",
+        };
+      }
+      orchestratorRun = result.run;
+      persistState();
+      updateStatusIfBound();
+      return {
+        ok: true,
+        text: `Registered linked recovery row 1 in successor run ${result.run.runId} from ${run.runId}/${input.sourceRef}. The old sealed record is retained as history; nothing was launched and no round was charged. Dispatch the new row normally when you are ready.`,
+        details: {
+          runId: result.run.runId,
+          recoveredFrom: run.runId,
+          sourceRef: input.sourceRef,
+          rowRef: result.row.ref,
+        },
+      };
+    }
+    const result = recordRecoveryRow(run, request);
+    if (!result.ok) return { ok: false, code: result.code, text: result.reason };
+    const appendIndex = runTodos.items.length;
+    if (Number(result.row.ref) !== appendIndex + 1) {
+      return {
+        ok: false,
+        code: "binding_mismatch",
+        text: `The run row ${result.row.ref} does not align with the delegated TODO position ${
+          appendIndex + 1
+        }; re-read orchestrator_status and retry. Nothing was registered.`,
+      };
+    }
+    const previous = [...runTodos.items];
+    runTodos.replace([
+      ...previous,
+      {
+        step: appendIndex + 1,
+        text: result.row.text,
+        group: "Recovery",
+        source: "agent",
+        completed: false,
+      },
+    ]);
+    const appended = runTodos.items[appendIndex];
+    if (runTodos.items.length !== appendIndex + 1 || appended?.ref !== result.row.ref) {
+      runTodos.replace(previous);
+      return {
+        ok: false,
+        code: "binding_mismatch",
+        text: "The recovery row could not be bound to exactly one delegated TODO item; nothing was registered.",
+      };
+    }
+    orchestratorRun = result.run;
+    persistState();
+    updateStatusIfBound();
+    return {
+      ok: true,
+      text: `Registered linked recovery row ${result.row.ref} from ${run.runId}/${input.sourceRef}. The closed row, its report and its disposition are untouched; nothing was launched and no round was charged. Dispatch the new row normally when you are ready.`,
+      details: {
+        runId: run.runId,
+        sourceRef: input.sourceRef,
+        rowRef: result.row.ref,
+        logicalId: result.row.lineage?.logicalId,
+        observedRounds: result.row.lineage?.observedRounds,
+      },
+    };
+  }
+
+  /**
+   * Put one open row on a durable, nonterminal hold. It creates no attempt,
+   * discards no report, spends no round and never marks the row done.
+   */
+  async function holdOrchestratorRow(input: {
+    rowRef: string;
+    cause: "custody" | "preflight" | "host" | "prerequisite";
+    outstanding: readonly string[];
+    note?: string;
+    expectedRevision: number;
+  }): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    if (!run) {
+      return { ok: false, code: "unavailable", text: "No Orchestrator run is bound." };
+    }
+    const row = runRow(run, input.rowRef);
+    if (!row) {
+      return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
+    }
+    if (input.expectedRevision !== row.revision) {
+      return {
+        ok: false,
+        code: "stale_revision",
+        text: `Row ${row.ref} is at revision ${row.revision}, not ${input.expectedRevision}. Re-read orchestrator_status; nothing changed.`,
+      };
+    }
+    if (row.disposition || row.acceptance.status === "accepted") {
+      return {
+        ok: false,
+        code: "closed_row",
+        text: `Row ${row.ref} is already closed; closed work is never reopened. Use orchestrator_recover for remaining approved work.`,
+      };
+    }
+    if (row.hold) {
+      return {
+        ok: false,
+        code: "already_held",
+        text: `Row ${row.ref} is already held (${row.hold.holdId}). Use orchestrator_resume_row to recheck it.`,
+      };
+    }
+    orchestratorRun = setRowHold(run, {
+      rowRef: row.ref,
+      cause: input.cause,
+      outstanding: input.outstanding,
+      ...(input.note ? { note: input.note } : {}),
+      now: Date.now(),
+    });
+    persistState();
+    updateStatusIfBound();
+    const held = runRow(orchestratorRun!, row.ref)!;
+    return {
+      ok: true,
+      text: `Row ${row.ref} is HELD (${input.cause}: ${
+        held.hold?.outstanding.join(", ") || "waiting"
+      }). It is not done and no round was charged. Recheck it with orchestrator_resume_row (hold ${held.hold?.holdId}).`,
+      details: {
+        runId: run.runId,
+        rowRef: row.ref,
+        revision: held.revision,
+        holdId: held.hold?.holdId,
+      },
+    };
+  }
+
+  /**
+   * Recheck one held row and clear the hold ONLY for a blocker the host can
+   * actually prove cleared. It starts no child, accepts nothing and spends no
+   * round; it returns the legal next action instead.
+   */
+  async function resumeOrchestratorRow(input: {
+    rowRef: string;
+    expectedHoldId?: string;
+    expectedRevision: number;
+    evidence?: string;
+  }): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const run = orchestratorRun;
+    if (!run) {
+      return { ok: false, code: "unavailable", text: "No Orchestrator run is bound." };
+    }
+    const row = runRow(run, input.rowRef);
+    if (!row) {
+      return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
+    }
+    if (input.expectedRevision !== row.revision) {
+      return {
+        ok: false,
+        code: "stale_revision",
+        text: `Row ${row.ref} is at revision ${row.revision}, not ${input.expectedRevision}. Re-read orchestrator_status; nothing changed.`,
+      };
+    }
+    const hold = row.hold;
+    if (!hold) {
+      return {
+        ok: false,
+        code: "not_held",
+        text: `Row ${row.ref} is not held; nothing to recheck.`,
+      };
+    }
+    if (input.expectedHoldId && input.expectedHoldId !== hold.holdId) {
+      return {
+        ok: false,
+        code: "stale_hold",
+        text: `The hold changed (current ${hold.holdId}); re-read orchestrator_status and retry.`,
+      };
+    }
+    let cleared = false;
+    let detail = "";
+    if (hold.cause === "custody") {
+      cleared = !custodyFence.held(
+        custodyScope(row.cwd ?? currentSessionCtx?.cwd),
+      );
+      detail = cleared
+        ? "parent custody is released"
+        : "a parent tool still owns the worktree";
+    } else if (hold.cause === "prerequisite") {
+      const unmet = (row.dependsOn ?? []).filter((dep) => {
+        const depRow = runRow(run, dep);
+        return !depRow || rowAuthority(depRow) !== "accepted";
+      });
+      cleared = unmet.length === 0;
+      detail = cleared
+        ? "every declared prerequisite is accepted"
+        : `prerequisite ${unmet.join(", ")} is not accepted`;
+    } else {
+      cleared = Boolean(input.evidence && input.evidence.trim());
+      detail = cleared
+        ? `verified: ${input.evidence!.trim()}`
+        : "no verified evidence was supplied";
+    }
+    if (!cleared) {
+      return {
+        ok: false,
+        code: "still_held",
+        text: `Row ${row.ref} stays held: ${detail}. Nothing changed.`,
+      };
+    }
+    const result = clearRowHold(run, {
+      rowRef: row.ref,
+      expectHoldId: hold.holdId,
+      now: Date.now(),
+    });
+    if (!result.ok) {
+      return {
+        ok: false,
+        code: "stale_hold",
+        text: result.reason ?? "the hold changed while it was being cleared",
+      };
+    }
+    orchestratorRun = result.run;
+    persistState();
+    updateStatusIfBound();
+    const next = rowActionRefusal(orchestratorRun, runRow(orchestratorRun!, row.ref));
+    return {
+      ok: true,
+      text: `Hold cleared (${detail}). Row ${row.ref} is open again; ${
+        next ? `it still cannot run: ${next}` : "dispatch or retry is the next legal action"
+      }. No child was started and no round was charged.`,
+      details: {
+        runId: run.runId,
+        rowRef: row.ref,
+        revision: runRow(orchestratorRun!, row.ref)?.revision,
+      },
+    };
+  }
+
   async function skipOrchestratorRow(
     input: SkipRequest,
   ): Promise<
@@ -16840,6 +17200,15 @@ export default function workflowExtension(
     const row = runRow(run, input.rowRef);
     if (!row) {
       return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
+    }
+    if (row.hold) {
+      return {
+        ok: false,
+        code: "row_held",
+        text: `Row ${row.ref} is held (${row.hold.cause}: ${
+          row.hold.outstanding.join(", ") || "waiting"
+        }). A hold is a wait, not a reason to close the row undone. Clear it with orchestrator_resume_row, or record a permanent policy basis only after the hold is cleared.`,
+      };
     }
     if (input.expectedRevision !== row.revision) {
       return {
@@ -16922,10 +17291,9 @@ export default function workflowExtension(
     });
     updated = recordDependentDispositions(updated, now);
     orchestratorRun = updated;
-    // Presentation only: the bound TODO row is cancelled, never completed, so
-    // no completion-producing route can read this as accepted work.
-    const bound = runTodos.items.find((item) => todoRef(item) === row.ref);
-    if (bound) runTodos.setStatus(row.ref, "cancelled");
+    // Presentation only: disposed rows (including cascaded dependents) are
+    // cancelled, never completed, so no completion route reads them as accepted.
+    projectRunRowStatuses(updated);
     persistState();
     updateStatusIfBound();
     completeOrchestratorRunIfSettled();
@@ -17060,6 +17428,9 @@ export default function workflowExtension(
       };
     },
     release: async (input) => releaseOrchestratorRow(input),
+    hold: async (input) => holdOrchestratorRow(input),
+    resumeRow: async (input) => resumeOrchestratorRow(input),
+    recover: async (input) => recoverOrchestratorRow(input),
     skip: async (input) => skipOrchestratorRow(input),
     startEligible: () => {
       if (workflowMode !== "orchestrator") {
@@ -18314,8 +18685,18 @@ export default function workflowExtension(
             if (decoded) workflowMode = decoded.mode;
             syncLegacyFlags();
             if (d.orchestratorRun !== undefined) {
-              orchestratorRun =
-                restoreOrchestratorRunRecord(d.orchestratorRun) ?? orchestratorRun;
+              const restored = restoreOrchestratorRunOutcome(d.orchestratorRun);
+              if (restored.kind === "restored") {
+                orchestratorRun = restored.run;
+                orchestratorRunUnreadable = undefined;
+              } else if (restored.kind === "unreadable") {
+                orchestratorRunUnreadable = {
+                  reason: restored.reason,
+                  ...(restored.version !== undefined
+                    ? { version: restored.version }
+                    : {}),
+                };
+              }
             }
             // Restore the parent list and the delegation list independently.
             // Legacy freeze, exclusion, digest and recovery fields are ignored:
@@ -19011,8 +19392,18 @@ export default function workflowExtension(
       for (const e of branch as any[]) {
         if (e.type === "custom" && e.customType === "workflow") {
           if (e.data?.orchestratorRun !== undefined) {
-            orchestratorRun =
-              restoreOrchestratorRunRecord(e.data.orchestratorRun) ?? orchestratorRun;
+            const restored = restoreOrchestratorRunOutcome(e.data.orchestratorRun);
+            if (restored.kind === "restored") {
+              orchestratorRun = restored.run;
+              orchestratorRunUnreadable = undefined;
+            } else if (restored.kind === "unreadable") {
+              orchestratorRunUnreadable = {
+                reason: restored.reason,
+                ...(restored.version !== undefined
+                  ? { version: restored.version }
+                  : {}),
+              };
+            }
           }
           applyTodoScopes(e.data);
           if (true) {
@@ -20749,6 +21140,39 @@ export default function workflowExtension(
         return { block: true, reason: exclusion.reason } as any;
       }
     }
+    // ── Parent write custody ── One parent mutation at a time per worktree.
+    // The reservation is held until the matching execution end, so a second
+    // concurrent mutation is refused with an actionable reason instead of
+    // being silently serialized or racing. Read-only calls never reserve.
+    if (inProcessChildContext === undefined && orchestratorRun !== undefined) {
+      const input = event.input as { command?: unknown } | undefined;
+      const shellTool =
+        event.toolName === "bash" ||
+        event.toolName === "powershell" ||
+        event.toolName === "shell";
+      const mutating = shellTool
+        ? shellCommandMayMutate(input?.command)
+        : [
+            "write",
+            "edit",
+            "multi_edit",
+            "apply_patch",
+            "ast_grep_replace",
+            "ast_grep_rewrite",
+          ].includes(event.toolName);
+      const callId = String((event as any)?.toolCallId ?? "");
+      if (mutating && callId) {
+        const reserved = custodyFence.reserve({
+          toolCallId: callId,
+          toolName: event.toolName,
+          scope: custodyScope(ctx.cwd),
+          generation: custodyFence.generation(),
+        });
+        if (!reserved.ok) {
+          return { block: true, reason: PARENT_CUSTODY_REFUSAL } as any;
+        }
+      }
+    }
     // ── Managed worker readiness ── A worker reads its assignment first; a
     // mutation or shell call before acknowledgement is refused with a reason,
     // not silently allowed. Read-only inspection and its own TODOs stay open.
@@ -21563,6 +21987,15 @@ export default function workflowExtension(
       void _e;
       return undefined;
     }
+  });
+
+  // Release a write-custody reservation on the tool's own result as well as on
+  // the execution-end event, so a host that only emits one of them cannot leak
+  // a reservation into the next call.
+  pi.on("tool_result", async (event) => {
+    const callId = String((event as any)?.toolCallId ?? "");
+    if (callId) custodyFence.release(callId);
+    return undefined;
   });
 
   // Some calls (blocked, invalid args) skip tool_result. The end event is the
@@ -24303,19 +24736,12 @@ export default function workflowExtension(
     if (existingRun) {
       const existingChild = orchestratorChild?.state();
       const childLive = orchestratorChildOwned(existingChild?.phase);
-      const existingSettled = settledRunRefs();
-      if (
-        !runAcceptsNewStart(
-          existingRun,
-          (ref) => existingSettled.has(ref),
-          childLive,
-        )
-      ) {
+      if (!runAcceptsNewStart(existingRun, { childLive })) {
         return {
           ok: false,
           text: childLive
             ? `Run ${existingRun.runId} still owns a Build child (${existingChild?.phase}${orchestratorChildReported(existingChild?.phase) ? " — report ready and retained warm" : ""}). Continue/accept it, or release it with retry/stop, before recording another plan.`
-            : `Run ${existingRun.runId} is still active (${existingRun.phase}) with rows left to settle. Retry or stop it before recording another plan; orchestrator_start replaces a completed or cancelled run.`,
+            : `Run ${existingRun.runId} is still active (${existingRun.phase}) with rows left to settle or review. Retry, hold, accept or stop it before recording another plan; orchestrator_start replaces only a run whose rows are closed in the run record.`,
         };
       }
     }
@@ -24346,11 +24772,71 @@ export default function workflowExtension(
     ctx: ExtensionContext,
   ): Promise<ReturnType<typeof createOperatorRuntime>> {
     if (orchestratorOperator) return orchestratorOperator;
+  /**
+   * Proof-producing stop recheck for the exact persisted intent. It may read
+   * child evidence and persist the ledger transition, but it never starts a
+   * child, replays an action or spends a round.
+   */
+  function recheckOrchestratorStop(intentId: string): {
+    cancelled: boolean;
+    text: string;
+  } {
+    const run = orchestratorRun;
+    if (!run?.stopIntent || run.stopIntent.intentId !== intentId) {
+      return {
+        cancelled: false,
+        text: "No matching stop intent is bound to this run; nothing was changed.",
+      };
+    }
+    const evidence =
+      orchestratorChild?.collectStopEvidence({
+        runId: run.runId,
+        ...(run.stopIntent.childSessionId
+          ? { childSessionId: run.stopIntent.childSessionId }
+          : {}),
+      }) ?? { result: "no_child" as const };
+    const updated = recordStopRecheck(run, {
+      intentId,
+      evidence,
+      now: Date.now(),
+    });
+    orchestratorRun = updated;
+    persistState();
+    updateStatusIfBound();
+    if (updated.phase === "cancelled") {
+      return {
+        cancelled: true,
+        text: `Stop proved (${evidence.result}); run ${updated.runId} is cancelled with a stop receipt.`,
+      };
+    }
+    return {
+      cancelled: false,
+      text: `Stop still unproven (${evidence.result}${
+        evidence.detail ? `: ${evidence.detail}` : ""
+      }). The run stays ${updated.phase}; reconcile it before starting new work.`,
+    };
+  }
+
     orchestratorOperator = createOperatorRuntime({
       run: () => orchestratorRun,
       mode: () => workflowMode,
       maxAttemptsPerRow: () =>
         orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+      beginStop: (source) => {
+        if (!orchestratorRun) return undefined;
+        const intentId = `stop-${orchestratorRun.runId}-${Date.now().toString(36)}`;
+        const child = orchestratorChild?.state();
+        orchestratorRun = beginStop(orchestratorRun, {
+          intentId,
+          source,
+          ...(child?.sessionId ? { childSessionId: child.sessionId } : {}),
+          now: Date.now(),
+        });
+        persistState();
+        updateStatusIfBound();
+        return intentId;
+      },
+      recheckStop: (intentId) => recheckOrchestratorStop(intentId),
       todos: () =>
         todos.snapshot().items.map((item) => {
           const status = itemStatus(item);
@@ -24396,6 +24882,13 @@ export default function workflowExtension(
         };
       },
       pauseChild: async () => (await orchestratorChild?.pause()) === true,
+      resumeRow: async (input) => {
+        const outcome = await resumeOrchestratorRow({
+          rowRef: input.rowRef,
+          expectedRevision: input.expectedRevision,
+        });
+        return { ok: outcome.ok, text: outcome.text };
+      },
       continueChild: async (input) => {
         // A reported child continues through the SAME admission as the parent
         // tool: same-session new round, contract/size validation and the run's

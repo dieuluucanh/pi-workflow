@@ -125,6 +125,38 @@ export interface ParentToolPorts {
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
+  /** Put one open row on a durable, nonterminal hold. */
+  hold?: (input: {
+    rowRef: string;
+    cause: "custody" | "preflight" | "host" | "prerequisite";
+    outstanding: readonly string[];
+    note?: string;
+    expectedRevision: number;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Recheck/clear a hold; never starts a child, accepts or spends a round. */
+  resumeRow?: (input: {
+    rowRef: string;
+    expectedHoldId?: string;
+    expectedRevision: number;
+    evidence?: string;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Register a linked recovery row for closed work; launches nothing. */
+  recover?: (input: {
+    sourceRunId: string;
+    sourceRef: string;
+    sourceAttemptId: string | null;
+    sourceRevision: number;
+    remainingWork: string;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
   /**
    * Continue a retained report-ready child: the SAME admission the operator
    * resume uses. The wrapper never allocates a round or bypasses validation.
@@ -685,6 +717,174 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
           expectedRunId,
           expectedAttemptId,
           expectedRevision,
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
+      }
+
+      if (name === "orchestrator_hold") {
+        const hold = ports.hold;
+        if (!hold) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The row-hold gate is not bound in this session; nothing changed.",
+          };
+        }
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const cause = input.cause;
+        const outstanding = Array.isArray(input.outstanding)
+          ? input.outstanding
+              .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+              .map((item) => item.trim())
+              .slice(0, 20)
+          : [];
+        const note =
+          typeof input.note === "string" ? input.note.trim().slice(0, 500) : undefined;
+        const expectedRevision = input.expectedRevision;
+        if (!rowRef) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_hold requires `rowRef`." };
+        }
+        if (
+          cause !== "custody" &&
+          cause !== "preflight" &&
+          cause !== "host" &&
+          cause !== "prerequisite"
+        ) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_hold requires `cause` = custody|preflight|host|prerequisite." };
+        }
+        if (outstanding.length === 0) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_hold requires at least one `outstanding` check or code." };
+        }
+        if (
+          typeof expectedRevision !== "number" ||
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0
+        ) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_hold requires `expectedRevision` as the ROW revision." };
+        }
+        const outcome = await hold({
+          rowRef,
+          cause,
+          outstanding,
+          ...(note ? { note } : {}),
+          expectedRevision,
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
+      }
+
+      if (name === "orchestrator_resume_row") {
+        const resumeRow = ports.resumeRow;
+        if (!resumeRow) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The row-resume gate is not bound in this session; nothing changed.",
+          };
+        }
+        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
+        const expectedHoldId =
+          typeof input.expectedHoldId === "string"
+            ? input.expectedHoldId.trim()
+            : undefined;
+        const evidence =
+          typeof input.evidence === "string"
+            ? input.evidence.trim().slice(0, 500)
+            : undefined;
+        const expectedRevision = input.expectedRevision;
+        if (!rowRef) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_resume_row requires `rowRef`." };
+        }
+        if (
+          typeof expectedRevision !== "number" ||
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0
+        ) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_resume_row requires `expectedRevision` as the ROW revision." };
+        }
+        const outcome = await resumeRow({
+          rowRef,
+          ...(expectedHoldId ? { expectedHoldId } : {}),
+          ...(evidence ? { evidence } : {}),
+          expectedRevision,
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
+      }
+
+      if (name === "orchestrator_recover") {
+        const recover = ports.recover;
+        if (!recover) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The linked-recovery gate is not bound in this session; nothing changed.",
+          };
+        }
+        const sourceRunId =
+          typeof input.sourceRunId === "string" ? input.sourceRunId.trim() : "";
+        const sourceRef =
+          typeof input.sourceRef === "string" ? input.sourceRef.trim() : "";
+        const sourceAttemptId =
+          input.sourceAttemptId === null
+            ? null
+            : typeof input.sourceAttemptId === "string"
+              ? input.sourceAttemptId.trim()
+              : undefined;
+        const sourceRevision = input.sourceRevision;
+        const remainingWork =
+          typeof input.remainingWork === "string"
+            ? input.remainingWork.trim().slice(0, 4_000)
+            : "";
+        if (!sourceRunId || !sourceRef) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_recover requires `sourceRunId` and `sourceRef`.",
+          };
+        }
+        if (sourceAttemptId === undefined) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_recover requires `sourceAttemptId`; null only when the closed row recorded no attempt.",
+          };
+        }
+        if (
+          typeof sourceRevision !== "number" ||
+          !Number.isSafeInteger(sourceRevision) ||
+          sourceRevision < 0
+        ) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_recover requires `sourceRevision` as the ROW revision.",
+          };
+        }
+        if (!remainingWork) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_recover requires a bounded `remainingWork` request.",
+          };
+        }
+        const outcome = await recover({
+          sourceRunId,
+          sourceRef,
+          sourceAttemptId,
+          sourceRevision,
+          remainingWork,
         });
         return outcome.ok
           ? { ok: true, tool: name, text: outcome.text, details: outcome.details }

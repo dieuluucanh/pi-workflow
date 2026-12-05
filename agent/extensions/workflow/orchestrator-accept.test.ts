@@ -27,6 +27,7 @@ import {
   recordReportIfCurrent,
   restoreOrchestratorRun,
   setRowAcceptanceChecklist,
+  setRowHold,
   startAttempt,
   type OrchestratorAttemptTodoSummary,
   type OrchestratorRun,
@@ -154,7 +155,7 @@ function prepared(options: {
   ports: AcceptancePorts;
 } {
   const created = {
-    schemaVersion: 8 as const,
+    schemaVersion: 9 as const,
     runId: "run-accept",
     title: "acceptance",
     rows: [
@@ -830,4 +831,24 @@ test("accept: a retired typed Git row is held for review, never accepted", async
   const corrupt = await h2.service.accept(h2.request);
   assert.equal(corrupt.ok, false);
   if (!corrupt.ok) assert.equal(corrupt.code, "legacy_git_obligation");
+});
+
+test("accept: a held row is refused before the retained child is released", async () => {
+  const h = prepared();
+  const held = setRowHold(h.state.run!, {
+    rowRef: "1",
+    cause: "custody",
+    outstanding: ["parent_custody_release"],
+    now: 50,
+  });
+  h.state.run = held;
+  h.state.phase = "reported";
+  const outcome = await h.service.accept({
+    ...h.request,
+    expectedRevision: held.rows[0]!.revision,
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.code, "row_held");
+  assert.deepEqual(h.state.releases, [], "a precondition refusal must not release the child");
+  assert.equal(h.state.commits.length, 0);
 });

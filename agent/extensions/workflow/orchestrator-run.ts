@@ -40,7 +40,7 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 8 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 9 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
@@ -49,6 +49,13 @@ export const ORCHESTRATOR_RUN_V4_SCHEMA_VERSION = 4 as const;
 export const ORCHESTRATOR_RUN_V5_SCHEMA_VERSION = 5 as const;
 export const ORCHESTRATOR_RUN_V6_SCHEMA_VERSION = 6 as const;
 export const ORCHESTRATOR_RUN_V7_SCHEMA_VERSION = 7 as const;
+export const ORCHESTRATOR_RUN_V8_SCHEMA_VERSION = 8 as const;
+/**
+ * The schema that introduced actionable parent Git handoffs. Pinned so a later
+ * schema bump does not reclassify existing handoffs as archive-only.
+ */
+export const ORCHESTRATOR_GIT_HANDOFF_MIN_SCHEMA_VERSION =
+  ORCHESTRATOR_RUN_V8_SCHEMA_VERSION;
 /** Every schema version this module can migrate to the current shape. */
 const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
@@ -58,8 +65,12 @@ const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_V5_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V6_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V7_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V8_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
+
+/** One bounded recovery chain: a closed row plus its linked successors. */
+export const LOGICAL_ROW_MAX_ROWS = 256;
 
 export type OrchestratorAttemptKind = "fresh" | "continue";
 
@@ -422,9 +433,103 @@ export type OrchestratorRunPhase =
   | "running"
   | "paused"
   | "interrupted"
+  | "stopping"
   | "cancelled"
   | "completed"
   | "incomplete";
+
+/**
+ * The authoritative lifecycle of one row. Settlement is derived from the run
+ * record only: a TODO item, a child phase or a report label never decides it.
+ */
+export type OrchestratorRowAuthority =
+  | "open"
+  | "reported"
+  | "held"
+  | "accepted"
+  | "disposed";
+
+export type OrchestratorStopSource =
+  | "operator_stop"
+  | "shutdown"
+  | "mode_exit"
+  | "session_rebind";
+
+export type OrchestratorStopEvidence =
+  | "no_child"
+  | "drained"
+  | "uncertain";
+
+/** The persisted intent of one in-flight run stop. Live handles stay in memory. */
+export interface OrchestratorRunStopIntent {
+  intentId: string;
+  requestedAt: number;
+  source: OrchestratorStopSource;
+  runId: string;
+  sessionId?: string;
+  childSessionId?: string;
+  handleGeneration?: number;
+  state: "pending_drain" | "reconciliation_required";
+  lastRecheck?: { at: number; result: OrchestratorStopEvidence; detail?: string };
+  reason?: string;
+}
+
+/** Written once when a stop is proven for the matching intent. */
+export interface OrchestratorRunStopReceipt {
+  intentId: string;
+  runId: string;
+  childSessionId?: string;
+  at: number;
+  result: "no_child" | "drained";
+}
+
+export type OrchestratorHoldCause =
+  | "custody"
+  | "preflight"
+  | "host"
+  | "prerequisite";
+
+/**
+ * A durable, nonterminal wait on one row. It is not an attempt, a disposition
+ * or a receipt, and clearing it never starts work by itself.
+ */
+export interface OrchestratorRunHold {
+  holdId: string;
+  cause: OrchestratorHoldCause;
+  ref: string;
+  attemptId: string | null;
+  rowRevision: number;
+  outstanding: string[];
+  recheck: "orchestrator_resume_row" | "/orchestrator resume";
+  heldAt: number;
+  note?: string;
+}
+
+/** One row's place in a recovery chain. Identity is never the display ref. */
+export interface OrchestratorRunLineage {
+  logicalId: string;
+  source?: {
+    runId: string;
+    ref: string;
+    attemptId: string | null;
+    revision: number;
+    kind: "accepted" | "undone";
+  };
+  /** Rounds already spent by predecessor rows of this logical chain. */
+  observedRounds: number;
+  /** A predecessor's historical round count is unknowable. */
+  unknownHistory: boolean;
+  recoveredAt?: number;
+}
+
+/** Set on a successor run created to recover work from a sealed run. */
+export interface OrchestratorRunRecoveredFrom {
+  runId: string;
+  ref: string;
+  attemptId: string | null;
+  revision: number;
+  logicalId: string;
+}
 
 export type OrchestratorWorkspaceKind = "git" | "plain";
 
@@ -491,6 +596,10 @@ export interface OrchestratorRunRow {
   dependsOn?: string[];
   /** A settled-but-unaccepted row: policy-undone/dependency-blocked/unresolved. */
   disposition?: OrchestratorRowDisposition;
+  /** A durable, nonterminal wait. Absent means no hold. */
+  hold?: OrchestratorRunHold;
+  /** The row's place in a recovery chain, when it is a linked successor. */
+  lineage?: OrchestratorRunLineage;
   /** A real Git artifact this row's approved outcome requires. */
   requiredGit?: OrchestratorRequiredGit;
   /** Parent-only required-merge handoff state. */
@@ -547,6 +656,14 @@ export interface OrchestratorRun {
   phase: OrchestratorRunPhase;
   /** Why the run stopped: a child error/abort or a lost reload. */
   blockedReason?: string;
+  /** The persisted intent of a stop that is not yet proven. */
+  stopIntent?: OrchestratorRunStopIntent;
+  /** Written only after a stop was proven for the matching intent. */
+  stopReceipt?: OrchestratorRunStopReceipt;
+  /** Raw unrecognized persisted phase value, retained for the operator. */
+  phaseUnsupported?: string;
+  /** Set on a successor run created by linked recovery. */
+  recoveredFrom?: OrchestratorRunRecoveredFrom;
   createdAt: number;
   updatedAt: number;
 }
@@ -797,9 +914,9 @@ function normalizeStep(step: OrchestratorRunStep): {
   const text = cleanText((step as { text?: unknown }).text);
   const workspace = cleanText((step as { workspace?: unknown }).workspace);
   const dependsOn = Array.isArray((step as { dependsOn?: unknown }).dependsOn)
-    ? ((step as { dependsOn?: unknown[] }).dependsOn ?? [])
-        .map((ref) => cleanText(ref))
-        .filter((ref) => /^\d+$/.test(ref))
+    ? ((step as { dependsOn?: unknown[] }).dependsOn ?? []).map((ref) =>
+        cleanText(ref),
+      )
     : [];
   const parsed = normalizeOrchestratorChildContract({
     hardConstraints: step.hardConstraints,
@@ -878,6 +995,22 @@ function buildRows(
         `Unknown workspace "${step.workspace}" on step ${ref}; declared workspaces: ${known}.`,
       );
     }
+    // Declared prerequisites are validated, never silently dropped: a dropped
+    // edge would make a dependent row look independent.
+    const dependsOn: string[] = [];
+    for (const dep of step.dependsOn) {
+      if (!/^\d+$/.test(dep) || Number(dep) < 1) {
+        throw new Error(
+          `Step ${ref} declares prerequisite "${dep}", which is not a row number; fix dependsOn and retry.`,
+        );
+      }
+      if (Number(dep) >= Number(ref)) {
+        throw new Error(
+          `Step ${ref} declares prerequisite ${dep}, which is not an earlier row; fix dependsOn and retry.`,
+        );
+      }
+      if (!dependsOn.includes(dep)) dependsOn.push(dep);
+    }
     rows.push({
       ref,
       text: step.text,
@@ -893,17 +1026,7 @@ function buildRows(
             }
           : emptyAcceptance(),
       contract: step.contract,
-      // Only earlier refs are valid prerequisites; a forward/self ref is
-      // dropped rather than turning a plain-string run into a blocked one.
-      ...(step.dependsOn.filter((dep) => Number(dep) < Number(ref)).length > 0
-        ? {
-            dependsOn: [
-              ...new Set(
-                step.dependsOn.filter((dep) => Number(dep) < Number(ref)),
-              ),
-            ],
-          }
-        : {}),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
       ...(step.requiredGit ? { requiredGit: step.requiredGit } : {}),
     });
   }
@@ -945,6 +1068,10 @@ export function createOrchestratorRun(
     createdAt: now,
     updatedAt: now,
   };
+}
+
+export function migrateRunToV9(run: OrchestratorRun): OrchestratorRun {
+  return { ...run, schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION };
 }
 
 function touch(
@@ -1025,6 +1152,8 @@ export function startAttempt(
   const rowRef = cleanText(input.rowRef);
   const row = runRow(run, rowRef);
   if (!row) throw new Error(`Unknown row ${rowRef}; cannot start an attempt.`);
+  const refusal = rowActionRefusal(run, row);
+  if (refusal) throw new Error(refusal);
   const kind = input.kind ?? "fresh";
   const latest = latestAttempt(row);
   const sessionId = cleanText(input.sessionId ?? input.childSessionId) ||
@@ -1757,7 +1886,10 @@ export type AcceptRowRefusal =
   | "missing_attempt_id"
   | "report_stale"
   | "identity_mismatch"
-  | "row_disposed";
+  | "row_disposed"
+  | "row_held"
+  | "repair_required"
+  | "stop_unproved";
 
 /** Bounds for a parent's review-only acceptance rationale. */
 export const MAX_ACCEPTANCE_REVIEWS = 50;
@@ -1930,6 +2062,30 @@ export function acceptRow(run: OrchestratorRun, input: AcceptRowInput): AcceptRo
       run,
       accepted: false,
       refusal: "row_disposed",
+      rowRevision: row.revision,
+    };
+  }
+  if (row.hold) {
+    return {
+      run,
+      accepted: false,
+      refusal: "row_held",
+      rowRevision: row.revision,
+    };
+  }
+  if (row.repairReason) {
+    return {
+      run,
+      accepted: false,
+      refusal: "repair_required",
+      rowRevision: row.revision,
+    };
+  }
+  if (stopIsUnproved(run)) {
+    return {
+      run,
+      accepted: false,
+      refusal: "stop_unproved",
       rowRevision: row.revision,
     };
   }
@@ -2248,8 +2404,8 @@ export function rowDisposed(
 }
 
 /**
- * True when the run has at least one row and every row ref is settled.
- * Settled is caller-supplied because it is read from the live TODO list.
+ * True when the run has at least one row and every row ref is settled by TODO
+ * status. Display/auto-completion only: admission uses the authority predicate.
  */
 export function runRowsSettled(
   run: OrchestratorRun,
@@ -2258,17 +2414,486 @@ export function runRowsSettled(
   return run.rows.length > 0 && run.rows.every((row) => isSettled(row.ref));
 }
 
+/** The authoritative lifecycle of one row, from the run record alone. */
+export function rowAuthority(
+  row: OrchestratorRunRow | undefined,
+): OrchestratorRowAuthority {
+  if (!row) return "open";
+  if (row.disposition) return "disposed";
+  if (row.acceptance.status === "accepted") return "accepted";
+  if (row.hold) return "held";
+  const latest = latestAttempt(row);
+  if (latest && latest.outcome === "reported" && row.lastReport !== undefined) {
+    return "reported";
+  }
+  return "open";
+}
+
 /**
- * Whether a new run may replace this record. A live child always blocks the
- * replacement; otherwise a terminal phase or a fully settled row list does.
+ * True when every row is closed by the run record: accepted or committed
+ * disposition. A settled TODO list is deliberately not enough.
+ */
+export function runRowsSettledByAuthority(run: OrchestratorRun): boolean {
+  return (
+    run.rows.length > 0 &&
+    run.rows.every((row) => {
+      const authority = rowAuthority(row);
+      return authority === "accepted" || authority === "disposed";
+    })
+  );
+}
+
+/**
+ * Whether a new run may replace this record.
+ *
+ * A live child, an unproven stop or an unreadable run always blocks. Otherwise
+ * only a terminal phase or a run whose rows are settled by the run record may
+ * be replaced: cancelling a bound TODO must never discard an unreviewed report.
  */
 export function runAcceptsNewStart(
   run: OrchestratorRun,
-  isSettled: (ref: string) => boolean,
-  childLive = false,
+  options: { childLive?: boolean } = {},
 ): boolean {
-  if (childLive) return false;
-  return isTerminalRunPhase(run.phase) || runRowsSettled(run, isSettled);
+  if (options.childLive) return false;
+  if (run.phase === "stopping") return false;
+  if (run.phaseUnsupported !== undefined) return false;
+  if (run.phase === "interrupted" && run.stopIntent !== undefined) return false;
+  return isTerminalRunPhase(run.phase) || runRowsSettledByAuthority(run);
+}
+
+/** True while a persisted stop intent still needs proof or reconciliation. */
+export function stopIsUnproved(run: OrchestratorRun | undefined): boolean {
+  if (!run) return false;
+  if (run.phase === "stopping") return true;
+  return (
+    run.phase === "interrupted" &&
+    run.stopIntent?.state === "reconciliation_required"
+  );
+}
+
+/**
+ * Persist the intent of a stop before any awaited teardown. One live stop per
+ * run: a second request keeps the existing intent instead of replacing it.
+ */
+export function beginStop(
+  run: OrchestratorRun,
+  input: {
+    intentId: string;
+    source: OrchestratorStopSource;
+    sessionId?: string;
+    childSessionId?: string;
+    handleGeneration?: number;
+    now?: number;
+    reason?: string;
+  },
+): OrchestratorRun {
+  if (isTerminalRunPhase(run.phase)) return run;
+  const intentId = cleanText(input.intentId);
+  if (!intentId) return run;
+  if (run.stopIntent) return run;
+  const at = input.now ?? Date.now();
+  const intent: OrchestratorRunStopIntent = {
+    intentId,
+    requestedAt: at,
+    source: input.source,
+    runId: run.runId,
+    state: "pending_drain",
+    ...(input.sessionId ? { sessionId: cleanText(input.sessionId) } : {}),
+    ...(input.childSessionId
+      ? { childSessionId: cleanText(input.childSessionId) }
+      : {}),
+    ...(typeof input.handleGeneration === "number"
+      ? { handleGeneration: input.handleGeneration }
+      : {}),
+    ...(input.reason ? { reason: cleanText(input.reason).slice(0, 500) } : {}),
+  };
+  return touch(
+    run,
+    {
+      phase: "stopping",
+      stopIntent: intent,
+      blockedReason:
+        cleanText(input.reason) || "a stop was requested for this run",
+    },
+    at,
+  );
+}
+
+/**
+ * Record the outcome of one proof-producing stop recheck. Only a matching
+ * intent may change the run, and only proven evidence may seal it `cancelled`.
+ */
+export function recordStopRecheck(
+  run: OrchestratorRun,
+  input: {
+    intentId: string;
+    evidence: { result: OrchestratorStopEvidence; detail?: string };
+    now?: number;
+  },
+): OrchestratorRun {
+  const intent = run.stopIntent;
+  if (!intent || intent.intentId !== cleanText(input.intentId)) return run;
+  if (isTerminalRunPhase(run.phase)) return run;
+  const at = input.now ?? Date.now();
+  const lastRecheck = {
+    at,
+    result: input.evidence.result,
+    ...(input.evidence.detail
+      ? { detail: cleanText(input.evidence.detail).slice(0, 500) }
+      : {}),
+  };
+  if (input.evidence.result === "uncertain") {
+    return touch(
+      run,
+      {
+        phase: run.phase === "stopping" ? "stopping" : "interrupted",
+        stopIntent: { ...intent, state: "reconciliation_required", lastRecheck },
+        blockedReason:
+          "the stop could not prove that host-owned work stopped; reconcile before starting anything new",
+      },
+      at,
+    );
+  }
+  const { stopIntent: _dropIntent, ...rest } = run;
+  return touch(
+    rest,
+    {
+      phase: "cancelled",
+      stopReceipt: {
+        intentId: intent.intentId,
+        runId: run.runId,
+        ...(intent.childSessionId ? { childSessionId: intent.childSessionId } : {}),
+        at,
+        result: input.evidence.result,
+      },
+    },
+    at,
+  );
+}
+
+/** Persist a durable nonterminal hold on one row. */
+export function setRowHold(
+  run: OrchestratorRun,
+  input: {
+    rowRef: string;
+    cause: OrchestratorHoldCause;
+    outstanding: readonly string[];
+    note?: string;
+    now?: number;
+  },
+): OrchestratorRun {
+  const rowRef = cleanText(input.rowRef);
+  const row = runRow(run, rowRef);
+  if (!row) return run;
+  if (row.disposition || row.acceptance.status === "accepted") return run;
+  const at = input.now ?? Date.now();
+  const revision = nextRevision(row.revision);
+  const hold: OrchestratorRunHold = {
+    holdId: `hold-${run.runId}-${rowRef}-${revision}`,
+    cause: input.cause,
+    ref: rowRef,
+    attemptId: latestAttempt(row)?.attemptId ?? null,
+    rowRevision: row.revision,
+    outstanding: [...new Set(input.outstanding.map((item) => cleanText(item)))].filter(
+      Boolean,
+    ),
+    recheck: "orchestrator_resume_row",
+    heldAt: at,
+    ...(input.note ? { note: cleanText(input.note).slice(0, 500) } : {}),
+  };
+  return touch(
+    run,
+    {
+      rows: run.rows.map((candidate) =>
+        candidate.ref === rowRef
+          ? { ...candidate, revision, hold }
+          : candidate,
+      ),
+    },
+    at,
+  );
+}
+
+/** Clear a hold only when the caller names the exact identity it reviewed. */
+export function clearRowHold(
+  run: OrchestratorRun,
+  input: { rowRef: string; expectHoldId: string; now?: number },
+): { run: OrchestratorRun; ok: boolean; reason?: string } {
+  const row = runRow(run, cleanText(input.rowRef));
+  if (!row?.hold) return { run, ok: false, reason: "that row is not held" };
+  if (row.hold.holdId !== input.expectHoldId) {
+    return {
+      run,
+      ok: false,
+      reason: `the hold changed (current ${row.hold.holdId}); re-read the row and retry`,
+    };
+  }
+  const at = input.now ?? Date.now();
+  const { hold: _drop, ...rest } = row;
+  return {
+    run: touch(
+      run,
+      {
+        rows: run.rows.map((candidate) =>
+          candidate.ref === row.ref
+            ? { ...rest, revision: nextRevision(row.revision) }
+            : candidate,
+        ),
+      },
+      at,
+    ),
+    ok: true,
+  };
+}
+
+/** Why a row cannot be dispatched, retried or resumed right now. */
+export function rowActionRefusal(
+  run: OrchestratorRun,
+  row: OrchestratorRunRow | undefined,
+): string | undefined {
+  if (!row) return "Unknown row.";
+  if (row.disposition) {
+    return `Row ${row.ref} is closed (${row.disposition.kind}). Closed work is never reopened; use orchestrator_recover for an approved linked row.`;
+  }
+  if (row.acceptance.status === "accepted") {
+    return `Row ${row.ref} is already accepted and immutable; use orchestrator_recover for remaining approved work.`;
+  }
+  if (row.repairReason) {
+    return `Row ${row.ref} needs reconciliation before it can run: ${row.repairReason}`;
+  }
+  if (row.hold) {
+    return `Row ${row.ref} is held (${row.hold.cause}: ${row.hold.outstanding.join(", ") || "waiting"}). Use orchestrator_resume_row to recheck.`;
+  }
+  const unmet = (row.dependsOn ?? []).filter((dep) => {
+    const depRow = runRow(run, dep);
+    return !depRow || rowAuthority(depRow) !== "accepted";
+  });
+  if (unmet.length > 0) {
+    return `Row ${row.ref} waits for declared prerequisite ${unmet.join(", ")} to be accepted; a report or a settled TODO is not acceptance.`;
+  }
+  if (stopIsUnproved(run)) {
+    return "The run has an unproven stop intent; reconcile it before starting more work.";
+  }
+  return undefined;
+}
+
+export interface RecoveryRequest {
+  sourceRunId: string;
+  sourceRef: string;
+  sourceAttemptId: string | null;
+  sourceRevision: number;
+  remainingWork: string;
+  now?: number;
+}
+
+export type RecoveryRefusalCode =
+  | "invalid_request"
+  | "unknown_source"
+  | "stale_source"
+  | "source_open"
+  | "duplicate_recovery"
+  | "row_limit"
+  | "scope_requires_operator";
+
+export type RecoveryResult =
+  | { ok: true; run: OrchestratorRun; row: OrchestratorRunRow }
+  | { ok: false; code: RecoveryRefusalCode; reason: string };
+
+const RECOVERY_TEXT_MAX = 4_000;
+
+function recoveryRow(
+  run: OrchestratorRun,
+  source: OrchestratorRunRow,
+  remainingWork: string,
+  at: number,
+): OrchestratorRunRow {
+  const latest = latestAttempt(source)?.attemptId ?? null;
+  const authority = rowAuthority(source);
+  const kind = authority === "accepted" ? "accepted" : "undone";
+  const logicalId =
+    source.lineage?.logicalId ?? `logical-${run.runId}-${source.ref}`;
+  const items = source.acceptance.items.map((item) => ({
+    ...item,
+    state: "pending" as const,
+  }));
+  return {
+    ref: String(run.rows.length + 1),
+    text: `[recovery ${run.runId}/${source.ref}] ${remainingWork}`,
+    ...(source.workspaceId ? { workspaceId: source.workspaceId } : {}),
+    ...(source.cwd ? { cwd: source.cwd } : {}),
+    revision: 0,
+    attempts: [],
+    acceptance:
+      items.length > 0
+        ? { status: "pending" as const, items, evidence: [] }
+        : emptyAcceptance(),
+    contract: {
+      hardConstraints: [...source.contract.hardConstraints],
+      forbiddenTools: [...source.contract.forbiddenTools],
+      shellQuarantine: source.contract.shellQuarantine,
+      ...(source.contract.commitPolicy
+        ? { commitPolicy: source.contract.commitPolicy }
+        : {}),
+    },
+    ...(source.dependsOn && source.dependsOn.length > 0
+      ? { dependsOn: [...source.dependsOn] }
+      : {}),
+    ...(source.requiredGit ? { requiredGit: { ...source.requiredGit } } : {}),
+    lineage: {
+      logicalId,
+      source: {
+        runId: run.runId,
+        ref: source.ref,
+        attemptId: latest,
+        revision: source.revision,
+        kind,
+      },
+      observedRounds:
+        (source.lineage?.observedRounds ?? 0) + source.attempts.length,
+      unknownHistory:
+        source.attemptsUnknown === true || source.lineage?.unknownHistory === true,
+      recoveredAt: at,
+    },
+  };
+}
+
+function validateRecoverySource(
+  run: OrchestratorRun,
+  input: RecoveryRequest,
+): { row: OrchestratorRunRow; remainingWork: string } | { code: RecoveryRefusalCode; reason: string } {
+  const sourceRef = cleanText(input.sourceRef);
+  const remainingWork = cleanText(input.remainingWork).slice(0, RECOVERY_TEXT_MAX);
+  if (!sourceRef || !remainingWork) {
+    return {
+      code: "invalid_request",
+      reason: "Recovery needs the exact source row ref and a bounded remaining-work request.",
+    };
+  }
+  if (run.runId !== cleanText(input.sourceRunId)) {
+    return { code: "unknown_source", reason: "That run is not the current run record." };
+  }
+  if (stopIsUnproved(run)) {
+    return {
+      code: "scope_requires_operator",
+      reason: "The run has an unproven stop intent; reconcile it before creating recovery work.",
+    };
+  }
+  const source = runRow(run, sourceRef);
+  if (!source) {
+    return { code: "unknown_source", reason: `Row ${sourceRef} does not exist in this run.` };
+  }
+  const latest = latestAttempt(source)?.attemptId ?? null;
+  if (source.revision !== input.sourceRevision || latest !== input.sourceAttemptId) {
+    return {
+      code: "stale_source",
+      reason: `Row ${sourceRef} changed (revision ${source.revision}, attempt ${latest ?? "none"}); re-read it and retry.`,
+    };
+  }
+  const authority = rowAuthority(source);
+  if (authority !== "accepted" && authority !== "disposed") {
+    return {
+      code: "source_open",
+      reason: `Row ${sourceRef} is not closed (${authority}); continue or hold it instead of recovering it.`,
+    };
+  }
+  const logicalId =
+    source.lineage?.logicalId ?? `logical-${run.runId}-${source.ref}`;
+  const chain = run.rows.filter(
+    (candidate) =>
+      (candidate.lineage?.logicalId ??
+        `logical-${run.runId}-${candidate.ref}`) === logicalId,
+  );
+  if (chain.length >= LOGICAL_ROW_MAX_ROWS) {
+    return {
+      code: "row_limit",
+      reason: `This logical chain already has ${chain.length} rows; the bounded limit is ${LOGICAL_ROW_MAX_ROWS}.`,
+    };
+  }
+  if (chain.some((candidate) => candidate.lineage?.source?.ref === source.ref)) {
+    return {
+      code: "duplicate_recovery",
+      reason: `Row ${sourceRef} already has a linked recovery row.`,
+    };
+  }
+  if (
+    chain.some((candidate) => {
+      const state = rowAuthority(candidate);
+      return state === "open" || state === "reported" || state === "held";
+    })
+  ) {
+    return {
+      code: "duplicate_recovery",
+      reason: "This logical chain already has a live successor; finish or close it first.",
+    };
+  }
+  return { row: source, remainingWork };
+}
+
+/** Append one linked recovery row to the current run. Registers only. */
+export function recordRecoveryRow(
+  run: OrchestratorRun,
+  input: RecoveryRequest,
+): RecoveryResult {
+  const checked = validateRecoverySource(run, input);
+  if (!("row" in checked)) return { ok: false, ...checked };
+  const at = input.now ?? Date.now();
+  const row = recoveryRow(run, checked.row, checked.remainingWork, at);
+  return { ok: true, run: touch(run, { rows: [...run.rows, row] }, at), row };
+}
+
+/**
+ * Create a linked successor run for work that was closed in a sealed run. The
+ * old record is retained untouched; the new run carries one open recovery row
+ * and the source identity in `recoveredFrom`.
+ */
+export function createSuccessorRunForRecovery(
+  sourceRun: OrchestratorRun,
+  input: RecoveryRequest,
+): RecoveryResult {
+  if (!isTerminalRunPhase(sourceRun.phase)) {
+    return {
+      ok: false,
+      code: "invalid_request",
+      reason: "A successor run is only for a sealed run; recover inside the active run instead.",
+    };
+  }
+  const checked = validateRecoverySource(sourceRun, input);
+  if (!("row" in checked)) return { ok: false, ...checked };
+  if ((checked.row.dependsOn ?? []).length > 0) {
+    return {
+      ok: false,
+      code: "scope_requires_operator",
+      reason:
+        "The closed row declares prerequisites that only exist in the sealed run; recover inside an approved active run or get the remaining scope approved again.",
+    };
+  }
+  const at = input.now ?? Date.now();
+  const successor = createOrchestratorRun({
+    title: `${sourceRun.title} (recovery)`,
+    ...(sourceRun.planPath ? { planPath: sourceRun.planPath } : {}),
+    steps: [
+      { text: `[recovery ${sourceRun.runId}/${checked.row.ref}] ${checked.remainingWork}` },
+    ],
+    ...(sourceRun.workspaces ? { workspaces: sourceRun.workspaces } : {}),
+    now: at,
+  });
+  const row = recoveryRow(successor, checked.row, checked.remainingWork, at);
+  row.ref = "1";
+  const run = touch(
+    successor,
+    {
+      rows: [row],
+      recoveredFrom: {
+        runId: sourceRun.runId,
+        ref: checked.row.ref,
+        attemptId: latestAttempt(checked.row)?.attemptId ?? null,
+        revision: checked.row.revision,
+        logicalId: row.lineage?.logicalId ?? `logical-${sourceRun.runId}-${checked.row.ref}`,
+      },
+    },
+    at,
+  );
+  return { ok: true, run, row };
 }
 
 /**
@@ -3087,6 +3712,16 @@ function restoreRow(
             /^\d+$/.test(dep) && Number(dep) > 0 && Number(dep) < Number(ref),
         )
     : [];
+  const rawDependsOn = Array.isArray((row as { dependsOn?: unknown }).dependsOn)
+    ? ((row as { dependsOn?: unknown[] }).dependsOn ?? []).map((ref) =>
+        String(ref ?? "").trim(),
+      )
+    : [];
+  const invalidEdge =
+    rawDependsOn.length !== dependsOn.length ||
+    new Set(rawDependsOn).size !== rawDependsOn.length;
+  const hold = restoreHold((row as { hold?: unknown }).hold, ref);
+  const lineage = restoreLineage((row as { lineage?: unknown }).lineage);
   const disposition = restoreDisposition(
     (row as { disposition?: unknown }).disposition,
   );
@@ -3118,6 +3753,11 @@ function restoreRow(
     if (parsed.ok) commitOutcome = parsed.value;
     else repairReason = `The commit outcome could not be restored: ${parsed.reason}.`;
   }
+  if (invalidEdge) {
+    repairReason =
+      repairReason ??
+      `Row ${ref} has a malformed or non-earlier declared prerequisite; the dependency graph was not applied. Fix dependsOn before running this row.`;
+  }
   return {
     ...base,
     revision: row.revision,
@@ -3127,6 +3767,8 @@ function restoreRow(
     contract,
     ...(dependsOn.length > 0 ? { dependsOn: [...new Set(dependsOn)] } : {}),
     ...(disposition ? { disposition } : {}),
+    ...(hold ? { hold } : {}),
+    ...(lineage ? { lineage } : {}),
     ...(requiredGit ? { requiredGit } : {}),
     ...(gitHandoff ? { gitHandoff } : {}),
     ...(commitOutcome ? { commitOutcome } : {}),
@@ -3341,7 +3983,7 @@ export function restoreGitHandoff(
   if (typeof rawPhase !== "string") {
     return { ok: false, reason: "gitHandoff.phase is missing" };
   }
-  const legacy = schemaVersion < ORCHESTRATOR_RUN_SCHEMA_VERSION;
+  const legacy = schemaVersion < ORCHESTRATOR_GIT_HANDOFF_MIN_SCHEMA_VERSION;
   const attemptId =
     typeof record.attemptId === "string" && record.attemptId.trim()
       ? record.attemptId
@@ -3594,25 +4236,272 @@ function salvageGitRow(entry: unknown): OrchestratorRunRow | undefined {
   };
 }
 
-function restorePhase(value: unknown): OrchestratorRunPhase {
-  return value === "running" ||
+function restorePhase(value: unknown): {
+  phase: OrchestratorRunPhase;
+  unsupportedPhase?: string;
+} {
+  if (value === undefined || value === null) return { phase: "idle" };
+  if (
+    value === "idle" ||
+    value === "running" ||
     value === "paused" ||
     value === "completed" ||
     value === "incomplete" ||
     value === "interrupted" ||
+    value === "stopping" ||
     value === "cancelled"
+  ) {
+    return { phase: value };
+  }
+  // An unrecognized phase is never coerced to `idle`: keep it visible and
+  // non-terminal so the gate cannot silently replace the run.
+  return { phase: "interrupted", unsupportedPhase: String(value) };
+}
+
+function restoreStopEvidence(value: unknown): OrchestratorStopEvidence | undefined {
+  return value === "no_child" || value === "drained" || value === "uncertain"
     ? value
-    : "idle";
+    : undefined;
+}
+
+function restoreStopIntent(
+  value: unknown,
+  runId: string,
+): OrchestratorRunStopIntent | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Partial<OrchestratorRunStopIntent>;
+  const intentId = typeof record.intentId === "string" ? record.intentId.trim() : "";
+  const source =
+    record.source === "operator_stop" ||
+    record.source === "shutdown" ||
+    record.source === "mode_exit" ||
+    record.source === "session_rebind"
+      ? record.source
+      : undefined;
+  if (!intentId || !source) return undefined;
+  if (record.runId !== runId) return undefined;
+  if (record.state !== "pending_drain" && record.state !== "reconciliation_required") {
+    return undefined;
+  }
+  const lastRecheck =
+    record.lastRecheck && typeof record.lastRecheck === "object"
+      ? (() => {
+          const at = (record.lastRecheck as { at?: unknown }).at;
+          const result = restoreStopEvidence(
+            (record.lastRecheck as { result?: unknown }).result,
+          );
+          if (typeof at !== "number" || result === undefined) return undefined;
+          const detail = (record.lastRecheck as { detail?: unknown }).detail;
+          return {
+            at,
+            result,
+            ...(typeof detail === "string" && detail.trim()
+              ? { detail: detail.slice(0, 500) }
+              : {}),
+          };
+        })()
+      : undefined;
+  return {
+    intentId,
+    requestedAt:
+      typeof record.requestedAt === "number" ? record.requestedAt : Date.now(),
+    source,
+    runId,
+    ...(typeof record.sessionId === "string"
+      ? { sessionId: record.sessionId }
+      : {}),
+    ...(typeof record.childSessionId === "string"
+      ? { childSessionId: record.childSessionId }
+      : {}),
+    ...(typeof record.handleGeneration === "number"
+      ? { handleGeneration: record.handleGeneration }
+      : {}),
+    state: record.state,
+    ...(lastRecheck ? { lastRecheck } : {}),
+    ...(typeof record.reason === "string" && record.reason.trim()
+      ? { reason: record.reason.slice(0, 500) }
+      : {}),
+  };
+}
+
+function restoreStopReceipt(
+  value: unknown,
+  runId: string,
+): OrchestratorRunStopReceipt | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Partial<OrchestratorRunStopReceipt>;
+  const intentId = typeof record.intentId === "string" ? record.intentId.trim() : "";
+  if (!intentId || record.runId !== runId) return undefined;
+  if (record.result !== "no_child" && record.result !== "drained") return undefined;
+  if (typeof record.at !== "number") return undefined;
+  return {
+    intentId,
+    runId,
+    ...(typeof record.childSessionId === "string"
+      ? { childSessionId: record.childSessionId }
+      : {}),
+    at: record.at,
+    result: record.result,
+  };
+}
+
+function restoreHold(
+  value: unknown,
+  ref: string,
+): OrchestratorRunHold | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Partial<OrchestratorRunHold>;
+  if (typeof record.holdId !== "string" || !record.holdId.trim()) return undefined;
+  const cause =
+    record.cause === "custody" ||
+    record.cause === "preflight" ||
+    record.cause === "host" ||
+    record.cause === "prerequisite"
+      ? record.cause
+      : undefined;
+  if (!cause) return undefined;
+  if (record.ref !== ref) return undefined;
+  const outstanding = Array.isArray(record.outstanding)
+    ? record.outstanding
+        .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+        .slice(0, 20)
+    : [];
+  const recheck =
+    record.recheck === "orchestrator_resume_row" ||
+    record.recheck === "/orchestrator resume"
+      ? record.recheck
+      : "orchestrator_resume_row";
+  return {
+    holdId: record.holdId,
+    cause,
+    ref,
+    attemptId:
+      typeof record.attemptId === "string" && record.attemptId.trim()
+        ? record.attemptId
+        : null,
+    rowRevision:
+      typeof record.rowRevision === "number" ? record.rowRevision : 0,
+    outstanding,
+    recheck,
+    heldAt: typeof record.heldAt === "number" ? record.heldAt : Date.now(),
+    ...(typeof record.note === "string" && record.note.trim()
+      ? { note: record.note.slice(0, 500) }
+      : {}),
+  };
+}
+
+function restoreLineage(value: unknown): OrchestratorRunLineage | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Partial<OrchestratorRunLineage>;
+  const logicalId =
+    typeof record.logicalId === "string" ? record.logicalId.trim() : "";
+  if (!logicalId) return undefined;
+  const source = record.source;
+  const restoredSource =
+    source &&
+    typeof source === "object" &&
+    typeof source.runId === "string" &&
+    typeof source.ref === "string" &&
+    (source.kind === "accepted" || source.kind === "undone") &&
+    typeof source.revision === "number"
+      ? {
+          runId: source.runId,
+          ref: source.ref,
+          attemptId:
+            typeof source.attemptId === "string" && source.attemptId.trim()
+              ? source.attemptId
+              : null,
+          revision: source.revision,
+          kind: source.kind,
+        }
+      : undefined;
+  return {
+    logicalId,
+    ...(restoredSource ? { source: restoredSource } : {}),
+    observedRounds:
+      typeof record.observedRounds === "number" && record.observedRounds >= 0
+        ? Math.floor(record.observedRounds)
+        : 0,
+    unknownHistory: record.unknownHistory === true,
+    ...(typeof record.recoveredAt === "number"
+      ? { recoveredAt: record.recoveredAt }
+      : {}),
+  };
+}
+
+function restoreRecoveredFrom(value: unknown): OrchestratorRunRecoveredFrom | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Partial<OrchestratorRunRecoveredFrom>;
+  if (
+    typeof record.runId !== "string" ||
+    typeof record.ref !== "string" ||
+    typeof record.revision !== "number" ||
+    typeof record.logicalId !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    runId: record.runId,
+    ref: record.ref,
+    attemptId:
+      typeof record.attemptId === "string" && record.attemptId.trim()
+        ? record.attemptId
+        : null,
+    revision: record.revision,
+    logicalId: record.logicalId,
+  };
 }
 
 export function restoreOrchestratorRun(value: unknown): OrchestratorRun | undefined {
+  const outcome = restoreOrchestratorRunOutcome(value);
+  return outcome.kind === "restored" ? outcome.run : undefined;
+}
+
+export type OrchestratorRunRestoreOutcome =
+  | { kind: "none" }
+  | { kind: "restored"; run: OrchestratorRun }
+  | { kind: "unreadable"; reason: string; version?: number };
+
+/**
+ * Distinguish "no run" from "a run this build cannot read". A pre-fix build
+ * rejects a v9 record and would otherwise treat the session as run-less; the
+ * session-restore paths must refuse to start over an unreadable record.
+ */
+export function restoreOrchestratorRunOutcome(
+  value: unknown,
+): OrchestratorRunRestoreOutcome {
+  if (value === undefined || value === null) return { kind: "none" };
+  if (typeof value !== "object") {
+    return { kind: "unreadable", reason: "the persisted run is not an object" };
+  }
+  const version = (value as { schemaVersion?: unknown }).schemaVersion;
+  if (typeof version !== "number") {
+    return { kind: "unreadable", reason: "the persisted run has no schema version" };
+  }
+  if (!RESTORABLE_RUN_SCHEMA_VERSIONS.includes(version)) {
+    return {
+      kind: "unreadable",
+      reason: `the persisted run is schema v${version}; this build reads v1–v${ORCHESTRATOR_RUN_SCHEMA_VERSION}`,
+      version,
+    };
+  }
+  const run = restoreOrchestratorRunValue(value, version);
+  return run
+    ? { kind: "restored", run }
+    : {
+        kind: "unreadable",
+        reason: "the persisted run could not be reconciled",
+        version,
+      };
+}
+
+function restoreOrchestratorRunValue(
+  value: unknown,
+  version: number,
+): OrchestratorRun | undefined {
   if (!value || typeof value !== "object") return undefined;
   const record = value as Partial<OrchestratorRun>;
-  const version = (record as { schemaVersion?: unknown }).schemaVersion;
   const legacy = version === ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION;
-  if (typeof version !== "number" || !RESTORABLE_RUN_SCHEMA_VERSIONS.includes(version)) {
-    return undefined;
-  }
   if (typeof record.runId !== "string" || !record.runId.trim()) return undefined;
   const runId = record.runId;
   if (!Array.isArray(record.rows)) return undefined;
@@ -3636,8 +4525,39 @@ export function restoreOrchestratorRun(value: unknown): OrchestratorRun | undefi
     if (salvaged) rows.push(salvaged);
   }
   if (rows.length === 0) return undefined;
-  const phase = restorePhase(record.phase);
-  return {
+  const restoredPhase = restorePhase(record.phase);
+  const phase = restoredPhase.phase;
+  let stopIntent = restoreStopIntent(record.stopIntent, runId);
+  let blockedReason =
+    typeof record.blockedReason === "string" && record.blockedReason.trim()
+      ? record.blockedReason
+      : undefined;
+  if (restoredPhase.unsupportedPhase !== undefined) {
+    blockedReason = `Unrecognized persisted run phase "${restoredPhase.unsupportedPhase}"; reconcile it before starting anything new.`;
+  }
+  if (phase === "stopping") {
+    // The live handles did not survive the reload. Keep the intent inspectable
+    // and require an explicit proof-producing recheck for the same intent.
+    stopIntent = {
+      ...(stopIntent ?? {
+        intentId: `stop-recovered-${runId}`,
+        requestedAt:
+          typeof record.updatedAt === "number" ? record.updatedAt : Date.now(),
+        source: "session_rebind" as const,
+        runId,
+      }),
+      state: "reconciliation_required",
+    };
+    blockedReason =
+      blockedReason ??
+      "a stop was in flight when this session reloaded; reconcile it before starting anything new";
+  } else if (phase === "interrupted" && stopIntent) {
+    stopIntent = { ...stopIntent, state: "reconciliation_required" };
+  }
+  const stopReceipt =
+    phase === "cancelled" ? restoreStopReceipt(record.stopReceipt, runId) : undefined;
+  const recoveredFrom = restoreRecoveredFrom(record.recoveredFrom);
+  return migrateRunToV9({
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
     runId,
     ...(typeof record.planPath === "string" ? { planPath: record.planPath } : {}),
@@ -3649,10 +4569,14 @@ export function restoreOrchestratorRun(value: unknown): OrchestratorRun | undefi
       ? { childSessionId: record.childSessionId }
       : {}),
     phase,
-    ...(typeof record.blockedReason === "string" && record.blockedReason.trim()
-      ? { blockedReason: record.blockedReason }
+    ...(blockedReason ? { blockedReason } : {}),
+    ...(stopIntent ? { stopIntent } : {}),
+    ...(stopReceipt ? { stopReceipt } : {}),
+    ...(restoredPhase.unsupportedPhase !== undefined
+      ? { phaseUnsupported: restoredPhase.unsupportedPhase }
       : {}),
+    ...(recoveredFrom ? { recoveredFrom } : {}),
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : Date.now(),
-  };
+  });
 }

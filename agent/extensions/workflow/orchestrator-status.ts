@@ -360,11 +360,48 @@ export function selectNextAction(
     };
   }
   const current = run.currentRef ? runRow(run, run.currentRef) : undefined;
+  if (
+    run.phase === "stopping" ||
+    run.phaseUnsupported !== undefined ||
+    (run.phase === "interrupted" &&
+      run.stopIntent?.state === "reconciliation_required")
+  ) {
+    const reason =
+      run.phaseUnsupported !== undefined
+        ? `an unrecognized persisted phase "${run.phaseUnsupported}"`
+        : `stop intent ${run.stopIntent?.intentId ?? "unknown"} is not proven`;
+    return {
+      kind: "wait",
+      text: `Run ${run.runId} is stopping — reconciliation required (${reason}). Do not accept, retry, resume or start work. Recheck the SAME intent with orchestrator_abort {recheck:true, intentId} or /orchestrator stop; only proved evidence may seal it cancelled.`,
+    };
+  }
   const isSettled = (row: OrchestratorRunRow): boolean => {
+    if (row.disposition || row.acceptance.status === "accepted" || row.hold) {
+      return true;
+    }
     const state = input.todo?.(row.ref);
     return state?.completed === true || state?.cancelled === true;
   };
-  const unreviewed = run.rows.filter(reportUnreviewed);
+  // Closed rows are never a decision point: an old report on an accepted or
+  // disposed row must not be advertised for acceptance or continuation.
+  const unreviewed = run.rows.filter(
+    (row) =>
+      !row.disposition &&
+      row.acceptance.status !== "accepted" &&
+      reportUnreviewed(row),
+  );
+  const heldAction = (
+    row: OrchestratorRunRow | undefined,
+  ): OrchestratorNextAction | undefined => {
+    if (!row?.hold) return undefined;
+    return {
+      kind: "operator_resume",
+      rowRef: row.ref,
+      text: `Row ${row.ref} is held (${row.hold.cause}: ${
+        row.hold.outstanding.join(", ") || "waiting"
+      }; hold ${row.hold.holdId}). A temporary blocker is a wait, never a skip or a fake completion: recheck it with orchestrator_resume_row or /orchestrator resume. No round was charged and no child should start until the hold clears.`,
+    };
+  };
   const pickReportRow = (): OrchestratorRunRow | undefined => {
     if (current && unreviewed.some((row) => row.ref === current.ref)) {
       return current;
@@ -414,6 +451,8 @@ export function selectNextAction(
         text: "A report-ready child is retained but no row report matches it. Read the row detail and reconcile the identity before continuing.",
       };
     }
+    const heldReport = heldAction(row);
+    if (heldReport) return heldReport;
     const latest = latestAttempt(row);
     if (!latest?.report || latest.outcome !== "reported") {
       return {
@@ -479,6 +518,8 @@ export function selectNextAction(
   // No owned child from here on.
   const reportRow = pickReportRow();
   if (reportRow) {
+    const heldReport = heldAction(reportRow);
+    if (heldReport) return heldReport;
     const latest = latestAttempt(reportRow);
     const budget = budgetOf(reportRow, input.maxAttemptsPerRow);
     const evaluation = evaluationOf(reportRow);
@@ -553,6 +594,10 @@ export function selectNextAction(
       )} if in-scope work remains.${releaseNote} Do not dispatch another row over this report.`,
     };
   }
+
+  const firstHeld = run.rows.find((row) => row.hold);
+  const heldNow = heldAction(firstHeld);
+  if (heldNow) return heldNow;
 
   if (run.phase === "paused" || run.phase === "interrupted") {
     const row = current ?? run.rows.find((candidate) => !isSettled(candidate));
@@ -689,12 +734,49 @@ export function formatOrchestratorStatus(
     `Run ${run.runId} · ${run.phase} · ${run.title}`,
     ...(run.planPath ? [`Plan: ${run.planPath}`] : []),
   ];
+  if (run.stopIntent) {
+    lines.push(
+      `Stop: ${run.stopIntent.state} (intent ${run.stopIntent.intentId}${
+        run.stopIntent.lastRecheck
+          ? ` · last recheck ${run.stopIntent.lastRecheck.result} at ${run.stopIntent.lastRecheck.at}`
+          : ""
+      }) — no work may start until it is proved or reconciled.`,
+    );
+  }
+  if (run.phaseUnsupported !== undefined) {
+    lines.push(
+      `Phase: unrecognized persisted value "${run.phaseUnsupported}" — reconcile this run before starting anything new.`,
+    );
+  }
+  if (run.recoveredFrom) {
+    lines.push(
+      `Recovered from ${run.recoveredFrom.runId}/${run.recoveredFrom.ref} (logical ${run.recoveredFrom.logicalId}).`,
+    );
+  }
   for (const row of run.rows) {
     const state = input.todo?.(row.ref);
     const budget = budgetOf(row, input.maxAttemptsPerRow);
     const latest = latestAttempt(row);
     const evaluation = evaluationOf(row);
     lines.push(`${row.ref}. [${state?.status ?? "pending"}] ${row.text}`);
+    if (row.hold) {
+      lines.push(
+        `   HELD: ${row.hold.cause} · ${
+          row.hold.outstanding.join(", ") || "waiting"
+        } · hold ${row.hold.holdId} — not done, no round charged; recheck with orchestrator_resume_row.`,
+      );
+    }
+    if (row.lineage) {
+      lines.push(
+        `   lineage: logical ${row.lineage.logicalId}${
+          row.lineage.source
+            ? ` from ${row.lineage.source.runId}/${row.lineage.source.ref} (${row.lineage.source.kind})`
+            : ""
+        } · rounds carried ${row.lineage.observedRounds}${
+          row.lineage.unknownHistory ? " · history UNKNOWN" : ""
+        }.`,
+      );
+    }
     lines.push(
       `   row revision ${row.revision} · attempt ${
         latest?.attemptId ??

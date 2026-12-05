@@ -26,6 +26,7 @@ import test from "node:test";
 import type { OrchestratorChildState } from "./orchestrator-child-controller.ts";
 import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
 import {
+  beginStop,
   createOrchestratorRun,
   latestAttempt,
   recordAbort,
@@ -33,6 +34,8 @@ import {
   recordFailure,
   recordReport,
   restoreOrchestratorRun,
+  setRowDisposition,
+  setRowHold,
   startAttempt,
   type OrchestratorRun,
   type OrchestratorRunStep,
@@ -760,4 +763,44 @@ test("a changed row contract refuses the warm continue path", () => {
   assert.match(action.text, /execution contract changed/);
   assert.match(action.text, /orchestrator_retry for a fresh, newly filtered child/);
   assert.doesNotMatch(action.text, /call orchestrator_continue with rowRef/);
+});
+
+test("status: an unproven stop has no accept/retry/dispatch hint", () => {
+  const run = beginStop(baseRun(), {
+    intentId: "stop-1",
+    source: "operator_stop",
+    now: 2,
+  });
+  const action = selectNextAction(statusInput(run));
+  assert.equal(action.kind, "wait");
+  assert.match(action.text, /reconciliation required/);
+  const text = formatOrchestratorStatus(statusInput(run));
+  assert.match(text, /Stop: (pending_drain|reconciliation_required)/);
+});
+
+test("status: a held row is a wait, not a skip or a retry", () => {
+  const held = setRowHold(baseRun(), {
+    rowRef: "1",
+    cause: "custody",
+    outstanding: ["parent_custody_release"],
+    now: 3,
+  });
+  const action = selectNextAction(statusInput(held));
+  assert.equal(action.kind, "operator_resume");
+  assert.match(action.text, /hold/);
+  const text = formatOrchestratorStatus(statusInput(held));
+  assert.match(text, /HELD: custody/);
+});
+
+test("status: an old report on a disposed row is never advertised for acceptance", () => {
+  const { run } = runWithReport();
+  const disposed = setRowDisposition(run, {
+    rowRef: "1",
+    kind: "unresolved",
+    reason: "closed by mistake",
+    basis: "manual",
+    now: NOW,
+  });
+  const action = selectNextAction(statusInput(disposed));
+  assert.notEqual(action.kind, "accept");
 });

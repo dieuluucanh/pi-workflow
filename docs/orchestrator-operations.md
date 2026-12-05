@@ -697,3 +697,57 @@ writer may own a worktree at a time.
 - The typed Git tools were removed. A `requiredGit` step is rejected; archived
   v7/v8 rows with `requiredGit`/`gitHandoff` are readable but held from
   acceptance as `legacy_git_obligation`.
+
+## Holds, stops and linked recovery (2026-12-05)
+
+The run record is the authority for what may happen next. A settled TODO list,
+an old report or a cancelled TODO is never proof that a row is closed.
+
+### Holds versus dispositions
+
+- `orchestrator_hold` writes a durable, nonterminal `hold` on one open row:
+  `cause` (`custody`/`preflight`/`host`/`prerequisite`), bounded `outstanding`
+  codes, the latest attempt id (or null) and the row revision at hold time.
+  It creates no attempt, discards no report and spends no round.
+- `orchestrator_resume_row` rechecks exactly that hold. Custody clears only when
+  no parent reservation overlaps the worktree scope; a prerequisite clears only
+  when every declared earlier row is **accepted**; host/preflight requires
+  explicit verified evidence. A still-live or unevidenced blocker stays held.
+  It starts no child and spends no round; dispatch/retry remains a separate,
+  fenced action.
+- `orchestrator_skip` is final and refuses a held row. A cap refusal or a
+  temporary blocker is never a skip basis; caps stay enforced and the truthful
+  wait is surfaced instead.
+
+### Stops
+
+`/orchestrator stop` persists `stopIntent` (run/session/child identity, source,
+state `pending_drain`) before any awaited teardown. The stop is sealed
+`cancelled` with a `stopReceipt` only when the proof-producing recheck reports
+`no_child` or `drained` for the SAME intent (`orchestrator_abort {recheck:true,
+intentId}` or a second `/orchestrator stop`). On timeout, refusal, crash or
+reload the run stays `stopping` with `reconciliation_required`; status and the
+composer render `Stopping — reconciliation required`, never `idle`, `cancelled`
+or retry-ready. A terminal run is stopped idempotently without relabelling it.
+
+### Linked recovery
+
+`orchestrator_recover` appends a new open row linked to the closed one:
+`lineage.logicalId`, the exact `source` (run/ref/attempt/revision/kind),
+`observedRounds` and `unknownHistory` copied from the predecessor chain. The
+closed row's report, acceptance and disposition are untouched. For a sealed run
+it creates a successor run with `recoveredFrom` and one open recovery row.
+Registration launches nothing and charges no round; the delegated TODO item is
+appended at the new row's exact ref (`runTodos.replace`, duplicate-key and
+ref-mismatch refusal with rollback). `resolveRowRoundBudget` adds the lineage
+rounds, so a new ref never resets `maxAttemptsPerRow` and an unknown-history
+source stays `unknown_history`.
+
+### Schema and downgrade
+
+The run schema is v9. v1–v8 records still restore; a v9 record read by a v8
+build is rejected by design (it has no reader for the new fields). The new
+reader distinguishes absent from unreadable: an unreadable or newer record
+refuses start/dispatch with repair guidance instead of silently starting over
+it. The Git-handoff legacy threshold is pinned to v8, so existing `proof` /
+`prepared` handoffs stay actionable.

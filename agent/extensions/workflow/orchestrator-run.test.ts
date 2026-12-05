@@ -312,40 +312,71 @@ test("run: rows settle only when every ref is settled", () => {
   assert.equal(runRowsSettled(empty, () => true), false, "an empty row list is never settled");
 });
 
-test("run: a new start is refused while rows are pending or a child is live", () => {
+test("run: replacement follows the run record, never TODO settlement", () => {
   const run = createOrchestratorRun({ steps: ["One", "Two"], now: 1_700_000_000_000 });
-  const settled = (refs: string[]) => (ref: string) => refs.includes(ref);
+  const accepted = (candidate: typeof run): typeof run => ({
+    ...candidate,
+    rows: candidate.rows.map((row) => ({
+      ...row,
+      acceptance: { ...row.acceptance, status: "accepted" as const },
+    })),
+  });
 
   assert.equal(
-    runAcceptsNewStart(run, settled(["1"])),
+    runAcceptsNewStart(run),
     false,
-    "an idle run with pending rows keeps its record",
+    "an idle run with open rows keeps its record",
   );
-  assert.equal(runAcceptsNewStart(run, settled(["1", "2"])), true, "all rows settled allows");
   assert.equal(
-    runAcceptsNewStart({ ...run, phase: "running" }, settled(["1", "2"])),
+    runAcceptsNewStart(accepted(run)),
     true,
-    "between rows a settled run accepts a replacement",
+    "rows closed in the run record allow a replacement",
   );
   assert.equal(
-    runAcceptsNewStart(run, settled(["1", "2"]), true),
+    runAcceptsNewStart({ ...run, phase: "running" }),
+    false,
+    "a running run with open rows is not replaceable",
+  );
+  assert.equal(
+    runAcceptsNewStart(accepted(run), { childLive: true }),
     false,
     "a live child refuses the replacement",
   );
   assert.equal(
-    runAcceptsNewStart({ ...run, rows: [] }, () => true),
+    runAcceptsNewStart({ ...run, rows: [] }),
     false,
     "an idle empty row list refuses",
+  );
+  assert.equal(
+    runAcceptsNewStart({ ...run, phase: "stopping" }),
+    false,
+    "an unproven stop refuses replacement",
   );
 
   for (const phase of ["completed", "cancelled"] as const) {
     assert.equal(
-      runAcceptsNewStart({ ...run, phase }, settled([])),
+      runAcceptsNewStart({ ...run, phase }),
       true,
-      `a ${phase} run is replaced even with pending rows`,
+      `a ${phase} run is replaced even with open rows`,
     );
-    assert.equal(runAcceptsNewStart({ ...run, phase }, settled([]), true), false);
+    assert.equal(runAcceptsNewStart({ ...run, phase }, { childLive: true }), false);
   }
+
+  // Regression: a reported row whose TODO was cancelled must not become a
+  // replacement candidate just because the list says settled.
+  const reported = startAttempt(run, {
+    rowRef: "1",
+    instruction: "do row one",
+    attemptId: "a1",
+    now: 2,
+  }).run;
+  const withReport = recordReport(reported, {
+    rowRef: "1",
+    attemptId: "a1",
+    report: "row one needs review",
+    now: 3,
+  });
+  assert.equal(runAcceptsNewStart(withReport), false);
 });
 
 test("run: an old v1 record without workspaces still restores", () => {
@@ -424,10 +455,10 @@ function rowOf(run: OrchestratorRun, ref = "1"): OrchestratorRunRow {
 }
 
 test("run v2: a new row starts at revision 0 with an empty attempt history", () => {
-  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 8);
+  assert.equal(ORCHESTRATOR_RUN_SCHEMA_VERSION, 9);
   assert.equal(ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION, 1);
   const run = createOrchestratorRun({ title: "defaults", steps: ["one"], now: 10 });
-  assert.equal(run.schemaVersion, 8);
+  assert.equal(run.schemaVersion, 9);
   const row = rowOf(run);
   assert.equal(row.revision, 0);
   assert.deepEqual(row.attempts, []);
@@ -1112,7 +1143,7 @@ test("run v2: a new snapshot round-trips every new field", () => {
 
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(accepted.run)));
   assert.deepEqual(restored, accepted.run);
-  assert.equal(restored?.schemaVersion, 8);
+  assert.equal(restored?.schemaVersion, 9);
   assert.equal(restored?.rows[0]?.attempts.length, 2);
 });
 
@@ -1146,7 +1177,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
       `revision ${String(revision)} must be rejected`,
     );
   }
-  for (const version of [0, 9, 99, undefined, "1"]) {
+  for (const version of [0, 10, 99, undefined, "1"]) {
     assert.equal(
       restoreOrchestratorRun({ ...base, schemaVersion: version }),
       undefined,
@@ -1155,7 +1186,7 @@ test("run v2: malformed revisions and identities are refused, old snapshots stil
   }
   assert.equal(
     restoreOrchestratorRun({ ...base, schemaVersion: 3 })?.schemaVersion,
-    8,
+    9,
     "a v3 snapshot loads and migrates to the current shape",
   );
 
@@ -1347,7 +1378,7 @@ function sampleEvidence(): OrchestratorAttemptEvidence {
         {
           path: "pre-existing.ts",
           code: " M",
-          fingerprint: "sha:" + "c".repeat(40),
+          fingerprint: `sha:${"c".repeat(40)}`,
         },
       ],
       dirtyTruncated: false,
@@ -1778,13 +1809,13 @@ test("run v6: row commitPolicy never persists; an old v5 row migrates to inherit
   assert.equal(rowOf(run).contract.commitPolicy, "never");
   const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(run)));
   assert.equal(restored?.rows[0]?.contract.commitPolicy, "never");
-  assert.equal(restored?.schemaVersion, 8);
+  assert.equal(restored?.schemaVersion, 9);
 
   const old = JSON.parse(JSON.stringify(run));
   old.schemaVersion = 5;
   delete old.rows[0].contract.commitPolicy;
   const migrated = restoreOrchestratorRun(old);
-  assert.equal(migrated?.schemaVersion, 8);
+  assert.equal(migrated?.schemaVersion, 9);
   assert.equal(migrated?.rows[0]?.contract.commitPolicy, "inherit");
 });
 

@@ -283,6 +283,9 @@ test("registration exposes exactly the seven descriptors", () => {
     "orchestrator_accept",
     "orchestrator_release",
     "orchestrator_skip",
+    "orchestrator_hold",
+    "orchestrator_resume_row",
+    "orchestrator_recover",
   ]);
   assert.deepEqual(outcome.registered, registered);
   assert.equal(outcome.refused, null);

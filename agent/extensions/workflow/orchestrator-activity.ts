@@ -42,6 +42,12 @@ export interface OrchestratorActivityInput {
   /** Durable run phase, when a run is bound. */
   runPhase?: string;
   blockedReason?: string;
+  /** Persisted stop-intent state, when a stop is in flight or unresolved. */
+  stopIntentState?: "pending_drain" | "reconciliation_required";
+  /** Raw unrecognized persisted phase, when the record could not be read. */
+  phaseUnsupported?: string;
+  /** The first row on a durable hold, when no child owns it. */
+  heldRowRef?: string;
   /**
    * Live child snapshot; `undefined` when no child owns execution.
    *
@@ -130,6 +136,26 @@ export function orchestratorActivity(
   const pauseHint = escAvailable ? PAUSE_HINT_ESC : PAUSE_CMD;
   const pauseCompact = escAvailable ? PAUSE_COMPACT_ESC : PAUSE_COMPACT_CMD;
 
+  // A stop is never rendered as Working/idle/cancelled until it is proved. A
+  // live child during the drain is "draining", not a new round.
+  if (
+    input.runPhase === "stopping" ||
+    input.phaseUnsupported !== undefined ||
+    (input.runPhase === "interrupted" &&
+      input.stopIntentState === "reconciliation_required")
+  ) {
+    const live = child !== undefined && childLive(child.phase);
+    return {
+      line: live
+        ? "Stopping · draining the exact child · /orchestrator status"
+        : "Stopping — reconciliation required · /orchestrator stop rechecks the same intent · /orchestrator status",
+      compact: live ? "Stopping · draining" : "Stopping · reconcile",
+      busy: false,
+      paused: false,
+      esc: "swallow",
+    };
+  }
+
   if (child && orchestratorChildReported(phase)) {
     // The report is recorded and the SAME child/session is retained warm for a
     // bounded continue window. It is neither Working nor Verifying, and it is
@@ -209,6 +235,15 @@ export function orchestratorActivity(
   }
 
   // No live child. Recovery states are guidance, not a Working claim.
+  if (input.heldRowRef) {
+    return {
+      line: `Row ${input.heldRowRef} held — /orchestrator resume rechecks it · /orchestrator status`,
+      compact: `Held row ${input.heldRowRef}`,
+      busy: false,
+      paused: false,
+      esc: "pass",
+    };
+  }
   if (input.blockedReason) {
     const reason = input.blockedReason.replace(/\s+/g, " ").trim().slice(0, 120);
     return {

@@ -1,3 +1,25 @@
+## Unreleased — Orchestrator lifecycle recovery (2026-12-05)
+
+- Replacement now follows the run record: `runAcceptsNewStart` ignores the TODO
+  list, so cancelling a bound TODO can no longer discard a report-ready row.
+  Accepted rows and committed dispositions are terminal.
+- The run schema is v9 (v1–v8 still restore). It adds `stopping` with a persisted
+  `stopIntent`/`stopReceipt`, a durable per-row `hold`, linked `lineage` with
+  `observedRounds`/`unknownHistory`, a successor run's `recoveredFrom`, and
+  `phaseUnsupported` for an unreadable phase. A pre-v9 build rejects a v9 record;
+  the new reader distinguishes absent from unreadable and refuses to start over
+  it.
+- New parent tools: `orchestrator_hold`, `orchestrator_resume_row` and
+  `orchestrator_recover` (tools schema 10). `/orchestrator stop` records intent
+  before teardown and only seals `cancelled` on proved evidence;
+  `/orchestrator resume` rechecks a held row and starts no round.
+- The live parent custody fence now reserves mutation-capable tool calls; an
+  overlapping mutation is refused (or held) instead of racing.
+- Declared `dependsOn` edges are validated (earlier refs only) and a dependent
+  row waits for authoritative acceptance, never for a report or a settled TODO.
+- Ordinary parent work and the existing one-use `/commit` behavior are
+  unchanged (regression coverage only).
+
 ## 0.21.0 — Orchestrator parent parity (2026-12-05)
 
 - The Orchestrator parent is an ordinary Builder with delegation tools: it may

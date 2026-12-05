@@ -137,8 +137,22 @@ export interface OperatorRuntimePorts {
   setView?: (view: OperatorView) => void;
   /** Record a run phase change (pause/resume/abort/stop). */
   setPhase?: (phase: OrchestratorRunPhase) => void;
+  /**
+   * Persist the stop intent before any awaited teardown. Returns the intent id
+   * the caller must use for the matching proof-producing recheck.
+   */
+  beginStop?: (
+    source: "operator_stop" | "shutdown" | "mode_exit" | "session_rebind",
+  ) => string | undefined;
+  /** Recheck the exact persisted stop intent; never starts or replays work. */
+  recheckStop?: (intentId: string) => { cancelled: boolean; text: string };
   /** Re-dispatch the current or named row with its stored instruction. */
   retry?: (rowRef?: string) => Promise<{ ok: boolean; text: string }>;
+  /** Recheck/clear a held row; starts no child and spends no round. */
+  resumeRow?: (input: {
+    rowRef: string;
+    expectedRevision: number;
+  }) => Promise<{ ok: boolean; text: string }>;
 }
 
 export interface OperatorResult {
@@ -276,7 +290,7 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
         verb === "start" &&
         !child &&
         run !== undefined &&
-        runAcceptsNewStart(run, (ref) => settledRefs.has(ref), false);
+        runAcceptsNewStart(run, { childLive: false });
       if (spec.run === "forbidden" && run && !replacesBoundRun) {
         return fail(verb, boundRunRefusalText(run));
       }
@@ -435,6 +449,33 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
           if (isTerminalRunPhase(run.phase)) {
             return fail(verb, terminalRunRefusalText(run, "resume"));
           }
+          // A held row is waiting, not paused: resume rechecks the hold and
+          // returns the legal next action. It never starts a child by itself.
+          const heldRows = run.rows.filter((row) => row.hold);
+          if (heldRows.length > 0) {
+            const held = heldRows.length === 1 ? heldRows[0]! : undefined;
+            if (!held) {
+              return fail(
+                verb,
+                `Several rows are held (${heldRows
+                  .map((row) => row.ref)
+                  .join(", ")}); name the row to recheck.`,
+              );
+            }
+            const resumed = await ports.resumeRow?.({
+              rowRef: held.ref,
+              expectedRevision: held.revision,
+            });
+            if (!resumed) {
+              return fail(
+                verb,
+                `Row ${held.ref} is held but no hold recheck is bound; nothing changed.`,
+              );
+            }
+            return resumed.ok
+              ? { ok: true, verb, text: resumed.text }
+              : fail(verb, resumed.text);
+          }
           // A REPORTED child is warm but its settled invocation is over: resume
           // must start a NEW work round through the same continuation admission
           // the parent tool uses. It keeps the stored row instruction and adds
@@ -527,12 +568,38 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
         }
 
         case "stop": {
+          // A stop is proven, not assumed. A second stop request rechecks the
+          // SAME persisted intent instead of relabelling the run.
+          if (run?.stopIntent) {
+            const rechecked = ports.recheckStop?.(run.stopIntent.intentId);
+            if (!rechecked) {
+              return fail(
+                verb,
+                `Stop intent ${run.stopIntent.intentId} is recorded but no recheck is bound; the run stays stopping.`,
+              );
+            }
+            return { ok: rechecked.cancelled, verb, text: rechecked.text };
+          }
+          const intentId = ports.beginStop?.("operator_stop");
           await ports.stopChild?.();
-          ports.setPhase?.("cancelled");
+          if (!intentId) {
+            ports.setPhase?.("cancelled");
+            return {
+              ok: true,
+              verb,
+              text: "Run cancelled and the child disposed. Edits and history are preserved.",
+            };
+          }
+          const rechecked = ports.recheckStop?.(intentId);
+          if (rechecked?.cancelled) {
+            return { ok: true, verb, text: rechecked.text };
+          }
           return {
-            ok: true,
+            ok: false,
             verb,
-            text: "Run cancelled and the child disposed. Edits and history are preserved.",
+            text: `Stop intent ${intentId} is recorded but the stop is NOT proven: ${
+              rechecked?.text ?? "no recheck port is bound"
+            }. The run stays stopping; do not start new work.`,
           };
         }
 

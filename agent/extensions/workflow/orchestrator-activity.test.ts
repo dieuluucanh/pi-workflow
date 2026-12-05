@@ -399,3 +399,33 @@ test("activity: a report-ready child is warm, not Working/Verifying/released", (
     "swallow",
   );
 });
+
+test("activity: an unproven stop is never rendered as Working or idle", () => {
+  const stopping = orchestratorActivity(
+    input(undefined, {
+      runPhase: "stopping",
+      stopIntentState: "reconciliation_required",
+    }),
+  );
+  assert.ok(stopping);
+  assert.match(stopping.line, /Stopping — reconciliation required/);
+  assert.equal(stopping.busy, false);
+
+  const interrupted = orchestratorActivity(
+    input(undefined, {
+      runPhase: "interrupted",
+      stopIntentState: "reconciliation_required",
+    }),
+  );
+  assert.ok(interrupted);
+  assert.match(interrupted.line, /Stopping/);
+});
+
+test("activity: a held row names the resume command, never a retry", () => {
+  const held = orchestratorActivity(input(undefined, { runPhase: "idle", heldRowRef: "1" }));
+  assert.ok(held);
+  assert.match(held.line, /held/);
+  assert.match(held.line, /orchestrator resume/);
+  assert.doesNotMatch(held.line, /retry starts a fresh child/);
+  assert.equal(held.busy, false);
+});

@@ -22,9 +22,11 @@ import {
   type OperatorTodoRow,
 } from "./orchestrator-operator.ts";
 import {
+  beginStop,
   createOrchestratorRun,
   recordDispatch,
   recordReport,
+  setRowHold,
   setRunPhase,
   type OrchestratorRun,
 } from "./orchestrator-run.ts";
@@ -259,13 +261,31 @@ test("start replaces a terminal run when no child is live", async () => {
   }
 });
 
-test("start replaces a non-terminal run once every row is settled", async () => {
+test("start refuses a non-terminal run whose rows are only settled in the TODO list", async () => {
   const allSettled: OperatorTodoRow[] = [
     { ref: "1", text: "First row", completed: true, settled: true },
     { ref: "2", text: "Second row", completed: false, settled: true },
   ];
   const { operator, calls } = harness({
     todos: () => allSettled,
+    child: () => undefined,
+  });
+  const result = await operator.run("start");
+  assert.equal(result.ok, false, "TODO settlement is not row settlement");
+  assert.deepEqual(calls, [], "no run is replaced while a row is still open");
+});
+
+test("start replaces a run whose rows are closed in the run record", async () => {
+  const closed = boundRun();
+  const accepted: OrchestratorRun = {
+    ...closed,
+    rows: closed.rows.map((row) => ({
+      ...row,
+      acceptance: { ...row.acceptance, status: "accepted" as const },
+    })),
+  };
+  const { operator, calls } = harness({
+    run: () => accepted,
     child: () => undefined,
   });
   const result = await operator.run("start");
@@ -710,4 +730,91 @@ test("input routing: only a running run owns the turn between children", () => {
     assert.match(decision.notice, /orchestrator status/);
     assert.doesNotMatch(decision.notice, /orchestrator retry|Resume only continues/);
   }
+});
+
+test("stop records the intent before teardown and refuses to claim an unproven stop", async () => {
+  const calls: string[] = [];
+  const { operator } = harness({
+    beginStop: () => "stop-1",
+    stopChild: async () => {
+      calls.push("stopChild");
+    },
+    recheckStop: () => ({ cancelled: false, text: "the child is still running" }),
+    setPhase: (phase) => calls.push(`phase:${phase}`),
+  });
+  const result = await operator.run("stop");
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, ["stopChild"], "no phase is relabelled without proof");
+  assert.match(result.text, /NOT proven/);
+});
+
+test("stop seals the run only when the recheck proves the same intent", async () => {
+  const calls: string[] = [];
+  const intents: string[] = [];
+  const { operator } = harness({
+    beginStop: (source) => {
+      intents.push(source);
+      return "stop-2";
+    },
+    stopChild: async () => {
+      calls.push("stopChild");
+    },
+    recheckStop: (intentId) => {
+      calls.push(`recheck:${intentId}`);
+      return { cancelled: true, text: "Stop proved (drained)." };
+    },
+    setPhase: (phase) => calls.push(`phase:${phase}`),
+  });
+  const result = await operator.run("stop");
+  assert.equal(result.ok, true);
+  assert.deepEqual(intents, ["operator_stop"]);
+  assert.deepEqual(calls, ["stopChild", "recheck:stop-2"]);
+  assert.ok(!calls.some((call) => call === "phase:cancelled"));
+});
+
+test("a second stop rechecks the persisted intent instead of relabelling", async () => {
+  const run = beginStop(boundRun(), {
+    intentId: "stop-bound",
+    source: "operator_stop",
+    now: 9,
+  });
+  const calls: string[] = [];
+  const { operator } = harness({
+    run: () => run,
+    recheckStop: (intentId) => {
+      calls.push(`recheck:${intentId}`);
+      return { cancelled: false, text: "still reconciling" };
+    },
+  });
+  const result = await operator.run("stop");
+  assert.equal(result.ok, false);
+  assert.deepEqual(calls, ["recheck:stop-bound"]);
+});
+
+test("resume rechecks a held row instead of starting a child", async () => {
+  const held = setRowHold(boundRun(), {
+    rowRef: "1",
+    cause: "custody",
+    outstanding: ["parent_custody_release"],
+    now: 3,
+  });
+  const calls: string[] = [];
+  const { operator } = harness({
+    run: () => held,
+    resumeRow: async (input) => {
+      calls.push(`resumeRow:${input.rowRef}`);
+      return { ok: true, text: "Hold cleared; dispatch is the next legal action." };
+    },
+    continueChild: async () => {
+      calls.push("continueChild");
+      return { ok: true, text: "continued" };
+    },
+    retry: async () => {
+      calls.push("retry");
+      return { ok: true, text: "retried" };
+    },
+  });
+  const result = await operator.run("resume");
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, ["resumeRow:1"], "no round is started by a hold recheck");
 });

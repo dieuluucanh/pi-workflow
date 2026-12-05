@@ -324,6 +324,15 @@ export interface OrchestratorChildPorts {
 export interface OrchestratorChildController {
   state(): OrchestratorChildState;
   /**
+   * Read-only evidence for a stop recheck. It describes what this controller
+   * still owns for the exact persisted intent; it never mutates the run,
+   * accepts a row or spends a round.
+   */
+  collectStopEvidence(intent: {
+    runId: string;
+    childSessionId?: string;
+  }): { result: "no_child" | "drained" | "uncertain"; detail?: string };
+  /**
    * Create the child session before any durable transition, so a missing
    * Builder model/provider auth fails closed without marking the row running.
    * A successful preparation is consumed by the next `start`.
@@ -1373,6 +1382,25 @@ export function createOrchestratorChildController(
   return {
     state() {
       return { ...state, todos: [...state.todos] };
+    },
+
+    collectStopEvidence(intent) {
+      if (
+        intent.childSessionId &&
+        child?.sessionId !== undefined &&
+        child.sessionId !== intent.childSessionId
+      ) {
+        return {
+          result: "uncertain" as const,
+          detail: `the owned child session ${child.sessionId} does not match the stop intent`,
+        };
+      }
+      if (state.phase === "idle") return { result: "no_child" as const };
+      if (state.phase === "disposed") return { result: "drained" as const };
+      return {
+        result: "uncertain" as const,
+        detail: `the child is still ${state.phase}`,
+      };
     },
 
     async prepare(input) {

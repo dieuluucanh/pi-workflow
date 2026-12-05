@@ -21,7 +21,7 @@ import {
 } from "./orchestrator-tools.ts";
 import { normalizeToolSteps } from "./orchestrator-tool-runtime.ts";
 
-test("the parent tool surface is exactly the ten model tools", () => {
+test("the parent tool surface is exactly the twelve model tools", () => {
   assert.deepEqual([...ORCHESTRATOR_TOOL_NAMES], [
     "orchestrator_start",
     "orchestrator_dispatch",
@@ -32,12 +32,15 @@ test("the parent tool surface is exactly the ten model tools", () => {
     "orchestrator_accept",
     "orchestrator_release",
     "orchestrator_skip",
+    "orchestrator_hold",
+    "orchestrator_resume_row",
+    "orchestrator_recover",
   ]);
   assert.deepEqual(
     ORCHESTRATOR_TOOLS.map((tool) => tool.name),
     [...ORCHESTRATOR_TOOL_NAMES],
   );
-  assert.equal(TOOLS_SCHEMA_VERSION, 9);
+  assert.equal(TOOLS_SCHEMA_VERSION, 10);
 });
 
 test("every descriptor is bounded, closed and has a description", () => {
@@ -126,6 +129,9 @@ test("descriptors state their real guarantee, not a blanket acceptance claim", (
     ["orchestrator_abort", /never marks the row done/i],
     ["orchestrator_accept", /row revision/i],
     ["orchestrator_release", /report-ready|custody|never spends a work round/i],
+    ["orchestrator_hold", /nonterminal hold|never marks the row done/i],
+    ["orchestrator_resume_row", /starts no child|spends no round/i],
+    ["orchestrator_recover", /linked recovery|launches nothing/i],
     ["orchestrator_skip", /never marked completed|never marks it done|UNDONE/i],
   ];
   // Exactly one guarantee entry per registered descriptor: a new tool cannot

@@ -124,6 +124,32 @@ and tested, but real provider turns and visible-host acceptance still require a
 human run (see below). Entering the mode changes nothing by itself and ordinary
 short Plan → Review → Build work keeps its current behavior.
 
+### Holds, stops and linked recovery
+
+- **A wait is a hold, not a disposition.** `orchestrator_hold` puts one open row
+  on a durable, nonterminal hold (custody, host precondition or prerequisite).
+  It creates no attempt, discards no report and spends no round. Recheck it with
+  `orchestrator_resume_row` (or `/orchestrator resume`); a still-live blocker
+  stays held. Never close a waiting row with `orchestrator_skip`.
+- **A stop is proved, not assumed.** `/orchestrator stop` persists a
+  `stopIntent`, tears the child down, and only records `cancelled` plus a stop
+  receipt when the recheck proves the same intent (`no_child`/`drained`). On
+  timeout, refusal or reload the run stays `stopping — reconciliation required`;
+  a second stop rechecks the same intent instead of relabelling the run.
+- **Closed work is recovered, never reopened.** `orchestrator_recover` appends a
+  linked open row (or, for a sealed run, a linked successor run) with a new
+  identity and the source row's criteria/workspace/contract. The old row, its
+  report and its disposition are untouched. Registration launches nothing and
+  charges no round; the new row inherits the logical chain's spent rounds and
+  unknown-history flag, so a new ref is never a fresh budget.
+- **Replacement follows the run record.** `orchestrator_start` replaces a run
+  only when its rows are accepted or disposed in the record (or the run is
+  terminal) and no child is live. A settled TODO list, a cancelled TODO or an
+  old report is not enough.
+- **Prerequisites are authoritative.** Declared `dependsOn` refs must be earlier
+  rows; a dependent row waits for the prerequisite's acceptance, not for its
+  report or a completed TODO.
+
 ### Core rules
 
 - **Mode entry is not execution.** Tab or `/orchestrator` enters the mode;

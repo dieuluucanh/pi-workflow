@@ -87,22 +87,22 @@ test("guard: accepted covers the latest attempt and report", () => {
   assert.equal(boundRowMayBeCompleted(row), true);
 });
 
-test("guard: an acceptance before a retry/continue is stale", () => {
+test("guard: an accepted row cannot be retried or continued; recovery is a linked row", () => {
   const { run } = acceptedRun();
-  const retried = startAttempt(run, {
-    rowRef: "1",
-    instruction: "repair",
-    attemptId: "a2",
-    now: 5,
-  }).run;
-  const row = retried.rows[0]!;
-  assert.equal(row.acceptance.status, "accepted");
-  assert.equal(
-    rowAcceptanceCoversLatestAttempt(row),
-    false,
-    "an old acceptance can never complete a newer attempt",
+  assert.throws(
+    () =>
+      startAttempt(run, {
+        rowRef: "1",
+        instruction: "repair",
+        attemptId: "a2",
+        now: 5,
+      }),
+    /accepted and immutable/,
+    "an accepted row is terminal; a newer attempt would silently stale the receipt",
   );
-  assert.equal(boundRowMayBeCompleted(row), false);
+  const row = run.rows[0]!;
+  assert.equal(row.acceptance.status, "accepted");
+  assert.equal(rowAcceptanceCoversLatestAttempt(row), true);
 });
 
 test("guard: update cannot newly complete, remove or rebind a bound row", () => {

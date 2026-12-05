@@ -184,8 +184,12 @@ export function resolveRowRoundBudget(
     ...(typeof attempt.endedAt === "number" ? { endedAt: attempt.endedAt } : {}),
     reported: attempt.outcome === "reported" || attempt.report !== undefined,
   }));
-  const used = rounds.length;
-  const unknown = row?.attemptsUnknown === true;
+  // A linked recovery row inherits every round already spent by its
+  // predecessors: a new row ref is never a fresh budget.
+  const inheritedRounds = row?.lineage?.observedRounds ?? 0;
+  const used = rounds.length + (Number.isFinite(inheritedRounds) ? inheritedRounds : 0);
+  const unknown =
+    row?.attemptsUnknown === true || row?.lineage?.unknownHistory === true;
   const last = rounds[rounds.length - 1];
   let state: RoundAdmissionState;
   if (unknown) state = "unknown_history";

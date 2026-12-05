@@ -16,7 +16,7 @@
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 9 as const;
+export const TOOLS_SCHEMA_VERSION = 10 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -33,6 +33,9 @@ export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_accept",
   "orchestrator_release",
   "orchestrator_skip",
+  "orchestrator_hold",
+  "orchestrator_resume_row",
+  "orchestrator_recover",
 ] as const;
 
 export type OrchestratorToolName = (typeof ORCHESTRATOR_TOOL_NAMES)[number];
@@ -462,6 +465,103 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         "expectedRevision",
         "kind",
         "reason",
+      ],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_hold",
+    description:
+      "Put ONE open row on a durable, nonterminal hold when it is waiting on something it does not control (a parent custody release, a host precondition, or a prerequisite). A hold is not a stop, not a disposition and not a receipt: it creates no attempt, discards no report, spends no round and never marks the row done. Use orchestrator_resume_row to recheck it; never close a waiting row with orchestrator_skip. Requires the exact row revision from orchestrator_status.",
+    parameters: {
+      type: "object",
+      properties: {
+        rowRef: { type: "string", description: "Row ref (1..N)." },
+        cause: {
+          type: "string",
+          enum: ["custody", "preflight", "host", "prerequisite"],
+          description:
+            "custody = another parent tool owns the worktree; prerequisite = a declared earlier row is not accepted; host/preflight = a host precondition must clear.",
+        },
+        outstanding: {
+          type: "array",
+          maxItems: 20,
+          items: { type: "string" },
+          description: "Bounded checks or codes that must clear before the row may run.",
+        },
+        note: { type: "string", maxLength: 500 },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+          description: "The ROW revision from orchestrator_status.",
+        },
+      },
+      required: ["rowRef", "cause", "outstanding", "expectedRevision"],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_resume_row",
+    description:
+      "Recheck ONE held row and clear the hold only when the blocker is actually gone: parent custody is released, every declared prerequisite is accepted, or the caller supplies explicit verified evidence for a host/preflight wait. It returns the legal next action, starts no child and spends no round. A still-live or unevidenced blocker stays held.",
+    parameters: {
+      type: "object",
+      properties: {
+        rowRef: { type: "string", description: "Row ref (1..N)." },
+        expectedHoldId: {
+          type: "string",
+          description: "The holdId from orchestrator_status; a stale id is refused.",
+        },
+        expectedRevision: {
+          type: "integer",
+          minimum: 0,
+          description: "The ROW revision from orchestrator_status.",
+        },
+        evidence: {
+          type: "string",
+          maxLength: 500,
+          description:
+            "For host/preflight holds: what you verified. Ignored for custody/prerequisite rechecks.",
+        },
+      },
+      required: ["rowRef", "expectedRevision"],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_recover",
+    description:
+      "Parent-only linked recovery for work that was closed by mistake. It appends a new OPEN row (or, for a sealed run, a linked successor run) with a fresh identity, no attempts and the source row's criteria/workspace/contract copied unchanged; the closed row, its report and its disposition are never reopened, relabelled or overwritten. Registration launches nothing and charges no round: the new row earns its acceptance only through a later normal dispatch with fresh evidence. Requires the exact source run/row/attempt/revision from orchestrator_status.",
+    parameters: {
+      type: "object",
+      properties: {
+        sourceRunId: { type: "string", description: "The run that holds the closed row." },
+        sourceRef: { type: "string", description: "The closed row ref (1..N)." },
+        sourceAttemptId: {
+          type: ["string", "null"],
+          description: "The closed row's latest attempt id, or null when it recorded none.",
+        },
+        sourceRevision: {
+          type: "integer",
+          minimum: 0,
+          description: "The closed row's current ROW revision.",
+        },
+        remainingWork: {
+          type: "string",
+          maxLength: 4000,
+          description:
+            "The bounded remaining approved work. It may narrow or clarify the scope, never expand it.",
+        },
+      },
+      required: [
+        "sourceRunId",
+        "sourceRef",
+        "sourceAttemptId",
+        "sourceRevision",
+        "remainingWork",
       ],
       additionalProperties: false,
     },
