@@ -34,7 +34,7 @@ import {
 } from "./utils.ts";
 
 /** Which list a store instance owns. */
-export const TODO_LIST_OWNERS = ["ordinary", "worker"] as const;
+export const TODO_LIST_OWNERS = ["ordinary", "delegated", "worker"] as const;
 export type TodoListOwner = (typeof TODO_LIST_OWNERS)[number];
 
 /** The panel preference values `/todos` accepts (presentation only). */

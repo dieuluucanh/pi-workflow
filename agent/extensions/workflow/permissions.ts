@@ -894,13 +894,31 @@ function classifyGit(s: string): CommandClass {
 // ── Commit-policy classification ─────────────────────────────────
 
 /** Git subcommands the commit policy gates (`workflow.commitPolicy`). */
-export type CommitPolicyHit = "add" | "commit" | "push";
+export type CommitPolicyHit = "add" | "commit" | "push" | "merge";
 
 const COMMIT_POLICY_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "add",
   "commit",
   "push",
 ]);
+
+/**
+ * A `git merge` that provably does not commit: an explicit `--no-commit` plus
+ * `--no-ff` (or `--squash`, which stages without committing). `--no-commit`
+ * alone can fast-forward and is NOT preparation.
+ */
+function gitMergeIsPreparation(args: readonly string[]): boolean {
+  if (args.includes("--continue")) return false;
+  if (!args.includes("--no-commit") && !args.includes("--no-ff")) return false;
+  if (args.includes("--no-commit") && args.includes("--no-ff")) return true;
+  return args.includes("--squash");
+}
+
+/** A `git merge` that creates a commit (plain, fast-forward, or --continue). */
+function gitMergeCommits(args: readonly string[]): boolean {
+  if (args.includes("--abort") || args.includes("--quit")) return false;
+  return !gitMergeIsPreparation(args);
+}
 
 /** Global `git` options that take a separate value (`git -C path status`). */
 const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
@@ -981,6 +999,11 @@ export function gitCommitPolicyHit(command: string): CommitPolicyHit | null {
     for (let g = 0; g < words.length; g++) {
       if (normalizeBinary(words[g]) !== "git") continue;
       const sub = gitSubcommandAt(words, g);
+      if (sub === "merge") {
+        const args = words.slice(g + 1).map((word) => unquote(word));
+        if (gitMergeCommits(args)) return "merge";
+        continue;
+      }
       if (sub && COMMIT_POLICY_SUBCOMMANDS.has(sub)) {
         return sub as CommitPolicyHit;
       }
@@ -1071,9 +1094,13 @@ function gitSubcommandArgs(words: readonly string[], gitIndex: number): string[]
   return [];
 }
 
-/** `git tag` is read-only only for listing/verification forms. */
+/**
+ * `git tag` is read-only only when EVERY argument is a listing/verification
+ * form. Deny by default: an unknown flag or a positional tag name creates,
+ * moves or deletes a tag (`git tag -l -d v1` must not look read-only).
+ */
 function gitTagIsReadOnly(args: readonly string[]): boolean {
-  const readOnly = [
+  const readOnly = new Set([
     "-l",
     "--list",
     "-v",
@@ -1082,15 +1109,48 @@ function gitTagIsReadOnly(args: readonly string[]): boolean {
     "--points-at",
     "--merged",
     "--no-merged",
-  ];
-  if (args.some((arg) => readOnly.includes(arg))) return true;
-  // No positional name: `git tag` lists tags.
-  return !args.some((arg) => !arg.startsWith("-"));
+    "-i",
+    "--ignore-case",
+  ]);
+  const valueFlags = new Set([
+    "--contains",
+    "--points-at",
+    "--merged",
+    "--no-merged",
+  ]);
+  let sawReadOnly = false;
+  let sawVerify = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (readOnly.has(arg)) {
+      sawReadOnly = true;
+      if (arg === "-v" || arg === "--verify") sawVerify = true;
+      continue;
+    }
+    if (arg.startsWith("--format=") || arg.startsWith("--sort=")) {
+      sawReadOnly = true;
+      continue;
+    }
+    if (valueFlags.has(arg)) {
+      sawReadOnly = true;
+      i += 1; // its value is a ref/object, not a tag name
+      continue;
+    }
+    if (arg.startsWith("-")) return false;
+    // A positional is only read-only as the tag verified by `git tag -v <tag>`.
+    if (!sawVerify) return false;
+    sawVerify = false;
+  }
+  return sawReadOnly || args.length === 0;
 }
 
-/** `git branch` is read-only for listing/showing forms. */
+/**
+ * `git branch` is read-only only when EVERY argument is a listing/showing
+ * form. Deny by default: `git branch --format=… -D main` must not look
+ * read-only, and a positional branch name creates/renames/deletes.
+ */
 function gitBranchIsReadOnly(args: readonly string[]): boolean {
-  const readOnly = [
+  const readOnly = new Set([
     "-a",
     "--all",
     "-r",
@@ -1100,25 +1160,62 @@ function gitBranchIsReadOnly(args: readonly string[]): boolean {
     "-v",
     "-vv",
     "--verbose",
+    "--show-current",
+    "--omit-empty",
+  ]);
+  const valueFlags = new Set([
     "--contains",
     "--merged",
     "--no-merged",
     "--points-at",
-    "--show-current",
     "--format",
-  ];
-  if (args.some((arg) => readOnly.includes(arg))) return true;
-  return !args.some((arg) => !arg.startsWith("-"));
+    "--sort",
+  ]);
+  let sawReadOnly = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (readOnly.has(arg)) {
+      sawReadOnly = true;
+      continue;
+    }
+    if (arg.startsWith("--format=") || arg.startsWith("--sort=")) {
+      sawReadOnly = true;
+      continue;
+    }
+    if (valueFlags.has(arg)) {
+      sawReadOnly = true;
+      i += 1; // value is a commit/format string, not a branch name
+      continue;
+    }
+    if (arg.startsWith("-")) return false;
+    return false;
+  }
+  return sawReadOnly || args.length === 0;
 }
 
-/** `git symbolic-ref HEAD` reads; two positional args write the ref. */
+/**
+ * `git symbolic-ref HEAD` reads; anything that could write (two positionals,
+ * or `-d/--delete`) is a write. Deny by default.
+ */
 function gitSymbolicRefWrites(args: readonly string[]): boolean {
-  return args.filter((arg) => !arg.startsWith("-")).length >= 2;
+  if (args.some((arg) => arg === "-d" || arg === "--delete" || arg === "-m")) {
+    return true;
+  }
+  const positionals = args.filter((arg) => !arg.startsWith("-"));
+  return positionals.length !== 1;
 }
 
-/** Only `git apply --index/--cached` touches the index; plain apply edits files. */
+/** Any form that can write the index (including 3-way) counts as index work. */
 function gitApplyTouchesIndex(args: readonly string[]): boolean {
-  return args.some((arg) => arg === "--index" || arg === "--cached");
+  return args.some(
+    (arg) =>
+      arg === "--index" ||
+      arg === "--cached" ||
+      arg === "--3way" ||
+      arg === "-3" ||
+      arg === "--intent-to-add" ||
+      arg === "-N",
+  );
 }
 
 function gitStashIsReadOnly(words: readonly string[], gitIndex: number): boolean {

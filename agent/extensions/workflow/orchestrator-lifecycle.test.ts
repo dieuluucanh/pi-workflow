@@ -150,7 +150,12 @@ function lastTodos(b: Boot): Array<{
   const entry = [...b.pi.entries]
     .reverse()
     .find((item) => item.type === "workflow");
-  const todos = (entry?.data as { todos?: unknown } | undefined)?.todos;
+  const data = entry?.data as
+    | { todos?: unknown; todoScopes?: { delegated?: { items?: unknown } } }
+    | undefined;
+  // Delegation rows are the run's TODOs now; the legacy field is only a
+  // fallback for older snapshots.
+  const todos = data?.todoScopes?.delegated?.items ?? data?.todos;
   assert.ok(Array.isArray(todos), "a workflow entry must carry the todo list");
   return todos as never;
 }
@@ -334,25 +339,25 @@ test("a cancelled run row is terminal and completion is refused while the child 
       instructions: "Do row one.",
     });
 
+    // Run rows live in the delegation list: the parent TODO tool cannot see
+    // or complete them at all, so there is nothing to bypass.
     const refused = await callTool(b, "workflow_todo", {
       action: "done",
       step: 1,
     });
-    assert.match(refused.text, /still being executed/);
-    assert.match(refused.text, /orchestrator_abort/);
-    assert.equal(refused.details.error, "child-live");
+    assert.match(refused.text, /not found/i);
 
-    const cancelled = await callTool(b, "workflow_todo", {
-      action: "cancel",
-      step: 1,
-    });
-    assert.match(cancelled.text, /cancelled/);
-
-    const aborted = await callTool(b, "orchestrator_abort", {
+    // A live child blocks an authoritative disposition; stop it first.
+    await callTool(b, "orchestrator_abort", { reason: "row one was cancelled" });
+    const cancelled = await callTool(b, "orchestrator_skip", {
+      rowRef: "1",
+      expectedRunId: lastRun(b).runId,
+      expectedAttemptId: lastRun(b).rows[0]!.attempts.at(-1)!.attemptId,
+      expectedRevision: lastRun(b).rows[0]!.revision,
+      kind: "unresolved",
       reason: "row one was cancelled",
     });
-    assert.match(aborted.text, /Aborted the Build child for row 1/);
-    assert.equal(aborted.details.aborted, true);
+    assert.match(cancelled.text, /unresolved|NOT accepted/i);
 
     const next = await callTool(b, "orchestrator_dispatch", {
       instructions: "Do the next row.",
@@ -539,16 +544,13 @@ test("a run auto-completes when every row is accepted and no child is live", asy
       });
       b.fake.created[0]?.settle("row one reported");
       await settleTicks();
+      // The parent list never contains the delegation row, so generic
+      // completion cannot stand in for acceptance.
       const refusedDone = await callTool(b, "workflow_todo", {
         action: "done",
         step: 1,
       });
-      assert.match(
-        refusedDone.text,
-        /orchestrator_accept/,
-        "workflow_todo cannot complete a bound run row",
-      );
-      assert.doesNotMatch(refusedDone.text, /1\. Row one done/);
+      assert.match(refusedDone.text, /not found/i);
       await acceptReportedRow(b, "1");
       assert.equal(
         lastRun(b).phase,
@@ -618,8 +620,7 @@ test("auto-completion keeps the settled report on the completed run", async () =
       // can never complete the bounded row: acceptance releases the child and
       // commits the owned TODO completion.
       const blockedDone = await callTool(b, "workflow_todo", { action: "done", step: 1 });
-      assert.match(blockedDone.text, /orchestrator_accept/);
-      assert.doesNotMatch(blockedDone.text, /1\. Row one done/);
+      assert.match(blockedDone.text, /not found/i);
       await acceptReportedRow(b, "1");
       assert.equal(lastRun(b).phase, "idle", "row two is still pending");
       await callTool(b, "orchestrator_dispatch", {
@@ -817,7 +818,6 @@ test("a running child still receives prose as a steer", async () => {
     const child = b.fake.created[0];
     assert.ok(child);
     assert.equal(child.promptCalls, 1, "the kickoff was the only prompt");
-    const before = b.notifies.length;
 
     const routed = await b.pi.emit(
       "input",
@@ -831,48 +831,19 @@ test("a running child still receives prose as a steer", async () => {
       "the running child received the prose, not the parent",
     );
 
-    // Even with every row settled, a live child owns the turn: prose keeps
-    // steering and auto-completion must not seal the run underneath it.
-    await callTool(b, "workflow_todo", { action: "cancel", step: 1 });
-    await callTool(b, "workflow_todo", { action: "cancel", step: 2 });
-    assert.equal(
-      lastRun(b).phase,
-      "running",
-      "a live child keeps the run open even when no row is left to settle",
-    );
-    const whileLive = await b.pi.emit(
-      "input",
-      { text: "One more thing before you finish.", source: "interactive" },
-      b.ctx,
-    );
-    assert.deepEqual(whileLive, [{ action: "handled" }]);
-    assert.equal(
-      child.promptCalls,
-      3,
-      "auto-completion did not take the turn away from the child",
-    );
-    assert.equal(
-      b.notifies.length,
-      before,
-      "forwarding a steer is silent",
-    );
-
-    child.settle("row one is done");
-    await settleTicks();
-    assert.equal(
-      lastRun(b).phase,
-      "idle",
-      "a report-ready child is retained, so the settled run cannot seal yet",
-    );
-    // Releasing the retained child is what lets the fully settled run seal; the
-    // cancelled rows make that seal `cancelled`, never `completed`.
-    await callTool(b, "orchestrator_abort", { reason: "the rows were cancelled" });
-    await settleTicks();
-    assert.equal(
-      lastRun(b).phase,
-      "cancelled",
-      "once the child is gone the fully settled cancelled run seals as cancelled",
-    );
+    // A live child owns custody: an authoritative disposition is refused, so
+    // "every row settled while the child is live" cannot happen by design.
+    const liveRow = lastRun(b).rows.find((row) => row.ref === "1")!;
+    const refusedSkip = await callTool(b, "orchestrator_skip", {
+      rowRef: "1",
+      expectedRunId: lastRun(b).runId,
+      expectedAttemptId: liveRow.attempts.at(-1)?.attemptId ?? null,
+      expectedRevision: liveRow.revision,
+      kind: "unresolved",
+      reason: "cannot settle mid-flight",
+    });
+    assert.match(refusedSkip.text, /child is running|Stop or wait/i);
+    assert.equal(lastRun(b).phase, "running", "the live child still owns the run");
   });
 });
 
@@ -904,13 +875,18 @@ test("a completed run is replaced by orchestrator_start; an active run still ref
 
     // Cancelling every row seals the run as cancelled (a terminal phase), and
     // the remaining checks prove only a terminal run is replaced.
-    await callTool(b, "workflow_todo", { action: "cancel", step: 1 });
-    const cancelled = await callTool(b, "workflow_todo", {
-      action: "cancel",
-      step: 2,
-    });
-    assert.match(cancelled.text, /cancel/);
-    assert.equal(lastRun(b).phase, "cancelled");
+    for (const ref of ["1", "2"]) {
+      const current = lastRun(b).rows.find((row) => row.ref === ref)!;
+      await callTool(b, "orchestrator_skip", {
+        rowRef: ref,
+        expectedRunId: lastRun(b).runId,
+        expectedAttemptId: current.attempts.at(-1)?.attemptId ?? null,
+        expectedRevision: current.revision,
+        kind: "unresolved",
+        reason: "cancelled by the user",
+      });
+    }
+    assert.equal(lastRun(b).phase, "incomplete");
 
     const restarted = await callTool(b, "orchestrator_start", {
       title: "Replacement",
@@ -976,9 +952,18 @@ test("a completed run is replaced by orchestrator_start; an active run still ref
 test("the real /orchestrator start records a plan after completion without a bound-run refusal", async () => {
   await withBoot({ holdPrompt: true }, async (b) => {
     await startTwoRows(b);
-    await callTool(b, "workflow_todo", { action: "cancel", step: 1 });
-    await callTool(b, "workflow_todo", { action: "cancel", step: 2 });
-    assert.equal(lastRun(b).phase, "cancelled");
+    for (const ref of ["1", "2"]) {
+      const current = lastRun(b).rows.find((row) => row.ref === ref)!;
+      await callTool(b, "orchestrator_skip", {
+        rowRef: ref,
+        expectedRunId: lastRun(b).runId,
+        expectedAttemptId: current.attempts.at(-1)?.attemptId ?? null,
+        expectedRevision: current.revision,
+        kind: "unresolved",
+        reason: "cancelled by the user",
+      });
+    }
+    assert.equal(lastRun(b).phase, "incomplete");
     const runId = lastRun(b).runId;
 
     const planPath = path.join(b.cwd, "plan.md");
@@ -1025,7 +1010,7 @@ test("the real /orchestrator start records a plan after completion without a bou
       runId,
       "the terminal record stays visible until the model binds the replacement",
     );
-    assert.equal(lastRun(b).phase, "cancelled");
+    assert.equal(lastRun(b).phase, "incomplete");
   });
 });
 

@@ -3,6 +3,9 @@ import test from "node:test";
 
 import {
   EXCLUSIVE_CHILD_PHASES,
+  PARENT_CUSTODY_REFUSAL,
+  custodyScope,
+  createParentCustodyFence,
   PARENT_MUTATION_REFUSAL,
   parentMutationRefusal,
   shellCommandMayMutate,
@@ -117,4 +120,60 @@ test("exclusion: a report-ready (reported) warm child still owns the worktree", 
     parentMutationRefusal({ ...LIVE, childPhase: "reported", toolName: "read" }),
     { refuse: false },
   );
+});
+
+test("custody fence: overlapping reservations are refused and released exactly", () => {
+  const fence = createParentCustodyFence(() => 7);
+  const first = fence.reserve({ toolCallId: "a", toolName: "bash", scope: "C:/Repo" });
+  assert.equal(first.ok, true);
+  assert.equal(fence.held("c:/repo/"), true);
+  const second = fence.reserve({ toolCallId: "b", toolName: "edit", scope: "c:/repo" });
+  assert.equal(second.ok, false);
+  if (!second.ok) assert.equal(second.reason, PARENT_CUSTODY_REFUSAL);
+  // A different worktree is independent.
+  const other = fence.reserve({ toolCallId: "c", toolName: "edit", scope: "D:/Other" });
+  assert.equal(other.ok, true);
+  fence.release("a");
+  assert.equal(fence.held("C:/Repo"), false);
+  assert.equal(fence.held("D:/Other"), true);
+  fence.release("c");
+  assert.equal(fence.held(), false);
+  assert.deepEqual(fence.reservations(), []);
+});
+
+test("custody fence: an ambiguous target reserves the whole session", () => {
+  const fence = createParentCustodyFence();
+  const wildcard = fence.reserve({ toolCallId: "w", toolName: "bash" });
+  assert.equal(wildcard.ok, true);
+  assert.equal(fence.held("C:/anything"), true);
+  assert.equal(
+    fence.reserve({ toolCallId: "x", toolName: "edit", scope: "C:/repo" }).ok,
+    false,
+  );
+  fence.release("w");
+  assert.equal(fence.held("C:/anything"), false);
+});
+
+test("custody fence: invalidate drops reservations and refuses a stale generation", () => {
+  const fence = createParentCustodyFence();
+  const gen = fence.generation();
+  assert.equal(fence.reserve({ toolCallId: "a", toolName: "bash" }).ok, true);
+  fence.invalidate();
+  assert.equal(fence.generation(), gen + 1);
+  assert.deepEqual(fence.reservations(), []);
+  assert.equal(
+    fence.reserve({ toolCallId: "a", toolName: "bash", generation: gen }).ok,
+    false,
+    "a late reservation from the old generation is refused",
+  );
+  assert.equal(
+    fence.reserve({ toolCallId: "b", toolName: "bash", generation: gen + 1 }).ok,
+    true,
+  );
+});
+
+test("custodyScope normalizes separators, trailing slashes and case", () => {
+  assert.equal(custodyScope("C:\\Repo\\"), "c:/repo");
+  assert.equal(custodyScope(""), "*");
+  assert.equal(custodyScope(undefined), "*");
 });

@@ -135,6 +135,7 @@ export interface OrchestratorChildState {
       | "abort"
       | "stop"
       | "handoff"
+      | "parent_work"
       | "dispose";
     at: number;
   };
@@ -378,7 +379,7 @@ export interface OrchestratorChildController {
    * held. Fresh retry/accept call this before creating or closing anything.
    */
   releaseReported(
-    reason?: "accept" | "fresh_retry" | "stop" | "abort" | "handoff",
+    reason?: "accept" | "fresh_retry" | "stop" | "abort" | "handoff" | "parent_work",
   ): boolean;
   /**
    * Idempotent release-for-acceptance seam. Row 7 accepts only when no owned

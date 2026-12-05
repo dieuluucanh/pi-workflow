@@ -1,3 +1,24 @@
+## 0.21.0 — Orchestrator parent parity (2026-12-05)
+
+- The Orchestrator parent is an ordinary Builder with delegation tools: it may
+  do the work itself (including Git) or dispatch a scoped child, in either
+  order, with no mode switch or takeover ticket.
+- Parent `workflow_todo` rows and delegated run rows are separate lists
+  (`todoScopes` v1, delegated store). A sealed run never blocks parent work and
+  is never rewritten by it.
+- `orchestrator_release` frees a report-ready child without spending a round;
+  a process-local custody fence reserves parent mutations at tool-call
+  preparation and refuses child admission while one is in flight.
+- The typed Git tools (`orchestrator_git_handoff`, `orchestrator_git_recovery`)
+  are retired. Historical v7/v8 `requiredGit`/`gitHandoff` records remain
+  readable and an unaccepted legacy row is held as `legacy_git_obligation`.
+- Merge commands follow the shared commit policy; an explicitly directed,
+  fully resolved open-merge commit is allowed under `allow` in both parent
+  modes. `/commit` remains the single-use user exception and now binds the
+  confirmed message.
+- The child Git classifier denies by default for mixed read/write history
+  forms (`branch -D`, `tag -d`, `symbolic-ref -d`, `apply --3way`).
+
 ## 0.20.0 — terminal-run merge recovery (2026-12-05)
 
 - Run schema 8 round-trips `requiredGit`, the full `gitHandoff` state and

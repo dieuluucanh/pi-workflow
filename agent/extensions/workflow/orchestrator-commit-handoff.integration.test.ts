@@ -15,10 +15,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  childGitHistoryHit,
-  orchestratorParentMergeHit,
-} from "./permissions.ts";
+import { childGitHistoryHit } from "./permissions.ts";
 import { parentMutationRefusal } from "./parent-exclusion.ts";
 import { decideAcceptedRowCommit } from "./commit-policy.ts";
 import {
@@ -68,14 +65,6 @@ test("child git gate keeps provably read-only forms and worktree edits", () => {
   for (const command of allowed) {
     assert.equal(childGitHistoryHit(command), null, `${command} must stay allowed`);
   }
-});
-
-test("parent Orchestrator merge is refused; merge-base is not a merge", () => {
-  assert.equal(orchestratorParentMergeHit("git merge --no-ff --no-commit dev"), "merge");
-  assert.equal(orchestratorParentMergeHit("git -C repo merge --continue"), "merge");
-  assert.equal(orchestratorParentMergeHit("git merge --abort"), "merge");
-  assert.equal(orchestratorParentMergeHit("git merge-base HEAD dev"), null);
-  assert.equal(orchestratorParentMergeHit("git status"), null);
 });
 
 test("a report-ready child still blocks parent mutations", () => {
@@ -220,81 +209,6 @@ function git(cwd: string, args: string[]): string {
   const res = execFileSync("git", args, { cwd, encoding: "utf8" });
   return String(res ?? "").trim();
 }
-
-async function bootOrchestratorParent(
-  commitPolicy: "allow" | "ask" | "never",
-): Promise<{
-  pi: ReturnType<typeof makeFakePi>;
-  ctx: ReturnType<typeof makeFakeCtx>["ctx"];
-  cwd: string;
-  cleanup(): Promise<void>;
-}> {
-  const { root, cwd, agentDir } = tmpProject();
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  fs.writeFileSync(
-    path.join(agentDir, "settings.json"),
-    `${JSON.stringify({ workflow: { commitPolicy: { mode: commitPolicy } } }, null, 2)}\n`,
-    "utf8",
-  );
-  git(cwd, ["init", "-q"]);
-  git(cwd, ["config", "user.email", "test@example.com"]);
-  git(cwd, ["config", "user.name", "Test"]);
-  fs.writeFileSync(path.join(cwd, "seed.txt"), "seed\n");
-  git(cwd, ["add", "seed.txt"]);
-  git(cwd, ["commit", "-qm", "seed"]);
-  const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
-  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: gate") });
-  await workflowExtension(pi as never, {
-    loadSdk: async () => sdk as never,
-    isTerminalHost: () => true,
-  });
-  const made = makeFakeCtx({ cwd, hasUI: true, branch: [] });
-  await pi.emit("session_start", { reason: "startup" }, made.ctx);
-  await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
-  return {
-    pi,
-    ctx: made.ctx,
-    cwd,
-    async cleanup() {
-      try {
-        await pi.emit("session_shutdown", { reason: "quit" }, made.ctx);
-      } catch {
-        /* best effort */
-      }
-      fs.rmSync(root, { recursive: true, force: true });
-      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = previous;
-    },
-  };
-}
-
-test("parent shell merge is refused under allow/ask/never with no merge state", async () => {
-  for (const policy of ["never", "ask", "allow"] as const) {
-    const b = await bootOrchestratorParent(policy);
-    try {
-      const head = git(b.cwd, ["rev-parse", "HEAD"]);
-      const results = await b.pi.emit(
-        "tool_call",
-        { toolName: "bash", input: { command: "git merge --no-ff --no-commit HEAD" } },
-        b.ctx,
-      );
-      assert.equal(
-        results.some(
-          (entry: any) =>
-            entry?.block === true &&
-            String(entry.reason ?? "").includes("orchestrator_git_handoff"),
-        ),
-        true,
-        `policy ${policy}: the merge must be refused with handoff guidance`,
-      );
-      assert.equal(git(b.cwd, ["rev-parse", "HEAD"]), head);
-      assert.throws(() => git(b.cwd, ["rev-parse", "--verify", "MERGE_HEAD"]));
-    } finally {
-      await b.cleanup();
-    }
-  }
-});
 
 test("a carried policy-refusal cancellation is external, not fresh in-scope work", () => {
   const evidence = {

@@ -300,7 +300,9 @@ export function createBuildContinuationController(
     decide(scope: BuildScopeSnapshot, facts: BoundaryFacts): BoundaryDecision {
       const remaining = scope.remainingRows;
       if (!state.armed) return { action: "yield", reason: "not-armed" };
-      if (scope.mode !== "build") {
+      // The Orchestrator parent is a Builder too: its ordinary TODO list may
+      // drive the same continuation loop. Child turns never reach this scope.
+      if (scope.mode !== "build" && scope.mode !== "orchestrator") {
         state.lastStopReason = "mode-left-build";
         return { action: "stop", reason: "mode-left-build", remaining };
       }

@@ -789,3 +789,45 @@ test("accept: the parent decision provenance records the validated identity and 
     coverageComplete: true,
   });
 });
+
+test("accept: a retired typed Git row is held for review, never accepted", async () => {
+  const h = prepared();
+  const first = "a".repeat(40);
+  const source = "b".repeat(40);
+  const run1 = h.state.run as OrchestratorRun;
+  h.state.run = {
+    ...run1,
+    rows: run1.rows.map((row) =>
+      row.ref === "1"
+        ? {
+            ...row,
+            requiredGit: { branch: "main", firstParent: first, source },
+          }
+        : row,
+    ),
+  };
+  const outcome = await h.service.accept({ ...h.request, overrideReason: "please" });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, "legacy_git_obligation");
+  assert.equal(h.state.commits.length, 0, "nothing is committed or accepted");
+
+  // A corrupt/undecodable record is salvaged with a Git repair reason and held
+  // the same way.
+  const h2 = prepared();
+  const run2 = h2.state.run as OrchestratorRun;
+  h2.state.run = {
+    ...run2,
+    rows: run2.rows.map((row) =>
+      row.ref === "1"
+        ? {
+            ...row,
+            repairReason: "The required Git artifact could not be restored: requiredGit.branch is missing.",
+          }
+        : row,
+    ),
+  };
+  const corrupt = await h2.service.accept(h2.request);
+  assert.equal(corrupt.ok, false);
+  if (!corrupt.ok) assert.equal(corrupt.code, "legacy_git_obligation");
+});

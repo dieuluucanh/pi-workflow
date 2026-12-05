@@ -157,7 +157,7 @@ test("store: snapshot round-trips and a partial restore keeps present fields", (
 });
 
 test("store: ownership is explicit and enforced", () => {
-  assert.deepEqual([...TODO_LIST_OWNERS], ["ordinary", "worker"]);
+  assert.deepEqual([...TODO_LIST_OWNERS], ["ordinary", "delegated", "worker"]);
   const worker = createTodoStore("worker");
   assert.doesNotThrow(() => assertListOwner(worker, "worker"));
   assert.throws(() => assertListOwner(worker, "ordinary"), /owner mismatch/);

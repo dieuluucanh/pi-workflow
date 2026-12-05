@@ -104,7 +104,7 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "- Use orchestrator_status to inspect the run; /orchestrator inspect shows a row's instruction and last report.",
     "- orchestrator_continue re-prompts the retained report-ready child for a new round after its recorded report. orchestrator_retry always starts a fresh child; pass `instructions` to amend it. Neither accepts a row.",
     "- orchestrator_abort stops a live child. It never accepts a row and never rewrites an existing report.",
-    "- orchestrator_git_handoff is the ONLY parent Git route: `release` frees a report-ready child without spending a round; `prepare` starts an approved required merge only from idle, clean custody (release first, never inline); `finalize` stages the reviewed resolutions and completes the row only after host proof of the exact two-parent commit. Never run `git merge` yourself.",
+    "- You are also an ordinary Builder. Do work yourself with the normal tools when that is simpler, or delegate a scoped row. Before you edit or run Git while a report-ready child is retained, call orchestrator_release (it spends no round and keeps the report). Git follows the shared commit policy: never blocks model Git, ask asks, and the user's /commit is the explicit exception.",
     "",
     "Interaction:",
     "- User prompts while a child runs are forwarded to that child. Do not answer them yourself and do not ask the user to switch modes.",

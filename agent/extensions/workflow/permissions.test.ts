@@ -17,6 +17,7 @@ import {
   explainCommandRefusal,
   forbiddenSyntaxReason,
   gitCommitPolicyHit,
+  childGitHistoryHit,
   hasForbiddenSyntax,
   isCommandAllowedForRole,
   isWorkflowRole,
@@ -837,4 +838,37 @@ test("permissionsArgumentCompletions: offers only the explain subcommand", () =>
   assert.equal(permissionsArgumentCompletions("nope"), null);
   // An empty prefix offers the subcommand, like /write-policy does.
   assert.equal(permissionsArgumentCompletions("")?.[0].label, "explain");
+});
+
+test("child git history: deny-by-default for mixed read/write flags", () => {
+  const blocked = [
+    "git branch --format=%(refname) -D main",
+    "git tag -l -d v1",
+    "git tag --list --force v1",
+    "git symbolic-ref -d HEAD",
+    "git symbolic-ref HEAD refs/heads/other",
+    "git apply --3way patch.diff",
+    "git apply -3 patch.diff",
+    "git apply --cached patch.diff",
+    "git update-index --add src/a.ts",
+    "git merge --continue",
+  ];
+  for (const command of blocked) {
+    assert.ok(childGitHistoryHit(command), `${command} must be refused`);
+  }
+  const allowed = [
+    "git status",
+    "git log --oneline -3",
+    "git tag -l",
+    "git tag --list",
+    "git branch -a",
+    "git branch --show-current",
+    "git branch --contains HEAD",
+    "git symbolic-ref HEAD",
+    "git apply patch.diff",
+    "git stash list",
+  ];
+  for (const command of allowed) {
+    assert.equal(childGitHistoryHit(command), null, `${command} must stay allowed`);
+  }
 });

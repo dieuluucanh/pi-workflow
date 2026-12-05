@@ -80,3 +80,103 @@ export function parentMutationRefusal(
   if (tool === "bash" && shellCommandMayMutate(input.command)) return refuse();
   return { refuse: false };
 }
+
+// ── Parent custody fence ─────────────────────────────────────────────
+//
+// The point-in-time `parentMutationRefusal` check is not enough for SDK
+// parallel tool batches: every `tool_call` preparation runs before any
+// execution, so a `write` prepared while the child is idle can execute beside
+// a child admitted by a later `dispatch` in the same batch. The fence reserves
+// the parent's intent to mutate at preparation, and child admission re-checks
+// it synchronously. Reservations are process-local and never persisted.
+
+export interface CustodyReservation {
+  toolCallId: string;
+  toolName: string;
+  /** Canonical worktree, or `*` for a conservative session-wide reservation. */
+  scope: string;
+  generation: number;
+  at: number;
+}
+
+export interface CustodyFence {
+  /**
+   * Reserve a mutation before execution. Fails when an overlapping reservation
+   * exists (any `*` overlaps everything) or the generation is stale.
+   */
+  reserve(input: {
+    toolCallId: string;
+    toolName: string;
+    scope?: string;
+    generation?: number;
+  }): { ok: true; reservation: CustodyReservation } | { ok: false; reason: string };
+  /** Release exactly one reservation (idempotent). */
+  release(toolCallId: string): void;
+  /** True while any reservation overlaps this scope. */
+  held(scope?: string): boolean;
+  /** Invalidate outstanding reservations (branch/run/session change). */
+  invalidate(): void;
+  generation(): number;
+  reservations(): readonly CustodyReservation[];
+}
+
+export function custodyScope(root: string | undefined): string {
+  if (!root || !root.trim()) return "*";
+  return root.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+export const PARENT_CUSTODY_REFUSAL =
+  "Another parent tool is still executing against this worktree. Wait for it to finish, then retry; nothing was changed.";
+
+export function createParentCustodyFence(
+  now: () => number = Date.now,
+): CustodyFence {
+  let gen = 0;
+  const active = new Map<string, CustodyReservation>();
+
+  const overlaps = (left: string, right: string): boolean =>
+    left === "*" || right === "*" || left === right;
+
+  return {
+    reserve(input) {
+      if (input.generation !== undefined && input.generation !== gen) {
+        return { ok: false, reason: PARENT_CUSTODY_REFUSAL };
+      }
+      const scope = custodyScope(input.scope);
+      for (const entry of active.values()) {
+        if (overlaps(entry.scope, scope)) {
+          return { ok: false, reason: PARENT_CUSTODY_REFUSAL };
+        }
+      }
+      const reservation: CustodyReservation = {
+        toolCallId: input.toolCallId,
+        toolName: input.toolName,
+        scope,
+        generation: gen,
+        at: now(),
+      };
+      active.set(input.toolCallId, reservation);
+      return { ok: true, reservation };
+    },
+    release(toolCallId) {
+      active.delete(toolCallId);
+    },
+    held(scope) {
+      const target = custodyScope(scope);
+      for (const entry of active.values()) {
+        if (overlaps(entry.scope, target)) return true;
+      }
+      return false;
+    },
+    invalidate() {
+      gen += 1;
+      active.clear();
+    },
+    generation() {
+      return gen;
+    },
+    reservations() {
+      return [...active.values()];
+    },
+  };
+}

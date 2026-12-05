@@ -110,7 +110,6 @@ import {
   explainCommandRefusal,
   childGitHistoryHit,
   gitCommitPolicyHit,
-  orchestratorParentMergeHit,
   permissionsArgumentCompletions,
   resolveSessionRole,
   type WorkflowRole,
@@ -129,7 +128,10 @@ import {
   buildCommitPrompt,
   commitConfigPaths,
   commitPolicyArgumentCompletions,
+  commitMessageFromCommand,
+  commitMessageMatches,
   commitScopeMatches,
+  stableMessageHash,
   decideAcceptedRowCommit,
   decideCommitGate,
   describeCommitPolicyMode,
@@ -321,28 +323,17 @@ import {
   setRowDisposition,
   setRunPhase,
   workspaceForRow,
-  type OrchestratorAcceptanceReview,
-  type OrchestratorGitHandoff,
-  type OrchestratorReviewedSnapshot,
   type OrchestratorRun,
   type OrchestratorRunRow,
   type OrchestratorRunStep,
 } from "./orchestrator-run.ts";
+import { FILE_WRITE_TOOLS } from "./edit-policy.ts";
+import { runBoundedGitSync } from "./git-bounded.ts";
 import {
-  GIT_RECOVERY_ENTRY_TYPE,
-  GIT_RECOVERY_RECORD_VERSION,
-  gitRecoveryPreviewToken,
-  parseStageEntries,
-  recoveryObservationRefusal,
-  restoreGitRecoveryRecord,
-  sameRecoverySource,
-  tryAcquireCommitLease,
-  sameRecoveryTarget,
-  type GitRecoveryIdentity,
-  type GitRecoveryObservation,
-  type GitRecoveryRecord,
-} from "./orchestrator-git-recovery.ts";
-import { parentMutationRefusal } from "./parent-exclusion.ts";
+  createParentCustodyFence,
+  parentMutationRefusal,
+  shellCommandMayMutate,
+} from "./parent-exclusion.ts";
 import {
   ATTEMPT_CAP_CODE,
   admitWorkRound,
@@ -364,17 +355,11 @@ import {
   type OrchestratorStatusDetailResult,
   type OrchestratorStatusInput,
 } from "./orchestrator-status.ts";
-import {
-  boundRowCompletionRefusalText,
-  boundRowMayBeCompleted,
-  boundRunClearRefusal,
-  boundRunUpdateRefusal as boundRunUpdateRefusalFor,
-  rowTagCompletionAllowed,
-} from "./orchestrator-todo-guard.ts";
+import { rowTagCompletionAllowed } from "./orchestrator-todo-guard.ts";
 import {
   createParentToolRuntime,
-  type GitHandoffRequest,
-  type GitRecoveryRequest,
+  retiredRequiredGitRefusal,
+  type ReleaseRequest,
   type SkipRequest,
 } from "./orchestrator-tool-runtime.ts";
 import {
@@ -735,7 +720,6 @@ import {
 } from "./shell-guard-config.ts";
 import { describeShellLimits, type ShellLimits } from "./shell-guard.ts";
 import { readOrchestratorLimits, orchestratorInstructionWarning } from "./orchestrator-config.ts";
-import { redirectingGitEnvKey, runBoundedGitSync } from "./git-bounded.ts";
 
 // ── Plannotator Bridge ───────────────────────────────────────────────
 const PLANNOTATOR_REQUEST = "plannotator:request" as const;
@@ -1145,6 +1129,21 @@ export default function workflowExtension(
   // Session-scoped TODO storage. One instance per extension factory call, so
   // two sessions can never share items, refs or panel preferences (step 3).
   const todos = createTodoStore("ordinary");
+  // Delegation rows live in their own list: a run never overwrites the
+  // parent's ordinary TODO list, and vice versa.
+  const runTodos = createTodoStore("delegated");
+  // Process-local parent write reservations: see parent-exclusion.ts. A
+  // reservation is taken at tool-call preparation and released on execution
+  // end; child admission refuses while one overlaps.
+  const custodyFence = createParentCustodyFence();
+
+  /** Conservative custody scope: `*` when the run declares several roots. */
+  function parentCustodyScope(): string | undefined {
+    const run = orchestratorRun;
+    if (!run) return undefined;
+    if ((run.workspaces?.length ?? 0) > 1) return undefined;
+    return run.workspaces?.[0]?.root ?? run.rows[0]?.cwd ?? process.cwd();
+  }
   // Independent, factory-local presentation state for the mirrored child list.
   let childPanelPreference: TodoPanelPreference = "auto";
   let childPanelScope: string | null = null;
@@ -1155,9 +1154,8 @@ export default function workflowExtension(
    * TERMINAL run. It is never a run row, never acceptance and never replayed
    * into a new dispatch; it only authorizes one exact reviewed Git commit.
    */
-  let gitRecoveryRecord: GitRecoveryRecord | undefined;
-  /** Why a persisted recovery record could not be restored (status only). */
-  let gitRecoveryLoadError: string | undefined;
+  /** Why a restored TODO scope could not be bound (status only). */
+  let todoScopeRepairReason: string | undefined;
   /** Captured parent callable tool surface (production) or a test seam. */
   let parentToolSurface: ParentToolSurface | undefined = deps.parentToolSurface;
   /** Bounded parent continuity for the ONE current report decision. */
@@ -2265,7 +2263,15 @@ export default function workflowExtension(
 
   function activeTodoPanel(cwd: string) {
     const isChild = childPanelActive();
-    const items = isChild ? childPanelItems() : todos.items;
+    const delegationList =
+      !isChild &&
+      workflowMode === "orchestrator" &&
+      orchestratorRun !== undefined;
+    const items = isChild
+      ? childPanelItems()
+      : delegationList
+        ? runTodos.items
+        : todos.items;
     const mode: WorkflowMode = isChild ? "build" : workflowMode;
     const scopeKey = isChild
       ? childTodoPanelScope(orchestratorRun?.runId)
@@ -2436,7 +2442,7 @@ export default function workflowExtension(
   /** Rows the live TODO list reports complete, keyed by run ref. */
   function completedRunRefs(): Set<string> {
     const refs = new Set<string>();
-    for (const item of todos.snapshot().items) {
+    for (const item of runTodos.snapshot().items) {
       if (item.status === "completed" || item.completed === true) {
         refs.add(item.ref ?? String(item.step));
       }
@@ -2451,7 +2457,7 @@ export default function workflowExtension(
    */
   function settledRunRefs(): Set<string> {
     const refs = new Set<string>();
-    for (const item of todos.snapshot().items) {
+    for (const item of runTodos.snapshot().items) {
       const status = itemStatus(item);
       if (status === "completed" || status === "cancelled") {
         refs.add(item.ref ?? String(item.step));
@@ -2500,7 +2506,7 @@ export default function workflowExtension(
     // every row is settled but at least one was cancelled, the run ends as
     // `cancelled` rather than claiming a completed run.
     const statusOf = (ref: string): TodoStatus | undefined => {
-      const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+      const item = runTodos.items.find((candidate) => todoRef(candidate) === ref);
       return item ? itemStatus(item) : undefined;
     };
     const anyCancelled = run.rows.some(
@@ -8650,6 +8656,74 @@ export default function workflowExtension(
     }
   }
 
+  /**
+   * Restore the parent and delegated lists from one session entry.
+   *
+   * A v1 `todoScopes` payload is authoritative. A legacy snapshot (one `todos`
+   * list) belonged to the run when the same entry binds a run; otherwise it is
+   * the ordinary parent list. Ambiguous or malformed data is preserved for
+   * inspection and delegated mutations are refused rather than guessed.
+   */
+  function applyTodoScopes(data: any): void {
+    const scopes = data?.todoScopes;
+    if (
+      scopes &&
+      typeof scopes === "object" &&
+      scopes.version === 1 &&
+      scopes.parent &&
+      Array.isArray(scopes.parent.items)
+    ) {
+      todos.items = ensureTodoLabels(scopes.parent.items);
+      todos.restore({
+        ...(typeof scopes.parent.revision === "number"
+          ? { revision: scopes.parent.revision }
+          : {}),
+      });
+      const delegated = scopes.delegated;
+      if (delegated && Array.isArray(delegated.items)) {
+        if (
+          !orchestratorRun ||
+          (typeof delegated.runId === "string" && delegated.runId !== orchestratorRun.runId)
+        ) {
+          todoScopeRepairReason =
+            "The persisted delegation TODO list does not match the restored run; delegated rows were not loaded.";
+          runTodos.items = [];
+        } else {
+          runTodos.items = ensureTodoLabels(delegated.items);
+          runTodos.restore({
+            ...(typeof delegated.revision === "number"
+              ? { revision: delegated.revision }
+              : {}),
+          });
+          todoScopeRepairReason = undefined;
+        }
+      } else {
+        runTodos.items = [];
+      }
+      return;
+    }
+    if (Array.isArray(data?.todos)) {
+      // A legacy single list belonged to the run only when the same entry was
+      // in Orchestrator mode; a Build/Default snapshot keeps its parent list.
+      const boundToRun = orchestratorRun !== undefined && data?.mode === "orchestrator";
+      if (boundToRun) {
+        runTodos.items = ensureTodoLabels(data.todos);
+        runTodos.restore({
+          ...(typeof data.todoRevision === "number"
+            ? { revision: data.todoRevision }
+            : {}),
+        });
+      } else {
+        todos.items = ensureTodoLabels(data.todos);
+        todos.restore({
+          ...(typeof data.todoRevision === "number"
+            ? { revision: data.todoRevision }
+            : {}),
+        });
+      }
+    }
+  }
+
   function persistState() {
     syncLegacyFlags();
     pi.appendEntry("workflow", {
@@ -8698,6 +8772,19 @@ export default function workflowExtension(
       },
       // Durable list identity/removal authority. Older readers ignore these.
       todoRevision: todos.revision,
+      runTodoRevision: runTodos.revision,
+      // Authoritative split: the parent list never contains delegation rows.
+      todoScopes: {
+        version: 1 as const,
+        parent: { items: todos.items, revision: todos.revision },
+        delegated: orchestratorRun
+          ? {
+              runId: orchestratorRun.runId,
+              items: runTodos.items,
+              revision: runTodos.revision,
+            }
+          : null,
+      },
       // The run record is the durable orchestration state. Legacy fields
       // (todoFrozen/todoFrozenError/todoRecoveryReceipt/execution) are no longer
       // written; an old entry that still carries them is ignored on restore.
@@ -10618,7 +10705,9 @@ export default function workflowExtension(
 
   /** Only a genuine work start arms continuation — never mode entry/restore. */
   function armBuildContinuation(planPath: string | null): boolean {
-    if (workflowMode !== "build") return false;
+    // An explicit parent work turn in Orchestrator mode is ordinary Build
+    // work; a child turn is never armed.
+    if (workflowMode !== "build" && workflowMode !== "orchestrator") return false;
     if (inProcessChildContext) return false;
     const scope = buildScopeSnapshot();
     if (scope.owner !== "ordinary") return false;
@@ -11433,6 +11522,9 @@ export default function workflowExtension(
 
     // -a: stage all tracked changes (never touches untracked files)
     if (stageAll) {
+      if (custodyFence.held(parentCustodyScope())) {
+        return;
+      }
       const addRes = await piExecGit(["add", "-u"], cwd);
       if (addRes.exitCode !== 0) {
         ctx.ui.notify(
@@ -11462,7 +11554,11 @@ export default function workflowExtension(
     // when the user confirms in THIS flow's questionnaire (see the
     // questionnaire tool), so an unconfirmed commit stays blocked under any
     // policy. A flow TTL bounds an abandoned confirmation.
-    pendingCommitFlow = startCommitFlow(Date.now(), COMMIT_FLOW_TTL_MS);
+    pendingCommitFlow = startCommitFlow(
+      Date.now(),
+      COMMIT_FLOW_TTL_MS,
+      commitMessageFromCommand(`git commit ${args}`),
+    );
     commitAuthorization = null;
     try {
       if ((pi as any).sendUserMessage) {
@@ -11587,51 +11683,6 @@ export default function workflowExtension(
    * are the exclusive-path enforcement for the generic TODO surface; ordinary
    * (non-orchestrator or unbound) TODOs keep their existing behaviour.
    */
-  function boundRunRowForRef(ref: string): OrchestratorRunRow | undefined {
-    if (workflowMode !== "orchestrator" || !orchestratorRun) return undefined;
-    return orchestratorRun.rows.find((row) => row.ref === String(ref).trim());
-  }
-
-  /**
-   * Validate a wholesale `update` preview against the bound run BEFORE it is
-   * applied. It never mutates the store: a refused update leaves the list and
-   * its revision untouched.
-   */
-  function boundRunUpdateRefusal(nextItems: readonly TodoItem[]): string | undefined {
-    if (workflowMode !== "orchestrator" || !orchestratorRun) return undefined;
-    return boundRunUpdateRefusalFor({
-      runId: orchestratorRun.runId,
-      rows: orchestratorRun.rows,
-      currentItems: todos.items,
-      nextItems,
-    });
-  }
-
-  /** A refusal shared by done/toggle/update for a bound, unaccepted row. */
-  function boundRowCompletionRefusal(
-    action: string,
-    row: OrchestratorRunRow,
-  ): { content: Array<{ type: "text"; text: string }>; details: TodoDetails } {
-    return {
-      content: [
-        {
-          type: "text",
-          text: boundRowCompletionRefusalText({
-            action,
-            row,
-            runId: orchestratorRun?.runId ?? "?",
-          }),
-        },
-      ],
-      details: {
-        action,
-        todos: [...todos.items],
-        nextStep: todos.items.length + 1,
-        error: "orchestrator-accept-required",
-      } as TodoDetails,
-    };
-  }
-
   pi.registerTool({
     name: "workflow_todo",
     label: "Workflow Todo",
@@ -12071,23 +12122,6 @@ export default function workflowExtension(
               } as TodoDetails,
             };
           }
-          const preview = applyTodoUpdate(
-            todos.items.map((item) => ({ ...item })),
-            incoming,
-          );
-          const boundRefusal = boundRunUpdateRefusal(preview.items);
-          if (boundRefusal) {
-            return {
-              content: [{ type: "text", text: boundRefusal }],
-              details: {
-                action: "update",
-                todos: [...todos.items],
-                nextStep: todos.items.length + 1,
-                revision: todos.revision,
-                error: "orchestrator-accept-required",
-              } as TodoDetails,
-            };
-          }
           const res = todos.update(incoming, {
             ...(typeof params.expectedRevision === "number"
               ? { expectedRevision: params.expectedRevision }
@@ -12199,14 +12233,6 @@ export default function workflowExtension(
                   error: "child-live",
                 } as TodoDetails,
               };
-            }
-            const boundRow = boundRunRowForRef(todoRef(it));
-            if (
-              boundRow &&
-              itemStatus(it) !== "completed" &&
-              !boundRowMayBeCompleted(boundRow)
-            ) {
-              return boundRowCompletionRefusal("done", boundRow);
             }
           }
           const status: TodoStatus =
@@ -12342,10 +12368,6 @@ export default function workflowExtension(
             };
           }
           const it = resolved.item;
-          const boundToggle = boundRunRowForRef(todoRef(it));
-          if (boundToggle) {
-            return boundRowCompletionRefusal("toggle", boundToggle);
-          }
           const nextStatus = isDone(it) ? "pending" : "completed";
           setTodoStatus(it, nextStatus);
           try {
@@ -12372,22 +12394,6 @@ export default function workflowExtension(
           };
         }
         case "clear": {
-          if (workflowMode === "orchestrator" && orchestratorRun) {
-            return {
-              content: [
-                {
-                  type: "text",
-                  text: boundRunClearRefusal(orchestratorRun.runId),
-                },
-              ],
-              details: {
-                action: "clear",
-                todos: [...todos.items],
-                nextStep: todos.items.length + 1,
-                error: "orchestrator-accept-required",
-              } as TodoDetails,
-            };
-          }
           const c = todos.items.length;
           todos.items = [];
           todos.planPath = undefined;
@@ -15213,6 +15219,10 @@ export default function workflowExtension(
         };
       }
     }
+    const retiredGit = retiredRequiredGitRefusal(input.steps);
+    if (retiredGit) {
+      return { ok: false, code: "invalid", text: retiredGit };
+    }
     const steps = (input.steps ?? [])
       .map((step) =>
         typeof step === "string"
@@ -15301,7 +15311,7 @@ export default function workflowExtension(
         text: error instanceof Error ? error.message : String(error),
       };
     }
-    todos.replace(
+    runTodos.replace(
       steps.map((step, index) => ({
         step: index + 1,
         text: step.text,
@@ -15335,7 +15345,7 @@ export default function workflowExtension(
         orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
       now: Date.now(),
       todo: (ref) => {
-        const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+        const item = runTodos.items.find((candidate) => todoRef(candidate) === ref);
         if (!item) return undefined;
         const status = itemStatus(item);
         return {
@@ -15410,22 +15420,11 @@ export default function workflowExtension(
       return "No Orchestrator run is bound to this session. Call orchestrator_start with the plan's steps.";
     }
     const base = formatOrchestratorStatus(orchestratorStatusInput(run));
-    const recovery = gitRecoveryStatusLine();
-    return recovery ? `${base}\n${recovery}` : base;
-  }
-
-  /** Visible recovery hint/state; never a suggestion to rebind the old plan. */
-  function gitRecoveryStatusLine(): string | undefined {
-    if (gitRecoveryLoadError) return `Git recovery: ${gitRecoveryLoadError}`;
-    const run = orchestratorRun;
-    if (!run || !isTerminalRunPhase(run.phase)) return undefined;
-    const record = gitRecoveryRecord;
-    if (record) {
-      const head = record.proof?.head ?? record.receipt?.head;
-      return `Git recovery: phase ${record.phase} for run ${record.identity.runId} row ${record.identity.rowRef}` +
-        `${head ? ` (${head})` : ""}${record.repairReason ? ` — ${record.repairReason}` : ""}.`;
+    const lines = [base];
+    if (todoScopeRepairReason) {
+      lines.push(`Parent TODO scope: ${todoScopeRepairReason}`);
     }
-    return `Git recovery: this ${run.phase} run cannot hand off Git work. If an approved merge is still open, call orchestrator_git_recovery with action \"preview\" (read-only) and then adopt/finalize; the run, its rounds and its rows are not reopened.`;
+    return lines.join("\n");
   }
 
   /** Read-only paged evidence retrieval for one row/attempt. */
@@ -15446,6 +15445,17 @@ export default function workflowExtension(
       maxAttemptsPerRow:
         orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
     });
+  }
+
+  function custodyAdmissionRefusal():
+    | { ok: false; code: string; text: string }
+    | undefined {
+    if (!custodyFence.held(parentCustodyScope())) return undefined;
+    return {
+      ok: false,
+      code: "parent_busy",
+      text: "A parent tool is still executing against this worktree, so no Build child was admitted. No work round was charged; retry after it finishes.",
+    };
   }
 
   async function dispatchOrchestratorRow(input: {
@@ -15859,7 +15869,7 @@ export default function workflowExtension(
             return { ok: false as const, code: outcome.code, text: outcome.text };
           }
           orchestratorRun = outcome.run;
-          todos.setStatus(row.ref, "in_progress");
+          runTodos.setStatus(row.ref, "in_progress");
           persistState();
           updateStatus(owner);
           return { ok: true as const };
@@ -16335,6 +16345,8 @@ export default function workflowExtension(
           attempt: NonNullable<ReturnType<typeof latestAttempt>>;
         }
       | undefined;
+    const custodyRefusal = custodyAdmissionRefusal();
+    if (custodyRefusal) return custodyRefusal;
     const reentered = await controller.reenter(effectiveRepair, {
       attemptId,
       admit: () => {
@@ -16444,7 +16456,7 @@ export default function workflowExtension(
         admission = { run: outcome.run, attempt: outcome.attempt };
         orchestratorRun = outcome.run;
         orchestratorPendingBaseline = { attemptId, baseline: attemptBaseline };
-        todos.setStatus(ref, "in_progress");
+        runTodos.setStatus(ref, "in_progress");
         if (owner) {
           try {
             persistState();
@@ -16605,9 +16617,9 @@ export default function workflowExtension(
    * row revision (`OrchestratorRunRow.revision`).
    */
   function orchestratorTodoBinding(ref: string): AcceptanceTodoBinding {
-    const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+    const item = runTodos.items.find((candidate) => todoRef(candidate) === ref);
     return {
-      revision: todos.revision,
+      revision: runTodos.revision,
       rowRef: item ? todoRef(item) : undefined,
       completed: item ? itemStatus(item) === "completed" : false,
     };
@@ -16669,7 +16681,8 @@ export default function workflowExtension(
     run: () => orchestratorRun,
     commit: (accepted, acceptedRowRef) => {
       orchestratorRun = accepted;
-      const item = todos.items.find(
+      // The delegation TODO binding, never the parent's ordinary list.
+      const item = runTodos.items.find(
         (candidate) => todoRef(candidate) === acceptedRowRef,
       );
       // The binding was captured and re-checked before this commit; the item
@@ -16843,8 +16856,8 @@ export default function workflowExtension(
     orchestratorRun = updated;
     // Presentation only: the bound TODO row is cancelled, never completed, so
     // no completion-producing route can read this as accepted work.
-    const bound = todos.items.find((item) => todoRef(item) === row.ref);
-    if (bound) todos.setStatus(row.ref, "cancelled");
+    const bound = runTodos.items.find((item) => todoRef(item) === row.ref);
+    if (bound) runTodos.setStatus(row.ref, "cancelled");
     persistState();
     updateStatusIfBound();
     completeOrchestratorRunIfSettled();
@@ -16882,927 +16895,13 @@ export default function workflowExtension(
     };
   }
 
-  /** True when Git reports an in-progress merge. */
-  function mergeInProgressAt(repoRoot: string): boolean {
-    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
-    return mergeHead.ok && mergeHead.paths.length > 0;
-  }
-
-  /** Read the effective commit policy for a row root. */
-  function rowCommitPolicy(cwd: string): {
-    mode: "allow" | "ask" | "never";
-    hasUI: boolean;
-    trusted: boolean;
-  } {
-    const ctx = currentSessionCtx as any;
-    const trusted = ctx?.isProjectTrusted?.() === true;
-    const mode = readCommitPolicyConfig(cwd, getAgentDir(), { trusted }).config.mode;
-    const hasUI = ctx?.hasUI === true && typeof ctx?.ui?.select === "function";
-    return { mode, hasUI, trusted };
-  }
-
-  // ── Reviewed-merge engine (active handoff + terminal recovery) ──────
-
-  /** True when this process inherits a Git variable that retargets a read. */
-  function recoveryGitEnvRefusal(): string | undefined {
-    const key = redirectingGitEnvKey(process.env);
-    return key
-      ? `The environment sets ${key}, which would retarget the recovery Git read; nothing was read or written.`
-      : undefined;
-  }
-
-  function recoveryGit(
-    repoRoot: string,
-    args: string[],
-    env?: Record<string, string>,
-  ): { ok: boolean; stdout: string; stderr: string; truncated: boolean } {
-    const result = runBoundedGitSync(args, repoRoot, {
-      timeoutMs: 30_000,
-      env: { GIT_OPTIONAL_LOCKS: "0", ...(env ?? {}) },
-    });
-    return {
-      ok: result.ok,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      truncated: result.truncated,
-    };
-  }
-
-  function recoveryIdentityFor(
-    runId: string,
-    row: OrchestratorRunRow,
-    repoRoot: string,
-  ): GitRecoveryIdentity | undefined {
-    const required = row.requiredGit;
-    if (!required) return undefined;
-    const latest = latestAttempt(row);
-    return {
-      runId,
-      rowRef: row.ref,
-      attemptId: row.gitHandoff?.attemptId ?? latest?.attemptId ?? null,
-      revision: row.gitHandoff?.revision ?? row.revision,
-      repoRoot,
-      branch: required.branch,
-      firstParent: required.firstParent,
-      source: required.source,
-    };
-  }
-
-  function withGitHandoff(
-    run: OrchestratorRun,
-    rowRef: string,
-    gitHandoff: OrchestratorGitHandoff,
-  ): OrchestratorRun {
-    return {
-      ...run,
-      rows: run.rows.map((candidate) =>
-        candidate.ref === rowRef ? { ...candidate, gitHandoff } : candidate,
-      ),
-    };
-  }
-
   /**
-   * Read every fact the reviewed candidate depends on. Nothing is written to
-   * the live index: the exact candidate tree is built in a scratch index copied
-   * from the current one under a temporary directory.
+   * Parent-only custody release: free a report-ready child without charging a
+   * round, accepting, skipping or rewriting its report. Terminal runs are
+   * allowed here (release is custody, not Git work).
    */
-  function readMergeObservation(
-    repoRoot: string,
-    expected: { branch: string; firstParent: string; source: string },
-  ):
-    | { ok: true; observation: GitRecoveryObservation }
-    | { ok: false; code: string; text: string } {
-    const envRefusal = recoveryGitEnvRefusal();
-    if (envRefusal) return { ok: false, code: "environment", text: envRefusal };
-    const gitDirRead = recoveryGit(repoRoot, ["rev-parse", "--absolute-git-dir"]);
-    const topRead = recoveryGit(repoRoot, ["rev-parse", "--show-toplevel"]);
-    const branchRead = recoveryGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    const headRead = recoveryGit(repoRoot, ["rev-parse", "HEAD"]);
-    const mergeRead = recoveryGit(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
-    if (
-      !gitDirRead.ok ||
-      !topRead.ok ||
-      !branchRead.ok ||
-      !headRead.ok ||
-      !mergeRead.ok
-    ) {
-      return {
-        ok: false,
-        code: "git_unavailable",
-        text: `The repository state could not be read safely: ${(
-          gitDirRead.stderr ||
-          topRead.stderr ||
-          branchRead.stderr ||
-          headRead.stderr ||
-          mergeRead.stderr
-        )
-          .trim()
-          .slice(0, 300)}`,
-      };
-    }
-    // Refuse an identity mismatch BEFORE using the approved source as a diff
-    // revision: an unknown/foreign commit would otherwise fail as "unreadable".
-    const observedBranch = branchRead.stdout.trim();
-    const observedHead = headRead.stdout.trim();
-    const observedMergeHead = mergeRead.stdout.trim();
-    if (observedBranch !== expected.branch) {
-      return {
-        ok: false,
-        code: "wrong_branch",
-        text: `Expected branch ${expected.branch}, found ${observedBranch || "unknown"}.`,
-      };
-    }
-    if (observedHead !== expected.firstParent) {
-      return {
-        ok: false,
-        code: "wrong_parent",
-        text: `Expected branch HEAD ${expected.firstParent}, found ${observedHead || "unknown"}.`,
-      };
-    }
-    if (!observedMergeHead) {
-      return {
-        ok: false,
-        code: "no_merge",
-        text: "No merge is in progress (MERGE_HEAD is absent).",
-      };
-    }
-    if (observedMergeHead !== expected.source) {
-      return {
-        ok: false,
-        code: "wrong_source",
-        text: `The open merge brings in ${observedMergeHead}, not the approved source ${expected.source}.`,
-      };
-    }
-    const foreignMarkers = ["REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
-    const foreignOperation = foreignMarkers.some((marker) => {
-      const read = recoveryGit(repoRoot, ["rev-parse", "-q", "--verify", marker]);
-      return read.ok && read.stdout.trim().length > 0;
-    });
-    const statusRead = recoveryGit(repoRoot, ["ls-files", "-s"]);
-    const parsed = parseStageEntries(statusRead.stdout);
-    if (!statusRead.ok || statusRead.truncated) {
-      return {
-        ok: false,
-        code: "candidate_unreadable",
-        text: "The index could not be read completely; the candidate cannot be verified.",
-      };
-    }
-    const diffRead = recoveryGit(repoRoot, [
-      "diff",
-      "--name-only",
-      "-z",
-      expected.firstParent,
-      expected.source,
-    ]);
-    if (!diffRead.ok || diffRead.truncated) {
-      return {
-        ok: false,
-        code: "candidate_unreadable",
-        text: "The merge's changed paths could not be read completely; the candidate cannot be verified.",
-      };
-    }
-    const allowed = new Set(
-      diffRead.stdout.split("\0").map((entry) => entry.trim()).filter(Boolean),
-    );
-    const cachedRead = recoveryGit(repoRoot, ["diff", "--cached", "--name-only", "-z", "HEAD"]);
-    const unstagedRead = recoveryGit(repoRoot, ["diff", "--name-only", "-z"]);
-    const untrackedRead = recoveryGit(repoRoot, [
-      "ls-files",
-      "-o",
-      "--exclude-standard",
-      "-z",
-    ]);
-    const changed = [
-      ...cachedRead.stdout.split("\0"),
-      ...unstagedRead.stdout.split("\0"),
-      ...untrackedRead.stdout.split("\0"),
-    ]
-      .map((entry) => entry.trim())
-      .filter(Boolean);
-    const unrelated = [...new Set(changed)].filter((entry) => !allowed.has(entry));
-    if (unrelated.length > 0) {
-      return {
-        ok: false,
-        code: "unrelated_paths",
-        text: `${unrelated.length} unrelated path(s) are not part of this merge and cannot be reviewed or committed: ${unrelated
-          .sort()
-          .slice(0, 8)
-          .join(", ")}. Stage/commit them separately first.`,
-      };
-    }
-
-    // Build the exact candidate in a scratch index. Nothing live is mutated.
-    const gitDir = gitDirRead.stdout.trim();
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-git-recovery-"));
-    const tempIndex = path.join(tempDir, "index");
-    try {
-      const liveIndex = path.join(gitDir, "index");
-      if (fs.existsSync(liveIndex)) fs.copyFileSync(liveIndex, tempIndex);
-      const scratchEnv = { GIT_INDEX_FILE: tempIndex };
-      const addPaths = [...new Set([...parsed.unmerged, ...changed])];
-      if (addPaths.length > 0) {
-        const add = recoveryGit(repoRoot, ["add", "-A", "--", ...addPaths], scratchEnv);
-        if (!add.ok) {
-          return {
-            ok: false,
-            code: "candidate_unreadable",
-            text: `The candidate could not be built: ${add.stderr.trim().slice(0, 300)}`,
-          };
-        }
-      }
-      const treeRead = recoveryGit(repoRoot, ["write-tree"], scratchEnv);
-      const stagedRead = recoveryGit(repoRoot, ["ls-files", "-s"], scratchEnv);
-      if (!treeRead.ok || !stagedRead.ok) {
-        return {
-          ok: false,
-          code: "candidate_unreadable",
-          text: "The candidate tree could not be computed; nothing was written.",
-        };
-      }
-      const staged = parseStageEntries(stagedRead.stdout);
-      return {
-        ok: true,
-        observation: {
-          repoRoot: topRead.stdout.trim() || repoRoot,
-          gitDir,
-          branch: branchRead.stdout.trim(),
-          head: headRead.stdout.trim(),
-          mergeHead: mergeRead.stdout.trim(),
-          foreignOperation,
-          unmerged: parsed.unmerged,
-          tree: treeRead.stdout.trim(),
-          paths: staged.staged,
-          truncated:
-            statusRead.truncated ||
-            stagedRead.truncated ||
-            cachedRead.truncated ||
-            unstagedRead.truncated ||
-            untrackedRead.truncated,
-        },
-      };
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  }
-
-  /** Prove the exact two-parent commit the persisted write intent described. */
-  function readProvedMerge(
-    repoRoot: string,
-    intent: {
-      tree: string;
-      firstParent: string;
-      secondParent: string;
-      branch: string;
-    },
-  ):
-    | { ok: true; proof: NonNullable<OrchestratorGitHandoff["artifactProof"]> }
-    | { ok: false; code: string; text: string } {
-    const branch = runGitZ(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    const head = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
-    const first = runGitZ(repoRoot, ["rev-parse", "HEAD^1"]);
-    const second = runGitZ(repoRoot, ["rev-parse", "HEAD^2"]);
-    const tree = runGitZ(repoRoot, ["rev-parse", "HEAD^{tree}"]);
-    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
-    // `rev-parse -q --verify` exits non-zero when the ref is absent, which is
-    // exactly the cleared state a committed merge must show.
-    const okMergeCleared = !mergeHead.ok || mergeHead.paths.length === 0;
-    if (
-      !branch.ok ||
-      !head.ok ||
-      !first.ok ||
-      !second.ok ||
-      !tree.ok ||
-      !okMergeCleared ||
-      branch.paths[0] !== intent.branch ||
-      first.paths[0] !== intent.firstParent ||
-      second.paths[0] !== intent.secondParent ||
-      tree.paths[0] !== intent.tree
-    ) {
-      return {
-        ok: false,
-        code: "write_unproved",
-        text: `Live Git does not prove the authorized merge (branch ${branch.paths[0] ?? "?"}, HEAD ${head.paths[0] ?? "?"}, first ${first.paths[0] ?? "?"}, second ${second.paths[0] ?? "?"}, tree ${tree.paths[0] ?? "?"}, merge ${okMergeCleared ? "cleared" : "still open"}).`,
-      };
-    }
-    return {
-      ok: true,
-      proof: {
-        head: head.paths[0],
-        tree: tree.paths[0],
-        firstParent: first.paths[0],
-        secondParent: second.paths[0],
-        branch: branch.paths[0],
-        at: Date.now(),
-      },
-    };
-  }
-
-  /** Stage exactly the reviewed candidate and prove one identical merge commit. */
-  async function commitReviewedCandidate(input: {
-    repoRoot: string;
-    reviewed: { tree: string; paths: { path: string; mode: string; blob: string }[]; branch: string; head: string; mergeHead: string };
-  }): Promise<
-    | { ok: true; head: string; tree: string }
-    | { ok: false; code: string; text: string; requiresReview?: boolean }
-  > {
-    const { repoRoot, reviewed } = input;
-    const releaseLease = tryAcquireCommitLease(repoRoot);
-    if (!releaseLease) {
-      return {
-        ok: false,
-        code: "write_in_flight",
-        text: `Another merge commit is already in progress for ${repoRoot}; nothing was written. Wait for it, then re-run.`,
-      };
-    }
-    try {
-    const add = await piExecGit(["add", "-A", "--", ...reviewed.paths.map((entry) => entry.path)], repoRoot);
-    if (add.exitCode !== 0) {
-      return {
-        ok: false,
-        code: "git_add_failed",
-        text: `Staging the reviewed candidate failed: ${add.stderr.trim().slice(0, 300)}. The merge state was left intact.`,
-      };
-    }
-    const unmerged = runGitZ(repoRoot, ["ls-files", "-u"]);
-    if (!unmerged.ok || unmerged.paths.length > 0) {
-      return {
-        ok: false,
-        code: "unmerged_index",
-        text: `The index still has ${unmerged.paths.length} unmerged path(s); nothing was committed.`,
-      };
-    }
-    const stagedTree = runGitZ(repoRoot, ["write-tree"]);
-    if (!stagedTree.ok || stagedTree.paths[0] !== reviewed.tree) {
-      return {
-        ok: false,
-        code: "candidate_drift",
-        text: `The staged tree ${stagedTree.paths[0] ?? "?"} does not match the reviewed tree ${reviewed.tree}; nothing was committed. Re-review the candidate.`,
-        requiresReview: true,
-      };
-    }
-    const stagedCheck = runGitZ(repoRoot, ["diff", "--cached", "--check"]);
-    if (!stagedCheck.ok) {
-      return {
-        ok: false,
-        code: "staged_diff_invalid",
-        text: "The staged diff has whitespace/conflict-marker errors; nothing was committed.",
-      };
-    }
-    const commit = await piExecGit(["commit", "--no-edit"], repoRoot);
-    if (commit.exitCode !== 0) {
-      return {
-        ok: false,
-        code: "commit_failed",
-        text: `The merge commit failed: ${commit.stderr.trim().slice(0, 300)}. Inspect the index before retrying.`,
-      };
-    }
-    const proved = readProvedMerge(repoRoot, {
-      tree: reviewed.tree,
-      firstParent: reviewed.head,
-      secondParent: reviewed.mergeHead,
-      branch: reviewed.branch,
-    });
-    if (!proved.ok) {
-      return {
-        ok: false,
-        code: proved.code,
-        text: `${proved.text} The commit exists; inspect it manually.`,
-        requiresReview: true,
-      };
-    }
-    return { ok: true, head: proved.proof.head, tree: proved.proof.tree };
-    } finally {
-      releaseLease();
-    }
-  }
-
-  /** One host decision, showing the exact reviewed scope. `null` = refused. */
-  async function askRecoveryConsent(input: {
-    title: string;
-    branch: string;
-    firstParent: string;
-    secondParent: string;
-    tree: string;
-    paths: string[];
-  }): Promise<string | null> {
-    const ctx = currentSessionCtx as any;
-    if (!ctx || ctx.hasUI !== true || typeof ctx.ui?.select !== "function") {
-      return null;
-    }
-    const scope = [
-      input.title,
-      `Repository branch: ${input.branch}`,
-      `First parent: ${input.firstParent}`,
-      `Second parent: ${input.secondParent}`,
-      `Candidate tree: ${input.tree}`,
-      `Paths (${input.paths.length}):`,
-      ...input.paths.slice(0, 20),
-      ...(input.paths.length > 20 ? [`…and ${input.paths.length - 20} more`] : []),
-    ].join("\n");
-    try {
-      const choice = await ctx.ui.select(scope, ["Allow once", "Deny"]);
-      return choice === "Allow once" ? `ui:${Date.now()}` : null;
-    } catch {
-      return null;
-    }
-  }
-
-  /** Accept a required row only after the exact artifact is proved. */
-  async function finalizeProvedMerge(
-    input: GitHandoffRequest,
-    runId: string,
-    rowRef: string,
-    proof: NonNullable<OrchestratorGitHandoff["artifactProof"]>,
-    reviews: OrchestratorAcceptanceReview[] | undefined,
-  ) {
-    const run = orchestratorRun!;
-    const row = runRow(run, rowRef);
-    if (!row) return { ok: false as const, code: "unknown_row", text: `Unknown row ${rowRef}.` };
-    const accepted = await orchestratorAcceptance.accept({
-      rowRef,
-      expectedRunId: runId,
-      expectedAttemptId: row.gitHandoff?.attemptId ?? latestAttempt(row)?.attemptId ?? null,
-      expectedRevision: row.revision,
-      evidenceSummary:
-        input.evidenceSummary ??
-        `Finalized the exact required merge ${proof.head} (${proof.firstParent} + ${proof.secondParent}, tree ${proof.tree}).`,
-      ...(reviews && reviews.length > 0 ? { reviews } : {}),
-    });
-    if (!accepted.ok) {
-      return {
-        ok: false as const,
-        code: accepted.code,
-        text: `The merge commit is proved, but final acceptance refused: ${accepted.text} The row is NOT complete.`,
-      };
-    }
-    return {
-      ok: true as const,
-      text: `Finalized the required merge for row ${rowRef}: ${proof.head} (first ${proof.firstParent}, second ${proof.secondParent}, tree ${proof.tree}). ${accepted.text}`,
-      details: {
-        runId,
-        rowRef,
-        phase: "artifact_verified",
-        head: proof.head,
-        tree: proof.tree,
-        firstParent: proof.firstParent,
-        secondParent: proof.secondParent,
-      },
-    };
-  }
-
-  /**
-   * Prepare an approved required merge from a clean, idle custody state. It
-   * never releases a child inline and never runs from a retained report.
-   */
-  async function prepareRequiredMerge(
-    input: GitHandoffRequest,
-  ): Promise<
-    | { ok: true; text: string; details: Record<string, unknown> }
-    | { ok: false; code: string; text: string }
-  > {
-    const run = orchestratorRun;
-    const row = run ? runRow(run, input.rowRef) : undefined;
-    if (!run || !row) {
-      return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
-    }
-    if (!row.requiredGit) {
-      return {
-        ok: false,
-        code: "not_required",
-        text: `Row ${row.ref} has no required Git artifact; use orchestrator_accept for ordinary work.`,
-      };
-    }
-    if (row.gitHandoff) {
-      return {
-        ok: true,
-        text: `Row ${row.ref} already has a required-Git handoff in phase ${row.gitHandoff.phase}; no Git command was run.`,
-        details: { runId: run.runId, rowRef: row.ref, phase: row.gitHandoff.phase },
-      };
-    }
-    if (input.expectedAttemptId !== null) {
-      return {
-        ok: false,
-        code: "invalid",
-        text: "prepare requires `expectedAttemptId: null` because no attempt exists yet. Nothing was run.",
-      };
-    }
-    const phase = orchestratorChild?.state().phase;
-    const required = row.requiredGit;
-    if (!required) {
-      return {
-        ok: false,
-        code: "not_required",
-        text: `Row ${row.ref} has no required Git artifact; use orchestrator_accept for ordinary work.`,
-      };
-    }
-    if (phase === "reported") {
-      return {
-        ok: false,
-        code: "child_owned",
-        text: `A report-ready child owns row ${row.ref}. Release it with orchestrator_git_handoff action:"release" first; prepare never releases inline.`,
-      };
-    }
-    if (phase && phase !== "idle" && phase !== "disposed") {
-      return {
-        ok: false,
-        code: "child_busy",
-        text: `The child is ${phase}; prepare requires idle custody. Wait for its report or use orchestrator_abort.`,
-      };
-    }
-    const cwd = row.cwd ?? orchestratorRoot();
-    const { mode, hasUI } = rowCommitPolicy(cwd);
-    if (mode === "never") {
-      return {
-        ok: false,
-        code: "policy_never",
-        text: `Commit policy is never, so the required Git artifact for row ${row.ref} cannot be created. Stop for user instruction; no merge state was created.`,
-      };
-    }
-    if (mode === "ask" && !hasUI) {
-      return {
-        ok: false,
-        code: "no_ui",
-        text: `Commit policy is ask but no user UI is available, so the required merge cannot be authorized. Stop for user instruction; no merge state was created.`,
-      };
-    }
-    const repoRoot = detectRepoRoot(cwd) ?? cwd;
-    if (mergeInProgressAt(repoRoot)) {
-      return {
-        ok: false,
-        code: "merge_in_progress",
-        text: "A merge is already in progress; prepare will not start another one. Resolve or abort it manually.",
-      };
-    }
-    const status = runGitZ(repoRoot, ["status", "--porcelain"]);
-    if (!status.ok) {
-      return {
-        ok: false,
-        code: "git_unavailable",
-        text: "The row's Git status could not be read; nothing was prepared.",
-      };
-    }
-    if (status.paths.length > 0) {
-      return {
-        ok: false,
-        code: "dirty_worktree",
-        text: `prepare requires a clean index/worktree; ${status.paths.length} entr${status.paths.length === 1 ? "y is" : "ies are"} dirty. Nothing was run.`,
-      };
-    }
-    const branch = runGitZ(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    if (!branch.ok || branch.paths[0] !== row.requiredGit.branch) {
-      return {
-        ok: false,
-        code: "wrong_branch",
-        text: `Expected branch ${row.requiredGit.branch}, found ${branch.paths[0] ?? "unknown"}. Nothing was run.`,
-      };
-    }
-    const head = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
-    if (!head.ok || head.paths[0] !== row.requiredGit.firstParent) {
-      return {
-        ok: false,
-        code: "wrong_parent",
-        text: `Expected first parent ${row.requiredGit.firstParent}, found ${head.paths[0] ?? "unknown"}. Nothing was run.`,
-      };
-    }
-    // Persist the intent BEFORE the merge write so a reload or timeout is
-    // recoverable as observed state instead of "nothing ran".
-    orchestratorRun = {
-      ...run,
-      rows: run.rows.map((candidate) =>
-        candidate.ref === row.ref
-          ? {
-              ...candidate,
-              gitHandoff: {
-                phase: "prepare_intent",
-                preparedAt: Date.now(),
-              },
-            }
-          : candidate,
-      ),
-    };
-    persistState();
-    const merge = runBoundedGitSync(
-      ["merge", "--no-ff", "--no-commit", row.requiredGit.source],
-      repoRoot,
-      { timeoutMs: 60_000 },
-    );
-    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
-    const inProgress = mergeHead.ok && mergeHead.paths.length > 0;
-    if (!inProgress && !merge.ok) {
-      return {
-        ok: false,
-        code: "merge_failed",
-        text: `git merge failed without leaving a merge in progress: ${merge.stderr.trim().slice(0, 300)}`,
-      };
-    }
-    const postMergeBranch = runGitZ(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    const postMergeHead = runGitZ(repoRoot, ["rev-parse", "HEAD"]);
-    if (
-      !postMergeBranch.ok ||
-      postMergeBranch.paths[0] !== row.requiredGit.branch ||
-      !postMergeHead.ok ||
-      postMergeHead.paths[0] !== row.requiredGit.firstParent ||
-      !mergeHead.paths[0] ||
-      mergeHead.paths[0] !== row.requiredGit.source
-    ) {
-      return {
-        ok: false,
-        code: "prepare_unverified",
-        text: `The prepared merge could not be verified exactly (branch ${postMergeBranch.paths[0] ?? "?"}, HEAD ${postMergeHead.paths[0] ?? "?"}, MERGE_HEAD ${mergeHead.paths[0] ?? "?"}). The handoff is stopped for operator review; no commit was made.`,
-      };
-    }
-    orchestratorRun = {
-      ...run,
-      rows: run.rows.map((candidate) =>
-        candidate.ref === row.ref
-          ? {
-              ...candidate,
-              gitHandoff: {
-                phase: "prepared",
-                mergeHead: mergeHead.paths[0],
-                preparedAt: Date.now(),
-                prepareFingerprint: {
-                  branch: required.branch,
-                  head: required.firstParent,
-                  mergeHead: mergeHead.paths[0],
-                  at: Date.now(),
-                },
-              },
-            }
-          : candidate,
-      ),
-    };
-    persistState();
-    updateStatusIfBound();
-    return {
-      ok: true,
-      text: inProgress
-        ? `Prepared the merge for row ${row.ref}: ${row.requiredGit.source} into ${row.requiredGit.branch}. Conflicts (if any) are in the worktree; dispatch the child to resolve/verify, then verify the work and finalize.`
-        : `Prepared the merge for row ${row.ref}: ${row.requiredGit.source} into ${row.requiredGit.branch}. Dispatch the child to verify the merged result, then finalize.`,
-      details: {
-        runId: run.runId,
-        rowRef: row.ref,
-        phase: "prepared",
-        mergeInProgress: inProgress,
-      },
-    };
-  }
-
-  /**
-   * Finalize a verified required merge. Only this path may prove and complete
-   * the row; it re-validates policy, reviews and the exact parents.
-   */
-  async function finalizeRequiredMerge(
-    input: GitHandoffRequest,
-  ): Promise<
-    | { ok: true; text: string; details: Record<string, unknown> }
-    | { ok: false; code: string; text: string }
-  > {
-    const run = orchestratorRun;
-    const row = run ? runRow(run, input.rowRef) : undefined;
-    if (!run || !row || !row.requiredGit) {
-      return { ok: false, code: "not_required", text: `Row ${input.rowRef} has no required Git artifact.` };
-    }
-    const handoff = row.gitHandoff;
-    if (!handoff) {
-      return {
-        ok: false,
-        code: "not_verified",
-        text: `Row ${row.ref} has no Git handoff checkpoint; call orchestrator_accept after the child's report to verify the work first.`,
-      };
-    }
-    if (input.expectedAttemptId !== (handoff.attemptId ?? null)) {
-      return {
-        ok: false,
-        code: "stale_attempt",
-        text: `The verified attempt is ${handoff.attemptId ?? "null"}, not ${input.expectedAttemptId ?? "null"}. Nothing was finalized.`,
-      };
-    }
-    if (
-      input.expectedRevision !== undefined &&
-      input.expectedRevision !== (handoff.revision ?? row.revision)
-    ) {
-      return {
-        ok: false,
-        code: "stale_revision",
-        text: `The verified revision is ${handoff.revision ?? row.revision}, not ${input.expectedRevision}. Nothing was finalized.`,
-      };
-    }
-    const cwd = row.cwd ?? orchestratorRoot();
-    const { mode, hasUI } = rowCommitPolicy(cwd);
-    if (mode === "never") {
-      return {
-        ok: false,
-        code: "policy_never",
-        text: "Commit policy is never, so the verified merge cannot be committed. The prepared merge state was left intact; stop for user instruction.",
-      };
-    }
-    const phase = orchestratorChild?.state().phase;
-    if (phase === "starting" || phase === "running" || phase === "paused" || phase === "settling") {
-      return {
-        ok: false,
-        code: "child_busy",
-        text: `The child is ${phase}; finalize requires idle custody. Nothing was finalized.`,
-      };
-    }
-    if (phase === "reported") {
-      const released = orchestratorChild?.releaseReported("handoff") === true;
-      if (!released) {
-        return {
-          ok: false,
-          code: "release_failed",
-          text: "The report-ready child changed while being released; nothing was finalized.",
-        };
-      }
-    }
-    if (mode === "ask" && !hasUI && handoff.phase === "verified_pending_git") {
-      // A review needs the user to see the manifest; without UI there is
-      // nothing to authorize. Nothing has been written.
-      return {
-        ok: false,
-        code: "no_ui",
-        text: "Commit policy is ask but no user UI is available; the prepared merge was left intact. Stop for user instruction.",
-      };
-    }
-    const repoRoot = detectRepoRoot(cwd) ?? cwd;
-
-    // A crash after the write intent is reconciled from live Git, never
-    // replayed: only the exact authorized tree/parents/ref can yield a receipt.
-    if (handoff.phase === "write_intent" || handoff.phase === "artifact_verified") {
-      const intent = handoff.writeIntent;
-      if (!intent) {
-        return {
-          ok: false,
-          code: "repair_needed",
-          text: `Row ${row.ref} has an interrupted Git write with no recoverable intent. Inspect the repository and re-review; nothing was written.`,
-        };
-      }
-      const proved = readProvedMerge(repoRoot, intent);
-      if (!proved.ok) {
-        return {
-          ok: false,
-          code: proved.code,
-          text: `${proved.text} The merge state was left untouched; nothing was retried or staged.`,
-        };
-      }
-      orchestratorRun = withGitHandoff(orchestratorRun!, row.ref, {
-        ...handoff,
-        phase: "artifact_verified",
-        artifactProof: proved.proof,
-        repairReason: undefined,
-      });
-      persistState();
-      updateStatusIfBound();
-      if (handoff.phase === "artifact_verified") {
-        return {
-          ok: true,
-          text: `The required merge for row ${row.ref} was already committed and proved: ${proved.proof.head} (first ${proved.proof.firstParent}, second ${proved.proof.secondParent}). No second commit was created.`,
-          details: { runId: run.runId, rowRef: row.ref, phase: "artifact_verified", head: proved.proof.head },
-        };
-      }
-      return finalizeProvedMerge(input, run.runId, row.ref, proved.proof, handoff.reviews);
-    }
-
-    if (handoff.phase !== "verified_pending_git" && handoff.phase !== "pending_consent") {
-      return {
-        ok: false,
-        code: "not_verified",
-        text:
-          handoff.phase === "repair_needed"
-            ? `Row ${row.ref}'s handoff needs operator review: ${handoff.repairReason ?? "unreconciled state"}.`
-            : `Row ${row.ref} is in handoff phase ${handoff.phase}; call orchestrator_accept after the child's report to verify the work first.`,
-      };
-    }
-
-    const reviewed = readMergeObservation(repoRoot, row.requiredGit);
-    if (!reviewed.ok) {
-      return { ok: false, code: reviewed.code, text: reviewed.text };
-    }
-    const identity = recoveryIdentityFor(run.runId, row, repoRoot);
-    if (!identity) {
-      return {
-        ok: false,
-        code: "not_required",
-        text: `Row ${row.ref} has no recoverable Git identity; nothing was finalized.`,
-      };
-    }
-    const token = gitRecoveryPreviewToken(identity, reviewed.observation);
-    const snapshot: OrchestratorReviewedSnapshot = {
-      repoRoot,
-      branch: reviewed.observation.branch,
-      head: reviewed.observation.head,
-      mergeHead: reviewed.observation.mergeHead,
-      tree: reviewed.observation.tree,
-      paths: reviewed.observation.paths.map((entry) => ({ ...entry })),
-      at: Date.now(),
-    };
-
-    // The reviewed candidate is durable BEFORE consent is requested.
-    orchestratorRun = withGitHandoff(orchestratorRun!, row.ref, {
-      ...handoff,
-      phase: "pending_consent",
-      reviewedSnapshot: snapshot,
-      consentScope: undefined,
-      repairReason: undefined,
-    });
-    persistState();
-    updateStatusIfBound();
-
-    const decisionId =
-      mode === "ask"
-        ? await askRecoveryConsent({
-            title: `Commit the reviewed merge for row ${row.ref}?`,
-            branch: snapshot.branch,
-            firstParent: snapshot.head,
-            secondParent: snapshot.mergeHead,
-            tree: snapshot.tree,
-            paths: snapshot.paths.map((entry) => entry.path),
-          })
-        : "policy:allow";
-    if (decisionId === null) {
-      return {
-        ok: false,
-        code: "denied",
-        text: `The required merge for row ${row.ref} was not approved. Nothing was staged or committed; the reviewed candidate is preserved for a later decision.`,
-      };
-    }
-
-    // Recheck identity/state immediately after the UI await and before any
-    // live write. A drift invalidates the approval instead of reusing it.
-    const afterConsent = readMergeObservation(repoRoot, row.requiredGit);
-    if (
-      !afterConsent.ok ||
-      gitRecoveryPreviewToken(identity, afterConsent.observation) !== token
-    ) {
-      return {
-        ok: false,
-        code: "stale_after_consent",
-        text: `The repository changed after the review; the approval is stale and nothing was written. Re-run finalize to review the current candidate.`,
-      };
-    }
-
-    // Persist the write intent BEFORE the first live Git mutation.
-    orchestratorRun = withGitHandoff(orchestratorRun!, row.ref, {
-      ...handoff,
-      phase: "write_intent",
-      reviewedSnapshot: snapshot,
-      consentScope: {
-        decisionId,
-        policy: mode,
-        reviewedAt: snapshot.at,
-        at: Date.now(),
-      },
-      writeIntent: {
-        operation: "merge_commit",
-        tree: snapshot.tree,
-        firstParent: identity.firstParent,
-        secondParent: identity.source,
-        branch: identity.branch,
-        at: Date.now(),
-      },
-    });
-    persistState();
-
-    const commit = await commitReviewedCandidate({
-      repoRoot,
-      reviewed: snapshot,
-    });
-    if (!commit.ok) {
-      orchestratorRun = withGitHandoff(orchestratorRun!, row.ref, {
-        ...(orchestratorRun ? runRow(orchestratorRun, row.ref)?.gitHandoff ?? handoff : handoff),
-        phase: commit.requiresReview ? "repair_needed" : "write_intent",
-        repairReason: commit.text,
-      });
-      persistState();
-      updateStatusIfBound();
-      return { ok: false, code: commit.code, text: commit.text };
-    }
-    const proof: OrchestratorGitHandoff["artifactProof"] = {
-      head: commit.head,
-      tree: commit.tree,
-      firstParent: identity.firstParent,
-      secondParent: identity.source,
-      branch: identity.branch,
-      at: Date.now(),
-    };
-    orchestratorRun = withGitHandoff(orchestratorRun!, row.ref, {
-      ...(runRow(orchestratorRun!, row.ref)?.gitHandoff ?? handoff),
-      phase: "artifact_verified",
-      artifactProof: proof,
-      repairReason: undefined,
-    });
-    persistState();
-    updateStatusIfBound();
-    return finalizeProvedMerge(input, run.runId, row.ref, proof, handoff.reviews);
-  }
-
-  /**
-   * Parent-only custody / required-Git handoff. `release` frees the worktree
-   * from a report-ready child without accepting, skipping or charging a round.
-   * `prepare`/`finalize` own a required Git artifact.
-   */
-  async function gitHandoffOrchestratorRow(
-    input: GitHandoffRequest,
+  async function releaseOrchestratorRow(
+    input: ReleaseRequest,
   ): Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
@@ -17811,14 +16910,7 @@ export default function workflowExtension(
     if (!run) {
       return { ok: false, code: "unavailable", text: "No Orchestrator run is bound." };
     }
-    if (isTerminalRunPhase(run.phase)) {
-      return {
-        ok: false,
-        code: "terminal",
-        text: `Run ${run.runId} is ${run.phase}; a terminal run cannot hand off Git work.`,
-      };
-    }
-    if (input.expectedRunId && input.expectedRunId !== run.runId) {
+    if (input.expectedRunId !== run.runId) {
       return {
         ok: false,
         code: "stale_run",
@@ -17829,511 +16921,51 @@ export default function workflowExtension(
     if (!row) {
       return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
     }
-    if (
-      input.expectedRevision !== undefined &&
-      input.expectedRevision !== row.revision
-    ) {
+    if (input.expectedRevision !== row.revision) {
       return {
         ok: false,
         code: "stale_revision",
         text: `Row ${row.ref} is at revision ${row.revision}, not ${input.expectedRevision}. Re-read orchestrator_status; nothing changed.`,
       };
     }
-    if (input.action === "release") {
-      if (input.expectedAttemptId === undefined) {
-        return {
-          ok: false,
-          code: "invalid",
-          text: "A release needs `expectedAttemptId` from orchestrator_status.",
-        };
-      }
-      const latest = latestAttempt(row);
-      const expected = input.expectedAttemptId;
-      if (latest && expected !== latest.attemptId) {
-        return {
-          ok: false,
-          code: "stale_attempt",
-          text: `Row ${row.ref}'s latest attempt is ${latest.attemptId}, not ${expected ?? "null"}. Nothing changed.`,
-        };
-      }
-      if (!latest && expected !== null && !row.attemptsUnknown) {
-        return {
-          ok: false,
-          code: "missing_attempt",
-          text: `Row ${row.ref} has no recorded attempt; pass expectedAttemptId:null.`,
-        };
-      }
-      const phase = orchestratorChild?.state().phase;
-      if (phase === "reported") {
-        const released = orchestratorChild?.releaseReported("handoff") === true;
-        updateStatusIfBound();
-        return {
-          ok: true,
-          text: released
-            ? `Released the report-ready Build child for row ${row.ref}. Its report, TODOs, evidence and work-round budget are preserved; the child owns nothing now, so the parent may perform the required Git work. Nothing was accepted or skipped.`
-            : `The report-ready child for row ${row.ref} changed while it was being released; nothing was accepted. Re-read orchestrator_status.`,
-          details: {
-            runId: run.runId,
-            rowRef: row.ref,
-            revision: row.revision,
-            released,
-          },
-        };
-      }
-      if (phase === "idle" || phase === "disposed" || phase === undefined) {
-        return {
-          ok: true,
-          text: `No retained Build child for row ${row.ref}; it is already released and its recorded report is preserved. The parent may act on the worktree.`,
-          details: { runId: run.runId, rowRef: row.ref, released: false },
-        };
-      }
-      return {
-        ok: false,
-        code: "child_busy",
-        text: `The child is ${phase}; only a report-ready child can be released for handoff. Wait for its report, or use orchestrator_abort for a live child.`,
-      };
-    }
-    if (input.action === "prepare") return prepareRequiredMerge(input);
-    if (input.action === "finalize") return finalizeRequiredMerge(input);
-    return {
-      ok: false,
-      code: "invalid",
-      text: `Unknown action ${String(input.action)}.`,
-    };
-  }
-
-  /** Persist a recovery record as its own append-only session entry. */
-  function persistGitRecoveryRecord(record: GitRecoveryRecord): void {
-    gitRecoveryRecord = record;
-    try {
-      pi.appendEntry(GIT_RECOVERY_ENTRY_TYPE, record);
-    } catch {
-      // Presentation persistence must not turn a proved Git artifact into a
-      // failure; the in-memory record still fences the next call.
-    }
-  }
-
-  /**
-   * Explicit parent-only recovery of a merge left open by a TERMINAL run.
-   * Read-only preview, user-adopted review, then one proved commit. It never
-   * reopens the run, accepts a row, charges a round or dispatches later work.
-   */
-  async function gitRecoveryOrchestratorRow(
-    input: GitRecoveryRequest,
-  ): Promise<
-    | { ok: true; text: string; details: Record<string, unknown> }
-    | { ok: false; code: string; text: string }
-  > {
-    const run = orchestratorRun;
-    if (!run) {
-      return { ok: false, code: "unavailable", text: "No Orchestrator run is bound in this session; nothing was read or written." };
-    }
-    if (input.runId !== run.runId) {
-      return {
-        ok: false,
-        code: "stale_run",
-        text: `Expected run ${input.runId}, but the bound run is ${run.runId}. Nothing was read or written.`,
-      };
-    }
-    const row = runRow(run, input.rowRef);
-    if (!row) {
-      return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
-    }
     const latest = latestAttempt(row);
-    const sealedAttempt = latest?.attemptId ?? null;
-    if (input.attemptId !== sealedAttempt) {
+    if (latest && input.expectedAttemptId !== latest.attemptId) {
       return {
         ok: false,
         code: "stale_attempt",
-        text: `Row ${row.ref}'s sealed attempt is ${sealedAttempt ?? "null"}, not ${input.attemptId ?? "null"}. Nothing was read or written.`,
+        text: `Row ${row.ref}'s latest attempt is ${latest.attemptId}, not ${input.expectedAttemptId ?? "null"}. Nothing changed.`,
       };
     }
-    if (input.revision !== row.revision) {
+    if (!latest && input.expectedAttemptId !== null && !row.attemptsUnknown) {
       return {
         ok: false,
-        code: "stale_revision",
-        text: `Row ${row.ref} is at revision ${row.revision}, not ${input.revision}. Re-read orchestrator_status; nothing was read or written.`,
+        code: "missing_attempt",
+        text: `Row ${row.ref} has no recorded attempt; pass expectedAttemptId:null.`,
       };
     }
-    if (row.acceptance.status === "accepted") {
+    const phase = orchestratorChild?.state().phase;
+    if (phase === "starting" || phase === "running" || phase === "paused" || phase === "settling") {
       return {
         ok: false,
-        code: "already_accepted",
-        text: `Row ${row.ref} is already accepted; recovery does not reopen accepted work.`,
+        code: "child_busy",
+        text: `The child is ${phase}; only a report-ready child can be released. Wait for its report, or use orchestrator_abort for a live child. Nothing was released.`,
       };
     }
-    if (row.repairReason) {
-      return {
-        ok: false,
-        code: "repair_needed",
-        text: `Row ${row.ref} needs operator review first: ${row.repairReason}`,
-      };
-    }
-    if (!isTerminalRunPhase(run.phase)) {
-      return {
-        ok: false,
-        code: "run_active",
-        text: `Run ${run.runId} is ${run.phase}; terminal-run recovery is only for a sealed run. Use orchestrator_git_handoff for an active required merge.`,
-      };
-    }
-
-    const required = row.requiredGit;
-    const branch = input.branch ?? required?.branch;
-    const firstParent = input.firstParent ?? required?.firstParent;
-    const source = input.source ?? required?.source;
-    if (!branch || !firstParent || !source) {
-      return {
-        ok: false,
-        code: "missing_identity",
-        text: "Recovery needs the exact branch, firstParent and source (this row carries no typed requiredGit). Nothing was read or written.",
-      };
-    }
-    const fullSha = /^[0-9a-f]{40}$/;
-    if (!fullSha.test(firstParent) || !fullSha.test(source)) {
-      return {
-        ok: false,
-        code: "invalid_identity",
-        text: "firstParent and source must be full 40-character commit ids; abbreviated or option-looking values are refused.",
-      };
-    }
-    if (
-      required &&
-      (required.branch !== branch ||
-        required.firstParent !== firstParent ||
-        required.source !== source)
-    ) {
-      return {
-        ok: false,
-        code: "identity_mismatch",
-        text: `The supplied identity (${branch}, ${firstParent}, ${source}) does not match the row's requiredGit (${required.branch}, ${required.firstParent}, ${required.source}). Nothing was read or written.`,
-      };
-    }
-    const cwd = row.cwd ?? orchestratorRoot();
-    const repoRoot = detectRepoRoot(cwd) ?? cwd;
-    const identity: GitRecoveryIdentity = {
-      runId: run.runId,
-      rowRef: row.ref,
-      attemptId: sealedAttempt,
-      revision: row.revision,
-      repoRoot,
-      branch,
-      firstParent,
-      source,
-    };
-
-    const observe = ():
-      | { ok: true; observation: GitRecoveryObservation; token: string }
-      | { ok: false; code: string; text: string } => {
-      const read = readMergeObservation(repoRoot, identity);
-      if (!read.ok) return read;
-      const refusal = recoveryObservationRefusal(identity, read.observation);
-      if (refusal) return { ok: false, code: "unverifiable", text: refusal };
+    if (phase === "reported") {
+      const released = orchestratorChild?.releaseReported("parent_work") === true;
+      updateStatusIfBound();
       return {
         ok: true,
-        observation: read.observation,
-        token: gitRecoveryPreviewToken(identity, read.observation),
-      };
-    };
-
-    if (input.action === "preview") {
-      const observed = observe();
-      if (!observed.ok) {
-        return { ok: false, code: observed.code, text: `${observed.text} Nothing was written.` };
-      }
-      const paths = observed.observation.paths.map((entry) => entry.path);
-      return {
-        ok: true,
-        text: [
-          `Read-only preview for run ${run.runId} row ${row.ref} (${run.phase}, revision ${row.revision}, attempt ${sealedAttempt ?? "null"}).`,
-          `Repository: ${observed.observation.repoRoot}`,
-          `Branch: ${observed.observation.branch}`,
-          `First parent: ${firstParent}`,
-          `Second parent (MERGE_HEAD): ${observed.observation.mergeHead}`,
-          `Candidate tree: ${observed.observation.tree}`,
-          `Paths (${paths.length}):`,
-          ...paths.slice(0, 40),
-          ...(paths.length > 40 ? [`…and ${paths.length - 40} more`] : []),
-          "Nothing was staged, committed or recorded. To adopt this exact candidate, call adopt with the previewToken.",
-        ].join("\n"),
-        details: {
-          previewToken: observed.token,
-          runId: run.runId,
-          rowRef: row.ref,
-          branch: identity.branch,
-          firstParent: identity.firstParent,
-          secondParent: identity.source,
-          tree: observed.observation.tree,
-          paths,
-        },
+        text: released
+          ? `Released the report-ready Build child for row ${row.ref}. Its report, TODOs, evidence and work-round budget are preserved; the parent owns the worktree now. Nothing was accepted or skipped.`
+          : `The report-ready child for row ${row.ref} changed while it was being released; nothing was accepted. Re-read orchestrator_status.`,
+        details: { runId: run.runId, rowRef: row.ref, revision: row.revision, released },
       };
     }
-
-    if (input.action === "adopt") {
-      if (!input.previewToken) {
-        return { ok: false, code: "invalid", text: "adopt requires the `previewToken` returned by preview." };
-      }
-      const observed = observe();
-      if (!observed.ok) {
-        return { ok: false, code: observed.code, text: `${observed.text} Nothing was adopted.` };
-      }
-      if (observed.token !== input.previewToken) {
-        return {
-          ok: false,
-          code: "stale_preview",
-          text: "The repository changed since the preview; the token no longer matches. Re-run preview. Nothing was adopted.",
-        };
-      }
-      const decisionId = await askRecoveryConsent({
-        title: `Adopt recovery of the open merge for row ${row.ref}?`,
-        branch: identity.branch,
-        firstParent: identity.firstParent,
-        secondParent: identity.source,
-        tree: observed.observation.tree,
-        paths: observed.observation.paths.map((entry) => entry.path),
-      });
-      if (decisionId === null) {
-        return { ok: false, code: "denied", text: "Recovery was not adopted; the open merge was left untouched." };
-      }
-      const now = Date.now();
-      const record: GitRecoveryRecord = {
-        version: GIT_RECOVERY_RECORD_VERSION,
-        phase: "reviewed",
-        identity,
-        createdAt: gitRecoveryRecord?.createdAt ?? now,
-        updatedAt: now,
-        previewToken: observed.token,
-        reviewed: {
-          mergeHead: observed.observation.mergeHead,
-          tree: observed.observation.tree,
-          paths: observed.observation.paths,
-          at: now,
-        },
-      };
-      persistGitRecoveryRecord(record);
-      return {
-        ok: true,
-        text: `Adopted recovery for run ${run.runId} row ${row.ref}: branch ${identity.branch}, parents ${identity.firstParent} + ${identity.source}, tree ${record.reviewed?.tree}. No row was accepted, no round was charged and no later row was dispatched. Call finalize to commit this exact candidate.`,
-        details: {
-          runId: run.runId,
-          rowRef: row.ref,
-          phase: record.phase,
-          tree: record.reviewed?.tree,
-        },
-      };
-    }
-
-    // ── finalize ────────────────────────────────────────────────────
-    const record = gitRecoveryRecord;
-    if (!record) {
-      return {
-        ok: false,
-        code: "not_adopted",
-        text: "No recovery is adopted for this session. Run preview, then adopt with its token; nothing was written.",
-      };
-    }
-    if (!sameRecoverySource(record.identity, identity) || !sameRecoveryTarget(record.identity, identity)) {
-      return {
-        ok: false,
-        code: "stale_identity",
-        text: "The adopted recovery is bound to a different run/row/attempt/revision or repository/branch/parents. Nothing was written.",
-      };
-    }
-    if (record.phase === "artifact_verified" && record.proof) {
-      return {
-        ok: true,
-        text: `Recovery already produced the proved merge ${record.proof.head} (first ${record.proof.firstParent}, second ${record.proof.secondParent}, tree ${record.proof.tree}). No second commit was created.`,
-        details: { runId: run.runId, rowRef: row.ref, phase: record.phase, head: record.proof.head },
-      };
-    }
-    if (record.phase === "write_intent") {
-      if (!record.writeIntent) {
-        return { ok: false, code: "repair_needed", text: "The recovery write intent is missing; inspect the repository. Nothing was written." };
-      }
-      const proved = readProvedMerge(repoRoot, record.writeIntent);
-      if (!proved.ok) {
-        return { ok: false, code: proved.code, text: `${proved.text} Nothing was retried.` };
-      }
-      const now = Date.now();
-      const done: GitRecoveryRecord = {
-        ...record,
-        phase: "artifact_verified",
-        updatedAt: now,
-        proof: proved.proof,
-        receipt: { head: proved.proof.head, tree: proved.proof.tree, at: now },
-        repairReason: undefined,
-      };
-      persistGitRecoveryRecord(done);
-      return {
-        ok: true,
-        text: `Recovered the proved merge ${proved.proof.head} (tree ${proved.proof.tree}); no second commit was created. The run and its rows are unchanged.`,
-        details: { runId: run.runId, rowRef: row.ref, phase: done.phase, head: proved.proof.head },
-      };
-    }
-    if (record.phase === "repair_needed") {
-      return {
-        ok: false,
-        code: "repair_needed",
-        text: `Recovery needs operator review: ${record.repairReason ?? "unreconciled state"}. Nothing was written.`,
-      };
-    }
-    if (record.phase === "stopped") {
-      return {
-        ok: false,
-        code: "stopped",
-        text: `Recovery is stopped: ${record.repairReason ?? "a previous decision refused the write"}. Re-run preview and adopt to review the current candidate.`,
-      };
-    }
-
-    const observed = observe();
-    if (!observed.ok) {
-      return { ok: false, code: observed.code, text: `${observed.text} Nothing was written.` };
-    }
-    if (observed.token !== record.previewToken) {
-      const drifted: GitRecoveryRecord = {
-        ...record,
-        phase: "repair_needed",
-        updatedAt: Date.now(),
-        repairReason: "The repository changed after adoption; the reviewed candidate is stale.",
-      };
-      persistGitRecoveryRecord(drifted);
-      return {
-        ok: false,
-        code: "stale_after_adopt",
-        text: "The repository changed after adoption; the reviewed candidate is stale. Re-run preview and adopt. Nothing was written.",
-      };
-    }
-    const { mode, hasUI } = rowCommitPolicy(cwd);
-    if (mode === "never") {
-      return {
-        ok: false,
-        code: "policy_never",
-        text: "Commit policy is never, so recovery cannot commit the merge. It was left open; stop for user instruction.",
-      };
-    }
-    if (mode === "ask" && !hasUI) {
-      return {
-        ok: false,
-        code: "no_ui",
-        text: "Commit policy is ask but no user UI is available; the merge was left open. Stop for user instruction.",
-      };
-    }
-    const reviewed = record.reviewed!;
-    const pending: GitRecoveryRecord = { ...record, phase: "pending_consent", updatedAt: Date.now() };
-    persistGitRecoveryRecord(pending);
-    const decisionId =
-      mode === "ask"
-        ? await askRecoveryConsent({
-            title: `Commit the reviewed merge for run ${run.runId} row ${row.ref}?`,
-            branch: identity.branch,
-            firstParent: identity.firstParent,
-            secondParent: identity.source,
-            tree: reviewed.tree,
-            paths: reviewed.paths.map((entry) => entry.path),
-          })
-        : "policy:allow";
-    if (decisionId === null) {
-      const stopped: GitRecoveryRecord = {
-        ...pending,
-        phase: "stopped",
-        updatedAt: Date.now(),
-        repairReason: "The host user did not approve the reviewed commit.",
-      };
-      persistGitRecoveryRecord(stopped);
-      return {
-        ok: false,
-        code: "denied",
-        text: "The reviewed commit was not approved. Nothing was staged or committed; the open merge is untouched.",
-      };
-    }
-    const recheck = observe();
-    if (!recheck.ok || recheck.token !== record.previewToken) {
-      const stale: GitRecoveryRecord = {
-        ...pending,
-        phase: "repair_needed",
-        updatedAt: Date.now(),
-        repairReason: "The repository changed after consent; the approval is stale.",
-      };
-      persistGitRecoveryRecord(stale);
-      return {
-        ok: false,
-        code: "stale_after_consent",
-        text: "The repository changed after consent; the approval is stale and nothing was written. Re-run preview and adopt.",
-      };
-    }
-    const intent: GitRecoveryRecord = {
-      ...pending,
-      phase: "write_intent",
-      updatedAt: Date.now(),
-      consent: {
-        decisionId,
-        policy: mode,
-        reviewedAt: reviewed.at,
-        at: Date.now(),
-      },
-      writeIntent: {
-        tree: reviewed.tree,
-        firstParent: identity.firstParent,
-        secondParent: identity.source,
-        branch: identity.branch,
-        at: Date.now(),
-      },
-    };
-    persistGitRecoveryRecord(intent);
-    const commit = await commitReviewedCandidate({
-      repoRoot,
-      reviewed: {
-        tree: reviewed.tree,
-        paths: reviewed.paths,
-        branch: identity.branch,
-        head: identity.firstParent,
-        mergeHead: identity.source,
-      },
-    });
-    if (!commit.ok) {
-      const failed: GitRecoveryRecord = {
-        ...intent,
-        phase: commit.requiresReview ? "repair_needed" : "write_intent",
-        updatedAt: Date.now(),
-        repairReason: commit.text,
-      };
-      persistGitRecoveryRecord(failed);
-      return { ok: false, code: commit.code, text: commit.text };
-    }
-    const now = Date.now();
-    const proof = {
-      head: commit.head,
-      tree: commit.tree,
-      firstParent: identity.firstParent,
-      secondParent: identity.source,
-      branch: identity.branch,
-      at: now,
-    };
-    const done: GitRecoveryRecord = {
-      ...intent,
-      phase: "artifact_verified",
-      updatedAt: now,
-      proof,
-      receipt: { head: commit.head, tree: commit.tree, at: now },
-      repairReason: undefined,
-    };
-    persistGitRecoveryRecord(done);
-    updateStatusIfBound();
     return {
       ok: true,
-      text: [
-        `Recovered the merge for run ${run.runId} row ${row.ref}: ${proof.head} (first ${proof.firstParent}, second ${proof.secondParent}, tree ${proof.tree}).`,
-        "This is a Git artifact receipt only: the sealed run, its 5/5 budget, its undeclared/unresolved rows and its TODOs are unchanged.",
-        "No row was accepted and no later row was dispatched.",
-      ].join(" "),
-      details: {
-        runId: run.runId,
-        rowRef: row.ref,
-        phase: done.phase,
-        head: proof.head,
-        tree: proof.tree,
-        firstParent: proof.firstParent,
-        secondParent: proof.secondParent,
-      },
+      text: `No retained Build child for row ${row.ref}; it is already released and its recorded report is preserved. The parent may act on the worktree.`,
+      details: { runId: run.runId, rowRef: row.ref, released: false },
     };
   }
 
@@ -18345,22 +16977,9 @@ export default function workflowExtension(
     continueWork: async (input) => continueOrchestratorRow(input),
     abort: async (input) => abortOrchestratorRow(input.reason),
     accept: async (input) => {
-      const run = orchestratorRun;
-      const row = run ? runRow(run, input.rowRef) : undefined;
-      // A required-Git row records verified work first; only finalize (after
-      // host proof of the exact commit) may mint the final receipt.
-      const verificationOnly = Boolean(
-        row?.requiredGit && row.gitHandoff?.phase !== "artifact_verified",
-      );
-      const outcome = await orchestratorAcceptance.accept({
-        ...input,
-        ...(verificationOnly ? { verificationOnly: true } : {}),
-      });
+      const outcome = await orchestratorAcceptance.accept(input);
       if (!outcome.ok) {
         return { ok: false as const, code: outcome.code, text: outcome.text };
-      }
-      if (verificationOnly) {
-        return { ok: true as const, text: outcome.text, details: outcome.details };
       }
       const commitNote = await autoCommitAcceptedRow({
         rowRef: input.rowRef,
@@ -18372,8 +16991,7 @@ export default function workflowExtension(
         details: outcome.details,
       };
     },
-    gitHandoff: async (input) => gitHandoffOrchestratorRow(input),
-    gitRecovery: async (input) => gitRecoveryOrchestratorRow(input),
+    release: async (input) => releaseOrchestratorRow(input),
     skip: async (input) => skipOrchestratorRow(input),
     startEligible: () => {
       if (workflowMode !== "orchestrator") {
@@ -18848,12 +17466,23 @@ export default function workflowExtension(
           // the old approval.
           const scopeRoot = detectRepoRoot(reviewCwd()) ?? reviewCwd();
           const stagedScope = currentCommitScope(scopeRoot);
+          const confirmedMessage = pendingCommitFlow.message;
           commitAuthorization = armCommitAuthorization({
             flowId: pendingCommitFlow.id,
             now: Date.now(),
             ttlMs: COMMIT_AUTH_TTL_MS,
             maxCommits: 1,
-            ...(stagedScope ? { scope: { repoRoot: scopeRoot, ...stagedScope } } : {}),
+            ...(stagedScope
+              ? {
+                  scope: {
+                    repoRoot: scopeRoot,
+                    ...stagedScope,
+                    ...(confirmedMessage
+                      ? { messageHash: stableMessageHash(confirmedMessage) }
+                      : {}),
+                  },
+                }
+              : {}),
           });
           try {
             ctx.ui.notify?.(
@@ -19603,17 +18232,6 @@ export default function workflowExtension(
     try {
       const entries = ctx.sessionManager.getBranch();
       for (const e of entries as any[]) {
-        if (e.type === "custom" && e.customType === GIT_RECOVERY_ENTRY_TYPE) {
-          const parsed = restoreGitRecoveryRecord(e.data);
-          if (parsed.ok) {
-            gitRecoveryRecord = parsed.record;
-            gitRecoveryLoadError = undefined;
-          } else {
-            gitRecoveryRecord = undefined;
-            gitRecoveryLoadError = `The persisted Git recovery record could not be restored: ${parsed.reason}.`;
-          }
-          continue;
-        }
         if (e.type === "custom" && e.customType === "workflow") {
           const d = e.data as any;
           if (d) {
@@ -19626,19 +18244,14 @@ export default function workflowExtension(
             }
             if (decoded) workflowMode = decoded.mode;
             syncLegacyFlags();
-            if (Array.isArray(d.todos)) {
-              todos.items = ensureTodoLabels(d.todos);
-            }
-            // Restore the plain mutable list and its revision. Legacy freeze,
-            // exclusion, digest and recovery fields are deliberately ignored:
-            // old runs are not resumed.
-            todos.restore({
-              ...(typeof d.todoRevision === "number" ? { revision: d.todoRevision } : {}),
-            });
             if (d.orchestratorRun !== undefined) {
               orchestratorRun =
                 restoreOrchestratorRunRecord(d.orchestratorRun) ?? orchestratorRun;
             }
+            // Restore the parent list and the delegation list independently.
+            // Legacy freeze, exclusion, digest and recovery fields are ignored:
+            // old runs are not resumed.
+            applyTodoScopes(d);
             if (
               (d.todoFrozen !== undefined && d.todoFrozen !== null) ||
               (d.execution !== undefined && d.execution !== null)
@@ -20150,6 +18763,7 @@ export default function workflowExtension(
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    custodyFence.invalidate();
     // The session is going away: no pending nudge may outlive it.
     try {
       orchestratorContinuity?.cancel();
@@ -20286,6 +18900,7 @@ export default function workflowExtension(
   });
 
   pi.on("session_tree", async (_event, ctx) => {
+    custodyFence.invalidate();
     // A rewind changes the active branch: a previous request's shell budget
     // must not follow it.
     try {
@@ -20315,39 +18930,17 @@ export default function workflowExtension(
     // A rewind must not preserve a /commit exemption across branches.
     commitAuthorization = null;
     pendingCommitFlow = null;
-    // Recovery is fenced to the branch it reviewed: drop it before restoring
-    // only the entries visible on the newly selected branch.
-    gitRecoveryRecord = undefined;
-    gitRecoveryLoadError = undefined;
     let legacyRunEntrySeen = false;
     try {
       const branch = ctx.sessionManager.getBranch();
       for (const e of branch as any[]) {
-        if (e.type === "custom" && e.customType === GIT_RECOVERY_ENTRY_TYPE) {
-          const parsed = restoreGitRecoveryRecord(e.data);
-          if (parsed.ok) {
-            gitRecoveryRecord = parsed.record;
-            gitRecoveryLoadError = undefined;
-          } else {
-            gitRecoveryRecord = undefined;
-            gitRecoveryLoadError = `The persisted Git recovery record could not be restored: ${parsed.reason}.`;
-          }
-          continue;
-        }
         if (e.type === "custom" && e.customType === "workflow") {
-          if (Array.isArray(e.data?.todos)) {
-            todos.items = ensureTodoLabels(e.data.todos);
+          if (e.data?.orchestratorRun !== undefined) {
+            orchestratorRun =
+              restoreOrchestratorRunRecord(e.data.orchestratorRun) ?? orchestratorRun;
           }
-          if (Array.isArray(e.data?.todos)) {
-            todos.restore({
-              ...(typeof e.data.todoRevision === "number"
-                ? { revision: e.data.todoRevision }
-                : {}),
-            });
-            if (e.data.orchestratorRun !== undefined) {
-              orchestratorRun =
-                restoreOrchestratorRunRecord(e.data.orchestratorRun) ?? orchestratorRun;
-            }
+          applyTodoScopes(e.data);
+          if (true) {
             if (
               (e.data.todoFrozen !== undefined && e.data.todoFrozen !== null) ||
               (e.data.execution !== undefined && e.data.execution !== null)
@@ -20599,6 +19192,34 @@ export default function workflowExtension(
     return { head: headId, indexTree: treeId };
   }
 
+  /**
+   * A narrow ordinary-parent direct-work case: a plain `git commit` of an
+   * already-open, fully-resolved merge. It is reviewable (the staged tree is
+   * readable) and requires no implicit staging, so the `allow` plan-owned
+   * rule does not block it. Everything else still follows the shared gate.
+   */
+  function plainOpenMergeCommit(repoRoot: string, command: string): boolean {
+    const trimmed = command.trim();
+    if (!/^git\s+commit(\s|$)/.test(trimmed)) return false;
+    const after = trimmed.replace(/^git\s+commit/, "").trim();
+    // Reject the pathspec separator (`git commit -- path`) but keep flags such
+    // as `--no-edit` and `--message=...`.
+    if (/(^|\s)--(\s|$)/.test(after)) return false;
+    if (
+      /(^|\s)(-a|--all|--amend|-p|--patch|-i|--interactive|-o|--only|--include)(\s|$)/.test(
+        after,
+      )
+    ) {
+      return false;
+    }
+    const mergeHead = runGitZ(repoRoot, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    if (!mergeHead.ok || mergeHead.paths.length === 0) return false;
+    const unmerged = runGitZ(repoRoot, ["ls-files", "-u"]);
+    if (!unmerged.ok || unmerged.paths.length > 0) return false;
+    const tree = runGitZ(repoRoot, ["write-tree"]);
+    return tree.ok && tree.paths.length === 1;
+  }
+
   async function commitPolicyGate(
     event: any,
     ctx: any,
@@ -20695,7 +19316,11 @@ export default function workflowExtension(
     // and refuse a TOCTOU change instead of committing different content.
     if (commitAuthorization?.scope && hit === "commit") {
       const observed = currentCommitScope(commitAuthorization.scope.repoRoot);
-      if (!commitScopeMatches(commitAuthorization.scope, observed)) {
+      const messageOk = commitMessageMatches(
+        commitAuthorization.scope,
+        commitMessageFromCommand(cmd),
+      );
+      if (!commitScopeMatches(commitAuthorization.scope, observed) || !messageOk) {
         commitAuthorization = null;
         return {
           block: true,
@@ -20704,10 +19329,15 @@ export default function workflowExtension(
         };
       }
     }
+    const openMergeDirectWork =
+      policy === "allow" &&
+      hit === "commit" &&
+      !inProcessChildContext &&
+      plainOpenMergeCommit(repoRoot, cmd);
     const decision = decideCommitGate({
       policy,
       hit: hit as CommitGateHit,
-      hasTodos: todos.items.length > 0,
+      hasTodos: openMergeDirectWork ? false : todos.items.length > 0,
       auth: commitAuthorization,
       now,
       folder: folderDecision,
@@ -22044,19 +20674,6 @@ export default function workflowExtension(
         return { block: true, reason: exclusion.reason } as any;
       }
     }
-    // ── Parent Orchestrator Git custody ── The parent owns index/history, but a
-    // raw `git merge` would bypass the typed handoff (and its policy/consent
-    // preflight). Refuse it under every commit mode; Direct Build is unchanged.
-    if (!inProcessChildContext && workflowMode === "orchestrator") {
-      const gateCommand = (event?.input as { command?: unknown } | undefined)?.command;
-      if (orchestratorParentMergeHit(String(gateCommand ?? ""))) {
-        return {
-          block: true,
-          reason:
-            "Orchestrator parent: `git merge` is blocked. The parent owns index/history only through `orchestrator_git_handoff` (prepare/finalize), which enforces policy and verified artifacts. Read-only git stays available; the child resolves conflicts in the worktree.",
-        } as any;
-      }
-    }
     // ── Managed worker readiness ── A worker reads its assignment first; a
     // mutation or shell call before acknowledgement is refused with a reason,
     // not silently allowed. Read-only inspection and its own TODOs stay open.
@@ -22877,6 +21494,9 @@ export default function workflowExtension(
   // documented hook that sees every finalized call; call IDs deduplicate.
   pi.on("tool_execution_end", async (event, ctx) => {
     try {
+      // Release exactly this reservation; a late end from a previous
+      // generation cannot release a newer one (invalidate clears the map).
+      custodyFence.release(String((event as any)?.toolCallId ?? ""));
       ensureShellGuard(ctx as ExtensionContext).observeEnd(event as any);
     } catch (_e) {
       void _e;

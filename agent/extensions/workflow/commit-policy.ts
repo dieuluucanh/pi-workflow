@@ -430,6 +430,8 @@ export interface PendingCommitFlow {
   id: string;
   startedAt: number;
   expiresAt: number;
+  /** The message the user asked `/commit` for, when one was supplied. */
+  message?: string;
 }
 
 /** An armed exemption from the commit gate, created at the user's confirmation. */
@@ -442,6 +444,36 @@ export interface CommitAuthorizationScope {
   repoRoot: string;
   head: string;
   indexTree: string;
+  /** The exact message the user confirmed; absent means "not checked". */
+  messageHash?: string;
+}
+
+/** Stable, non-cryptographic hash for the confirmed commit message. */
+export function stableMessageHash(message: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < message.length; index += 1) {
+    hash ^= message.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+/** True when the command's message still matches the confirmed one. */
+export function commitMessageMatches(
+  scope: CommitAuthorizationScope | undefined,
+  message: string | undefined,
+): boolean {
+  if (!scope?.messageHash) return true;
+  if (!message) return false;
+  return stableMessageHash(message) === scope.messageHash;
+}
+
+/** Extract `-m/--message` from a `git commit` command, if present. */
+export function commitMessageFromCommand(command: string): string | undefined {
+  const quoted = /(?:^|\s)(?:-m|--message)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(command);
+  if (quoted) return quoted[1] ?? quoted[2] ?? quoted[3] ?? "";
+  const attached = /(?:^|\s)-m"([^"]*)"/.exec(command);
+  return attached?.[1];
 }
 
 export interface CommitAuthorizationState {
@@ -458,12 +490,14 @@ export interface CommitAuthorizationState {
 export function startCommitFlow(
   now: number,
   ttlMs: number = COMMIT_FLOW_TTL_MS,
+  message?: string,
 ): PendingCommitFlow {
   commitFlowCounter += 1;
   return {
     id: `commit-${now}-${commitFlowCounter}`,
     startedAt: now,
     expiresAt: now + ttlMs,
+    ...(message?.trim() ? { message: message.trim() } : {}),
   };
 }
 
@@ -575,7 +609,7 @@ export function isPositiveCommitDecision(input: {
 export type CommitGateDecision = "allow" | "block" | "ask";
 
 /** Git subcommands the commit policy gates (mirrors permissions.ts CommitPolicyHit). */
-export type CommitGateHit = "add" | "commit" | "push";
+export type CommitGateHit = "add" | "commit" | "push" | "merge";
 
 export interface CommitGateInput {
   policy: CommitPolicyMode;
@@ -604,6 +638,8 @@ export function decideCommitGate(input: CommitGateInput): CommitGateDecision {
   // consulted, so a blocked attempt never burns a `/commit` authorization.
   if (input.excluded) return "block";
   if (input.folder === "block") return "block";
+  // The human `/commit` exemption covers exactly `git commit`. It never
+  // authorizes a merge command (implicit commit or --continue).
   if (
     hit === "commit" &&
     isAuthorizationActive(input.auth, input.now) &&

@@ -48,27 +48,12 @@ export interface WorkspaceDeclarationInput {
   path: string;
 }
 
-/** Parent-only custody / required-Git handoff request. */
-export interface GitHandoffRequest {
-  action: "release" | "prepare" | "finalize";
+/** Parent-only custody release (no work round, never acceptance). */
+export interface ReleaseRequest {
   rowRef: string;
-  expectedRunId?: string;
-  expectedAttemptId?: string | null;
-  expectedRevision?: number;
-  evidenceSummary?: string;
-}
-
-export interface GitRecoveryRequest {
-  action: "preview" | "adopt" | "finalize";
-  runId: string;
-  rowRef: string;
-  attemptId: string | null;
-  revision: number;
-  branch?: string;
-  firstParent?: string;
-  source?: string;
-  previewToken?: string;
-  evidenceSummary?: string;
+  expectedRunId: string;
+  expectedAttemptId: string | null;
+  expectedRevision: number;
 }
 
 export interface SkipRequest {
@@ -130,17 +115,8 @@ export interface ParentToolPorts {
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
-  /** Parent-only custody / required-Git handoff (never a child route). */
-  gitHandoff?: (input: GitHandoffRequest) => Promise<
-    | { ok: true; text: string; details: Record<string, unknown> }
-    | { ok: false; code: string; text: string }
-  >;
-  /**
-   * Parent-only recovery of a merge left open by a TERMINAL run. It is a
-   * separate route from the run-bound handoff so a terminal run is honoured
-   * while the exact open merge can still be previewed and adopted.
-   */
-  gitRecovery?: (input: GitRecoveryRequest) => Promise<
+  /** Release a report-ready child without spending a round. */
+  release?: (input: ReleaseRequest) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
@@ -287,6 +263,21 @@ function normalizeStepDependsOn(record: Record<string, unknown>): string[] {
 }
 
 /** Accept `string` or `{text, workspace?, contract fields?}`; drop empty text. */
+/**
+ * `requiredGit` is retired. Reject it explicitly (even malformed) instead of
+ * letting step normalization silently drop it, so an old model call cannot
+ * believe it created a typed Git obligation.
+ */
+export function retiredRequiredGitRefusal(raw: unknown): string | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  for (const step of raw) {
+    if (step && typeof step === "object" && !Array.isArray(step) && "requiredGit" in step) {
+      return "`requiredGit` is retired: do the Git work with ordinary Builder tools, then delegate or accept ordinary work. Nothing was started.";
+    }
+  }
+  return undefined;
+}
+
 export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const steps: OrchestratorRunStep[] = [];
@@ -653,114 +644,17 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
           : { ok: false, tool: name, code: accepted.code, text: accepted.text };
       }
 
-      if (name === "orchestrator_git_recovery") {
-        const recovery = ports.gitRecovery;
-        if (!recovery) {
+      if (name === "orchestrator_release") {
+        const release = ports.release;
+        if (!release) {
           return {
             ok: false,
             tool: name,
             code: "unavailable",
-            text: "Terminal-run Git recovery is not bound in this session; nothing changed.",
-          };
-        }
-        const action = input.action;
-        if (action !== "preview" && action !== "adopt" && action !== "finalize") {
-          return {
-            ok: false,
-            tool: name,
-            code: "invalid",
-            text: "orchestrator_git_recovery `action` must be preview, adopt or finalize.",
-          };
-        }
-        const runId = typeof input.runId === "string" ? input.runId.trim() : "";
-        const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
-        const attemptId =
-          input.attemptId === null
-            ? null
-            : typeof input.attemptId === "string"
-              ? input.attemptId.trim()
-              : undefined;
-        const revision = input.revision;
-        if (!runId) {
-          return { ok: false, tool: name, code: "invalid", text: "orchestrator_git_recovery requires the terminal `runId`." };
-        }
-        if (!rowRef) {
-          return { ok: false, tool: name, code: "invalid", text: "orchestrator_git_recovery requires `rowRef`." };
-        }
-        if (attemptId === undefined) {
-          return { ok: false, tool: name, code: "invalid", text: "orchestrator_git_recovery requires `attemptId`; null only when the row never recorded an attempt." };
-        }
-        if (
-          typeof revision !== "number" ||
-          !Number.isSafeInteger(revision) ||
-          revision < 0
-        ) {
-          return {
-            ok: false,
-            tool: name,
-            code: "invalid",
-            text: "orchestrator_git_recovery requires `revision` as the sealed ROW revision (a non-negative integer).",
-          };
-        }
-        const outcome = await recovery({
-          action,
-          runId,
-          rowRef,
-          attemptId,
-          revision,
-          ...(typeof input.branch === "string" && input.branch.trim()
-            ? { branch: input.branch.trim() }
-            : {}),
-          ...(typeof input.firstParent === "string" && input.firstParent.trim()
-            ? { firstParent: input.firstParent.trim() }
-            : {}),
-          ...(typeof input.source === "string" && input.source.trim()
-            ? { source: input.source.trim() }
-            : {}),
-          ...(typeof input.previewToken === "string" && input.previewToken.trim()
-            ? { previewToken: input.previewToken.trim() }
-            : {}),
-          ...(typeof input.evidenceSummary === "string" && input.evidenceSummary.trim()
-            ? {
-                evidenceSummary: input.evidenceSummary
-                  .trim()
-                  .slice(0, MAX_ACCEPT_EVIDENCE_CHARS),
-              }
-            : {}),
-        });
-        return outcome.ok
-          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
-          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
-      }
-
-      if (name === "orchestrator_git_handoff") {
-        const handoff = ports.gitHandoff;
-        if (!handoff) {
-          return {
-            ok: false,
-            tool: name,
-            code: "unavailable",
-            text: "The parent Git handoff is not bound in this session; nothing changed.",
-          };
-        }
-        const action = input.action;
-        if (action !== "release" && action !== "prepare" && action !== "finalize") {
-          return {
-            ok: false,
-            tool: name,
-            code: "invalid",
-            text: "orchestrator_git_handoff `action` must be release, prepare or finalize.",
+            text: "The parent custody release is not bound in this session; nothing changed.",
           };
         }
         const rowRef = typeof input.rowRef === "string" ? input.rowRef.trim() : "";
-        if (!rowRef) {
-          return {
-            ok: false,
-            tool: name,
-            code: "invalid",
-            text: "orchestrator_git_handoff requires `rowRef`.",
-          };
-        }
         const expectedRunId =
           typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
         const expectedAttemptId =
@@ -770,38 +664,27 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
               ? input.expectedAttemptId.trim()
               : undefined;
         const expectedRevision = input.expectedRevision;
-        if (action !== "prepare" && !expectedRunId) {
-          return {
-            ok: false,
-            tool: name,
-            code: "invalid",
-            text: "orchestrator_git_handoff requires `expectedRunId` from orchestrator_status.",
-          };
+        if (!rowRef) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_release requires `rowRef`." };
+        }
+        if (!expectedRunId) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_release requires `expectedRunId` from orchestrator_status." };
+        }
+        if (expectedAttemptId === undefined) {
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_release requires `expectedAttemptId`; null only when the row recorded no attempt." };
         }
         if (
-          expectedRevision !== undefined &&
-          (typeof expectedRevision !== "number" ||
-            !Number.isSafeInteger(expectedRevision) ||
-            expectedRevision < 0)
+          typeof expectedRevision !== "number" ||
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0
         ) {
-          return {
-            ok: false,
-            tool: name,
-            code: "invalid",
-            text: "`expectedRevision` must be the ROW revision (a non-negative integer from orchestrator_status).",
-          };
+          return { ok: false, tool: name, code: "invalid", text: "orchestrator_release requires `expectedRevision` as the ROW revision." };
         }
-        const evidenceSummary =
-          typeof input.evidenceSummary === "string"
-            ? input.evidenceSummary.trim().slice(0, MAX_ACCEPT_EVIDENCE_CHARS)
-            : undefined;
-        const outcome = await handoff({
-          action,
+        const outcome = await release({
           rowRef,
-          ...(expectedRunId ? { expectedRunId } : {}),
-          ...(expectedAttemptId !== undefined ? { expectedAttemptId } : {}),
-          ...(typeof expectedRevision === "number" ? { expectedRevision } : {}),
-          ...(evidenceSummary ? { evidenceSummary } : {}),
+          expectedRunId,
+          expectedAttemptId,
+          expectedRevision,
         });
         return outcome.ok
           ? { ok: true, tool: name, text: outcome.text, details: outcome.details }

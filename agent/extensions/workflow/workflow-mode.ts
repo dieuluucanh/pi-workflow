@@ -65,7 +65,7 @@ export const PLAN_MODE_TOOLS = [
  * a permission cage — PLUS the parent orchestration tools.
  */
 export const ORCHESTRATOR_MODE_TOOLS = [
-  ...PLAN_MODE_TOOLS,
+  ...PLAN_MODE_TOOLS.filter((name) => name !== PLAN_REVISION_TOOL_NAME),
   ...ORCHESTRATOR_TOOL_NAMES,
 ] as const;
 

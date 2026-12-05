@@ -719,6 +719,26 @@ export async function acceptOrchestratorRow(
       text: refusalText("unknown_row", `Run ${initialRun.runId} has no row ${rowRef}.`),
     };
   }
+  // Retired typed-Git rows stay archival: an unaccepted row that still carries
+  // a requiredGit/gitHandoff record (or an unreconciled Git repair reason) is
+  // held for operator review. It can never be accepted as ordinary work and no
+  // override downgrades it.
+  const legacyGitHold =
+    initialRow.requiredGit !== undefined ||
+    initialRow.gitHandoff !== undefined ||
+    /git/i.test(initialRow.repairReason ?? "");
+  if (legacyGitHold) {
+    return {
+      ok: false,
+      code: "legacy_git_obligation",
+      text: refusalText(
+        "legacy_git_obligation",
+        `Row ${rowRef} carries a retired typed Git obligation. It is preserved as history only: finish the work with ordinary Builder Git, then close the row with orchestrator_skip (unresolved) or start a new scope. Nothing was accepted.`,
+      ),
+      rowRevision: initialRow.revision,
+      ...(attemptIdOf(initialRow) ? { attemptId: attemptIdOf(initialRow)! } : {}),
+    };
+  }
   const capturedRevision = initialRow.revision;
   const capturedAttemptId = attemptIdOf(initialRow);
   const capturedBinding = ports.todoBinding?.(rowRef);

@@ -671,3 +671,21 @@ dispatches later rows. A proved artifact is not acceptance of the sealed row.
 Under `never` stop for user instruction; under `ask` the user sees the exact
 scope once. If the repository changes after the review or consent, the approval
 is stale and nothing is written.
+
+## Parent parity (2026-12-05)
+
+In Orchestrator mode the parent has the same Builder tools and policy
+decisions as Build. It can finish the task itself or delegate a row; only one
+writer may own a worktree at a time.
+
+- Use `orchestrator_release` to free a report-ready child before you edit or
+  run Git. It spends no work round and keeps the report, TODOs and evidence.
+- The parent TODO list is independent of the delegation list. A terminal run
+  stays sealed: a normal user request is ordinary parent work with new TODOs,
+  not a sixth delegated round and not acceptance of old rows.
+- Git follows the shared gate: `never` blocks model Git, `ask` asks, `allow`
+  permits normal work. The user's `/commit` is the only explicit `never`
+  exception and is bound to one repo/HEAD/index/message.
+- The typed Git tools were removed. A `requiredGit` step is rejected; archived
+  v7/v8 rows with `requiredGit`/`gitHandoff` are readable but held from
+  acceptance as `legacy_git_obligation`.

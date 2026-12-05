@@ -13,6 +13,7 @@ import test from "node:test";
 import {
   TOOL_ADAPTER_SCHEMA_VERSION,
   createParentToolRuntime,
+  retiredRequiredGitRefusal,
   type ParentToolPorts,
 } from "./orchestrator-tool-runtime.ts";
 import {
@@ -280,8 +281,7 @@ test("registration exposes exactly the seven descriptors", () => {
     "orchestrator_retry",
     "orchestrator_abort",
     "orchestrator_accept",
-    "orchestrator_git_handoff",
-    "orchestrator_git_recovery",
+    "orchestrator_release",
     "orchestrator_skip",
   ]);
   assert.deepEqual(outcome.registered, registered);
@@ -648,4 +648,58 @@ test("normalizeToolAcceptance narrows to typed criteria and refuses a bad check"
     () => normalizeToolAcceptance([{ text: "bad", check: { kind: "command" } }]),
     /non-empty `match`/,
   );
+});
+
+test("orchestrator_release validates identity and forwards it exactly", async () => {
+  const calls: unknown[] = [];
+  const { runtime } = harness({
+    release: async (input) => {
+      calls.push(input);
+      return { ok: true, text: "released", details: { released: true } };
+    },
+  });
+
+  const invalid = await runtime.call("orchestrator_release", {
+    rowRef: "1",
+    expectedRunId: "run-1-tools",
+    expectedRevision: 0,
+  });
+  assert.equal(invalid.ok, false);
+  if (!invalid.ok) assert.equal(invalid.code, "invalid");
+  assert.equal(calls.length, 0, "invalid input never reaches the port");
+
+  const stale = await runtime.call("orchestrator_release", {
+    rowRef: "1",
+    expectedRunId: "run-other",
+    expectedAttemptId: null,
+    expectedRevision: 0,
+  });
+  assert.equal(stale.ok, true, "the port decides run identity");
+
+  const ok = await runtime.call("orchestrator_release", {
+    rowRef: "1",
+    expectedRunId: "run-1-tools",
+    expectedAttemptId: "attempt-1",
+    expectedRevision: 2,
+  });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(calls.at(-1), {
+    rowRef: "1",
+    expectedRunId: "run-1-tools",
+    expectedAttemptId: "attempt-1",
+    expectedRevision: 2,
+  });
+});
+
+test("retired requiredGit is rejected before a run is bound", () => {
+  assert.match(
+    String(retiredRequiredGitRefusal([{ text: "merge", requiredGit: { branch: "main" } }])),
+    /retired/i,
+  );
+  // Even a malformed value is refused instead of being silently dropped.
+  assert.match(
+    String(retiredRequiredGitRefusal([{ text: "merge", requiredGit: null }])),
+    /retired/i,
+  );
+  assert.equal(retiredRequiredGitRefusal([{ text: "ordinary" }, "plain"]), undefined);
 });

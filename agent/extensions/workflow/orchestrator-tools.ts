@@ -31,8 +31,7 @@ export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_retry",
   "orchestrator_abort",
   "orchestrator_accept",
-  "orchestrator_git_handoff",
-  "orchestrator_git_recovery",
+  "orchestrator_release",
   "orchestrator_skip",
 ] as const;
 
@@ -102,27 +101,6 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                     enum: ["inherit", "never"],
                     description:
                       "Row commit opt-out. `never` skips the parent's automatic acceptance commit; the child is told not to commit. Defaults to `inherit`.",
-                  },
-                  requiredGit: {
-                    type: "object",
-                    description:
-                      "Declares that this row's approved outcome is a real Git artifact (for example an exact integration merge) that the PARENT must prepare and finalize. Ordinary rows omit it.",
-                    properties: {
-                      branch: {
-                        type: "string",
-                        description: "Target branch the artifact must land on.",
-                      },
-                      firstParent: {
-                        type: "string",
-                        description: "Expected first-parent commit (the current HEAD).",
-                      },
-                      source: {
-                        type: "string",
-                        description: "Commit to merge in as the second parent.",
-                      },
-                    },
-                    required: ["branch", "firstParent", "source"],
-                    additionalProperties: false,
                   },
                   acceptance: {
                     type: "array",
@@ -406,17 +384,12 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
     bounded: true,
   },
   {
-    name: "orchestrator_git_handoff",
+    name: "orchestrator_release",
     description:
-      "Parent-only custody and Git-artifact handoff. `action: \"release\"` releases a report-ready child (no work round; report/TODO/evidence preserved) so the parent can act on the worktree. `action: \"prepare\"` starts an approved required merge from an idle, clean, unprepared required-Git row; it refuses a retained child (release it first) and never runs Git inline. `action: \"finalize\"` consumes a verified_pending_git checkpoint: it stages only reviewed resolutions and must prove the exact two-parent commit before the row can complete. The child never commits.",
+      "Parent-only custody release: free a report-ready (retained warm) Build child so the parent may edit or run Git in the worktree. It validates the exact run/row/latest attempt and retention generation, never spends a work round, never accepts or skips the row, and never changes the report, TODOs or evidence. It refuses a starting/running/settling child (settle or stop it first) and is inert when the child is already released. The child never receives this tool.",
     parameters: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["release", "prepare", "finalize"],
-          description: "Which parent-owned handoff step to run.",
-        },
         rowRef: { type: "string", description: "Row ref (1..N)." },
         expectedRunId: {
           type: "string",
@@ -424,77 +397,15 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         },
         expectedAttemptId: {
           type: ["string", "null"],
-          description:
-            "The latest attempt id for release/finalize; null only for prepare on an unprepared required-Git row with no attempt.",
+          description: "The row's latest attempt id; null when it recorded no attempt.",
         },
         expectedRevision: {
           type: "integer",
           minimum: 0,
-          description:
-            "The ROW revision from orchestrator_status (not the TODO-list revision).",
-        },
-        evidenceSummary: {
-          type: "string",
-          description:
-            "For finalize: what you actually reviewed before completing the row.",
+          description: "The ROW revision from orchestrator_status (not the TODO-list revision).",
         },
       },
-      required: ["action", "rowRef"],
-      additionalProperties: false,
-    },
-    bounded: true,
-  },
-  {
-    name: "orchestrator_git_recovery",
-    description:
-      "Parent-only recovery for a merge that a TERMINAL Orchestrator run left open. The run is never reopened, no row is accepted, no work round is charged and no later row is dispatched. `action: \"preview\"` is read-only and returns the exact branch/parents/tree/paths it would commit. `action: \"adopt\"` requires the preview token and a real host user decision, then records a recovery entry bound to the sealed run/row/attempt/revision and the exact repository. `action: \"finalize\"` re-verifies that exact candidate, asks once under `ask`, commits only the reviewed paths, proves the two-parent commit and records a Git receipt. Ordinary required merges of an active run use orchestrator_git_handoff instead.",
-    parameters: {
-      type: "object",
-      properties: {
-        action: {
-          type: "string",
-          enum: ["preview", "adopt", "finalize"],
-          description: "Which recovery step to run.",
-        },
-        runId: {
-          type: "string",
-          description: "The terminal run id from orchestrator_status.",
-        },
-        rowRef: { type: "string", description: "Row ref (1..N) that owns the merge." },
-        attemptId: {
-          type: ["string", "null"],
-          description:
-            "The sealed attempt id for the row; null only when the row never recorded an attempt.",
-        },
-        revision: {
-          type: "integer",
-          minimum: 0,
-          description: "The sealed ROW revision from orchestrator_status (not the TODO-list revision).",
-        },
-        branch: {
-          type: "string",
-          description: "The exact target branch the merge must land on.",
-        },
-        firstParent: {
-          type: "string",
-          description: "The exact first-parent commit (the branch HEAD when the merge was opened).",
-        },
-        source: {
-          type: "string",
-          description: "The exact commit that must be the second parent.",
-        },
-        previewToken: {
-          type: "string",
-          description:
-            "For adopt: the token returned by preview. It proves the same identity and candidate are still current.",
-        },
-        evidenceSummary: {
-          type: "string",
-          description:
-            "For finalize: what you actually reviewed. It is recorded as provenance, never as proof.",
-        },
-      },
-      required: ["action", "runId", "rowRef", "attemptId", "revision"],
+      required: ["rowRef", "expectedRunId", "expectedAttemptId", "expectedRevision"],
       additionalProperties: false,
     },
     bounded: true,

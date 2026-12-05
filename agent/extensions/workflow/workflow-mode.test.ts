@@ -85,12 +85,11 @@ test("tools: plan_revision_done is Plan-only, never Build/Default", () => {
     false,
   );
   assert.equal(planModeTools(["read", "bash"]).includes("plan_revision_done"), true);
-  // Orchestrator inherits the Plan set (it is a superset of Build + parent
-  // tools), so the tool is present but inert there: it refuses unless a
-  // revision turn is pending, which only the Plan↔Review loop opens.
+  // Orchestrator is an ordinary Builder plus the parent delegation tools, so
+  // the Plan-only revision tool is not advertised there either.
   assert.equal(
     orchestratorModeTools(["read", "bash"]).includes("plan_revision_done"),
-    true,
+    false,
   );
 });
 

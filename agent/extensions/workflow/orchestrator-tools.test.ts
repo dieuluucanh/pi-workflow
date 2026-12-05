@@ -30,8 +30,7 @@ test("the parent tool surface is exactly the ten model tools", () => {
     "orchestrator_retry",
     "orchestrator_abort",
     "orchestrator_accept",
-    "orchestrator_git_handoff",
-    "orchestrator_git_recovery",
+    "orchestrator_release",
     "orchestrator_skip",
   ]);
   assert.deepEqual(
@@ -126,8 +125,7 @@ test("descriptors state their real guarantee, not a blanket acceptance claim", (
     ["orchestrator_retry", /recovery, not acceptance/i],
     ["orchestrator_abort", /never marks the row done/i],
     ["orchestrator_accept", /row revision/i],
-    ["orchestrator_git_handoff", /child never commits|prove the exact two-parent commit/i],
-    ["orchestrator_git_recovery", /terminal|never reopened|no row is accepted/i],
+    ["orchestrator_release", /report-ready|custody|never spends a work round/i],
     ["orchestrator_skip", /never marked completed|never marks it done|UNDONE/i],
   ];
   // Exactly one guarantee entry per registered descriptor: a new tool cannot

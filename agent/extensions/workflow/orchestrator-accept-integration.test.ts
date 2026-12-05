@@ -170,6 +170,18 @@ function lastRun(b: Boot): RunRecord {
   return run as RunRecord;
 }
 
+function lastDelegatedStatus(b: Boot, ref: string): string | undefined {
+  const entry = [...b.pi.entries]
+    .reverse()
+    .find((item) => item.type === "workflow");
+  const items = (
+    entry?.data as {
+      todoScopes?: { delegated?: { items?: Array<{ ref?: string; status?: string }> } };
+    } | undefined
+  )?.todoScopes?.delegated?.items;
+  return items?.find((item) => String(item.ref) === ref)?.status;
+}
+
 function lastTodoStatus(b: Boot, ref: string): string | undefined {
   const entry = [...b.pi.entries]
     .reverse()
@@ -280,21 +292,24 @@ test("accept: normal start→report→gate→owned TODO completion, with every b
       "status reports the row revision and attempt identity",
     );
 
+    // Run rows live in the delegation list now: the parent TODO tool cannot
+    // see, complete or rewrite them.
     const done = await callTool(b, "workflow_todo", { action: "done", step: 1 });
-    assert.match(done.text, /orchestrator_accept/);
-    assert.doesNotMatch(done.text, /^1\. Row one done/);
-
+    assert.match(done.text, /not found/i);
     const toggled = await callTool(b, "workflow_todo", { action: "toggle", step: 1 });
-    assert.match(toggled.text, /orchestrator_accept/);
-
+    assert.match(toggled.text, /not found/i);
     const updated = await callTool(b, "workflow_todo", {
       action: "update",
       todos: [{ ref: "1", text: "Row one", status: "completed" }],
     });
-    assert.match(updated.text, /cannot bypass acceptance/);
+    assert.doesNotMatch(updated.text, /Accepted row/);
+    assert.notEqual(lastDelegatedStatus(b, "1"), "completed");
 
+    // The parent list is independent: clearing it must succeed and must not
+    // touch the sealed delegation rows.
     const cleared = await callTool(b, "workflow_todo", { action: "clear" });
-    assert.match(cleared.text, /Clear refused/);
+    assert.match(cleared.text, /Cleared|already empty/i);
+    assert.notEqual(lastDelegatedStatus(b, "1"), "completed");
 
     assert.notEqual(lastTodoStatus(b, "1"), "completed");
     assert.equal(lastRun(b).rows[0]?.acceptance.status, "pending");
@@ -311,7 +326,7 @@ test("accept: normal start→report→gate→owned TODO completion, with every b
     });
     assert.match(accepted.text, /Accepted row 1/);
     assert.equal(b.confirms.length, 0, "routine acceptance must not ask the user");
-    assert.equal(lastTodoStatus(b, "1"), "completed");
+    assert.equal(lastDelegatedStatus(b, "1"), "completed");
     assert.equal(lastRun(b).rows[0]?.acceptance.status, "accepted");
     assert.equal(lastRun(b).rows[0]?.acceptance.decision?.kind, "parent_review");
     assert.equal(lastRun(b).phase, "completed");
@@ -544,13 +559,19 @@ test("cancel stays cancellation: it never completes the run as accepted work", a
   const b = await boot({ confirmAnswer: true });
   try {
     await startRows(b, ["Row one"]);
-    const cancelled = await callTool(b, "workflow_todo", {
-      action: "cancel",
-      step: 1,
+    const cancelled = await callTool(b, "orchestrator_skip", {
+      rowRef: "1",
+      expectedRunId: lastRun(b).runId,
+      expectedAttemptId: null,
+      expectedRevision: lastRun(b).rows[0]!.revision,
+      kind: "unresolved",
+      reason: "cancelled by the user",
     });
-    assert.match(cancelled.text, /cancelled/);
-    assert.equal(lastTodoStatus(b, "1"), "cancelled");
-    assert.equal(lastRun(b).phase, "cancelled");
+    assert.match(cancelled.text, /unresolved|NOT accepted/i);
+    assert.equal(lastDelegatedStatus(b, "1"), "cancelled");
+    // An authoritative unresolved disposition seals the run `incomplete`;
+    // `cancelled` is reserved for an actual stop.
+    assert.equal(lastRun(b).phase, "incomplete");
     assert.notEqual(lastRun(b).rows[0]?.acceptance.status, "accepted");
   } finally {
     await b.cleanup();
@@ -802,226 +823,6 @@ test("accept: never-mode advances and records the changes as uncommitted", async
   }
 });
 
-test("accept: a required merge verifies, then finalize proves and completes it", async () => {
-  let branch = "";
-  let firstParent = "";
-  let source = "";
-  const b = await boot({
-    gitRepo: true,
-    commitPolicy: "ask",
-    selectAnswer: "Allow once",
-    gitSetup: (cwd) => {
-      branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-      execFileSync("git", ["checkout", "-q", "-b", "conflict"], { cwd });
-      fs.writeFileSync(path.join(cwd, "seed.txt"), "conflict\n");
-      execFileSync("git", ["commit", "-qam", "conflict change"], { cwd });
-      source = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-      execFileSync("git", ["checkout", "-q", branch], { cwd });
-      fs.writeFileSync(path.join(cwd, "seed.txt"), "base change\n");
-      execFileSync("git", ["commit", "-qam", "base change"], { cwd });
-      firstParent = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-    },
-  });
-  try {
-    await startRows(b, [
-      { text: "Merge conflict", requiredGit: { branch, firstParent, source } },
-    ]);
-    const run = lastRun(b);
-    const prepared = await callTool(b, "orchestrator_git_handoff", {
-      action: "prepare",
-      rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: null,
-      expectedRevision: run.rows[0].revision,
-    });
-    assert.match(prepared.text, /Prepared the merge/);
-
-    await callTool(b, "orchestrator_dispatch", {
-      rowRef: "1",
-      instructions: "Resolve the merge.",
-    });
-    await settleWithEdit(b, "merge resolved", () => {
-      fs.writeFileSync(path.join(b.cwd, "seed.txt"), "resolved\n");
-    });
-
-    const verified = await acceptRow(b, "1");
-    assert.match(verified.text, /pending|NOT accepted/);
-    assert.doesNotMatch(verified.text, /Accepted row 1 at revision/);
-
-    const afterVerify = lastRun(b);
-    const attempt = afterVerify.rows[0].attempts.at(-1);
-    assert.ok(attempt, "the verified attempt exists");
-    const finalized = await callTool(b, "orchestrator_git_handoff", {
-      action: "finalize",
-      rowRef: "1",
-      expectedRunId: afterVerify.runId,
-      expectedAttemptId: attempt.attemptId,
-      expectedRevision: afterVerify.rows[0].revision,
-      evidenceSummary: "resolved the conflict and proved the exact merge",
-    });
-    assert.match(finalized.text, /Finalized the required merge/);
-    assert.match(finalized.text, /Accepted row 1/);
-
-    const second = execFileSync("git", ["rev-parse", "HEAD^2"], {
-      cwd: b.cwd,
-      encoding: "utf8",
-    }).trim();
-    assert.equal(second, source, "HEAD^2 is the approved merge source");
-    assert.equal(lastTodoStatus(b, "1"), "completed");
-  } finally {
-    await b.cleanup();
-  }
-});
-
-// The fixture below prepares twice without a live child: it proves duplicate
-// preparation is inert, NOT that a retained child is refused. Keep the title
-// honest until a fixture with a real report-ready child covers that case.
-test("accept: a second prepare is inert and never releases a child inline", async () => {
-  let branch = "";
-  let firstParent = "";
-  let source = "";
-  const b = await boot({
-    gitRepo: true,
-    commitPolicy: "allow",
-    gitSetup: (cwd) => {
-      branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-      execFileSync("git", ["checkout", "-q", "-b", "side"], { cwd });
-      fs.writeFileSync(path.join(cwd, "seed.txt"), "side\n");
-      execFileSync("git", ["commit", "-qam", "side"], { cwd });
-      source = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-      execFileSync("git", ["checkout", "-q", branch], { cwd });
-      fs.writeFileSync(path.join(cwd, "seed.txt"), "base\n");
-      execFileSync("git", ["commit", "-qam", "base"], { cwd });
-      firstParent = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-    },
-  });
-  try {
-    await startRows(b, [
-      { text: "Merge side", requiredGit: { branch, firstParent, source } },
-    ]);
-    const run = lastRun(b);
-    // Prepare first (clean, idle), then dispatch so a report-ready child exists.
-    await callTool(b, "orchestrator_git_handoff", {
-      action: "prepare",
-      rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: null,
-      expectedRevision: run.rows[0].revision,
-    });
-    // A second prepare must not run another merge.
-    const duplicate = await callTool(b, "orchestrator_git_handoff", {
-      action: "prepare",
-      rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: null,
-      expectedRevision: run.rows[0].revision,
-    });
-    assert.match(duplicate.text, /already has a required-Git handoff/);
-    assert.doesNotMatch(duplicate.text, /Prepared the merge/);
-  } finally {
-    await b.cleanup();
-  }
-});
-
-// This row's budget is not exhausted in this fixture, so the title names the
-// behaviour it proves (finalize unblocks the next row), not a cap boundary.
-test("accept: finalize unblocks the next row after proof", async () => {
-  let branch = "";
-  let firstParent = "";
-  let source = "";
-  const b = await boot({
-    gitRepo: true,
-    commitPolicy: "allow",
-    gitSetup: (cwd) => {
-      branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-      execFileSync("git", ["checkout", "-q", "-b", "merge-src"], { cwd });
-      fs.writeFileSync(path.join(cwd, "seed.txt"), "source\n");
-      execFileSync("git", ["commit", "-qam", "source"], { cwd });
-      source = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-      execFileSync("git", ["checkout", "-q", branch], { cwd });
-      fs.writeFileSync(path.join(cwd, "seed.txt"), "base\n");
-      execFileSync("git", ["commit", "-qam", "base"], { cwd });
-      firstParent = execFileSync("git", ["rev-parse", "HEAD"], {
-        cwd,
-        encoding: "utf8",
-      }).trim();
-    },
-  });
-  try {
-    await startRows(b, [
-      { text: "Merge source", requiredGit: { branch, firstParent, source } },
-      "Follow-up row",
-    ]);
-    const run = lastRun(b);
-    await callTool(b, "orchestrator_git_handoff", {
-      action: "prepare",
-      rowRef: "1",
-      expectedRunId: run.runId,
-      expectedAttemptId: null,
-      expectedRevision: run.rows[0].revision,
-    });
-    await callTool(b, "orchestrator_dispatch", {
-      rowRef: "1",
-      instructions: "Resolve the merge.",
-    });
-    await settleWithEdit(b, "merge resolved", () => {
-      fs.writeFileSync(path.join(b.cwd, "seed.txt"), "resolved\n");
-    });
-    await acceptRow(b, "1");
-    const afterVerify = lastRun(b);
-    const attempt = afterVerify.rows[0].attempts.at(-1);
-    assert.ok(attempt);
-    await callTool(b, "orchestrator_git_handoff", {
-      action: "finalize",
-      rowRef: "1",
-      expectedRunId: afterVerify.runId,
-      expectedAttemptId: attempt.attemptId,
-      expectedRevision: afterVerify.rows[0].revision,
-      evidenceSummary: "proved the exact merge",
-    });
-    assert.equal(lastTodoStatus(b, "1"), "completed");
-    assert.equal(lastTodoStatus(b, "2"), "pending", "row 2 stays eligible");
-
-    const dispatched = await callTool(b, "orchestrator_dispatch", {
-      rowRef: "2",
-      instructions: "Do the follow-up row.",
-    });
-    assert.match(dispatched.text, /Dispatched row 2/);
-    await settleWithEdit(b, "follow-up done", () => {
-      fs.writeFileSync(path.join(b.cwd, "follow-up.txt"), "done\n");
-    });
-    const accepted = await acceptRow(b, "2");
-    assert.match(accepted.text, /Accepted row 2/);
-    assert.equal(lastTodoStatus(b, "2"), "completed");
-  } finally {
-    await b.cleanup();
-  }
-});
-
 test("accept: an ordinary never-mode row advances and leaves row 2 eligible", async () => {
   const b = await boot({ gitRepo: true, commitPolicy: "never" });
   try {
@@ -1035,8 +836,8 @@ test("accept: an ordinary never-mode row advances and leaves row 2 eligible", as
     });
     const accepted = await acceptRow(b, "1");
     assert.match(accepted.text, /policy is never/);
-    assert.equal(lastTodoStatus(b, "1"), "completed");
-    assert.equal(lastTodoStatus(b, "2"), "pending");
+    assert.equal(lastDelegatedStatus(b, "1"), "completed");
+    assert.equal(lastDelegatedStatus(b, "2"), "pending");
     const dispatched = await callTool(b, "orchestrator_dispatch", {
       rowRef: "2",
       instructions: "Do row two.",
