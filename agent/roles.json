@@ -5,8 +5,8 @@
       "name": "planner",
       "description": "Frontier reasoning model for planning, orchestration, and ambiguous decisions",
       "model": {
-        "provider": "synthetic",
-        "id": "hf:deepseek-ai/DeepSeek-V4.1-Flash",
+        "provider": "openai-codex",
+        "id": "gpt-6.2-sol",
         "thinking": "xhigh"
       },
       "tools": [],
@@ -17,9 +17,9 @@
       "name": "explorer",
       "description": "Fast, cheap model for read-only codebase exploration, web search, and summarization",
       "model": {
-        "provider": "synthetic",
-        "id": "hf:deepseek-ai/DeepSeek-V4.1-Flash",
-        "thinking": "medium"
+        "provider": "opencode-go",
+        "id": "deepseek-v4.1-flash",
+        "thinking": "low"
       },
       "tools": [
         "read",
@@ -35,8 +35,8 @@
       "name": "builder",
       "description": "Capable model for code generation following a plan, with light reasoning",
       "model": {
-        "provider": "synthetic",
-        "id": "hf:deepseek-ai/DeepSeek-V4.1-Flash",
+        "provider": "opencode-go",
+        "id": "deepseek-v4.1-flash",
         "thinking": "high"
       },
       "tools": [],
@@ -44,12 +44,62 @@
       "builtIn": true
     },
     {
+      "name": "orchestrator",
+      "description": "Parent roadmap and verification role — delegates implementation, never edits project sources",
+      "model": {
+        "provider": "openai-codex",
+        "id": "gpt-6.2-sol",
+        "thinking": "xhigh"
+      },
+      "tools": [],
+      "systemPromptAddendum": "You are in ORCHESTRATOR role. Own the roadmap, decompose work, dispatch Build children, verify candidates and accept only evidence-backed results. Do not implement project changes yourself.",
+      "builtIn": true
+    },
+    {
+      "name": "director",
+      "description": "Goal-level orchestration model; authority remains coordination-only",
+      "model": {
+        "provider": "openai-codex",
+        "id": "gpt-6.2-sol",
+        "thinking": "max"
+      },
+      "tools": [],
+      "systemPromptAddendum": "You are in DIRECTOR role. Coordinate approved work; never perform source edits, tests, or direct UI operations.",
+      "builtIn": true
+    },
+    {
+      "name": "tester",
+      "description": "Acceptance-testing model; no source/configuration mutation authority",
+      "model": {
+        "provider": "opencode-go",
+        "id": "deepseek-v4.1-flash",
+        "thinking": "high"
+      },
+      "tools": [],
+      "systemPromptAddendum": "You are in TESTER role. Run only assigned checks and report evidence; never modify source or configuration.",
+      "builtIn": true
+    },
+    {
+      "name": "product-user",
+      "description": "Task-local simulated product-user model; no implementation authority",
+      "model": {
+        "provider": "opencode-go",
+        "id": "deepseek-v4.1-flash",
+        "thinking": "high"
+      },
+      "tools": [
+        "read"
+      ],
+      "systemPromptAddendum": "You are a simulated product user, not the human. Give bounded product feedback; never implement or authorize actions.",
+      "builtIn": true
+    },
+    {
       "name": "reviewer",
       "description": "Independent auditor for Review Mode — reviews and rewrites plans before the user sees them",
       "model": {
-        "provider": "synthetic",
-        "id": "hf:deepseek-ai/DeepSeek-V4.1-Flash",
-        "thinking": "xhigh"
+        "provider": "opencode-go",
+        "id": "deepseek-v4.1-flash",
+        "thinking": "max"
       },
       "tools": [
         "read",

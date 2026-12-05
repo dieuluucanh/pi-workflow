@@ -29,6 +29,21 @@
           "provider": "opencode-go",
           "id": "deepseek-v4.1-flash",
           "thinking": "max"
+        },
+        "director": {
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "max"
+        },
+        "tester": {
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "high"
+        },
+        "product-user": {
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "high"
         }
       },
       "defaultModel": {
@@ -177,33 +192,48 @@
       "roles": {
         "planner": {
           "provider": "openai-codex",
-          "id": "gpt-6.1-sol",
+          "id": "gpt-6.2-sol",
           "thinking": "xhigh"
         },
         "explorer": {
-          "provider": "openai-codex",
-          "id": "gpt-6-luna",
-          "thinking": "medium"
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "low"
         },
         "builder": {
-          "provider": "openai-codex",
-          "id": "gpt-6-luna",
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
           "thinking": "high"
         },
         "reviewer": {
-          "provider": "openai-codex",
-          "id": "gpt-6.1-sol",
-          "thinking": "xhigh"
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "max"
         },
         "orchestrator": {
           "provider": "openai-codex",
-          "id": "gpt-6.1-sol",
+          "id": "gpt-6.2-sol",
           "thinking": "xhigh"
+        },
+        "director": {
+          "provider": "openai-codex",
+          "id": "gpt-6.2-sol",
+          "thinking": "max"
+        },
+        "tester": {
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "high"
+        },
+        "product-user": {
+          "provider": "opencode-go",
+          "id": "deepseek-v4.1-flash",
+          "thinking": "high"
         }
       },
       "defaultModel": {
         "provider": "openai-codex",
-        "id": "gpt-6.1-sol",
+        "id": "gpt-6.2-sol",
         "thinking": "high"
       }
     }

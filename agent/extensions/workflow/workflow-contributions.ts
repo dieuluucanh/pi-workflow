@@ -147,6 +147,12 @@ export interface WorkflowContributionInput {
     };
     /** Which TODO panel the pinned widget shows; display-only. */
     view?: "auto" | "parent" | "child";
+    /**
+     * Whether the current child snapshot belongs to the current launch and may
+     * own the TODO panel. A live-but-detached child (for example after a
+     * rewind) keeps its operational status but gets no view toggle.
+     */
+    childTodoAvailable?: boolean;
   };
   /**
    * Whether the child TODO list is the active pinned panel. The host cannot
@@ -539,24 +545,24 @@ export function buildWorkflowContributions(
       order: 41,
     });
     if (child) {
-      // The Desktop routes status rows to the footer and the existing
-      // `workflow-orchestrator` setStatus line already carries the child
-      // telemetry, so publishing an `orchestrator-child` row here would only
-      // duplicate it.
-      out.push({
-        id: "orchestrator-view",
-        kind: "action",
-        slot: "action",
-        label: childPanel ? "Show parent todos" : "Show child todos",
-        tone: "neutral",
-        order: 43,
-        group: activeTodosGroup,
-        command: {
-          name: "orchestrator",
-          args: childPanel ? "view parent" : "view child",
-        },
-        enabled: true,
-      });
+      // A TODO view switch is advertised only while the child snapshot really
+      // owns the panel. A live-but-detached child keeps pause/stop below.
+      if (run.childTodoAvailable !== false) {
+        out.push({
+          id: "orchestrator-view",
+          kind: "action",
+          slot: "action",
+          label: childPanel ? "Show parent todos" : "Show child todos",
+          tone: "neutral",
+          order: 43,
+          group: activeTodosGroup,
+          command: {
+            name: "orchestrator",
+            args: childPanel ? "view parent" : "view child",
+          },
+          enabled: true,
+        });
+      }
       if (child.phase === "running" || child.phase === "starting") {
         out.push({
           id: "orchestrator-pause",

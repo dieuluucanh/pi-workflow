@@ -13,6 +13,7 @@ import {
   formatReviewTranscriptLines,
 } from "./review-ui.ts";
 import type { OrchestratorChildState } from "./orchestrator-child-controller.ts";
+import { orchestratorChildOwned } from "./orchestrator-child-controller.ts";
 import {
   formatChildProgress,
   formatChildStatusLine,
@@ -64,16 +65,24 @@ export function formatOrchestratorChildBand(
   },
 ): string[] {
   if (!data) return [];
-  const label =
-    data.phase === "start"
-      ? "BUILD CHILD"
-      : data.phase === "done"
-        ? "CHILD DONE"
-        : data.phase === "failed"
-          ? "CHILD BLOCKED"
-          : data.phase === "paused"
-            ? "CHILD PAUSED"
-            : "CHILD ABORTED";
+  let label: string;
+  switch (data.phase) {
+    case "start":
+      label = "BUILD CHILD";
+      break;
+    case "done":
+      label = "CHILD DONE";
+      break;
+    case "failed":
+      label = "CHILD BLOCKED";
+      break;
+    case "paused":
+      label = "CHILD PAUSED";
+      break;
+    default:
+      label = "CHILD ABORTED";
+      break;
+  }
   const color = colorFor(data.phase);
   const title = theme.fg(color, theme.bold(`▌ ${label}`));
   const bits = [`${data.ref}/${data.total}`, data.taskId];
@@ -148,22 +157,51 @@ export function formatOrchestratorChildStatus(
 }
 
 /**
- * A RELEASED child is `idle` with a task id: the report landed and the session
- * has been released (accept/retry/grace expiry), but its final task-local list
- * is still worth showing. A `reported` child is NOT settled here — it is still
- * owned/warm and the activity surface presents it as `report ready`.
- *
- * Shared by the pinned panel (`childPanelActive`) and the status line so the
- * two surfaces cannot disagree about whether a settle happened.
+ * The session/branch epoch a child TODO presentation belongs to. A launch from
+ * another session, or before a rewind, can never own the current panel.
  */
-export function orchestratorChildSettled(
-  state: { phase?: string; taskId?: string } | undefined,
+export interface TodoChildEpoch {
+  sessionGeneration: number;
+  branchGeneration: number;
+}
+
+/**
+ * Runtime-only proof that the CURRENT child TODO snapshot was launched for the
+ * current run/row in the current session/branch. It is never persisted: the
+ * controller survives a rewind, so a lease by existence alone is not enough.
+ */
+export interface TodoChildLaunchClaim {
+  runId: string;
+  ref: string;
+  launchAttemptId: string;
+  epoch: TodoChildEpoch;
+}
+
+/**
+ * Whether the child TODO panel may be shown for the current launch.
+ *
+ * `reported` is available: the session is still retained warm for a bounded
+ * continuation. `idle` (released) and `disposed` (aborted/failed/stopped) are
+ * never available, so the panel returns to the parent without waiting for a
+ * new child. A `starting` publish happens before its attempt is recorded, so it
+ * is matched against the launch attempt instead of the ledger.
+ */
+export function isTodoChildAvailable(
+  state: Pick<OrchestratorChildState, "phase" | "ref" | "attemptId"> | undefined,
+  boundRunId: string | undefined,
+  claim: TodoChildLaunchClaim | undefined,
+  epoch: TodoChildEpoch,
 ): boolean {
-  return (
-    state?.phase === "idle" &&
-    typeof state.taskId === "string" &&
-    state.taskId.length > 0
-  );
+  if (!state || !claim) return false;
+  if (!boundRunId || claim.runId !== boundRunId) return false;
+  if (claim.epoch.sessionGeneration !== epoch.sessionGeneration) return false;
+  if (claim.epoch.branchGeneration !== epoch.branchGeneration) return false;
+  if (!state.ref || state.ref !== claim.ref) return false;
+  if (!orchestratorChildOwned(state.phase)) return false;
+  if (state.phase === "starting" && state.attemptId !== claim.launchAttemptId) {
+    return false;
+  }
+  return true;
 }
 
 /** The compact detail carried by the historical child band (model excluded). */

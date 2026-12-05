@@ -66,7 +66,7 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/plan` / `/workflow` | Enter plan mode (tool gating + switches session model to planner model `high` thinking) |
 | `/build` | Enter build mode (full tools + switches session model to builder model `medium` thinking) |
 | `/rewind` | Pick checkpoint to restore |
-| `/todos` | List steps, or control the pinned panel: `/todos [show\|expand\|collapse\|hide\|auto\|clear]`. No arg lists the active list (`Child todos` in child view); `show` aliases `expand`. `clear` is parent-only and refuses in child view with `/orchestrator view parent` guidance; on parent it asks first when UI is available (headless clears immediately) |
+| `/todos` | List steps, or control the pinned panel: `/todos [show\|expand\|collapse\|hide\|auto\|clear]`. No arg lists the effective active list (`Child todos` only while the current launch owns a child panel; `Todos` otherwise); `show` aliases `expand`. `clear` is parent-only and refuses in child view with `/orchestrator view parent` guidance; on parent it asks first when UI is available (headless clears immediately) |
 | `/btw` | Queue note for next turn |
 | `/role` | Config screen: one model + thinking per role (planner/explorer/builder/reviewer tabs, custom roles included; type to filter models by `provider/id` or display name). CLI: `list`, `set <role> <provider/model> [thinking]`, `use <role\|auto>`, `add/remove/reset` |
 | `/profile` | Switch or manage model profiles (named role-model combinations). Picker: activate / edit / rename / delete / New profile… / Default… (fuzzy type-to-filter; completed actions close the picker). CLI: `list`, `show <name>`, `use <name\|none>`, `create <name>`, `edit <name>`, `rename <old> <new>`, `delete <name>`, `default [name\|none] [global\|project]`, `retarget-provider <old> <new> [global\|project] [--apply]` |
@@ -108,7 +108,7 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/orchestrator retry [rowRef]` | Start an explicitly **fresh** child for the named row (or the current/next row) with its stored instruction; a retained report-ready child is released first. A completed or cancelled run is not revivable (use `/orchestrator start`) |
 | `/orchestrator stop` | Stop the run: dispose the child and cancel the run record. The escape when the rows can no longer settle |
 | `/orchestrator say <text>` | Deliver a message to the running or paused child |
-| `/orchestrator view [child\|parent\|auto]` | Show or set which session the pinned panel and footer follow |
+| `/orchestrator view [child\|parent\|auto]` | Show or set which session the pinned panel and footer follow. `auto` follows a current owned child (including a retained report) and returns to the effective parent scope when it is released, disposed, absent or detached by a rewind; `child` falls back to that parent scope while no child is eligible; `parent` stays pinned |
 | `/orchestrator help [verb]` | Print the verb list, or the usage and guards for one verb |
 | `/prompt-refine-companion` | Internal grant-only bootstrap a `composer-transform` host invokes for prompt refinement; not a normal user command |
 
@@ -343,11 +343,16 @@ rows it already understands.
 - **TODO menu and `Auto todos`.** The four display verbs are `Auto todos`,
   `Show todos`, `Collapse todos` and `Hide todos` in the `todos` group; there is
   no computed `todos-toggle` action. They always target the active panel:
-  child while `/orchestrator view child` is active, parent otherwise. There are
+  the current owned child (including a retained report) while a launch still
+  owns it, and the effective parent list otherwise. Release, disposal, absence
+  or a rewind returns to that parent scope immediately; an explicit `parent`
+  choice stays pinned, and an explicit `child` choice falls back while no child
+  is eligible. The next fresh dispatch follows again under `auto`. There are
   no parent/child command keywords; switch
   with `/orchestrator view parent|child|auto`. The `orchestrator-view` action is
-  labelled `Show parent todos` or `Show child todos` as appropriate (child run
-  controls stay in `run-controls`). Progress counts only a non-empty active
+  labelled `Show parent todos` or `Show child todos` as appropriate and is
+  omitted while no child can own the panel (a live-but-detached child keeps its
+  operational run controls instead). Progress counts only a non-empty active
   list; no 0/0 row is fabricated.
 - **Review controls.** A running round publishes `Pause review` + `Abort
   review`; a paused round publishes `Resume review` + `Abort review`, both in

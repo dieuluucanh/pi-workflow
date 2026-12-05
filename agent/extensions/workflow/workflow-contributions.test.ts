@@ -1466,144 +1466,60 @@ test("terminal Ctrl+Alt+O toggles the child panel, including empty child, withou
   }
 });
 
-test("reload and rewind restore child panel fields without resurrecting a child", async () => {
+test("reload and rewind never resurrect a released child panel", async () => {
+  const { renderTodoWidget } = await import("./test-support.ts");
   const run = {
-    schemaVersion: 1,
-    runId: "run-restore-10",
-    title: "Restored run",
-    rows: [{ ref: "1", text: "Restored task" }],
-    currentRef: "1",
-    phase: "interrupted",
-    createdAt: 1,
-    updatedAt: 2,
+    schemaVersion: 1, runId: "run-restore-10", title: "Restored run",
+    rows: [{ ref: "1", text: "Restored task" }], currentRef: "1",
+    phase: "interrupted", createdAt: 1, updatedAt: 2,
   };
-  const childEntry = {
+  const entry = {
     mode: "build",
     orchestratorView: "child",
     orchestratorRun: run,
-    todos: [],
+    todos: [{ text: "Ordinary row", status: "pending", step: 1 }],
     todoPanel: {
-      preference: "collapsed",
-      preferenceScope: "/parent/plan.md",
-      childPreference: "hidden",
-      childPreferenceScope: "child-run:run-restore-10",
-      promptAfterSettle: true,
-      completedSignature: "parent-completion-sentinel",
+      preference: "collapsed", preferenceScope: "/parent/plan.md",
+      childPreference: "hidden", childPreferenceScope: "child-run:run-restore-10",
+      promptAfterSettle: true, completedSignature: "parent-completion-sentinel",
     },
   };
-  const staleEntry = {
-    mode: "build",
-    orchestratorView: "child",
-    orchestratorRun: run,
-    todos: [],
-    todoPanel: { preference: "collapsed", preferenceScope: "/parent/plan.md" },
-  };
-  const branch = [
-    { type: "custom", customType: "workflow", data: staleEntry },
-    { type: "custom", customType: "workflow", data: childEntry },
-    { type: "custom", customType: "workflow", data: staleEntry },
-  ];
+  const branch = [{ type: "custom", customType: "workflow", data: entry }];
   const b = await bootChildHost({ branch, terminal: true });
   try {
     await b.pi.emit("session_start", { reason: "reload" }, b.ctx);
-    // Host action publication distinguishes usable controls from a mounted
-    // widget. A saved child choice must not manufacture a child/header.
-    b.pi.events.emit("host-contributions:hello", {
-      contractVersion: 1,
-      kinds: [],
-      slots: [],
-    });
-    assert.equal(b.made.widgetCalls.some((call) =>
-      call.key === "workflow-todos" && typeof call.value === "function"), false,
-    "headerless reload never registers an empty TODO widget factory");
-    assert.ok(b.pi.commands.todos, "the active /todos controls remain registered");
+    b.pi.events.emit("host-contributions:hello", { contractVersion: 1, kinds: [], slots: [] });
     assert.equal(b.fake.created.length, 0, "restore creates no child controller or provider turn");
-    const chord = b.pi.shortcuts["ctrl+alt+o"] ?? b.pi.shortcuts["Ctrl+Alt+O"];
-    assert.ok(chord, "terminal reload retains the child-view toggle");
-    await chord.handler(b.ctx);
-    const restoredEntry = [...b.pi.entries].reverse().find((entry) => entry.type === "workflow");
-    const restoredPanel = (restoredEntry?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
-    assert.equal(restoredPanel?.childPreference, "expanded",
-      "matching saved hidden choice toggles to expanded (mismatch Auto would collapse)");
-    assert.equal(restoredPanel?.childPreferenceScope, "child-run:run-restore-10");
-    const latest = b.envelopes.at(-1);
-    assert.ok(latest);
-    for (const id of ["todos-auto", "todos-expand", "todos-collapse", "todos-hide"]) {
-      assert.ok(latest!.contributions.some((entry) => entry.id === id),
-        `headerless child still publishes ${id}`);
-    }
-    await b.pi.commands.todos.handler("show", b.ctx);
-    assert.doesNotMatch(b.made.notifies.at(-1)?.message ?? "", /No todos\./,
-      "headerless child Show stores a preference instead of refusing");
-    await b.pi.commands.todos.handler("hide", b.ctx);
-    await chord.handler(b.ctx);
-    const savedEntryAfterToggle = [...b.pi.entries].reverse().find((entry) => entry.type === "workflow");
-    const savedAfterToggle = (savedEntryAfterToggle?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
-    assert.equal(savedAfterToggle?.childPreference, "expanded",
-      "matching run scope restores hidden, and the terminal toggle expands it");
-    assert.equal(savedAfterToggle?.childPreferenceScope, "child-run:run-restore-10");
+    assert.doesNotMatch(
+      renderTodoWidget(b.made.widgetCalls, 80).join(" "),
+      /CHILD/,
+      "a saved Child view never manufactures a child header",
+    );
 
-    // session_tree resets panel baselines and replays branch entries in order;
-    // a branch with no child fields cannot inherit the prior branch's choice.
-    const otherRun = { ...run, runId: "run-restore-11" };
-    const otherBranch = [{
-      type: "custom",
-      customType: "workflow",
-      data: { mode: "build", orchestratorView: "child", orchestratorRun: otherRun, todos: [], todoPanel: {
-        preference: "collapsed", preferenceScope: "/parent/plan.md",
-        childPreference: "hidden", childPreferenceScope: "child-run:run-restore-10",
-      } },
-    }];
+    // Explicit Child has no eligible launch: it falls back to the parent list.
+    await b.pi.commands.orchestrator.handler("view child", b.ctx);
+    await b.pi.commands.todos.handler("", b.ctx);
+    assert.doesNotMatch(b.made.notifies.at(-1)?.message ?? "", /Child todos/);
+    assert.match(b.made.notifies.at(-1)?.message ?? "", /Todos \(1\)/);
+
+    // The authored child preference stays stored, unused, for a future child.
+    const panel = () => {
+      const last = [...b.pi.entries].reverse().find((item) => item.type === "workflow");
+      return (last?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
+    };
+    await b.pi.commands.todos.handler("expand", b.ctx);
+    assert.equal(panel()?.childPreference, "hidden");
+    assert.equal(panel()?.childPreferenceScope, "child-run:run-restore-10");
+
+    // A rewind replays the same branch and still shows no phantom child.
     const rewound = (await import("./test-support.ts")).makeFakeCtx({
       cwd: b.ctx.cwd,
       hasUI: true,
-      branch: otherBranch,
+      branch: [{ type: "custom", customType: "workflow", data: entry }],
     });
     await b.pi.emit("session_tree", {}, rewound.ctx);
-    assert.equal(b.fake.created.length, 0, "rewind replay does not create child work");
-    // The branch has no child fields. Its Auto baseline is effective, not the
-    // previous branch's expanded preference: the first chord collapses the
-    // empty child, then persists the new branch's run scope.
-    await chord.handler(rewound.ctx);
-    const savedRewindEntry = () => [...b.pi.entries].reverse().find((entry) => entry.type === "workflow");
-    let rewindSaved = (savedRewindEntry()?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
-    assert.equal(rewindSaved?.childPreference, "collapsed");
-    assert.equal(rewindSaved?.childPreferenceScope, "child-run:run-restore-11");
-    assert.equal(rewindSaved?.preference, "collapsed", "non-Auto parent preference is preserved");
-
-    // A later explicit Auto/null in replay overrides an earlier hidden child
-    // choice, while an omitted child panel entry after the valid record does not.
-    const overrideBranch = [
-      { type: "custom", customType: "workflow", data: { mode: "build", orchestratorView: "child", orchestratorRun: otherRun, todos: [], todoPanel: { preference: "collapsed", preferenceScope: "/parent/plan.md" } } },
-      { type: "custom", customType: "workflow", data: { mode: "build", orchestratorView: "child", orchestratorRun: otherRun, todos: [], todoPanel: { preference: "collapsed", preferenceScope: "/parent/plan.md", childPreference: "hidden", childPreferenceScope: "child-run:run-restore-11" } } },
-      { type: "custom", customType: "workflow", data: { mode: "build", orchestratorView: "child", orchestratorRun: otherRun, todos: [], todoPanel: { preference: "collapsed", preferenceScope: "/parent/plan.md" } } },
-      { type: "custom", customType: "workflow", data: { mode: "build", orchestratorView: "child", orchestratorRun: otherRun, todos: [], todoPanel: { preference: "collapsed", preferenceScope: "/parent/plan.md", childPreference: "auto", childPreferenceScope: null } } },
-    ];
-    const autoBranch = (await import("./test-support.ts")).makeFakeCtx({ cwd: b.ctx.cwd, hasUI: true, branch: overrideBranch });
-    await b.pi.emit("session_tree", {}, autoBranch.ctx);
-    await chord.handler(autoBranch.ctx);
-    rewindSaved = (savedRewindEntry()?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
-    assert.equal(rewindSaved?.childPreference, "collapsed", "explicit Auto overrides earlier hidden before the chord");
-    assert.equal(rewindSaved?.preference, "collapsed", "child replay never changes parent preference");
-    assert.equal(rewindSaved?.childPreferenceScope, "child-run:run-restore-11");
-
-    const baselineBranch = [{
-      type: "custom", customType: "workflow",
-      data: { mode: "build", orchestratorView: "child", orchestratorRun: otherRun, todos: [],
-        todoPanel: { preference: "collapsed", preferenceScope: "/parent/plan.md" } },
-    }];
-    const baselineCtx = (await import("./test-support.ts")).makeFakeCtx({ cwd: b.ctx.cwd, hasUI: true, branch: baselineBranch });
-    await b.pi.emit("session_tree", {}, baselineCtx.ctx);
-    await chord.handler(baselineCtx.ctx);
-    rewindSaved = (savedRewindEntry()?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
-    assert.equal(rewindSaved?.childPreference, "collapsed",
-      "a branch with no child fields resets to Auto before the terminal toggle");
-    assert.equal(rewindSaved?.childPreferenceScope, "child-run:run-restore-11");
-    assert.equal(rewindSaved?.preference, "collapsed", "parent choice remains independent after baseline replay");
-    assert.equal(rewound.widgetCalls.some((call) =>
-      call.key === "workflow-todos" && typeof call.value === "function"), false,
-    "child choice does not invent a header after rewind");
-    assert.ok(b.pi.commands.todos, "controls remain registered after branch replay");
+    assert.equal(b.fake.created.length, 0);
+    assert.doesNotMatch(renderTodoWidget(rewound.widgetCalls, 80).join(" "), /CHILD/);
   } finally {
     await b.cleanup();
   }
@@ -1613,10 +1529,10 @@ test("child display refreshes preserve non-default parent bookkeeping and stale 
   const { renderTodoWidget } = await import("./test-support.ts");
   const run = {
     schemaVersion: 1, runId: "row10-bookkeeping-run", title: "Bookkeeping run",
-    rows: [{ ref: "1", text: "Child work" }], currentRef: "1", phase: "running", createdAt: 1, updatedAt: 2,
+    rows: [{ ref: "1", text: "Child work" }], currentRef: "1", phase: "completed", createdAt: 1, updatedAt: 2,
   };
   const branch = [{ type: "custom", customType: "workflow", data: {
-    mode: "build", orchestratorView: "child", orchestratorRun: run,
+    mode: "orchestrator", orchestratorView: "child", orchestratorRun: run,
     todos: [{ text: "Parent pending", status: "pending", step: 1 }],
     todoPanel: { preference: "expanded", preferenceScope: "/parent/plan.md", promptAfterSettle: true,
       completedSignature: "parent-sentinel", childPreference: "expanded", childPreferenceScope: "child-run:row10-bookkeeping-run" },
@@ -1628,12 +1544,9 @@ test("child display refreshes preserve non-default parent bookkeeping and stale 
       return (entry?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
     };
     await b.pi.emit("session_start", { reason: "reload" }, b.ctx);
-    const initial = persistedPanel();
-    assert.equal(initial?.promptAfterSettle, true);
-    assert.equal(initial?.completedSignature, "parent-sentinel");
-
-    // Child view is active from boot; open and settle a real fake child without
-    // letting parent-derived rendering consume its non-default sentinels.
+    // Entering Orchestrator persists the restored delegation panel without
+    // letting ordinary Direct Build rendering consume the sentinels.
+    await b.pi.commands.orchestrator.handler("", b.ctx);
     await callHostTool(b, "orchestrator_start", { title: "Child", steps: ["work"] });
     await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do child work" });
     await b.pi.commands.todos.handler("show", b.ctx);
@@ -1648,31 +1561,18 @@ test("child display refreshes preserve non-default parent bookkeeping and stale 
     assert.equal(afterSettle?.promptAfterSettle, true);
     assert.equal(afterSettle?.completedSignature, "parent-sentinel");
 
-    // Establish a genuine stale marker from fake lifecycle events, without an
-    // actual tool mutation or provider call, then repaint the selected child.
-    await b.pi.emit("before_agent_start", { prompt: "synthetic lifecycle", messages: [] }, b.ctx);
-    const fakeToolResult = await b.pi.emit("tool_result", {
-      toolName: "edit", isError: false, input: { path: "src/route.ts" }, content: [],
-    }, b.ctx);
-    assert.ok(fakeToolResult.some((result) => JSON.stringify(result ?? null).includes("[TODO")),
-      `Build lifecycle must inject a footer: ${JSON.stringify(fakeToolResult)}`);
-    await b.pi.emit("agent_end", {
-      type: "agent_end", willRetry: false,
-      messages: [{ role: "assistant", content: [{ type: "text", text: "Working" }] }],
-    }, b.ctx);
-    await lifecycleTicks();
-    assert.ok(b.made.notifies.some((notice) => /Todo list not updated/.test(notice.message)),
-      "the fake lifecycle created a genuine stale marker");
-    await b.pi.commands.todos.handler("show", b.ctx);
-    const childRows = renderTodoWidget(b.made.widgetCalls, 80);
-    assert.doesNotMatch(childRows.join(" "), /⚠/, "child repaint does not display the parent's stale marker");
-    assert.ok(b.made.notifies.some((notice) => /Todo list not updated/.test(notice.message)),
-      "the fake lifecycle created a genuine stale marker");
-    await b.pi.commands.orchestrator.handler("view parent", b.ctx);
-    const parentRows = renderTodoWidget(b.made.widgetCalls, 80);
-    assert.doesNotMatch(parentRows.join(" "), /⚠/, "expanded parent rows do not embed the summary marker");
-    assert.ok(b.made.statusCalls.some((call) => JSON.stringify(call.value ?? null).includes("⚠")),
-      "the non-settled parent stale marker survives child repaint/settlement and parent reappearance");
+    // Release back to the delegated parent: it never inherits or clears the
+    // ordinary list's stale/bookkeeping sentinels.
+    await releaseRow(b);
+    const delegatedRows = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(delegatedRows.some((line) => /work/.test(line)), `delegated roadmap: ${delegatedRows.join(" | ")}`);
+    assert.doesNotMatch(
+      delegatedRows.join(" "),
+      /⚠/,
+      "delegated parent never shows the ordinary stale marker",
+    );
+    assert.equal(persistedPanel()?.promptAfterSettle, true);
+    assert.equal(persistedPanel()?.completedSignature, "parent-sentinel");
   } finally { await b.cleanup(); }
 });
 
@@ -1756,6 +1656,293 @@ test("desktop: progress counts follow the active child panel", async () => {
     assert.equal(after.label, "Child todos");
     assert.equal(after.total, 2, "the child panel's two rows drive the count");
     assert.equal(after.done, 1);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("released child returns TODOs to the delegated parent and Direct Build keeps its own list", async () => {
+  const { renderTodoWidget } = await import("./test-support.ts");
+  const b = await bootChildHost({ todos: [{ text: "child local row" }] });
+  try {
+    await callHostTool(b, "workflow_todo", {
+      action: "update",
+      todos: [{ text: "ordinary parent row", status: "pending" }],
+    });
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    await callHostTool(b, "orchestrator_start", {
+      title: "Delegation",
+      steps: ["Delegated row one", "Delegated row two"],
+    });
+    await callHostTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one",
+    });
+    b.fake.created[0]?.settle("row one reported");
+    await lifecycleTicks();
+
+    // The retained warm report keeps the child's own list in Auto.
+    let lines = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(lines.some((line) => /CHILD/.test(line)), `warm child header: ${lines.join(" | ")}`);
+    assert.ok(lines.some((line) => /child local row/.test(line)), `warm child rows: ${lines.join(" | ")}`);
+
+    const detail = await callHostTool(b, "orchestrator_status", { rowRef: "1" });
+    const runId = /Run (run-\S+)/.exec(detail.text)?.[1] ?? "";
+    const attemptId = /attempt (row-\S+)/.exec(detail.text)?.[1] ?? "";
+    const revision = Number(/row revision (\d+)/.exec(detail.text)?.[1]);
+    assert.ok(runId && attemptId && Number.isInteger(revision), `status identity: ${detail.text.slice(0, 300)}`);
+    const released = await callHostTool(b, "orchestrator_release", {
+      rowRef: "1",
+      expectedRunId: runId,
+      expectedAttemptId: attemptId,
+      expectedRevision: revision,
+    });
+    assert.match(released.text, /Released the report-ready Build child/);
+
+    // The FIRST release repaint is the delegated parent's roadmap.
+    lines = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(
+      lines.some((line) => /Delegated row one/.test(line)),
+      `delegated parent rows after release: ${lines.join(" | ")}`,
+    );
+    assert.doesNotMatch(lines.join(" "), /CHILD/, "no released child header");
+    assert.doesNotMatch(lines.join(" "), /child local row/, "no released child rows");
+    const envelope = b.envelopes.at(-1)!;
+    const byId = (id: string) =>
+      envelope.contributions.find((entry) => entry.id === id) as
+        | { id: string; label?: string; total?: number; command?: unknown }
+        | undefined;
+    assert.equal(byId("todos")?.label, "Todos", "Desktop progress follows the delegated parent");
+    assert.equal(byId("todos")?.total, 2);
+    assert.equal(byId("orchestrator-view"), undefined, "no Show child todos no-op after release");
+
+    // A later Direct Build gets its ordinary parent list, not the released child.
+    await b.pi.commands.build.handler("", b.ctx);
+    await callHostTool(b, "workflow_todo", {
+      action: "update",
+      todos: [{ text: "direct build row", status: "pending" }],
+    });
+    lines = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(lines.some((line) => /direct build row/.test(line)), `Direct Build rows: ${lines.join(" | ")}`);
+    assert.doesNotMatch(lines.join(" "), /CHILD/, "no released child header in Direct Build");
+    assert.doesNotMatch(lines.join(" "), /child local row/, "no released child rows in Direct Build");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+async function statusIdentity(b: ChildHostBoot, rowRef = "1") {
+  const detail = await callHostTool(b, "orchestrator_status", { rowRef });
+  const runId = /Run (run-\S+)/.exec(detail.text)?.[1] ?? "";
+  const attemptId = /attempt (row-\S+)/.exec(detail.text)?.[1] ?? "";
+  const revision = Number(/row revision (\d+)/.exec(detail.text)?.[1]);
+  assert.ok(runId && attemptId && Number.isInteger(revision), `status identity: ${detail.text.slice(0, 300)}`);
+  return { runId, attemptId, revision };
+}
+
+async function releaseRow(b: ChildHostBoot, rowRef = "1") {
+  const identity = await statusIdentity(b, rowRef);
+  return callHostTool(b, "orchestrator_release", {
+    rowRef,
+    expectedRunId: identity.runId,
+    expectedAttemptId: identity.attemptId,
+    expectedRevision: identity.revision,
+  });
+}
+
+test("a warm Continue keeps the child panel; release and the next dispatch follow in Auto", async () => {
+  const { renderTodoWidget } = await import("./test-support.ts");
+  const b = await bootChildHost({ todos: [{ text: "child local row" }] });
+  try {
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    await callHostTool(b, "orchestrator_start", {
+      title: "Continue",
+      steps: ["Delegated one", "Delegated two"],
+    });
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one" });
+    b.fake.created[0]?.settle("first report");
+    await lifecycleTicks();
+    assert.ok(renderTodoWidget(b.made.widgetCalls, 80).some((line) => /CHILD/.test(line)));
+
+    const continued = await callHostTool(b, "orchestrator_continue", {
+      rowRef: "1",
+      repair: "tighten the check",
+    });
+    assert.doesNotMatch(continued.text, /refus|not bound|unavailable/i);
+    await lifecycleTicks();
+    const warm = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(warm.some((line) => /CHILD/.test(line)), `warm continue keeps the child: ${warm.join(" | ")}`);
+    assert.doesNotMatch(warm.join(" "), /Delegated one/, "no Parent flash between retained rounds");
+
+    // Release the retained round, then a fresh dispatch must follow in Auto.
+    b.fake.created[0]?.settle("second report");
+    await lifecycleTicks();
+    const released = await releaseRow(b);
+    assert.match(released.text, /Released/);
+    const parent = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(parent.some((line) => /Delegated one/.test(line)), `release shows Parent: ${parent.join(" | ")}`);
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Fresh row one" });
+    assert.equal(b.fake.created.length, 2, "the next dispatch starts exactly one fresh child");
+    const fresh = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(fresh.some((line) => /CHILD/.test(line)), `fresh dispatch follows in Auto: ${fresh.join(" | ")}`);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("session_tree detaches owned child TODO presentation until a fresh launch", async () => {
+  const { renderTodoWidget } = await import("./test-support.ts");
+  for (const settle of [false, true]) {
+    const branch: Array<{ type: string; customType?: string; data?: unknown }> = [];
+    const b = await bootChildHost({ branch, todos: [{ text: "child local row" }] });
+    try {
+      await b.pi.commands.orchestrator.handler("", b.ctx);
+      await callHostTool(b, "orchestrator_start", {
+        title: `Tree ${settle ? "reported" : "running"}`,
+        steps: ["Delegated one", "Delegated two"],
+      });
+      await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one" });
+      if (settle) {
+        b.fake.created[0]?.settle("report");
+        await lifecycleTicks();
+      }
+      assert.ok(renderTodoWidget(b.made.widgetCalls, 80).some((line) => /CHILD/.test(line)));
+
+      // The branch replays the current persisted workflow entries.
+      branch.push(...b.pi.entries.filter((entry) => entry.type === "workflow"));
+      await b.pi.emit("session_tree", {}, b.ctx);
+      await lifecycleTicks();
+
+      const parent = renderTodoWidget(b.made.widgetCalls, 80);
+      assert.ok(parent.some((line) => /Delegated one/.test(line)), `rewind shows Parent: ${parent.join(" | ")}`);
+      assert.doesNotMatch(parent.join(" "), /CHILD/, "rewind detaches the child header");
+      const envelope = b.envelopes.at(-1)!;
+      assert.equal(
+        envelope.contributions.find((entry) => entry.id === "orchestrator-view"),
+        undefined,
+        "no Show child todos no-op while the panel is detached",
+      );
+
+      await b.pi.commands.orchestrator.handler("view child", b.ctx);
+      const explicit = renderTodoWidget(b.made.widgetCalls, 80);
+      assert.ok(
+        explicit.some((line) => /Delegated one/.test(line)),
+        `explicit Child falls back after rewind: ${explicit.join(" | ")}`,
+      );
+      assert.equal(b.fake.created[0]?.promptCalls, 1, "the attached child keeps running untouched");
+
+      // End its custody, then a fresh dispatch re-arms the toggle in Auto.
+      await b.pi.commands.orchestrator.handler("abort", b.ctx);
+      await lifecycleTicks();
+      await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Fresh row" });
+      const freshView = b.envelopes
+        .at(-1)!
+        .contributions.find((entry) => entry.id === "orchestrator-view") as
+        | { label?: string }
+        | undefined;
+      assert.ok(freshView, "a fresh launch advertises the TODO toggle again");
+      assert.equal(freshView.label, "Show parent todos");
+      await b.pi.commands.orchestrator.handler("view parent", b.ctx);
+      assert.ok(renderTodoWidget(b.made.widgetCalls, 80).some((line) => /Delegated one/.test(line)));
+      const toggle = b.envelopes
+        .at(-1)!
+        .contributions.find((entry) => entry.id === "orchestrator-view") as
+        | { label?: string; command?: unknown }
+        | undefined;
+      assert.equal(toggle?.label, "Show child todos");
+    } finally {
+      await b.cleanup();
+    }
+  }
+});
+
+test("delegated repaint leaves ordinary Direct Build bookkeeping untouched", async () => {
+  const { renderTodoWidget } = await import("./test-support.ts");
+  const branch = [{
+    type: "custom",
+    customType: "workflow",
+    data: {
+      mode: "build",
+      todos: [{ text: "ordinary row", status: "completed", step: 1 }],
+      todoPanel: {
+        preference: "expanded",
+        preferenceScope: "/parent/plan.md",
+        promptAfterSettle: true,
+        completedSignature: "ordinary-sentinel",
+      },
+    },
+  }];
+  const b = await bootChildHost({ branch, todos: [{ text: "child local row" }] });
+  try {
+    const persistedPanel = () => {
+      const entry = [...b.pi.entries].reverse().find((item) => item.type === "workflow");
+      return (entry?.data as { todoPanel?: Record<string, unknown> } | undefined)?.todoPanel;
+    };
+    await b.pi.emit("session_start", { reason: "reload" }, b.ctx);
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    await callHostTool(b, "orchestrator_start", {
+      title: "Delegated",
+      steps: ["Delegated one", "Delegated two"],
+    });
+    assert.equal(persistedPanel()?.promptAfterSettle, true, "restored ordinary prompt flag");
+    assert.equal(persistedPanel()?.completedSignature, "ordinary-sentinel", "restored ordinary signature");
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one" });
+    b.fake.created[0]?.settle("report");
+    await lifecycleTicks();
+
+    // Release repaints the DELEGATED parent list, which must not consume the
+    // ordinary list's prompt/completion bookkeeping.
+    await releaseRow(b);
+    assert.equal(persistedPanel()?.promptAfterSettle, true, "delegated repaint keeps the ordinary prompt flag");
+    assert.equal(
+      persistedPanel()?.completedSignature,
+      "ordinary-sentinel",
+      "delegated repaint keeps the ordinary completion signature",
+    );
+    assert.ok(renderTodoWidget(b.made.widgetCalls, 80).some((line) => /Delegated one/.test(line)), "delegated roadmap stays visible");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("skip and stop release the child panel and the next row still follows in Auto", async () => {
+  const { renderTodoWidget } = await import("./test-support.ts");
+  const b = await bootChildHost({ todos: [{ text: "child local row" }] });
+  try {
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    await callHostTool(b, "orchestrator_start", {
+      title: "Skip",
+      steps: ["Delegated one", "Delegated two"],
+    });
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one" });
+    b.fake.created[0]?.settle("done");
+    await lifecycleTicks();
+    assert.ok(renderTodoWidget(b.made.widgetCalls, 80).some((line) => /CHILD/.test(line)));
+
+    const identity = await statusIdentity(b);
+    const skipped = await callHostTool(b, "orchestrator_skip", {
+      rowRef: "1",
+      expectedRunId: identity.runId,
+      expectedAttemptId: identity.attemptId,
+      expectedRevision: identity.revision,
+      kind: "unresolved",
+      reason: "test unwind of the reported row",
+    });
+    assert.doesNotMatch(skipped.text, /refus/i);
+    const parent = renderTodoWidget(b.made.widgetCalls, 80);
+    assert.ok(parent.some((line) => /Delegated two/.test(line)), `skip shows Parent: ${parent.join(" | ")}`);
+    assert.doesNotMatch(parent.join(" "), /CHILD/, "skip detaches the released child header");
+
+    // The next row still starts its own child in Auto, then stop returns Parent.
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "2", instructions: "Do row two" });
+    assert.ok(renderTodoWidget(b.made.widgetCalls, 80).some((line) => /CHILD/.test(line)));
+    await b.pi.commands.orchestrator.handler("stop", b.ctx);
+    await lifecycleTicks();
+    assert.doesNotMatch(
+      renderTodoWidget(b.made.widgetCalls, 80).join(" "),
+      /CHILD/,
+      "stop disposes the child and shows the parent scope",
+    );
   } finally {
     await b.cleanup();
   }

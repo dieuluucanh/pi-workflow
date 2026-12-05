@@ -43,6 +43,16 @@ All notable changes to this package are documented in this file.
 
 ### Fixed
 
+- A released, disposed, absent or presentation-detached Orchestrator child no
+  longer keeps the pinned TODO panel. Auto returns to the effective parent scope
+  (the delegated roadmap in Orchestrator, the ordinary list in Direct Build) as
+  soon as custody ends, including a branch rewind; a fresh dispatch follows
+  again. Explicit `parent` stays pinned, explicit `child` falls back while no
+  child is eligible, and the released snapshot plus `orchestrator_status`
+  history remain available. This reverses the earlier behavior that kept showing
+  a released child's final task-local list; it does not settle a dormant run or
+  change what `/todos clear` deletes.
+
 - The Orchestrator parent now honours `workflow.commitPolicy` for an accepted
   row: `allow` commits the eligible row-owned delta, `ask` asks once through the
   host UI and commits only on approval, and `never` advances without writing Git

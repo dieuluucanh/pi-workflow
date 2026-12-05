@@ -327,12 +327,10 @@ import {
   type OrchestratorRunRow,
   type OrchestratorRunStep,
 } from "./orchestrator-run.ts";
-import { FILE_WRITE_TOOLS } from "./edit-policy.ts";
 import { runBoundedGitSync } from "./git-bounded.ts";
 import {
   createParentCustodyFence,
   parentMutationRefusal,
-  shellCommandMayMutate,
 } from "./parent-exclusion.ts";
 import {
   ATTEMPT_CAP_CODE,
@@ -440,8 +438,10 @@ import {
   ORCHESTRATOR_CHILD_BAND_ENTRY,
   ORCHESTRATOR_CHILD_TRANSCRIPT_ENTRY,
   formatOrchestratorChildProgress,
-  orchestratorChildSettled,
+  isTodoChildAvailable,
   registerOrchestratorChildRenderers,
+  type TodoChildEpoch,
+  type TodoChildLaunchClaim,
 } from "./orchestrator-child-view.ts";
 import { orchestratorChildTeardowns } from "./orchestrator-child-teardown.ts";
 import {
@@ -1232,6 +1232,14 @@ export default function workflowExtension(
   /** In-process Build child for the current row (no window/tab). */
   let orchestratorChild: OrchestratorChildController | undefined;
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
+  /**
+   * The launch that currently owns child TODO presentation. Runtime-only: a
+   * released/disposed child keeps its snapshot for status, but it may only be
+   * shown while this claim, the bound run/row and the epoch still agree.
+   */
+  let todoChildLaunchClaim: TodoChildLaunchClaim | undefined;
+  /** Display-only branch epoch; a rewind detaches child TODO presentation. */
+  let todoChildBranchGeneration = 0;
   /** One repaint clock for the child's elapsed time; created on first need. */
   let orchestratorStatsClock: StatsClock | undefined;
   let orchestratorChildUi: ChildUiBridge | undefined;
@@ -2242,23 +2250,48 @@ export default function workflowExtension(
   }
 
   /**
+   * The display epoch and bound run a child TODO panel must belong to. A
+   * terminal run, another mode and a rewind all detach the panel; the child
+   * itself keeps running/retained so status and routing are unaffected.
+   */
+  function todoChildEpoch(): TodoChildEpoch {
+    return {
+      sessionGeneration: modeSessionGeneration,
+      branchGeneration: todoChildBranchGeneration,
+    };
+  }
+
+  function todoChildBoundRunId(): string | undefined {
+    const run = orchestratorRun;
+    if (!run || workflowMode !== "orchestrator") return undefined;
+    if (isTerminalRunPhase(run.phase)) return undefined;
+    if (todoChildLaunchClaim && !runRow(run, todoChildLaunchClaim.ref)) {
+      return undefined;
+    }
+    return run.runId;
+  }
+
+  /** The one availability decision shared by the panel, footer and Desktop. */
+  function childTodoAvailable(): boolean {
+    return isTodoChildAvailable(
+      orchestratorChild?.state(),
+      todoChildBoundRunId(),
+      todoChildLaunchClaim,
+      todoChildEpoch(),
+    );
+  }
+
+  /**
    * Which TODO list the pinned panel shows. `child` is a display toggle only:
    * prompt routing and the durable roadmap never change.
-   */
-  /**
-   * An owned child (live or report-ready/warm) keeps the child panel; a
-   * RELEASED child is `idle` with a task id, and its final list is still worth
-   * showing even though the session is gone.
+   *
+   * A child is shown only while its launch still owns the current session,
+   * branch and bound run. A released (`idle`) or disposed child keeps its
+   * snapshot for status, but never takes the panel back.
    */
   function childPanelActive(): boolean {
-    const state = orchestratorChild?.state();
-    const phase = state?.phase;
-    const live = orchestratorChildOwned(phase);
-    return (
-      orchestratorChildView === "child" ||
-      (orchestratorChildView === "auto" &&
-        (live || orchestratorChildSettled(state)))
-    );
+    if (orchestratorChildView === "parent") return false;
+    return childTodoAvailable();
   }
 
   function activeTodoPanel(cwd: string) {
@@ -2267,6 +2300,7 @@ export default function workflowExtension(
       !isChild &&
       workflowMode === "orchestrator" &&
       orchestratorRun !== undefined;
+    const isOrdinary = !isChild && !delegationList;
     const items = isChild
       ? childPanelItems()
       : delegationList
@@ -2307,14 +2341,16 @@ export default function workflowExtension(
       preference: rawPreference,
       preferenceScope,
       scopeKey,
-      promptAfterSettle: isChild ? false : todos.promptAfterSettle,
-      stale: isChild ? false : todoStale,
+      promptAfterSettle: isOrdinary ? todos.promptAfterSettle : false,
+      stale: isOrdinary ? todoStale : false,
       mode,
       ...(isChild ? { showWhenEmpty: true } : {}),
     });
     return {
       target: isChild ? "child" as const : "parent" as const,
       isChild,
+      isOrdinary,
+      childAvailable: childTodoAvailable(),
       items,
       mode,
       rawPreference,
@@ -2331,10 +2367,11 @@ export default function workflowExtension(
   function refreshTodoPanel(ctx: ExtensionContext) {
     const cwd = (ctx as any)?.cwd ?? process.cwd();
     const panel = activeTodoPanel(cwd);
-    const { items, isChild, header, view, mode, widgetContentAvailable } = panel;
-    // These are parent execution/presentation bookkeeping, never child-panel
-    // effects. Child rendering and settlement must leave them untouched.
-    if (!isChild) {
+    const { items, isOrdinary, header, view, mode, widgetContentAvailable } = panel;
+    // These are ORDINARY-parent execution/presentation bookkeeping, never
+    // child- or delegation-panel effects. Repainting the delegated roadmap or a
+    // child must leave Direct Build completion state untouched.
+    if (isOrdinary) {
       if (!view.settled && todos.promptAfterSettle) {
         todos.promptAfterSettle = false;
       }
@@ -2349,7 +2386,7 @@ export default function workflowExtension(
       items,
       state: view.state,
       mode,
-      stale: isChild ? false : todoStale,
+      stale: view.stale,
     })}|${panel.target}|${header ?? ""}|${widgetContentAvailable ? "content" : "empty"}`;
     if (contentKey === todoPanelAppliedKey) return view;
     todoPanelAppliedKey = contentKey;
@@ -2547,6 +2584,8 @@ export default function workflowExtension(
           todoTotal?: number;
         };
         view?: "auto" | "parent" | "child";
+        /** The child TODO panel may be shown for the current launch. */
+        childTodoAvailable?: boolean;
       }
     | undefined {
     const run = orchestratorRun;
@@ -2599,6 +2638,7 @@ export default function workflowExtension(
           }
         : {}),
       view: orchestratorChildView,
+      childTodoAvailable: childTodoAvailable(),
     };
   }
 
@@ -8549,16 +8589,19 @@ export default function workflowExtension(
       const lockKind = reviewModeLockKindNow();
       const cycleDisabledReason =
         lockKind === undefined ? undefined : reviewModeLockNotice(lockKind);
-      // The footer must report the list the pinned panel is actually showing.
-      const childPanel = childPanelActive();
-      const panelItems = childPanel ? childPanelItems() : todos.items;
+      // The footer must report the list the pinned panel is actually showing:
+      // the delegated roadmap in Orchestrator and the ordinary list in Direct
+      // Build. One projection prevents TUI/Desktop disagreement.
+      const panel = activeTodoPanel((currentSessionCtx as any)?.cwd ?? process.cwd());
+      const panelItems = panel.items;
+      const childPanel = panel.isChild;
       const handoff = handoffContributionInput();
       const buildSet = (handoffInput: WorkflowHandoffInput | undefined) =>
         buildWorkflowContributions({
           mode: workflowMode,
           done: panelItems.filter((item) => isDone(item)).length,
           total: panelItems.length,
-          stale: childPanel ? false : todoStale,
+          stale: panel.view.stale,
           // The composer's mode label references this action; never advertise
           // it when the command could not be registered.
           cycleAvailable: modeCycleCommandRegistered,
@@ -15779,6 +15822,9 @@ export default function workflowExtension(
       orchestratorLimitsFor(owner).config,
     );
     const controller = ensureOrchestratorChildController(owner);
+    // Capture the presentation epoch BEFORE the first await: a late launch may
+    // not bind the panel to a session or branch that has already moved on.
+    const launchEpoch = todoChildEpoch();
     const prepared = await controller.prepare({
       taskId,
       attemptId,
@@ -15798,6 +15844,25 @@ export default function workflowExtension(
       };
     }
     orchestratorPendingInstruction = { attemptId, text: instructions };
+    // The runtime-only launch claim this child TODO panel belongs to. The
+    // controller's synchronous `starting` publish follows, so availability must
+    // already agree with the captured epoch and the still-bound run/row.
+    const claim: TodoChildLaunchClaim = {
+      runId: run.runId,
+      ref: row.ref,
+      launchAttemptId: attemptId,
+      epoch: launchEpoch,
+    };
+    const claimStillCurrent =
+      launchEpoch.sessionGeneration === modeSessionGeneration &&
+      launchEpoch.branchGeneration === todoChildBranchGeneration &&
+      orchestratorRun?.runId === run.runId &&
+      Boolean(orchestratorRun && runRow(orchestratorRun, row.ref));
+    let installedClaim: TodoChildLaunchClaim | undefined;
+    if (claimStillCurrent) {
+      todoChildLaunchClaim = claim;
+      installedClaim = claim;
+    }
     // The ONE authoritative fresh-round admission. It runs inside the
     // controller's commit fence: after session creation and model preflight,
     // before `running` is published, the subscription is installed or the
@@ -15878,6 +15943,9 @@ export default function workflowExtension(
     );
     if (!started.ok) {
       orchestratorPendingInstruction = undefined;
+      if (installedClaim && todoChildLaunchClaim === installedClaim) {
+        todoChildLaunchClaim = undefined;
+      }
       const charged = admission?.ok === true ? admission : undefined;
       if (!charged) {
         // Pre-prompt refusal (cap, stale identity, oversize, create failure):
@@ -18032,7 +18100,8 @@ export default function workflowExtension(
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
     modeSessionGeneration += 1;
-    // A reload never replays an approval: the issued/setup record is memory-only.
+    // A new session lifetime owns no child TODO presentation of its own.
+    todoChildLaunchClaim = undefined;
     clearKickoffAuthority();
     // Managed worker identity first: every later handler (prompt context, the
     // readiness gate, handoff suppression) reads it.
@@ -18774,6 +18843,7 @@ export default function workflowExtension(
     // The session is going away: queued transitions must observe a stale
     // lifetime and stop before persisting/publishing with this context.
     modeSessionGeneration += 1;
+    todoChildLaunchClaim = undefined;
     // The external plan-mode bridge is owned by this session lifetime; drop it
     // so a reload starts with zero listeners and no duplicate subscriptions.
     try {
@@ -18900,6 +18970,11 @@ export default function workflowExtension(
   });
 
   pi.on("session_tree", async (_event, ctx) => {
+    // A rewind is a presentation boundary even when the controller survives:
+    // its TODO panel detaches until the next fresh launch. Custody, the report
+    // and routing are untouched.
+    todoChildBranchGeneration += 1;
+    todoChildLaunchClaim = undefined;
     custodyFence.invalidate();
     // A rewind changes the active branch: a previous request's shell budget
     // must not follow it.
@@ -23721,6 +23796,15 @@ export default function workflowExtension(
         }
       },
       onState: (state) => {
+        // A release (`idle`) or disposal ends this launch's TODO presentation
+        // immediately, before the repaint below. Compare the attempt so a late
+        // terminal event from an older generation cannot clear a newer launch.
+        if (
+          (state.phase === "idle" || state.phase === "disposed") &&
+          todoChildLaunchClaim?.launchAttemptId === state.attemptId
+        ) {
+          todoChildLaunchClaim = undefined;
+        }
         try {
           updateStatusIfBound();
           const phase = state.phase;

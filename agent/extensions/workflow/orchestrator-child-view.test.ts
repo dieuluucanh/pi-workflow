@@ -13,7 +13,8 @@ import assert from "node:assert/strict";
 import {
   formatOrchestratorChildProgress,
   formatOrchestratorChildStatus,
-  orchestratorChildSettled,
+  isTodoChildAvailable,
+  type TodoChildLaunchClaim,
 } from "./orchestrator-child-view.ts";
 import type { OrchestratorChildState } from "./orchestrator-child-controller.ts";
 
@@ -38,15 +39,76 @@ test("child status: idle and disposed render nothing", () => {
   assert.equal(formatOrchestratorChildStatus(state({ phase: "disposed" })), "");
 });
 
-test("a settled child is idle with a task id, and stays visible to the panel", () => {
-  assert.equal(orchestratorChildSettled(undefined), false);
-  assert.equal(orchestratorChildSettled({ phase: "idle" }), false);
-  assert.equal(orchestratorChildSettled({ phase: "running", taskId: "t" }), false);
-  assert.equal(orchestratorChildSettled({ phase: "idle", taskId: "" }), false);
+test("a released child is NOT available to the panel", () => {
+  const epoch = { sessionGeneration: 1, branchGeneration: 0 };
+  const claim: TodoChildLaunchClaim = {
+    runId: "run-1",
+    ref: "2",
+    launchAttemptId: "a1",
+    epoch,
+  };
+  assert.equal(isTodoChildAvailable(undefined, "run-1", claim, epoch), false);
   assert.equal(
-    orchestratorChildSettled({ phase: "idle", taskId: "row-1" }),
+    isTodoChildAvailable({ phase: "running", ref: "2", attemptId: "a1" }, "run-1", claim, epoch),
     true,
-    "idle + taskId is the settled predicate shared by status and the panel",
+    "the current owned launch keeps the child panel",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "reported", ref: "2", attemptId: "a2" }, "run-1", claim, epoch),
+    true,
+    "a retained report stays visible even after a Continue round records a new attempt",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "idle", ref: "2", attemptId: "a1" }, "run-1", claim, epoch),
+    false,
+    "a released snapshot is never the panel again",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "disposed", ref: "2", attemptId: "a1" }, "run-1", claim, epoch),
+    false,
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "starting", ref: "2", attemptId: "a1" }, "run-1", claim, epoch),
+    true,
+    "starting is matched before its attempt reaches the ledger",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "starting", ref: "2", attemptId: "other" }, "run-1", claim, epoch),
+    false,
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "running", ref: "2", attemptId: "a1" }, "run-2", claim, epoch),
+    false,
+    "another bound run cannot show this child",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "running", ref: "3", attemptId: "a1" }, "run-1", claim, epoch),
+    false,
+  );
+  assert.equal(
+    isTodoChildAvailable(
+      { phase: "running", ref: "2", attemptId: "a1" },
+      "run-1",
+      claim,
+      { ...epoch, sessionGeneration: 2 },
+    ),
+    false,
+    "a new session lifetime detaches the claim",
+  );
+  assert.equal(
+    isTodoChildAvailable(
+      { phase: "running", ref: "2", attemptId: "a1" },
+      "run-1",
+      claim,
+      { ...epoch, branchGeneration: 1 },
+    ),
+    false,
+    "a rewind detaches TODO presentation even for a still-owned child",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "running", ref: "2", attemptId: "a1" }, "run-1", undefined, epoch),
+    false,
+    "without a launch claim there is no presentation ownership",
   );
 });
 
@@ -160,27 +222,33 @@ test("child status: hostile content stays on one bounded line", () => {
   assert.ok(line.length < 160, `bounded: ${line.length}`);
 });
 
-// ── Warm/released guidance: `reported` is NOT settled ─────────────────
+// ── Warm/released guidance: only an owned launch owns the panel ───────
 
-test("a report-ready child is warm, never reported as settled", () => {
-  // `settled` is the RELEASED contract (idle + task id). A retained `reported`
-  // child must not look settled to the panel or the status line, because the
-  // parent still has to accept, continue or let the grace window expire.
+test("a report-ready child is warm, while a released one detaches", () => {
+  const epoch = { sessionGeneration: 4, branchGeneration: 2 };
+  const claim: TodoChildLaunchClaim = {
+    runId: "run-1",
+    ref: "2",
+    launchAttemptId: "a1",
+    epoch,
+  };
   assert.equal(
-    orchestratorChildSettled({ phase: "reported", taskId: "task-2" }),
-    false,
-  );
-  assert.equal(
-    orchestratorChildSettled({ phase: "idle", taskId: "task-2" }),
+    isTodoChildAvailable({ phase: "reported", ref: "2", attemptId: "a1" }, "run-1", claim, epoch),
     true,
-    "only a released child is settled",
+    "a retained report is still the current launch",
   );
-  assert.equal(orchestratorChildSettled({ phase: "idle" }), false);
   assert.equal(
-    orchestratorChildSettled({ phase: "running", taskId: "task-2" }),
+    isTodoChildAvailable({ phase: "idle", ref: "2", attemptId: "a1" }, "run-1", claim, epoch),
+    false,
+    "release hands the panel back immediately",
+  );
+  assert.equal(
+    isTodoChildAvailable({ phase: "running", ref: "2", attemptId: "a1" }, "run-1", claim, {
+      sessionGeneration: 4,
+      branchGeneration: 3,
+    }),
     false,
   );
-  assert.equal(orchestratorChildSettled(undefined), false);
 });
 
 test("a report-ready child keeps its whole status line, without settle wording", () => {

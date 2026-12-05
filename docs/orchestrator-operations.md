@@ -532,10 +532,18 @@ completion signals and cold-start retries all contributed.
 ## Panels and model switches
 
 `/orchestrator view` selects the parent or child TODO panel and telemetry.
-`/todos` and Terminal `Ctrl+Alt+O` target that active panel. Child Auto/Show/
+`auto` follows a current owned child, including a retained report, and returns
+to the effective parent scope as soon as the child is released, disposed or
+absent. A branch rewind detaches child TODO presentation even when the child
+still runs and the same run/row is restored; custody, reports and routing are
+unchanged, and a fresh launch follows again. Explicit `parent` stays pinned;
+explicit `child` falls back to that parent scope while no child is eligible.
+Historical child evidence remains available through `orchestrator_status`.
+`/todos` and Terminal `Ctrl+Alt+O` target the effective panel. Child Auto/Show/
 Collapse/Hide preference is independent and scoped to its run; parent preference
 remains plan-scoped. `/todos clear` refuses in child view. Generic host action
-groups expose the same choices, including empty/headerless states.
+groups expose the same choices, including empty/headerless states, and omit the
+child TODO toggle while a live child is detached from presentation.
 
 Profile/role changes switch live owners in place at the next provider request,
 without aborting the current request. Each owner gets a durable model-switch
