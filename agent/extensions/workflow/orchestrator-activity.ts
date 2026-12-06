@@ -68,6 +68,18 @@ export interface OrchestratorActivityInput {
    * previous child must never present Working.
    */
   owned?: boolean;
+  /**
+   * The PARENT session is running a turn (`ctx.isIdle() === false`).
+   *
+   * Only the warm retained-report branch uses it: `Report ready` alone says a
+   * completed child is still available, which reads as inert while the parent
+   * is actually working on it. Every other branch already describes an
+   * executing child, a specific transition, or the operator's next action, so
+   * blending `Working` into it would be contradictory (and a stop must never
+   * render as Working). A busy parent with no Orchestrator guidance returns
+   * `undefined` on purpose: both hosts already draw their own busy indicator.
+   */
+  parentWorking?: boolean;
 }
 
 export interface OrchestratorActivity {
@@ -160,10 +172,20 @@ export function orchestratorActivity(
     // The report is recorded and the SAME child/session is retained warm for a
     // bounded continue window. It is neither Working nor Verifying, and it is
     // NOT "already released": the two repair routes are distinct.
+    //
+    // A busy PARENT changes the reading: the guidance is now being acted on, so
+    // the line says so. Both variants keep the exact same commands and the same
+    // Esc ownership (`swallow`): the child is still retained and a repeat press
+    // must never become an implicit continue/abort.
+    const parentWorking = input.parentWorking === true;
     return {
-      line: `Report ready · warm child retained · ${REPAIR_CMD} · ${FRESH_CMD}`,
-      compact: "Report ready · warm",
-      busy: false,
+      line: parentWorking
+        ? `Working · Report ready · warm child retained · ${REPAIR_CMD} · ${FRESH_CMD}`
+        : `Report ready · warm child retained · ${REPAIR_CMD} · ${FRESH_CMD}`,
+      compact: parentWorking
+        ? "Working · Report ready · warm"
+        : "Report ready · warm",
+      busy: parentWorking,
       paused: false,
       esc: "swallow",
     };

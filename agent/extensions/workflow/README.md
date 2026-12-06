@@ -401,6 +401,19 @@ rows it already understands.
   entirely, so the reviewer's message is never overwritten; when the extension
   owns the turn it clears only a message it set, and visibility is not used as
   a liveness hack over a native retry/compaction indicator.
+- **Busy parent + retained report.** A reported child is retained warm after it
+  settles, and the parent may immediately run a turn on that report. While the
+  parent works (`ctx.isIdle() === false`, Orchestrator mode, no Review round),
+  the retained-report line is prefixed with `Working · ` so it does not read as
+  inert; the child's Esc ownership (`swallow`) and both repair commands are
+  unchanged. The Desktop working message is written in that specific state even
+  though the host is busy, and the prefix is removed on the parent's final
+  `agent_settled` (never on `agent_end`, which may still retry). A busy parent
+  with no report or recovery guidance writes nothing: both hosts already draw
+  their own busy indicator. The in-process child loads the same extension, so
+  every parent-only repaint is gated on the child marker being absent. The
+  Terminal no-editor compatibility widget is unchanged and simply receives the
+  same projected line.
 
 #### Contribution compatibility
 

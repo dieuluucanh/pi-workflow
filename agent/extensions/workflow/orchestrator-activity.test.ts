@@ -400,6 +400,123 @@ test("activity: a report-ready child is warm, not Working/Verifying/released", (
   );
 });
 
+test("activity: a busy parent prefixes only the retained report line", () => {
+  const active = orchestratorActivity({
+    child: { phase: "reported" } as never,
+    escAvailable: true,
+    parentWorking: true,
+  });
+  assert.ok(active);
+  assert.equal(
+    active.line,
+    "Working · Report ready · warm child retained · /orchestrator resume to repair on the warm session · /orchestrator retry starts a fresh child",
+  );
+  assert.equal(active.compact, "Working · Report ready · warm");
+  assert.equal(active.busy, true);
+  assert.equal(active.paused, false);
+  assert.equal(active.esc, "swallow");
+  assert.ok(active.line.length <= 140, `${active.line.length} > 140`);
+  assert.ok(active.compact.length <= MAX_COMPACT);
+
+  // The idle variant is unchanged, byte for byte.
+  const idle = orchestratorActivity({
+    child: { phase: "reported" } as never,
+    escAvailable: true,
+  });
+  assert.ok(idle);
+  assert.equal(
+    idle.line,
+    "Report ready · warm child retained · /orchestrator resume to repair on the warm session · /orchestrator retry starts a fresh child",
+  );
+  assert.equal(idle.compact, "Report ready · warm");
+  assert.equal(idle.busy, false);
+
+  // Esc ownership is identical: the child still owns the repeated press.
+  assert.equal(active.esc, "swallow");
+  assert.equal(
+    orchestratorEscAction({
+      child: { phase: "reported" } as never,
+      escAvailable: true,
+      parentWorking: true,
+    }),
+    "swallow",
+  );
+});
+
+test("activity: a busy parent leaves every non-report branch untouched", () => {
+  const cases: Array<{
+    name: string;
+    input: OrchestratorActivityInput;
+  }> = [
+    {
+      name: "stopping",
+      input: input(undefined, { runPhase: "stopping" }),
+    },
+    {
+      name: "reconciliation",
+      input: input(undefined, {
+        runPhase: "interrupted",
+        stopIntentState: "reconciliation_required",
+      }),
+    },
+    { name: "starting", input: input({ phase: "starting" } as never) },
+    {
+      name: "forwarded dialog",
+      input: input({ phase: "running" } as never, { awaitingDialog: true }),
+    },
+    {
+      name: "retrying",
+      input: input({ phase: "running", retrying: true } as never),
+    },
+    { name: "running", input: input({ phase: "running" } as never) },
+    {
+      name: "pause pending",
+      input: input({ phase: "paused", pausePending: true } as never),
+    },
+    { name: "paused", input: input({ phase: "paused" } as never) },
+    { name: "verifying", input: input({ phase: "settling" } as never) },
+    {
+      name: "held row",
+      input: input(undefined, { runPhase: "idle", heldRowRef: "1" }),
+    },
+    {
+      name: "blocked run",
+      input: input(undefined, { runPhase: "blocked", blockedReason: "check failed" }),
+    },
+    { name: "paused run", input: input(undefined, { runPhase: "paused" }) },
+  ];
+
+  for (const { name, input: base } of cases) {
+    const idle = orchestratorActivity(base);
+    const busy = orchestratorActivity({ ...base, parentWorking: true });
+    assert.ok(idle, `${name}: idle activity`);
+    assert.ok(busy, `${name}: busy activity`);
+    assert.deepEqual(busy, idle, `${name} must not change while the parent works`);
+  }
+});
+
+test("activity: a busy parent with no guidance adds no Working line", () => {
+  // Both hosts already draw their own busy indicator; an extension-authored
+  // bare `Working` would only overwrite richer host text.
+  assert.equal(orchestratorActivity({ parentWorking: true }), undefined);
+  assert.equal(
+    orchestratorActivity({ runPhase: "running", parentWorking: true }),
+    undefined,
+  );
+  assert.equal(
+    orchestratorActivity(
+      input({ phase: "idle", todos: [] } as never, { parentWorking: true }),
+    ),
+    undefined,
+  );
+  assert.equal(
+    orchestratorActivity(
+      input({ phase: "disposed", todos: [] } as never, { parentWorking: true }),
+    ),
+    undefined,
+  );
+});
+
 test("activity: an unproven stop is never rendered as Working or idle", () => {
   const stopping = orchestratorActivity(
     input(undefined, {

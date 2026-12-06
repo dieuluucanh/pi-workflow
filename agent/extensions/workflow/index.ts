@@ -2720,12 +2720,48 @@ export default function workflowExtension(
   const ORCHESTRATOR_ACTIVITY_WIDGET = "workflow-orchestrator-activity";
 
   /**
+   * True only for the PARENT session while it runs a turn in Orchestrator mode.
+   *
+   * The in-process child loads this same extension and fires its own agent
+   * hooks, so the child instance must never project a parent Working line. A
+   * missing or throwing `isIdle` leaves the existing guidance untouched.
+   */
+  function parentWorkingFor(ctx: ExtensionContext | undefined): boolean {
+    try {
+      if (!ctx || inProcessChildContext !== undefined) return false;
+      if (workflowMode !== "orchestrator") return false;
+      if (reviewTurn !== "idle") return false;
+      if (typeof (ctx as any).isIdle !== "function") return false;
+      return (ctx as any).isIdle() === false;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Repaint only the composer from a parent run boundary (start/settle). Full
+   * `updateStatus` is deliberately not used here: it reads policies and
+   * republishes contributions, which a turn boundary does not change.
+   */
+  function refreshParentComposer(ctx: ExtensionContext | undefined): void {
+    try {
+      if (!ctx || inProcessChildContext !== undefined) return;
+      if (workflowMode !== "orchestrator") return;
+      syncOrchestratorComposer(ctx);
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  /**
    * One composer projection for Parent, Child and Auto views.
    *
    * The view only swaps the pinned TODO panel; it must never hide or rename the
    * live child activity, because both views share one composer.
    */
-  function composerActivity(): ReturnType<typeof orchestratorActivity> {
+  function composerActivity(
+    parentCtx?: ExtensionContext,
+  ): ReturnType<typeof orchestratorActivity> {
     try {
       const run = orchestratorRun;
       const child = orchestratorChild?.state();
@@ -2752,6 +2788,7 @@ export default function workflowExtension(
         ...(childLive ? { child } : {}),
         awaitingDialog: orchestratorDialogActive,
         escAvailable: workflowEditor !== undefined,
+        parentWorking: parentWorkingFor(parentCtx),
       });
     } catch (_e) {
       void _e;
@@ -2797,7 +2834,7 @@ export default function workflowExtension(
    */
   function syncOrchestratorComposer(ctx: ExtensionContext): void {
     try {
-      const activity = composerActivity();
+      const activity = composerActivity(ctx);
       try {
         workflowEditor?.refreshStatus();
       } catch (_e) {
@@ -2819,10 +2856,19 @@ export default function workflowExtension(
       const ui = (ctx as any).ui;
       const hasUI = (ctx as any).hasUI === true;
       const idle = typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
+      const parentWorking = parentWorkingFor(ctx);
       // Review owns the working message while it runs; never overwrite it.
       const reviewOwnsTurn = reviewTurn !== "idle";
+      // A retained report is the ONE busy-parent case that owns the working
+      // message: it carries the repair routes, which the host's generic busy
+      // row cannot. Every other busy turn keeps the host's own text.
+      const retainedReport = orchestratorChild?.state().phase === "reported";
       const desktopPath =
-        !reviewWidgetHost() && hasUI && idle && !reviewOwnsTurn && activity !== undefined;
+        !reviewWidgetHost() &&
+        hasUI &&
+        !reviewOwnsTurn &&
+        activity !== undefined &&
+        (idle || (parentWorking && retainedReport));
       if (desktopPath && activity) {
         // The host renders this line verbatim, so the live child hints (pause /
         // abort) and the paused/settling guidance are the surface, not just a
@@ -18418,7 +18464,7 @@ export default function workflowExtension(
       ui.setEditorComponent((tui: any, theme: any, kb: any) => {
         keybindings = kb;
         editor = new WorkflowTabEditor(tui, theme, kb, {
-          activity: () => composerActivity(),
+          activity: () => composerActivity(currentSessionCtx ?? undefined),
           onEscConsumed: (action) => {
             if (action === "pause") void pauseOrchestratorFromComposer();
           },
@@ -22199,6 +22245,10 @@ export default function workflowExtension(
     readGateBatchCallIds = new Set();
     readGateTurnGrantedRoots.clear();
     readGateTurnUncertainAllowed.clear();
+    // Final settlement is the only proof the parent stopped working: restore
+    // the idle guidance (or clear an owned line) exactly once per run. This is
+    // deliberately NOT done in `agent_end`, which may still retry/continue.
+    refreshParentComposer((settledCtx ?? currentSessionCtx) as ExtensionContext);
     // keep persisted CustomEntry for reload, clear in-memory tombstone only on explicit prune; for now no clear to survive fork
   });
 
@@ -22258,6 +22308,11 @@ export default function workflowExtension(
   // Inject plan/build context + btw notes
   pi.on("before_agent_start", async (event, ctx) => {
     currentSessionCtx = ctx as any;
+    // A parent run just started (a user prompt OR a custom report wake, which
+    // is exactly the retained-report repair window): repaint the composer so
+    // the idle report line becomes the parent's Working line. The child
+    // instance returns early inside the helper.
+    refreshParentComposer(ctx as ExtensionContext);
     // Which run is this? A Planner follow-up arrives as a `user` message that
     // CONTINUES the current review cycle, while the todo-list/follow-up
     // deliveries arrive as `custom` runs. Neither is a new task.

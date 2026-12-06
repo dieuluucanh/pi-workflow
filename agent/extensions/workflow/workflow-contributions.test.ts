@@ -18,6 +18,11 @@ import {
   createContributionPublisher,
 } from "./host-contributions-publisher.ts";
 import { makeFakeClock } from "./test-support-ports.ts";
+import {
+  ORCHESTRATOR_CHILD_ENTRY,
+  ORCHESTRATOR_CHILD_VERSION,
+} from "./orchestrator-child-contract.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 const envelopeFor = (contributions: ReturnType<typeof buildWorkflowContributions>) =>
   parseContributionEnvelope({
@@ -1359,6 +1364,294 @@ test("desktop: the live child hint is published as the working message and clear
       b.made.workingMessages.at(-1),
       undefined,
       "the working message is cleared when the retained child is released",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+// ── A busy parent over a retained report ─────────────────────────────
+
+/** The latest `workflow-orchestrator-activity` widget text (Terminal only). */
+function activityWidgetText(b: ChildHostBoot): string {
+  const call = [...b.made.widgetCalls]
+    .reverse()
+    .find((entry) => entry.key === "workflow-orchestrator-activity");
+  return Array.isArray(call?.value) ? (call!.value as string[]).join("\n") : "";
+}
+
+/** A branch carrying the in-process child identity marker. */
+function childMarkerBranch(): Array<{
+  type: string;
+  customType?: string;
+  data?: unknown;
+}> {
+  return [
+    {
+      type: "custom",
+      customType: ORCHESTRATOR_CHILD_ENTRY,
+      data: {
+        version: ORCHESTRATOR_CHILD_VERSION,
+        hardConstraints: [],
+        forbiddenTools: [],
+        shellQuarantine: false,
+        runId: "run-1",
+        taskId: "task-1",
+        attemptId: "attempt-1",
+        ref: "1",
+        total: 1,
+        parentSessionRef: "parent-session",
+        mode: "build",
+        mayOrchestrate: false,
+        createdAt: Date.now(),
+      },
+    },
+  ];
+}
+
+/** Start Orchestrator mode and leave one row's child settled (report ready). */
+async function retainReport(b: ChildHostBoot): Promise<void> {
+  await b.pi.commands.orchestrator.handler("", b.ctx);
+  await callHostTool(b, "orchestrator_start", {
+    title: "Parent working",
+    steps: ["Row one"],
+  });
+  await callHostTool(b, "orchestrator_dispatch", {
+    rowRef: "1",
+    instructions: "Do row one.",
+  });
+  b.fake.created[0]?.settle("row one done");
+  await lifecycleTicks();
+}
+
+test("desktop: a busy parent marks the retained report Working and restores it at settle", async () => {
+  const b = await bootChildHost();
+  try {
+    await retainReport(b);
+    const idle = b.made.workingMessages.at(-1);
+    assert.match(String(idle), /^Report ready · warm child retained/);
+    assert.doesNotMatch(String(idle), /^Working/);
+
+    // The parent starts a turn on the report: Pi's custom report wake.
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      {
+        messageType: "custom",
+        message: {
+          customType: "workflow-orchestrator-report",
+          content: "report",
+        },
+      },
+      b.ctx,
+    );
+    const active = b.made.workingMessages.at(-1);
+    assert.match(
+      String(active),
+      /^Working · Report ready · warm child retained/,
+    );
+    assert.match(
+      String(active),
+      /\/orchestrator resume to repair on the warm session/,
+    );
+    assert.match(String(active), /\/orchestrator retry starts a fresh child/);
+
+    // `agent_end` is NOT idle: Pi may still retry, compact or continue.
+    await b.pi.emit("agent_end", {}, b.ctx);
+    assert.match(
+      String(b.made.workingMessages.at(-1)),
+      /^Working · Report ready/,
+      "agent_end must not drop the working prefix",
+    );
+
+    // Final settlement restores the idle report hint.
+    b.made.setIdle(true);
+    await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
+    const settled = b.made.workingMessages.at(-1);
+    assert.match(String(settled), /^Report ready · warm child retained/);
+    assert.doesNotMatch(String(settled), /^Working/);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("desktop: a busy parent with no guidance leaves the host working row alone", async () => {
+  const b = await bootChildHost();
+  try {
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    const before = b.made.workingMessages.length;
+
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "just a prompt" },
+      b.ctx,
+    );
+    assert.equal(
+      b.made.workingMessages.length,
+      before,
+      "no Orchestrator working message without a run/child/report",
+    );
+
+    await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
+    assert.equal(
+      b.made.workingMessages.length,
+      before,
+      "settling an unrelated turn must not write one either",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("desktop: releasing the retained child while the parent works clears the stale line", async () => {
+  const b = await bootChildHost();
+  try {
+    await retainReport(b);
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      {
+        messageType: "custom",
+        message: {
+          customType: "workflow-orchestrator-report",
+          content: "report",
+        },
+      },
+      b.ctx,
+    );
+    assert.match(String(b.made.workingMessages.at(-1)), /^Working · Report ready/);
+
+    // Release the warm child while the parent still owns a busy turn.
+    await b.pi.commands.orchestrator.handler("abort", b.ctx);
+    await lifecycleTicks();
+    assert.equal(
+      b.made.workingMessages.at(-1),
+      undefined,
+      "the released report hint is cleared; the host keeps its own busy row",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("desktop: session shutdown clears an owned working message", async () => {
+  const b = await bootChildHost();
+  try {
+    await retainReport(b);
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      {
+        messageType: "custom",
+        message: {
+          customType: "workflow-orchestrator-report",
+          content: "report",
+        },
+      },
+      b.ctx,
+    );
+    assert.match(String(b.made.workingMessages.at(-1)), /^Working · Report ready/);
+
+    await b.pi.emit("session_shutdown", { reason: "quit" }, b.ctx);
+    assert.equal(
+      b.made.workingMessages.at(-1),
+      undefined,
+      "a rebind/shutdown must not leave a dead Working line behind",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("a child-instance run never writes a parent Working line", async () => {
+  const b = await bootChildHost({ branch: childMarkerBranch() });
+  try {
+    const before = b.made.workingMessages.length;
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "child work" },
+      b.ctx,
+    );
+    await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
+    assert.equal(
+      b.made.workingMessages.length,
+      before,
+      "the child loads the same extension but must not project parent chrome",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("terminal: the editor border marks a busy parent's retained report at every width", async () => {
+  const b = await bootChildHost({ terminal: true });
+  try {
+    await retainReport(b);
+    const editor = b.made.createEditor();
+    assert.ok(editor, "the terminal host installs the Workflow editor");
+
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      {
+        messageType: "custom",
+        message: {
+          customType: "workflow-orchestrator-report",
+          content: "report",
+        },
+      },
+      b.ctx,
+    );
+
+    const wide = String((editor as any).renderTopBorder(160, 0));
+    assert.match(wide, /Working · Report ready · warm child retained/);
+    assert.match(wide, /\/orchestrator retry starts a fresh child/);
+
+    const narrow = String((editor as any).renderTopBorder(40, 0));
+    assert.match(narrow, /Working · Report ready · warm/);
+    assert.doesNotMatch(narrow, /retry starts a fresh child/);
+    assert.ok(visibleWidth(narrow) <= 40);
+
+    const minimal = String((editor as any).renderTopBorder(24, 0));
+    assert.match(minimal, /Working/, "the state survives the narrowest fit");
+    assert.ok(visibleWidth(minimal) <= 24);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("terminal: the no-editor widget switches idle → Working → idle without the working channel", async () => {
+  const b = await bootChildHost({ terminal: true });
+  try {
+    // Never create the editor: the extension's compatibility widget is the
+    // only Terminal surface in this case.
+    await retainReport(b);
+    assert.match(activityWidgetText(b), /^Report ready · warm child retained/);
+
+    b.made.setIdle(false);
+    await b.pi.emit(
+      "before_agent_start",
+      {
+        messageType: "custom",
+        message: {
+          customType: "workflow-orchestrator-report",
+          content: "report",
+        },
+      },
+      b.ctx,
+    );
+    assert.match(activityWidgetText(b), /^Working · Report ready/);
+
+    b.made.setIdle(true);
+    await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
+    assert.match(activityWidgetText(b), /^Report ready · warm child retained/);
+
+    assert.equal(
+      b.made.workingMessages.length,
+      0,
+      "the Terminal widget path must not claim the native working-message channel",
     );
   } finally {
     await b.cleanup();
