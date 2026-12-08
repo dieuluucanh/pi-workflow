@@ -1,21 +1,23 @@
 /**
- * Workflow Extension — session worktree model (v1).
+ * Workflow Extension — session worktree model (v2).
  *
  * This module is pure: it owns the node/record shape, bounded validation and
  * the read-only tree projection. It never touches the filesystem, a session or
  * a host. The persisted store lives in `worktree-store.ts`; the session
  * bootstrap lives in `worktree-session.ts`.
  *
- * v1 ships only the two consumers that already exist:
- *   root (the interactive session) -> reviewer (Review Mode)
- *                                   -> builder  (Orchestrator Build child)
- *
- * The record carries `rootId`/`parentNodeId`, so a future Director can add
- * deeper roles without a schema change. No spawn/capability/budget policy is
- * defined here: there is no shipped caller for recursion yet.
+ * v2 adds the Director-era roles (`planner`, `orchestrator`) and the refs the
+ * Director reads (`planHash`, `verdict`, `questionId`, `milestoneRef`). The
+ * record is still `rootId` + `parentNodeId`, so the tree stays depth-agnostic;
+ * `WORKTREE_MAX_DEPTH` bounds the shipped topology at two levels below root.
+ * A v1 record is still readable and normalizes to v2 on read.
  */
 
-export const WORKTREE_SCHEMA_VERSION = 1 as const;
+export const WORKTREE_SCHEMA_VERSION = 2 as const;
+/** The previous schema. v1 records are read-only compatible and normalize to v2. */
+export const WORKTREE_SCHEMA_VERSION_V1 = 1 as const;
+/** Shipped topology: root -> planner/orchestrator -> reviewer/builder. */
+export const WORKTREE_MAX_DEPTH = 2 as const;
 
 /** Bounds shared by the store, the view and the tests. */
 export const WORKTREE_LIMITS = {
@@ -32,7 +34,12 @@ export const WORKTREE_LIMITS = {
   maxRefChars: 200,
 } as const;
 
-export type WorktreeRole = "root" | "reviewer" | "builder";
+export type WorktreeRole =
+  | "root"
+  | "reviewer"
+  | "builder"
+  | "planner"
+  | "orchestrator";
 
 export type WorktreeNodeStatus =
   | "starting"
@@ -50,7 +57,22 @@ export const WORKTREE_ROLES: readonly WorktreeRole[] = [
   "root",
   "reviewer",
   "builder",
+  "planner",
+  "orchestrator",
 ];
+
+/**
+ * Which child role each parent may own. Kept explicit so a prepare call can
+ * refuse a reviewer under a builder (or a builder under the Director root)
+ * before any store write.
+ */
+export const WORKTREE_CHILD_ROLES: Record<WorktreeRole, readonly WorktreeRole[]> = {
+  root: ["planner", "orchestrator", "reviewer", "builder"],
+  planner: ["reviewer"],
+  orchestrator: ["builder"],
+  reviewer: [],
+  builder: [],
+};
 
 export const WORKTREE_STATUSES: readonly WorktreeNodeStatus[] = [
   "starting",
@@ -62,12 +84,18 @@ export const WORKTREE_STATUSES: readonly WorktreeNodeStatus[] = [
   "cancelled",
 ];
 
+export type WorktreeVerdict = "approved" | "rejected" | "off" | "failed";
+
 export interface WorktreeNodeRefs {
   runId?: string;
   rowRef?: string;
   attemptId?: string;
   planPath?: string;
   round?: number;
+  planHash?: string;
+  verdict?: WorktreeVerdict;
+  questionId?: string;
+  milestoneRef?: string;
 }
 
 export interface WorktreeNodeActivity {
@@ -108,6 +136,8 @@ const SAFE_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 const ROLE_PREFIX: Record<Exclude<WorktreeRole, "root">, RegExp> = {
   reviewer: /^reviewer-[A-Za-z0-9._-]{3,}$/,
   builder: /^builder-[A-Za-z0-9._-]{3,}$/,
+  planner: /^planner-[A-Za-z0-9._-]{3,}$/,
+  orchestrator: /^orchestrator-[A-Za-z0-9._-]{3,}$/,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -176,7 +206,14 @@ function validateRefs(raw: unknown): WorktreeValidation<WorktreeNodeRefs | undef
   if (raw === undefined) return { ok: true, value: undefined };
   if (!isRecord(raw)) return fail("refs must be an object");
   const refs: WorktreeNodeRefs = {};
-  for (const key of ["runId", "rowRef", "attemptId"] as const) {
+  for (const key of [
+    "runId",
+    "rowRef",
+    "attemptId",
+    "planHash",
+    "questionId",
+    "milestoneRef",
+  ] as const) {
     const value = optionalText(raw, key, WORKTREE_LIMITS.maxRefChars);
     if (raw[key] !== undefined && value === undefined) return fail(`invalid refs.${key}`);
     if (value !== undefined) refs[key] = value;
@@ -189,6 +226,17 @@ function validateRefs(raw: unknown): WorktreeValidation<WorktreeNodeRefs | undef
     return fail("invalid refs.round");
   }
   if (round !== undefined) refs.round = Math.floor(round);
+  if (raw.verdict !== undefined) {
+    if (
+      raw.verdict !== "approved" &&
+      raw.verdict !== "rejected" &&
+      raw.verdict !== "off" &&
+      raw.verdict !== "failed"
+    ) {
+      return fail("invalid refs.verdict");
+    }
+    refs.verdict = raw.verdict;
+  }
   return { ok: true, value: Object.keys(refs).length > 0 ? refs : undefined };
 }
 
@@ -235,7 +283,11 @@ function validateActivity(
  */
 export function validateNodeRecord(raw: unknown): WorktreeValidation<WorktreeNodeRecord> {
   if (!isRecord(raw)) return fail("node record must be an object");
-  if (raw.version !== WORKTREE_SCHEMA_VERSION) {
+  const rawVersion = raw.version;
+  if (
+    rawVersion !== WORKTREE_SCHEMA_VERSION &&
+    rawVersion !== WORKTREE_SCHEMA_VERSION_V1
+  ) {
     return fail(`unsupported node record version ${String(raw.version)}`);
   }
   const rootId = sanitizeWorktreeId(raw.rootId);
@@ -247,6 +299,12 @@ export function validateNodeRecord(raw: unknown): WorktreeValidation<WorktreeNod
     return fail("invalid role");
   }
   const typedRole = role as WorktreeRole;
+  if (
+    rawVersion === WORKTREE_SCHEMA_VERSION_V1 &&
+    (typedRole === "planner" || typedRole === "orchestrator")
+  ) {
+    return fail(`v1 node record cannot carry role ${typedRole}`);
+  }
   const parentNodeId =
     raw.parentNodeId === undefined ? undefined : sanitizeWorktreeId(raw.parentNodeId);
   if (raw.parentNodeId !== undefined && !parentNodeId) return fail("invalid parentNodeId");
@@ -383,6 +441,32 @@ function byIdMap(nodes: readonly WorktreeNodeRecord[]): Map<string, WorktreeNode
   const map = new Map<string, WorktreeNodeRecord>();
   for (const node of nodes) map.set(node.nodeId, node);
   return map;
+}
+
+/**
+ * Distance from the root (root = 0). An unknown node, an orphan or a cycle
+ * returns the depth reached before the walk stopped; callers that must refuse
+ * a depth use `WORKTREE_MAX_DEPTH` together with a known node id.
+ */
+export function depthOf(
+  nodes: readonly WorktreeNodeRecord[],
+  node: WorktreeNodeRecord | string,
+): number {
+  const byId = byIdMap(nodes);
+  let current = typeof node === "string" ? byId.get(node) : node;
+  if (!current) return 0;
+  let depth = 0;
+  const seen = new Set<string>();
+  while (current.parentNodeId) {
+    if (seen.has(current.nodeId)) break;
+    seen.add(current.nodeId);
+    const parent = byId.get(current.parentNodeId);
+    if (!parent) break;
+    depth += 1;
+    current = parent;
+    if (depth > nodes.length) break;
+  }
+  return depth;
 }
 
 function compareNodes(a: WorktreeNodeRecord, b: WorktreeNodeRecord): number {

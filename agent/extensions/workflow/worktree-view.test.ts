@@ -176,3 +176,139 @@ test("an empty store renders nothing and no widget", () => {
   assert.equal(view.root, undefined);
   assert.deepEqual(renderWorktreeWidget(view), []);
 });
+
+function directorTopology(): WorktreeNodeRecord[] {
+  return [
+    node({ createdAt: 0, updatedAt: 0, title: "[wt] director roadmap" }),
+    node({
+      nodeId: "planner-aaaaaa",
+      role: "planner",
+      parentNodeId: "root",
+      sessionId: "s-planner",
+      title: "[wt] planner 1",
+      createdAt: 1,
+      updatedAt: 1,
+      status: "running",
+    }),
+    node({
+      nodeId: "reviewer-bbbbbb",
+      role: "reviewer",
+      parentNodeId: "planner-aaaaaa",
+      sessionId: "s-reviewer",
+      title: "[wt] reviewer 1",
+      createdAt: 2,
+      updatedAt: 2,
+      status: "reported",
+      refs: {
+        planPath: "/plans/p1.md",
+        planHash: "h1",
+        verdict: "approved",
+        milestoneRef: "1",
+      },
+    }),
+    node({
+      nodeId: "orchestrator-cccccc",
+      role: "orchestrator",
+      parentNodeId: "root",
+      sessionId: "s-orchestrator",
+      title: "[wt] orchestrator 1",
+      createdAt: 3,
+      updatedAt: 3,
+      status: "running",
+    }),
+    node({
+      nodeId: "builder-dddddd",
+      role: "builder",
+      parentNodeId: "orchestrator-cccccc",
+      sessionId: "s-builder",
+      title: "[wt] builder 1",
+      createdAt: 4,
+      updatedAt: 4,
+      status: "running",
+      refs: { milestoneRef: "1" },
+    }),
+  ];
+}
+
+test("the three-level Director topology projects, narrows and details", () => {
+  const nodes = directorTopology();
+  const view = buildWorktreeView(nodes, { now: 10_000 });
+  assert.deepEqual(
+    view.rows.map((row) => [row.node.nodeId, row.depth]),
+    [
+      ["root", 0],
+      ["planner-aaaaaa", 1],
+      ["reviewer-bbbbbb", 2],
+      ["orchestrator-cccccc", 1],
+      ["builder-dddddd", 2],
+    ],
+  );
+  assert.match(renderWorktreeWidget(view)[0] ?? "", /\+4 desc/);
+
+  const plannerView = buildWorktreeView(nodes, {
+    now: 10_000,
+    viewNodeId: "planner-aaaaaa",
+  });
+  assert.deepEqual(
+    plannerView.rows.map((row) => row.node.nodeId),
+    ["root", "planner-aaaaaa", "reviewer-bbbbbb"],
+  );
+  assert.match(renderWorktreeWidget(plannerView)[0] ?? "", /↑ root/);
+  assert.match(renderWorktreeWidget(plannerView).join("\n"), /reviewer-bbbbbb/);
+  assert.match(
+    renderWorktreeTree(plannerView).join("\n"),
+    / {4}● reported reviewer-bbbbbb/,
+  );
+
+  const orchestratorView = buildWorktreeView(nodes, {
+    now: 10_000,
+    viewNodeId: "orchestrator-cccccc",
+  });
+  assert.deepEqual(
+    orchestratorView.rows.map((row) => row.node.nodeId),
+    ["root", "orchestrator-cccccc", "builder-dddddd"],
+  );
+
+  const reviewer = nodes.find((n) => n.nodeId === "reviewer-bbbbbb");
+  const detail = renderWorktreeNodeDetail(reviewer!).join("\n");
+  assert.match(detail, /planHash=h1/);
+  assert.match(detail, /verdict=approved/);
+  assert.match(detail, /milestoneRef=1/);
+});
+
+test("the projection caps the full Director tree at 40 rows", () => {
+  const nodes = [
+    node(),
+    ...Array.from({ length: 45 }, (_, index) =>
+      node({
+        nodeId: `builder-${String(index).padStart(6, "0")}`,
+        role: "builder",
+        parentNodeId: "root",
+        sessionId: `s-builder-${index}`,
+        createdAt: 10 + index,
+        updatedAt: 10 + index,
+      }),
+    ),
+  ];
+  const view = buildWorktreeView(nodes, { now: 100 });
+  assert.equal(view.rows.length, 40);
+  assert.equal(view.total, 46);
+  assert.equal(view.hidden, 6);
+  assert.match(renderWorktreeTree(view).join("\n"), /… 6 more/);
+});
+
+test("the Director widget/tree name the root and role refs render in detail", () => {
+  const nodes = directorTopology();
+  const view = buildWorktreeView(nodes, { now: 10_000 });
+  assert.match(renderWorktreeWidget(view)[0] ?? "", /\[wt\] director roadmap/);
+  assert.match(renderWorktreeTree(view)[0] ?? "", /\[wt\] director roadmap/);
+
+  const reviewer = nodes.find((entry) => entry.nodeId === "reviewer-bbbbbb");
+  const builder = nodes.find((entry) => entry.nodeId === "builder-dddddd");
+  assert.ok(reviewer && builder);
+  const reviewerDetail = renderWorktreeNodeDetail(reviewer).join("\n");
+  const builderDetail = renderWorktreeNodeDetail(builder).join("\n");
+  assert.match(reviewerDetail, /verdict=approved/);
+  assert.match(reviewerDetail, /milestoneRef=1/);
+  assert.match(builderDetail, /milestoneRef=1/);
+});

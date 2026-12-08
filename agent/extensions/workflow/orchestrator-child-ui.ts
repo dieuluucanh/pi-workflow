@@ -15,7 +15,14 @@ export interface ChildUiLabel {
   total: number;
 }
 
+export type ChildUiRole = "planner" | "orchestrator" | "builder";
+
 export interface ChildUiBridgeOptions {
+  /**
+   * The child's validated role. A planner's `custom` component is never
+   * forwarded: its questionnaire goes to the Director instead.
+   */
+  role?: ChildUiRole;
   /**
    * Called when the first forwarded dialog opens and when the last closes.
    * Lets the parent composer show Waiting instead of Working, without
@@ -47,7 +54,7 @@ function prefix(label: ChildUiLabel, text: string): string {
 export function createChildUiBridge(
   parentUi: unknown,
   label: ChildUiLabel,
-  options: ChildUiBridgeOptions = {},
+  bridgeOptions: ChildUiBridgeOptions = {},
 ): ChildUiBridge {
   const ui = (parentUi ?? {}) as Record<string, AnyFn | undefined>;
   let alive = true;
@@ -59,7 +66,7 @@ export function createChildUiBridge(
     if (active === dialogActive) return;
     dialogActive = active;
     try {
-      options.onDialogActivity?.(active);
+      bridgeOptions.onDialogActivity?.(active);
     } catch {
       /* display-only */
     }
@@ -128,11 +135,17 @@ export function createChildUiBridge(
         if (!has("editor")) return undefined;
         return await ui.editor!(prefix(label, title), prefill);
       }, undefined),
-    custom: (factory: unknown, options?: unknown) =>
-      serial(async () => {
+    custom: (factory: unknown, customOptions?: unknown) => {
+      // A planner's questionnaire is a Director message, not a parent UI
+      // component. Never render (or even call) the host factory for it.
+      if (bridgeOptions.role === "planner") {
+        return Promise.resolve(undefined);
+      }
+      return serial(async () => {
         if (!has("custom")) return undefined;
-        return await ui.custom!(factory, options);
-      }, undefined),
+        return await ui.custom!(factory, customOptions);
+      }, undefined);
+    },
     notify,
 
     // ── Chrome: never let the child repaint the parent ───────────────

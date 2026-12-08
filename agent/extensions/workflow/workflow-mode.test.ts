@@ -318,3 +318,31 @@ test("encodeWorkflowMode writes the view only when provided", () => {
     orchestratorView: "parent",
   });
 });
+
+test("codec: director mode, intent and run round-trip; older readers see Default", () => {
+  const decoded = decodeWorkflowEntry({
+    mode: "director",
+    directorIntent: true,
+    directorRun: { version: 1, runId: "run-1" },
+  });
+  assert.equal(decoded?.mode, "director");
+  assert.equal(decoded?.directorIntent, true);
+  assert.deepEqual(decoded?.directorRun, { version: 1, runId: "run-1" });
+  const encoded = encodeWorkflowMode("director");
+  assert.equal(encoded.enabled, false);
+  assert.equal(encoded.executing, false);
+  assert.equal(decodeWorkflowEntry({ mode: "director" })?.mode, "director");
+  assert.equal(
+    decodeWorkflowEntry({ mode: "director", directorIntent: "yes" })
+      ?.directorIntent,
+    undefined,
+  );
+});
+
+test("director has its own label and stays out of the host cycle", () => {
+  assert.equal(MODE_CYCLE_ORDER.includes("director"), false);
+  assert.equal(modePresentation("director").composerLabel, "🎬 director");
+  assert.equal(modePresentation("director").commands.includes("director"), true);
+  assert.equal(modePresentation("director").menuLabel, "Director");
+  assert.equal(modeLabel("director"), "director");
+});

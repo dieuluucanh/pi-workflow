@@ -21,6 +21,8 @@ import { createHash } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
 
+import { ORCHESTRATOR_TOOL_NAMES } from "./orchestrator-tools.ts";
+
 /** Bump when the composition identity or adapter changes. */
 export const PARENT_TOOL_COMPOSITION_VERSION = 1 as const;
 
@@ -71,6 +73,105 @@ export interface ParentToolNames {
   activeDirect: string[];
   /** Every callable tool: active direct plus codemode/deferred. */
   callable: string[];
+}
+
+/** The three child roles a parent can compose a tool policy for. */
+export type ChildCompositionRole = "planner" | "orchestrator" | "builder";
+
+export interface ParentToolPolicy {
+  role: ChildCompositionRole;
+  /** The child's active direct set, derived from the parent surface. */
+  activeDirect: string[];
+  /** Every callable name the child should have. */
+  callable: string[];
+  /** Names that must be active after the child starts. */
+  required: string[];
+  /** Parent tools removed from this role (diagnostics + excludeTools). */
+  excluded: string[];
+}
+
+/** True for a Director coordinator tool; never handed to a child. */
+export function isDirectorTool(name: string): boolean {
+  return name.startsWith("director_");
+}
+
+/**
+ * Compose one child role from the parent's real callable surface.
+ *
+ * The parent surface is the source of truth: a third-party tool the parent has
+ * survives into every child whose mode allows it. Only coordinator tools are
+ * stripped (`director_*` everywhere, `orchestrator_*` outside an orchestrator
+ * child, `plan_revision_done` outside a planner child), and the role's own
+ * mandatory tools are added explicitly because the parent may not carry them.
+ */
+export function parentToolPolicyForRole(
+  role: ChildCompositionRole,
+  surface: ParentToolSurface,
+): ParentToolPolicy {
+  const names = parentToolNames(surface);
+  const strip = (name: string): boolean => {
+    if (isDirectorTool(name)) return true;
+    if (name === "plan_revision_done") {
+      return role === "orchestrator" || role === "builder";
+    }
+    if (name.startsWith("orchestrator_")) return role !== "orchestrator";
+    return false;
+  };
+  const excluded = [
+    ...new Set([...names.activeDirect, ...names.callable].filter(strip)),
+  ];
+  const keep = (name: string) => !strip(name);
+  const activeDirect = names.activeDirect.filter(keep);
+  const callable = names.callable.filter(keep);
+  const ensure = (list: string[], name: string) => {
+    if (!list.includes(name)) list.push(name);
+  };
+
+  if (role === "planner") {
+    for (const name of [
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "grep",
+      "find",
+      "ls",
+      "explore",
+      "questionnaire",
+      "workflow_todo",
+      "plan_revision_done",
+    ]) {
+      if (names.callable.includes(name) || name === "plan_revision_done") {
+        ensure(activeDirect, name);
+      }
+    }
+    for (const name of [
+      "plan_revision_done",
+      "questionnaire",
+      "workflow_todo",
+      "explore",
+    ]) {
+      ensure(callable, name);
+    }
+  } else if (role === "orchestrator") {
+    for (const name of ORCHESTRATOR_TOOL_NAMES) {
+      ensure(activeDirect, name);
+      ensure(callable, name);
+    }
+    ensure(activeDirect, "workflow_todo");
+    ensure(callable, "workflow_todo");
+  } else {
+    for (const name of ["questionnaire", "workflow_todo", "explore"]) {
+      ensure(activeDirect, name);
+      ensure(callable, name);
+    }
+  }
+
+  const required =
+    role === "planner"
+      ? ["workflow_todo", "questionnaire", "plan_revision_done"]
+      : ["workflow_todo"];
+  return { role, activeDirect, callable, required, excluded };
 }
 
 export interface ChildToolDefinition {
@@ -245,12 +346,20 @@ export function parentToolNames(surface: ParentToolSurface): ParentToolNames {
 }
 
 function isParentOnly(name: string): boolean {
-  return name.startsWith("orchestrator_") || PARENT_ONLY_TOOL_NAMES.has(name);
+  return (
+    name.startsWith("orchestrator_") ||
+    name.startsWith("director_") ||
+    PARENT_ONLY_TOOL_NAMES.has(name)
+  );
 }
 
 /** Tools that are never part of a Build child, even when child-owned names are kept. */
 function isRecursiveParent(name: string): boolean {
-  return name.startsWith("orchestrator_") || name === "plan_revision_done";
+  return (
+    name.startsWith("orchestrator_") ||
+    name.startsWith("director_") ||
+    name === "plan_revision_done"
+  );
 }
 
 function supportsChildContext(tool: AgentTool): boolean {

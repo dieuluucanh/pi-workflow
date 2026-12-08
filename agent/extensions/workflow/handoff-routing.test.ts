@@ -494,3 +494,27 @@ test("route: an Orchestrator selection consumes the start kind; legacy receipts 
   assert.ok(parsed);
   assert.equal(parsed!.receipts.at(-1)?.route, "orchestrator-prepare");
 });
+
+test("Director: the third destination routes to director-start", () => {
+  assert.equal(isHandoffDestination("director"), true);
+  assert.equal(isHandoffDestination("someday"), false);
+  const selected = selectHandoffDestination(approved(), "director", 1_200);
+  assert.equal(selected.ok, true);
+  if (!selected.ok) return;
+  const began = beginHandoffRoute(selected.decision, {
+    now: 1_250,
+    destination: "director",
+    planHash: BASE.planHash,
+  });
+  assert.equal(began.ok, true);
+  if (!began.ok) return;
+  assert.equal(began.route.kind, "director-start");
+  const consumed = consumeHandoffRoute(began.decision, {
+    now: 1_300,
+    route: "director-start",
+  });
+  assert.equal(consumed.ok, true);
+  if (!consumed.ok) return;
+  assert.equal(consumed.decision.state, "consumed");
+  assert.equal(consumed.decision.receipts.at(-1)?.route, "director-start");
+});

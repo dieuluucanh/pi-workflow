@@ -1,0 +1,166 @@
+/**
+ * Workflow Extension — Director child protocol tests.
+ *
+ * Pure shapes + caps. No file, session or host is created.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  DIRECTOR_PROTOCOL_LIMITS,
+  DIRECTOR_PROTOCOL_VERSION,
+  WORKFLOW_QUESTION_ENTRY,
+  WORKFLOW_REPORT_ENTRY,
+  parseWorkflowQuestion,
+  parseWorkflowReport,
+  parseDirectorCommitRequest,
+  validateQuestionAnswers,
+  type WorkflowQuestion,
+  type WorkflowReport,
+} from "./director-protocol.ts";
+
+function question(overrides: Partial<WorkflowQuestion> = {}): WorkflowQuestion {
+  return {
+    version: DIRECTOR_PROTOCOL_VERSION,
+    id: "q-1",
+    rootSessionId: "root-1",
+    childKey: "planner-abc123",
+    role: "planner",
+    milestoneRef: "2",
+    questions: [
+      {
+        question: "Which database?",
+        header: "Storage",
+        options: [{ label: "SQLite" }, { label: "Postgres", description: "server" }],
+      },
+    ],
+    status: "open",
+    createdAt: 1,
+    ...overrides,
+  };
+}
+
+function report(overrides: Partial<WorkflowReport> = {}): WorkflowReport {
+  return {
+    version: DIRECTOR_PROTOCOL_VERSION,
+    id: "r-1",
+    rootSessionId: "root-1",
+    childKey: "orchestrator-abc123",
+    role: "orchestrator",
+    kind: "run_end",
+    milestoneRef: "2",
+    summary: "rows 1-2 accepted",
+    rows: [
+      { ref: "1", status: "accepted" },
+      { ref: "2", status: "skipped" },
+    ],
+    commitRequests: [
+      {
+        version: DIRECTOR_PROTOCOL_VERSION,
+        rowRef: "1",
+        attemptId: "attempt-1",
+        message: "step 1: add storage",
+        repoRoot: "C:/work",
+        paths: ["src/a.ts"],
+        baselineHead: "aaaa",
+        head: "aaaa",
+        baselineDirty: [],
+        acceptedAt: 2,
+      },
+    ],
+    createdAt: 3,
+    ...overrides,
+  };
+}
+
+test("question: accepts a bounded record and exposes the entry name", () => {
+  const parsed = parseWorkflowQuestion(question());
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.questions[0]?.options.length, 2);
+  assert.equal(WORKFLOW_QUESTION_ENTRY, "workflow-child-question");
+});
+
+test("question: caps questions and options and rejects unknown fields", () => {
+  const tooManyQuestions = Array.from(
+    { length: DIRECTOR_PROTOCOL_LIMITS.maxQuestions + 1 },
+    () => ({
+      question: "Q?",
+      options: [{ label: "a" }, { label: "b" }],
+    }),
+  );
+  assert.equal(
+    parseWorkflowQuestion(question({ questions: tooManyQuestions })).ok,
+    false,
+  );
+  const tooManyOptions = Array.from(
+    { length: DIRECTOR_PROTOCOL_LIMITS.maxOptions + 1 },
+    (_, index) => ({ label: `option-${index}` }),
+  );
+  assert.equal(
+    parseWorkflowQuestion(
+      question({
+        questions: [{ question: "Q?", options: tooManyOptions }],
+      }),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    parseWorkflowQuestion(question({ role: "orchestrator" as never })).ok,
+    false,
+  );
+  assert.equal(
+    parseWorkflowQuestion(question({ status: "pending" as never })).ok,
+    false,
+  );
+});
+
+test("report: accepts rows and commit requests, with caps", () => {
+  assert.equal(parseWorkflowReport(report()).ok, true);
+  assert.equal(WORKFLOW_REPORT_ENTRY, "workflow-child-report");
+  const tooManyRows = Array.from(
+    { length: DIRECTOR_PROTOCOL_LIMITS.maxReportRows + 1 },
+    (_, index) => ({ ref: String(index), status: "accepted" }),
+  );
+  assert.equal(parseWorkflowReport(report({ rows: tooManyRows })).ok, false);
+  assert.equal(
+    parseWorkflowReport(report({ reviewVerdict: "maybe" as never })).ok,
+    false,
+  );
+  const badCommit = report({
+    commitRequests: [
+      {
+        ...report().commitRequests![0]!,
+        paths: Array.from(
+          { length: DIRECTOR_PROTOCOL_LIMITS.maxCommitPaths + 1 },
+          (_, index) => `src/${index}.ts`,
+        ),
+      },
+    ],
+  });
+  assert.equal(parseWorkflowReport(badCommit).ok, false);
+});
+
+test("answers: one per question, bounded, labels or free text", () => {
+  const parsed = parseWorkflowQuestion(question());
+  assert.ok(parsed.ok);
+  if (!parsed.ok) return;
+  const ok = validateQuestionAnswers(parsed.value, ["SQLite"]);
+  assert.equal(ok.ok, true);
+  if (ok.ok) assert.deepEqual(ok.value, ["SQLite"]);
+  assert.equal(validateQuestionAnswers(parsed.value, []).ok, false);
+  assert.equal(validateQuestionAnswers(parsed.value, ["x".repeat(4_097)]).ok, false);
+});
+
+test("commit requests are bounded and validated", () => {
+  const request = report().commitRequests![0]!;
+  assert.equal(parseDirectorCommitRequest(request).ok, true);
+  assert.equal(
+    parseDirectorCommitRequest({ ...request, paths: [] }).ok,
+    false,
+  );
+  assert.equal(
+    parseDirectorCommitRequest({ ...request, head: "" }).ok,
+    false,
+  );
+});

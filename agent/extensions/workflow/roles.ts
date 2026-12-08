@@ -61,6 +61,7 @@ export const BUILT_IN_ROLES = [
   "builder",
   "reviewer",
   "orchestrator",
+  "director",
 ] as const;
 
 /**
@@ -145,6 +146,20 @@ export function seedDefaultRoles(): Role[] {
       tools: [],
       systemPromptAddendum:
         "You are in ORCHESTRATOR role. Own the roadmap, decompose work, dispatch Build children, verify candidates and accept only evidence-backed results. Do not implement project changes yourself.",
+      builtIn: true,
+    },
+    {
+      name: "director",
+      description:
+        "Director root — owns the roadmap, delegates each milestone to a Planner, then an Orchestrator",
+      model: {
+        provider: "opencode-go",
+        id: "muse-spark-1.2-contributor",
+        thinking: "high",
+      },
+      tools: [],
+      systemPromptAddendum:
+        "You are in DIRECTOR role. Own the roadmap, delegate planning and execution, verify and commit, and keep the full parent capability envelope.",
       builtIn: true,
     },
     {

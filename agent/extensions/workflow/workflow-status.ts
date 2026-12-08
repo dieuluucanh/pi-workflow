@@ -24,6 +24,7 @@ import {
 } from "./child-stats.ts";
 import { orchestratorChildOwned } from "./orchestrator-child-controller.ts";
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import { DIRECTOR_MODE_PRESENTATION } from "./workflow-mode.ts";
 
 export const WORKFLOW_STATUS_KEYS = {
   mode: "workflow",
@@ -32,10 +33,11 @@ export const WORKFLOW_STATUS_KEYS = {
   review: "workflow-review",
   todos: "workflow-todos",
   orchestrator: "workflow-orchestrator",
+  director: "workflow-director",
 } as const;
 
 export interface WorkflowStatusInput {
-  mode: "build" | "plan" | "orchestrator" | null;
+  mode: "build" | "plan" | "orchestrator" | "director" | null;
   /**
    * The exclusive Review turn. `running|paused|handoff` replaces the author
    * mode in the segment; `transition` is internal and renders as running.
@@ -61,7 +63,7 @@ export interface WorkflowStatusInput {
    * The saved handoff execution RECOMMENDATION. Visible so the user knows what
    * the next chooser will suggest; it never executes anything by itself.
    */
-  handoffDestination?: "orchestrator" | "build";
+  handoffDestination?: "orchestrator" | "build" | "director";
   /**
    * Which handoff stage is active: a plan review awaiting a decision, an
    * approved plan awaiting its execution choice, or a route being applied.
@@ -103,6 +105,15 @@ export interface WorkflowStatusInput {
     };
     view?: "auto" | "parent" | "child";
   };
+  /** Director run state, when one is bound to this session. */
+  director?: {
+    phase: string;
+    currentRef?: string;
+    total: number;
+    accepted: number;
+    skipped: number;
+    failed: number;
+  };
 }
 
 export interface WorkflowStatusSegments {
@@ -111,6 +122,8 @@ export interface WorkflowStatusSegments {
   policy: string;
   /** Empty unless an orchestrator run/decision is worth surfacing. */
   orchestrator: string;
+  /** Present only while a Director run is bound. */
+  director?: string;
 }
 
 /**
@@ -166,6 +179,19 @@ export function buildOrchestrationSegment(
 
 /** Split an older `provider/id` label into a structured ref. */
 
+/** The Director footer segment: phase, current milestone, settle counts. */
+export function buildDirectorSegment(
+  director: WorkflowStatusInput["director"],
+): string {
+  if (!director) return "";
+  const parts = [`🎬 ${director.phase}`];
+  if (director.currentRef) parts.push(`milestone ${director.currentRef}`);
+  parts.push(`${director.accepted}/${director.total} accepted`);
+  if (director.skipped > 0) parts.push(`${director.skipped} skipped`);
+  if (director.failed > 0) parts.push(`${director.failed} failed`);
+  return parts.join(" · ");
+}
+
 export function buildWorkflowStatusSegments(
   input: WorkflowStatusInput,
 ): WorkflowStatusSegments {
@@ -204,6 +230,9 @@ export function buildWorkflowStatusSegments(
         total > 0
           ? `🧭 orchestrator ${done}/${total}${stale}`
           : `🧭 orchestrator${stale}`;
+    } else if (input.mode === "director") {
+      const label = DIRECTOR_MODE_PRESENTATION.composerLabel;
+      base = total > 0 ? `${label} ${done}/${total}${stale}` : `${label}${stale}`;
     } else if (total > 0) {
       // The default mode must stay parseable by the Desktop badge decoder.
       base = `◦ ${done}/${total}${stale}`;
@@ -222,12 +251,14 @@ export function buildWorkflowStatusSegments(
   }
 
   const orchestrator = buildOrchestrationSegment(input.orchestration);
+  const director = buildDirectorSegment(input.director);
 
   return {
     mode,
     profile,
     policy,
     orchestrator,
+    ...(director ? { director } : {}),
   };
 }
 

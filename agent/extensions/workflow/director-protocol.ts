@@ -1,0 +1,538 @@
+/**
+ * Workflow Extension — Director child protocol.
+ *
+ * The Planner posts a question (or a report) as a custom entry in its OWN
+ * session; the Director controller reads the child branch and copies the
+ * record onto the milestone. There is no on-disk mailbox and no pruning job.
+ *
+ * Both records are bounded and validated twice: by the child before it appends
+ * and by the parent when it reads. A malformed record fails closed.
+ */
+
+import fs from "node:fs";
+
+export const DIRECTOR_PROTOCOL_VERSION = 1 as const;
+export const WORKFLOW_QUESTION_ENTRY = "workflow-child-question";
+export const WORKFLOW_REPORT_ENTRY = "workflow-child-report";
+
+export const DIRECTOR_PROTOCOL_LIMITS = {
+  /** Questions per questionnaire. */
+  maxQuestions: 4,
+  /** Options per question. */
+  maxOptions: 4,
+  maxLabelChars: 200,
+  maxContextChars: 4_096,
+  maxAnswerChars: 4_096,
+  maxSummaryChars: 8_192,
+  maxReportRows: 200,
+  maxCommitRequests: 50,
+  maxCommitPaths: 200,
+} as const;
+
+export interface WorkflowQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface WorkflowQuestionItem {
+  question: string;
+  header?: string;
+  context?: string;
+  options: WorkflowQuestionOption[];
+}
+
+export interface WorkflowQuestion {
+  version: typeof DIRECTOR_PROTOCOL_VERSION;
+  id: string;
+  rootSessionId: string;
+  /** `nodeId ?? sessionId` of the child that asked. */
+  childKey: string;
+  role: "planner";
+  milestoneRef?: string;
+  questions: WorkflowQuestionItem[];
+  status: "open" | "answered" | "cancelled" | "expired";
+  createdAt: number;
+  answeredAt?: number;
+  answeredBy?: "director";
+}
+
+export interface DirectorCommitRequest {
+  version: typeof DIRECTOR_PROTOCOL_VERSION;
+  rowRef: string;
+  attemptId: string;
+  message: string;
+  repoRoot: string;
+  paths: string[];
+  baselineHead: string;
+  head: string;
+  baselineDirty: string[];
+  acceptedAt: number;
+}
+
+export interface WorkflowReport {
+  version: typeof DIRECTOR_PROTOCOL_VERSION;
+  id: string;
+  rootSessionId: string;
+  childKey: string;
+  role: "planner" | "orchestrator";
+  kind: "plan_ready" | "run_end" | "failed";
+  milestoneRef?: string;
+  planPath?: string;
+  planHash?: string;
+  planHashBody?: string;
+  reviewVerdict?: "approved" | "rejected" | "off" | "failed";
+  summary: string;
+  rows?: Array<{ ref: string; status: string }>;
+  commitRequests?: DirectorCommitRequest[];
+  createdAt: number;
+}
+
+export type DirectorProtocolValidation<T> =
+  | { ok: true; value: T }
+  | { ok: false; reason: string };
+
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function text(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > max) return undefined;
+  if (CONTROL.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function id(value: unknown): string | undefined {
+  const valueText = text(value, 96);
+  if (!valueText) return undefined;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(valueText)
+    ? valueText
+    : undefined;
+}
+
+function finite(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function parseOptions(raw: unknown): WorkflowQuestionOption[] | undefined {
+  if (!Array.isArray(raw) || raw.length < 2) return undefined;
+  if (raw.length > DIRECTOR_PROTOCOL_LIMITS.maxOptions) return undefined;
+  const options: WorkflowQuestionOption[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) return undefined;
+    const label = text(entry.label, DIRECTOR_PROTOCOL_LIMITS.maxLabelChars);
+    if (!label) return undefined;
+    const description =
+      entry.description === undefined
+        ? undefined
+        : text(entry.description, DIRECTOR_PROTOCOL_LIMITS.maxContextChars);
+    if (entry.description !== undefined && !description) return undefined;
+    options.push({
+      label,
+      ...(description === undefined ? {} : { description }),
+    });
+  }
+  return options;
+}
+
+function parseQuestionItem(
+  raw: unknown,
+): WorkflowQuestionItem | undefined {
+  if (!isRecord(raw)) return undefined;
+  const question = text(raw.question, DIRECTOR_PROTOCOL_LIMITS.maxContextChars);
+  if (!question) return undefined;
+  const options = parseOptions(raw.options);
+  if (!options) return undefined;
+  const header =
+    raw.header === undefined
+      ? undefined
+      : text(raw.header, DIRECTOR_PROTOCOL_LIMITS.maxLabelChars);
+  if (raw.header !== undefined && !header) return undefined;
+  const context =
+    raw.context === undefined
+      ? undefined
+      : text(raw.context, DIRECTOR_PROTOCOL_LIMITS.maxContextChars);
+  if (raw.context !== undefined && !context) return undefined;
+  return {
+    question,
+    ...(header === undefined ? {} : { header }),
+    ...(context === undefined ? {} : { context }),
+    options,
+  };
+}
+
+export function parseWorkflowQuestion(
+  raw: unknown,
+): DirectorProtocolValidation<WorkflowQuestion> {
+  if (!isRecord(raw)) return { ok: false, reason: "question must be an object" };
+  if (raw.version !== DIRECTOR_PROTOCOL_VERSION) {
+    return { ok: false, reason: `unsupported question version ${String(raw.version)}` };
+  }
+  const questionId = id(raw.id);
+  if (!questionId) return { ok: false, reason: "invalid question id" };
+  const rootSessionId = id(raw.rootSessionId);
+  if (!rootSessionId) return { ok: false, reason: "invalid rootSessionId" };
+  const childKey = id(raw.childKey);
+  if (!childKey) return { ok: false, reason: "invalid childKey" };
+  if (raw.role !== "planner") return { ok: false, reason: "invalid question role" };
+  const milestoneRef =
+    raw.milestoneRef === undefined ? undefined : text(raw.milestoneRef, 200);
+  if (raw.milestoneRef !== undefined && !milestoneRef) {
+    return { ok: false, reason: "invalid milestoneRef" };
+  }
+  if (!Array.isArray(raw.questions) || raw.questions.length === 0) {
+    return { ok: false, reason: "questions must be a non-empty array" };
+  }
+  if (raw.questions.length > DIRECTOR_PROTOCOL_LIMITS.maxQuestions) {
+    return {
+      ok: false,
+      reason: `at most ${DIRECTOR_PROTOCOL_LIMITS.maxQuestions} questions are allowed`,
+    };
+  }
+  const questions: WorkflowQuestionItem[] = [];
+  for (const entry of raw.questions) {
+    const parsed = parseQuestionItem(entry);
+    if (!parsed) return { ok: false, reason: "invalid question item" };
+    questions.push(parsed);
+  }
+  const status = raw.status;
+  if (
+    status !== "open" &&
+    status !== "answered" &&
+    status !== "cancelled" &&
+    status !== "expired"
+  ) {
+    return { ok: false, reason: "invalid question status" };
+  }
+  const createdAt = finite(raw.createdAt);
+  if (createdAt === undefined) return { ok: false, reason: "invalid createdAt" };
+  const answeredAt =
+    raw.answeredAt === undefined ? undefined : finite(raw.answeredAt);
+  if (raw.answeredAt !== undefined && answeredAt === undefined) {
+    return { ok: false, reason: "invalid answeredAt" };
+  }
+  if (raw.answeredBy !== undefined && raw.answeredBy !== "director") {
+    return { ok: false, reason: "invalid answeredBy" };
+  }
+  return {
+    ok: true,
+    value: {
+      version: DIRECTOR_PROTOCOL_VERSION,
+      id: questionId,
+      rootSessionId,
+      childKey,
+      role: "planner",
+      ...(milestoneRef === undefined ? {} : { milestoneRef }),
+      questions,
+      status,
+      createdAt,
+      ...(answeredAt === undefined ? {} : { answeredAt }),
+      ...(raw.answeredBy === "director" ? { answeredBy: "director" as const } : {}),
+    },
+  };
+}
+
+function parseCommitRequest(
+  raw: unknown,
+): DirectorCommitRequest | undefined {
+  if (!isRecord(raw)) return undefined;
+  if (raw.version !== DIRECTOR_PROTOCOL_VERSION) return undefined;
+  const rowRef = text(raw.rowRef, 200);
+  const attemptId = text(raw.attemptId, 200);
+  const message = text(raw.message, 500);
+  const repoRoot = text(raw.repoRoot, 1_000);
+  const baselineHead = text(raw.baselineHead, 200);
+  const head = text(raw.head, 200);
+  if (!rowRef || !attemptId || !message || !repoRoot || !baselineHead || !head) {
+    return undefined;
+  }
+  if (!Array.isArray(raw.paths) || raw.paths.length === 0) return undefined;
+  if (raw.paths.length > DIRECTOR_PROTOCOL_LIMITS.maxCommitPaths) return undefined;
+  const paths: string[] = [];
+  for (const entry of raw.paths) {
+    const value = text(entry, 1_000);
+    if (!value) return undefined;
+    paths.push(value);
+  }
+  const baselineDirtyRaw = raw.baselineDirty;
+  if (baselineDirtyRaw !== undefined && !Array.isArray(baselineDirtyRaw)) {
+    return undefined;
+  }
+  const baselineDirty: string[] = [];
+  for (const entry of baselineDirtyRaw ?? []) {
+    const value = text(entry, 1_000);
+    if (!value) return undefined;
+    if (baselineDirty.length >= DIRECTOR_PROTOCOL_LIMITS.maxCommitPaths) {
+      return undefined;
+    }
+    baselineDirty.push(value);
+  }
+  const acceptedAt = finite(raw.acceptedAt);
+  if (acceptedAt === undefined) return undefined;
+  return {
+    version: DIRECTOR_PROTOCOL_VERSION,
+    rowRef,
+    attemptId,
+    message,
+    repoRoot,
+    paths,
+    baselineHead,
+    head,
+    baselineDirty,
+    acceptedAt,
+  };
+}
+
+export function parseWorkflowReport(
+  raw: unknown,
+): DirectorProtocolValidation<WorkflowReport> {
+  if (!isRecord(raw)) return { ok: false, reason: "report must be an object" };
+  if (raw.version !== DIRECTOR_PROTOCOL_VERSION) {
+    return { ok: false, reason: `unsupported report version ${String(raw.version)}` };
+  }
+  const reportId = id(raw.id);
+  if (!reportId) return { ok: false, reason: "invalid report id" };
+  const rootSessionId = id(raw.rootSessionId);
+  if (!rootSessionId) return { ok: false, reason: "invalid rootSessionId" };
+  const childKey = id(raw.childKey);
+  if (!childKey) return { ok: false, reason: "invalid childKey" };
+  if (raw.role !== "planner" && raw.role !== "orchestrator") {
+    return { ok: false, reason: "invalid report role" };
+  }
+  if (raw.kind !== "plan_ready" && raw.kind !== "run_end" && raw.kind !== "failed") {
+    return { ok: false, reason: "invalid report kind" };
+  }
+  const summary = text(raw.summary, DIRECTOR_PROTOCOL_LIMITS.maxSummaryChars);
+  if (!summary) return { ok: false, reason: "invalid summary" };
+  const milestoneRef =
+    raw.milestoneRef === undefined ? undefined : text(raw.milestoneRef, 200);
+  if (raw.milestoneRef !== undefined && !milestoneRef) {
+    return { ok: false, reason: "invalid milestoneRef" };
+  }
+  const planPath =
+    raw.planPath === undefined ? undefined : text(raw.planPath, 1_000);
+  if (raw.planPath !== undefined && !planPath) {
+    return { ok: false, reason: "invalid planPath" };
+  }
+  const planHash =
+    raw.planHash === undefined ? undefined : text(raw.planHash, 200);
+  if (raw.planHash !== undefined && !planHash) {
+    return { ok: false, reason: "invalid planHash" };
+  }
+  const planHashBody =
+    raw.planHashBody === undefined ? undefined : text(raw.planHashBody, 200);
+  if (raw.planHashBody !== undefined && !planHashBody) {
+    return { ok: false, reason: "invalid planHashBody" };
+  }
+  const reviewVerdict = raw.reviewVerdict;
+  if (
+    reviewVerdict !== undefined &&
+    reviewVerdict !== "approved" &&
+    reviewVerdict !== "rejected" &&
+    reviewVerdict !== "off" &&
+    reviewVerdict !== "failed"
+  ) {
+    return { ok: false, reason: "invalid reviewVerdict" };
+  }
+  let rows: Array<{ ref: string; status: string }> | undefined;
+  if (raw.rows !== undefined) {
+    if (!Array.isArray(raw.rows)) return { ok: false, reason: "invalid rows" };
+    if (raw.rows.length > DIRECTOR_PROTOCOL_LIMITS.maxReportRows) {
+      return { ok: false, reason: "too many report rows" };
+    }
+    rows = [];
+    for (const entry of raw.rows) {
+      if (!isRecord(entry)) return { ok: false, reason: "invalid row" };
+      const ref = text(entry.ref, 200);
+      const status = text(entry.status, 40);
+      if (!ref || !status) return { ok: false, reason: "invalid row" };
+      rows.push({ ref, status });
+    }
+  }
+  let commitRequests: DirectorCommitRequest[] | undefined;
+  if (raw.commitRequests !== undefined) {
+    if (!Array.isArray(raw.commitRequests)) {
+      return { ok: false, reason: "invalid commitRequests" };
+    }
+    if (raw.commitRequests.length > DIRECTOR_PROTOCOL_LIMITS.maxCommitRequests) {
+      return { ok: false, reason: "too many commit requests" };
+    }
+    commitRequests = [];
+    for (const entry of raw.commitRequests) {
+      const parsed = parseCommitRequest(entry);
+      if (!parsed) return { ok: false, reason: "invalid commit request" };
+      commitRequests.push(parsed);
+    }
+  }
+  const createdAt = finite(raw.createdAt);
+  if (createdAt === undefined) return { ok: false, reason: "invalid createdAt" };
+  return {
+    ok: true,
+    value: {
+      version: DIRECTOR_PROTOCOL_VERSION,
+      id: reportId,
+      rootSessionId,
+      childKey,
+      role: raw.role,
+      kind: raw.kind,
+      ...(milestoneRef === undefined ? {} : { milestoneRef }),
+      ...(planPath === undefined ? {} : { planPath }),
+      ...(planHash === undefined ? {} : { planHash }),
+      ...(planHashBody === undefined ? {} : { planHashBody }),
+      ...(reviewVerdict === undefined ? {} : { reviewVerdict }),
+      summary,
+      ...(rows === undefined ? {} : { rows }),
+      ...(commitRequests === undefined ? {} : { commitRequests }),
+      createdAt,
+    },
+  };
+}
+
+/**
+ * Validate one answer per question. An answer that exactly matches an offered
+ * label is kept as that label; any other non-empty text is a deliberate free
+ * text answer. The count must match; a short/extra list fails closed.
+ */
+export function validateQuestionAnswers(
+  question: WorkflowQuestion,
+  answers: readonly unknown[],
+): DirectorProtocolValidation<string[]> {
+  if (answers.length !== question.questions.length) {
+    return {
+      ok: false,
+      reason: `expected ${question.questions.length} answer(s), got ${answers.length}`,
+    };
+  }
+  const normalized: string[] = [];
+  for (let index = 0; index < answers.length; index += 1) {
+    const value = text(answers[index], DIRECTOR_PROTOCOL_LIMITS.maxAnswerChars);
+    if (!value) return { ok: false, reason: `invalid answer ${index + 1}` };
+    normalized.push(value);
+  }
+  return { ok: true, value: normalized };
+}
+
+/** Build and validate a new open question for the milestone record. */
+export function buildWorkflowQuestion(input: {
+  id: string;
+  rootSessionId: string;
+  childKey: string;
+  milestoneRef?: string;
+  questions: readonly WorkflowQuestionItem[];
+  createdAt: number;
+}): WorkflowQuestion {
+  const parsed = parseWorkflowQuestion({
+    version: DIRECTOR_PROTOCOL_VERSION,
+    id: input.id,
+    rootSessionId: input.rootSessionId,
+    childKey: input.childKey,
+    role: "planner",
+    ...(input.milestoneRef === undefined ? {} : { milestoneRef: input.milestoneRef }),
+    questions: input.questions,
+    status: "open",
+    createdAt: input.createdAt,
+  });
+  if (!parsed.ok) throw new Error(parsed.reason);
+  return parsed.value;
+}
+
+/** The newest open question for one child, if any. */
+export function findOpenQuestion(
+  entries: readonly unknown[],
+  childKey: string,
+): WorkflowQuestion | undefined {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!isRecord(entry)) continue;
+    if (entry.type !== "custom" || entry.customType !== WORKFLOW_QUESTION_ENTRY) {
+      continue;
+    }
+    const parsed = parseWorkflowQuestion(entry.data);
+    if (
+      parsed.ok &&
+      parsed.value.childKey === childKey &&
+      parsed.value.status === "open"
+    ) {
+      return parsed.value;
+    }
+  }
+  return undefined;
+}
+
+/** Validate one bounded commit request (the nested orchestrator's handoff). */
+export function parseDirectorCommitRequest(
+  raw: unknown,
+): DirectorProtocolValidation<DirectorCommitRequest> {
+  const parsed = parseCommitRequest(raw);
+  return parsed
+    ? { ok: true, value: parsed }
+    : { ok: false, reason: "invalid commit request" };
+}
+export function buildWorkflowReport(input: {
+  id: string;
+  rootSessionId: string;
+  childKey: string;
+  role: "planner" | "orchestrator";
+  kind: "plan_ready" | "run_end" | "failed";
+  milestoneRef?: string;
+  planPath?: string;
+  planHash?: string;
+  planHashBody?: string;
+  reviewVerdict?: "approved" | "rejected" | "off" | "failed";
+  summary: string;
+  rows?: Array<{ ref: string; status: string }>;
+  commitRequests?: DirectorCommitRequest[];
+  createdAt: number;
+}): WorkflowReport {
+  const parsed = parseWorkflowReport({
+    version: DIRECTOR_PROTOCOL_VERSION,
+    ...input,
+  });
+  if (!parsed.ok) throw new Error(parsed.reason);
+  return parsed.value;
+}
+
+export type DirectorChildSettlementRecord =
+  | { kind: "question"; question: WorkflowQuestion }
+  | { kind: "report"; report: WorkflowReport };
+
+/**
+ * Read the newest question/report custom entry from a child's session file.
+ * The child appends the record to its own branch; the Director reads it after
+ * the child's turn settles. A malformed line is skipped, not trusted.
+ */
+export function readDirectorChildSettlement(
+  sessionFile: string | undefined,
+): DirectorChildSettlementRecord | undefined {
+  if (!sessionFile) return undefined;
+  let content: string;
+  try {
+    content = fs.readFileSync(sessionFile, "utf8");
+  } catch {
+    return undefined;
+  }
+  const lines = content
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    let entry: unknown;
+    try {
+      entry = JSON.parse(lines[index]!);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    if (entry.customType === WORKFLOW_QUESTION_ENTRY) {
+      const parsed = parseWorkflowQuestion(entry.data);
+      if (parsed.ok) return { kind: "question", question: parsed.value };
+    }
+    if (entry.customType === WORKFLOW_REPORT_ENTRY) {
+      const parsed = parseWorkflowReport(entry.data);
+      if (parsed.ok) return { kind: "report", report: parsed.value };
+    }
+  }
+  return undefined;
+}

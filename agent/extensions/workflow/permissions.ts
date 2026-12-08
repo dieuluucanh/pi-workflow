@@ -28,6 +28,7 @@ import {
   type ShellWord,
 } from "./shell-text.ts";
 import type { ArgumentCompletion } from "./utils.ts";
+import type { SessionRole } from "./session-lineage.ts";
 import { parseSedInvocation } from "./shell-programs.ts";
 import { resolveWrapper } from "./shell-wrappers.ts";
 
@@ -38,7 +39,8 @@ export type WorkflowRole =
   | "reviewer"
   | "explorer"
   | "orchestrator"
-  | "builder";
+  | "builder"
+  | "director";
 
 export interface RolePolicy {
   role: WorkflowRole;
@@ -59,6 +61,7 @@ const WORKFLOW_ROLES: readonly WorkflowRole[] = [
   "explorer",
   "orchestrator",
   "builder",
+  "director",
 ];
 
 export const ROLE_POLICIES: Record<WorkflowRole, RolePolicy> = {
@@ -92,6 +95,12 @@ export const ROLE_POLICIES: Record<WorkflowRole, RolePolicy> = {
     commandClass: "full",
     canWrite: true,
     description: "unrestricted (Build-equivalent; delegation is a convention)",
+  },
+  director: {
+    role: "director",
+    commandClass: "full",
+    canWrite: true,
+    description: "Build-equivalent; delegation is a convention",
   },
   builder: {
     role: "builder",
@@ -134,13 +143,13 @@ export function resolveSessionRole(input?: {
   envRole?: unknown;
   workflowMode?: string | null;
   /**
-   * True inside a validated in-process Orchestrator child. The child's marker
-   * is authoritative: an inherited `PI_WORKFLOW_ROLE` from a spawned subagent
-   * must never narrow (or widen) the Build child the parent authorized.
+   * The validated in-process child role. The child's marker is authoritative:
+   * an inherited `PI_WORKFLOW_ROLE` from a spawned subagent must never narrow
+   * (or widen) the child the parent authorized.
    */
-  childBuild?: boolean;
+  childRole?: SessionRole;
 }): WorkflowRole | undefined {
-  if (input?.childBuild === true) return "builder";
+  if (input?.childRole !== undefined) return input.childRole;
   const fromEnv = normalizeRole(input?.envRole);
   if (fromEnv) return fromEnv;
   if (input?.workflowMode === "plan") return "planner";
@@ -148,6 +157,7 @@ export function resolveSessionRole(input?: {
   // read-only command class as Plan, but it must never be described as Plan:
   // its remedy is delegation, not `/build`.
   if (input?.workflowMode === "orchestrator") return "orchestrator";
+  if (input?.workflowMode === "director") return "director";
   if (input?.workflowMode === "build") return "builder";
   return undefined;
 }

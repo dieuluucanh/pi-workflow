@@ -1,0 +1,214 @@
+/**
+ * Workflow Extension — Director tool input validation.
+ *
+ * Pure adapters from the host's `params` to the bounded shape the Director
+ * loop consumes. They never touch a session; the tool wiring (row 37/38) uses
+ * them before calling a port.
+ */
+
+import type { DirectorToolName } from "./director-tools.ts";
+import { DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
+
+export type DirectorToolValidation =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; error: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmpty(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function validateDirectorToolInput(
+  name: DirectorToolName,
+  params: unknown,
+): DirectorToolValidation {
+  if (!isRecord(params)) {
+    return { ok: false, error: "params must be an object" };
+  }
+  switch (name) {
+    case "director_start": {
+      const milestones = params.milestones;
+      if (!Array.isArray(milestones) || milestones.length === 0) {
+        return { ok: false, error: "milestones must be a non-empty array" };
+      }
+      const normalized: Array<{ text: string; notes?: string }> = [];
+      for (const [index, entry] of milestones.entries()) {
+        if (!isRecord(entry)) {
+          return { ok: false, error: `milestone ${index + 1} must be an object` };
+        }
+        const text = nonEmpty(entry.text);
+        if (!text) {
+          return { ok: false, error: `milestone ${index + 1} needs text` };
+        }
+        const notes =
+          entry.notes === undefined ? undefined : nonEmpty(entry.notes);
+        if (entry.notes !== undefined && !notes) {
+          return {
+            ok: false,
+            error: `milestone ${index + 1} has invalid notes`,
+          };
+        }
+        normalized.push({ text, ...(notes === undefined ? {} : { notes }) });
+      }
+      return { ok: true, value: { milestones: normalized } };
+    }
+    case "director_answer": {
+      const answers = params.answers;
+      if (!Array.isArray(answers) || answers.length === 0) {
+        return { ok: false, error: "answers must be a non-empty array" };
+      }
+      const normalized: string[] = [];
+      for (const [index, answer] of answers.entries()) {
+        const value = nonEmpty(answer);
+        if (!value) {
+          return { ok: false, error: `answer ${index + 1} is empty` };
+        }
+        normalized.push(value);
+      }
+      const questionId = nonEmpty(params.questionId);
+      return {
+        ok: true,
+        value: {
+          ...(questionId === undefined ? {} : { questionId }),
+          answers: normalized,
+        },
+      };
+    }
+    case "director_feedback": {
+      const notes = nonEmpty(params.notes);
+      if (!notes) return { ok: false, error: "notes is required" };
+      return { ok: true, value: { notes } };
+    }
+    case "director_skip":
+    case "director_abort": {
+      const reason = nonEmpty(params.reason);
+      if (!reason) return { ok: false, error: "reason is required" };
+      return { ok: true, value: { reason } };
+    }
+    case "director_retry": {
+      if (
+        params.instructions !== undefined &&
+        typeof params.instructions !== "string"
+      ) {
+        return { ok: false, error: "instructions must be a string" };
+      }
+      const instructions = nonEmpty(params.instructions);
+      return {
+        ok: true,
+        value: instructions === undefined ? {} : { instructions },
+      };
+    }
+    case "director_accept": {
+      if (params.notes !== undefined && typeof params.notes !== "string") {
+        return { ok: false, error: "notes must be a string" };
+      }
+      const notes = nonEmpty(params.notes);
+      return { ok: true, value: notes === undefined ? {} : { notes } };
+    }
+    case "director_dispatch":
+    case "director_approve":
+    case "director_status":
+      return { ok: true, value: {} };
+    default:
+      return { ok: false, error: `unknown Director tool: ${String(name)}` };
+  }
+}
+
+// ── Port-based tool runtime ───────────────────────────────────────────
+
+export interface DirectorToolResult {
+  ok: boolean;
+  code?: string;
+  text: string;
+  details?: unknown;
+}
+
+/**
+ * Everything the ten tools can do, injected. The index wires the real ports;
+ * tests inject fakes and prove only the routing/refusal contract here.
+ */
+export interface DirectorToolPorts {
+  /** A mode/run/phase refusal, or undefined when the call may proceed. */
+  eligibility(name: DirectorToolName): string | undefined;
+  start(input: {
+    milestones: Array<{ text: string; notes?: string }>;
+  }): Promise<DirectorToolResult>;
+  dispatch(): Promise<DirectorToolResult>;
+  answer(input: {
+    questionId?: string;
+    answers: string[];
+  }): Promise<DirectorToolResult>;
+  feedback(input: { notes: string }): Promise<DirectorToolResult>;
+  approve(): Promise<DirectorToolResult>;
+  accept(input: { notes?: string }): Promise<DirectorToolResult>;
+  status(): DirectorToolResult | Promise<DirectorToolResult>;
+  retry(input: { instructions?: string }): Promise<DirectorToolResult>;
+  skip(input: { reason: string }): Promise<DirectorToolResult>;
+  abort(input: { reason: string }): Promise<DirectorToolResult>;
+}
+
+export interface DirectorToolRuntime {
+  readonly names: readonly DirectorToolName[];
+  call(name: DirectorToolName, params: unknown): Promise<DirectorToolResult>;
+}
+
+export function createDirectorToolRuntime(
+  ports: DirectorToolPorts,
+): DirectorToolRuntime {
+  return {
+    names: DIRECTOR_TOOL_NAMES,
+    async call(name, params) {
+      const validated = validateDirectorToolInput(name, params);
+      if (!validated.ok) {
+        return { ok: false, code: "invalid_input", text: validated.error };
+      }
+      const gate = ports.eligibility(name);
+      if (gate) return { ok: false, code: "not_eligible", text: gate };
+      switch (name) {
+        case "director_start":
+          return ports.start({
+            milestones: validated.value.milestones as Array<{
+              text: string;
+              notes?: string;
+            }>,
+          });
+        case "director_dispatch":
+          return ports.dispatch();
+        case "director_answer":
+          return ports.answer({
+            ...(validated.value.questionId === undefined
+              ? {}
+              : { questionId: validated.value.questionId as string }),
+            answers: validated.value.answers as string[],
+          });
+        case "director_feedback":
+          return ports.feedback({ notes: validated.value.notes as string });
+        case "director_approve":
+          return ports.approve();
+        case "director_accept":
+          return ports.accept({
+            ...(validated.value.notes === undefined
+              ? {}
+              : { notes: validated.value.notes as string }),
+          });
+        case "director_status":
+          return ports.status();
+        case "director_retry":
+          return ports.retry({
+            ...(validated.value.instructions === undefined
+              ? {}
+              : { instructions: validated.value.instructions as string }),
+          });
+        case "director_skip":
+          return ports.skip({ reason: validated.value.reason as string });
+        case "director_abort":
+          return ports.abort({ reason: validated.value.reason as string });
+      }
+    },
+  };
+}

@@ -7,13 +7,20 @@ import {
   ORCHESTRATOR_CHILD_ENTRY,
   ORCHESTRATOR_CHILD_VERSION,
   OrchestratorKickoffOverflowError,
+  WORKFLOW_CHILD_ENTRY,
+  WORKFLOW_CHILD_VERSION,
+  buildDirectorOrchestratorKickoff,
   buildOrchestratorChildKickoff,
   buildOrchestratorChildSystemPrompt,
+  buildPlannerChildKickoff,
   isOrchestratorKickoffOverflow,
   parseOrchestratorChildContext,
   readOrchestratorChildContext,
+  readWorkflowChildContext,
+  writeWorkflowChildEntry,
   type OrchestratorChildContext,
 } from "./orchestrator-child-contract.ts";
+import type { WorkflowChildContext } from "./session-lineage.ts";
 
 const context: OrchestratorChildContext = {
   version: ORCHESTRATOR_CHILD_VERSION,
@@ -395,4 +402,86 @@ test("commitPolicy is additive: old v3 markers inherit, never is explicit, inval
     commitPolicy: "sometimes",
   });
   assert.equal(invalid.ok, false);
+});
+
+const plannerLineage: WorkflowChildContext = {
+  version: WORKFLOW_CHILD_VERSION,
+  role: "planner",
+  depth: 1,
+  mode: "plan",
+  mayReview: true,
+  reviewRequired: true,
+  mayOrchestrate: false,
+  maySpawn: ["reviewer"],
+  rootSessionId: "root-1",
+  parentSessionId: "root-1",
+  milestoneRef: "2",
+  createdAt: 1,
+};
+
+test("workflow-child v1 writes/reads and a v3 marker falls back to a builder", () => {
+  const writes: Array<{ customType: string; data?: unknown }> = [];
+  writeWorkflowChildEntry(
+    {
+      appendCustomEntry(customType: string, data?: unknown): string {
+        writes.push({ customType, data });
+        return "entry";
+      },
+    },
+    plannerLineage,
+  );
+  assert.equal(writes[0]?.customType, WORKFLOW_CHILD_ENTRY);
+  const read = readWorkflowChildContext([
+    { type: "custom", customType: WORKFLOW_CHILD_ENTRY, data: writes[0]?.data },
+  ]);
+  assert.equal(read.ok, true);
+  if (read.ok) {
+    assert.equal(read.context.role, "planner");
+    assert.equal(read.context.reviewRequired, true);
+    assert.equal(read.source, "entry");
+  }
+
+  const legacy = readWorkflowChildContext([
+    { type: "custom", customType: ORCHESTRATOR_CHILD_ENTRY, data: context },
+  ]);
+  assert.equal(legacy.ok, true);
+  if (legacy.ok) {
+    assert.equal(legacy.context.role, "builder");
+    assert.equal(legacy.context.depth, 1);
+    assert.equal(legacy.context.mode, "build");
+  }
+});
+
+test("planner and director-orchestrator kickoffs are bounded and role-specific", () => {
+  const planner = buildPlannerChildKickoff({
+    milestoneRef: "2",
+    milestoneText: "Plan milestone 2",
+    roadmapPath: "/project/.pi/plans/roadmap.md",
+    reviewRequired: true,
+  });
+  assert.match(planner, /Director is your only interlocutor/);
+  assert.match(planner, /plan_revision_done/);
+  assert.match(planner, /plan_ready/);
+
+  const orch = buildDirectorOrchestratorKickoff({
+    planPath: "/project/.pi/plans/plan-2.md",
+    planHash: "abc",
+    milestoneRef: "2",
+    milestoneText: "Execute plan 2",
+  });
+  assert.match(orch, /orchestrator_start/);
+  assert.match(orch, /run_end/);
+
+  assert.throws(
+    () =>
+      buildPlannerChildKickoff({
+        milestoneRef: "2",
+        milestoneText: "x".repeat(MAX_KICKOFF_CHARS + 1),
+        roadmapPath: "/p.md",
+        reviewRequired: false,
+      }),
+    (error: unknown) =>
+      isOrchestratorKickoffOverflow(error as never) &&
+      (error as OrchestratorKickoffOverflowError).reason === "kickoff",
+  );
 });

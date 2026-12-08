@@ -73,6 +73,9 @@ test("narrowing: a role may only weaken", () => {
   assert.equal(canNarrowRole("builder", "reviewer"), true);
   assert.equal(canNarrowRole("explorer", "builder"), false);
   assert.equal(canNarrowRole("reviewer", "planner"), true, "same authority tier");
+  assert.equal(roleAuthority("director"), 3);
+  assert.equal(canNarrowRole("director", "orchestrator"), true);
+  assert.equal(canNarrowRole("orchestrator", "director"), false);
 
   const builder = snapshot("build");
   const narrowed = narrowPolicy(builder, { role: "explorer" });

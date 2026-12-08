@@ -15,6 +15,10 @@
  */
 
 import {
+  parseDirectorCommitRequest,
+  type DirectorCommitRequest,
+} from "./director-protocol.ts";
+import {
   normalizeOrchestratorChildContract,
   parseOrchestratorChildContract,
   type OrchestratorCommitPolicy,
@@ -255,6 +259,7 @@ export interface OrchestratorRequiredGit {
 /** Durable parent commit outcome for an accepted row (never child state). */
 export type OrchestratorCommitOutcome =
   | { state: "pending"; at: number }
+  | { state: "deferred"; at: number }
   | { state: "committed"; head: string; paths: string[]; at: number }
   | { state: "no_change"; at: number }
   | { state: "uncommitted"; reason: string; at: number }
@@ -606,6 +611,8 @@ export interface OrchestratorRunRow {
   gitHandoff?: OrchestratorGitHandoff;
   /** Durable result of the parent's accepted-row commit attempt. */
   commitOutcome?: OrchestratorCommitOutcome;
+  /** A nested orchestrator's bounded request for the Director to commit. */
+  commitRequest?: DirectorCommitRequest;
   /**
    * Set when persisted state could not be reconciled safely on restore. It is
    * visible in status and blocks acceptance/handoff until an operator reviews
@@ -3753,6 +3760,12 @@ function restoreRow(
     if (parsed.ok) commitOutcome = parsed.value;
     else repairReason = `The commit outcome could not be restored: ${parsed.reason}.`;
   }
+  let commitRequest: DirectorCommitRequest | undefined;
+  if (row.commitRequest !== undefined) {
+    const parsed = parseDirectorCommitRequest(row.commitRequest);
+    if (parsed.ok) commitRequest = parsed.value;
+    else repairReason = `The commit request could not be restored: ${parsed.reason}.`;
+  }
   if (invalidEdge) {
     repairReason =
       repairReason ??
@@ -3772,6 +3785,7 @@ function restoreRow(
     ...(requiredGit ? { requiredGit } : {}),
     ...(gitHandoff ? { gitHandoff } : {}),
     ...(commitOutcome ? { commitOutcome } : {}),
+    ...(commitRequest ? { commitRequest } : {}),
     ...(repairReason ? { repairReason } : {}),
   };
 }
@@ -3903,6 +3917,8 @@ export function restoreCommitOutcome(
   switch (record.state) {
     case "pending":
       return { ok: true, value: { state: "pending", at } };
+    case "deferred":
+      return { ok: true, value: { state: "deferred", at } };
     case "no_change":
       return { ok: true, value: { state: "no_change", at } };
     case "committed": {

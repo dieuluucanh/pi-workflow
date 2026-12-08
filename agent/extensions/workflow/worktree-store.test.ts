@@ -20,6 +20,7 @@ import {
   readWorktreeRootMeta,
   worktreeStorePaths,
   writeNode,
+  writeWorktreeRootNode,
 } from "./worktree-store.ts";
 import {
   WORKTREE_SCHEMA_VERSION,
@@ -159,6 +160,117 @@ test("writeNode/readNode round-trips and findNodeBySessionId is unique", () => {
   }
 });
 
+test("missing stores are empty; corrupt node files are skipped by listNodes", () => {
+  const tmp = layout();
+  try {
+    assert.deepEqual(listNodes(tmp.agentDir, "root-1"), []);
+    assert.equal(readNode(tmp.agentDir, "root-1", "root"), undefined);
+    assert.equal(readWorktreeRootMeta(tmp.agentDir, "root-1"), undefined);
+
+    ensureWorktreeRoot({ agentDir: tmp.agentDir, rootId: "root-1", cwd: tmp.cwd });
+    const paths = worktreeStorePaths(tmp.agentDir, "root-1");
+    fs.writeFileSync(
+      path.join(paths.nodesDir, "builder-bad.json"),
+      JSON.stringify({ version: 1, nodeId: "builder-bad" }),
+      "utf8",
+    );
+    assert.equal(listNodes(tmp.agentDir, "root-1").length, 1);
+    assert.throws(
+      () => readNode(tmp.agentDir, "root-1", "builder-bad"),
+      /invalid worktree node/,
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("writeWorktreeRootNode updates the root title and activity", () => {
+  const tmp = layout();
+  try {
+    const { root } = ensureWorktreeRoot({
+      agentDir: tmp.agentDir,
+      rootId: "root-1",
+      cwd: tmp.cwd,
+    });
+    writeWorktreeRootNode(tmp.agentDir, "root-1", {
+      ...root,
+      title: "[wt] director roadmap",
+      activity: {
+        step: "milestone 1/3",
+        todos: { done: 1, total: 3 },
+        lastAt: 50,
+      },
+      updatedAt: 50,
+    });
+    const updated = readNode(tmp.agentDir, "root-1", "root");
+    assert.equal(updated?.title, "[wt] director roadmap");
+    assert.equal(updated?.activity?.step, "milestone 1/3");
+    assert.equal(updated?.activity?.todos?.done, 1);
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("a child whose parent is another child is stored and listed", () => {
+  const tmp = layout();
+  try {
+    ensureWorktreeRoot({ agentDir: tmp.agentDir, rootId: "root-1", cwd: tmp.cwd });
+    const planner = child(tmp.cwd, {
+      nodeId: "planner-abc123",
+      role: "planner",
+      parentNodeId: "root",
+      sessionId: "s-planner",
+      title: "[wt] planner",
+      task: "plan milestone 1",
+    });
+    writeNode(tmp.agentDir, "root-1", planner);
+    const reviewer = child(tmp.cwd, {
+      nodeId: "reviewer-abc123",
+      role: "reviewer",
+      parentNodeId: "planner-abc123",
+      sessionId: "s-reviewer",
+      title: "[wt] reviewer",
+      task: "review plan 1",
+      refs: { planHash: "h1", verdict: "approved", milestoneRef: "1" },
+    });
+    writeNode(tmp.agentDir, "root-1", reviewer);
+    const nodes = listNodes(tmp.agentDir, "root-1");
+    assert.equal(nodes.length, 3);
+    assert.equal(
+      nodes.find((node) => node.nodeId === "reviewer-abc123")?.parentNodeId,
+      "planner-abc123",
+    );
+    assert.equal(
+      nodes.find((node) => node.nodeId === "reviewer-abc123")?.refs?.verdict,
+      "approved",
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("a complete v1 node record still reads and normalizes to v2", () => {
+  const tmp = layout();
+  try {
+    ensureWorktreeRoot({ agentDir: tmp.agentDir, rootId: "root-1", cwd: tmp.cwd });
+    const v1 = {
+      ...child(tmp.cwd, {
+        nodeId: "reviewer-abc123",
+        role: "reviewer",
+        parentNodeId: "root",
+        sessionId: "s-reviewer",
+      }),
+      version: 1,
+    };
+    writeNode(tmp.agentDir, "root-1", v1 as never);
+    const read = readNode(tmp.agentDir, "root-1", "reviewer-abc123");
+    assert.equal(read?.version, 2);
+    assert.equal(read?.role, "reviewer");
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
 test("a later write atomically replaces the same node", () => {
   const tmp = layout();
   try {
@@ -181,30 +293,6 @@ test("invalid ids and traversal are refused", () => {
     assert.throws(
       () => writeNode(tmp.agentDir, "root-1", child(tmp.cwd, { title: "bad\u0000title" })),
       /invalid title/,
-    );
-  } finally {
-    fs.rmSync(tmp.root, { recursive: true, force: true });
-  }
-});
-
-test("missing stores are empty; corrupt node files are skipped by listNodes", () => {
-  const tmp = layout();
-  try {
-    assert.deepEqual(listNodes(tmp.agentDir, "root-1"), []);
-    assert.equal(readNode(tmp.agentDir, "root-1", "root"), undefined);
-    assert.equal(readWorktreeRootMeta(tmp.agentDir, "root-1"), undefined);
-
-    ensureWorktreeRoot({ agentDir: tmp.agentDir, rootId: "root-1", cwd: tmp.cwd });
-    const paths = worktreeStorePaths(tmp.agentDir, "root-1");
-    fs.writeFileSync(
-      path.join(paths.nodesDir, "builder-bad.json"),
-      JSON.stringify({ version: 1, nodeId: "builder-bad" }),
-      "utf8",
-    );
-    assert.equal(listNodes(tmp.agentDir, "root-1").length, 1);
-    assert.throws(
-      () => readNode(tmp.agentDir, "root-1", "builder-bad"),
-      /invalid worktree node/,
     );
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });

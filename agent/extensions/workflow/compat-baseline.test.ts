@@ -73,6 +73,7 @@ import { fileURLToPath } from "node:url";
 import workflowExtension from "./index.ts";
 import { BUILT_IN_ROLES, defaultRoleConfig, ROLE_CONFIG_VERSION } from "./roles.ts";
 import { PROFILE_ROLES } from "./profiles.ts";
+import { MODE_CYCLE_ORDER, modePresentation } from "./workflow-mode.ts";
 import { WORKFLOW_STATUS_KEYS } from "./workflow-status.ts";
 import {
   fakeSdk,
@@ -96,6 +97,7 @@ interface Baseline {
   roles: { builtIn: string[]; configVersion: number; profileRoles: string[] };
   statusKeys: Record<string, string>;
   widgetKeys: string[];
+  modes: string[];
 }
 
 function readBaseline(): Baseline {
@@ -234,6 +236,20 @@ test("compat baseline: roles and profile whitelist stay aligned", () => {
     assert.ok(role.model.id.length > 0, `${role.name} needs a model id`);
     assert.ok(role.model.thinking.length > 0, `${role.name} needs thinking`);
   }
+});
+
+test("compat baseline: Director is an additive root mode", () => {
+  const baseline = readBaseline();
+  assert.deepEqual(baseline.modes, [
+    "default",
+    "plan",
+    "orchestrator",
+    "build",
+    "director",
+  ]);
+  assert.equal(MODE_CYCLE_ORDER.includes("director"), false);
+  assert.equal(modePresentation("director").key, "director");
+  assert.equal(modePresentation("director").menuLabel, "Director");
 });
 
 test("compat baseline: host-consumed status and widget keys are stable", () => {

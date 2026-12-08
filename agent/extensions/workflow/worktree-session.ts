@@ -21,8 +21,11 @@
 import { randomBytes } from "node:crypto";
 
 import {
+  WORKTREE_CHILD_ROLES,
   WORKTREE_LIMITS,
+  WORKTREE_MAX_DEPTH,
   WORKTREE_SCHEMA_VERSION,
+  depthOf,
   isTerminalStatus,
   normalizeWorktreeText,
   sanitizeWorktreeId,
@@ -31,6 +34,7 @@ import {
   type WorktreeNodeRecord,
   type WorktreeNodeRefs,
   type WorktreeNodeStatus,
+  type WorktreeRole,
   type WorktreeTerminalStatus,
 } from "./worktree-model.ts";
 import {
@@ -44,11 +48,16 @@ import {
   type WorktreeNodeIdentity,
 } from "./worktree-ledger.ts";
 
+/** A child role; the root is created only by `ensureWorktreeRoot`. */
+export type WorktreeChildRole = Exclude<WorktreeRole, "root">;
+
 export interface PrepareWorktreeInput {
   rootId: string;
   cwd: string;
   agentDir: string;
-  role: "reviewer" | "builder";
+  role: WorktreeChildRole;
+  /** The owning node; defaults to `"root"`. */
+  parentNodeId?: string;
   title: string;
   task: string;
   refs?: WorktreeNodeRefs;
@@ -56,6 +65,19 @@ export interface PrepareWorktreeInput {
   rootSessionFile?: string;
   rootTitle?: string;
   enabled: boolean;
+}
+
+/** A prepare refusal the caller can report without parsing prose. */
+export class WorktreePrepareError extends Error {
+  readonly code: "worktree_parent" | "worktree_depth" | "worktree_disabled";
+  constructor(
+    message: string,
+    code: "worktree_parent" | "worktree_depth" | "worktree_disabled",
+  ) {
+    super(message);
+    this.name = "WorktreePrepareError";
+    this.code = code;
+  }
 }
 
 /** The minimal structural surface of an SDK `SessionManager` we use. */
@@ -137,7 +159,7 @@ function createPersistentManager(
 function allocateNodeId(
   agentDir: string,
   rootId: string,
-  role: "reviewer" | "builder",
+  role: WorktreeChildRole,
 ): string {
   const used = new Set(listNodes(agentDir, rootId).map((node) => node.nodeId));
   for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -165,7 +187,10 @@ export function prepareWorktreeNode(
   input: PrepareWorktreeInput,
 ): WorktreePrepared {
   if (!input.enabled) {
-    throw new Error("worktree sessions are disabled; use the legacy child path");
+    throw new WorktreePrepareError(
+      "worktree sessions are disabled; use the legacy child path",
+      "worktree_disabled",
+    );
   }
   const rootId = sanitizeWorktreeId(input.rootId);
   if (!rootId) throw new Error("invalid worktree root id");
@@ -175,6 +200,8 @@ export function prepareWorktreeNode(
   if (!title) throw new Error("invalid worktree title");
   const task = normalizeWorktreeText(input.task, WORKTREE_LIMITS.maxTaskChars);
   if (!task) throw new Error("invalid worktree task");
+  const parentNodeId = sanitizeWorktreeId(input.parentNodeId ?? "root");
+  if (!parentNodeId) throw new Error("invalid worktree parent node id");
   const parentSessionFile =
     input.parentSessionFile === undefined
       ? undefined
@@ -183,7 +210,7 @@ export function prepareWorktreeNode(
     throw new Error("invalid parentSessionFile");
   }
 
-  const { paths } = ensureWorktreeRoot({
+  const { paths, root } = ensureWorktreeRoot({
     agentDir: input.agentDir,
     rootId,
     cwd,
@@ -193,6 +220,30 @@ export function prepareWorktreeNode(
       : { rootSessionFile: input.rootSessionFile }),
   });
 
+  const parent =
+    parentNodeId === "root"
+      ? root
+      : readNode(input.agentDir, rootId, parentNodeId);
+  if (!parent) {
+    throw new WorktreePrepareError(
+      `worktree parent ${parentNodeId} does not exist in ${rootId}`,
+      "worktree_parent",
+    );
+  }
+  if (!WORKTREE_CHILD_ROLES[parent.role].includes(input.role)) {
+    throw new WorktreePrepareError(
+      `a ${parent.role} node cannot own a ${input.role} child`,
+      "worktree_parent",
+    );
+  }
+  const depth = depthOf(listNodes(input.agentDir, rootId), parentNodeId) + 1;
+  if (depth > WORKTREE_MAX_DEPTH) {
+    throw new WorktreePrepareError(
+      `worktree depth ${depth} exceeds the maximum ${WORKTREE_MAX_DEPTH}`,
+      "worktree_depth",
+    );
+  }
+
   const nodeId = allocateNodeId(input.agentDir, rootId, input.role);
   const sessionId = sessionIdFor(rootId, nodeId);
   const now = Date.now();
@@ -200,7 +251,7 @@ export function prepareWorktreeNode(
     version: WORKTREE_SCHEMA_VERSION,
     rootId,
     nodeId,
-    parentNodeId: "root",
+    parentNodeId,
     role: input.role,
     title,
     task,
@@ -237,7 +288,7 @@ export function prepareWorktreeNode(
       version: WORKTREE_SCHEMA_VERSION,
       rootId,
       nodeId,
-      parentNodeId: "root",
+      parentNodeId,
       role: input.role,
       title,
       task,
@@ -309,6 +360,28 @@ export function updateWorktreeNode(
     updatedAt: now,
   };
   return writeNode(input.agentDir, rootId, next);
+}
+
+/**
+ * Release a node terminal by id. A child can close its own node without a
+ * `WorkTreePrepared` handle (reload/abort); first-wins like `release`.
+ */
+export function releaseWorktreeNode(input: {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  status: WorktreeTerminalStatus;
+  now?: number;
+}): WorktreeNodeRecord | undefined {
+  const rootId = sanitizeWorktreeId(input.rootId);
+  if (!rootId) return undefined;
+  const current = readNode(input.agentDir, rootId, input.nodeId);
+  if (!current || isTerminalStatus(current.status)) return current;
+  return writeNode(input.agentDir, rootId, {
+    ...current,
+    status: input.status,
+    updatedAt: input.now ?? Date.now(),
+  });
 }
 
 /** Convenience wrapper for the `onState` activity mirror. */

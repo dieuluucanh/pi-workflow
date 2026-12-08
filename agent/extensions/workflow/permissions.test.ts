@@ -297,6 +297,28 @@ test("permissions: orchestrator has the same authority as builder", () => {
   }
 });
 
+test("permissions: director is Build-equivalent, not a read-only coordinator", () => {
+  assert.equal(policyForRole("director").commandClass, "full");
+  assert.equal(policyForRole("director").canWrite, true);
+  assert.equal(
+    policyForRole("director").commandClass,
+    policyForRole("orchestrator").commandClass,
+  );
+  assert.equal(resolveSessionRole({ workflowMode: "director" }), "director");
+  assert.equal(
+    resolveSessionRole({ workflowMode: "build", childRole: "planner" }),
+    "planner",
+  );
+  assert.equal(
+    resolveSessionRole({ workflowMode: "build", childRole: "orchestrator" }),
+    "orchestrator",
+  );
+  assert.equal(
+    resolveSessionRole({ workflowMode: "build", childRole: "builder" }),
+    "builder",
+  );
+});
+
 test("permissions: empty/whitespace commands fail closed for restricted roles", () => {
   assert.equal(allowed("planner", ""), false);
   assert.equal(allowed("planner", "   "), false);
@@ -374,6 +396,7 @@ test("permissions: resolveSessionRole prefers env, then mode", () => {
   );
   assert.equal(resolveSessionRole({ workflowMode: "plan" }), "planner");
   assert.equal(resolveSessionRole({ workflowMode: "build" }), "builder");
+  assert.equal(resolveSessionRole({ workflowMode: "director" }), "director");
   assert.equal(resolveSessionRole({ workflowMode: null }), undefined);
   assert.equal(resolveSessionRole({}), undefined);
   assert.equal(resolveSessionRole(), undefined);

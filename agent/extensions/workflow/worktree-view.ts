@@ -26,6 +26,8 @@ export interface WorktreeViewRow {
   depth: number;
   /** The node id (it already carries the role prefix). */
   label: string;
+  /** The human title recorded on the node. */
+  title: string;
   /** `glyph status`, e.g. `◐ running`. */
   status: string;
   activity?: string;
@@ -78,6 +80,7 @@ export function buildWorktreeView(
     node: row.node,
     depth: row.depth,
     label: row.node.nodeId,
+    title: row.node.title,
     status: `${statusGlyph(row.node.status)} ${row.node.status}`,
     ...(activityText(row.node) === undefined
       ? {}
@@ -114,7 +117,7 @@ export function renderWorktreeWidget(view: WorktreeView): string[] {
   const descendants = view.rows.filter((row) => row.depth > focusDepth).length;
   const live = view.rows.filter((row) => isLiveStatus(row.node.status)).length;
   lines.push(
-    `worktree · ${view.total} node${view.total === 1 ? "" : "s"} · ${live} live` +
+    `worktree · ${focus.title} · ${view.total} node${view.total === 1 ? "" : "s"} · ${live} live` +
       (descendants > 0 ? ` · +${descendants} desc` : "") +
       (view.hidden > 0 ? ` · ${view.hidden} hidden` : ""),
   );
@@ -141,8 +144,9 @@ export function renderWorktreeWidget(view: WorktreeView): string[] {
 export function renderWorktreeTree(view: WorktreeView): string[] {
   const lines = view.rows.map((row) => {
     const indent = "  ".repeat(row.depth);
+    const rootTitle = row.depth === 0 && row.title ? ` · ${row.title}` : "";
     return (
-      `${indent}${row.status} ${row.label}` +
+      `${indent}${row.status} ${row.label}${rootTitle}` +
       (row.activity ? ` · ${row.activity}` : "") +
       (row.elapsed ? ` · ${row.elapsed}` : "")
     );

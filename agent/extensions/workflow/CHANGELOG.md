@@ -1,3 +1,19 @@
+## Unreleased — Director mode (2026-12-08)
+
+- New root `director` mode and `/director`: author a roadmap in Plan mode, then
+  dispatch a Planner (depth 1) and an Orchestrator (depth 1) per milestone,
+  reusing the existing Plan↔Review and Orchestrator↔Build loops. The human
+  session is the Director root; worktree depth is capped at 2.
+- Ten `director_*` tools; the Director keeps the full Build-equivalent surface
+  and `/commit`. Approved-row auto-commit stays Orchestrator-only; a nested
+  Orchestrator writes `DirectorCommitRequest`s and `director_accept` applies
+  them through the new shared `row-commit.ts` bridge.
+- Worktree schema v2 (planner/orchestrator roles, refs, depth 2) with v1 read
+  fallback; `directorIntent`/`directorRun` persist and restore fail-closed with
+  an interrupted phase and `/director resume|retry|abort|skip`.
+- New docs: `docs/director.md`; `docs/session-worktree.md` now documents v2 and
+  the parity matrix.
+
 ## Unreleased — Session worktree (opt-in, 2026-12-08)
 
 - The reviewer and each Build child can now be real persisted Pi sessions with

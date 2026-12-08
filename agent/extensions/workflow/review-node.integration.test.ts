@@ -95,3 +95,78 @@ test("review node: prepare -> createReviewSession -> finalize -> accepted", asyn
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("review node: a planner -> reviewer chain nests under the planner", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-worktree-review-planner-"));
+  try {
+    const agentDir = path.join(root, "agent");
+    const cwd = path.join(root, "project");
+    fs.mkdirSync(cwd, { recursive: true });
+    const rootSessionFile = path.join(root, "root.jsonl");
+    const { sdk } = fakeSdk({});
+    const originalCreate = (sdk as { createAgentSession: (o: unknown) => Promise<unknown> })
+      .createAgentSession;
+    (sdk as { createAgentSession: (o: unknown) => Promise<unknown> })
+      .createAgentSession = async (o: unknown) => {
+      const created = (await originalCreate(o)) as {
+        session: { getActiveToolNames?: () => string[] };
+      };
+      const tools = (o as { tools?: string[] }).tools ?? [];
+      created.session.getActiveToolNames = () => [...tools];
+      return created;
+    };
+
+    const planner = prepareWorktreeNode({
+      enabled: true,
+      agentDir,
+      rootId: "root-1",
+      cwd,
+      role: "planner",
+      title: "[wt] planner milestone 1",
+      task: "Plan milestone 1",
+      rootSessionFile,
+      parentSessionFile: rootSessionFile,
+    });
+    const plannerSession = path.join(root, "planner.jsonl");
+    planner.finalize(plannerSession);
+
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir,
+      rootId: "root-1",
+      cwd,
+      role: "reviewer",
+      parentNodeId: planner.node.nodeId,
+      title: "[wt] reviewer plan 1",
+      task: "Review plan 1",
+      refs: { planPath: path.join(root, "plan-1.md") },
+      rootSessionFile,
+      parentSessionFile: plannerSession,
+    });
+
+    const res = await createReviewSession({
+      cwd,
+      agentDir,
+      modelRef: { provider: "p", id: "m", thinking: "high" },
+      findModel: () => ({ provider: "p", id: "m" }),
+      reviewPrompt: "REVIEW GUIDANCE",
+      customTools: [{ name: "review_submit" }],
+      sessionManager: prepared.sessionManager,
+      loadSdk: async () => sdk as never,
+    });
+    assert.equal(res.ok, true, res.error);
+    prepared.finalize(res.session?.sessionFile);
+    prepared.release("accepted");
+
+    const nodes = listNodes(agentDir, "root-1");
+    const reviewer = nodes.find((node) => node.nodeId === prepared.node.nodeId);
+    assert.equal(reviewer?.parentNodeId, planner.node.nodeId);
+    assert.equal(reviewer?.role, "reviewer");
+    assert.equal(
+      nodes.find((node) => node.nodeId === planner.node.nodeId)?.role,
+      "planner",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

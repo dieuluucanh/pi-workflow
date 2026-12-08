@@ -14,7 +14,9 @@ import {
   PARENT_ONLY_TOOL_NAMES,
   buildParentToolComposition,
   parentToolNames,
+  parentToolPolicyForRole,
   validateChildToolSurface,
+  type ChildCompositionRole,
   type ParentToolCompositionPlan,
   type ParentToolCompositionResult,
   type ParentToolSurface,
@@ -30,9 +32,14 @@ import {
   effectiveForbiddenTools,
   emptyOrchestratorChildContract,
   isNoShellContract,
+  writeWorkflowChildEntry,
   type OrchestratorChildContext,
   type OrchestratorChildContract,
 } from "./orchestrator-child-contract.ts";
+import {
+  buildWorkflowChildSystemPrompt,
+  type WorkflowChildContext,
+} from "./session-lineage.ts";
 import {
   checkReviewerProviderAuth,
   describeSeedResult,
@@ -545,6 +552,210 @@ export async function createOrchestratorBuildChild(
     ok: true,
     child: result.session,
     modelLabel: result.modelLabel,
+    generation: plan.generation,
+    composition: plan,
+  };
+}
+
+export interface CreateWorkflowChildInput {
+  role: ChildCompositionRole;
+  lineage: WorkflowChildContext;
+  cwd: string;
+  agentDir: string;
+  modelRef: { provider: string; id: string; thinking?: string };
+  findModel: (provider: string, id: string) => unknown;
+  parentProviders?: unknown;
+  selfExtensionPath: string;
+  parentToolSurface?: ParentToolSurface;
+  uiContext?: unknown;
+  sessionId?: string;
+  sessionManager?: (sdk: unknown, sessionId: string) => unknown;
+  onDispose?: () => void;
+  loadSdk?: () => Promise<unknown>;
+  /** Builder only: the validated row contract. */
+  context?: OrchestratorChildContext;
+}
+
+/**
+ * Create one Director-era child. A builder delegates to the existing row
+ * factory (and keeps its v3 marker); a planner/orchestrator composes from the
+ * parent surface and writes the v1 `workflow-child` lineage entry.
+ */
+export async function createWorkflowChild(
+  input: CreateWorkflowChildInput,
+): Promise<CreateOrchestratorChildResult> {
+  if (input.role === "builder") {
+    if (!input.context) {
+      return {
+        ok: false,
+        code: "contract_missing",
+        error: "a builder child requires its validated row contract",
+      };
+    }
+    return createOrchestratorBuildChild({
+      context: input.context,
+      cwd: input.cwd,
+      agentDir: input.agentDir,
+      modelRef: input.modelRef,
+      findModel: input.findModel,
+      ...(input.parentProviders === undefined
+        ? {}
+        : { parentProviders: input.parentProviders }),
+      selfExtensionPath: input.selfExtensionPath,
+      ...(input.parentToolSurface === undefined
+        ? {}
+        : { parentToolSurface: input.parentToolSurface }),
+      ...(input.uiContext === undefined ? {} : { uiContext: input.uiContext }),
+      ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      ...(input.onDispose === undefined ? {} : { onDispose: input.onDispose }),
+      ...(input.loadSdk === undefined ? {} : { loadSdk: input.loadSdk }),
+      sessionManager: (sdk, sessionId) => {
+        const manager = input.sessionManager
+          ? input.sessionManager(sdk, sessionId)
+          : (sdk as any).SessionManager.inMemory(input.cwd, {
+              id: sessionId,
+            });
+        writeWorkflowChildEntry(
+          manager as {
+            appendCustomEntry(customType: string, data?: unknown): string;
+          },
+          input.lineage,
+        );
+        return manager;
+      },
+    });
+  }
+
+  const surface = input.parentToolSurface;
+  if (!surface) {
+    return {
+      ok: false,
+      code: "build_tools_unavailable",
+      error:
+        "The parent callable tool surface is not captured in this session, so a child cannot be built with the same tools. Nothing was dispatched.",
+    };
+  }
+  const policy = parentToolPolicyForRole(input.role, surface);
+  const composition = buildParentToolComposition(surface, {
+    root: input.cwd,
+    selfPath: input.selfExtensionPath,
+    allowNames: policy.activeDirect,
+    allowCallable: policy.callable,
+    requiredTools: policy.required,
+    modelRef: input.modelRef,
+    contractKey: `role:${input.role}`,
+  });
+  if (!composition.ok) {
+    return { ok: false, code: composition.code, error: composition.reason };
+  }
+  const plan = composition.plan;
+  const roleLabel = input.role === "planner" ? "Planner" : "Orchestrator";
+  const result = await createInProcessChildSession({
+    cwd: input.cwd,
+    agentDir: input.agentDir,
+    modelRef: input.modelRef,
+    findModel: input.findModel,
+    ...(input.parentProviders === undefined
+      ? {}
+      : { parentProviders: input.parentProviders }),
+    noExtensions: true,
+    additionalExtensionPaths: plan.extensionPaths,
+    tools: plan.activeDirect,
+    customTools: plan.customTools,
+    excludeTools: plan.excludeTools,
+    requiredTools: plan.requiredTools,
+    projectTrusted: plan.projectTrusted,
+    appendSystemPrompt: [buildWorkflowChildSystemPrompt(input.lineage)],
+    sessionManager: (sdk, sessionId) => {
+      const manager = input.sessionManager
+        ? input.sessionManager(sdk, sessionId)
+        : sdk.SessionManager.inMemory(input.cwd, { id: sessionId });
+      writeWorkflowChildEntry(
+        manager as {
+          appendCustomEntry(customType: string, data?: unknown): string;
+        },
+        input.lineage,
+      );
+      return manager;
+    },
+    ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+    sessionIdPrefix: input.role === "planner" ? "planner-child" : "orch-child",
+    bindMode: "print",
+    ...(input.uiContext === undefined ? {} : { uiContext: input.uiContext }),
+    ...(input.onDispose === undefined ? {} : { onDispose: input.onDispose }),
+    missingModelError: (label) =>
+      `${roleLabel} model ${label} is not in the model registry — set it with /role set ${input.role} <provider/model> or /profile.`,
+    authCheck: async ({ modelRuntime, providerSeed }) => {
+      const auth = await checkReviewerProviderAuth(
+        modelRuntime,
+        input.modelRef.provider,
+      );
+      if (auth.configured) return { ok: true };
+      return {
+        ok: false,
+        error: `${roleLabel} provider ${input.modelRef.provider} is not configured: ${describeSeedResult(
+          providerSeed,
+        )}. Configure auth or choose another ${roleLabel} model; nothing was dispatched.`,
+      };
+    },
+    validate: ({ extensionsResult, activeTools, callableTools, session }) => {
+      const loaded = Array.isArray(
+        (extensionsResult as { extensions?: unknown[] } | undefined)
+          ?.extensions,
+      )
+        ? (extensionsResult as { extensions: Array<Record<string, unknown>> })
+            .extensions
+        : [];
+      const self = input.selfExtensionPath.replace(/\\/g, "/");
+      const found = loaded.some((ext) => {
+        const path = String(ext.path ?? ext.resolvedPath ?? "").replace(
+          /\\/g,
+          "/",
+        );
+        return path === self || path.endsWith("/workflow/index.ts");
+      });
+      if (!found) {
+        return {
+          ok: false,
+          error:
+            "the Workflow extension did not load in the child, so its policies would be missing; refusing to run an unguarded child",
+        };
+      }
+      if (
+        Array.isArray(activeTools) &&
+        !activeTools.includes(ORCHESTRATOR_CHILD_MANDATORY_TOOL)
+      ) {
+        return {
+          ok: false,
+          error: `the child does not expose \`${ORCHESTRATOR_CHILD_MANDATORY_TOOL}\`, so progress could not be tracked; refusing to run it`,
+        };
+      }
+      const validated = validateChildToolSurface({
+        plan,
+        activeTools,
+        callableTools,
+        childInfo:
+          typeof (session as { getAllTools?: unknown }).getAllTools === "function"
+            ? (session as { getAllTools: () => never[] }).getAllTools()
+            : undefined,
+      });
+      if (!validated.ok) return { ok: false, error: validated.reason };
+      return { ok: true };
+    },
+    ...(input.loadSdk === undefined ? {} : { loadSdk: input.loadSdk }),
+  });
+
+  if (!result.ok || !result.session) {
+    return {
+      ok: false,
+      ...(result.modelLabel ? { modelLabel: result.modelLabel } : {}),
+      error: result.error ?? "the child session could not be created",
+    };
+  }
+  return {
+    ok: true,
+    child: result.session,
+    ...(result.modelLabel ? { modelLabel: result.modelLabel } : {}),
     generation: plan.generation,
     composition: plan,
   };

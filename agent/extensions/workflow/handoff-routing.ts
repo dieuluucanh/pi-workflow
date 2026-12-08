@@ -36,11 +36,12 @@ export const HANDOFF_DECISION_VERSION_V2 = 2 as const;
 export const HANDOFF_DECISION_VERSION_LEGACY = 1 as const;
 
 /** Where an approved plan executes. Mirrors `handoff-config.ts`. */
-export type HandoffDestination = "orchestrator" | "build";
+export type HandoffDestination = "orchestrator" | "build" | "director";
 
 export const HANDOFF_DESTINATIONS: readonly HandoffDestination[] = [
   "orchestrator",
   "build",
+  "director",
 ];
 
 /**
@@ -99,12 +100,17 @@ export interface HandoffRouteReceipt {
   uncertain?: boolean;
 }
 
-export type HandoffRouteKind = "direct-build" | "orchestrator-start" | "orchestrator-prepare";
+export type HandoffRouteKind =
+  | "direct-build"
+  | "orchestrator-start"
+  | "orchestrator-prepare"
+  | "director-start";
 
 export type HandoffRoute =
   | { kind: "direct-build"; planPath: string; decisionId: string; feedback?: string }
   | { kind: "orchestrator-start"; planPath: string; decisionId: string; runHint: string }
-  | { kind: "orchestrator-prepare"; planPath: string; decisionId: string; runHint: string };
+  | { kind: "orchestrator-prepare"; planPath: string; decisionId: string; runHint: string }
+  | { kind: "director-start"; planPath: string; decisionId: string };
 
 export interface HandoffDecision {
   version: typeof HANDOFF_DECISION_VERSION;
@@ -170,7 +176,7 @@ function bounded(value: unknown, max: number): string | undefined {
 }
 
 export function isHandoffDestination(value: unknown): value is HandoffDestination {
-  return value === "orchestrator" || value === "build";
+  return value === "orchestrator" || value === "build" || value === "director";
 }
 
 function isState(value: unknown): value is HandoffDecisionState {
@@ -422,6 +428,13 @@ export function handoffRouteFor(decision: HandoffDecision): HandoffRoute | undef
       ...(decision.approval?.feedback ? { feedback: decision.approval.feedback } : {}),
     };
   }
+  if (destination === "director") {
+    return {
+      kind: "director-start",
+      planPath: decision.planPath,
+      decisionId: decision.decisionId,
+    };
+  }
   return {
     kind: "orchestrator-start",
     planPath: decision.planPath,
@@ -524,7 +537,12 @@ export function consumeHandoffRoute(
   if (!destination) {
     return { ok: false, code: "no-selection", error: "no destination was selected" };
   }
-  const expected = destination === "build" ? "direct-build" : "orchestrator-start";
+  const expected =
+    destination === "build"
+      ? "direct-build"
+      : destination === "director"
+        ? "director-start"
+        : "orchestrator-start";
   if (input.route !== expected) {
     return {
       ok: false,
@@ -565,7 +583,11 @@ export function supersedeHandoffDecision(
           at: now,
           destination: decision.destination,
           route:
-            decision.destination === "build" ? "direct-build" : "orchestrator-start",
+            decision.destination === "build"
+              ? "direct-build"
+              : decision.destination === "director"
+                ? "director-start"
+                : "orchestrator-start",
           failure: reason,
         }
       : undefined;
@@ -595,7 +617,8 @@ function parseReceipts(raw: unknown): HandoffRouteReceipt[] {
       if (
         entry.route !== "direct-build" &&
         entry.route !== "orchestrator-start" &&
-        entry.route !== "orchestrator-prepare"
+        entry.route !== "orchestrator-prepare" &&
+        entry.route !== "director-start"
       ) {
         return [];
       }

@@ -1,9 +1,10 @@
-# Session worktree (opt-in, v1)
+# Session worktree (opt-in, v2)
 
-The session worktree gives the two shipped child loops a durable session
-substrate: the reviewer and each Build child are normal Pi sessions with their
-own file, id, `parentSession` header, immutable identity entry, status and
-transcript. The feature is **opt-in** and does not change the default loops.
+The session worktree gives the shipped child loops a durable session
+substrate: each planner, reviewer, orchestrator and Build child is a normal Pi
+session with its own file, id, `parentSession` header, immutable identity entry,
+status and transcript. The feature is **opt-in** and does not change the
+default loops.
 
 ## Enable
 
@@ -21,16 +22,20 @@ no store is read or written.
 ## Node graph
 
 ```text
-root (the interactive session)            nodeId = "root"
-├── reviewer-9c1b   role reviewer        parent root
-└── builder-77de    role builder         parent root
+root (the interactive session)                nodeId = "root"
+├── planner-9c1b     role planner            parent root
+│   └── reviewer-77de role reviewer          parent planner
+├── orchestrator-a1b2 role orchestrator       parent root
+│   └── builder-8f3c  role builder            parent orchestrator
+└── reviewer-9c1b    role reviewer            parent root
 ```
 
 One record corresponds to one child **session**, not one attempt. A `continue`
 re-prompts the same session (same node); a `retry` creates a new session and a
 new node. The record/store/tree are depth-agnostic (`rootId` + `parentNodeId`),
-so a future Director can add deeper nodes without a schema change; that path is
-deferred.
+but v2 deliberately caps the topology at depth 2: a planner/orchestrator node
+at depth 1 and its reviewer/builder child at depth 2. The Director is a root
+mode, not a node.
 
 ## Store
 
@@ -48,7 +53,25 @@ deferred.
   `prepareWorktreeNode`, not on `session_start`. The root row is
   `[wt] root` (or the session name); a `--no-session` root omits `sessionFile`.
 - Writes are temp-file + `rename` with a small Windows retry. There is no
-  mailbox, cursor, lease or archive in v1.
+  mailbox, cursor, lease or archive in v2.
+
+## Schema v2 and compatibility
+
+v2 adds the `planner` and `orchestrator` roles, the refs `planHash`,
+`verdict`, `questionId` and `milestoneRef`, and `WORKTREE_MAX_DEPTH = 2`
+(`depthOf`, `WORKTREE_CHILD_ROLES`). `prepareWorktreeNode` takes
+`parentNodeId`, validates the parent role/depth, and allows a child under a
+child only at depth 2. v1 records remain readable through the same reader; they
+are normalized to their recorded role and cannot carry v2 refs. An unknown or
+over-depth node fails the preparation instead of being silently reparented.
+
+| Node | Role | Mode | Depth | Parent |
+| --- | --- | --- | --- | --- |
+| root | root | human | 0 | — |
+| planner | planner | plan | 1 | root |
+| reviewer | reviewer | review | 2 | planner |
+| orchestrator | orchestrator | orchestrator | 1 | root |
+| builder | builder | build | 2 | orchestrator |
 
 ## Identity
 
@@ -97,19 +120,22 @@ keeps the warm session; resume writes `running` on the same node.
 - **Ancestors are read-only.** Interrupt/cancel/accept stays with the direct
   parent (or the human at the root through the existing domain commands).
 
-## Deferred (not in v1)
+## Deferred (not in v2)
 
-Recursive `worktree_spawn` and planner/orchestrator/explorer/director roles; a
-mailbox with messages/cursors; leases/heartbeats/frozen mode; crash recovery and
-orchestrator holds; pruning/archive; configurable caps (v1 uses constants);
-mapping `workflow-managed-session` to a worktree identity. These are the first
-steps of the Director follow-up.
+Recursive `worktree_spawn` beyond depth 2, explorer or director worktree nodes
+(the Director is a root mode); a mailbox with messages/cursors; leases/
+heartbeats/frozen mode; crash recovery and orchestrator holds; pruning/archive;
+configurable caps (v2 uses constants); mapping `workflow-managed-session` to a
+worktree identity.
 
 ## Testing
 
 `worktree-model.test.ts`, `worktree-config.test.ts`, `worktree-store.test.ts`,
 `worktree-ledger.test.ts`, `worktree-session.test.ts`, `worktree-view.test.ts`,
 `worktree-command.test.ts`, `worktree-wiring.test.ts`,
-`review-node.integration.test.ts`, plus the extended `isolated-session`,
-`review-runtime`, `orchestrator-parity` and `compat-baseline` suites. Tests use
-temporary `agentDir`/store dirs and never touch the live agent home.
+`review-node.integration.test.ts`, `session-lineage.test.ts`,
+`planner-child.test.ts`, `director-protocol.test.ts`,
+`director-child-controller.test.ts`, `director-commit.test.ts`, plus the
+extended `isolated-session`, `review-runtime`, `orchestrator-parity` and
+`compat-baseline` suites. Tests use temporary `agentDir`/store dirs and never
+touch the live agent home.

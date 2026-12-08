@@ -22,6 +22,13 @@
  *    message (JSON text), so a host that writes either shape still works.
  */
 
+import {
+  WORKFLOW_CHILD_VERSION,
+  childCapabilities,
+  isSessionRole,
+  type WorkflowChildContext,
+} from "./session-lineage.ts";
+
 /** Custom-entry type written into the child's in-memory session. */
 export const ORCHESTRATOR_CHILD_ENTRY = "workflow-orchestrator-child";
 export const ORCHESTRATOR_CHILD_VERSION = 3 as const;
@@ -829,6 +836,298 @@ export function buildOrchestratorChildKickoff(
       allowed: MAX_KICKOFF_CHARS,
       sections,
       message: `Assembled kickoff is ${text.length} characters; maximum is ${MAX_KICKOFF_CHARS}. Section sizes: ${sectionSizes(sections)}. Shorten instructions/repair or split future work; nothing was dispatched.`,
+    });
+  }
+  return text;
+}
+
+// ── workflow-child (v1) lineage entry ────────────────────────────────
+//
+// The Director-era child identity. It is a DIFFERENT custom-entry type from
+// `workflow-orchestrator-child` (v3), so its version starts at 1 and the
+// child-marker v4 reserved for the five-domain policy snapshot stays free.
+// One reader/validator lives here; `session-lineage.ts` holds only the shape
+// and the pure helpers.
+
+export { WORKFLOW_CHILD_VERSION };
+export const WORKFLOW_CHILD_ENTRY = "workflow-child";
+
+export type WorkflowChildReadResult =
+  | { ok: true; context: WorkflowChildContext; source: "entry" | "message" }
+  | { ok: false; reason: string };
+
+type WorkflowChildParse =
+  | { ok: true; context: WorkflowChildContext }
+  | { ok: false; reason: string };
+
+function lineageText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > max) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function lineageId(value: unknown): string | undefined {
+  const text = lineageText(value, 96);
+  if (!text) return undefined;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(text)
+    ? text
+    : undefined;
+}
+
+function parseWorkflowChildContext(raw: unknown): WorkflowChildParse {
+  if (!isRecord(raw)) return { ok: false, reason: "workflow-child must be an object" };
+  if (raw.version !== WORKFLOW_CHILD_VERSION) {
+    return { ok: false, reason: `unsupported workflow-child version ${String(raw.version)}` };
+  }
+  if (!isSessionRole(raw.role)) return { ok: false, reason: "invalid role" };
+  const caps = childCapabilities(raw.role);
+  if (raw.depth !== 1 && raw.depth !== 2) return { ok: false, reason: "invalid depth" };
+  if (raw.mode !== caps.mode) {
+    return { ok: false, reason: "mode does not match the role" };
+  }
+  if (raw.mayReview !== caps.mayReview) {
+    return { ok: false, reason: "mayReview does not match the role" };
+  }
+  if (raw.mayOrchestrate !== caps.mayOrchestrate) {
+    return { ok: false, reason: "mayOrchestrate does not match the role" };
+  }
+  if (!Array.isArray(raw.maySpawn)) return { ok: false, reason: "invalid maySpawn" };
+  const spawn = raw.maySpawn;
+  if (
+    spawn.length !== caps.maySpawn.length ||
+    caps.maySpawn.some((role) => !spawn.includes(role))
+  ) {
+    return { ok: false, reason: "maySpawn does not match the role" };
+  }
+  if (raw.depth === 2 && spawn.length > 0) {
+    return { ok: false, reason: "depth 2 may not spawn" };
+  }
+  const rootSessionId = lineageId(raw.rootSessionId);
+  if (!rootSessionId) return { ok: false, reason: "invalid rootSessionId" };
+  const parentSessionId = lineageId(raw.parentSessionId);
+  if (!parentSessionId) return { ok: false, reason: "invalid parentSessionId" };
+  const rootId = raw.rootId === undefined ? undefined : lineageId(raw.rootId);
+  if (raw.rootId !== undefined && !rootId) return { ok: false, reason: "invalid rootId" };
+  const nodeId = raw.nodeId === undefined ? undefined : lineageId(raw.nodeId);
+  if (raw.nodeId !== undefined && !nodeId) return { ok: false, reason: "invalid nodeId" };
+  const runId = raw.runId === undefined ? undefined : lineageText(raw.runId, 200);
+  if (raw.runId !== undefined && !runId) return { ok: false, reason: "invalid runId" };
+  const rowRef = raw.rowRef === undefined ? undefined : lineageText(raw.rowRef, 200);
+  if (raw.rowRef !== undefined && !rowRef) return { ok: false, reason: "invalid rowRef" };
+  const attemptId =
+    raw.attemptId === undefined ? undefined : lineageText(raw.attemptId, 200);
+  if (raw.attemptId !== undefined && !attemptId) {
+    return { ok: false, reason: "invalid attemptId" };
+  }
+  const milestoneRef =
+    raw.milestoneRef === undefined ? undefined : lineageText(raw.milestoneRef, 200);
+  if (raw.milestoneRef !== undefined && !milestoneRef) {
+    return { ok: false, reason: "invalid milestoneRef" };
+  }
+  const planPath =
+    raw.planPath === undefined ? undefined : lineageText(raw.planPath, 1000);
+  if (raw.planPath !== undefined && !planPath) {
+    return { ok: false, reason: "invalid planPath" };
+  }
+  const planHash =
+    raw.planHash === undefined ? undefined : lineageText(raw.planHash, 200);
+  if (raw.planHash !== undefined && !planHash) {
+    return { ok: false, reason: "invalid planHash" };
+  }
+  const reviewRequired = raw.reviewRequired;
+  if (reviewRequired !== undefined && typeof reviewRequired !== "boolean") {
+    return { ok: false, reason: "invalid reviewRequired" };
+  }
+  if (reviewRequired !== undefined && raw.role !== "planner") {
+    return { ok: false, reason: "reviewRequired is planner-only" };
+  }
+  if (typeof raw.createdAt !== "number" || !Number.isFinite(raw.createdAt)) {
+    return { ok: false, reason: "invalid createdAt" };
+  }
+  return {
+    ok: true,
+    context: {
+      version: WORKFLOW_CHILD_VERSION,
+      role: raw.role,
+      depth: raw.depth,
+      mode: caps.mode,
+      mayReview: caps.mayReview,
+      mayOrchestrate: caps.mayOrchestrate,
+      maySpawn: caps.maySpawn,
+      ...(reviewRequired === undefined ? {} : { reviewRequired }),
+      rootSessionId,
+      parentSessionId,
+      ...(rootId === undefined ? {} : { rootId }),
+      ...(nodeId === undefined ? {} : { nodeId }),
+      ...(runId === undefined ? {} : { runId }),
+      ...(rowRef === undefined ? {} : { rowRef }),
+      ...(attemptId === undefined ? {} : { attemptId }),
+      ...(milestoneRef === undefined ? {} : { milestoneRef }),
+      ...(planPath === undefined ? {} : { planPath }),
+      ...(planHash === undefined ? {} : { planHash }),
+      createdAt: raw.createdAt,
+    },
+  };
+}
+
+/** Append the validated `workflow-child` lineage entry. */
+export function writeWorkflowChildEntry(
+  writer: { appendCustomEntry(customType: string, data?: unknown): string },
+  context: WorkflowChildContext,
+): void {
+  const parsed = parseWorkflowChildContext(context);
+  if (!parsed.ok) throw new Error(parsed.reason);
+  writer.appendCustomEntry(WORKFLOW_CHILD_ENTRY, parsed.context);
+}
+
+/**
+ * Read the newest `workflow-child` entry, then fall back to the v3
+ * `workflow-orchestrator-child` marker as a builder/depth-1 lineage.
+ */
+export function readWorkflowChildContext(
+  entries: readonly ChildBranchEntryLike[],
+): WorkflowChildReadResult {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry) continue;
+    if (entry.type === "custom" && entry.customType === WORKFLOW_CHILD_ENTRY) {
+      const parsed = parseWorkflowChildContext(entry.data);
+      return parsed.ok ? { ...parsed, source: "entry" } : parsed;
+    }
+    if (
+      entry.type === "message" &&
+      isRecord(entry.message) &&
+      entry.message.customType === WORKFLOW_CHILD_ENTRY
+    ) {
+      const text = messageContentText(entry.message);
+      if (text === undefined) {
+        return { ok: false, reason: "workflow-child message has no text content" };
+      }
+      try {
+        const parsed = parseWorkflowChildContext(JSON.parse(text));
+        return parsed.ok ? { ...parsed, source: "message" } : parsed;
+      } catch {
+        return { ok: false, reason: "workflow-child message is not valid JSON" };
+      }
+    }
+  }
+  // Read-only v3 fallback: an older Orchestrator child is a depth-1 builder.
+  const legacy = readOrchestratorChildContext(entries);
+  if (legacy.ok) {
+    return {
+      ok: true,
+      source: "entry",
+      context: {
+        version: WORKFLOW_CHILD_VERSION,
+        role: "builder",
+        depth: 1,
+        mode: "build",
+        mayReview: false,
+        mayOrchestrate: false,
+        maySpawn: [],
+        rootSessionId: legacy.context.parentSessionRef,
+        parentSessionId: legacy.context.parentSessionRef,
+        runId: legacy.context.runId,
+        rowRef: legacy.context.ref,
+        attemptId: legacy.context.attemptId,
+        createdAt: legacy.context.createdAt,
+      },
+    };
+  }
+  return { ok: false, reason: "absent" };
+}
+
+export interface PlannerChildKickoffInput {
+  milestoneRef: string;
+  milestoneText: string;
+  roadmapPath: string;
+  roadmapExcerpt?: string;
+  workspace?: { id: string; root: string; primary: boolean };
+  hardConstraints?: readonly string[];
+  reviewRequired: boolean;
+  planPathHint?: string;
+}
+
+/** The Planner child's bounded kickoff. Never truncates; overflow throws. */
+export function buildPlannerChildKickoff(
+  input: PlannerChildKickoffInput,
+): string {
+  const parts = [
+    `# Planner child — milestone ${input.milestoneRef}`,
+    "",
+    clean(input.milestoneText),
+    "",
+    "## Roadmap",
+    `Read the roadmap at ${clean(input.roadmapPath)}.`,
+    ...(input.roadmapExcerpt ? ["", clean(input.roadmapExcerpt)] : []),
+    ...(input.workspace
+      ? [
+          "",
+          `Workspace: ${clean(input.workspace.root)} (id ${clean(input.workspace.id)}).`,
+        ]
+      : []),
+    ...(input.hardConstraints && input.hardConstraints.length > 0
+      ? [
+          "",
+          "## Hard constraints",
+          ...input.hardConstraints.map((constraint) => `- ${clean(constraint)}`),
+        ]
+      : []),
+    "",
+    "## Protocol",
+    "1. Write one plan for this milestone under `.pi/plans/` using the UTC filename convention.",
+    "2. The Director is your only interlocutor. Use `questionnaire` for questions; they go to the Director, not to a human. End the turn after sending them.",
+    input.reviewRequired
+      ? "3. Review Mode is on. Use `plan_revision_done` for each reviewer note; never claim `applied` without changing the plan body."
+      : "3. Review Mode is off; do not wait for a reviewer.",
+    "4. Do not execute the plan and do not commit. Stop with `plan_ready`.",
+    ...(input.planPathHint
+      ? ["", `Suggested plan path: ${clean(input.planPathHint)}`]
+      : []),
+  ];
+  return boundedKickoff(parts.join("\n"));
+}
+
+export interface DirectorOrchestratorKickoffInput {
+  planPath: string;
+  planHash: string;
+  milestoneRef: string;
+  milestoneText: string;
+}
+
+/** The nested Orchestrator child's bounded kickoff. */
+export function buildDirectorOrchestratorKickoff(
+  input: DirectorOrchestratorKickoffInput,
+): string {
+  const parts = [
+    `# Orchestrator child — milestone ${input.milestoneRef}`,
+    "",
+    clean(input.milestoneText),
+    "",
+    "## Approved plan",
+    `Plan: ${clean(input.planPath)}`,
+    `Plan hash: ${clean(input.planHash)}`,
+    "",
+    "## Protocol",
+    "1. Call `orchestrator_start` with one row per plan step; the plan text is the source, not this prose.",
+    "2. Dispatch one Build child at a time. Your Build children are depth 2.",
+    "3. Accept a row only from host-observed evidence.",
+    "4. Never commit or push. `requiredGit` rows are unavailable to you.",
+    "5. Finish with a `run_end` report: rows, accepted/skipped counts, unresolved reasons, and commit requests. Do not ask the user for routine approval.",
+  ];
+  return boundedKickoff(parts.join("\n"));
+}
+
+function boundedKickoff(text: string): string {
+  if (text.length > MAX_KICKOFF_CHARS) {
+    throw new OrchestratorKickoffOverflowError({
+      reason: "kickoff",
+      actual: text.length,
+      allowed: MAX_KICKOFF_CHARS,
+      sections: [],
+      message: `Assembled kickoff is ${text.length} characters; maximum is ${MAX_KICKOFF_CHARS}. Shorten the milestone text or excerpt; nothing was dispatched.`,
     });
   }
   return text;

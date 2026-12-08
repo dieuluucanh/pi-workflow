@@ -137,6 +137,20 @@ change.
 - See [docs/session-worktree.md](../../../docs/session-worktree.md) for the
   store, identity entry, lifecycle and the deferred Director-era surface.
 
+## Director (experimental)
+
+Director is a **root-session** mode for a human-approved roadmap. `/director`
+authors the roadmap in Plan mode; after approval the run dispatches a Planner
+(depth 1, Plan mode) and an Orchestrator (depth 1, Orchestrator mode) per
+milestone, reusing the existing Plan↔Review and Orchestrator↔Build loops. The
+Director is not a child session: the human's session is the root, and worktree
+depth is capped at 2. It keeps the full Build-equivalent surface and
+`/commit`, plus ten `director_*` tools; accepted-row auto-commit stays
+Orchestrator-only. A nested Orchestrator records bounded
+`DirectorCommitRequest`s instead of touching Git, and `director_accept` applies
+them through the shared `row-commit.ts` helper. See
+[Director mode](../../docs/director.md).
+
 ## Orchestrator (experimental)
 
 Orchestrator mode is an opt-in engine for a long, phased roadmap. It is

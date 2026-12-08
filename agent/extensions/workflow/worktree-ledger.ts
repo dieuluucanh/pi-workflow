@@ -20,7 +20,9 @@ import {
   sanitizeWorktreeId,
   validateWorktreePath,
   WORKTREE_LIMITS,
+  WORKTREE_ROLES,
   WORKTREE_SCHEMA_VERSION,
+  WORKTREE_SCHEMA_VERSION_V1,
   type WorktreeRole,
 } from "./worktree-model.ts";
 
@@ -61,7 +63,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function validateIdentity(raw: unknown): WorktreeIdentityRead {
   if (!isRecord(raw)) return { ok: false, reason: "identity must be an object" };
-  if (raw.version !== WORKTREE_SCHEMA_VERSION) {
+  const rawVersion = raw.version;
+  if (
+    rawVersion !== WORKTREE_SCHEMA_VERSION &&
+    rawVersion !== WORKTREE_SCHEMA_VERSION_V1
+  ) {
     return { ok: false, reason: `unsupported identity version ${String(raw.version)}` };
   }
   const rootId = sanitizeWorktreeId(raw.rootId);
@@ -74,18 +80,27 @@ function validateIdentity(raw: unknown): WorktreeIdentityRead {
     return { ok: false, reason: "invalid parentNodeId" };
   }
   const role = raw.role;
-  if (role !== "root" && role !== "reviewer" && role !== "builder") {
+  if (typeof role !== "string" || !(WORKTREE_ROLES as readonly string[]).includes(role)) {
     return { ok: false, reason: "invalid role" };
   }
-  if (role === "root") {
+  const typedRole = role as WorktreeRole;
+  if (
+    rawVersion === WORKTREE_SCHEMA_VERSION_V1 &&
+    (typedRole === "planner" || typedRole === "orchestrator")
+  ) {
+    return { ok: false, reason: `v1 identity cannot carry role ${typedRole}` };
+  }
+  if (typedRole === "root") {
     if (nodeId !== "root") return { ok: false, reason: "root nodeId must be \"root\"" };
     if (parentNodeId !== undefined) {
       return { ok: false, reason: "root identity must not have a parent" };
     }
   } else {
-    if (!parentNodeId) return { ok: false, reason: `${role} identity requires a parent` };
-    if (!nodeId.startsWith(`${role}-`)) {
-      return { ok: false, reason: `invalid ${role} nodeId` };
+    if (!parentNodeId) {
+      return { ok: false, reason: `${typedRole} identity requires a parent` };
+    }
+    if (!nodeId.startsWith(`${typedRole}-`)) {
+      return { ok: false, reason: `invalid ${typedRole} nodeId` };
     }
   }
   const title = normalizeWorktreeText(raw.title, WORKTREE_LIMITS.maxTitleChars);
@@ -113,7 +128,7 @@ function validateIdentity(raw: unknown): WorktreeIdentityRead {
       rootId,
       nodeId,
       ...(parentNodeId === undefined ? {} : { parentNodeId }),
-      role,
+      role: typedRole,
       title,
       task,
       cwd,

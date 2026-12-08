@@ -158,6 +158,7 @@ test("the status keys are stable", () => {
     review: "workflow-review",
     todos: "workflow-todos",
     orchestrator: "workflow-orchestrator",
+    director: "workflow-director",
   });
 });
 
@@ -539,4 +540,40 @@ test("the shared phase predicates fail closed on an unknown phase", async () => 
   assert.equal(orchestratorChildReported("reported"), true);
   assert.equal(orchestratorChildOwned("reported"), true);
   assert.equal(orchestratorChildLive("reported"), false);
+});
+
+test("director mode and run get their own segment", () => {
+  assert.deepEqual(
+    buildWorkflowStatusSegments({
+      mode: "director",
+      done: 1,
+      total: 2,
+      commitMode: "never",
+      director: {
+        phase: "running",
+        currentRef: "2",
+        total: 2,
+        accepted: 1,
+        skipped: 0,
+        failed: 0,
+      },
+    }),
+    {
+      mode: "🎬 director 1/2",
+      profile: "",
+      policy: "commits:never",
+      orchestrator: "",
+      director: "🎬 running · milestone 2 · 1/2 accepted",
+    },
+  );
+  assert.equal(
+    "director" in
+      buildWorkflowStatusSegments({
+        mode: "build",
+        done: 0,
+        total: 0,
+        commitMode: "never",
+      }),
+    false,
+  );
 });

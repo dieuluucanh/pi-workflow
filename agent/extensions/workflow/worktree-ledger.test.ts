@@ -87,6 +87,90 @@ test("absent and legacy markers are not worktree identities", () => {
   );
 });
 
+test("v1 identities still read and normalize to v2", () => {
+  const read = readWorktreeIdentity([
+    entry({ ...identity(), version: 1 }),
+  ]);
+  assert.equal(read?.ok, true);
+  if (read?.ok) {
+    assert.equal(read.identity.version, 2);
+    assert.equal(read.identity.role, "reviewer");
+  }
+  const v1NewRole = readWorktreeIdentity([
+    entry({
+      ...identity({
+        nodeId: "planner-abc123",
+        role: "planner",
+        sessionId: "s-planner",
+      }),
+      version: 1,
+    }),
+  ]);
+  assert.equal(v1NewRole?.ok, false);
+});
+
+test("v2 planner and orchestrator identities write and read back", () => {
+  const writes: Array<{ customType: string; data: unknown }> = [];
+  const writer = {
+    appendCustomEntry(customType: string, data?: unknown): string {
+      writes.push({ customType, data });
+      return `entry-${writes.length}`;
+    },
+  };
+  writeNodeEntry(
+    writer,
+    identity({
+      nodeId: "planner-abc123",
+      role: "planner",
+      sessionId: "s-planner",
+      title: "[wt] planner milestone",
+      task: "plan milestone 1",
+    }),
+  );
+  writeNodeEntry(
+    writer,
+    identity({
+      nodeId: "orchestrator-abc123",
+      role: "orchestrator",
+      parentNodeId: "root",
+      sessionId: "s-orchestrator",
+      title: "[wt] orchestrator plan 1",
+      task: "execute plan 1",
+    }),
+  );
+  assert.equal(writes.length, 2);
+  const read = readWorktreeIdentity(writes.map((write) =>
+    entry(write.data),
+  ));
+  assert.equal(read?.ok, true);
+  if (read?.ok) {
+    assert.equal(read.identity.nodeId, "orchestrator-abc123");
+    assert.equal(read.identity.role, "orchestrator");
+    assert.equal(read.identity.version, 2);
+  }
+  const planner = readWorktreeIdentity([entry(writes[0]?.data)]);
+  assert.equal(planner?.ok, true);
+  if (planner?.ok) assert.equal(planner.identity.role, "planner");
+});
+
+test("writeNodeEntry still refuses a genuinely invalid role/prefix", () => {
+  const writes: unknown[] = [];
+  const writer = {
+    appendCustomEntry(customType: string, data?: unknown): string {
+      writes.push({ customType, data });
+      return "entry";
+    },
+  };
+  assert.throws(
+    () => writeNodeEntry(writer, identity({ role: "reviewer", nodeId: "builder-abc123" })),
+    /invalid reviewer nodeId/,
+  );
+  assert.throws(
+    () => writeNodeEntry(writer, identity({ role: "someday" as never })),
+    /invalid role/,
+  );
+  assert.equal(writes.length, 0);
+});
 test("identity validation refuses root/parent and role/prefix mismatches", () => {
   assert.equal(
     readWorktreeIdentity([entry(identity({ nodeId: "root", role: "root" }))])?.ok,

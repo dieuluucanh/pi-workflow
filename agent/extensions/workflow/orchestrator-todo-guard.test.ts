@@ -12,6 +12,11 @@ import {
   boundRowMayBeCompleted,
   boundRunClearRefusal,
   boundRunUpdateRefusal,
+  directorClearRefusal,
+  directorCompletionRefusalText,
+  directorMilestoneMayBeCompleted,
+  directorTagCompletionAllowed,
+  directorUpdateRefusal,
   rowAcceptanceCoversLatestAttempt,
   rowTagCompletionAllowed,
 } from "./orchestrator-todo-guard.ts";
@@ -25,6 +30,11 @@ import {
   type OrchestratorRunRow,
 } from "./orchestrator-run.ts";
 import type { TodoItem } from "./utils.ts";
+import type {
+  DirectorMilestone,
+  DirectorMilestoneStatus,
+  DirectorRun,
+} from "./director-run.ts";
 
 function reportedRow(): { run: OrchestratorRun; row: OrchestratorRunRow } {
   const created = createOrchestratorRun({
@@ -214,4 +224,101 @@ test("guard: clear and [DONE] prose tags cannot bypass acceptance", () => {
   );
   const accepted = acceptedRun().row;
   assert.equal(rowTagCompletionAllowed(accepted, "pending", "completed"), true);
+});
+
+function directorMilestone(
+  status: DirectorMilestoneStatus = "planner",
+): DirectorMilestone {
+  return {
+    ref: "1",
+    text: "Storage",
+    status,
+    plannerAttempts: 0,
+    orchestratorAttempts: 0,
+    feedbackRounds: 0,
+    questions: 0,
+  };
+}
+
+function directorRun(
+  status: DirectorMilestoneStatus = "planner",
+): DirectorRun {
+  return {
+    version: 1,
+    runId: "director-1",
+    roadmapPath: "/work/.pi/plans/roadmap-director.md",
+    roadmapHash: "h",
+    gate: "roadmap",
+    phase: "running",
+    rows: [directorMilestone(status)],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+test("director milestones close only through accept/skip", () => {
+  assert.equal(directorMilestoneMayBeCompleted(directorMilestone("planner")), false);
+  assert.equal(directorMilestoneMayBeCompleted(directorMilestone("accepted")), true);
+  assert.equal(directorMilestoneMayBeCompleted(directorMilestone("skipped")), true);
+  assert.equal(
+    directorTagCompletionAllowed(directorMilestone("planner"), "pending", "completed"),
+    false,
+  );
+  assert.equal(
+    directorTagCompletionAllowed(directorMilestone("accepted"), "pending", "completed"),
+    true,
+  );
+  assert.match(
+    directorClearRefusal("director-1"),
+    /Clear refused: Director run director-1/,
+  );
+  assert.match(
+    directorCompletionRefusalText({
+      action: "done",
+      runId: "director-1",
+      milestone: directorMilestone(),
+    }),
+    /director_accept/,
+  );
+});
+
+test("director update refuses removal, retext and premature completion", () => {
+  const run = directorRun();
+  const current = [item()];
+  assert.match(
+    directorUpdateRefusal({
+      runId: run.runId,
+      run,
+      currentItems: current,
+      nextItems: [],
+    }) ?? "",
+    /cannot be removed/,
+  );
+  assert.match(
+    directorUpdateRefusal({
+      runId: run.runId,
+      run,
+      currentItems: current,
+      nextItems: [item({ text: "renamed" })],
+    }) ?? "",
+    /changing its text/,
+  );
+  assert.match(
+    directorUpdateRefusal({
+      runId: run.runId,
+      run,
+      currentItems: current,
+      nextItems: [item({ status: "completed", completed: true })],
+    }) ?? "",
+    /closes only through/,
+  );
+  assert.equal(
+    directorUpdateRefusal({
+      runId: run.runId,
+      run,
+      currentItems: current,
+      nextItems: [item({ status: "in_progress" })],
+    }),
+    undefined,
+  );
 });

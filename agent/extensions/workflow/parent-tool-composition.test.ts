@@ -7,7 +7,9 @@ import test from "node:test";
 
 import {
   buildParentToolComposition,
+  isDirectorTool,
   parentToolNames,
+  parentToolPolicyForRole,
   toChildToolDefinition,
   validateChildToolSurface,
   type ParentToolSurface,
@@ -76,6 +78,49 @@ test("the child validation catches a missing callable tool", () => {
   assert.equal(validated.ok, false);
   if (validated.ok) return;
   assert.match(validated.reason, /missing parent callable tool/);
+});
+
+test("role-aware parent policy derives each child from the parent surface", () => {
+  const planner = parentToolPolicyForRole("planner", surface);
+  assert.ok(planner.activeDirect.includes("edit"));
+  assert.ok(planner.activeDirect.includes("write"));
+  assert.ok(planner.activeDirect.includes("my-extension-tool"));
+  assert.ok(planner.activeDirect.includes("plan_revision_done"));
+  assert.ok(planner.activeDirect.includes("questionnaire"));
+  assert.equal(
+    planner.activeDirect.some((name) => name.startsWith("orchestrator_")),
+    false,
+  );
+  assert.equal(
+    planner.activeDirect.some((name) => name.startsWith("director_")),
+    false,
+  );
+  assert.ok(planner.excluded.includes("orchestrator_start"));
+
+  const orchestrator = parentToolPolicyForRole("orchestrator", surface);
+  assert.ok(orchestrator.activeDirect.includes("edit"));
+  assert.ok(orchestrator.activeDirect.includes("write"));
+  assert.ok(orchestrator.activeDirect.includes("my-extension-tool"));
+  assert.ok(orchestrator.activeDirect.includes("orchestrator_start"));
+  assert.equal(orchestrator.activeDirect.includes("plan_revision_done"), false);
+  assert.equal(
+    orchestrator.activeDirect.some((name) => name.startsWith("director_")),
+    false,
+  );
+
+  const builder = parentToolPolicyForRole("builder", surface);
+  assert.ok(builder.activeDirect.includes("edit"));
+  assert.ok(builder.activeDirect.includes("my-extension-tool"));
+  assert.ok(builder.activeDirect.includes("workflow_todo"));
+  assert.equal(
+    builder.activeDirect.some((name) => name.startsWith("orchestrator_")),
+    false,
+  );
+  assert.equal(builder.activeDirect.includes("plan_revision_done"), false);
+  assert.deepEqual(builder.required, ["workflow_todo"]);
+
+  assert.equal(isDirectorTool("director_start"), true);
+  assert.equal(isDirectorTool("read"), false);
 });
 
 test("the adapter takes exposure from ToolInfo, not AgentTool", () => {

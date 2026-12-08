@@ -18,7 +18,7 @@ import {
   setWorktreeNodeStatus,
   updateWorktreeNode,
 } from "./worktree-session.ts";
-import { listNodes, readNode, worktreeStorePaths } from "./worktree-store.ts";
+import { listNodes, readNode, writeNode, worktreeStorePaths } from "./worktree-store.ts";
 import { WORKTREE_NODE_ENTRY } from "./worktree-ledger.ts";
 
 interface Layout {
@@ -273,6 +273,185 @@ test("builder node: the prepared manager creates a persisted child and finalize/
     assert.equal(
       readNode(tmp.agentDir, "root-builder-1", "root")?.sessionFile,
       rootSessionFile,
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("recursive prepare: planner->reviewer and orchestrator->builder chains", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const rootSessionFile = path.join(tmp.root, "root.jsonl");
+    const planner = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-rec",
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner 1",
+      task: "plan milestone 1",
+      refs: { milestoneRef: "1" },
+      rootSessionFile,
+      parentSessionFile: rootSessionFile,
+    });
+    const plannerSession = path.join(tmp.root, "planner.jsonl");
+    planner.finalize(plannerSession);
+    const reviewer = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-rec",
+      cwd: tmp.cwd,
+      role: "reviewer",
+      parentNodeId: planner.node.nodeId,
+      title: "[wt] reviewer plan 1",
+      task: "review plan 1",
+      parentSessionFile: plannerSession,
+    });
+    assert.equal(reviewer.node.parentNodeId, planner.node.nodeId);
+    assert.equal(reviewer.node.role, "reviewer");
+
+    const orchestrator = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-rec",
+      cwd: tmp.cwd,
+      role: "orchestrator",
+      title: "[wt] orchestrator 1",
+      task: "execute plan 1",
+      refs: { milestoneRef: "1" },
+      rootSessionFile,
+      parentSessionFile: rootSessionFile,
+    });
+    const orchestratorSession = path.join(tmp.root, "orchestrator.jsonl");
+    orchestrator.finalize(orchestratorSession);
+    const builder = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-rec",
+      cwd: tmp.cwd,
+      role: "builder",
+      parentNodeId: orchestrator.node.nodeId,
+      title: "[wt] builder 1",
+      task: "build row 1",
+      parentSessionFile: orchestratorSession,
+    });
+    assert.equal(builder.node.parentNodeId, orchestrator.node.nodeId);
+
+    const { sdk, capture } = fakeSdk({});
+    const manager = builder.sessionManager(sdk, builder.node.sessionId);
+    assert.equal(typeof manager.getSessionFile, "function");
+    const identity = capture.customEntries[0]?.data as {
+      parentNodeId?: string;
+      role?: string;
+    };
+    assert.equal(identity.parentNodeId, orchestrator.node.nodeId);
+    assert.equal(identity.role, "builder");
+
+    const nodes = listNodes(tmp.agentDir, "root-rec");
+    assert.equal(nodes.length, 5);
+    assert.equal(
+      nodes.find((n) => n.nodeId === reviewer.node.nodeId)?.parentNodeId,
+      planner.node.nodeId,
+    );
+    assert.equal(
+      nodes.find((n) => n.nodeId === builder.node.nodeId)?.parentNodeId,
+      orchestrator.node.nodeId,
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("prepare refuses a parent role it cannot own and a third level", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const builder = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-own",
+      cwd: tmp.cwd,
+      role: "builder",
+      title: "[wt] builder",
+      task: "build",
+    });
+    assert.throws(
+      () =>
+        prepareWorktreeNode({
+          enabled: true,
+          agentDir: tmp.agentDir,
+          rootId: "root-own",
+          cwd: tmp.cwd,
+          role: "reviewer",
+          parentNodeId: builder.node.nodeId,
+          title: "[wt] reviewer",
+          task: "review",
+        }),
+      /cannot own/,
+    );
+    const planner = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-own",
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+    });
+    const reviewer = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-own",
+      cwd: tmp.cwd,
+      role: "reviewer",
+      parentNodeId: planner.node.nodeId,
+      title: "[wt] reviewer",
+      task: "review",
+    });
+    assert.throws(
+      () =>
+        prepareWorktreeNode({
+          enabled: true,
+          agentDir: tmp.agentDir,
+          rootId: "root-own",
+          cwd: tmp.cwd,
+          role: "reviewer",
+          parentNodeId: reviewer.node.nodeId,
+          title: "[wt] deeper",
+          task: "deeper",
+        }),
+      /cannot own|exceeds the maximum/,
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("a duplicate session id is refused by the store", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const planner = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-dup",
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+    });
+    assert.throws(
+      () =>
+        writeNode(tmp.agentDir, "root-dup", {
+          ...planner.node,
+          nodeId: "builder-zzzzzz",
+          parentNodeId: "root",
+          role: "builder",
+          sessionId: planner.node.sessionId,
+        }),
+      /already owned/,
     );
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });

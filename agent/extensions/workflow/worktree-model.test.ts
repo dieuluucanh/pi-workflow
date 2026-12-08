@@ -11,8 +11,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  WORKTREE_CHILD_ROLES,
   WORKTREE_LIMITS,
+  WORKTREE_MAX_DEPTH,
   WORKTREE_SCHEMA_VERSION,
+  depthOf,
   isLiveStatus,
   isTerminalStatus,
   normalizeWorktreeText,
@@ -67,9 +70,118 @@ test("validateNodeRecord accepts a root, a reviewer and a builder", () => {
   );
 });
 
+test("v2 accepts planner and orchestrator; a v1 record still reads as v2", () => {
+  const planner = validateNodeRecord(
+    node({
+      nodeId: "planner-abc123",
+      role: "planner",
+      parentNodeId: "root",
+      sessionId: "s-planner",
+    }),
+  );
+  assert.equal(planner.ok, true);
+  if (planner.ok) assert.equal(planner.value.version, 2);
+
+  const orchestrator = validateNodeRecord(
+    node({
+      nodeId: "orchestrator-abc123",
+      role: "orchestrator",
+      parentNodeId: "root",
+      sessionId: "s-orchestrator",
+    }),
+  );
+  assert.equal(orchestrator.ok, true);
+  if (orchestrator.ok) assert.equal(orchestrator.value.version, 2);
+
+  const v1 = validateNodeRecord({
+    ...node({
+      nodeId: "reviewer-abc123",
+      role: "reviewer",
+      parentNodeId: "root",
+      sessionId: "s-reviewer",
+    }),
+    version: 1,
+  });
+  assert.equal(v1.ok, true);
+  if (v1.ok) {
+    assert.equal(v1.value.version, 2);
+    assert.equal(v1.value.role, "reviewer");
+  }
+
+  const v1NewRole = validateNodeRecord({
+    ...node({
+      nodeId: "planner-abc123",
+      role: "planner",
+      parentNodeId: "root",
+      sessionId: "s-planner",
+    }),
+    version: 1,
+  });
+  assert.equal(v1NewRole.ok, false);
+});
+
+test("refs round-trip the Director-era fields", () => {
+  const result = validateNodeRecord(
+    node({
+      refs: {
+        planHash: "abc123",
+        verdict: "approved",
+        questionId: "q-1",
+        milestoneRef: "2",
+      },
+    }),
+  );
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.value.refs, {
+      planHash: "abc123",
+      verdict: "approved",
+      questionId: "q-1",
+      milestoneRef: "2",
+    });
+  }
+  assert.equal(
+    validateNodeRecord(node({ refs: { verdict: "maybe" as never } })).ok,
+    false,
+  );
+});
+
+test("depthOf walks the chain and bounds the shipped topology", () => {
+  const root = node({ createdAt: 1, updatedAt: 1 });
+  const planner = node({
+    nodeId: "planner-aaaaaa",
+    role: "planner",
+    parentNodeId: "root",
+    sessionId: "s-planner",
+    createdAt: 2,
+    updatedAt: 2,
+  });
+  const reviewer = node({
+    nodeId: "reviewer-bbbbbb",
+    role: "reviewer",
+    parentNodeId: "planner-aaaaaa",
+    sessionId: "s-reviewer",
+    createdAt: 3,
+    updatedAt: 3,
+  });
+  const nodes = [root, planner, reviewer];
+  assert.equal(depthOf(nodes, "root"), 0);
+  assert.equal(depthOf(nodes, "planner-aaaaaa"), 1);
+  assert.equal(depthOf(nodes, "reviewer-bbbbbb"), 2);
+  assert.equal(WORKTREE_MAX_DEPTH, 2);
+  assert.deepEqual(WORKTREE_CHILD_ROLES.root, [
+    "planner",
+    "orchestrator",
+    "reviewer",
+    "builder",
+  ]);
+  assert.deepEqual(WORKTREE_CHILD_ROLES.planner, ["reviewer"]);
+  assert.deepEqual(WORKTREE_CHILD_ROLES.orchestrator, ["builder"]);
+});
+
 test("validateNodeRecord rejects schema and identity errors", () => {
   assert.equal(
-    validateNodeRecord({ ...node(), version: 2 }).ok,
+    validateNodeRecord({ ...node(), version: 3 }).ok,
     false,
   );
   assert.equal(validateNodeRecord(node({ rootId: "bad id" })).ok, false);

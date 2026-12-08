@@ -21,7 +21,7 @@ export type TodoPanelState = "expanded" | "collapsed" | "hidden";
 export type TodoPanelPreference = "auto" | TodoPanelState;
 /** Legacy per-list choice, read from pre-0.13 entries and migrated by index.ts. */
 export type TodoPanelOverride = TodoPanelState | null;
-export type TodoPanelMode = "plan" | "build" | "orchestrator" | null;
+export type TodoPanelMode = "plan" | "build" | "orchestrator" | "director" | null;
 
 /** Row cap for the expanded panel (component factories bypass the host's 10-line limit). */
 export const TODO_PANEL_MAX_ROWS = 15;
@@ -174,17 +174,21 @@ export function isTodoListSettled(items: TodoItem[]): boolean {
 export function deriveTodoPanel(input: TodoPanelInput): TodoPanelView {
   const items = input.items;
   const listKey = todoListKey(items);
-  const preferred =
+  let preferred: TodoPanelState | null =
     input.preference !== undefined &&
     input.preference !== "auto" &&
     input.preferenceScope != null &&
     input.preferenceScope === input.scopeKey
       ? input.preference
-      : input.override != null &&
-          input.overrideKey != null &&
-          input.overrideKey === listKey
-        ? input.override
-        : null;
+      : null;
+  if (
+    preferred === null &&
+    input.override != null &&
+    input.overrideKey != null &&
+    input.overrideKey === listKey
+  ) {
+    preferred = input.override;
+  }
   const settled = isTodoListSettled(items);
   let state: TodoPanelState;
   if (items.length === 0) {
@@ -290,11 +294,9 @@ export function renderTodoSummary(
   width: number,
   view: TodoPanelView,
 ): string {
-  const tone = view.settled
-    ? "success"
-    : view.state === "collapsed"
-      ? "accent"
-      : "muted";
+  let tone: "success" | "accent" | "muted" = "muted";
+  if (view.settled) tone = "success";
+  else if (view.state === "collapsed") tone = "accent";
   return truncateToWidth(
     theme.fg(tone, view.summary),
     Math.max(1, width - 2),
@@ -346,14 +348,16 @@ export function buildTodoRows(
     const status = itemStatus(item);
     const isCurrent =
       mode !== "plan" && row.index === anchorIndex && !isDone(item);
-    const prefix =
-      mode !== "plan" && (isCurrent || status === "in_progress")
-        ? theme.fg("accent", "▶ ")
-        : status === "completed"
-          ? theme.fg("success", "☑ ")
-          : status === "cancelled"
-            ? theme.fg("dim", "✖ ")
-            : theme.fg("dim", "☐ ");
+    let prefix: string;
+    if (mode !== "plan" && (isCurrent || status === "in_progress")) {
+      prefix = theme.fg("accent", "▶ ");
+    } else if (status === "completed") {
+      prefix = theme.fg("success", "☑ ");
+    } else if (status === "cancelled") {
+      prefix = theme.fg("dim", "✖ ");
+    } else {
+      prefix = theme.fg("dim", "☐ ");
+    }
     const labelPart =
       item.label !== undefined && String(item.label) !== ref
         ? theme.fg("muted", ` (${item.label})`)

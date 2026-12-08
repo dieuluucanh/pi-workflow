@@ -23,14 +23,21 @@
 import type { TodoItem } from "./utils.ts";
 import { ORCHESTRATOR_TOOL_NAMES } from "./orchestrator-tools.ts";
 import { PLAN_REVISION_TOOL_NAME } from "./plan-revision.ts";
+import { DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
 /** `null` is Default (workflow off). Orchestrator is in the ordinary cycle. */
-export type WorkflowMode = "plan" | "build" | "orchestrator" | null;
+export type WorkflowMode = "plan" | "build" | "orchestrator" | "director" | null;
 
-export const WORKFLOW_MODES: readonly WorkflowMode[] = ["plan", "build", "orchestrator", null];
+export const WORKFLOW_MODES: readonly WorkflowMode[] = ["plan", "build", "orchestrator", "director", null];
 
 export function isWorkflowMode(value: unknown): value is WorkflowMode {
-  return value === "plan" || value === "build" || value === "orchestrator" || value === null;
+  return (
+    value === "plan" ||
+    value === "build" ||
+    value === "orchestrator" ||
+    value === "director" ||
+    value === null
+  );
 }
 
 // ── Tool policy ──────────────────────────────────────────────────────
@@ -70,6 +77,17 @@ export const ORCHESTRATOR_MODE_TOOLS = [
 ] as const;
 
 /**
+ * Tools Director keeps active: the full Build-equivalent parent set plus the
+ * Director tools. Delegation is a prompt convention, not a permission cage.
+ * Deliberately no `plan_revision_done` (authoring is Plan mode) and no
+ * `orchestrator_*` (the Director dispatches an Orchestrator child instead).
+ */
+export const DIRECTOR_MODE_TOOLS = [
+  ...PLAN_MODE_TOOLS.filter((name) => name !== PLAN_REVISION_TOOL_NAME),
+  ...DIRECTOR_TOOL_NAMES,
+] as const;
+
+/**
  * Tools Build (the normal state) ensures are present. `plan_revision_done` is
  * the one Plan-only exception: it answers a Planner revision turn, which only
  * exists inside the Plan↔Review loop.
@@ -85,6 +103,7 @@ const MANAGED_TOOLS: ReadonlySet<string> = new Set([
   ...PLAN_MODE_TOOLS,
   ...NORMAL_MODE_TOOLS,
   ...ORCHESTRATOR_TOOL_NAMES,
+  ...DIRECTOR_TOOL_NAMES,
 ]);
 
 function unique(names: readonly string[]): string[] {
@@ -162,13 +181,14 @@ export function cycleMode(
   return ring[next] ?? null;
 }
 
-export type ModeRole = "planner" | "builder" | "orchestrator" | null;
+export type ModeRole = "planner" | "builder" | "orchestrator" | "director" | null;
 
 /** The semantic role a mode activates (the model binding lives in roles.ts). */
 export function roleForMode(mode: WorkflowMode): ModeRole {
   if (mode === "plan") return "planner";
   if (mode === "build") return "builder";
   if (mode === "orchestrator") return "orchestrator";
+  if (mode === "director") return "director";
   return null;
 }
 
@@ -196,13 +216,14 @@ export function modeLabel(mode: WorkflowMode): string {
   if (mode === "plan") return "plan";
   if (mode === "build") return "build";
   if (mode === "orchestrator") return "orchestrator";
+  if (mode === "director") return "director";
   return "default";
 }
 
 // ── Canonical presentation ───────────────────────────────────────────
 
 /** Stable key for the command that enters a mode. `null` is Default. */
-export type ModePresentationKey = "default" | "plan" | "orchestrator" | "build";
+export type ModePresentationKey = "default" | "plan" | "orchestrator" | "build" | "director";
 
 export type ModePresentationTone = "neutral" | "accent" | "info" | "warning";
 
@@ -277,7 +298,19 @@ export const MODE_PRESENTATION: readonly ModePresentation[] = [
 ];
 
 /** The one presentation row for a mode; unknown modes fall back to Default. */
+export const DIRECTOR_MODE_PRESENTATION: ModePresentation = {
+  mode: "director",
+  key: "director",
+  composerLabel: "🎬 director",
+  menuLabel: "Director",
+  tone: "info",
+  order: 4,
+  commands: ["director"],
+  description: "Switch to Director mode (roadmap, planner, orchestrator)",
+};
+
 export function modePresentation(mode: WorkflowMode): ModePresentation {
+  if (mode === "director") return DIRECTOR_MODE_PRESENTATION;
   return (
     MODE_PRESENTATION.find((entry) => entry.mode === mode) ??
     MODE_PRESENTATION[0]!
@@ -306,6 +339,10 @@ export interface WorkflowStateFields {
    * here or it silently resets to `auto` on every reload.
    */
   orchestratorView?: OrchestratorView;
+  /** Director authoring intent: `/director` entered Plan mode for a roadmap. */
+  directorIntent?: boolean;
+  /** The durable Director run record (validated by `restoreDirectorRun`). */
+  directorRun?: unknown;
 }
 
 export interface DecodedWorkflowEntry {
@@ -315,6 +352,8 @@ export interface DecodedWorkflowEntry {
   toolsBeforePlanMode?: string[];
   planFile?: string;
   orchestratorView?: OrchestratorView;
+  directorIntent?: boolean;
+  directorRun?: unknown;
 }
 
 /**
@@ -350,7 +389,9 @@ export function decodeWorkflowEntry(
           ? "build"
           : record.mode === "orchestrator"
             ? "orchestrator"
-            : null;
+            : record.mode === "director"
+              ? "director"
+              : null;
   } else if (typeof record.enabled === "boolean" || typeof record.executing === "boolean") {
     legacy = true;
     if (record.enabled === true) mode = "plan";
@@ -374,6 +415,14 @@ export function decodeWorkflowEntry(
     record.orchestratorView === "auto"
       ? record.orchestratorView
       : undefined;
+  const directorIntent =
+    record.directorIntent === true ? true : undefined;
+  const directorRun =
+    record.directorRun !== null &&
+    typeof record.directorRun === "object" &&
+    !Array.isArray(record.directorRun)
+      ? record.directorRun
+      : undefined;
 
   return {
     mode,
@@ -381,6 +430,8 @@ export function decodeWorkflowEntry(
     ...(toolsBeforePlanMode === undefined ? {} : { toolsBeforePlanMode }),
     ...(planFile === undefined ? {} : { planFile }),
     ...(orchestratorView === undefined ? {} : { orchestratorView }),
+    ...(directorIntent === undefined ? {} : { directorIntent }),
+    ...(directorRun === undefined ? {} : { directorRun }),
   };
 }
 
