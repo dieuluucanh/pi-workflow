@@ -2857,6 +2857,11 @@ export interface CreateReviewSessionOptions {
    * runtime builds in by construction.
    */
   parentProviders?: unknown;
+  /**
+   * Optional persisted manager factory. Defaults to the in-memory manager.
+   * The worktree passes this to give the reviewer its own session file.
+   */
+  sessionManager?: (sdk: unknown, sessionId: string) => unknown;
   /** Injectable for tests; defaults to a real dynamic import. */
   loadSdk?: ReviewSdkLoader;
 }
@@ -2931,6 +2936,9 @@ export async function createReviewSession(
         parentSurfaceFound,
         modelsJsonPath: path.join(options.agentDir, "models.json"),
       }),
+    ...(options.sessionManager === undefined
+      ? {}
+      : { sessionManager: options.sessionManager }),
     loadSdk: options.loadSdk,
   });
 

@@ -22,6 +22,9 @@
  *
  * This module is pure. The terminal launcher port lives in `ports.ts`; the
  * Desktop implementation lives in the Desktop repository.
+ *
+ * The in-process session worktree (`worktree-*.ts`) deliberately does not call
+ * this contract; it is the future visible-session promotion seam.
  */
 
 export const SESSION_HOST_VERSION = 1 as const;

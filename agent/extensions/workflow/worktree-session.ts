@@ -1,0 +1,357 @@
+/**
+ * Workflow Extension — prepare one durable session-worktree child.
+ *
+ * This is the single preparation entry point for both shipped loops. It:
+ *   1. resolves the root store (creating `root.json` + `nodes/root.json` on the
+ *      first child, never on `session_start`);
+ *   2. allocates the node/session ids and writes the `starting` record;
+ *   3. returns the `WorktreePrepared` contract.
+ *
+ * The caller owns the child session: it passes `sessionManager` to
+ * `createReviewSession` / `createOrchestratorBuildChild`, calls
+ * `finalize(session.sessionFile)` once the session exists, and calls
+ * `release(status)` only on a terminal disposition. `release` is first-wins, so
+ * a generic dispose can never overwrite `accepted`/`failed`.
+ *
+ * No in-memory fallback lives here. When `enabled` is false the caller must use
+ * the legacy path; when enabled, every failure is thrown so the caller can fail
+ * closed with a reason.
+ */
+
+import { randomBytes } from "node:crypto";
+
+import {
+  WORKTREE_LIMITS,
+  WORKTREE_SCHEMA_VERSION,
+  isTerminalStatus,
+  normalizeWorktreeText,
+  sanitizeWorktreeId,
+  validateWorktreePath,
+  type WorktreeNodeActivity,
+  type WorktreeNodeRecord,
+  type WorktreeNodeRefs,
+  type WorktreeNodeStatus,
+  type WorktreeTerminalStatus,
+} from "./worktree-model.ts";
+import {
+  ensureWorktreeRoot,
+  listNodes,
+  readNode,
+  writeNode,
+} from "./worktree-store.ts";
+import {
+  writeNodeEntry,
+  type WorktreeNodeIdentity,
+} from "./worktree-ledger.ts";
+
+export interface PrepareWorktreeInput {
+  rootId: string;
+  cwd: string;
+  agentDir: string;
+  role: "reviewer" | "builder";
+  title: string;
+  task: string;
+  refs?: WorktreeNodeRefs;
+  parentSessionFile?: string;
+  rootSessionFile?: string;
+  rootTitle?: string;
+  enabled: boolean;
+}
+
+/** The minimal structural surface of an SDK `SessionManager` we use. */
+export interface WorktreeSessionManager {
+  appendSessionInfo?(name: string): string;
+  appendCustomEntry?(customType: string, data?: unknown): string;
+  getSessionFile?(): string | undefined;
+}
+
+export interface WorktreePrepared {
+  /** The `starting` record. `nodeId` is stable for the session's lifetime. */
+  node: WorktreeNodeRecord;
+  /** The persisted manager factory to hand to the existing child factory. */
+  sessionManager: (sdk: unknown, sessionId: string) => WorktreeSessionManager;
+  /** Mark the node `running` once the child session exists. */
+  finalize(sessionFile?: string): WorktreeNodeRecord;
+  /** Terminal, first-wins: `accepted` on accept/handoff, `failed`, `cancelled`. */
+  release(status: WorktreeTerminalStatus): void;
+}
+
+export interface UpdateWorktreeNodeInput {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  patch: {
+    /** Non-terminal only; terminal dispositions go through `release`. */
+    status?: Exclude<WorktreeNodeStatus, WorktreeTerminalStatus>;
+    activity?: WorktreeNodeActivity;
+    refs?: WorktreeNodeRefs;
+    sessionFile?: string;
+  };
+  now?: number;
+}
+
+function managerSessionFile(
+  manager: WorktreeSessionManager | undefined,
+): string | undefined {
+  if (!manager?.getSessionFile) return undefined;
+  try {
+    const value = manager.getSessionFile();
+    return typeof value === "string" && value.trim() ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function createPersistentManager(
+  sdk: unknown,
+  input: {
+    cwd: string;
+    sessionsDir: string;
+    sessionId: string;
+    parentSessionFile?: string;
+  },
+): WorktreeSessionManager {
+  const holder = sdk as { SessionManager?: { create?: unknown } };
+  const create = holder.SessionManager?.create;
+  if (typeof create !== "function") {
+    throw new Error("the SDK does not expose SessionManager.create");
+  }
+  const manager = (
+    create as (
+      cwd: string,
+      sessionDir?: string,
+      options?: { id?: string; parentSession?: string },
+    ) => WorktreeSessionManager
+  ).call(holder.SessionManager, input.cwd, input.sessionsDir, {
+    id: input.sessionId,
+    ...(input.parentSessionFile === undefined
+      ? {}
+      : { parentSession: input.parentSessionFile }),
+  });
+  if (!manager || typeof manager !== "object") {
+    throw new Error("SessionManager.create returned no manager");
+  }
+  return manager;
+}
+
+function allocateNodeId(
+  agentDir: string,
+  rootId: string,
+  role: "reviewer" | "builder",
+): string {
+  const used = new Set(listNodes(agentDir, rootId).map((node) => node.nodeId));
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const nodeId = `${role}-${randomBytes(3).toString("hex")}`;
+    if (!used.has(nodeId)) return nodeId;
+  }
+  throw new Error(`could not allocate a ${role} node id`);
+}
+
+function sessionIdFor(rootId: string, nodeId: string): string {
+  const rootPart =
+    rootId.replace(/[^A-Za-z0-9]/g, "").slice(0, 8) || "root";
+  const id = `wt-${rootPart}-${nodeId}`;
+  if (!sanitizeWorktreeId(id)) {
+    throw new Error(`invalid worktree session id: ${id}`);
+  }
+  return id;
+}
+
+/**
+ * Prepare one child node. Throws on any failure so the caller can report a
+ * closed failure and never silently fall back to an in-memory child.
+ */
+export function prepareWorktreeNode(
+  input: PrepareWorktreeInput,
+): WorktreePrepared {
+  if (!input.enabled) {
+    throw new Error("worktree sessions are disabled; use the legacy child path");
+  }
+  const rootId = sanitizeWorktreeId(input.rootId);
+  if (!rootId) throw new Error("invalid worktree root id");
+  const cwd = validateWorktreePath(input.cwd);
+  if (!cwd) throw new Error(`invalid worktree cwd: ${String(input.cwd)}`);
+  const title = normalizeWorktreeText(input.title, WORKTREE_LIMITS.maxTitleChars);
+  if (!title) throw new Error("invalid worktree title");
+  const task = normalizeWorktreeText(input.task, WORKTREE_LIMITS.maxTaskChars);
+  if (!task) throw new Error("invalid worktree task");
+  const parentSessionFile =
+    input.parentSessionFile === undefined
+      ? undefined
+      : validateWorktreePath(input.parentSessionFile);
+  if (input.parentSessionFile !== undefined && !parentSessionFile) {
+    throw new Error("invalid parentSessionFile");
+  }
+
+  const { paths } = ensureWorktreeRoot({
+    agentDir: input.agentDir,
+    rootId,
+    cwd,
+    ...(input.rootTitle === undefined ? {} : { rootTitle: input.rootTitle }),
+    ...(input.rootSessionFile === undefined
+      ? {}
+      : { rootSessionFile: input.rootSessionFile }),
+  });
+
+  const nodeId = allocateNodeId(input.agentDir, rootId, input.role);
+  const sessionId = sessionIdFor(rootId, nodeId);
+  const now = Date.now();
+  const starting: WorktreeNodeRecord = {
+    version: WORKTREE_SCHEMA_VERSION,
+    rootId,
+    nodeId,
+    parentNodeId: "root",
+    role: input.role,
+    title,
+    task,
+    cwd,
+    sessionId,
+    ...(parentSessionFile === undefined ? {} : { parentSessionFile }),
+    status: "starting",
+    ...(input.refs === undefined ? {} : { refs: input.refs }),
+    createdAt: now,
+    updatedAt: now,
+  };
+  writeNode(input.agentDir, rootId, starting);
+
+  let createdManager: WorktreeSessionManager | undefined;
+  const sessionManager = (
+    sdk: unknown,
+    managerSessionId: string,
+  ): WorktreeSessionManager => {
+    const manager = createPersistentManager(sdk, {
+      cwd,
+      sessionsDir: paths.sessionsDir,
+      sessionId: managerSessionId,
+      ...(parentSessionFile === undefined ? {} : { parentSessionFile }),
+    });
+    createdManager = manager;
+    if (typeof manager.appendSessionInfo === "function") {
+      manager.appendSessionInfo(title);
+    }
+    const append = manager.appendCustomEntry;
+    if (typeof append !== "function") {
+      throw new Error("the child session manager cannot append the worktree identity");
+    }
+    const identity: WorktreeNodeIdentity = {
+      version: WORKTREE_SCHEMA_VERSION,
+      rootId,
+      nodeId,
+      parentNodeId: "root",
+      role: input.role,
+      title,
+      task,
+      cwd,
+      sessionId: managerSessionId,
+      ...(parentSessionFile === undefined ? {} : { parentSessionFile }),
+      createdAt: now,
+    };
+    writeNodeEntry(
+      {
+        appendCustomEntry(customType: string, data?: unknown): string {
+          return append.call(manager, customType, data);
+        },
+      },
+      identity,
+    );
+    return manager;
+  };
+
+  const finalize = (sessionFile?: string): WorktreeNodeRecord => {
+    const current = readNode(input.agentDir, rootId, nodeId) ?? starting;
+    if (isTerminalStatus(current.status)) return current;
+    const file = sessionFile ?? managerSessionFile(createdManager);
+    const next: WorktreeNodeRecord = {
+      ...current,
+      status: "running",
+      ...(file === undefined ? {} : { sessionFile: file }),
+      updatedAt: Date.now(),
+    };
+    return writeNode(input.agentDir, rootId, next);
+  };
+
+  const release = (status: WorktreeTerminalStatus): void => {
+    const current = readNode(input.agentDir, rootId, nodeId) ?? starting;
+    if (isTerminalStatus(current.status)) return;
+    writeNode(input.agentDir, rootId, {
+      ...current,
+      status,
+      updatedAt: Date.now(),
+    });
+  };
+
+  return { node: starting, sessionManager, finalize, release };
+}
+
+/**
+ * Update a non-terminal node's activity/refs/status. A terminal node is left
+ * untouched (first-wins); this is how the existing `onState` callbacks mirror
+ * `paused`/`running`/`reported` without a second disposition path.
+ */
+export function updateWorktreeNode(
+  input: UpdateWorktreeNodeInput,
+): WorktreeNodeRecord | undefined {
+  const rootId = sanitizeWorktreeId(input.rootId);
+  if (!rootId) return undefined;
+  const current = readNode(input.agentDir, rootId, input.nodeId);
+  if (!current || isTerminalStatus(current.status)) return current;
+  const now = input.now ?? Date.now();
+  const next: WorktreeNodeRecord = {
+    ...current,
+    ...(input.patch.status === undefined ? {} : { status: input.patch.status }),
+    ...(input.patch.activity === undefined
+      ? {}
+      : { activity: { ...input.patch.activity, lastAt: now } }),
+    ...(input.patch.refs === undefined ? {} : { refs: input.patch.refs }),
+    ...(input.patch.sessionFile === undefined
+      ? {}
+      : { sessionFile: input.patch.sessionFile }),
+    updatedAt: now,
+  };
+  return writeNode(input.agentDir, rootId, next);
+}
+
+/** Convenience wrapper for the `onState` activity mirror. */
+export function recordWorktreeActivity(input: {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  tool?: string;
+  step?: string;
+  todos?: { done: number; total: number };
+  model?: string;
+  now?: number;
+}): WorktreeNodeRecord | undefined {
+  return updateWorktreeNode({
+    agentDir: input.agentDir,
+    rootId: input.rootId,
+    nodeId: input.nodeId,
+    patch: {
+      activity: {
+        ...(input.tool === undefined ? {} : { tool: input.tool }),
+        ...(input.step === undefined ? {} : { step: input.step }),
+        ...(input.todos === undefined ? {} : { todos: input.todos }),
+        ...(input.model === undefined ? {} : { model: input.model }),
+        lastAt: input.now ?? Date.now(),
+      },
+    },
+    ...(input.now === undefined ? {} : { now: input.now }),
+  });
+}
+
+/** Convenience wrapper for non-terminal status writes (`paused`/`running`). */
+export function setWorktreeNodeStatus(input: {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  status: Exclude<WorktreeNodeStatus, WorktreeTerminalStatus>;
+  now?: number;
+}): WorktreeNodeRecord | undefined {
+  return updateWorktreeNode({
+    agentDir: input.agentDir,
+    rootId: input.rootId,
+    nodeId: input.nodeId,
+    patch: { status: input.status },
+    ...(input.now === undefined ? {} : { now: input.now }),
+  });
+}

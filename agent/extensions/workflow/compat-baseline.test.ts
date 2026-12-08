@@ -242,6 +242,7 @@ test("compat baseline: host-consumed status and widget keys are stable", () => {
   assert.deepEqual(baseline.widgetKeys, [
     "workflow-review-status",
     "workflow-todos",
+    "workflow-worktree",
   ]);
 });
 

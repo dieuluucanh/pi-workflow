@@ -185,6 +185,11 @@ export interface CreateIsolatedSessionOptions {
   customTools?: unknown[];
   sessionId?: string;
   sessionIdPrefix?: string;
+  /**
+   * Optional persisted manager factory. Defaults to the in-memory manager.
+   * The worktree passes this to give the reviewer its own session file.
+   */
+  sessionManager?: (sdk: unknown, sessionId: string) => unknown;
   /** Human label used in failure messages (default "isolated session"). */
   label?: string;
   /**
@@ -315,8 +320,10 @@ export async function createIsolatedSession(
         : { customTools: options.customTools }),
       exactTools: true,
       rejectModelFallback: true,
-      sessionManager: (childSdk, sessionId) =>
-        childSdk.SessionManager.inMemory(options.cwd, { id: sessionId }),
+      sessionManager:
+        options.sessionManager ??
+        ((childSdk, sessionId) =>
+          childSdk.SessionManager.inMemory(options.cwd, { id: sessionId })),
       ...(options.sessionId === undefined
         ? {}
         : { sessionId: options.sessionId }),

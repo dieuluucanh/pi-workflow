@@ -669,6 +669,49 @@ test("Review compatibility: createReviewSession uses the shared isolation defaul
   assert.ok(!expected.includes("write"));
 });
 
+test("Review compatibility: createReviewSession forwards a persisted manager", async () => {
+  const customTools = [{ name: "review_ask" }, { name: "review_submit" }];
+  const expected = reviewToolAllowlist(customTools);
+  let seen: { sdk: unknown; sessionId: string } | undefined;
+  const sdk = {
+    ModelRuntime: { create: async () => ({}) },
+    DefaultResourceLoader: class {
+      async reload() {}
+    },
+    SessionManager: { inMemory: () => ({}) },
+    SettingsManager: { inMemory: () => ({}) },
+    createAgentSession: async (opts: Record<string, unknown>) => ({
+      session: {
+        subscribe: () => () => {},
+        prompt: async () => {},
+        followUp: async () => {},
+        abort: async () => {},
+        isStreaming: false,
+        getActiveToolNames: () => [...((opts.tools as string[]) ?? [])],
+        bindExtensions: async () => {},
+      },
+    }),
+  };
+  const res = await createReviewSession({
+    cwd: "/proj",
+    agentDir: "/agent",
+    modelRef: { provider: "p", id: "m", thinking: "xhigh" },
+    findModel: () => ({}),
+    reviewPrompt: "USER GUIDANCE",
+    customTools,
+    sessionManager: (childSdk: unknown, sessionId: string) => {
+      seen = { sdk: childSdk, sessionId };
+      return { getSessionFile: () => "C:\\sessions\\review.jsonl" };
+    },
+    loadSdk: async () => sdk as never,
+  });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(seen?.sdk, sdk);
+  assert.equal(typeof seen?.sessionId, "string");
+  assert.equal(res.session?.sessionFile, "C:\\sessions\\review.jsonl");
+  assert.deepEqual(res.activeTools, expected);
+});
+
 test("Review allowlist: exactly the eight reviewer tools, no review_plan_*", () => {
   const definition = (name: string) => ({
     name,
@@ -965,4 +1008,55 @@ test("refinement wrapper: shared bootstrap keeps in-memory settings and exact to
     true,
     "refinement keeps ambient context off by default",
   );
+});
+
+test("isolated session: the default in-memory manager has no sessionFile", async () => {
+  const { sdk } = makeSdk({
+    activeTools: (opts) => [...((opts.tools as string[]) ?? [])],
+  });
+  const res = await createIsolatedSession(
+    baseOptions({ loadSdk: async () => sdk }),
+  );
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.session?.sessionFile, undefined);
+});
+
+test("isolated session: a caller-supplied persisted manager is used and surfaces sessionFile", async () => {
+  const { sdk, captured } = makeSdk({
+    activeTools: (opts) => [...((opts.tools as string[]) ?? [])],
+  });
+  let seen: { sdk: unknown; sessionId: string } | undefined;
+  const res = await createIsolatedSession(
+    baseOptions({
+      sessionManager: (childSdk: unknown, sessionId: string) => {
+        seen = { sdk: childSdk, sessionId };
+        return { getSessionFile: () => "C:\\sessions\\review.jsonl" };
+      },
+      loadSdk: async () => sdk,
+    }),
+  );
+  assert.equal(res.ok, true, res.error);
+  assert.equal(seen?.sdk, sdk);
+  assert.equal(typeof seen?.sessionId, "string");
+  assert.equal(res.session?.sessionFile, "C:\\sessions\\review.jsonl");
+  assert.equal(
+    captured.sessionManagerArgs,
+    undefined,
+    "the default in-memory manager is bypassed",
+  );
+});
+
+test("isolated session: a failed exact-tool assertion disposes the child with a persisted manager", async () => {
+  const { sdk, captured } = makeSdk({ activeTools: [] });
+  const res = await createIsolatedSession(
+    baseOptions({
+      sessionManager: () => ({
+        getSessionFile: () => "C:\\sessions\\review.jsonl",
+      }),
+      loadSdk: async () => sdk,
+    }),
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.error ?? "", /not the requested set/);
+  assert.equal(captured.disposeCount, 1);
 });

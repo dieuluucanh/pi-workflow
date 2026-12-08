@@ -64,6 +64,8 @@ export type ReviewSdkLoader = InProcessChildSdkLoader;
  */
 export interface InProcessChildSession {
   readonly sessionId: string;
+  /** The persisted session file, when the caller supplied a file-backed manager. */
+  readonly sessionFile?: string;
   /** The model this session is actually running (launch label as fallback). */
   readonly modelLabel: string;
   /** Subscribe to the session's event stream. Returns an unsubscribe function. */
@@ -707,6 +709,17 @@ function mergeRequestedThinking(
     : { ...actual };
 }
 
+function readSessionFile(manager: unknown): string | undefined {
+  const get = (manager as { getSessionFile?: unknown })?.getSessionFile;
+  if (typeof get !== "function") return undefined;
+  try {
+    const value = (get as () => unknown).call(manager);
+    return typeof value === "string" && value.trim() ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Wrap a raw AgentSession in the narrow child handle. `dispose` is idempotent
  * and never throws; a disposed session ignores later prompts.
@@ -717,12 +730,14 @@ export function wrapAgentSession(
   sessionId: string,
   onDispose?: () => void,
   runtimeDispose?: (session: unknown) => void | Promise<void>,
+  sessionFile?: string,
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
   const unsubscribers: Array<() => void> = [];
   return {
     sessionId,
+    ...(sessionFile === undefined ? {} : { sessionFile }),
     // The model the session actually runs, not just what was requested.
     get modelLabel() {
       return childModelLabel(readRawChildModel(s), modelLabel);
@@ -920,6 +935,7 @@ export async function createInProcessChildSession(
     }
 
     const sessionManager = options.sessionManager(sdk, sessionId);
+    const createdSessionFile = readSessionFile(sessionManager);
     const settingsManager = createChildSettingsManager(
       sdk,
       options.cwd,
@@ -1147,6 +1163,7 @@ export async function createInProcessChildSession(
         sessionId,
         options.onDispose,
         options.runtimeDispose ?? options.runtimeDispose,
+        createdSessionFile,
       ),
     };
   } catch (e: unknown) {

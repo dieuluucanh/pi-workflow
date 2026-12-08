@@ -1,3 +1,17 @@
+## Unreleased — Session worktree (opt-in, 2026-12-08)
+
+- The reviewer and each Build child can now be real persisted Pi sessions with
+  their own file, `parentSession` header and immutable `worktree-node` identity.
+  Opt-in via `workflow.worktree.enabled` (default false); the legacy in-memory
+  path remains the default and the full rollback.
+- New modules: `worktree-model.ts`, `worktree-config.ts`, `worktree-store.ts`,
+  `worktree-ledger.ts`, `worktree-session.ts`, `worktree-view.ts`,
+  `worktree-command.ts`. New `/worktree` read-only command and
+  `workflow-worktree` widget key; no new model tools.
+- `release` is terminal and first-wins; pause keeps the warm session. A child
+  session file lives in `<agentDir>/worktrees/<rootId>/sessions`, so `/resume`
+  cannot open a second writer.
+
 ## Unreleased — Orchestrator lifecycle recovery (2026-12-05)
 
 - Replacement now follows the run record: `runAcceptsNewStart` ignores the TODO

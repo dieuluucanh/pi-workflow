@@ -251,6 +251,19 @@ export interface FakeCapture {
   currentModel: { provider: string; id: string; thinking?: string } | undefined;
   /** The modelRef `createAgentSession` was asked to run (launch model). */
   createdWith: { provider: string; id: string; thinking?: string } | undefined;
+  /** Every `SessionManager.create(cwd, sessionDir, {id, parentSession})` call. */
+  sessionManagerCreates: Array<{
+    cwd: string;
+    sessionDir?: string;
+    id: string;
+    parentSession?: string;
+  }>;
+  /** Names appended through the created manager's `appendSessionInfo`. */
+  sessionInfo: string[];
+  /** Custom entries appended through the created manager. */
+  customEntries: Array<{ customType: string; data: unknown }>;
+  /** The most recent created manager's `getSessionFile()` path. */
+  sessionFile?: string;
 }
 
 /** Built-in tool names the SDK registers before the allowlist is applied. */
@@ -319,13 +332,54 @@ export function fakeSdk(script: {
     setModelCalls: [],
     currentModel: undefined,
     createdWith: undefined,
+    sessionManagerCreates: [],
+    sessionInfo: [],
+    customEntries: [],
+    sessionFile: undefined,
   };
   const sdk = {
     ModelRuntime: { create: async () => script.runtime ?? {} },
     DefaultResourceLoader: class {
       async reload() {}
     },
-    SessionManager: { inMemory: () => ({}) },
+    SessionManager: {
+      inMemory: () => ({}),
+      create: (
+        cwd: string,
+        sessionDir?: string,
+        options?: { id?: string; parentSession?: string },
+      ) => {
+        const id = options?.id ?? "session";
+        const sessionFile = sessionDir
+          ? path.join(
+              sessionDir,
+              `${new Date().toISOString().replace(/[:.]/g, "-")}_${id}.jsonl`,
+            )
+          : undefined;
+        capture.sessionManagerCreates.push({
+          cwd,
+          ...(sessionDir === undefined ? {} : { sessionDir }),
+          id,
+          ...(options?.parentSession === undefined
+            ? {}
+            : { parentSession: options.parentSession }),
+        });
+        capture.sessionFile = sessionFile;
+        return {
+          appendSessionInfo(name: string): string {
+            capture.sessionInfo.push(name);
+            return `info-${capture.sessionInfo.length}`;
+          },
+          appendCustomEntry(customType: string, data?: unknown): string {
+            capture.customEntries.push({ customType, data });
+            return `entry-${capture.customEntries.length}`;
+          },
+          getSessionFile(): string | undefined {
+            return sessionFile;
+          },
+        };
+      },
+    },
     // Isolated sessions require in-memory settings; the fake mirrors the real
     // SDK surface so `createIsolatedSession`'s preflight passes.
     SettingsManager: { inMemory: () => ({}) },

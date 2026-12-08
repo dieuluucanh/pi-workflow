@@ -345,6 +345,12 @@ export interface CreateOrchestratorChildInput {
   extraTools?: string[];
   providerRetries?: number;
   sessionId?: string;
+  /**
+   * Optional persisted manager factory from the session-worktree. When
+   * present it already appended `WORKTREE_NODE_ENTRY`; this factory adds the
+   * Orchestrator child marker on top and returns the same manager.
+   */
+  sessionManager?: (sdk: unknown, sessionId: string) => unknown;
   /** Child-extension teardown, run after `AgentSession.dispose()`. */
   onDispose?: () => void;
   loadSdk?: () => Promise<unknown>;
@@ -449,12 +455,12 @@ export async function createOrchestratorBuildChild(
       buildOrchestratorChildSystemPrompt(input.context),
     ],
     sessionManager: (sdk, sessionId) => {
-      const manager = sdk.SessionManager.inMemory(input.cwd, {
-        id: sessionId,
-      }) as {
+      const manager = input.sessionManager
+        ? input.sessionManager(sdk, sessionId)
+        : sdk.SessionManager.inMemory(input.cwd, { id: sessionId });
+      (manager as {
         appendCustomEntry?: (customType: string, data?: unknown) => unknown;
-      };
-      manager.appendCustomEntry?.(ORCHESTRATOR_CHILD_ENTRY, input.context);
+      }).appendCustomEntry?.(ORCHESTRATOR_CHILD_ENTRY, input.context);
       return manager;
     },
     sessionId: input.sessionId,

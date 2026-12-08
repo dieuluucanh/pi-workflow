@@ -93,6 +93,7 @@ Anchors are symbol names because line numbers drift. Sources: `agent/extensions/
 | `/workflow-cycle` | mode cycle (same controller as Tab) | `cycleWorkflowMode` |
 | `/orchestrator <verb>` (`start`, `status`, `inspect`, `pause`, `resume`, `abort`, `retry`, `stop`, `say`, `view`, `help`; bare `/orchestrator` enters the mode) | Orchestrator operator and child control | `orchestrator-command.ts`, `orchestrator-operator.ts`, `index.ts` |
 | `/review <verb>` (`status`, `pause`, `resume`, `abort`, `say`, `mode`, `prompt`, `help`; bare `/review` or `/review <path>` runs a round) | Review Mode | `review-command.ts`, `review.ts`, `review-runtime.ts`, `review-ui.ts` |
+| `/worktree [status\|tree\|show <nodeId>\|help]` | read-only session worktree (opt-in) | `worktree-command.ts`, `worktree-view.ts`, `worktree-store.ts` |
 | `/handoff` | plan handoff | `handoff-*.ts`, `review-handoff.ts` |
 | `/commit`, `/commit-policy` | commit authority | `commit-policy.ts` |
 | `/write-policy` | write policy | `edit-policy.ts` |

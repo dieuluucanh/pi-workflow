@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { createReviewRuntime } from "./review-runtime.ts";
 import { DEFAULT_REVIEW_MODE_CONFIG } from "./review.ts";
 import { fakeSdk } from "./test-support.ts";
+import type { WorktreePrepared } from "./worktree-session.ts";
 
 const MODEL = { provider: "parent-provider", id: "reviewer-model", thinking: "high" };
 
@@ -25,6 +26,8 @@ interface HarnessOptions {
   currentModel?: { provider: string; id: string; thinking?: string } | undefined;
   /** Whether the child's modelRuntime can resolve a model by itself. */
   registryKnowsModel?: boolean;
+  /** Optional worktree seam. */
+  worktree?: { prepare: () => WorktreePrepared };
 }
 
 function makeRuntime(opts: HarnessOptions = {}) {
@@ -71,6 +74,7 @@ function makeRuntime(opts: HarnessOptions = {}) {
     log: () => {},
     notify: () => {},
     loadSdk: async () => sdk,
+    ...(opts.worktree === undefined ? {} : { worktree: opts.worktree }),
   } as unknown as Parameters<typeof createReviewRuntime>[0];
   return { runtime: createReviewRuntime(deps), capture, findModelCalls };
 }
@@ -110,4 +114,34 @@ test("switchModel: same provider/id with an unknown current thinking applies the
   assert.deepEqual(capture.setModelCalls, [
     { provider: MODEL.provider, id: MODEL.id, thinking: MODEL.thinking },
   ]);
+});
+
+test("worktree: prepare/finalize on success and accepted teardown is first-wins", async () => {
+  const calls: string[] = [];
+  let finalized: string | undefined;
+  const prepared = {
+    node: {} as never,
+    sessionManager: () => ({
+      getSessionFile: () => "C:\\sessions\\review.jsonl",
+    }),
+    finalize: (file?: string) => {
+      finalized = file;
+      calls.push(`finalize:${file ?? ""}`);
+      return {} as never;
+    },
+    release: (status: string) => {
+      calls.push(`release:${status}`);
+    },
+  } as unknown as WorktreePrepared;
+  const { runtime } = makeRuntime({ worktree: { prepare: () => prepared } });
+  assert.equal(await runtime.ensureStarted(), true);
+  assert.equal(finalized, "C:\\sessions\\review.jsonl");
+  await runtime.teardown("accepted");
+  assert.ok(calls.includes("release:accepted"));
+  await runtime.teardown("cancelled");
+  assert.equal(
+    calls.filter((call) => call === "release:accepted").length,
+    1,
+  );
+  assert.equal(calls.includes("release:cancelled"), false);
 });

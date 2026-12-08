@@ -678,6 +678,31 @@ import {
   type ReviewTrigger,
 } from "./review.ts";
 import { createReviewRuntime, type ReviewRuntime } from "./review-runtime.ts";
+import { readWorktreeEnabled } from "./worktree-config.ts";
+import {
+  prepareWorktreeNode,
+  updateWorktreeNode,
+  type WorktreePrepared,
+} from "./worktree-session.ts";
+import {
+  sanitizeWorktreeId,
+  isLiveStatus,
+  type WorktreeNodeRecord,
+} from "./worktree-model.ts";
+import { readWorktreeIdentity } from "./worktree-ledger.ts";
+import { listNodes } from "./worktree-store.ts";
+import {
+  buildWorktreeView,
+  renderWorktreeNodeDetail,
+  renderWorktreeTree,
+  renderWorktreeWidget,
+} from "./worktree-view.ts";
+import {
+  disabledWorktreeNotice,
+  formatWorktreeHelp,
+  parseWorktreeInvocation,
+  worktreeCompletionItems,
+} from "./worktree-command.ts";
 import { findParentProviderSurface } from "./review-providers.ts";
 import {
   createReviewBandGate,
@@ -3029,6 +3054,13 @@ export default function workflowExtension(
 
   let reviewRuntime: ReviewRuntime | undefined;
   let reviewState: ReviewState | undefined;
+  let reviewWorktreePrepared: WorktreePrepared | undefined;
+  let reviewWorktreeRootId: string | undefined;
+  let reviewWorktreeAgentDir: string | undefined;
+  let worktreeWidgetTimer: ReturnType<typeof setInterval> | undefined;
+  let worktreeWidgetRootId: string | undefined;
+  let worktreeWidgetNodeId: string | undefined;
+  let worktreeWidgetEnabled = false;
   /** Hash of the plan revision already reviewed, so a re-emit does not re-review. */
   let lastReviewedPlanHash: string | undefined;
   /** 1-based round within the current user-feedback cycle. */
@@ -3642,6 +3674,125 @@ export default function workflowExtension(
     return currentSessionCtx?.cwd ?? process.cwd();
   }
 
+  function currentReviewWorktreeRootId(): string {
+    return sanitizeWorktreeId(sessionRefFor()) ?? `root-${process.pid}`;
+  }
+
+  function prepareReviewWorktree(): WorktreePrepared {
+    const cwd = reviewCwd();
+    const agentDir = reviewAgentDir();
+    const rootId = currentReviewWorktreeRootId();
+    const sessionManager = currentSessionCtx?.sessionManager as
+      | { getSessionFile?: () => unknown; getSessionName?: () => unknown }
+      | undefined;
+    const readSessionString = (fn: (() => unknown) | undefined): string | undefined => {
+      if (typeof fn !== "function") return undefined;
+      try {
+        const value = fn.call(sessionManager);
+        return typeof value === "string" && value.length > 0 ? value : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const rootSessionFile = readSessionString(sessionManager?.getSessionFile);
+    const rootTitle = readSessionString(sessionManager?.getSessionName);
+    const planPath = currentPlanFile;
+    const planName = planPath ? path.basename(planPath, ".md") : "plan";
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      rootId,
+      cwd,
+      agentDir,
+      role: "reviewer",
+      title: `[wt] reviewer ${planName}`,
+      task: planPath ? `Review ${planPath}` : "Review the plan",
+      ...(planPath ? { refs: { planPath } } : {}),
+      ...(rootSessionFile
+        ? { rootSessionFile, parentSessionFile: rootSessionFile }
+        : {}),
+      ...(rootTitle ? { rootTitle } : {}),
+    });
+    reviewWorktreePrepared = prepared;
+    reviewWorktreeRootId = rootId;
+    reviewWorktreeAgentDir = agentDir;
+    return prepared;
+  }
+
+  function syncReviewWorktree(state: ReviewState | undefined): void {
+    const prepared = reviewWorktreePrepared;
+    const rootId = reviewWorktreeRootId;
+    const agentDir = reviewWorktreeAgentDir;
+    if (!prepared || !rootId || !agentDir || !state) return;
+    const status =
+      state.phase === "aborted"
+        ? "paused"
+        : state.phase === "done"
+          ? "reported"
+          : "running";
+    try {
+      updateWorktreeNode({
+        agentDir,
+        rootId,
+        nodeId: prepared.node.nodeId,
+        patch: {
+          status,
+          activity: {
+            tool: state.phase,
+            step: `round ${state.round} · pass ${state.pass}`,
+            model: state.modelLabel,
+            lastAt: Date.now(),
+          },
+        },
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  function clearReviewWorktree(): void {
+    reviewWorktreePrepared = undefined;
+    reviewWorktreeRootId = undefined;
+    reviewWorktreeAgentDir = undefined;
+  }
+
+  function refreshWorktreeWidget(ctx: ExtensionContext): void {
+    if (!worktreeWidgetEnabled || !worktreeWidgetRootId) {
+      try {
+        setWorkflowWidget(ctx.ui, "workflow-worktree", []);
+      } catch (_e) {
+        void _e;
+      }
+      return;
+    }
+    let nodes: WorktreeNodeRecord[] = [];
+    try {
+      nodes = listNodes(reviewAgentDir(), worktreeWidgetRootId);
+    } catch {
+      nodes = [];
+    }
+    const view = buildWorktreeView(nodes, {
+      ...(worktreeWidgetNodeId ? { viewNodeId: worktreeWidgetNodeId } : {}),
+      now: Date.now(),
+    });
+    try {
+      setWorkflowWidget(ctx.ui, "workflow-worktree", renderWorktreeWidget(view), {
+        placement: "aboveEditor",
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  function stopWorktreeWidget(): void {
+    if (worktreeWidgetTimer) {
+      clearInterval(worktreeWidgetTimer);
+      worktreeWidgetTimer = undefined;
+    }
+    worktreeWidgetEnabled = false;
+    worktreeWidgetRootId = undefined;
+    worktreeWidgetNodeId = undefined;
+  }
+
   /**
    * Effective `workflow.handoff` config. Never throws: an unreadable or
    * corrupt settings file behaves like the default (`auto`, 15 s). Read per
@@ -4162,6 +4313,7 @@ export default function workflowExtension(
     if (reviewRuntime) return reviewRuntime;
     const cwd = reviewCwd();
     const agentDir = reviewAgentDir();
+    const worktree = readWorktreeEnabled(cwd, agentDir);
     ensureRoleConfig(cwd);
     reviewRuntime = createReviewRuntime({
       cwd,
@@ -4265,6 +4417,7 @@ export default function workflowExtension(
       promptText: () => resolveReviewPrompt(cwd, agentDir).text,
       onState: (s: ReviewState | undefined) => {
         reviewState = s;
+        syncReviewWorktree(s);
         // Phase transitions only (no throttle timer): the widget + footer
         // review segment follow the round live.
         if (currentSessionCtx) {
@@ -4273,6 +4426,9 @@ export default function workflowExtension(
       },
       onTranscriptOps: (ops) => pushReviewOps(ops),
       ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
+      ...(worktree.enabled
+        ? { worktree: { prepare: prepareReviewWorktree } }
+        : {}),
     });
     return reviewRuntime;
   }
@@ -5224,7 +5380,7 @@ export default function workflowExtension(
   }
 
   async function teardownReview(
-    opts: { keepHandoff?: boolean } = {},
+    opts: { keepHandoff?: boolean; reason?: "accepted" | "cancelled" } = {},
   ): Promise<void> {
     try {
       activeReview?.controller.abort();
@@ -5232,12 +5388,13 @@ export default function workflowExtension(
       void _e;
     }
     try {
-      await reviewRuntime?.teardown();
+      await reviewRuntime?.teardown(opts.reason);
     } catch (_e) {
       void _e;
     }
     reviewRuntime = undefined;
     reviewState = undefined;
+    clearReviewWorktree();
     reviewOwnerSession = false;
     if (opts.keepHandoff !== true) manualReviewCycle = false;
     lastReviewedPlanHash = undefined;
@@ -7924,6 +8081,98 @@ export default function workflowExtension(
     }
     return false;
   }
+
+  pi.registerCommand("worktree", {
+    description:
+      "Session worktree (read-only): /worktree [status|tree|show <nodeId>|help]",
+    getArgumentCompletions: (prefix: string) => {
+      const rootId =
+        sanitizeWorktreeId(sessionRefFor()) ?? `root-${process.pid}`;
+      let ids: string[] = [];
+      try {
+        ids = listNodes(reviewAgentDir(), rootId).map((node) => node.nodeId);
+      } catch {
+        ids = [];
+      }
+      return worktreeCompletionItems(prefix, ids);
+    },
+    handler: async (args, ctx) => {
+      const parsed = parseWorktreeInvocation(args);
+      if (!parsed.ok) {
+        ctx.ui.notify(parsed.error, "warning");
+        return;
+      }
+      if (parsed.value.verb === "help") {
+        ctx.ui.notify(formatWorktreeHelp(), "info");
+        return;
+      }
+      const resolved = readWorktreeEnabled(
+        (currentSessionCtx as any)?.cwd ?? process.cwd(),
+        reviewAgentDir(),
+      );
+      if (!resolved.enabled) {
+        ctx.ui.notify(disabledWorktreeNotice(), "info");
+        return;
+      }
+      let identity: { rootId: string; nodeId: string } | undefined;
+      try {
+        const read = readWorktreeIdentity(
+          ((currentSessionCtx as any)?.sessionManager?.getBranch?.() as unknown[]) ??
+            [],
+        );
+        if (read?.ok) {
+          identity = {
+            rootId: read.identity.rootId,
+            nodeId: read.identity.nodeId,
+          };
+        }
+      } catch (_e) {
+        void _e;
+      }
+      const rootId =
+        identity?.rootId ??
+        sanitizeWorktreeId(sessionRefFor()) ??
+        `root-${process.pid}`;
+      let nodes: WorktreeNodeRecord[];
+      try {
+        nodes = listNodes(reviewAgentDir(), rootId);
+      } catch (error) {
+        ctx.ui.notify(
+          `The session worktree could not be read: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+          "warning",
+        );
+        return;
+      }
+      if (parsed.value.verb === "show") {
+        const node = nodes.find(
+          (candidate) => candidate.nodeId === parsed.value.nodeId,
+        );
+        if (!node) {
+          ctx.ui.notify(
+            `Unknown worktree node "${parsed.value.nodeId ?? ""}". Use /worktree tree.`,
+            "warning",
+          );
+          return;
+        }
+        ctx.ui.notify(renderWorktreeNodeDetail(node).join("\n"), "info");
+        return;
+      }
+      const view = buildWorktreeView(nodes, {
+        ...(identity ? { viewNodeId: identity.nodeId } : {}),
+        now: Date.now(),
+      });
+      if (view.rows.length === 0) {
+        ctx.ui.notify(
+          "No session worktree yet. The root record is created by the first review or Build child.",
+          "info",
+        );
+        return;
+      }
+      ctx.ui.notify(renderWorktreeTree(view).join("\n"), "info");
+    },
+  });
 
   pi.registerCommand("review", {
     description: REVIEW_DESCRIPTION,
@@ -15581,6 +15830,133 @@ export default function workflowExtension(
     };
   }
 
+  let builderWorktreePrepared: WorktreePrepared | undefined;
+
+  function syncBuilderWorktree(state: {
+    phase: string;
+    lastTool?: string;
+    ref?: string;
+    modelLabel?: string;
+    todos?: Array<{ status?: string }>;
+  } | undefined): void {
+    const prepared = builderWorktreePrepared;
+    if (!prepared || !state) return;
+    const status =
+      state.phase === "paused"
+        ? "paused"
+        : state.phase === "reported"
+          ? "reported"
+          : state.phase === "starting" ||
+              state.phase === "running" ||
+              state.phase === "settling"
+            ? "running"
+            : undefined;
+    if (!status) return;
+    const todos = state.todos;
+    try {
+      updateWorktreeNode({
+        agentDir: reviewAgentDir(),
+        rootId: prepared.node.rootId,
+        nodeId: prepared.node.nodeId,
+        patch: {
+          status,
+          activity: {
+            ...(state.lastTool ? { tool: state.lastTool } : {}),
+            ...(state.ref ? { step: `row ${state.ref}` } : {}),
+            ...(state.modelLabel ? { model: state.modelLabel } : {}),
+            ...(todos && todos.length > 0
+              ? {
+                  todos: {
+                    done: todos.filter((todo) => todo.status === "completed")
+                      .length,
+                    total: todos.length,
+                  },
+                }
+              : {}),
+            lastAt: Date.now(),
+          },
+        },
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  function setBuilderWorktreeStatus(
+    status: "running" | "paused" | "reported",
+  ): void {
+    const prepared = builderWorktreePrepared;
+    if (!prepared) return;
+    try {
+      updateWorktreeNode({
+        agentDir: reviewAgentDir(),
+        rootId: prepared.node.rootId,
+        nodeId: prepared.node.nodeId,
+        patch: { status },
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  function releaseBuilderWorktree(
+    status: "accepted" | "failed" | "cancelled",
+  ): void {
+    const prepared = builderWorktreePrepared;
+    if (!prepared) return;
+    prepared.release(status);
+    builderWorktreePrepared = undefined;
+  }
+
+  function prepareBuilderWorktree(input: {
+    runId: string;
+    ref: string;
+    attemptId: string;
+    cwd: string;
+  }): WorktreePrepared | undefined {
+    const settingsCwd = currentSessionCtx?.cwd ?? input.cwd;
+    const agentDirNow = reviewAgentDir();
+    const resolved = readWorktreeEnabled(settingsCwd, agentDirNow);
+    if (!resolved.enabled) return undefined;
+    const rootId = sanitizeWorktreeId(sessionRefFor()) ?? `root-${process.pid}`;
+    const sessionManager = currentSessionCtx?.sessionManager as
+      | { getSessionFile?: () => unknown; getSessionName?: () => unknown }
+      | undefined;
+    const readSessionString = (
+      fn: (() => unknown) | undefined,
+    ): string | undefined => {
+      if (typeof fn !== "function") return undefined;
+      try {
+        const value = fn.call(sessionManager);
+        return typeof value === "string" && value.length > 0
+          ? value
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const rootSessionFile = readSessionString(sessionManager?.getSessionFile);
+    const rootTitle = readSessionString(sessionManager?.getSessionName);
+    return prepareWorktreeNode({
+      enabled: true,
+      rootId,
+      cwd: input.cwd,
+      agentDir: agentDirNow,
+      role: "builder",
+      title: `[wt] builder ${input.ref}`,
+      task: `Build row ${input.ref}`,
+      refs: {
+        runId: input.runId,
+        rowRef: input.ref,
+        attemptId: input.attemptId,
+      },
+      ...(rootSessionFile
+        ? { rootSessionFile, parentSessionFile: rootSessionFile }
+        : {}),
+      ...(rootTitle ? { rootTitle } : {}),
+    });
+  }
+
   async function dispatchOrchestratorRow(input: {
     rowRef?: string;
     instructions: string;
@@ -15884,7 +16260,7 @@ export default function workflowExtension(
     const workspace =
       workspaceId && cwd ? { id: workspaceId, root: cwd } : undefined;
     const attemptId = nextAttemptId(row.ref);
-    const sessionId = `orch-child-${attemptId}`;
+    let sessionId = `orch-child-${attemptId}`;
     const taskId = `row-${row.ref}`;
     const total = run.rows.length;
     const rowRoot =
@@ -15935,6 +16311,26 @@ export default function workflowExtension(
       orchestratorLimitsFor(owner).config,
     );
     const controller = ensureOrchestratorChildController(owner);
+    let worktreePrepared: WorktreePrepared | undefined;
+    try {
+      worktreePrepared = prepareBuilderWorktree({
+        runId: run.runId,
+        ref: row.ref,
+        attemptId,
+        cwd: rowRoot,
+      });
+    } catch (error: unknown) {
+      orchestratorPendingBaseline = undefined;
+      return {
+        ok: false,
+        code: "preflight",
+        text: `The session worktree could not be prepared: ${
+          error instanceof Error ? error.message : String(error)
+        }. Nothing was dispatched.`,
+      };
+    }
+    builderWorktreePrepared = worktreePrepared;
+    if (worktreePrepared) sessionId = worktreePrepared.node.sessionId;
     // Capture the presentation epoch BEFORE the first await: a late launch may
     // not bind the panel to a session or branch that has already moved on.
     const launchEpoch = todoChildEpoch();
@@ -15950,6 +16346,7 @@ export default function workflowExtension(
     });
     if (!prepared.ok) {
       orchestratorPendingBaseline = undefined;
+      releaseBuilderWorktree("failed");
       return {
         ok: false,
         code: "preflight",
@@ -16888,6 +17285,7 @@ export default function workflowExtension(
     now: () => Date.now(),
     childPhase: () => orchestratorChild?.state().phase,
     releaseForAcceptance: async (input) => {
+      releaseBuilderWorktree("accepted");
       const child = orchestratorChild;
       if (!child) return { ok: true, released: false };
       return child.releaseForAcceptance(input.attemptId);
@@ -18574,6 +18972,50 @@ export default function workflowExtension(
     } catch {
       /* a branch read failure must not block an ordinary session */
     }
+    // Read-only session worktree: identity + live widget. session_start only
+    // reads the store; the root record is created by the first prepare.
+    try {
+      const branch = (ctx.sessionManager.getBranch() as unknown[]) ?? [];
+      const identity = readWorktreeIdentity(branch);
+      const identityValue = identity?.ok ? identity.identity : undefined;
+      const resolved = readWorktreeEnabled(
+        (currentSessionCtx as any)?.cwd ?? process.cwd(),
+        reviewAgentDir(),
+      );
+      const legacyChild =
+        inProcessChildContext !== undefined && identityValue === undefined;
+      worktreeWidgetEnabled = resolved.enabled && !legacyChild;
+      worktreeWidgetNodeId = identityValue?.nodeId;
+      worktreeWidgetRootId =
+        identityValue?.rootId ??
+        sanitizeWorktreeId(sessionRefFor()) ??
+        `root-${process.pid}`;
+      if (worktreeWidgetEnabled) {
+        refreshWorktreeWidget(ctx);
+        if (worktreeWidgetTimer) clearInterval(worktreeWidgetTimer);
+        worktreeWidgetTimer = setInterval(() => {
+          refreshWorktreeWidget(ctx);
+          try {
+            const nodes = worktreeWidgetRootId
+              ? listNodes(reviewAgentDir(), worktreeWidgetRootId)
+              : [];
+            if (!nodes.some((node) => isLiveStatus(node.status))) {
+              if (worktreeWidgetTimer) {
+                clearInterval(worktreeWidgetTimer);
+                worktreeWidgetTimer = undefined;
+              }
+            }
+          } catch {
+            /* the ticker is best-effort */
+          }
+        }, 1_000);
+        (worktreeWidgetTimer as { unref?: () => void }).unref?.();
+      } else {
+        setWorkflowWidget(ctx.ui, "workflow-worktree", []);
+      }
+    } catch (_e) {
+      void _e;
+    }
     // Generic host contract: negotiate/announce once per session. A host that
     // never answers keeps the statuses/widgets path only. A rebind clears any
     // typed handoff from the previous binding; a restored review stays prose
@@ -19372,6 +19814,12 @@ export default function workflowExtension(
     ctx.ui.setStatus(WORKFLOW_STATUS_KEYS.review, undefined);
     ctx.ui.setStatus(WORKFLOW_STATUS_KEYS.todos, undefined);
     ctx.ui.setStatus(WORKFLOW_STATUS_KEYS.orchestrator, undefined);
+    stopWorktreeWidget();
+    try {
+      setWorkflowWidget(ctx.ui, "workflow-worktree", []);
+    } catch (_e) {
+      void _e;
+    }
     ctx.ui.setWidget("workflow-todos", undefined);
     // The Terminal review line is a live surface; a quit/reload must not wait
     // for teardown to clear it (teardown later drops currentSessionCtx).
@@ -24167,6 +24615,7 @@ export default function workflowExtension(
       timeoutMs: orchestratorLimitsFor(ctx).config.childTimeoutMs,
       continueGraceMs: orchestratorLimitsFor(ctx).config.continueGraceMs,
       create: async (input) => {
+        const worktree = builderWorktreePrepared;
         const { run, row } = runContext(input);
         if (!run || !row) return { ok: false, error: "the run row is missing" };
         const contract = row.contract ?? emptyOrchestratorChildContract();
@@ -24221,7 +24670,9 @@ export default function workflowExtension(
             ? { uiContext: orchestratorChildUi.uiContext }
             : {}),
           sessionId: input.sessionId,
+          ...(worktree ? { sessionManager: worktree.sessionManager } : {}),
           onDispose: () => {
+            worktree?.release("cancelled");
             orchestratorChildCompositions.delete(input.sessionId);
             const teardown = orchestratorChildTeardowns.take(input.sessionId);
             try {
@@ -24233,6 +24684,7 @@ export default function workflowExtension(
         });
         return built.ok && built.child
           ? (() => {
+              worktree?.finalize(built.child.sessionFile);
               orchestratorChildCompositions.set(input.sessionId, built.generation ?? "");
               return {
                 ok: true as const,
@@ -24284,6 +24736,7 @@ export default function workflowExtension(
         }
       },
       onState: (state) => {
+        syncBuilderWorktree(state);
         // A release (`idle`) or disposal ends this launch's TODO presentation
         // immediately, before the repaint below. Compare the attempt so a late
         // terminal event from an older generation cannot clear a newer launch.
@@ -24340,6 +24793,7 @@ export default function workflowExtension(
         }
       },
       onSettled: async (settled) => {
+        setBuilderWorktreeStatus("reported");
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -24445,6 +24899,7 @@ export default function workflowExtension(
         policyRefusals,
         evidence: attempt,
       }) => {
+        releaseBuilderWorktree("failed");
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -24504,6 +24959,7 @@ export default function workflowExtension(
         updateStatusIfBound();
       },
       onAborted: async ({ reason, attemptId, notify, todos, policyRefusals, evidence: attempt }) => {
+        releaseBuilderWorktree("cancelled");
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {

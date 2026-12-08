@@ -4463,9 +4463,10 @@ export type OrchestratorRunRestoreOutcome =
   | { kind: "unreadable"; reason: string; version?: number };
 
 /**
- * Distinguish "no run" from "a run this build cannot read". A pre-fix build
- * rejects a v9 record and would otherwise treat the session as run-less; the
- * session-restore paths must refuse to start over an unreadable record.
+ * Distinguish "no run" from the case where this build cannot read a run. A
+ * pre-fix build rejects a v9 record and would otherwise treat the session as
+ * run-less; the session-restore paths must refuse to start over an unreadable
+ * record.
  */
 export function restoreOrchestratorRunOutcome(
   value: unknown,

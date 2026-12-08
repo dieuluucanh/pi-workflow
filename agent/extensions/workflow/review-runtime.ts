@@ -57,6 +57,7 @@ import {
 import { appendProviderAuthHint } from "./review-providers.ts";
 import { isRecoverableProviderFailure } from "./review-recovery.ts";
 import { createReviewTools } from "./review-tools.ts";
+import type { WorktreePrepared } from "./worktree-session.ts";
 import {
   createShellGuardRecovery,
   DEFAULT_SHELL_LIMITS,
@@ -169,6 +170,10 @@ export interface ReviewRuntimeDeps {
   onTranscriptOps?: (ops: ReviewTranscriptOp[]) => void;
   /** Injected in tests. */
   loadSdk?: ReviewSdkLoader;
+  /** Optional durable session-worktree seam (opt-in). */
+  worktree?: {
+    prepare: () => WorktreePrepared;
+  };
 }
 
 /**
@@ -246,7 +251,7 @@ export interface ReviewRuntime {
    */
   sendUserMessage(text: string, images?: unknown[]): Promise<boolean>;
   /** Abort and release everything (approve / reload / shutdown). */
-  teardown(): Promise<void>;
+  teardown(reason?: "accepted" | "cancelled"): Promise<void>;
 }
 
 export interface ReviewModelSwitchResult {
@@ -576,6 +581,7 @@ export function buildPass2Prompt(input: {
 
 export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   let session: ReviewChildSession | undefined;
+  let worktreePrepared: WorktreePrepared | undefined;
   let state: ReviewState | undefined;
   let transcript: Transcript | undefined;
   let gate: ReviewRoundGate = createReviewRoundGate();
@@ -923,13 +929,20 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   }
 
   /** Release the child session and its round state (step 10). Never throws. */
-  async function disposeSession(options: { keepRoundController?: boolean } = {}): Promise<void> {
+  async function disposeSession(options: {
+    keepRoundController?: boolean;
+    reason?: "accepted" | "cancelled";
+  } = {}): Promise<void> {
     // Invalidate any in-flight startup FIRST, synchronously: the bootstrap may
     // still be awaiting the SDK or `createAgentSession`. Clearing `starting`
     // lets a later, valid lifetime boot again; the stale promise is left to
     // observe the generation change and dispose its own late session.
     lifetime += 1;
     starting = undefined;
+    // Terminal, first-wins: a handoff passes "accepted"; every other path is a
+    // cancellation. A later dispose cannot overwrite an already-terminal node.
+    worktreePrepared?.release(options.reason ?? "cancelled");
+    worktreePrepared = undefined;
     try {
       if (options.keepRoundController !== true) abortController?.abort();
       noteExpectedAbort();
@@ -1129,6 +1142,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           );
         }
 
+        worktreePrepared = deps.worktree?.prepare();
         const createOptions: CreateReviewSessionOptions = {
           cwd: deps.cwd,
           agentDir: deps.agentDir,
@@ -1136,6 +1150,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           findModel: findParentModel,
           reviewPrompt: deps.promptText(),
           customTools: built.tools,
+          ...(worktreePrepared === undefined
+            ? {}
+            : { sessionManager: worktreePrepared.sessionManager }),
           providerRetries: cfg.providerRetries,
           // Reuse the already-resolved module instead of importing twice.
           loadSdk: async () => sdk,
@@ -1157,6 +1174,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           } catch {
             /* ignore */
           }
+          worktreePrepared?.release("cancelled");
+          worktreePrepared = undefined;
           return { ok: false, created: false };
         }
 
@@ -1165,6 +1184,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
             `reviewer unavailable: ${created.error ?? "unknown error"} — the plan will be handed over unreviewed.`,
             cfg.fallbackOnError === "block" ? "error" : "warning",
           );
+          worktreePrepared?.release("failed");
+          worktreePrepared = undefined;
           return { ok: false, created: false };
         }
 
@@ -1178,6 +1199,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }
 
         session = created.session;
+        worktreePrepared?.finalize(created.session.sessionFile);
         // Step 10: remember which model this session audits with.
         sessionModelKey = modelKey;
         // Config, not round state: report the missing cap once per live
@@ -1273,6 +1295,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
             "warning",
           );
         }
+        worktreePrepared?.release("failed");
+        worktreePrepared = undefined;
         return { ok: false, created: false };
       }
     })()).then(
@@ -1961,8 +1985,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         return false;
       }
     },
-    async teardown() {
-      await disposeSession();
+    async teardown(reason) {
+      await disposeSession({ reason });
     },
   };
 }
