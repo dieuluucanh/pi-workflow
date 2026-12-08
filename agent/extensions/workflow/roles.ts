@@ -450,6 +450,36 @@ export function roleIcon(name: string): string {
   return ROLE_ICONS[name.toLowerCase()] ?? "⚙️";
 }
 
+/**
+ * Display order for role tabs/rows (NOT the config/catalog order):
+ * Director first, Planner second, then every other role in its existing
+ * relative order. Stable sort, so custom roles keep their declared order.
+ */
+const ROLE_DISPLAY_RANK: Record<string, number> = {
+  director: 0,
+  planner: 1,
+};
+
+export function roleDisplayRank(name: string): number {
+  return ROLE_DISPLAY_RANK[name.toLowerCase()] ?? 2;
+}
+
+/** Stable Director-first ordering for role-shaped rows. */
+export function orderRolesForDisplay<T extends { name: string }>(
+  roles: readonly T[],
+): T[] {
+  return [...roles].sort(
+    (a, b) => roleDisplayRank(a.name) - roleDisplayRank(b.name),
+  );
+}
+
+/** Stable Director-first ordering for role NAMES (profile tabs). */
+export function orderRoleNamesForDisplay<T extends string>(
+  names: readonly T[],
+): T[] {
+  return [...names].sort((a, b) => roleDisplayRank(a) - roleDisplayRank(b));
+}
+
 export function formatRolesForDisplay(config: RoleConfig): string {
   const lines: string[] = [];
   lines.push("Model Roles (one model per role):");
@@ -457,7 +487,7 @@ export function formatRolesForDisplay(config: RoleConfig): string {
     `  Active: ${config.activeRole ?? "auto (plan→planner, build→builder)"}`,
   );
   lines.push("");
-  for (const r of config.roles) {
+  for (const r of orderRolesForDisplay(config.roles)) {
     lines.push(
       `  ${roleIcon(r.name)} ${r.name}: ${r.model.provider}/${r.model.id} (${r.model.thinking})`,
     );

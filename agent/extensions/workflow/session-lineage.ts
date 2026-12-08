@@ -48,6 +48,25 @@ export const SESSION_ROLES: readonly SessionRole[] = [
   "builder",
 ];
 
+/**
+ * True for the documented Director roadmap deliverable: a file under
+ * `.pi/plans/` whose basename carries the `-director-` token.
+ *
+ * This is a NAMING check only. Director execution authority comes from the
+ * persisted handoff `origin`, never from a filename.
+ */
+export function isDirectorRoadmapPath(planPath: unknown): boolean {
+  if (typeof planPath !== "string" || !planPath.trim()) return false;
+  const normalized = planPath.trim().replace(/\\/g, "/");
+  const segments = normalized.split("/");
+  const base = segments[segments.length - 1] ?? "";
+  if (!/-director-/i.test(base)) return false;
+  return (
+    normalized.includes("/.pi/plans/") ||
+    normalized.startsWith(".pi/plans/")
+  );
+}
+
 export function isSessionRole(value: unknown): value is SessionRole {
   return (
     value === "planner" || value === "orchestrator" || value === "builder"

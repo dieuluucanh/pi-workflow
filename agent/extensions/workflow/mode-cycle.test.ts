@@ -22,6 +22,8 @@ import {
 interface BootOptions {
   branch?: unknown[];
   hasUI?: boolean;
+  /** False models a Desktop/non-Terminal host (the four-mode ring). */
+  terminal?: boolean;
 }
 
 async function boot(over: BootOptions = {}) {
@@ -34,7 +36,7 @@ async function boot(over: BootOptions = {}) {
     loadSdk: async () => sdk as never,
     plannotatorRequestTimeoutMs: 20,
     plannotatorRecoveryTimeoutMs: 20,
-    isTerminalHost: () => true,
+    isTerminalHost: () => over.terminal !== false,
   });
   const made = makeFakeCtx({
     cwd,
@@ -78,8 +80,30 @@ async function invokeCycle(pi: ReturnType<typeof makeFakePi>, ctx: unknown, args
   await command.handler(args, ctx);
 }
 
-test("mode cycle: Tab and Ctrl+Alt+P walk Default → Plan → Orchestrator → Build", async () => {
+test("mode cycle: Tab and Ctrl+Alt+P walk the Terminal ring (Director first)", async () => {
   const b = await boot();
+  try {
+    const seen: Array<string | null> = [];
+    for (let i = 0; i < 5; i += 1) {
+      await tap(b.pi, b.ctx);
+      seen.push(persistedMode(b.pi));
+    }
+    assert.deepEqual(seen, ["director", "plan", "orchestrator", "build", null]);
+
+    // A second lap and the alias chord produce the same order.
+    const alias: Array<string | null> = [];
+    for (let i = 0; i < 5; i += 1) {
+      await tap(b.pi, b.ctx, "ctrl+alt+p");
+      alias.push(persistedMode(b.pi));
+    }
+    assert.deepEqual(alias, ["director", "plan", "orchestrator", "build", null]);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("mode cycle: a Desktop host keeps the four-mode ring (no Director)", async () => {
+  const b = await boot({ terminal: false });
   try {
     const seen: Array<string | null> = [];
     for (let i = 0; i < 4; i += 1) {
@@ -87,14 +111,7 @@ test("mode cycle: Tab and Ctrl+Alt+P walk Default → Plan → Orchestrator → 
       seen.push(persistedMode(b.pi));
     }
     assert.deepEqual(seen, ["plan", "orchestrator", "build", null]);
-
-    // A second lap and the alias chord produce the same order.
-    const alias: Array<string | null> = [];
-    for (let i = 0; i < 4; i += 1) {
-      await tap(b.pi, b.ctx, "ctrl+alt+p");
-      alias.push(persistedMode(b.pi));
-    }
-    assert.deepEqual(alias, ["plan", "orchestrator", "build", null]);
+    assert.notEqual(persistedMode(b.pi), "director");
   } finally {
     await b.cleanup();
   }
@@ -108,10 +125,10 @@ test("mode cycle: a double press advances twice, never losing a step", async () 
     const first = shortcut.handler(b.ctx);
     const second = shortcut.handler(b.ctx);
     await Promise.all([first, second]);
-    assert.equal(persistedMode(b.pi), "orchestrator");
+    assert.equal(persistedMode(b.pi), "plan", "Default → Director → Plan");
 
     await tap(b.pi, b.ctx);
-    assert.equal(persistedMode(b.pi), "build");
+    assert.equal(persistedMode(b.pi), "orchestrator");
   } finally {
     await b.cleanup();
   }
@@ -131,11 +148,19 @@ test("mode cycle: the composer command walks the same ring as Tab", async () => 
     seen.push(persistedMode(b.pi));
     await tap(b.pi, b.ctx);
     seen.push(persistedMode(b.pi));
-    assert.deepEqual(seen, ["plan", "orchestrator", "build", null]);
+    await invokeCycle(b.pi, b.ctx);
+    seen.push(persistedMode(b.pi));
+    assert.deepEqual(seen, [
+      "director",
+      "plan",
+      "orchestrator",
+      "build",
+      null,
+    ]);
 
     // A command that targeted a fixed mode (e.g. /build) would not return here.
     await invokeCycle(b.pi, b.ctx, "ignored-argument");
-    assert.equal(persistedMode(b.pi), "plan");
+    assert.equal(persistedMode(b.pi), "director");
   } finally {
     await b.cleanup();
   }
@@ -147,7 +172,7 @@ test("mode cycle: a double command activation advances twice, never losing a ste
     const first = invokeCycle(b.pi, b.ctx);
     const second = invokeCycle(b.pi, b.ctx);
     await Promise.all([first, second]);
-    assert.equal(persistedMode(b.pi), "orchestrator");
+    assert.equal(persistedMode(b.pi), "plan", "Default → Director → Plan");
   } finally {
     await b.cleanup();
   }
@@ -212,7 +237,7 @@ test("mode cycle: entry never sends a prompt, starts a run or launches a child",
     const refused = await b.pi.tools.orchestrator_status.execute("t-mode", {});
     assert.match(
       JSON.stringify(refused),
-      /Orchestrator mode only|no approved roadmap|managed worker/i,
+      /Orchestrator mode only|no approved roadmap|no run is bound|managed worker/i,
       "a tool call without a bound run has no orchestration authority",
     );
     assert.deepEqual(b.pi.sent, [], "a refused tool call creates no turn");

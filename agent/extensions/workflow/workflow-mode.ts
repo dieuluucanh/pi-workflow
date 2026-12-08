@@ -131,6 +131,18 @@ export function orchestratorModeTools(active: readonly string[]): string[] {
 }
 
 /**
+ * Active tools for Director EXECUTION: the full instrument set plus any tool
+ * the host activated that the workflow does not manage (never silently drop a
+ * third-party capability).
+ */
+export function directorModeTools(active: readonly string[]): string[] {
+  return unique([
+    ...DIRECTOR_MODE_TOOLS,
+    ...active.filter((name) => !MANAGED_TOOLS.has(name)),
+  ]);
+}
+
+/**
  * Active tools for Build/Default. The workflow-managed names are placed first
  * and in a stable order so a persisted/debugged tool list is reproducible.
  */
@@ -163,6 +175,26 @@ export const MODE_CYCLE_ORDER: readonly WorkflowMode[] = [
   "build",
 ];
 
+/**
+ * Terminal ring: Default → Director → Plan → Orchestrator → Build → Default.
+ *
+ * Director leads because a Terminal user drafts a roadmap first; Desktop keeps
+ * `MODE_CYCLE_ORDER`/`MODE_PRESENTATION` unchanged. The host decision lives in
+ * `index.ts` (`sessionModeCycleOrder`), the only allowlisted env reader.
+ */
+export const TERMINAL_MODE_CYCLE_ORDER: readonly WorkflowMode[] = [
+  null,
+  "director",
+  "plan",
+  "orchestrator",
+  "build",
+];
+
+/** Pure ring selector: Terminal hosts get Director, every other host keeps it. */
+export function modeCycleOrderFor(isTerminalHost: boolean): readonly WorkflowMode[] {
+  return isTerminalHost ? TERMINAL_MODE_CYCLE_ORDER : MODE_CYCLE_ORDER;
+}
+
 
 /** Tab / Ctrl+Alt+P order: Default → Plan → Orchestrator → Build → Default. */
 export function cycleMode(
@@ -182,6 +214,36 @@ export function cycleMode(
 }
 
 export type ModeRole = "planner" | "builder" | "orchestrator" | "director" | null;
+
+/**
+ * The policy-facing projection of the visible mode.
+ *
+ * Director has two phases:
+ *
+ *   - AUTHORING (no validated bound `DirectorRun`): the Director is drafting and
+ *     reviewing a roadmap. It must carry Plan's tool/shell/write authority, so
+ *     every policy consumer receives `"plan"`.
+ *   - EXECUTION (any validated bound run, including `complete`/`interrupted`):
+ *     the mode keeps its real identity and the Director's full envelope.
+ *
+ * The ACTUAL mode stays authoritative for persistence, the badge, the model
+ * binding (`roleForMode`) and commands. Only authority decisions project.
+ */
+export function policyModeForMode(
+  mode: WorkflowMode,
+  hasBoundDirectorRun: boolean,
+): WorkflowMode {
+  if (mode === "director" && !hasBoundDirectorRun) return "plan";
+  return mode;
+}
+
+/** True when the visible Director mode has no validated bound run yet. */
+export function isDirectorAuthoring(
+  mode: WorkflowMode,
+  hasBoundDirectorRun: boolean,
+): boolean {
+  return mode === "director" && !hasBoundDirectorRun;
+}
 
 /** The semantic role a mode activates (the model binding lives in roles.ts). */
 export function roleForMode(mode: WorkflowMode): ModeRole {
@@ -352,8 +414,17 @@ export interface DecodedWorkflowEntry {
   toolsBeforePlanMode?: string[];
   planFile?: string;
   orchestratorView?: OrchestratorView;
+  /**
+   * Present when the entry carried a boolean — `false` included. Absent keeps
+   * the value restored from an earlier entry (a legacy entry cannot clear it).
+   */
   directorIntent?: boolean;
   directorRun?: unknown;
+  /**
+   * The entry carried an explicit `null` for `directorRun`: a durable CLEAR
+   * marker that must reset a run restored from an earlier entry.
+   */
+  directorRunCleared?: true;
 }
 
 /**
@@ -415,8 +486,18 @@ export function decodeWorkflowEntry(
     record.orchestratorView === "auto"
       ? record.orchestratorView
       : undefined;
+  // Tri-state: a PRESENT boolean is authoritative (`false` clears an earlier
+  // intent); absent leaves an earlier entry's value alone.
   const directorIntent =
-    record.directorIntent === true ? true : undefined;
+    typeof record.directorIntent === "boolean"
+      ? record.directorIntent
+      : undefined;
+  // `persistState` always writes `directorRun: run ?? null`, so an explicit
+  // `null` is the durable clear marker for "no bound run".
+  const directorRunCleared =
+    "directorRun" in record && record.directorRun === null
+      ? (true as const)
+      : undefined;
   const directorRun =
     record.directorRun !== null &&
     typeof record.directorRun === "object" &&
@@ -432,6 +513,7 @@ export function decodeWorkflowEntry(
     ...(orchestratorView === undefined ? {} : { orchestratorView }),
     ...(directorIntent === undefined ? {} : { directorIntent }),
     ...(directorRun === undefined ? {} : { directorRun }),
+    ...(directorRunCleared === undefined ? {} : { directorRunCleared }),
   };
 }
 

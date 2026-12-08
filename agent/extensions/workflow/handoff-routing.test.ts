@@ -518,3 +518,75 @@ test("Director: the third destination routes to director-start", () => {
   assert.equal(consumed.decision.state, "consumed");
   assert.equal(consumed.decision.receipts.at(-1)?.route, "director-start");
 });
+
+// ── Director origin provenance (plan step 3) ─────────────────────────
+
+test("codec: a Director-origin decision round-trips its provenance", () => {
+  const decision = created({ origin: "director" } as never);
+  assert.equal(decision.origin, "director");
+  const parsed = parseHandoffDecision(JSON.parse(JSON.stringify(decision)));
+  assert.equal(parsed?.origin, "director", "origin survives a reload");
+
+  const plain = created();
+  assert.equal(plain.origin, undefined, "ordinary plans carry no origin");
+  assert.equal(parseHandoffDecision(JSON.parse(JSON.stringify(plain)))?.origin, undefined);
+});
+
+test("codec: an unrecognized origin rejects the record, never downgrades it", () => {
+  const decision = created();
+  assert.equal(
+    parseHandoffDecision({ ...decision, origin: "somewhere-else" }),
+    undefined,
+  );
+  assert.equal(parseHandoffDecision({ ...decision, origin: true }), undefined);
+});
+
+test("codec: a Director approval records the internal selection as 'approval'", () => {
+  const decision = created({ origin: "director" } as never);
+  const approval = approveHandoffPlan(decision, { now: 1_100, via: "native" });
+  assert.equal(approval.ok, true);
+  if (!approval.ok) return;
+  const selected = selectHandoffDestination(
+    approval.decision,
+    "director",
+    1_200,
+    "approval",
+  );
+  assert.equal(selected.ok, true);
+  if (!selected.ok) return;
+  assert.equal(selected.decision.destination, "director");
+  assert.equal(selected.decision.selection?.via, "approval");
+
+  const parsed = parseHandoffDecision(JSON.parse(JSON.stringify(selected.decision)));
+  assert.deepEqual(parsed, selected.decision, "the selection receipt round-trips");
+  const route = handoffRouteFor(parsed!);
+  assert.equal(route?.kind, "director-start");
+
+  const began = beginHandoffRoute(parsed!, {
+    now: 1_300,
+    destination: "director",
+    planHash: parsed!.planHash,
+  });
+  assert.equal(began.ok, true);
+  if (!began.ok) return;
+  assert.equal(began.route.kind, "director-start");
+  const consumed = consumeHandoffRoute(began.decision, {
+    now: 1_400,
+    route: "director-start",
+  });
+  assert.equal(consumed.ok, true);
+  if (!consumed.ok) return;
+  assert.equal(consumed.decision.receipts.at(-1)?.route, "director-start");
+});
+
+test("codec: a destination-less approval is still rejected (no synthesized consent)", () => {
+  const decision = created({ origin: "director" } as never);
+  const approval = approveHandoffPlan(decision, { now: 1_100, via: "native" });
+  assert.equal(approval.ok, true);
+  if (!approval.ok) return;
+  assert.equal(
+    parseHandoffDecision({ ...approval.decision, destination: undefined }),
+    undefined,
+    "an approved record without a destination is corrupt, origin or not",
+  );
+});

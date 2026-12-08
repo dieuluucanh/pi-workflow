@@ -1,3 +1,25 @@
+## Unreleased — Director in the Terminal cycle (2026-12-08)
+
+- **Terminal** mode cycle is now `Default → Director → Plan → Orchestrator →
+  Build → Default` for Tab, `Ctrl+Alt+P` and `/workflow-cycle`. Desktop and
+  other non-Terminal hosts keep the four-mode ring and the published mode
+  choices are unchanged.
+- Director has two phases in one visible mode: **authoring** (no validated
+  run) borrows Plan's tools, shell and `.pi/plans/`-only write authority;
+  **execution** (any validated run, including `complete`/`interrupted`) keeps
+  the full Director instrument set. Authoring another roadmap after a bound
+  run needs a fresh session.
+- One roadmap approval starts the Director run automatically in the same root
+  session; the Orchestrator/Direct Build execution chooser is never opened for
+  a Director roadmap. The approved origin, `.pi/plans/` path, `-director-`
+  basename and whole-file hash are re-validated; a misnamed, edited or
+  unproven approval is retired without executing.
+- Leaving Director is refused while its run is `running`/`paused` or a child
+  holds exclusive custody (shared mode-transition gate).
+- `/role` and `/profile` now list **Director before Planner**; older role and
+  profile files without a Director entry still gain the built-in role and its
+  inherited profile slot without being rewritten.
+
 ## Unreleased — Director mode (2026-12-08)
 
 - New root `director` mode and `/director`: author a roadmap in Plan mode, then

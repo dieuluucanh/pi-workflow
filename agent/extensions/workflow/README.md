@@ -34,7 +34,7 @@ is a prompt convention, not a mechanical cage.
 
 ## Features
 
-- **Plan / Build duality** — `Plan` tool gating (`edit`/`write` blocked in plan), `Build` restores full tools; **Tab** completes the highlighted suggestion while a list is open and otherwise cycles Default → Plan → Orchestrator → Build (`Ctrl+Alt+P` always cycles; a managed worker omits Orchestrator), `--workflow-plan` flag. Hosts that render generic contributions (Pi Desktop) get one current-mode control bound to the same cycle through `/workflow-cycle`.
+- **Plan / Build duality** — `Plan` tool gating (`edit`/`write` blocked in plan), `Build` restores full tools; **Tab** completes the highlighted suggestion while a list is open and otherwise cycles modes (`Ctrl+Alt+P` always cycles): **Terminal** hosts cycle Default → Director → Plan → Orchestrator → Build, while Desktop/non-Terminal hosts keep Default → Plan → Orchestrator → Build. A managed worker omits Orchestrator, `--workflow-plan` flag. Hosts that render generic contributions (Pi Desktop) get one current-mode control bound to the same cycle through `/workflow-cycle`.
 - **Review Mode** — an independent reviewer agent that runs **after** Plan Mode finishes (sequential — never in parallel), in its own in-process session. It audits the plan, appends its findings and required revisions as a `## Reviewer Revisions` section, streams its work into the main transcript, and hands the result to the configured presenter (`/handoff`: Plannotator, or the workflow's native questionnaire). If Plannotator is unavailable or answers with an error, the handoff falls back to the native questionnaire (the plan is printed into the transcript, the choices are pinned at the bottom). Off by default; see [Review Mode](#review-mode) below.
 - **Questionnaire** — 1–4 questions with headers/options, dedup freeform aliases, and an inline `↳ Your answer:` editor. Rendered as a bounded bottom-sheet overlay: a short question and the choices stay pinned, while a long question or the optional `context` body (e.g. a proposed commit message) scrolls with the wheel, `PgUp`/`PgDn` or `Ctrl+U`/`Ctrl+D`. The freeform editor takes the pane while typing.
 - **Explore (subagents)** — parallel `pi --mode json` subagents (`max 8`, concurrency 4), `session_shutdown` kill, `activeSubagents`
@@ -97,7 +97,7 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/permissions [explain] <command>` | Explain a shell command's verdict without running it: each segment's class, the Plan/Review/Explorer answer and whether the write policy would treat it as a write |
 | `/shell-guard [status]` | Show the effective shell deadlines, their settings source, and this request's failure budget. `/shell-guard limits <default-seconds> <max-seconds> [global\|project]` sets them; `/shell-guard reset` clears a tripped request while idle |
 | `/default` | Switch to Default mode (no workflow gating, full access) |
-| `/workflow-cycle` | Cycle the workflow mode (Default → Plan → Orchestrator → Build); the host-bound equivalent of `Tab`/`Ctrl+Alt+P` |
+| `/workflow-cycle` | Cycle the workflow mode (Terminal: Default → Director → Plan → Orchestrator → Build; Desktop: Default → Plan → Orchestrator → Build); the host-bound equivalent of `Tab`/`Ctrl+Alt+P` |
 | `/orchestrator` | Enter Orchestrator mode (bare). Entering the mode launches nothing |
 | `/orchestrator start [path]` | Record the approved plan and send the start kickoff; the model then calls `orchestrator_start` with the rows. Replaces a completed or cancelled (or fully settled) run when no child is live; an active run must be stopped or retried first. Bare start uses the current/last plan and otherwise refuses with `/orchestrator start <path>` |
 | `/orchestrator status` | Report the bound run, row progress, the live child and the next row |
@@ -140,9 +140,16 @@ change.
 ## Director (experimental)
 
 Director is a **root-session** mode for a human-approved roadmap. `/director`
-authors the roadmap in Plan mode; after approval the run dispatches a Planner
-(depth 1, Plan mode) and an Orchestrator (depth 1, Orchestrator mode) per
-milestone, reusing the existing Plan↔Review and Orchestrator↔Build loops. The
+enters the visible Director mode in its **authoring phase**: the badge says
+`🎬 director`, the Director role model applies, and the tool/shell/write
+authority is Plan's (only `.pi/plans/` writes, verification-only shell,
+read-only TODOs). The Plan↔Review loop is reused verbatim and the session stays
+in Director mode. **One roadmap approval starts the run in the same session —
+there is no Orchestrator/Direct Build execution chooser.** After approval the
+run dispatches a Planner (depth 1, Plan mode) and an Orchestrator (depth 1,
+Orchestrator mode) per milestone. A bound run keeps its execution tools in
+every phase; leaving Director is refused while the run is `running`/`paused` or
+a child owns custody. `/role` and `/profile` show Director before Planner. The
 Director is not a child session: the human's session is the root, and worktree
 depth is capped at 2. It keeps the full Build-equivalent surface and
 `/commit`, plus ten `director_*` tools; accepted-row auto-commit stays
@@ -993,7 +1000,7 @@ Because the two agents run sequentially — Plan Mode finishes before the review
 
 Mode changes are reported by Pi's **footer status** (`⏸ plan` / `▶ build`, plus todo progress) and, on a generic-contribution host, by one published `mode` contribution: switching with **Tab** or `Ctrl+Alt+P` is silent and adds nothing to the transcript, while `/plan`, `/build` and `/default` print a single confirmation line.
 
-**Tab precedence.** While the input's suggestion list is open (commands, `@files`, `#documents`), **Tab** applies the highlighted item and leaves the mode alone. With no list open, the workflow's `tab` shortcut cycles Default → Plan → Orchestrator → Build (a managed worker omits Orchestrator). `Ctrl+Alt+P` and the registered `/workflow-cycle` command run the same guarded cycle; Pi Desktop's composer mode button invokes that command, so a click and Tab cannot drift. Mode switches are refused during a live review and while an overlay owns input. This matches Pi Desktop; it requires `tui.input.tab` to stay bound (the default is `tab`), because a disabled binding leaves nothing for the editor to accept. The one exception is a live review: mode switching is refused with a notice (see [Controlling a running review](#controlling-a-running-review)). Only the review phase adds bands, and the reviewer's stream is rendered in the review color:
+**Tab precedence.** While the input's suggestion list is open (commands, `@files`, `#documents`), **Tab** applies the highlighted item and leaves the mode alone. With no list open, the workflow's `tab` shortcut cycles modes (a managed worker omits Orchestrator): Terminal hosts cycle Default → Director → Plan → Orchestrator → Build and Desktop/non-Terminal hosts keep Default → Plan → Orchestrator → Build. `Ctrl+Alt+P` and the registered `/workflow-cycle` command run the same guarded cycle; Pi Desktop's composer mode button invokes that command, so a click and Tab cannot drift. Mode switches are refused during a live review and while an overlay owns input. This matches Pi Desktop; it requires `tui.input.tab` to stay bound (the default is `tab`), because a disabled binding leaves nothing for the editor to accept. The one exception is a live review: mode switching is refused with a notice (see [Controlling a running review](#controlling-a-running-review)). Only the review phase adds bands, and the reviewer's stream is rendered in the review color:
 
 | Entry | Color | Meaning |
 | --- | --- | --- |

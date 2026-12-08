@@ -10,15 +10,60 @@ Director root. Maximum worktree depth is 2
 
 ## Entry and authoring
 
-- `/director` sets `directorIntent` and enters Plan mode. Write the roadmap to
+- `/director` enters the **visible Director mode in its authoring phase**: the
+  footer/badge says `🎬 director`, the Director role model applies, and the
+  tool, shell and write authority is Plan's (only `.pi/plans/` writes,
+  verification-only shell, read-only TODOs). Write the roadmap to
   `.pi/plans/<stamp>-director-<slug>.md`; the `-director-` filename is the
   routing convention.
-- The ordinary plan handoff/review loop is unchanged. Approving the plan routes
-  to `director-start` (instead of Orchestrator/direct Build) and the whole-file
-  plan hash is re-checked. A non-`-director-` plan falls back to the ordinary
-  execution chooser and the intent is cleared.
-- After approval the run is created `ready`; `director_start` validates the
-  roadmap file hash and binds one milestone per roadmap phase.
+- The ordinary Plan↔Review loop is reused verbatim: the reviewer audits the
+  roadmap, may require revisions (`plan_revision_done`), and the session stays
+  in Director mode throughout. Review still owns its own turn.
+- **One approval starts the Director run — there is no execution chooser.**
+  Approving the roadmap (native question, browser, or `/handoff approve`)
+  records the Director origin, validates the `.pi/plans/` path and
+  `-director-` basename, re-checks the whole-file hash, and starts the run in
+  the SAME root session: the run is created `ready`, the execution tools are
+  applied, and exactly one `director_start` follow-up is sent. The generic
+  Orchestrator/Direct Build questionnaire is never opened for a Director
+  roadmap.
+- A misnamed or invalid roadmap, an edited-after-approval file, or an
+  unproven legacy approval starts nothing: the decision is retired and you
+  re-present the roadmap with `/review <path>` for a fresh approval.
+- After approval `director_start` validates the roadmap file hash and binds
+  one milestone per roadmap phase.
+
+## Mode cycle and model pickers
+
+- **Terminal** hosts cycle `Default → Director → Plan → Orchestrator → Build →
+  Default` on Tab, `Ctrl+Alt+P` and `/workflow-cycle`. Director is first
+  because a Terminal user drafts a roadmap before anything else.
+- **Desktop** (and any non-Terminal host) keeps the four-mode ring
+  `Default → Plan → Orchestrator → Build`; the published mode choices are
+  unchanged.
+- `/role` and `/profile` show **Director before Planner**, then the remaining
+  roles in their existing order. Older `roles.json`/`profiles.json` files
+  without a Director entry still get the built-in role and inherited profile
+  slot; the files are not rewritten just to show the tab.
+- A bound Director run keeps its execution tools in **every** phase
+  (`ready`, `running`, `paused`, `complete`, `incomplete`, `interrupted`).
+  Authoring another roadmap after a bound run needs a fresh session; there is
+  no reset or implicit replacement. Leaving Director is refused while the run
+  is `running`/`paused` or a child has exclusive custody; a settled run does
+  not block Tab.
+
+## Terminal verification (preview)
+
+`pi-preview "$HOME/Projects/pi-worktrees/session-worktree" "$HOME/Projects/pi-mobile"`
+loads this checkout's extension sources into an isolated agent directory. With
+no suggestion list or overlay open, tap Tab through the five footer states and
+back to Default (Tab must still accept an open completion). Open `/role` and a
+`/profile` editor and confirm Director precedes Planner (cancel without
+saving). In a disposable workspace, run `/director`, author a `-director-`
+roadmap, watch Review return to Director, and approve it once: there must be no
+Orchestrator/Direct Build chooser, no new root session, and the same session
+continues to the Director kickoff. Do not reseed the preview, copy auth, or
+modify stable profiles just to see Director.
 
 ## Gates
 

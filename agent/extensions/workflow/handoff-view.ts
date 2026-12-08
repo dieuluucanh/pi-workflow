@@ -85,7 +85,10 @@ export interface HandoffPlanEntryData {
 /**
  * What the user decided about the PLAN in the native question.
  *
- * There is deliberately no `execute` variant: approval is not execution.
+ * There is deliberately no `execute` variant: approval is not a destination
+ * choice. A Director roadmap is the one exception — its decision carries a
+ * proven `origin` and approval starts the Director run in the same session;
+ * the QUESTION still only answers approve/refine/dismiss.
  */
 export type HandoffChoice =
   | { choice: "approve" }
@@ -109,6 +112,12 @@ export interface HandoffQuestionInput {
    * when present, so converged and non-negotiated handoffs are unchanged.
    */
   revisionNote?: string;
+  /**
+   * The Director approval question only: approval starts the Director run in
+   * this session. The result is still approve/refine/dismiss — no destination
+   * row is added.
+   */
+  directorRoadmap?: boolean;
 }
 
 function normalize(value: string): string {
@@ -189,12 +198,18 @@ export function buildHandoffQuestion(
   if (typeof input.revisionNote === "string" && input.revisionNote.trim()) {
     lines.push(input.revisionNote.trim());
   }
-  lines.push("Approving the plan is not execution: you choose where it runs next.");
+  const directorRoadmap = input.directorRoadmap === true;
+  lines.push(
+    directorRoadmap
+      ? "Approving starts the Director run in THIS session — there is no execution chooser. The Director then dispatches Planner/Orchestrator children per milestone."
+      : "Approving the plan is not execution: you choose where it runs next.",
+  );
   const options: QuestionnaireOption[] = [
     {
       label: HANDOFF_APPROVE_LABEL,
-      description:
-        "Approve this plan, then choose Orchestrator (in-process child per step) or direct Build",
+      description: directorRoadmap
+        ? "Approve this roadmap and start the Director run (same session)"
+        : "Approve this plan, then choose Orchestrator (in-process child per step) or direct Build",
     },
     {
       label: HANDOFF_FEEDBACK_LABEL,

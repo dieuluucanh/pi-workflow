@@ -70,7 +70,13 @@ export type HandoffPresenter = "browser" | "native";
 export type HandoffApprovalVia = "native" | "browser" | "recovery" | "command";
 
 /** Why the execution destination was selected. */
-export type HandoffSelectionVia = "native" | "command";
+export type HandoffSelectionVia = "native" | "command" | "approval";
+
+/**
+ * Proven authoring origin. Only a decision created while the Director was
+ * authoring a roadmap carries it; a filename or a stale intent is not enough.
+ */
+export type HandoffOrigin = "director";
 
 export interface HandoffApprovalReceipt {
   at: number;
@@ -138,6 +144,11 @@ export interface HandoffDecision {
   selection?: HandoffSelectionReceipt;
   /** Present on a restored legacy decision (pre-destination). */
   legacy?: true;
+  /**
+   * Proven authoring origin, recorded when the decision was created. Absent
+   * means no Director authority; a malformed present value rejects the record.
+   */
+  origin?: HandoffOrigin;
   /** Bounded evidence of applied/failed routes. */
   receipts: HandoffRouteReceipt[];
 }
@@ -246,6 +257,8 @@ export interface CreateHandoffDecisionInput {
   /** A restored decision keeps its id through reload/recovery. */
   decisionId?: string;
   legacy?: true;
+  /** Proven Director authoring origin (never inferred from a filename). */
+  origin?: HandoffOrigin;
 }
 
 /**
@@ -289,6 +302,7 @@ export function createHandoffDecision(
       createdAt: input.now,
       updatedAt: input.now,
       receipts: [],
+      ...(input.origin === "director" ? { origin: "director" as const } : {}),
       ...(legacy ? { legacy: true as const } : {}),
     },
   };
@@ -647,6 +661,8 @@ interface DecisionIdentity {
   reviewCycleId: number;
   source: "auto" | "manual";
   presenter: HandoffPresenter;
+  /** Present only for a proven Director-authoring decision. */
+  origin?: HandoffOrigin;
 }
 
 /** Validate the identity/correlation fields shared by all versions. */
@@ -661,6 +677,9 @@ function parseIdentity(raw: Record<string, unknown>): DecisionIdentity | undefin
   }
   if (raw.source !== "auto" && raw.source !== "manual") return undefined;
   if (raw.presenter !== "browser" && raw.presenter !== "native") return undefined;
+  // An unrecognized PRESENT origin rejects the record instead of silently
+  // downgrading it to an ordinary handoff.
+  if (raw.origin !== undefined && raw.origin !== "director") return undefined;
   return {
     decisionId,
     planPath,
@@ -669,6 +688,7 @@ function parseIdentity(raw: Record<string, unknown>): DecisionIdentity | undefin
     reviewCycleId: raw.reviewCycleId as number,
     source: raw.source,
     presenter: raw.presenter,
+    ...(raw.origin === "director" ? { origin: "director" as const } : {}),
   };
 }
 
@@ -725,10 +745,16 @@ function parseApproval(raw: unknown): HandoffApprovalReceipt | undefined {
 function parseSelection(raw: unknown): HandoffSelectionReceipt | undefined {
   if (!isRecord(raw) || typeof raw.at !== "number") return undefined;
   if (!isHandoffDestination(raw.destination)) return undefined;
+  const via: HandoffSelectionVia =
+    raw.via === "command"
+      ? "command"
+      : raw.via === "approval"
+        ? "approval"
+        : "native";
   return {
     at: raw.at,
     destination: raw.destination,
-    via: raw.via === "command" ? "command" : "native",
+    via,
   };
 }
 

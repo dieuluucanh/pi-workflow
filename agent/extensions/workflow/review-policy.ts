@@ -23,6 +23,7 @@
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
 import { ORCHESTRATOR_CHILD_OWNED_PHASES } from "./orchestrator-child-controller.ts";
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
+import type { DirectorRunPhase } from "./director-run.ts";
 import type { WorkflowMode } from "./workflow-mode.ts";
 
 /** What is asking for a Reviewer round. */
@@ -50,6 +51,14 @@ export const EXECUTING_RUN_PHASES: readonly OrchestratorRunPhase[] = ["running"]
 export interface ExecutionOwnershipInput {
   childPhase?: OrchestratorChildPhase;
   runPhase?: OrchestratorRunPhase;
+  /** The live Director run phase (any bound run, once approved). */
+  directorRunPhase?: DirectorRunPhase;
+  /**
+   * The Director child projected through `directorChildExclusivePhase`, so a
+   * planner/orchestrator child the Director own
+   * blocks transitions exactly like an Orchestrator Build child.
+   */
+  directorChildPhase?: OrchestratorChildPhase;
 }
 
 /**
@@ -159,7 +168,9 @@ export function admitReviewer(
 
 export type ModeTransitionRefusalCode =
   | "orchestrator-child"
-  | "executing-run";
+  | "executing-run"
+  | "director-run"
+  | "director-child";
 
 export type ModeTransitionAdmission =
   | { ok: true }
@@ -199,6 +210,36 @@ export function admitModeTransition(
       reason:
         "An Orchestrator run owns this session — /orchestrator abort or /orchestrator stop first.",
     };
+  }
+  // Leaving a Director is refused while its run is running/paused or a child
+  // owns the turn: both are real writers this session cannot strand. A bound
+  // run in a settled phase (ready/complete/incomplete/interrupted) does not
+  // block, so Tab can still leave execution when nothing is live.
+  const leavingDirector =
+    input.currentMode === "director" && input.target !== "director";
+  if (leavingDirector) {
+    if (
+      input.directorRunPhase === "running" ||
+      input.directorRunPhase === "paused"
+    ) {
+      return {
+        ok: false,
+        code: "director-run",
+        reason:
+          "A Director run owns this session — /director abort or /director skip first.",
+      };
+    }
+    if (
+      input.directorChildPhase !== undefined &&
+      EXECUTING_CHILD_PHASES.includes(input.directorChildPhase)
+    ) {
+      return {
+        ok: false,
+        code: "director-child",
+        reason:
+          "A Director child owns the session — finish, pause or abort it before switching modes.",
+      };
+    }
   }
   return { ok: true };
 }

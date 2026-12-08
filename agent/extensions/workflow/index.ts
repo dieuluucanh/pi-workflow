@@ -253,7 +253,8 @@ import {
   parseModelRef,
   isValidThinkingLevel,
   roleIcon,
-  BUILT_IN_ROLES,
+  orderRolesForDisplay,
+  orderRoleNamesForDisplay,
   REVIEW_ROLE_NAME,
   type RoleConfig,
   type Role,
@@ -423,6 +424,7 @@ import {
   DIRECTOR_ROADMAP_NOTE,
   childCapabilities,
   childRoleToolRefusal,
+  isDirectorRoadmapPath,
   type WorkflowChildContext,
 } from "./session-lineage.ts";
 import {
@@ -502,13 +504,15 @@ import {
 import { orchestratorChildTeardowns } from "./orchestrator-child-teardown.ts";
 import {
   buildModeTools,
-  DIRECTOR_MODE_TOOLS,
+  directorModeTools,
   orchestratorModeTools,
   cycleMode,
   decodeWorkflowEntry,
-  MODE_CYCLE_ORDER,
+  modeCycleOrderFor,
   encodeWorkflowMode,
   planModeTools,
+  policyModeForMode,
+  isDirectorAuthoring,
   roleForMode,
   todoExecutionLive,
   type WorkflowMode,
@@ -1374,7 +1378,9 @@ export default function workflowExtension(
     return sessionLineage?.role === "orchestrator";
   }
   function mayReviewNow(): boolean {
-    return sessionLineage ? sessionLineage.mayReview : workflowMode === "plan";
+    return sessionLineage
+      ? sessionLineage.mayReview
+      : policyModeNow() === "plan";
   }
   function mayOrchestrateNow(): boolean {
     return sessionLineage
@@ -1874,7 +1880,7 @@ export default function workflowExtension(
         profile.description ? ` — ${profile.description}` : ""
       }`,
     ];
-    for (const roleName of PROFILE_ROLES) {
+    for (const roleName of orderRoleNamesForDisplay(PROFILE_ROLES)) {
       const m = profile.roles[roleName];
       if (m)
         lines.push(
@@ -1893,7 +1899,7 @@ export default function workflowExtension(
     const profile = getProfile(profilesConfig, name);
     if (!profile) return `Profile "${name}" activated.`;
     const lines = [`Profile ⚡ ${profile.name} activated:`];
-    for (const roleName of PROFILE_ROLES) {
+    for (const roleName of orderRoleNamesForDisplay(PROFILE_ROLES)) {
       const m = profile.roles[roleName];
       if (m)
         lines.push(
@@ -2319,6 +2325,9 @@ export default function workflowExtension(
     if (workflowMode === "plan") return "🧠 planner";
     if (workflowMode === "build") return "🔨 builder";
     if (workflowMode === "orchestrator") return "🧭 orchestrator";
+    // Director keeps its own identity in BOTH phases: an authoring Director
+    // borrows Plan's PERMISSIONS, not its badge or its model.
+    if (workflowMode === "director") return "🎬 director";
     return "";
   }
 
@@ -2330,6 +2339,31 @@ export default function workflowExtension(
     _executionMode = workflowMode === "build";
     void _planModeEnabled;
     void _executionMode;
+  }
+
+  /**
+   * True when this session owns a validated Director run in ANY phase. Only a
+   * successfully created (admitted, hash-checked) or restored record counts.
+   * Authoring another roadmap therefore needs a fresh session, by design.
+   */
+  function directorRunBound(): boolean {
+    return directorRun !== undefined;
+  }
+
+  /**
+   * The policy-facing mode for this session: an authoring Director projects to
+   * `"plan"` (Plan tools, shell and write authority); every other mode keeps
+   * its real identity. This is the single input for authority decisions —
+   * persistence, the badge, the model binding and command identity keep the
+   * actual `workflowMode`.
+   */
+  function policyModeNow(): WorkflowMode {
+    return policyModeForMode(workflowMode, directorRunBound());
+  }
+
+  /** True while the visible Director mode is drafting/reviewing a roadmap. */
+  function directorAuthoringNow(): boolean {
+    return isDirectorAuthoring(workflowMode, directorRunBound());
   }
 
 
@@ -4190,12 +4224,21 @@ export default function workflowExtension(
   function reviewOwnershipFacts(): {
     childPhase?: Parameters<typeof admitReviewer>[0]["childPhase"];
     runPhase?: Parameters<typeof admitReviewer>[0]["runPhase"];
+    directorRunPhase?: Parameters<typeof admitModeTransition>[0]["directorRunPhase"];
+    directorChildPhase?: Parameters<typeof admitModeTransition>[0]["directorChildPhase"];
   } {
     const childPhase = orchestratorChild?.state().phase;
     const runPhase = orchestratorRun?.phase;
+    const directorRunPhase = directorRun?.phase;
+    const directorChildPhase =
+      directorChild === undefined
+        ? undefined
+        : directorChildExclusivePhase(directorChild.state().phase);
     return {
       ...(childPhase === undefined ? {} : { childPhase }),
       ...(runPhase === undefined ? {} : { runPhase }),
+      ...(directorRunPhase === undefined ? {} : { directorRunPhase }),
+      ...(directorChildPhase === undefined ? {} : { directorChildPhase }),
     };
   }
 
@@ -4210,7 +4253,9 @@ export default function workflowExtension(
     staleOwner?: boolean;
   }): ReviewerAdmission {    return admitReviewer({
       trigger: input.trigger,
-      mode: workflowMode,
+      // Projected policy mode: an authoring Director reviews exactly like Plan;
+      // a bound Director run is execution and stays outside Review.
+      mode: policyModeNow(),
       isOrchestratorChild: isChildSession() && !mayReviewNow(),
       autoReviewEnabled: reviewEnabled(),
       ...(input.hasCurrentPlanSubmission === undefined
@@ -5720,9 +5765,9 @@ export default function workflowExtension(
         "  native      always the native questionnaire — never opens the browser",
         "  plannotator always try Plannotator; native fallback on timeout/error",
         "        /handoff approve <decision-id>",
-        "  approve     approve the PLAN only; execution is always chosen separately",
+        "  approve     approve the PLAN only; ordinary plans choose execution separately",
         "        /handoff continue <decision-id>",
-        "  continue    reopen the execution chooser for an approved plan",
+        "  continue    reopen execution for an approved plan; a Director roadmap starts the Director run",
         "        /handoff execute <decision-id> orchestrator|build",
         "  execute     choose execution explicitly (headless-safe)",
         "        /handoff status | /handoff fallback",
@@ -7773,7 +7818,7 @@ export default function workflowExtension(
     // open notes earns a Planner revision turn instead of the one-shot
     // handoff. The command's Plan-only admission above is unchanged; outside
     // Plan mode the previous one-shot behaviour stands verbatim.
-    if (workflowMode === "plan") {
+    if (policyModeNow() === "plan") {
       let revisionDecision: ReviewNegotiationDecision | undefined;
       try {
         const negotiationCfg =
@@ -9370,7 +9415,7 @@ export default function workflowExtension(
   ) {
     if (workflowMode === "plan") {
       ctx.ui.notify(
-        "Already in Plan mode — read-only. Press Tab (when no suggestion list is open) to cycle: Plan → Orchestrator → Build → Default. Or /build to switch to Build.",
+        "Already in Plan mode — read-only. Press Tab (when no suggestion list is open) to cycle modes. Or /build to switch to Build.",
         "info",
       );
       return;
@@ -9402,7 +9447,7 @@ export default function workflowExtension(
     pi.setActiveTools(planModeTools(toolsBeforePlanMode));
     if (!opts?.quiet) {
       ctx.ui.notify(
-        "Plan mode enabled — read-only. Explore + questionnaire loop, then write plan to .pi/plans/. Press Tab (when no suggestion list is open) to cycle: Plan → Orchestrator → Build → Default. Or /build to switch to Build.",
+        "Plan mode enabled — read-only. Explore + questionnaire loop, then write plan to .pi/plans/. Press Tab (when no suggestion list is open) to cycle modes. Or /build to switch to Build.",
         "info",
       );
     }
@@ -9430,7 +9475,7 @@ export default function workflowExtension(
   ) {
     if (workflowMode === "build") {
       ctx.ui.notify(
-        "Already in Build mode — full access. Press Tab (when no suggestion list is open) to cycle: Build → Default → Plan → Orchestrator. Or /plan to switch to Plan.",
+        "Already in Build mode — full access. Press Tab (when no suggestion list is open) to cycle modes. Or /plan to switch to Plan.",
         "info",
       );
       return;
@@ -9454,7 +9499,7 @@ export default function workflowExtension(
     toolsBeforePlanMode = undefined;
     if (!opts?.quiet) {
       ctx.ui.notify(
-        "Build mode — full access restored. Press Tab (when no suggestion list is open) to cycle: Build → Default → Plan → Orchestrator. Or /plan to switch to Plan.",
+        "Build mode — full access restored. Press Tab (when no suggestion list is open) to cycle modes. Or /plan to switch to Plan.",
         "info",
       );
     }
@@ -9530,13 +9575,27 @@ export default function workflowExtension(
     opts?: ModeSwitchOptions,
   ): Promise<void> {
     if (isChildSession()) return;
+    // A live review owns the turn: no mode transition until it lands, fails,
+    // pauses or is aborted (the same rule as Plan/Build/Orchestrator).
+    if (opts?.fromReview !== true && blockModeSwitchDuringReview(ctx)) return;
     if (blockModeTransitionByOwnership(ctx, "director", opts)) return;
+    // Phase-aware entry: without a validated bound run the visible Director is
+    // AUTHORING a roadmap and must carry Plan's tool surface (no `director_*`,
+    // `plan_revision_done` included). A bound run (ready/running/paused or a
+    // restored complete/incomplete/interrupted record) gets the instrument set.
+    const authoring = directorRun === undefined;
     workflowMode = "director";
-    directorIntent = false;
+    directorIntent = authoring;
     syncLegacyFlags();
-    pi.setActiveTools([...DIRECTOR_MODE_TOOLS]);
+    if (toolsBeforePlanMode === undefined)
+      toolsBeforePlanMode = pi.getActiveTools();
+    pi.setActiveTools(
+      authoring
+        ? planModeTools(toolsBeforePlanMode)
+        : directorModeTools(toolsBeforePlanMode),
+    );
     try {
-      await applyModeModel(ctx);
+      await applyModeModel(ctx, opts);
     } catch (_e) {
       void _e;
     }
@@ -9584,7 +9643,7 @@ export default function workflowExtension(
     persistState();
     if (!opts?.quiet) {
       ctx.ui.notify(
-        "Default mode — workflow off, full access. Press Tab (when no suggestion list is open) to cycle: Default → Plan → Orchestrator → Build. Or /plan to switch to Plan.",
+        "Default mode — workflow off, full access. Press Tab (when no suggestion list is open) to cycle modes. Or /plan to switch to Plan.",
         "info",
       );
     }
@@ -9729,7 +9788,9 @@ export default function workflowExtension(
 
   /** The cycle ring this session may use. */
   function sessionModeCycleOrder(): readonly WorkflowMode[] {
-    return MODE_CYCLE_ORDER;
+    // The host decision lives here (the only allowlisted env reader); the
+    // ring itself is pure. Terminal gets Director first, Desktop keeps it out.
+    return modeCycleOrderFor(reviewWidgetHost());
   }
 
   /**
@@ -10036,6 +10097,7 @@ export default function workflowExtension(
       source: input.source,
       cycleId: input.cycleId ?? reviewCycleId,
       ctx: input.ctx,
+      ...(directorAuthoringNow() ? { directorOrigin: true } : {}),
     });
     // A review-owned handoff keeps the Review turn visible while the browser
     // owns the decision. A plain handoff (Review Mode off) does not: modes and
@@ -10268,6 +10330,7 @@ export default function workflowExtension(
             cycleId: pendingHandoffCycleId || reviewCycleId,
             ctx,
             legacyDestination: "build",
+            ...(directorAuthoringNow() ? { directorOrigin: true } : {}),
           });
         }
         beginPlanHandoff(pendingHandoffReviewOwned ? "review" : "plain");
@@ -10304,6 +10367,7 @@ export default function workflowExtension(
               cycleId: pendingHandoffCycleId || reviewCycleId,
               ctx,
               legacyDestination: "build",
+              ...(directorAuthoringNow() ? { directorOrigin: true } : {}),
             });
           }
           const captured = pendingHandoffDecision;
@@ -10443,7 +10507,7 @@ export default function workflowExtension(
       corrective?: boolean;
     },
   ): Promise<{ opened: boolean; reason?: string }> {
-    if (workflowMode !== "plan") {
+    if (policyModeNow() !== "plan") {
       return { opened: false, reason: "the Planner revision needs Plan mode" };
     }
     if (reviewTurn !== "idle") {
@@ -10675,9 +10739,11 @@ export default function workflowExtension(
     // reviewer round needs the short transition lock while the mode switches.
     const reviewOwned = pendingHandoffReviewOwned;
     if (reviewOwned) setReviewTurn("transition");
-    if (opts.manualSource === true && workflowMode !== "plan") {
+    if (opts.manualSource === true && policyModeNow() !== "plan") {
       // A manual review can be launched from Default/Build. Its feedback is a
       // plan revision, so switch to Plan before the follow-up turn starts.
+      // An authoring Director already projects to Plan: it must NOT be
+      // displaced from its visible Director mode.
       try {
         await setPlanMode(ctx as any, { quiet: true, fromReview: true });
       } catch (_e) {
@@ -10843,6 +10909,7 @@ export default function workflowExtension(
           source: input.source,
           cycleId: reviewCycleId,
           ctx,
+          ...(directorAuthoringNow() ? { directorOrigin: true } : {}),
         });
       }
       // A headless handoff IS a pending decision: it survives reload and is
@@ -10897,6 +10964,7 @@ export default function workflowExtension(
         source: input.source,
         cycleId: cycle,
         ctx,
+        ...(directorAuthoringNow() ? { directorOrigin: true } : {}),
       });
     }
     overlayDepth += 1;
@@ -10919,6 +10987,7 @@ export default function workflowExtension(
           : {}),
         revisionCount,
         ...(revisionNote !== undefined ? { revisionNote } : {}),
+        ...(directorAuthoringNow() ? { directorRoadmap: true } : {}),
       });
       result = await ctx.ui.custom<QuestionnaireResult | null>(
         (tui, theme, _kb, done) =>
@@ -11550,7 +11619,7 @@ export default function workflowExtension(
     if (!ctx) return;
     // A manual `/review` handoff may be approved from Default/Build; an
     // automatic handoff only exists in Plan mode.
-    if (workflowMode !== "plan" && pendingHandoffSource !== "manual") return;
+    if (policyModeNow() !== "plan" && pendingHandoffSource !== "manual") return;
     // ...but an executing Orchestrator run owns the session. A legacy manual
     // decision (browser tab, saved record) must never start a second route
     // into Build while rows are being verified.
@@ -12080,11 +12149,13 @@ export default function workflowExtension(
         const verb = String(args ?? "").trim().split(/\s+/)[0] ?? "";
         if (!directorRun) {
           if (verb === "" || verb === "start") {
-            await setPlanMode(ctx);
+            // Visible Director authoring: reuse Plan's entry effects through
+            // the serialized controller (never create a run or a prompt).
             directorIntent = true;
+            await switchWorkflowMode("director", ctx, { quiet: true });
             persistState();
             ctx.ui.notify(
-              "Director: write the roadmap plan; approving it with the plan handoff starts the Director run.",
+              "Director authoring: write the roadmap plan (.pi/plans/<stamp>-director-<slug>.md); approving it starts the Director run automatically.",
               "info",
             );
             return;
@@ -12241,7 +12312,7 @@ export default function workflowExtension(
     }
 
     // Plan mode is read-only by design — committing is a write operation
-    if (workflowMode === "plan") {
+    if (policyModeNow() === "plan") {
       ctx.ui.notify(
         "Commit is not available in Plan mode. Switch to Build or Default mode first (/build or /default).",
         "warning",
@@ -12332,7 +12403,7 @@ export default function workflowExtension(
 
   try {
     pi.registerShortcut(Key.ctrlAlt("p"), {
-      description: "Cycle workflow mode (Default → Plan → Orchestrator → Build)",
+      description: "Cycle workflow mode (Terminal: Default → Director → Plan → Orchestrator → Build)",
       handler: async (ctx: any) => cycleWorkflowMode(ctx as any),
     });
   } catch (_e) {
@@ -12388,7 +12459,7 @@ export default function workflowExtension(
   // publisher never advertises an action that cannot run.
   try {
     pi.registerCommand("workflow-cycle", {
-      description: "Cycle workflow mode (Default → Plan → Orchestrator → Build)",
+      description: "Cycle workflow mode (Terminal: Default → Director → Plan → Orchestrator → Build)",
       handler: async (_args, ctx) => cycleWorkflowMode(ctx as any),
     });
     modeCycleCommandRegistered = true;
@@ -12497,7 +12568,7 @@ export default function workflowExtension(
       // Step 21 is gone: an Orchestrator list is a normal mutable Build list.
       // The parent owns the roadmap and may add, edit, reorder or complete rows.
       void _ctx;
-      const live = todoExecutionLive(workflowMode);
+      const live = todoExecutionLive(policyModeNow());
       const renderList = (items: TodoItem[]) => {
         const base = items.length
           ? `Steps are numbered GLOBALLY 1..${items.length}:
@@ -13884,7 +13955,7 @@ export default function workflowExtension(
           .filter(Boolean)
           .join(", ");
         const modelSummary = [
-          ...PROFILE_ROLES.map((r) => {
+          ...orderRoleNamesForDisplay(PROFILE_ROLES).map((r) => {
             const m = p.roles[r];
             return m ? `${roleIcon(r)} ${formatModelRef(m)}` : null;
           }),
@@ -14367,7 +14438,7 @@ export default function workflowExtension(
       return "cancelled";
     }
     const roleMeta = new Map<string, { name: string; description: string }>();
-    for (const roleName of PROFILE_ROLES) {
+    for (const roleName of orderRoleNamesForDisplay(PROFILE_ROLES)) {
       const base = getRole(roleConfig, roleName);
       roleMeta.set(roleName, {
         name: roleName,
@@ -14378,11 +14449,12 @@ export default function workflowExtension(
       name: "default",
       description: "Model used in Default mode (chat)",
     });
-    // Keep the narrow tuple type so profile.roles[roleName] typechecks.
-    const tabIds = [...PROFILE_ROLES, "default"];
+    // Director first, Planner second, then the remaining roles, then Default.
+    const roleTabs = orderRoleNamesForDisplay(PROFILE_ROLES);
+    const tabIds = [...roleTabs, "default"];
     // Stage from the profile (edit) or the current effective roles (create).
     const staged = new Map<string, StagedProfileModel>();
-    for (const roleName of PROFILE_ROLES) {
+    for (const roleName of roleTabs) {
       const src =
         existing?.roles[roleName] ?? getEffectiveRole(roleName)?.model;
       staged.set(roleName, {
@@ -15394,15 +15466,10 @@ export default function workflowExtension(
   }
 
   function orderedRoleTabs(): Role[] {
-    // Built-in roles first in their declared order, then custom roles.
-    // Driven by BUILT_IN_ROLES so adding a role never needs a second edit here.
-    const rank = (name: string) => {
-      const i = (BUILT_IN_ROLES as readonly string[]).indexOf(
-        name.toLowerCase(),
-      );
-      return i === -1 ? BUILT_IN_ROLES.length : i;
-    };
-    return [...roleConfig.roles].sort((a, b) => rank(a.name) - rank(b.name));
+    // Shared display order: Director, Planner, then every other role in its
+    // existing relative order (custom roles included). Driven by roles.ts so
+    // `/role` and `/profile` can never disagree.
+    return orderRolesForDisplay(roleConfig.roles);
   }
 
   async function openRolePicker(ctx: ExtensionContext): Promise<void> {
@@ -20255,6 +20322,10 @@ export default function workflowExtension(
     inProcessChildContext = undefined;
     sessionLineage = undefined;
     reviewOwnerSession = false;
+    // A rebind starts a fresh Director phase: the branch replays intent/run
+    // below, so a prior lifetime's state must never leak into this one.
+    directorIntent = false;
+    directorRun = undefined;
     try {
       const early = (ctx.sessionManager.getBranch() as unknown[]) ?? [];
       const lineageRead = readWorkflowChildContext(early as never);
@@ -20539,11 +20610,18 @@ export default function workflowExtension(
                 };
               }
             }
-            if (typeof d.directorIntent === "boolean") {
-              directorIntent = d.directorIntent;
+            if (decoded && typeof decoded.directorIntent === "boolean") {
+              directorIntent = decoded.directorIntent;
             }
-            if (d.directorRun !== undefined && d.directorRun !== null) {
-              const restoredDirector = restoreDirectorRun(d.directorRun);
+            if (decoded?.toolsBeforePlanMode !== undefined) {
+              toolsBeforePlanMode = [...decoded.toolsBeforePlanMode];
+            }
+            if (decoded?.directorRunCleared === true) {
+              // An explicit null is a durable clear, not "field absent".
+              directorRun = undefined;
+            }
+            if (decoded?.directorRun !== undefined) {
+              const restoredDirector = restoreDirectorRun(decoded.directorRun);
               if (restoredDirector.ok) {
                 directorRun = restoredDirector.value;
                 if (
@@ -20842,6 +20920,26 @@ export default function workflowExtension(
         );
       } catch (_e) {
         void _e;
+      }
+    }
+    // ── Director phase normalization (reload/rebind/rewind) ──────────
+    // A legacy Plan-mode entry that still carries the authoring intent is a
+    // Director DRAFT: visible Director, Plan authority, no execution tools. A
+    // validated bound run is execution in every phase (running/paused already
+    // interrupted above). Missing/unreadable state grants nothing.
+    if (directorRun !== undefined) {
+      directorIntent = false;
+    } else if (directorIntent && workflowMode === "plan") {
+      workflowMode = "director";
+      syncLegacyFlags();
+    }
+    if (workflowMode === "director") {
+      const active = pi.getActiveTools();
+      if (directorRun === undefined) {
+        if (toolsBeforePlanMode === undefined) toolsBeforePlanMode = active;
+        pi.setActiveTools(planModeTools(toolsBeforePlanMode));
+      } else {
+        pi.setActiveTools(directorModeTools(active));
       }
     }
     // Persisted default model: a side-effect-free read. Precedence is resolved
@@ -21292,11 +21390,15 @@ export default function workflowExtension(
               };
               }
           }
-          if (typeof e.data?.directorIntent === "boolean") {
-            directorIntent = e.data.directorIntent;
+          const decodedTree = decodeWorkflowEntry(e.data, workflowMode);
+          if (decodedTree && typeof decodedTree.directorIntent === "boolean") {
+            directorIntent = decodedTree.directorIntent;
           }
-          if (e.data?.directorRun !== undefined && e.data.directorRun !== null) {
-            const restoredDirector = restoreDirectorRun(e.data.directorRun);
+          if (decodedTree?.directorRunCleared === true) {
+            directorRun = undefined;
+          }
+          if (decodedTree?.directorRun !== undefined) {
+            const restoredDirector = restoreDirectorRun(decodedTree.directorRun);
             if (restoredDirector.ok) {
               directorRun = restoredDirector.value;
               if (
@@ -22085,7 +22187,9 @@ export default function workflowExtension(
       // execution path but must still respect the user's folder floor.
       const gateRole = resolveSessionRole({
         envRole: process.env[WORKFLOW_ROLE_ENV],
-        workflowMode,
+        // Projected policy mode: an authoring Director is gated exactly like
+        // Plan (the Director's full policy is reserved for a bound run).
+        workflowMode: policyModeNow(),
       });
       if (gateRole && gateRole !== "builder") return undefined;
       const defaultMode = workflowMode === null && gateRole === undefined;
@@ -23100,7 +23204,9 @@ export default function workflowExtension(
     const gateChildRole = childRoleNow();
     const gate = resolveRolePolicy({
       envRole: process.env[WORKFLOW_ROLE_ENV],
-      workflowMode,
+      // The policy projection, not the raw mode: an authoring Director borrows
+      // Plan's restricted shell policy while keeping its visible identity.
+      workflowMode: policyModeNow(),
       // The validated child marker is authoritative: an inherited subagent
       // role must never make the parent-authorized child read-only.
       ...(gateChildRole === undefined ? {} : { childRole: gateChildRole }),
@@ -23165,7 +23271,7 @@ export default function workflowExtension(
     // wrapper cannot bypass the policy.
     if (
       (event.toolName === "bash" || event.toolName === "powershell") &&
-      workflowMode !== "plan"
+      policyModeNow() !== "plan"
     ) {
       const policyBlock = await commitPolicyGate(event, ctx, cwd);
       if (policyBlock) {
@@ -23183,7 +23289,7 @@ export default function workflowExtension(
     }
     if (
       (event.toolName === "edit" || event.toolName === "write") &&
-      workflowMode === "plan"
+      policyModeNow() === "plan"
     ) {
       const p =
         (event.input as any).path || (event.input as any).file_path || "";
@@ -24493,7 +24599,9 @@ export default function workflowExtension(
       void _e;
     }
     // ── Authoritative Director mission ───────────────────────────────
-    if (workflowMode === "director") {
+    // Execution only: the execution prompt is reserved for a validated bound
+    // run, so an authoring Director keeps the Plan mission below.
+    if (workflowMode === "director" && !directorAuthoringNow()) {
       return {
         message: {
           customType: "workflow-director-context",
@@ -24537,7 +24645,7 @@ export default function workflowExtension(
         },
       } as any;
     }
-    if (workflowMode === "plan") {
+    if (policyModeNow() === "plan") {
       const pendingBtw = takePendingBtwNotes();
       const btwBlock = pendingBtw.length
         ? `\n\n[BTW notes from user (address these)]:\n${pendingBtw.map((n) => `- ${n}`).join("\n")}`
@@ -24555,12 +24663,21 @@ export default function workflowExtension(
       const directorBlock = directorIntent
         ? `\n\n${DIRECTOR_ROADMAP_NOTE}`
         : "";
+      // Authoring Director reuses Plan's restrictions and loop verbatim, but
+      // names its own identity and roadmap deliverable.
+      const authoring = directorAuthoringNow();
+      const heading = authoring
+        ? `[DIRECTOR MODE ACTIVE — writing the roadmap RI can execute. Today is ${today} (UTC), current time ${stamp.time}. Use ${stamp.prefix} as the date-time prefix.] — read-only exploration.`
+        : `[PLAN MODE ACTIVE — Today is ${today} (UTC), current time ${stamp.time}. Use ${stamp.prefix} as the date-time prefix.] — read-only exploration.`;
+      const directorPlanHint = authoring
+        ? "\n- This is a DIRECTOR roadmap: name the file .pi/plans/<date>-<HHmm>-director-<slug>.md. Approval starts the Director run automatically in this session — there is no execution chooser."
+        : "";
       return {
         message: {
           customType: "workflow-plan-context",
-          content: `[PLAN MODE ACTIVE — Today is ${today} (UTC), current time ${stamp.time}. Use ${stamp.prefix} as the date-time prefix.] — read-only exploration.\n\nRestrictions:\n- edit/write blocked except .pi/plans/ — use the write tool for that path (not bash). Example: write({path: ".pi/plans/${stamp.prefix}-my-feature.md", content: "# Plan: ..."})
+          content: `${heading}\n\nRestrictions:\n- edit/write blocked except .pi/plans/ — use the write tool for that path (not bash). Example: write({path: ".pi/plans/${stamp.prefix}-my-feature.md", content: "# Plan: ..."})
 - bash limited to read-only + test/lint/typecheck commands (ls, cat, rg, git log, npm test, npm run lint/typecheck, eslint, tsc --noEmit). File redirects (> and >>) to real files, installs, sed/awk, mkdir outside .pi/plans and the powershell tool stay blocked — but 2>/dev/null and 2>&1 are allowed. Do not use bash to write the plan file.\n- Use explore tool (subagents) in parallel for codebase recon\n- Use questionnaire tool for clarifications: 1-4 questions at once, first option = recommendation. Questionnaire appends "Type something." automatically — do NOT add Other/Type something in options.
-- Loop: explore → questionnaire → re-explore until no open questions.\n- Then write a plan to .pi/plans/<date>-<HHmm>-<slug>.md where <date> is today (UTC, ${today}), <HHmm> is the current UTC time (${stamp.time}), and <slug> is kebab-case ≤40 chars. A normal, readable markdown document is enough. Recommended: # Plan: <title>, ## Context, ## Steps (a numbered list, one executable step per row), optional ## Verification (commands to run at the end). No special schema, no checks block, no minimum gate count.\n- The date-time prefix is for a NEW plan only: if this session already wrote a plan file, reuse that exact path — the extension never renames an existing plan, and re-stamping the same slug in a later minute would create a second file.\n- The plan is a document, not a contract. The executor reads it and creates the TODO rows; an indented heading or a differently numbered list is still a valid plan.\n- If the plan declares a final verification, put the commands in ## Verification as a fenced block; the parent runs them after the last row.\n- If you need to verify the timestamp, run: bash {command: "date -u +%Y-%m-%d-%H%M"} (UTC) — do not guess it. The extension fills or corrects the prefix on a new file only; an existing plan keeps its name.\n- Keep asking until everything is clear. Do NOT edit source files.\n- Use brave-search skill via bash if web research needed.\n\n[TODO LIST — read-only execution state, not yours to drive. Execution TODOs are created by the Build kickoff from the approved plan; Plan mode and every review/revision turn never implement the plan. workflow_todo is read-only here (list only): do not add, advance or complete execution steps. Steps that do exist are numbered GLOBALLY 1..N and referenced by those numbers.]${reviewNote}${directorBlock}\n${btwBlock}`,
+- Loop: explore → questionnaire → re-explore until no open questions.\n- Then write a plan to .pi/plans/<date>-<HHmm>-<slug>.md where <date> is today (UTC, ${today}), <HHmm> is the current UTC time (${stamp.time}), and <slug> is kebab-case ≤40 chars. A normal, readable markdown document is enough. Recommended: # Plan: <title>, ## Context, ## Steps (a numbered list, one executable step per row), optional ## Verification (commands to run at the end). No special schema, no checks block, no minimum gate count.\n- The date-time prefix is for a NEW plan only: if this session already wrote a plan file, reuse that exact path — the extension never renames an existing plan, and re-stamping the same slug in a later minute would create a second file.\n- The plan is a document, not a contract. The executor reads it and creates the TODO rows; an indented heading or a differently numbered list is still a valid plan.\n- If the plan declares a final verification, put the commands in ## Verification as a fenced block; the parent runs them after the last row.\n- If you need to verify the timestamp, run: bash {command: "date -u +%Y-%m-%d-%H%M"} (UTC) — do not guess it. The extension fills or corrects the prefix on a new file only; an existing plan keeps its name.\n- Keep asking until everything is clear. Do NOT edit source files.\n- Use brave-search skill via bash if web research needed.${directorPlanHint}\n\n[TODO LIST — read-only execution state, not yours to drive. Execution TODOs are created by the Build kickoff from the approved plan; Plan mode and every review/revision turn never implement the plan. workflow_todo is read-only here (list only): do not add, advance or complete execution steps. Steps that do exist are numbered GLOBALLY 1..N and referenced by those numbers.]${reviewNote}${directorBlock}\n${btwBlock}`,
           display: false,
         },
       } as any;
@@ -24666,7 +24783,7 @@ export default function workflowExtension(
 
   // Context filter when not in plan
   pi.on("context", async (event) => {
-    const isPlan = workflowMode === "plan";
+    const isPlan = policyModeNow() === "plan";
     const isOrchestrator = workflowMode === "orchestrator";
     const messages = event.messages as any[];
     const lastContinueIndex = messages.reduce(
@@ -24687,6 +24804,10 @@ export default function workflowExtension(
       if (m.customType === "workflow-build-context") return false;
       if (m.customType === "workflow-todo-context") return false;
       if (m.customType === "workflow-plan-context") return isPlan;
+      // The execution mission belongs to a validated bound run only; an
+      // authoring Director must not keep a stale execution prompt.
+      if (m.customType === "workflow-director-context")
+        return workflowMode === "director" && directorRunBound();
       if (m.customType === ORCHESTRATOR_CONTEXT_ENTRY) return isOrchestrator;
       if (isPlan) return true;
       if (m.role !== "user") return true;
@@ -24716,7 +24837,7 @@ export default function workflowExtension(
     // model can learn the right numbers.
     if (
       setupPhase === "none" &&
-      todoExecutionLive(workflowMode) &&
+      todoExecutionLive(policyModeNow()) &&
       todos.items.length > 0
     ) {
       const remaining = todos.items.filter(
@@ -24793,7 +24914,7 @@ export default function workflowExtension(
     // Plan/Review is a planning phase: no `[DONE:n]` completion, no per-step
     // commit. Keep the reminder counters advancing so the next live turn
     // starts from a correct cadence.
-    if (!todoExecutionLive(workflowMode)) {
+    if (!todoExecutionLive(policyModeNow())) {
       turnsSinceLastTodoWrite += 1;
       turnsSinceLastReminder += 1;
       updateStatus(ctx as any);
@@ -24982,6 +25103,8 @@ export default function workflowExtension(
     cycleId: number;
     ctx?: unknown;
     legacyDestination?: HandoffDestination;
+    /** Proven Director authoring origin (recorded even for a misnamed draft). */
+    directorOrigin?: boolean;
   }): HandoffDecision | undefined {
     const created = createHandoffDecision({
       planPath: input.planPath,
@@ -24992,6 +25115,7 @@ export default function workflowExtension(
       presenter: input.presenter,
       reviewOwned: input.reviewOwned,
       now: Date.now(),
+      ...(input.directorOrigin === true ? { origin: "director" as const } : {}),
       ...(input.legacyDestination === undefined
         ? {}
         : { legacy: true as const }),
@@ -25117,6 +25241,64 @@ export default function workflowExtension(
       void _e;
     }
     const id = approved.decision.decisionId;
+    // ── Director roadmap: ONE approval starts the run, never a chooser ───
+    // Provenance comes from the record, not from the filename or a stale
+    // intent. A misnamed/invalid Director draft is retired (never routed to
+    // Build/Orchestrator) and the user re-presents it with /review <path>.
+    if (approved.decision.origin === "director" || directorAuthoringNow()) {
+      if (approved.decision.origin !== "director") {
+        commitHandoffDecision(
+          supersedeHandoffDecision(
+            approved.decision,
+            Date.now(),
+            "no proven Director origin",
+          ),
+        );
+        ctx.ui.notify(
+          `This approved plan has no Director origin — nothing ran. Present the roadmap again with /review <path> to create a fresh decision.`,
+          "warning",
+        );
+        return false;
+      }
+      if (!isDirectorRoadmapPath(approved.decision.planPath)) {
+        commitHandoffDecision(
+          supersedeHandoffDecision(
+            approved.decision,
+            Date.now(),
+            "not a Director roadmap path/name",
+          ),
+        );
+        ctx.ui.notify(
+          `Not a Director roadmap: it must be .pi/plans/<stamp>-director-<slug>.md. Nothing ran — correct the name and re-present with /review <path>.`,
+          "warning",
+        );
+        return false;
+      }
+      // Internal selection: the human approved the roadmap, not a destination.
+      const picked = selectHandoffDestination(
+        approved.decision,
+        "director",
+        Date.now(),
+        "approval",
+      );
+      if (!picked.ok) {
+        ctx.ui.notify(
+          `Cannot select the Director destination: ${picked.error}.`,
+          "warning",
+        );
+        return false;
+      }
+      commitHandoffDecision(picked.decision);
+      if (input.autoSelect === false) {
+        ctx.ui.notify(
+          `Director roadmap approved (${id}). The Director run starts with /handoff continue ${id}.`,
+          "info",
+        );
+        return true;
+      }
+      await routeSelectedDestination(ctx);
+      return true;
+    }
     if (input.autoSelect === false) {
       ctx.ui.notify(
         `Plan approved (${id}). Execution was not selected — nothing has run.\nChoose with /handoff continue ${id}.`,
@@ -25228,6 +25410,15 @@ export default function workflowExtension(
       ctx.ui.notify("No approved handoff is waiting — nothing was started.", "info");
       return;
     }
+    // A proven Director roadmap has exactly one destination. An explicit
+    // build/orchestrator choice never overrides it.
+    if (decision.origin === "director" && destination !== "director") {
+      ctx.ui.notify(
+        "This is a Director roadmap — approval starts the Director run automatically; it cannot be routed to Orchestrator/Build. Nothing ran.",
+        "warning",
+      );
+      return;
+    }
     const selected = selectHandoffDestination(decision, destination, Date.now(), via);
     if (!selected.ok) {
       ctx.ui.notify(`Cannot select that destination: ${selected.error}.`, "warning");
@@ -25250,17 +25441,70 @@ export default function workflowExtension(
     planText: string,
     routing: HandoffDecision,
   ): Promise<void> {
-    const cfg = readDirectorConfig(ctx.cwd, getAgentDir()).config;
-    directorRun = createDirectorRun({
-      runId: `director-${Date.now().toString(36)}`,
-      roadmapPath: routing.planPath,
-      roadmapHash: planHash(planText),
-      gate: cfg.gate,
+    // Admission, routing intent and the run all happen INSIDE the serialized
+    // queue: a mode request queued earlier cannot bypass a refusal, and a
+    // pre-effect refusal is observable before any receipt, run or send.
+    const outcome = await enqueueModeTransition(async () => {
+      const live = pendingHandoffDecision;
+      if (
+        !live ||
+        live.decisionId !== routing.decisionId ||
+        live.state !== "approved" ||
+        live.destination !== "director"
+      ) {
+        return {
+          ok: false as const,
+          reason: "the Director handoff changed before it started",
+        };
+      }
+      if (live.planHash !== planHash(planText)) {
+        return {
+          ok: false as const,
+          reason: "the roadmap changed after approval",
+        };
+      }
+      const admission = admitModeTransitionNow("director");
+      if (!admission.ok) return { ok: false as const, reason: admission.reason };
+      const began = beginHandoffRoute(live, {
+        now: Date.now(),
+        destination: "director",
+        planHash: live.planHash,
+      });
+      if (!began.ok) return { ok: false as const, reason: began.error };
+      commitHandoffDecision(began.decision);
+      const cfg = readDirectorConfig(ctx.cwd, getAgentDir()).config;
+      const run = createDirectorRun({
+        runId: `director-${Date.now().toString(36)}`,
+        roadmapPath: began.decision.planPath,
+        roadmapHash: began.decision.planHash,
+        gate: cfg.gate,
+      });
+      directorRun = run;
+      directorIntent = false;
+      currentPlanFile = began.decision.planPath;
+      // Already queued: apply the execution phase without re-queueing.
+      await applyModeTarget("director", ctx, { quiet: true });
+      persistState();
+      return { ok: true as const, runId: run.runId, decision: began.decision };
     });
-    directorIntent = false;
-    currentPlanFile = routing.planPath;
-    await switchWorkflowMode("director", ctx);
-    persistState();
+    if (!outcome.ok) {
+      ctx.ui.notify(
+        `Director start refused: ${outcome.reason}. Nothing ran; the approval is unchanged.`,
+        "warning",
+      );
+      return;
+    }
+    if (
+      workflowMode !== "director" ||
+      directorRun === undefined ||
+      directorRun.runId !== outcome.runId
+    ) {
+      ctx.ui.notify(
+        "Director mode was not entered — the roadmap was not started. Nothing ran.",
+        "warning",
+      );
+      return;
+    }
     try {
       pi.sendUserMessage(
         "The roadmap is approved. Call director_start with the milestones now.",
@@ -25269,7 +25513,7 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
-    await finishHandoffRoute(ctx, routing, { route: "director-start" });
+    await finishHandoffRoute(ctx, outcome.decision, { route: "director-start" });
   }
 
   async function routeSelectedDestination(ctx: ExtensionContext): Promise<void> {
@@ -25281,34 +25525,20 @@ export default function workflowExtension(
       ctx.ui.notify("Nothing is ready to execute.", "info");
       return;
     }
-    const directorApproved =
-      directorIntent && decision.planPath.includes("-director-");
-    if (directorIntent && !directorApproved) {
-      directorIntent = false;
-      persistState();
-      ctx.ui.notify(
-        "The approved plan is not a Director roadmap (missing -director-); using the ordinary execution chooser.",
-        "warning",
-      );
-    }
-    let selectedDecision = decision;
-    let destination = decision.destination;
-    if (!destination && directorApproved) {
-      const picked = selectHandoffDestination(decision, "director", Date.now());
-      if (!picked.ok) {
-        ctx.ui.notify(
-          `Cannot start the Director route: ${picked.error}.`,
-          "warning",
-        );
-        return;
-      }
-      selectedDecision = picked.decision;
-      destination = "director";
-    }
+    const destination = decision.destination;
     if (!destination) {
       ctx.ui.notify(
         "Choose Orchestrator or direct Build before executing — nothing was started.",
         "info",
+      );
+      return;
+    }
+    // A proven Director roadmap only ever routes to the Director. An explicit
+    // incompatible choice never overrides it.
+    if (decision.origin === "director" && destination !== "director") {
+      ctx.ui.notify(
+        "This is a Director roadmap — it starts the Director run and cannot be routed to Orchestrator/Build. Nothing ran.",
+        "warning",
       );
       return;
     }
@@ -25329,7 +25559,13 @@ export default function workflowExtension(
       );
       return;
     }
-    const began = beginHandoffRoute(selectedDecision, {
+    // The Director route records its own routing intent inside the admitted
+    // queue; ordinary routes persist intent here.
+    if (destination === "director") {
+      await enterDirectorRoute(ctx, planText, decision);
+      return;
+    }
+    const began = beginHandoffRoute(decision, {
       now: Date.now(),
       destination,
       planHash: planHash(planText),
@@ -25339,10 +25575,6 @@ export default function workflowExtension(
       return;
     }
     commitHandoffDecision(began.decision);
-    if (began.route.kind === "director-start") {
-      await enterDirectorRoute(ctx, planText, began.decision);
-      return;
-    }
     if (
       began.route.kind === "orchestrator-start" ||
       began.route.kind === "orchestrator-prepare"
@@ -27208,7 +27440,7 @@ export default function workflowExtension(
       );
       return;
     }
-    if (workflowMode !== "plan" && decision.source !== "manual") {
+    if (policyModeNow() !== "plan" && decision.source !== "manual") {
       ctx.ui.notify(
         "A plan handoff can only be approved in Plan mode. Nothing was executed.",
         "warning",
@@ -27288,6 +27520,19 @@ export default function workflowExtension(
       );
       return;
     }
+    // A Director roadmap resumes through its own admitted route, never through
+    // the Orchestrator/Build chooser.
+    if (decision.origin === "director") {
+      if (decision.destination !== "director") {
+        ctx.ui.notify(
+          "This Director roadmap has no Director destination — nothing was started. Present it again with /review <path>.",
+          "warning",
+        );
+        return;
+      }
+      await routeSelectedDestination(ctx);
+      return;
+    }
     await requestExecutionSelection(ctx);
   }
 
@@ -27325,6 +27570,15 @@ export default function workflowExtension(
       ctx.ui.notify(
         `This handoff is ${decision.state}; it cannot be executed again.`,
         "info",
+      );
+      return;
+    }
+    // Director decisions execute through their own route; `/handoff execute`
+    // keeps its orchestrator|build grammar and never overrides that route.
+    if (decision.origin === "director") {
+      ctx.ui.notify(
+        "This is a Director roadmap — it starts the Director run. Resume it with /handoff continue.",
+        "warning",
       );
       return;
     }
@@ -27496,7 +27750,7 @@ export default function workflowExtension(
   pi.on("tool_result", async (event, ctx) => {
     // Execution affordances are live only while execution is: Plan mode never
     // sees a footer, so a plan edit cannot be mistaken for a work item.
-    if (!todoExecutionLive(workflowMode)) return;
+    if (!todoExecutionLive(policyModeNow())) return;
     if (buildSetupPhase() !== "none") return;
     if (
       !event.isError &&
@@ -27579,7 +27833,7 @@ export default function workflowExtension(
           notePlanTargetForReviewCycle(abs);
           // A run that starts in Default/Build and switches into Plan mid-run
           // still qualifies: what matters is the mode at write time.
-          if (workflowMode === "plan") planWrittenInPlanModeThisRun = true;
+          if (policyModeNow() === "plan") planWrittenInPlanModeThisRun = true;
         } catch (_e) {
           void _e;
           const raw = String(p);
@@ -27588,7 +27842,7 @@ export default function workflowExtension(
           planWrittenThisRun = true;
           currentPlanFile = raw;
           notePlanTargetForReviewCycle(raw);
-          if (workflowMode === "plan") planWrittenInPlanModeThisRun = true;
+          if (policyModeNow() === "plan") planWrittenInPlanModeThisRun = true;
         }
         try {
           pi.appendEntry("workflow-handoff-resolve", {
@@ -27840,7 +28094,7 @@ export default function workflowExtension(
       // cannot even boot a reviewer on stale state. Build mode keeps its own
       // completion branch below. A resolved revision turn owns the plan target
       // it was sent for, so it is exempt.
-      if (workflowMode === "plan" && !planWrittenThisRun && !revisionTurn.resolved) {
+      if (policyModeNow() === "plan" && !planWrittenThisRun && !revisionTurn.resolved) {
         const cwd = (ctx as any)?.cwd ?? process.cwd();
         const found =
           planWritePathThisRun ??
@@ -27872,9 +28126,9 @@ export default function workflowExtension(
         // switch or a todo update happening to persist it first.
         if (currentPlanFile !== lastPersistedPlanFile) persistState();
       }
-      if (workflowMode === "plan") {
+      if (policyModeNow() === "plan") {
         const eligible = shouldHandoffPlan({
-          mode: workflowMode,
+          mode: "plan",
           planWrittenThisRun,
           planWrittenInPlanMode: planWrittenInPlanModeThisRun,
           // Only the run that answers a revision follow-up may qualify on the
@@ -27924,7 +28178,7 @@ export default function workflowExtension(
         ).length;
         if (
           buildSetupPhase() === "none" &&
-          todoExecutionLive(workflowMode) &&
+          todoExecutionLive(policyModeNow()) &&
           todos.items.length > 0 &&
           remainingCount > 0 &&
           mutatedSinceLastTodoWrite &&
@@ -27959,7 +28213,7 @@ export default function workflowExtension(
         return;
       }
 
-      if (workflowMode !== "plan") return;
+      if (policyModeNow() !== "plan") return;
       const hasUI = !!(ctx as any).hasUI;
 
       // Prefer the plan file on disk (authoritative, section-scoped). Only fall
@@ -28206,7 +28460,7 @@ export default function workflowExtension(
         }
         // A mode switch mid-gate (e.g. Tab-to-Build) already left plan mode:
         // the gate settled as skipped, so there is nothing to hand off.
-        if (workflowMode !== "plan") {
+        if (policyModeNow() !== "plan") {
           endReviewTurn();
           return;
         }
@@ -28577,7 +28831,7 @@ export default function workflowExtension(
           return;
         }
         // Mirror pi-code plan-mode into workflow's plan mode to avoid double toggles
-        const isPlan = workflowMode === "plan";
+        const isPlan = policyModeNow() === "plan";
         if (
           state &&
           typeof state.active === "boolean" &&

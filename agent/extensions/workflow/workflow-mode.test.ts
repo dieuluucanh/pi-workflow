@@ -14,20 +14,26 @@ import {
   MODE_PRESENTATION,
   PLAN_MODE_TOOLS,
   NORMAL_MODE_TOOLS,
+  TERMINAL_MODE_CYCLE_ORDER,
   buildModeTools,
   cycleMode,
   decodeWorkflowEntry,
+  directorModeTools,
   encodeWorkflowMode,
+  isDirectorAuthoring,
   isManagedTool,
   isWorkflowMode,
+  modeCycleOrderFor,
   modeLabel,
   modePresentation,
   planModeTools,
   orchestratorModeTools,
+  policyModeForMode,
   roleForMode,
   todoExecutionLive,
   type WorkflowMode,
 } from "./workflow-mode.ts";
+import { DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
 test("tools: Orchestrator has the Build tool set plus the parent tools", () => {
   const active = ["read", "bash", "write", "edit", "third_party_tool"];
@@ -345,4 +351,58 @@ test("director has its own label and stays out of the host cycle", () => {
   assert.equal(modePresentation("director").commands.includes("director"), true);
   assert.equal(modePresentation("director").menuLabel, "Director");
   assert.equal(modeLabel("director"), "director");
+});
+
+// ── Director authoring vs execution projection ───────────────────────
+
+test("projection: an unbound Director authors as Plan, a bound one executes", () => {
+  // Plan/Build/Orchestrator/Default never change.
+  for (const mode of [null, "plan", "build", "orchestrator"] as WorkflowMode[]) {
+    assert.equal(policyModeForMode(mode, false), mode);
+    assert.equal(policyModeForMode(mode, true), mode);
+    assert.equal(isDirectorAuthoring(mode, false), false);
+  }
+  // Director without a validated bound run borrows Plan authority.
+  assert.equal(policyModeForMode("director", false), "plan");
+  assert.equal(isDirectorAuthoring("director", false), true);
+  // ANY validated bound run (ready/running/paused/complete/incomplete/
+  // interrupted) keeps the real mode and its full envelope.
+  assert.equal(policyModeForMode("director", true), "director");
+  assert.equal(isDirectorAuthoring("director", true), false);
+});
+
+test("tools: Director execution keeps the instrument set and unmanaged tools", () => {
+  const active = ["read", "bash", "write", "edit", "third_party_tool"];
+  const tools = directorModeTools(active);
+  for (const tool of DIRECTOR_TOOL_NAMES) {
+    assert.ok(tools.includes(tool), `${tool} must stay active`);
+  }
+  assert.ok(tools.includes("edit"));
+  assert.ok(tools.includes("write"));
+  assert.equal(tools.includes("plan_revision_done"), false);
+  assert.ok(tools.includes("third_party_tool"), "unmanaged tools never dropped");
+  assert.equal(new Set(tools).size, tools.length, "no duplicates");
+});
+
+test("cycle: the pure selector keeps Desktop on the four-mode ring", () => {
+  assert.deepEqual(modeCycleOrderFor(false), MODE_CYCLE_ORDER);
+  assert.equal(modeCycleOrderFor(false).includes("director"), false);
+  // Terminal ring: Default → Director → Plan → Orchestrator → Build → Default.
+  assert.deepEqual(modeCycleOrderFor(true), [
+    null,
+    "director",
+    "plan",
+    "orchestrator",
+    "build",
+  ]);
+  assert.deepEqual(TERMINAL_MODE_CYCLE_ORDER, modeCycleOrderFor(true));
+  // The ring still cycles and reaches every mode exactly once per lap.
+  const seen: WorkflowMode[] = [];
+  let mode: WorkflowMode = null;
+  for (let i = 0; i < 5; i += 1) {
+    mode = cycleMode(mode, 1, modeCycleOrderFor(true));
+    seen.push(mode);
+  }
+  assert.deepEqual(seen, ["director", "plan", "orchestrator", "build", null]);
+  assert.equal(cycleMode(null, -1, modeCycleOrderFor(true)), "build");
 });
