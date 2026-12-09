@@ -1,0 +1,614 @@
+import { createHash, randomUUID } from "node:crypto";
+import { AppPilotConsentAuthority, createAppPilotRoleCeiling, narrowChildConsentRequest, type ConfirmedGrantApproval, type ConsentPrompt, type ConsentRequest, type ConsentScope, type HumanCapturePolicy, type LiveRoleCeiling } from "./consent.ts";
+import { createAppPilotProviderGate, runGuardedAppPilotEffect, type AppPilotLiveContext } from "./enforcement.ts";
+import { APP_PILOT_CONTRACT_VERSION, type AppPilotTaskIdentity } from "./contracts.ts";
+import { AppPilotClient, NativeInputNotDispatched, type HelperOptions } from "./protocol.ts";
+import { decodeDiscovery, decodeCapture, NATIVE_PRIVACY_COVERAGE, type ExactObservedTarget, type Response as NativeWireResponse } from "./native-wire.ts";
+import { randomBytes } from "node:crypto";
+import type { NativeGrantWire } from "./native-grant-wire.ts";
+import type { InputIntent } from "./input.ts";
+import { AppPilotEvidenceStore, redactPngRegions, type EvidenceMetadata, type SafeActionLog } from "./evidence-store.ts";
+import { APP_PILOT_PRIVACY_MAP_MAX_LIFETIME_MS, createApprovedPrivacyMap, privacyMapAllows, privacyMaskRegions, recheckPrivacyMap, type ApprovedPrivacyMap, type HumanPrivacyApproval, type NativePrivacyMap, type PrivacyViewIdentity } from "./privacy-map.ts";
+import { APP_PILOT_ACTION_LIMIT_DEFAULT, AppPilotBackendError, type AppPilotBackend, type AppPilotBackendSession } from "./backend.ts";
+import { canonicalWindowsInputPayload, createWindowsAppPilotBackend, evaluateWindowsInput, windowsHelperTransportIdentity, windowsHumanInputAction, windowsNativeTicks } from "./windows-backend.ts";
+import type { AppPilotConfigValues } from "./config.ts";
+import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
+import { AppPilotTaskLifecycle, type TaskCustodyOutcome } from "./task-lifecycle.ts";
+import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
+
+/** The runtime seam is the public contract itself, not a second adapter version axis. */
+export const APP_PILOT_RUNTIME_VERSION = APP_PILOT_CONTRACT_VERSION;
+export type RuntimeHost = {
+  sessionManager: { getSessionId(): string; getCwd(): string; getBranchId?(): string | null; getRuntimeEpoch?(): string | number };
+  cwd: string;
+  model?: { provider: string; id: string };
+  /** Trusted host/test-owned storage base; never accepted through tool arguments. */
+  evidenceDirectory?: string;
+  /** Protected journal root supplied by the extension host only (<agentDir>/runtime/app-pilot/journal). */
+  journalDirectory?: string;
+  /** Native Win32 publication/lock provider. Absent => unqualified, and native effects stay blocked. */
+  journalNativePort?: JournalNativePort;
+  /** Packaged Win32 journal host executable; used only when no explicit port is supplied. */
+  journalHostPath?: string;
+  /** Externally proved publication/lock qualification. Never self-issued by the runtime. */
+  journalQualification?: unknown;
+};
+type Snapshot = { sessionId: string; cwd: string; model: string; provider: string; branch: string | null; epoch: string; generation: string };
+export type AppPilotGuardedAdapter = Readonly<{
+  run<T>(context: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object, prepare: () => Promise<T>, act: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
+  authorize(context: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object): Promise<{ allowed: boolean; reason: string }>;
+}>;
+
+/** Runtime owner is created only by the extension host, never from tool/model identity fields. */
+export class AppPilotSessionRuntime {
+  readonly generation = randomUUID();
+  readonly identity: AppPilotTaskIdentity;
+  readonly authority: AppPilotConsentAuthority;
+  readonly adapter: AppPilotGuardedAdapter;
+  readonly #host: RuntimeHost;
+  readonly #snapshot: Snapshot;
+  readonly #handles = new Set<object>();
+  #active = true;
+  #nativeClient: AppPilotClient | undefined;
+  #nativeSequence = 0;
+  readonly #backend: AppPilotBackend;
+  #capabilities: AppPilotBackendSession | undefined;
+  #capabilityRefusal: string | undefined;
+  #lifecycle!: AppPilotTaskLifecycle<AppPilotClient>;
+  readonly #journal: AppPilotExecutionJournal | undefined;
+  readonly #custody: AppPilotJournalCustody | undefined;
+  #helperBinding: { path: string; executable?: string; spawnProcess?: HelperOptions["spawnProcess"]; platform?: HelperOptions["platform"]; arch?: string; cleanupGuardian?: HelperOptions["cleanupGuardian"]; transportIdentity: string } | undefined;
+  readonly #evidence: AppPilotEvidenceStore;
+  /** View-bound privacy maps for captures that are still live in this exact attempt. */
+  readonly #privacyMaps = new Map<string, ApprovedPrivacyMap>();
+
+  constructor(host: RuntimeHost, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling?: LiveRoleCeiling, trustedTask?: AppPilotTaskIdentity, config?: AppPilotConfigValues, backend?: AppPilotBackend) {
+    this.#host = host;
+    this.#snapshot = snapshot(host, this.generation);
+    const identity = trustedTask ?? { rootId: this.generation, taskId: "standalone-app-pilot", attemptId: this.generation, sessionId: this.#snapshot.sessionId, environmentId: environmentId(this.#snapshot.cwd) };
+    if (![identity.rootId, identity.taskId, identity.attemptId, identity.sessionId, identity.environmentId].every((value) => typeof value === "string" && value.length > 0 && value.length <= 128) || identity.sessionId !== this.#snapshot.sessionId) throw new TypeError("trusted AppPilot task identity must match the live host session");
+    this.identity = Object.freeze({ ...identity });
+    // Resolve the platform backend once per session. An absent tuple, architecture or
+    // protocol leaves every native effect refused while construction stays lazy: no
+    // asset, PATH, process or network work happens here or on import.
+    this.#backend = backend ?? createWindowsAppPilotBackend();
+    try {
+      this.#capabilities = this.#backend.openSession({ sessionId: this.identity.sessionId, generation: this.generation, maxActions: config?.maxActionsPerSession ?? APP_PILOT_ACTION_LIMIT_DEFAULT });
+    } catch (error) {
+      this.#capabilities = undefined;
+      this.#capabilityRefusal = error instanceof AppPilotBackendError ? error.code : "APP_PILOT_BACKEND_UNAVAILABLE";
+    }
+    const evidencePolicy = config ? { retentionMs: Math.min(DEFAULT_EVIDENCE_POLICY.retentionMs, config.evidenceRetentionDays * 24 * 60 * 60 * 1000), maxBytes: Math.min(DEFAULT_EVIDENCE_POLICY.maxBytes, config.evidenceMaxMiB * 1024 * 1024) } : undefined;
+    this.#evidence = new AppPilotEvidenceStore({ owner: this.identity.taskId, sessionId: this.identity.sessionId, attemptId: this.identity.attemptId }, { ...(host.evidenceDirectory ? { baseDirectory: host.evidenceDirectory } : {}), ...(evidencePolicy ? { policy: evidencePolicy } : {}) });
+    // Passive until the first native attempt: opening the journal performs no I/O here.
+    const nativePort = host.journalNativePort ?? (host.journalHostPath ? createWin32JournalNativePort({ executable: host.journalHostPath }) : undefined);
+    const journalOptions = {
+      ...(nativePort ? { nativePort } : {}),
+      ...(host.journalQualification === undefined ? {} : { qualification: host.journalQualification }),
+    };
+    this.#journal = host.journalDirectory ? new AppPilotExecutionJournal(host.journalDirectory, journalOptions) : undefined;
+    this.#custody = this.#journal ? createJournalCustody(this.#journal, () => ({
+      run: this.identity.rootId,
+      attempt: this.identity.attemptId,
+      session: this.identity.sessionId,
+      task: this.identity.taskId,
+      generation: this.generation,
+      target: this.#snapshot.cwd,
+      route: `${this.#snapshot.provider}/${this.#snapshot.model}`,
+      branch: this.#snapshot.branch ?? "",
+      descriptor: this.#helperBinding?.transportIdentity ?? "unbound",
+    })) : undefined;
+    const role = createAppPilotRoleCeiling(roleCeiling ?? (() => true));
+    this.authority = new AppPilotConsentAuthority({ confirm }, role);
+    this.#lifecycle = new AppPilotTaskLifecycle<AppPilotClient>({
+      deadlineMs: 10_000,
+      closeTimeoutMs: 1_000,
+      ...(this.#custody ? { custody: this.#custody } : {}),
+      host: {
+        isLive: () => this.#active && sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation)),
+        fence: () => { this.#active = false; this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
+        preflight: async (descriptor) => {
+          if (!this.#helperBinding || descriptor.path !== this.#helperBinding.path) throw new Error("AppPilot helper binding changed");
+          this.#helperBinding.executable = this.#helperBinding.spawnProcess ? descriptor.path : (await this.#backend.resolveAssets(descriptor.path)).executable;
+        },
+        start: (descriptor) => {
+          const binding = this.#helperBinding;
+          if (!binding || descriptor.path !== binding.path) throw new Error("AppPilot helper binding changed");
+          if (!binding.executable) throw new Error("AppPilot helper preflight did not resolve an executable");
+          return AppPilotClient.start({ executable: binding.executable, sessionId: this.identity.sessionId, ...(binding.spawnProcess ? { spawnProcess: binding.spawnProcess } : {}), ...(binding.platform ? { platform: binding.platform } : {}), ...(binding.arch ? { arch: binding.arch } : {}), ...(binding.cleanupGuardian ? { cleanupGuardian: binding.cleanupGuardian } : {}), onGuardianStop: () => this.invalidate() });
+        },
+        initialize: async (client) => {
+          await client.initializeGrantChannel(this.identity, this.generation);
+          if (!this.#active || !sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation))) throw new Error("AppPilot runtime identity changed during helper startup");
+          this.#nativeClient = client;
+        },
+      },
+    });
+    this.registerStopHook(() => { this.#privacyMaps.clear(); });
+    this.registerStopHook(() => this.#evidence.cleanup());
+    const gate = createAppPilotProviderGate(this.authority);
+    const liveContext = (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">): AppPilotLiveContext => ({ ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "" });
+    const check = async (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object) => {
+      if (!this.isCurrent()) return { allowed: false, reason: "STALE_RUNTIME_IDENTITY" };
+      return gate({ ...liveContext(input), handle });
+    };
+    this.adapter = Object.freeze({
+      authorize: check,
+      run: async <T>(input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object, prepare: () => Promise<T>, act: (prepared: T, sequence: number) => Promise<void>, chunks = 1) => {
+        if (!this.#handles.has(handle)) return { allowed: false, reason: "UNKNOWN_RUNTIME_HANDLE" };
+        return this.#lifecycle.runOwned(() => runGuardedAppPilotEffect(() => check(input, handle), liveContext(input), prepare, act, chunks));
+      },
+    });
+  }
+
+  /** Union of automatic protected rectangles and the freshly human-approved app-specific policy.
+   *  Every capture is bound to one fresh, human-approved, view-bound privacy map. Missing,
+   *  stale, incomplete or unknown coverage fails closed before any durable store write, and
+   *  the exact geometry/protected regions/mask are rechecked again at provider use. */
+  async prepareRedactedCapture(image: { mimeType: string; bytes: string; frameId: string; capturedAtUtcTicks: string; width: number; height: number; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; privacyMap?: { version: 1; frameId: string; capturedAtUtcTicks: string; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; regions: readonly { x: number; y: number; width: number; height: number }[]; coverage?: "uia-only"; uncertainty?: "non-hwnd-overlay-and-custom-canvas-coverage-unknown" } }, observedFrameId: string, actionId?: string, signal?: AbortSignal, policy?: HumanCapturePolicy, view?: PrivacyViewIdentity): Promise<{ image: typeof image & { privacyMapTag: string }; evidence: EvidenceMetadata; privacyMap: ApprovedPrivacyMap }> {
+    if (signal?.aborted || !this.isCurrent() || image.mimeType !== "image/png") throw new Error("UNSAFE_CAPTURE_BLOCKED: stale or unsupported capture");
+    const map = image.privacyMap;
+    if (!map || map.version !== 1 || map.frameId !== image.frameId || map.capturedAtUtcTicks !== image.capturedAtUtcTicks || JSON.stringify(map.bounds) !== JSON.stringify(image.bounds) || !Array.isArray(map.regions)) throw new Error("UNSAFE_CAPTURE_BLOCKED: required native privacy map missing, stale or mismatched");
+    if (!policy || policy.coverage !== "human-defined-app-regions" || JSON.stringify(policy.bounds) !== JSON.stringify(image.bounds) || !policy.regions.length) throw new Error("PRIVACY_COVERAGE_BLOCKED: fresh human-defined app-specific mask policy required; UIA does not establish overlay/custom-canvas coverage");
+    const now = Date.now();
+    const native: NativePrivacyMap = {
+      version: 1, frameId: map.frameId, capturedAtUtcTicks: map.capturedAtUtcTicks, bounds: image.bounds,
+      regions: map.regions, coverage: map.coverage as NativePrivacyMap["coverage"],
+      uncertainty: map.uncertainty as NativePrivacyMap["uncertainty"], observedAt: now,
+    };
+    const approval: HumanPrivacyApproval = {
+      approvalId: `hp_${createHash("sha256").update(JSON.stringify([policy.windowHandle, policy.bounds, policy.regions])).digest("hex").slice(0, 32)}`,
+      windowHandle: policy.windowHandle, bounds: policy.bounds, regions: policy.regions,
+      coverage: "human-defined-app-regions", approvedAt: now, expiresAt: now + APP_PILOT_PRIVACY_MAP_MAX_LIFETIME_MS,
+      ...(view ? { view } : {}),
+    };
+    const created = createApprovedPrivacyMap({ native, approval, ...(view ? { view } : {}), now });
+    if (!created.ok) throw new Error(`UNSAFE_CAPTURE_BLOCKED [${created.code}]: ${created.reason}`);
+    // Recheck the freshly bound map right before the durable store write; a mask or geometry
+    // change between approval and storage must never be persisted as if it were covered.
+    const before = recheckPrivacyMap(created.map, { native, approval, ...(view ? { view } : {}), now });
+    if (!before.ok) throw new Error(`UNSAFE_CAPTURE_BLOCKED [${before.code}]: ${before.reason}`);
+    const regions = privacyMaskRegions(created.map);
+    const original = Buffer.from(image.bytes, "base64");
+    try {
+      const redacted = redactPngRegions(original, image.width, image.height, regions);
+      original.fill(0);
+      const evidence = await this.#lifecycle.runOwned(() => this.#evidence.putRedacted({ bytes: redacted, width: image.width, height: image.height, frameId: image.frameId, observedFrameId, bounds: image.bounds, regions, actionId }));
+      // Cancellation never awaits stop/cleanup from inside a tracked operation (self-deadlock) and never
+      // deletes stored evidence before the owning lifecycle has drained its operations.
+      if (signal?.aborted) { this.invalidate(); throw new Error("CAPTURE_CANCELLED: runtime retired; evidence cleanup is owned by the lifecycle drain"); }
+      this.#privacyMaps.set(evidence.captureId, created.map);
+      return { image: { ...image, bytes: redacted.toString("base64"), privacyMapTag: created.map.maskTag }, evidence, privacyMap: created.map };
+    } finally { original.fill(0); }
+  }
+  /**
+   * Recheck the exact view-bound privacy map immediately before provider use. The caller
+   * supplies only live host facts (never captured text/labels/pixels); an absent map, an
+   * expired approval or any geometry/region/mask drift returns false. It never throws and
+   * never restores authority.
+   */
+  recheckPrivacyForProviderUse(captureId: string, current: { view?: PrivacyViewIdentity; native?: NativePrivacyMap; approval?: HumanPrivacyApproval } = {}): boolean {
+    if (!this.isCurrent()) return false;
+    return privacyMapAllows(this.#privacyMaps.get(captureId), current);
+  }
+  privacyMapFor(captureId: string): ApprovedPrivacyMap | undefined { return this.#privacyMaps.get(captureId); }
+  async readEvidence(captureId: string, handle: object, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }> {
+    if (!this.isCurrent()) throw new Error("STALE_RUNTIME_IDENTITY");
+    const context = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
+    const allowed = await this.authority.authorize(handle, context);
+    if (!allowed.allowed || !this.isCurrent()) throw new Error(allowed.reason);
+    const record = await this.#lifecycle.runOwned(() => this.#evidence.get(captureId, { owner: this.identity.taskId, sessionId: this.identity.sessionId, attemptId: this.identity.attemptId }));
+    // Authority or runtime identity may have been revoked while the read was in flight; bytes for a
+    // revoked/stale context are zeroed and never returned to the caller.
+    const afterRead = await this.authority.authorize(handle, context).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
+    if (!this.isCurrent() || !afterRead.allowed) {
+      record.bytes.fill(0);
+      throw new Error("STALE_RUNTIME_IDENTITY");
+    }
+    return record;
+  }
+  listEvidence(): EvidenceMetadata[] { return this.#evidence.list({ owner: this.identity.taskId, sessionId: this.identity.sessionId, attemptId: this.identity.attemptId }); }
+  /** Bounded, immutable action metadata for this runtime's fixed task/session scope only. */
+  listActionEvidence(): readonly SafeActionLog[] {
+    if (!this.#active || !this.isCurrent()) throw new Error("STALE_RUNTIME_IDENTITY");
+    return Object.freeze(this.#evidence.logs.slice(0, 500).map((row) => Object.freeze({ actionId: row.actionId, frameId: row.frameId, action: row.action, outcome: row.outcome, createdAt: row.createdAt })));
+  }
+  async logAction(action: string, frameId: string, outcome: "captured" | "blocked" | "failed"): Promise<void> { await this.#lifecycle.runOwned(() => this.#evidence.logAction(action, frameId, outcome)); }
+  /** Own the whole composite pipeline as one tracked lifecycle operation, registered before its first await.
+   *  A refused registration (already fenced/stopped/not-live) performs no work at all and is reported as a
+   *  fail-closed denial instead of a detached rejection; the pipeline body never runs in that case. The
+   *  refusal reason is resolved by the caller so that an already-revoked grant keeps its established
+   *  grant/lifecycle reason instead of being relabelled as an identity fence. */
+  runOwnedForLifecycle<T>(factory: () => Promise<T>, refused: () => T | Promise<T>): Promise<T> {
+    return this.#lifecycle.runOwned(factory).catch(async (error: unknown) => {
+      const message = error instanceof Error ? error.message : "";
+      if (/fenced|no longer live/u.test(message)) return refused();
+      throw error;
+    });
+  }
+  /** Established external reason ordering for a call that arrives after retirement: a handle whose grant is
+   *  itself dead (revoked, expired, or never issued) keeps the module's existing grant/lifecycle reason
+   *  (NO_LIVE_GRANT), while a genuinely new fenced or never-started pipeline with no consultable dead grant
+   *  still fails closed as STALE_RUNTIME_IDENTITY. This only reports a reason; it never revives authority. */
+  /** Probes a (normally dead) grant only to recover its refusal reason; effect/operation never authorize anything here. */
+  async retiredReason(handle: object | undefined, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation"> & Partial<Pick<AppPilotLiveContext, "effect" | "operation">>): Promise<string> {
+    if (!handle || typeof handle !== "object") return "STALE_RUNTIME_IDENTITY";
+    // The probe reports only NO_LIVE_GRANT vs STALE_RUNTIME_IDENTITY; a live grant can never survive this fence.
+    const probe = await this.authority.authorize(handle, { ...input, effect: input.effect ?? "capture", operation: input.operation ?? "capture", task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "" }).catch(() => undefined);
+    return probe && probe.allowed === false && probe.reason === "NO_LIVE_GRANT" ? "NO_LIVE_GRANT" : "STALE_RUNTIME_IDENTITY";
+  }
+
+  /** One native effect gate; the ledger owns both capability and per-session cap accounting. */
+  #capability(capability: string): { allowed: boolean; reason: string } {
+    if (!this.#capabilities) return { allowed: false, reason: this.#capabilityRefusal ?? "APP_PILOT_BACKEND_UNAVAILABLE" };
+    return this.#capabilities.require(capability);
+  }
+  /** Settle one admitted effect after the wire sequence advanced; refusals consume nothing. */
+  #settle(capability: string): void { this.#capabilities?.consume(capability); }
+
+  /** Frozen platform/backend descriptor for this session; contains no live asset bytes. */
+  backendDescriptor() { return this.#backend.describe(); }
+
+  /** Per-session capability/cap accounting snapshot. It never grants authority. */
+  capabilitySnapshot() { return this.#capabilities?.snapshot(); }
+
+  /** Passive lifecycle snapshot for actionable diagnostics; never starts or stops anything. */
+  lifecycleStatus() { return this.#lifecycle.status(); }
+
+  /**
+   * Passive journal qualification/port snapshot for diagnostics. It never opens,
+   * scans or writes the store and never grants an effect; qualification remains a
+   * host-supplied fact and the store clearance is re-checked at admission.
+   */
+  journalStatus() {
+    if (!this.#journal) return Object.freeze({ supplied: false as const, port: "none" as const, qualified: false, writeThrough: false, noReplace: false, lockFilePersistent: false, ownerAclVerified: false, blocker: "JOURNAL_NOT_SUPPLIED" as const });
+    const described = this.#journal.describe();
+    return Object.freeze({ supplied: true as const, ...described, blocker: described.qualified ? null : "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" as const });
+  }
+  isCurrent(): boolean {
+    if (!this.#active) return false;
+    if (sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation))) return true;
+    this.invalidate();
+    return false;
+  }
+  /** Bind disclosure/tool preflight to the SDK request's explicit active provider/model. */
+  isCurrentFor(provider: string, model: string): boolean {
+    return this.isCurrent() && this.#snapshot.provider === provider && this.#snapshot.model === model;
+  }
+  async requestHumanGrant(proposal: Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model">): Promise<{ granted: boolean; handle?: object; reason: string }> {
+    if (!this.isCurrent() || !this.#host.model) return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
+    const before = snapshot(this.#host, this.generation);
+    const request: ConsentRequest = { ...proposal, task: this.identity, environmentId: this.identity.environmentId, provider: this.#host.model.provider, model: this.#host.model.id } as ConsentRequest;
+    const result = await this.authority.requestHumanGrant(request);
+    if (!result.granted || !result.handle) return result;
+    // A dialog may resolve after a session, task, environment, or model switch. Never keep that grant.
+    if (!this.isCurrent() || !sameSnapshot(before, snapshot(this.#host, this.generation))) {
+      this.authority.revoke(result.handle);
+      return { granted: false, reason: "HOST_CONTEXT_CHANGED_DURING_CONFIRMATION" };
+    }
+    this.#handles.add(result.handle);
+    return result;
+  }
+
+  /**
+   * Adopts a host-published child grant without a second human dialog.
+   *
+   * The Workflow host already had the human confirm the parent target and the
+   * handoff; this method rebuilds the child request from the human-approved
+   * parent scope, rebases only the child task identity/destination, and narrows
+   * with the same subset rules the human approved. A widening or an expired
+   * envelope is refused. The resulting grant is bound to THIS runtime's identity.
+   */
+  async adoptHostGrant(binding: {
+    parentScope: ConsentRequest;
+    destination: Readonly<{ provider: string; model: string }>;
+    expiresAt: number;
+    approval: ConfirmedGrantApproval;
+  }): Promise<{ granted: boolean; handle?: object; reason: string }> {
+    if (!this.isCurrent() || !this.#host.model) {
+      return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
+    }
+    const model = this.#host.model;
+    if (binding.destination.provider !== model.provider || binding.destination.model !== model.id) {
+      return { granted: false, reason: "DESTINATION_MISMATCH" };
+    }
+    const now = Date.now();
+    const remaining = Math.min(binding.expiresAt - now, 60 * 60_000);
+    if (!Number.isFinite(remaining) || remaining < 1000) {
+      return { granted: false, reason: "GRANT_EXPIRED" };
+    }
+    const parentLifetime = binding.parentScope.lifetimeMs ?? 15 * 60_000;
+    const child: ConsentRequest = {
+      ...binding.parentScope,
+      task: { ...this.identity },
+      environmentId: this.identity.environmentId,
+      provider: binding.destination.provider,
+      model: binding.destination.model,
+      lifetimeMs: Math.min(parentLifetime, remaining),
+    };
+    const narrowed = narrowChildConsentRequest(binding.parentScope, child, {
+      allowDestinationChange: true,
+      allowIdentityRebase: true,
+    });
+    if (!narrowed) return { granted: false, reason: "SCOPE_WIDENED" };
+    const result = this.authority.adoptConfirmedGrant(narrowed, binding.approval);
+    if (!result.granted || !result.handle) return result;
+    this.#handles.add(result.handle);
+    return result;
+  }
+
+  /** Passive read of an existing handle's expiry; never mints authority. */
+  grantLifetime(handle: NonNullable<AppPilotLiveContext["handle"]>): number | undefined {
+    return this.authority.nativeLifetime(handle);
+  }
+
+  /** Passive read of the live approved scope for publishing a host handoff. */
+  approvedScope(handle: NonNullable<AppPilotLiveContext["handle"]>): ConsentScope | undefined {
+    return this.authority.scopeFor(handle);
+  }
+  /** Lazily launch the known helper only for an explicit runtime operation; never used by import/status/authorize. */
+  async startNativeHelper(executable: string, testTransport?: Pick<HelperOptions, "spawnProcess" | "platform" | "arch" | "cleanupGuardian">): Promise<void> {
+    if (!this.isCurrent()) throw new Error("AppPilot runtime is inactive");
+    const binding = { path: executable, ...testTransport, transportIdentity: windowsHelperTransportIdentity(testTransport) };
+    if (this.#helperBinding) {
+      if (this.#helperBinding.path !== binding.path || this.#helperBinding.transportIdentity !== binding.transportIdentity) throw new Error("AppPilot helper cannot be rebound");
+    } else this.#helperBinding = binding;
+    try { await this.#lifecycle.start({ path: executable, transportIdentity: binding.transportIdentity }); }
+    catch (error) { void this.stopAndDrain().catch(() => {}); throw error; }
+  }
+  async admitNativeInput(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, frame: string, target: ExactObservedTarget, intent: InputIntent): Promise<NativeInputOutcome> {
+    const capability = this.#capability("input");
+    if (!capability.allowed) return { allowed: false, reason: capability.reason, delivery: "not-delivered" };
+    // No native effect may precede a durable intent ACK; a drain never restores this gate.
+    const custodyDecision = this.#custody?.effectDecision();
+    if (custodyDecision && !custodyDecision.allowed) return { allowed: false, reason: custodyDecision.reason, delivery: "not-delivered" };
+    const client = this.#nativeClient;
+    const action = intent.action;
+    if (!client || !this.isCurrent() || input.effect !== "native-action" || input.operation !== action || !windowsHumanInputAction(action) || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE", delivery: "not-delivered" };
+    const context: AppPilotLiveContext = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
+    const checked = await this.authority.authorize(handle, context);
+    if (!checked.allowed || !this.isCurrent()) return { allowed: false, reason: this.isCurrent() ? checked.reason : "STALE_RUNTIME_IDENTITY", delivery: "not-delivered" };
+    const expiresAt = this.authority.nativeLifetime(handle), now = Date.now();
+    if (!expiresAt || expiresAt <= now) return { allowed: false, reason: "NO_LIVE_GRANT", delivery: "not-delivered" };
+    let payload: string;
+    try { payload = canonicalWindowsInputPayload(intent); }
+    catch { return { allowed: false, reason: "INVALID_INPUT_PROPOSAL", delivery: "not-delivered" }; }
+    const sequence = this.#nativeSequence + 1;
+    const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: context.appId, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose: "input", operation: "input", windowHandle: target.windowHandle, frameId: target.frameId, frame, x: target.x, y: target.y, width: target.width, height: target.height, dpiX: target.dpiX, dpiY: target.dpiY, capturedAtUtcTicks: target.capturedAtUtcTicks, payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs: now, expiresAtMs: Math.min(expiresAt, now + 30_000) };
+    if (message.expiresAtMs <= now) return { allowed: false, reason: "GRANT_EXPIRED", delivery: "not-delivered" };
+    try {
+      const result = await this.#lifecycle.runOwned(() => client.submitAuthenticatedGrant(message));
+      const receipt = result.admission!;
+      if (receipt.consumedSequence !== null) { this.#nativeSequence = receipt.consumedSequence; this.#settle("input"); }
+      if (receipt.outcome === "refused" || receipt.outcome === "uncertain") {
+        // Retirement does not convert a known pre-effect refusal into uncertain delivery,
+        // nor does it prove independent cleanup after a potentially partial delivery.
+        this.invalidate();
+        return { allowed: false, reason: result.code, delivery: receipt.outcome === "refused" ? "not-delivered" : "uncertain" };
+      }
+      const after = await this.authority.authorize(handle, context).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
+      const stillAllowed = this.isCurrent() && after.allowed;
+      if (receipt.outcome === "no-input") return { allowed: stillAllowed, reason: stillAllowed ? result.code : "AUTHORITY_REVOKED_DURING_NATIVE_ADMISSION", delivery: "no-input" };
+      if (!stillAllowed) return { allowed: false, reason: "AUTHORITY_REVOKED_DURING_NATIVE_ADMISSION", delivery: "uncertain" };
+      return { allowed: true, reason: result.code, delivery: "delivered" };
+    } catch (error) {
+      if (error instanceof NativeInputNotDispatched) { this.invalidate(); return { allowed: false, reason: "NATIVE_INPUT_NOT_DISPATCHED", delivery: "not-delivered" }; }
+      if (!this.isCurrent()) return { allowed: false, reason: "STALE_RUNTIME_IDENTITY", delivery: "uncertain" };
+      this.invalidate();
+      return { allowed: false, reason: "NATIVE_INPUT_UNCERTAIN", delivery: "uncertain" };
+    }
+  }
+  async admitNativeGrant(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, frame: string, observedTarget?: ExactObservedTarget): Promise<{ allowed: boolean; reason: string; observation?: unknown }> {
+    const capabilityName = observedTarget ? "capture" as const : "observe" as const;
+    const capability = this.#capability(capabilityName);
+    if (!capability.allowed) return { allowed: false, reason: capability.reason };
+    // Never dispatch observation/capture without a durable, qualified intent ACK.
+    const custodyDecision = this.#custody?.effectDecision();
+    if (custodyDecision && !custodyDecision.allowed) return { allowed: false, reason: custodyDecision.reason };
+    const client = this.#nativeClient;
+    if (!client || !this.isCurrent() || input.effect !== "capture" || input.operation !== (observedTarget ? "capture" : "observe") || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE" };
+    const context: AppPilotLiveContext = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
+    const check = await this.adapter.authorize(input, handle);
+    if (!check.allowed || !this.isCurrent()) return check.allowed ? { allowed: false, reason: "STALE_RUNTIME_IDENTITY" } : check;
+    const expiresAt = this.authority.nativeLifetime(handle);
+    if (!expiresAt) return { allowed: false, reason: "NO_LIVE_GRANT" };
+    const now = Date.now(), issuedAtMs = now, expiresAtMs = Math.min(expiresAt, now + 30_000);
+    if (expiresAtMs <= now) return { allowed: false, reason: "GRANT_EXPIRED" };
+    const sequence = this.#nativeSequence + 1;
+    const payload = JSON.stringify({ operation: observedTarget ? "capture" : "observe", app: context.appId, processId: context.processId, ...(observedTarget ?? {}) });
+    const purpose = observedTarget ? "observed-target" as const : "discovery" as const;
+    const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: context.appId, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose, operation: observedTarget ? "capture" : "observe", windowHandle: observedTarget?.windowHandle ?? "0", frameId: observedTarget?.frameId ?? "", frame, x: observedTarget?.x ?? 0, y: observedTarget?.y ?? 0, width: observedTarget?.width ?? 0, height: observedTarget?.height ?? 0, dpiX: observedTarget?.dpiX ?? 0, dpiY: observedTarget?.dpiY ?? 0, capturedAtUtcTicks: observedTarget?.capturedAtUtcTicks ?? "0", payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs, expiresAtMs };
+    let admitted: NativeWireResponse;
+    try { admitted = await this.#lifecycle.runOwned(() => client.submitAuthenticatedGrant(message)); }
+    catch {
+      const stillAllowed = await this.authority.authorize(handle, context).then(value => value.allowed).catch(() => false);
+      if (stillAllowed) return { allowed: false, reason: this.isCurrent() ? "NATIVE_ADMISSION_TRANSPORT_FAILED" : "STALE_RUNTIME_IDENTITY" };
+      // A grant revoked while the admission was in flight keeps its established revocation reason even
+      // though the same revoke also fences the runtime: a dead grant is reported before the identity fence.
+      return { allowed: false, reason: "AUTHORITY_REVOKED_DURING_NATIVE_ADMISSION" };
+    }
+    const after = await this.authority.authorize(handle, context).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
+    if (!this.isCurrent() || !after.allowed) return { allowed: false, reason: "AUTHORITY_REVOKED_DURING_NATIVE_ADMISSION" };
+    const receipt = admitted.admission!;
+    if (receipt.consumedSequence === null) this.invalidate();
+    else { this.#nativeSequence = receipt.consumedSequence; this.#settle(capabilityName); }
+    if (receipt.outcome === "truncated" && !decodeDiscovery(admitted.payload, true, message)) {
+      this.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" };
+    }
+    if (receipt.outcome === "observed" && !observedTarget && !decodeDiscovery(admitted.payload, false, message)) {
+      this.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" };
+    }
+    return receipt.outcome === "observed" ? { allowed: true, reason: admitted.code, observation: admitted.payload } : { allowed: false, reason: admitted.code };
+  }
+  registerStopHook(hook: () => void | Promise<void>): () => void { return this.#lifecycle.registerCleanup(hook); }
+  /** Strict, memoized shutdown owned by the task lifecycle. */
+  stopAndDrain(reason: TaskCustodyOutcome = "shutdown"): Promise<void> {
+    const stop = this.#lifecycle.stopAndDrain(reason);
+    // Publish every terminal/drain receipt first, then release the native host.
+    if (this.#journal) void stop.then(() => this.#journal?.close().catch(() => {}), () => this.#journal?.close().catch(() => {}));
+    return stop;
+  }
+  revoke(handle?: NonNullable<AppPilotLiveContext["handle"]>, reason: TaskCustodyOutcome = "shutdown"): void {
+    if (handle && !this.#handles.has(handle)) return;
+    this.authority.revoke(handle);
+    if (handle) this.#handles.delete(handle); else this.#handles.clear();
+    void this.stopAndDrain(reason).catch(() => {});
+  }
+  invalidate(reason: TaskCustodyOutcome = "shutdown"): void {
+    if (!this.#active) return;
+    this.#active = false;
+    this.authority.revoke(); this.#handles.clear();
+    this.#capabilities?.retire("SESSION_RETIRED");
+    void this.stopAndDrain(reason).catch(() => {});
+  }
+}
+
+/** Versioned trusted seam for later Workflow task factories. Do not call with model/tool JSON. */
+export function createTrustedAppPilotTaskRuntime(version: typeof APP_PILOT_RUNTIME_VERSION, host: RuntimeHost, task: AppPilotTaskIdentity, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling: LiveRoleCeiling): AppPilotSessionRuntime {
+  if (version !== APP_PILOT_RUNTIME_VERSION) throw new TypeError("unsupported AppPilot runtime factory version");
+  return new AppPilotSessionRuntime(host, confirm, roleCeiling, task);
+}
+
+/** Explicit package-export discovery seam. A host injects trusted identity/consent/policy;
+ * there is no global bus, Workflow import, model-controlled identity, or authority recovery. */
+export function discoverTrustedAppPilotAdapter(version: typeof APP_PILOT_RUNTIME_VERSION, host: RuntimeHost, task: AppPilotTaskIdentity, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling: LiveRoleCeiling): Readonly<{ version: typeof APP_PILOT_RUNTIME_VERSION; runtime: AppPilotSessionRuntime; capabilities: AppPilotNodeCapabilityFactory }> {
+  const runtime = createTrustedAppPilotTaskRuntime(version, host, task, confirm, roleCeiling);
+  return Object.freeze({ version, runtime, capabilities: createAppPilotNodeCapabilityFactory(runtime) });
+}
+
+type NativeInputOutcome = { allowed: boolean; reason: string; delivery: "not-delivered" | "no-input" | "delivered" | "uncertain" };
+export type AppPilotNodeCapabilityFactory = Readonly<{
+  observeNative(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, deliver: (observation: unknown) => Promise<unknown>, signal?: AbortSignal): Promise<{ allowed: boolean; reason: string; delivered?: unknown }>;
+  observe<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
+  disclose<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
+  act<T>(handle: object, operation: AppPilotLiveContext["operation"], target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, perform: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
+  actNative(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, intent: InputIntent): Promise<NativeInputOutcome>;
+  lookupEvidence(handle: object, captureId: string, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }>;
+  parentSafeReference(metadata: EvidenceMetadata): Readonly<{ captureId: string; sha256: string; frameId: string; observedFrameId: string; actionId: string; outcome: EvidenceMetadata["outcome"]; width: number; height: number; bounds: EvidenceMetadata["bounds"]; createdAt: number }>;
+}>;
+
+/** Concrete Node composition for provider boundaries; effect classes are selected here, not from model claims. */
+export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRuntime): AppPilotNodeCapabilityFactory {
+  return Object.freeze({
+    observeNative: (handle, target, frame, deliver, signal) => runtime.runOwnedForLifecycle<{ allowed: boolean; reason: string; delivered?: unknown }>(async () => {
+      const context = { ...target, effect: "capture" as const, operation: "capture" as const };
+      const allowed = async () => {
+        if (runtime.isCurrent()) return runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
+        // A retired runtime keeps its handle's dead-grant reason instead of relabelling the refusal as an
+        // identity fence; this only reports a reason and never revives authority.
+        return { allowed: false, reason: await runtime.retiredReason(handle, target) };
+      };
+      try {
+        if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
+        let decision = await allowed();
+        if (!decision.allowed) return { allowed: false, reason: decision.reason };
+        const discovered = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "observe" }, frame);
+        if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
+        if (!discovered.allowed || !discovered.observation || !runtime.isCurrent()) {
+          if (runtime.isCurrent()) runtime.invalidate();
+          return { allowed: false, reason: discovered.reason || "DISCOVERY_DENIED" };
+        }
+        const discovery = decodeDiscovery(discovered.observation, false);
+        if (!discovery?.target) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" }; }
+        decision = await allowed(); // discovery and capture are separate, independently authorized commands
+        if (!decision.allowed) return { allowed: false, reason: decision.reason };
+        const captured = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "capture" }, frame, discovery.target);
+        if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
+        if (!captured.allowed || !captured.observation || !runtime.isCurrent()) {
+          if (runtime.isCurrent()) runtime.invalidate();
+          return { allowed: false, reason: captured.reason || "CAPTURE_DENIED" };
+        }
+        const image = decodeCapture(captured.observation, discovery.target);
+        if (!image) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_CAPTURE_REPLY" }; }
+        if (image.privacyCoverage !== NATIVE_PRIVACY_COVERAGE) return { allowed: false, reason: "PRIVACY_COVERAGE_BLOCKED: native inspection cannot establish non-HWND overlay/custom-canvas coverage" };
+        const privacyPolicy = runtime.authority.approvedCapturePolicy(handle);
+        if (!privacyPolicy || privacyPolicy.windowHandle !== discovery.target.windowHandle || JSON.stringify(privacyPolicy.bounds) !== JSON.stringify(image.bounds)) return { allowed: false, reason: "PRIVACY_COVERAGE_BLOCKED: approved target/window geometry or DPI changed; refresh human mask policy" };
+        const prepared = await runtime.prepareRedactedCapture(image, discovery.target.frameId, undefined, signal, privacyPolicy, {
+          appId: target.appId, processId: target.processId, processStartTime: String(target.processStartTime), windowHandle: discovery.target.windowHandle,
+        });
+        const redactedImage = { ...prepared.image, evidence: prepared.evidence };
+        decision = await allowed(); // revalidate after redaction/storage and immediately before disclosure
+        if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason };
+        if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
+        const delivered = await deliver(redactedImage);
+        decision = await allowed(); // async delivery may overlap revoke, model switch, or branch replacement
+        if (!decision.allowed) return { allowed: false, reason: decision.reason };
+        if (!runtime.isCurrent()) return { allowed: false, reason: "STALE_RUNTIME_IDENTITY" };
+        return { allowed: true, reason: "GUARDED_VISUAL_DELIVERY_COMPLETED", delivered };
+      } catch (error) {
+        if (error instanceof Error && error.message.includes("PRIVACY_COVERAGE_BLOCKED")) return { allowed: false, reason: "PRIVACY_COVERAGE_BLOCKED" };
+        // A transport/protocol/shape uncertainty invalidates frame state and the worker;
+        // it must never be converted into a retry or a model-visible fallback.
+        runtime.invalidate();
+        return { allowed: false, reason: "NATIVE_OBSERVATION_UNCERTAIN" };
+      }
+    }, async () => ({ allowed: false, reason: await runtime.retiredReason(handle, target) })),
+    observe: (handle, target, prepare, deliver) => runtime.adapter.run({ ...target, effect: "capture", operation: "observe" }, handle, prepare, async (prepared) => deliver(prepared)),
+    disclose: (handle, target, prepare, deliver) => runtime.adapter.run({ ...target, effect: "capture", operation: "capture" }, handle, prepare, async (prepared) => deliver(prepared)),
+    act: (handle, operation, target, prepare, perform, chunks = 1) => runtime.adapter.run({ ...target, effect: "native-action", operation }, handle, prepare, perform, chunks),
+    lookupEvidence: (handle, captureId, target) => runtime.readEvidence(captureId, handle, { ...target, effect: "capture", operation: "capture" }),
+    parentSafeReference: (metadata) => Object.freeze({ captureId: metadata.captureId, sha256: metadata.sha256, frameId: metadata.frameId, observedFrameId: metadata.observedFrameId, actionId: metadata.actionId, outcome: metadata.outcome, width: metadata.width, height: metadata.height, bounds: Object.freeze({ ...metadata.bounds }), createdAt: metadata.createdAt }),
+    actNative: (handle, target, frame, intent) => runtime.runOwnedForLifecycle<NativeInputOutcome>(async () => {
+      const action = intent?.action;
+      if (!windowsHumanInputAction(action)) return { allowed: false, reason: "INPUT_ACTION_UNSUPPORTED", delivery: "not-delivered" };
+      const context = { ...target, effect: "native-action" as const, operation: action };
+      const authorize = () => runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
+      let decision = await authorize();
+      if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason, delivery: "not-delivered" };
+      // Discovery and pixel capture are independently authorized; neither is inferred from the action grant.
+      const discovery = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "observe" }, frame);
+      if (!discovery.allowed || !discovery.observation || !runtime.isCurrent()) return { allowed: false, reason: discovery.reason || "DISCOVERY_DENIED", delivery: "not-delivered" };
+      const found = decodeDiscovery(discovery.observation, false);
+      if (!found?.target) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY", delivery: "not-delivered" }; }
+      decision = await authorize();
+      if (!decision.allowed) return { allowed: false, reason: decision.reason, delivery: "not-delivered" };
+      const capture = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "capture" }, frame, found.target);
+      if (!capture.allowed || !capture.observation || !runtime.isCurrent()) return { allowed: false, reason: capture.reason || "CAPTURE_DENIED", delivery: "not-delivered" };
+      const image = decodeCapture(capture.observation, found.target);
+      if (!image || image.privacyCoverage !== NATIVE_PRIVACY_COVERAGE) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_CAPTURE_REPLY", delivery: "not-delivered" }; }
+      // Input frame validation uses this capture only in bounded memory; it is neither stored nor disclosed.
+      const capturedTarget = Object.freeze({ ...found.target, frameId: image.frameId, capturedAtUtcTicks: image.capturedAtUtcTicks });
+      // Fresh target/frame/DPI policy is evaluated by the Windows backend, never inline here.
+      const proposalCheck = evaluateWindowsInput(capturedTarget, intent);
+      if (!proposalCheck.allowed) return { allowed: false, reason: proposalCheck.code, delivery: "not-delivered" };
+      decision = await authorize();
+      if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason, delivery: "not-delivered" };
+      const outcome = await runtime.admitNativeInput(handle, context, frame, capturedTarget, intent);
+      if (outcome.delivery !== "no-input") await runtime.logAction(action, capturedTarget.frameId, actionOutcome(outcome.delivery)).catch(() => {});
+      // The input may have landed while authority or session identity changed underneath it:
+      // that is uncertain delivery, never a clean pass and never a claimed clean rollback.
+      if (outcome.delivery !== "delivered") return outcome;
+      const afterAction = await authorize();
+      if (!afterAction.allowed || !runtime.isCurrent()) return { allowed: false, reason: "AUTHORITY_REVOKED_AFTER_ACTION", delivery: "uncertain" };
+      return outcome;
+    }, async () => ({ allowed: false, reason: await runtime.retiredReason(handle, target), delivery: "not-delivered" as const })),
+  });
+}
+
+export function parseConsentProposal(args: string): Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model"> | undefined {
+  try {
+    const parsed = JSON.parse(args) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    if (["task", "environmentId", "provider", "model", "approved", "grantId", "rootId", "taskId", "attemptId", "sessionId"].some((key) => Object.hasOwn(parsed, key))) return undefined;
+    const proposal = parsed;
+    if (Object.keys(proposal).some((key) => !["appId", "executable", "processId", "processStartTime", "data", "capturePolicy", "origins", "operations", "lifetimeMs", "exactAction"].includes(key))) return undefined;
+    return proposal as Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model">;
+  } catch { return undefined; }
+}
+function snapshot(host: RuntimeHost, generation: string): Snapshot {
+  return { sessionId: host.sessionManager.getSessionId(), cwd: host.sessionManager.getCwd() || host.cwd, model: host.model?.id ?? "", provider: host.model?.provider ?? "", branch: host.sessionManager.getBranchId?.() ?? null, epoch: String(host.sessionManager.getRuntimeEpoch?.() ?? "stable"), generation };
+}
+function sameSnapshot(a: Snapshot, b: Snapshot): boolean { return a.sessionId === b.sessionId && normalizePath(a.cwd) === normalizePath(b.cwd) && a.model === b.model && a.provider === b.provider && a.branch === b.branch && a.epoch === b.epoch && a.generation === b.generation; }
+function actionOutcome(delivery: NativeInputOutcome["delivery"]): "captured" | "blocked" | "failed" {
+  if (delivery === "delivered") return "captured";
+  if (delivery === "uncertain") return "failed";
+  return "blocked";
+}
+/** Bounded single-line frame label: no control code point is accepted. */
+function isFrameLabel(value: string): boolean {
+  if (typeof value !== "string" || value.length < 1 || value.length > 256) return false;
+  for (const character of value) { const code = character.codePointAt(0) ?? 0; if (code < 0x20) return false; }
+  return true;
+}
+function normalizePath(value: string): string { return value.replaceAll("\\", "/").replace(/\/$/u, "").toLowerCase(); }
+function environmentId(cwd: string): string { return `standalone:${createHash("sha256").update(normalizePath(cwd)).digest("hex").slice(0, 24)}`; }

@@ -20,6 +20,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { builtinModules } from "node:module";
 import os from "node:os";
@@ -206,13 +207,34 @@ function checkManifest(dir, pkg, errors) {
     "files[] must be a non-empty array",
   );
   for (const f of pkg.files ?? []) {
+    const managedNativeOutput = pkg.name === "@dieulc/app-pilot" && f === "native/artifacts/win-x64";
     need(
-      fs.existsSync(path.join(dir, f)),
+      managedNativeOutput || fs.existsSync(path.join(dir, f)),
       `files[] entry does not exist: ${f}`,
     );
   }
 
   return entries;
+}
+
+/**
+ * True when `rel` is inside the published file set. `files[]` may name a
+ * directory (`src/`), which publishes every file below it.
+ */
+function isPublishedPath(_dir, pkg, rel) {
+  const normalized = String(rel).replace(/\\/g, "/");
+  for (const entry of pkg.files ?? []) {
+    const file = String(entry).replace(/\\/g, "/").replace(/\/$/, "");
+    if (normalized === file) return true;
+    if (normalized.startsWith(`${file}/`)) return true;
+  }
+  return false;
+}
+
+// npm manifests name the package, not an individual public export subpath.
+export function packageNameForImport(spec) {
+  const segments = spec.split("/");
+  return segments.slice(0, spec.startsWith("@") ? 2 : 1).join("/");
 }
 
 function checkImports(dir, pkg, errors) {
@@ -222,19 +244,27 @@ function checkImports(dir, pkg, errors) {
 
   for (const file of walkSourceFiles(dir)) {
     if (TEST_FILE_RE.test(file)) continue;
+    // Dev-only modules (test support, recording fixtures, `scripts/` helpers)
+    // are never packed, so reaching a sibling package from them cannot break a
+    // tarball. That is how a Workflow test drives the real AppPilot public
+    // module without declaring AppPilot as a dependency of Workflow. Published
+    // files keep the strict rule, and the packed import closure in
+    // checkPack() enforces it against the actual tarball file set.
+    const published = isPublishedPath(dir, pkg, path.relative(dir, file));
     for (const spec of collectSpecifiers(fs.readFileSync(file, "utf8"))) {
       const rel = path.relative(dir, file);
       if (spec.startsWith("node:") || BUILTINS.has(spec)) continue;
       if (RELATIVE_IMPORT_RE.test(spec)) {
         const abs = path.resolve(path.dirname(file), spec);
-        if (abs !== dir && !abs.startsWith(relPrefix)) {
+        if (published && abs !== dir && !abs.startsWith(relPrefix)) {
           errors.push(`${rel}: relative import escapes the package: ${spec}`);
         }
         continue;
       }
+      const packageName = packageNameForImport(spec);
       const isPeer =
-        spec.startsWith("@earendil-works/") || PEER_PACKAGES.has(spec);
-      const declared = isPeer ? peers.has(spec) : deps.has(spec);
+        packageName.startsWith("@earendil-works/") || PEER_PACKAGES.has(packageName);
+      const declared = isPeer ? peers.has(packageName) : deps.has(packageName);
       if (!declared) {
         errors.push(
           `${rel}: import "${spec}" is not declared in ${isPeer ? "peerDependencies" : "dependencies"}`,
@@ -299,6 +329,49 @@ function checkPack(dir, pkg, errors) {
   }
 
   return { count: files.length, files };
+}
+
+export function checkNativeDistribution(packedFiles, readFile) {
+  const errors = [];
+  const prefix = "native/artifacts/win-x64/";
+  const set = new Set(packedFiles.map((file) => String(file).replace(/\\/g, "/")));
+  const required = ["NATIVE-NOTICES.md", `${prefix}AppPilot.Helper.exe`, `${prefix}app-pilot-native-assets.json`, `${prefix}app-pilot-build-metadata.json`];
+  for (const file of required) if (!set.has(file)) errors.push(`native distribution is missing ${file}; source npm pack is not a native release`);
+  const helperSources = ["AuthenticatedGrantVerifier.cs", "AuthenticatedInputAuthorization.cs", "AuthenticatedInputDispatcher.cs", "AuthenticatedObservationAuthorization.cs", "AuthenticatedObservationDispatcher.cs", "DesktopOwnership.cs", "GuardianDispatcher.cs", "GuardianLedger.cs", "GuardianWire.cs", "InputGuardianHost.cs", "NativeInput.cs", "NativeModels.cs", "NativeWire.cs", "ObservationWire.cs", "PrivateGuardianBinding.cs", "Program.cs", "WindowObservation.cs", "WorkerDispatcher.cs"].map(file => `native/AppPilot.Helper/${file}`);
+  for (const source of ["native/AppPilot.Helper/AppPilot.Helper.csproj", ...helperSources, "global.json", "LICENSE"]) if (!set.has(source)) errors.push(`native distribution is missing source/license notice ${source}`);
+  if ([...set].some(file => /(?:^|\/)Protocol\.Contract\.Tests(?:[./]|$)|(?:^|\/)(?:build-native-contract\.mjs|native-contract-host\.(?:mjs|d\.mts)|native-contract(?:\.test)?\.ts)$/i.test(file))) errors.push("native distribution contains the synthetic contract host or its build/test driver");
+  if (errors.length) return errors;
+  let manifest, metadata;
+  try { manifest = JSON.parse(readFile(`${prefix}app-pilot-native-assets.json`)); metadata = JSON.parse(readFile(`${prefix}app-pilot-build-metadata.json`)); }
+  catch { return ["native distribution manifest/metadata is malformed"]; }
+  const nativeCapabilities = ["observe", "capture", "input", "cleanup"];
+  const manifestCapabilities = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
+  if (manifest.schema !== 2 || manifest.package !== "@dieulc/app-pilot" || manifest.platform !== "win-x64" || manifest.architecture !== "AMD64" || manifest.protocol !== 2 || manifest.sdk !== "10.0.404" || manifest.selfContained !== true || manifest.helper !== "AppPilot.Helper.exe" || !Array.isArray(manifest.files) || manifestCapabilities.length !== nativeCapabilities.length || nativeCapabilities.some(capability => !manifestCapabilities.includes(capability))) errors.push("native distribution manifest contract is invalid");
+  const expected = new Set([`${prefix}app-pilot-native-assets.json`, `${prefix}app-pilot-build-metadata.json`]);
+  const assetNames = new Set();
+  let helperCount = 0;
+  for (const entry of manifest.files ?? []) {
+    if (!entry || !/^[A-Za-z0-9._-]+$/.test(entry.path ?? "") || !Number.isSafeInteger(entry.size) || entry.size <= 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "") || !["helper", "runtime"].includes(entry.kind)) { errors.push("native distribution has invalid file metadata"); continue; }
+    if (assetNames.has(entry.path)) errors.push(`native distribution manifest duplicates ${entry.path}`);
+    assetNames.add(entry.path);
+    if (entry.kind === "helper") helperCount++;
+    if (entry.path === manifest.helper && entry.kind !== "helper") errors.push("native helper manifest entry has the wrong asset kind");
+    const packaged = `${prefix}${entry.path}`; expected.add(packaged);
+    if (!set.has(packaged)) { errors.push(`native distribution is missing runtime asset ${packaged}`); continue; }
+    try {
+      const bytes = readFile(packaged), hash = createHash("sha256").update(bytes).digest("hex");
+      if (bytes.length !== entry.size || hash !== entry.sha256) errors.push(`native distribution asset size/hash mismatch: ${packaged}`);
+      const pe = bytes.length >= 0x40 ? bytes.readUInt32LE(0x3c) : bytes.length;
+      if (entry.path === manifest.helper && !(bytes.length >= 0x40 && bytes[0] === 0x4d && bytes[1] === 0x5a && pe >= 0x40 && pe <= bytes.length - 26 && bytes.toString("ascii", pe, pe + 4) === "PE\0\0" && bytes.readUInt16LE(pe + 4) === 0x8664 && bytes.readUInt16LE(pe + 24) === 0x20b)) errors.push("native helper is not a bounded PE32+ AMD64 executable");
+    } catch { errors.push(`native distribution cannot read ${packaged}`); }
+  }
+  if (helperCount !== 1 || !assetNames.has(manifest.helper)) errors.push("native distribution manifest must contain exactly one helper executable");
+  const bundled = [...set].filter(file => file.startsWith(prefix));
+  for (const file of expected) if (!set.has(file)) errors.push(`native distribution is missing expected closure file ${file}`);
+  for (const file of bundled) if (!expected.has(file)) errors.push(`native distribution contains unexpected executable/runtime asset ${file}`);
+  const metadataCapabilities = Array.isArray(metadata.capabilities) ? metadata.capabilities : [];
+  if (metadata.schema !== 2 || metadata.package !== manifest.package || metadata.platform !== "win-x64" || metadata.architecture !== "AMD64" || metadata.protocol !== 2 || metadata.helper !== manifest.helper || metadata.sdk !== "10.0.404" || metadata.configuration !== "Release" || metadata.runtime !== "win-x64" || metadata.selfContained !== true || metadata.integrity !== "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation" || metadataCapabilities.length !== nativeCapabilities.length || nativeCapabilities.some(capability => !metadataCapabilities.includes(capability)) || !Array.isArray(metadata.files) || JSON.stringify(metadata.files) !== JSON.stringify((manifest.files ?? []).map(({ path, size, sha256 }) => ({ path, size, sha256 })))) errors.push("native distribution build metadata does not match its asset manifest");
+  return errors;
 }
 
 function checkLoadPacked(dir, entries, packedFiles, errors) {
@@ -366,6 +439,7 @@ function main() {
   const argv = process.argv.slice(2);
   let filter = null;
   let packOnly = false;
+  let nativeDistribution = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--packages")
       filter = String(argv[++i] ?? "")
@@ -373,9 +447,11 @@ function main() {
         .map((s) => s.trim())
         .filter(Boolean);
     else if (argv[i] === "--pack-only") packOnly = true;
+    else if (argv[i] === "--native-distribution") nativeDistribution = true;
+    else if (argv[i] === "--source-only") nativeDistribution = false;
     else if (argv[i] === "--help" || argv[i] === "-h") {
       console.log(
-        "Usage: node scripts/verify-packages.mjs [--packages a,b,c] [--pack-only]",
+        "Usage: node scripts/verify-packages.mjs [--packages a,b,c] [--pack-only] [--source-only|--native-distribution]",
       );
       return 0;
     } else {
@@ -415,6 +491,10 @@ function main() {
     if (!packOnly) checkImports(dir, pkg, errors);
     if (!packOnly) checkScripts(dir, pkg, errors);
     const packed = checkPack(dir, pkg, errors);
+    if (name === "app-pilot") {
+      if (nativeDistribution) errors.push(...checkNativeDistribution(packed.files, (rel) => fs.readFileSync(path.join(dir, rel))));
+      else console.log("     source-only package check; NOT a native distribution readiness result (use --native-distribution)");
+    }
     checkLoadPacked(dir, entries, packed.files, errors);
 
     results.push({ name, version: pkg.version, packed: packed.count, errors });

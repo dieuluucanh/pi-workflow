@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AssemblyName>AppPilot.Helper</AssemblyName>
+    <RootNamespace>AppPilot.Helper</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The WindowsDesktop SDK's implicit-usings set omits System.IO, which these helper sources use. -->
+    <Using Include="System.IO" />
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>AppPilot.Observation.Tests</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+</Project>

@@ -88,3 +88,40 @@ test("the adapter takes exposure from ToolInfo, not AgentTool", () => {
   assert.equal(adapted.exposure, "direct");
   assert.equal((adapted.execute as (...args: unknown[]) => unknown).length, 5);
 });
+
+test("a path-sourced AppPilot tool is loaded into the child and kept in its allowlist", () => {
+  const base = supportedParentToolSurface({ tools: ["app_pilot_status"] });
+  const surfaceWithAppPilot: ParentToolSurface = {
+    ...base,
+    info: base.info.map((entry) =>
+      entry.name === "app_pilot_status"
+        ? {
+            ...entry,
+            sourceInfo: {
+              path: "/test/app-pilot/index.ts",
+              source: "test",
+              scope: "user",
+              origin: "top-level",
+            } as never,
+          }
+        : entry,
+    ) as never,
+    activeTools: [...base.activeTools, "app_pilot_status"],
+  };
+  const names = parentToolNames(surfaceWithAppPilot);
+  assert.ok(names.activeDirect.includes("app_pilot_status"));
+  const result = buildParentToolComposition(surfaceWithAppPilot, {
+    root: surfaceWithAppPilot.cwd,
+    selfPath: "/test/workflow/index.ts",
+    allowNames: names.activeDirect,
+    allowCallable: names.callable,
+    requiredTools: ["workflow_todo", "app_pilot_status"],
+    modelRef: { provider: "p", id: "builder" },
+    contractKey: "contract",
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.ok(result.plan.extensionPaths.includes("/test/app-pilot/index.ts"));
+  assert.ok(result.plan.activeDirect.includes("app_pilot_status"));
+  assert.ok(result.plan.requiredTools.includes("app_pilot_status"));
+});

@@ -1,6 +1,6 @@
 # pi-workflow — Portable Pi Dotfiles
 
-Four independently published Pi extensions, sane defaults, and the local release tooling for them — reproducible on any machine via `git clone` → `~/.pi`.
+Four independently published Pi extensions, plus AppPilot (prepared, not yet published), sane defaults, and the local release tooling for them — reproducible on any machine via `git clone` → `~/.pi`.
 
 Each extension is its own npm package (install just what you want):
 
@@ -16,6 +16,7 @@ Each extension is its own npm package (install just what you want):
 | Path | npm package | Description |
 | --- | --- | --- |
 | `agent/extensions/workflow/` | `@dieulc/workflow` | Plan↔Build mode, shared folder/read permissions, Review Mode, prompt refinement (`/prompt`, `/prompt-model`, one-shot composer control), questionnaire (1–4 Qs, dedup), subagent `explore`, pinned `workflow_todo` panel, `/rewind` shadow-checkpoint, Plannotator bridge with a native handoff fallback, experimental Orchestrator |
+| `agent/extensions/app-pilot/` | `@dieulc/app-pilot` *(not yet published)* | Independent desktop-interaction extension: `/app-pilot`, `app_pilot_*` tools, human app/action/disclosure grants, evidence store, and the Windows x64 native helper (self-contained, non-elevated). Works without Workflow; unsupported platforms report unavailable native capability |
 | `agent/extensions/autocompact/` | `@dieulc/autocompact` | Intelligent compaction: plan/todo-aware summary, 70% pre-warming, cheap model override, `/autocompact` |
 | `agent/extensions/server-logs/` | `@dieulc/server-logs` | Docker + systemd log inspection tools (remote SSH or local) |
 | `agent/extensions/browser-inspector/` | `@dieulc/browser-inspector` | Browser DevTools inspection via CDP: console, network, screenshots (fresh browser or real session) |

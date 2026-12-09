@@ -35,7 +35,12 @@ jobs:
         working-directory: agent/extensions/server-logs
       - run: npm ci
         working-directory: agent/extensions/browser-inspector
-      - run: npm run verify
+      # AppPilot is Windows-x64-only and unpublished; keep it out of the
+      # portable job. verify-packages.mjs auto-discovers every directory under
+      # agent/extensions, so name the four publishable packages explicitly.
+      - run: |
+          npm run verify -- \
+            --packages workflow,autocompact,server-logs,browser-inspector
       - name: Assert clean worktree after verification
         shell: bash
         run: |
@@ -63,9 +68,17 @@ jobs:
               ;;
           esac
           expected="c2cd5a5a3ea910808bf170f7adbdff1c5d6cb4608a3dcde5c73f6777295d62f3"
-          actual="$(git cat-file blob ":$fixture" | node -e 'const crypto = require("node:crypto"); const h = crypto.createHash("sha256"); process.stdin.on("data", (d) => h.update(d)).on("end", () => process.stdout.write(h.digest("hex")));')"
+          actual="$(git cat-file blob ":$fixture" | node -e '
+            const crypto = require("node:crypto");
+            const h = crypto.createHash("sha256");
+            process.stdin.on("data", (d) => h.update(d));
+            process.stdin.on("end", () => {
+              process.stdout.write(h.digest("hex"));
+            });
+          ')"
           if [ "$actual" != "$expected" ]; then
-            echo "::error::fixture SHA-256 mismatch: expected $expected, got $actual"
+            printf '::error::fixture SHA-256 mismatch: expected %s, got %s\n' \
+              "$expected" "$actual"
             exit 1
           fi
           echo "fixture index eol i/lf and sha256 $actual"

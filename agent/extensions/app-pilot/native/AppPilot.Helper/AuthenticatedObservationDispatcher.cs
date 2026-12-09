@@ -1,0 +1,128 @@
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace AppPilot.Helper;
+
+/// <summary>Only signed discovery can create helper-local frame state; capture consumes its exact immutable target.</summary>
+internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservationBackend backend)
+{
+    private sealed record FrameState(WindowIdentity Identity, string FrameId, string Handle, PhysicalRect Bounds, uint DpiX, uint DpiY, string CapturedAtTicks, long ExpiresAtMs);
+    private sealed class FrameLedger { internal readonly object Gate = new(); internal readonly Dictionary<string, FrameState> Frames = new(StringComparer.Ordinal); }
+    private static readonly ConditionalWeakTable<AuthenticatedGrantVerifier, FrameLedger> Ledgers = new();
+    private static Func<long> _clock = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    internal static void SetClockForTests(Func<long>? clock) => _clock = clock ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    private static FrameLedger LedgerFor(AuthenticatedGrantVerifier verifier) => Ledgers.GetValue(verifier, key =>
+    {
+        var ledger = new FrameLedger();
+        key.Disposed += () => { lock (ledger.Gate) ledger.Frames.Clear(); Ledgers.Remove(key); };
+        return ledger;
+    });
+
+    internal object Dispatch(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
+    {
+        if (wire.Purpose == "discovery") return Discover(verifier, wire);
+        if (wire.Purpose == "observed-target") return CaptureObserved(verifier, wire);
+        throw new InvalidOperationException("OBSERVATION_PURPOSE_NOT_SUPPORTED");
+    }
+
+    private object Discover(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
+    {
+        if (wire.Operation != "observe" || wire.WindowHandle != "0" || wire.FrameId.Length != 0) throw new InvalidOperationException("DISCOVERY_CANNOT_AUTHORIZE_CAPTURE");
+        WindowIdentity target = ResolveExactProcess(wire);
+        backend.EnsureTargetSet(target);
+        var before = backend.ValidateCurrent(target);
+        var snapshot = backend.Observe(target);
+        DemandLive(verifier, wire);
+        var after = backend.ValidateCurrent(target);
+        EnsureSameContext(before, after);
+        EnsureSameContext(snapshot.Window, after);
+        backend.EnsureTargetSet(target);
+        var observation = WireSnapshot.From(snapshot);
+        if (observation.Truncated || observation.BlockedReason is not null) return new WireDiscovery(observation, null);
+        if (after.Monitor is null || after.Bounds.Width <= 0 || after.Bounds.Height <= 0 || after.Monitor.DpiX == 0 || after.Monitor.DpiY == 0)
+            throw new InvalidOperationException("OBSERVED_FRAME_CONTEXT_UNVERIFIABLE");
+        string captured = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+        string handle = unchecked((ulong)target.Handle).ToString(CultureInfo.InvariantCulture);
+        string material = $"{handle}|{captured}|{after.Bounds.X}|{after.Bounds.Y}|{after.Bounds.Width}|{after.Bounds.Height}|{after.Monitor.DpiX}|{after.Monitor.DpiY}";
+        string frameId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
+        var ledger = LedgerFor(verifier);
+        lock (ledger.Gate)
+        {
+            Prune(ledger);
+            if (ledger.Frames.Count >= 32) throw new InvalidOperationException("OBSERVED_FRAME_STATE_LIMIT");
+            ledger.Frames.Add(frameId, new FrameState(target, frameId, handle, after.Bounds, after.Monitor.DpiX, after.Monitor.DpiY, captured, wire.ExpiresAtMs));
+        }
+        return new WireDiscovery(observation, new(frameId, handle, after.Bounds.X, after.Bounds.Y, after.Bounds.Width, after.Bounds.Height, after.Monitor.DpiX, after.Monitor.DpiY, captured));
+    }
+
+    private object CaptureObserved(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
+    {
+        if (wire.Operation != "capture" || wire.FrameId.Length == 0) throw new InvalidOperationException("OBSERVED_TARGET_CONTRACT_INVALID");
+        var ledger = Ledgers.GetValue(verifier, _ => new FrameLedger());
+        FrameState state;
+        lock (ledger.Gate)
+        {
+            Prune(ledger);
+            if (!ledger.Frames.TryGetValue(wire.FrameId, out state!)) throw new InvalidOperationException("UNKNOWN_OR_STALE_OBSERVED_FRAME");
+            ledger.Frames.Remove(wire.FrameId); // one-shot: replay is forbidden even if capture later fails
+        }
+        if (state.ExpiresAtMs <= _clock() || wire.WindowHandle != state.Handle ||
+            wire.ProcessId != state.Identity.ProcessId || wire.ProcessStartUtcTicks != state.Identity.ProcessStartUtcTicks.ToString(CultureInfo.InvariantCulture) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(wire.App, state.Identity.App.CanonicalId) || wire.X != state.Bounds.X || wire.Y != state.Bounds.Y ||
+            wire.Width != state.Bounds.Width || wire.Height != state.Bounds.Height || wire.DpiX != state.DpiX || wire.DpiY != state.DpiY || wire.CapturedAtUtcTicks != state.CapturedAtTicks)
+            throw new InvalidOperationException("OBSERVED_TARGET_CONTEXT_MISMATCH");
+        DemandLive(verifier, wire);
+        backend.EnsureTargetSet(state.Identity);
+        var before = backend.ValidateCurrent(state.Identity);
+        EnsureState(state, before);
+        var frame = backend.Capture(state.Identity);
+        DemandLive(verifier, wire);
+        var after = backend.ValidateCurrent(state.Identity);
+        EnsureSameContext(before, after);
+        EnsureState(state, after);
+        backend.EnsureTargetSet(state.Identity);
+        if (frame.Bounds != state.Bounds || frame.Monitor?.DpiX != state.DpiX || frame.Monitor?.DpiY != state.DpiY)
+            throw new InvalidOperationException("CAPTURE_RESULT_CONTEXT_MISMATCH");
+        return frame;
+    }
+
+    private WindowIdentity ResolveExactProcess(AuthenticatedGrantVerifier.GrantWire wire)
+    {
+        if (wire.Operation != "observe" || !long.TryParse(wire.ProcessStartUtcTicks, NumberStyles.None, CultureInfo.InvariantCulture, out long processStart))
+            throw new InvalidOperationException("APPROVED_PROCESS_LIFETIME_INVALID");
+        var candidates = backend.EnumerateProcess(wire.App, wire.ProcessId, processStart);
+        if (candidates.Count != 1) throw new InvalidOperationException(candidates.Count == 0 ? "APPROVED_TARGET_WINDOW_NOT_FOUND" : "AMBIGUOUS_APPROVED_TARGET_WINDOW");
+        var identity = candidates[0].Identity;
+        if (identity.ProcessId != wire.ProcessId || identity.ProcessStartUtcTicks != processStart || identity.Handle == 0 ||
+            !StringComparer.OrdinalIgnoreCase.Equals(identity.App.CanonicalId, wire.App)) throw new InvalidOperationException("APPROVED_TARGET_IDENTITY_MISMATCH");
+        return identity;
+    }
+    private static void EnsureState(FrameState state, WindowEntry entry)
+    {
+        if (entry.Identity != state.Identity || entry.Bounds != state.Bounds || entry.Monitor?.DpiX != state.DpiX || entry.Monitor?.DpiY != state.DpiY)
+            throw new InvalidOperationException("OBSERVED_TARGET_MOVED_OR_REUSED");
+    }
+    private static void EnsureSameContext(WindowEntry a, WindowEntry b)
+    {
+        if (a.Identity != b.Identity || a.Bounds != b.Bounds || a.Monitor?.DpiX != b.Monitor?.DpiX || a.Monitor?.DpiY != b.Monitor?.DpiY)
+            throw new InvalidOperationException("FRAME_CHANGED_DURING_OBSERVATION");
+    }
+    internal static int FrameStateCountForTests(AuthenticatedGrantVerifier verifier)
+    {
+        var ledger = LedgerFor(verifier);
+        lock (ledger.Gate) { Prune(ledger); return ledger.Frames.Count; }
+    }
+
+    private static void Prune(FrameLedger ledger)
+    {
+        long now = _clock();
+        foreach (string key in ledger.Frames.Where(pair => pair.Value.ExpiresAtMs <= now).Select(pair => pair.Key).ToArray()) ledger.Frames.Remove(key);
+    }
+    private static void DemandLive(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire expected)
+    {
+        if (!verifier.TryGetLiveAdmission(out var live) || live is null || live.Sequence != expected.Sequence || live.Nonce != expected.Nonce || !Equals(live, expected))
+            throw new InvalidOperationException("NATIVE_AUTHORIZATION_EXPIRED_DURING_OBSERVATION");
+    }
+}

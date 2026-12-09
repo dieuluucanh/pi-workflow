@@ -1,0 +1,187 @@
+using AppPilot.Helper;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace AppPilot.Observation.Tests;
+
+internal static class InputPolicyTests
+{
+    private sealed class Permit(bool allow = true) : IInputAuthorization
+    {
+        internal bool Allowed = allow;
+        public bool Allows(InputRequest request) => Allowed && request.Frame.Target.ProcessId == Identity.ProcessId && request.Frame.Target.ProcessStartUtcTicks == Identity.ProcessStartUtcTicks && request.Operation is "focus" or "move" or "click" or "doubleClick" or "rightClick" or "drag" or "scroll" or "type" or "chord" or "wait" or "close" or "detach";
+    }
+    private sealed class FakeGuardian : IGuardianInputBinding
+    {
+        internal bool Ready = true, ArmAccepted = true;
+        internal int Arms, Disarms;
+        internal const ulong Tag = 0x123456789abcdef0;
+        public bool IsReady => Ready;
+        public ulong VerifiedTag => Tag;
+        public bool Arm(InputRequest request) { Arms++; return Ready && ArmAccepted; }
+        public void Disarm() { Disarms++; }
+    }
+    private sealed class FakePlatform(WindowEntry entry) : IInputPlatform
+    {
+        public WindowEntry Entry = entry;
+        public bool Safe = true;
+        public bool Modal;
+        public Action? OnSurface;
+        public uint Accepted = uint.MaxValue;
+        public int Sends;
+        public List<NativeInput.InputRecord> Last = [];
+        public void EnsureSafeDesktop(WindowIdentity target) { if (!Safe) throw new InvalidOperationException("SECURE_DESKTOP"); }
+        public void EnsureNoUnapprovedModal(WindowIdentity target) { if (Modal) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW"); }
+        public WindowEntry? Current(WindowIdentity identity) => Entry;
+        public void EnsureInteractionSurface(WindowEntry window) { OnSurface?.Invoke(); }
+        public bool Focus(long hwnd) => true;
+        public uint Send(IReadOnlyList<NativeInput.InputRecord> records) { Sends++; Last = records.ToList(); return Accepted == uint.MaxValue ? (uint)records.Count : Accepted; }
+        public void Wait(int milliseconds, CancellationToken cancellationToken) { }
+        public bool Close(long hwnd) => true;
+    }
+    private static readonly WindowIdentity Identity = new(7, 77, 700, new AppIdentity("win32", @"C:\fixture.exe", @"C:\fixture.exe", null));
+    private static WindowEntry Entry(bool foreground = true, PhysicalRect? bounds = null) => new(Identity, "[REDACTED]", true, false, foreground, false, bounds ?? new PhysicalRect(-100, 20, 300, 200), new MonitorInfo("test", new PhysicalRect(-1920, 0, 1920, 1080), 144, 144));
+    private static InputFrame Frame(long ageTicks = 0) => new(Identity, new PhysicalRect(-100, 20, 300, 200), 144, 144, "fixture-frame", DateTime.UtcNow.Ticks - ageTicks);
+    private static void Expect(string code, Action action) { try { action(); } catch (InvalidOperationException ex) when (ex.Message == code) { return; } throw new Exception($"expected input refusal {code}"); }
+
+    internal static void Run()
+    {
+        var ledger = new GuardianLedger(2, 4);
+        ledger.SetBaseline([]);
+        if (ledger.Observe(0x11, true, false, true, true) || ledger.HeldCount != 1 || !ledger.ReleaseSnapshot().SequenceEqual([0x11])) throw new Exception("tagged down was not ledgered");
+        if (ledger.Observe(0x11, false, true, true, true) || ledger.HeldCount != 0) throw new Exception("tagged up was not removed");
+        ledger.Observe(0x12, true, false, true, true);
+        if (!ledger.Observe(0x12, false, false, false, false) || ledger.ReleaseSnapshot().Length != 0) throw new Exception("genuine input conflict did not suppress release");
+        var foreignInjection = new GuardianLedger(2);
+        if (!foreignInjection.Observe(0x200, false, false, true, false) || foreignInjection.ReleaseSnapshot().Length != 0) throw new Exception("foreign injected pointer movement did not signal conflict");
+        var ownMove = new GuardianLedger(2);
+        if (ownMove.Observe(0x200, false, false, true, true) || ownMove.ReleaseSnapshot().Length != 0) throw new Exception("verified tagged own movement was misclassified as takeover");
+        var baseline = new GuardianLedger(2);
+        baseline.SetBaseline([0x10]);
+        if (!baseline.Observe(0x10, true, false, true, true) || baseline.ReleaseSnapshot().Length != 0) throw new Exception("baseline-held input was claimed or blanket-released");
+        var overflow = new GuardianLedger(1);
+        overflow.Observe(1, true, false, true, true);
+        if (!overflow.Observe(2, true, false, true, true) || overflow.ReleaseSnapshot().Length != 0) throw new Exception("ledger cap did not fail closed");
+        Console.WriteLine("PASS: guardian ledger tracks tagged down/up, distinguishes physical/foreign injection from own tagged movement, and fails closed at capacity");
+
+        string processTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        using (var binding = new PrivateGuardianBinding(new string('a', 64), "fixture", 9, "123456789abcdef0", Environment.ProcessId, processTicks, Environment.ProcessId, processTicks))
+        {
+            if (binding.Stage(new string('a', 64), "fixture", 8, 1, 1, "click", "frame", new string('b', 64), "123456789abcdef0") || binding.IsReady || binding.VerifiedTag != 0) throw new Exception("stale guardian generation was accepted");
+        }
+        Console.WriteLine("PASS: live private guardian binding rejects stale generation before native input");
+
+        var platform = new FakePlatform(Entry());
+        var guardian = new FakeGuardian();
+        var input = new NativeInput(new Permit(), platform, guardian);
+        Expect("NO_LIVE_INPUT_GRANT", () => new NativeInput(new Permit(false), platform).Execute(new("click", Frame(), 0, 30)));
+        Expect("STALE_INPUT_FRAME", () => input.Execute(new("click", Frame(TimeSpan.FromSeconds(6).Ticks), 0, 30)));
+        platform.Entry = Entry(bounds: new PhysicalRect(-99, 20, 300, 200));
+        Expect("INPUT_GEOMETRY_CHANGED", () => input.Execute(new("click", Frame(), 0, 30)));
+        platform.Entry = Entry(foreground: false);
+        Expect("FOREGROUND_OR_WINDOW_STATE_DRIFT", () => input.Execute(new("click", Frame(), 0, 30)));
+        platform.Safe = false;
+        Expect("SECURE_DESKTOP", () => input.Execute(new("click", Frame(), 0, 30)));
+        platform.Safe = true; platform.Entry = Entry(); platform.Modal = true;
+        Expect("UNAPPROVED_MODAL_OR_WINDOW", () => input.Execute(new("click", Frame(), 0, 30)));
+        platform.Modal = false;
+        Expect("INPUT_POINT_OUT_OF_BOUNDS", () => input.Execute(new("click", Frame(), 300, 30)));
+        Expect("CHORD_NOT_APPROVED", () => input.Execute(new("chord", Frame(), Chord: ["CTRL", "ALT", "DELETE"])));
+        platform.Accepted = 1;
+        var partial = input.Execute(new("drag", Frame(), 0, 30, 50, 40));
+        if (partial.Delivery != InputDelivery.Uncertain || partial.Code != "SENDINPUT_PARTIAL_UNCERTAIN" || platform.Sends != 1 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag) || guardian.Arms != 1) throw new Exception("tagged partial delivery was replayed or not ledger-owned");
+        platform.Sends = 0; platform.Accepted = 1;
+        var chord = input.Execute(new("chord", Frame(), Chord: ["CTRL", "V"]));
+        if (chord.Delivery != InputDelivery.Uncertain || platform.Sends != 2 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag) || guardian.Arms != 2) throw new Exception("partial chord was not tagged and armed before SendInput");
+        guardian.Ready = false; platform.Sends = 0;
+        var lost = input.Execute(new("click", Frame(), 0, 30));
+        if (lost.Code != "GUARDIAN_NOT_READY" || platform.Sends != 0) throw new Exception("lost guardian allowed input injection");
+        guardian.Ready = true; guardian.ArmAccepted = false; platform.Sends = 0;
+        var armFailure = input.Execute(new("click", Frame(), 0, 30));
+        if (armFailure.Code != "GUARDIAN_ARM_FAILED" || platform.Sends != 0) throw new Exception("failed guardian arm allowed input injection");
+        platform.Sends = 0; platform.Entry = Entry();
+        var revocable = new Permit();
+        var revokedPlatform = new FakePlatform(Entry());
+        revokedPlatform.OnSurface = () => revocable.Allowed = false;
+        Expect("NO_LIVE_INPUT_GRANT", () => new NativeInput(revocable, revokedPlatform, new FakeGuardian()).Execute(new("click", Frame(), 0, 30)));
+        if (revokedPlatform.Sends != 0) throw new Exception("revoked authority during target preparation still reached SendInput");
+        Console.WriteLine("PASS: injected native input policy rejects stale frame, changed geometry, focus drift, unsupported desktop, invalid point/chord, requires guardian arm/tag, and rechecks revocation before send");
+        TestAuthenticatedDispatcherInput();
+    }
+
+    private static void TestAuthenticatedDispatcherInput()
+    {
+        byte[] key = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        const string payload = "{\"operation\":\"click\",\"x\":0,\"y\":30,\"endX\":0,\"endY\":0,\"amount\":0,\"text\":null,\"chord\":null,\"waitMs\":0}";
+        string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
+        var wire = new AuthenticatedGrantVerifier.GrantWire(2, "session", "task", "attempt", "env", "runtime-generation", 7, "9223372036854775807", Identity.App.CanonicalId, Identity.ProcessId, Identity.ProcessStartUtcTicks.ToString(), "provider", "model", "input", "input", "123456789abcdef0", 1, now, now + 5000, "input", Identity.Handle.ToString(), "signed-frame", -100, 20, 300, 200, 144, 144, (DateTime.UtcNow.Ticks).ToString(), payload, digest);
+        var init = wire with { App = "init", ProcessId = 1, ProcessStartUtcTicks = "1", Provider = "provider", Model = "model", Operation = "capture", Frame = "init", Nonce = "00000000000000000000000000000000", Sequence = 1, IssuedAtMs = 1, ExpiresAtMs = 2 };
+        string Sign(AuthenticatedGrantVerifier.GrantWire value) => Convert.ToHexString(HMACSHA256.HashData(key, AuthenticatedGrantVerifier.Canonical(value))).ToLowerInvariant();
+        var frame = new InputFrame(Identity, new PhysicalRect(-100, 20, 300, 200), 144, 144, "signed-frame", long.Parse(wire.CapturedAtUtcTicks));
+        var request = new InputRequest("click", frame, 0, 30);
+        var platform = new FakePlatform(Entry());
+        using var verifier = new AuthenticatedGrantVerifier(key, init);
+        if (!verifier.Accept(wire, Sign(wire))) throw new Exception("exact signed input request failed native verifier admission");
+        string currentProcessTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        using var guardianBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks);
+        if (!guardianBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "signed-frame", digest, "123456789abcdef0")) throw new Exception("matching guardian arm was rejected");
+        var delivered = AuthenticatedInputDispatcher.Dispatch(verifier, wire, guardianBinding, platform);
+        if (delivered.Delivery != InputDelivery.Delivered || platform.Sends != 1 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag)) throw new Exception("exact signed request did not reach tagged injected native backend");
+        Console.WriteLine("PASS: exact authenticated input dispatcher reached injected OS backend only with matching signed request and independently staged guardian arm");
+        var exactAuthorization = new AuthenticatedInputAuthorization(verifier, wire, request);
+        void DenyMutation(string name, InputRequest changed)
+        {
+            var p = new FakePlatform(Entry());
+            try { _ = new NativeInput(exactAuthorization, p, guardianBinding).Execute(changed); } catch { }
+            if (p.Sends != 0) throw new Exception($"authenticated authorizer accepted mutated {name}");
+        }
+        DenyMutation("action/payload", request with { Operation = "rightClick" });
+        DenyMutation("frame", request with { Frame = frame with { FrameId = "other-frame" } });
+        DenyMutation("window", request with { Frame = frame with { Target = Identity with { Handle = Identity.Handle + 1 } } });
+        DenyMutation("process lifetime", request with { Frame = frame with { Target = Identity with { ProcessStartUtcTicks = Identity.ProcessStartUtcTicks + 1 } } });
+        DenyMutation("geometry", request with { Frame = frame with { Bounds = new PhysicalRect(-99, 20, 300, 200) } });
+        if (!exactAuthorization.Allows(request) || !guardianBinding.IsReady) throw new Exception("valid signed authorizer and independent guardian readiness were not simultaneously live");
+        var noGuardianPlatform = new FakePlatform(Entry());
+        var noGuardian = new NativeInput(exactAuthorization, noGuardianPlatform).Execute(request);
+        if (noGuardian.Code != "GUARDIAN_NOT_READY" || noGuardianPlatform.Sends != 0) throw new Exception("valid signed authorizer bypassed independent guardian readiness");
+
+        void AssertZero(string name, AuthenticatedGrantVerifier.GrantWire candidate, IGuardianInputBinding? binding)
+        {
+            var p = new FakePlatform(Entry());
+            InputResult? result = null;
+            try { result = AuthenticatedInputDispatcher.Dispatch(verifier, candidate, binding, p); } catch { }
+            if (result?.Delivery == InputDelivery.Delivered || p.Sends != 0) throw new Exception($"{name} reached SendInput without valid independent admission");
+        }
+        AssertZero("mutation/replay", wire with { X = 1 }, guardianBinding);
+        AssertZero("missing guardian", wire with { Sequence = 2 }, null);
+        using var wrongFrameBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks);
+        if (!wrongFrameBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "wrong-frame", digest, "123456789abcdef0")) throw new Exception("wrong-frame test setup arm failed");
+        var pWrong = new FakePlatform(Entry());
+        try { _ = AuthenticatedInputDispatcher.Dispatch(verifier, wire with { Sequence = 2 }, wrongFrameBinding, pWrong); } catch { }
+        if (pWrong.Sends != 0) throw new Exception("wrong guardian frame reached SendInput");
+        DateTime guardianClock = DateTime.UtcNow;
+        using var expiringBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks, () => guardianClock);
+        if (!expiringBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "signed-frame", digest, "123456789abcdef0")) throw new Exception("expiring guardian arm setup failed");
+        guardianClock = guardianClock.AddSeconds(2);
+        var expiredArmPlatform = new FakePlatform(Entry());
+        var expiredArm = new NativeInput(exactAuthorization, expiredArmPlatform, expiringBinding).Execute(request);
+        if (expiredArm.Code != "GUARDIAN_ARM_FAILED" || expiredArmPlatform.Sends != 0) throw new Exception("expired one-use guardian arm reached SendInput");
+        using var wrongGenerationBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks);
+        if (wrongGenerationBinding.Stage(new string('a', 64), "session", 5, 1, 1, "click", "signed-frame", digest, "123456789abcdef0") || wrongGenerationBinding.IsReady) throw new Exception("wrong guardian generation was retained");
+        var generationPlatform = new FakePlatform(Entry());
+        var generationDenied = new NativeInput(exactAuthorization, generationPlatform, wrongGenerationBinding).Execute(request);
+        if (generationDenied.Code != "GUARDIAN_NOT_READY" || generationPlatform.Sends != 0) throw new Exception("wrong guardian generation reached SendInput");
+        var expired = new AuthenticatedGrantVerifier(key, init, () => now + 6000);
+        if (expired.Accept(wire with { Nonce = "1123456789abcdef0123456789abcdef" }, Sign(wire with { Nonce = "1123456789abcdef0123456789abcdef" }))) throw new Exception("expired signed input verifier accepted stale request");
+        var revoked = new AuthenticatedGrantVerifier(key, init);
+        var revocable = wire with { Nonce = "2123456789abcdef0123456789abcdef" };
+        if (!revoked.Accept(revocable, Sign(revocable))) throw new Exception("revocation test setup admission failed");
+        revoked.Dispose();
+        var pRevoked = new FakePlatform(Entry());
+        var deny = AuthenticatedInputDispatcher.Dispatch(revoked, revocable, guardianBinding, pRevoked);
+        if (deny.Delivery == InputDelivery.Delivered || pRevoked.Sends != 0) throw new Exception("revoked verifier still reached SendInput");
+        expired.Dispose(); revoked.Dispose();
+        Console.WriteLine("PASS: authenticated input mutation, stale/replay, expiry, revocation, wrong frame and absent guardian all deny with zero injected SendInput calls");
+    }
+}

@@ -8,6 +8,10 @@ agent/checkpoints/
 checkpoints/
 # dependencies — ignore at any depth (workflow, npm, future extensions)
 **/node_modules/
+# AppPilot generated native publish/build output (managed, reproducible, never source)
+/agent/extensions/app-pilot/native/artifacts/win-x64/
+/agent/extensions/app-pilot/native/**/bin/
+/agent/extensions/app-pilot/native/**/obj/
 # jiti / build caches
 **/.cache/
 **/.cache/jiti/

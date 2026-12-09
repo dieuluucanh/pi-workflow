@@ -1,0 +1,525 @@
+/**
+ * Row 11 — human-initiated attach and approved catalog launch.
+ *
+ * Attach: a human chooses one exact running target from bounded local metadata.
+ * The inventory is never model-visible and nothing is disclosed before the
+ * human decision. Launch: the model may ask only for an opaque approved-catalog
+ * entry ID; the vetted fixed-argument `WindowsLaunchDescriptor` is reused.
+ *
+ * Every launch re-verifies the entry's canonical path, raw file digest and
+ * Authenticode publisher/signer immediately before creation, holds a file
+ * identity/replace-write exclusion across the creation boundary, consumes an
+ * exact one-use human approval, creates the process without a shell, and then
+ * independently corroborates the created image, process lifetime, session,
+ * containment and a unique selected window. Failure after creation never
+ * silently kills a user app: only the exact created pid/start-ticks pair is
+ * stopped and must be independently proved stopped.
+ */
+import { createHash, randomBytes } from "node:crypto";
+import path from "node:path";
+import {
+  launchApprovalBinding,
+  resolveLaunchCatalogEntry,
+  verifyLaunchCatalogBinding,
+  type AppPilotLaunchCatalog,
+  type AppPilotLaunchCatalogEntry,
+  type AppPilotLaunchCatalogRefusalCode,
+  type LaunchObservedAuthenticode,
+  type LaunchObservedIdentity,
+} from "./launch-catalog.ts";
+import { LaunchApprovalLedger, type AppPilotLaunchRevisionInterlock, type LaunchRevisionRefusalCode } from "./launch-interlock.ts";
+
+export type LaunchFlowRefusalCode =
+  | "ATTACH_INVENTORY_INVALID"
+  | "ATTACH_INVENTORY_UNBOUNDED"
+  | "ATTACH_UI_UNAVAILABLE"
+  | "ATTACH_CANCELLED"
+  | "ATTACH_SELECTION_INVALID"
+  | "ATTACH_SUPERVISOR_TARGET"
+  | "ATTACH_ELEVATION_REFUSED"
+  | "ATTACH_TARGET_SUBSTITUTED"
+  | "LAUNCH_BACKEND_UNAVAILABLE"
+  | "LAUNCH_APPROVAL_REQUIRED"
+  | "LAUNCH_APPROVAL_DENIED"
+  | "LAUNCH_APPROVAL_CONSUMED"
+  | "LAUNCH_APPROVAL_STALE_GENERATION"
+  | "LAUNCH_APPROVAL_BINDING_CHANGED"
+  | "LAUNCH_EXCLUSION_UNPROVABLE"
+  | "LAUNCH_CREATE_FAILED"
+  | "LAUNCH_CREATE_UNCERTAIN"
+  | "LAUNCH_CORROBORATION_FAILED"
+  | "LAUNCH_WINDOW_NOT_UNIQUE"
+  | "LAUNCH_STOP_IDENTITY_MISMATCH"
+  | "LAUNCH_CLEANUP_UNCERTAIN"
+  | "LAUNCH_FIXTURE_NOT_AUTHORIZED"
+  | "LAUNCH_FIXTURE_PUBLISHER_CLAIM"
+  | "LAUNCH_ELEVATION_REFUSED"
+  | "LAUNCH_TARGET_SUBSTITUTED"
+  | "LAUNCH_DESCRIPTOR_MISMATCH"
+  | "LAUNCH_DIGEST_MISMATCH"
+  | "LAUNCH_SIGNER_MISMATCH"
+  | "LAUNCH_SIGNATURE_INVALID"
+  | "LAUNCH_PUBLISHER_UNVERIFIED"
+  | "LAUNCH_SINGLE_INSTANCE_HANDOFF_UNPROVABLE"
+  | "LAUNCH_FIXTURE_NOT_AUTHORIZED"
+  | AppPilotLaunchCatalogRefusalCode
+  | LaunchRevisionRefusalCode;
+
+export type LaunchFlowResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly code: LaunchFlowRefusalCode; readonly error: string };
+const fail = <T>(code: LaunchFlowRefusalCode, error: string): LaunchFlowResult<T> => Object.freeze({ ok: false as const, code, error });
+
+/** Local attach inventory: bounded metadata only, never a model-facing list. */
+export interface BoundedLocalTarget {
+  readonly targetRef: string;
+  readonly label: string;
+  readonly appId: string;
+  readonly kind: "win32" | "packaged";
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+  readonly windowHandle: string;
+  readonly elevated: boolean;
+}
+
+export interface LocalTargetInventoryPort {
+  list(): Promise<readonly unknown[]>;
+}
+
+export interface HumanTargetSelectionUI {
+  select(prompt: Readonly<{ title: string; message: string }>, options: readonly Readonly<{ id: string; label: string }>[]): Promise<string | undefined>;
+}
+
+export interface AttachSelection {
+  readonly target: BoundedLocalTarget;
+  readonly selectedAt: number;
+}
+
+const TEXT = /^[^\u0000-\u001f\u007f]{1,200}$/u;
+const APP_ID = /^[A-Za-z0-9_.-]{1,128}$/u;
+const TICKS = /^(?:0|[1-9][0-9]{0,19})$/u;
+const HWND = /^(?:0|[1-9][0-9]{0,19})$/u;
+const TARGET_REF = /^tg-[a-f0-9]{24}$/u;
+const MAX_ATTACH_TARGETS = 64;
+
+const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+
+function targetRef(processId: number, ticks: string, hwnd: string): string {
+  return `tg-${createHash("sha256").update(`${processId}|${ticks}|${hwnd}`).digest("hex").slice(0, 24)}`;
+}
+
+function supervisorTarget(appId: string, label: string): boolean {
+  const id = appId.toLowerCase().replaceAll("_", "-");
+  const text = label.toLowerCase();
+  return id === "pi" || id.includes("pi-desktop") || id.includes("supervisor") || /(^|[^a-z])pi(-desktop)?([^a-z]|$)/u.test(text);
+}
+
+/**
+ * Human-initiated local target selection. The caller obtains the inventory
+ * privately, the human sees bounded labels, and only the selected bounded
+ * identity is returned. No OS-wide inventory is exposed to the model.
+ */
+export async function selectAttachedTarget(input: {
+  readonly inventory: LocalTargetInventoryPort;
+  readonly ui?: HumanTargetSelectionUI;
+  readonly now?: () => number;
+}): Promise<LaunchFlowResult<AttachSelection>> {
+  if (!input?.inventory || typeof input.inventory.list !== "function") return fail("ATTACH_INVENTORY_INVALID", "a local target inventory port is required");
+  if (!input.ui || typeof input.ui.select !== "function") return fail("ATTACH_UI_UNAVAILABLE", "interactive human target selection is unavailable; nothing was scanned or disclosed");
+  let raw: readonly unknown[];
+  try {
+    raw = await input.inventory.list();
+  } catch {
+    return fail("ATTACH_INVENTORY_INVALID", "the local target inventory could not be read");
+  }
+  if (!Array.isArray(raw) || raw.length > MAX_ATTACH_TARGETS) return fail("ATTACH_INVENTORY_UNBOUNDED", `the attach inventory must be a bounded list of at most ${MAX_ATTACH_TARGETS} targets`);
+  if (raw.length === 0) return fail("ATTACH_INVENTORY_INVALID", "no attachable local target was found");
+  const targets: BoundedLocalTarget[] = [];
+  const seen = new Set<string>();
+  for (const candidate of raw as readonly unknown[]) {
+    if (!isRecord(candidate)) return fail("ATTACH_INVENTORY_INVALID", "every attach candidate must be a bounded metadata object");
+    const value = candidate;
+    const processId = value.processId;
+    if (typeof value.label !== "string" || !TEXT.test(value.label) || typeof value.appId !== "string" || !APP_ID.test(value.appId)
+      || (value.kind !== "win32" && value.kind !== "packaged")
+      || !Number.isSafeInteger(processId) || (processId as number) < 1 || typeof value.processStartUtcTicks !== "string" || !TICKS.test(value.processStartUtcTicks) || value.processStartUtcTicks === "0"
+      || typeof value.windowHandle !== "string" || !HWND.test(value.windowHandle) || typeof value.elevated !== "boolean") {
+      return fail("ATTACH_INVENTORY_INVALID", "every attach candidate must carry bounded label/appId/kind/pid/start-ticks/hwnd/elevation metadata");
+    }
+    const hwnd = value.windowHandle;
+    const ticks = value.processStartUtcTicks;
+    const ref = targetRef(processId as number, ticks, hwnd);
+    if (seen.has(ref)) return fail("ATTACH_INVENTORY_INVALID", "the attach inventory repeats one exact target identity");
+    seen.add(ref);
+    targets.push(Object.freeze({ targetRef: ref, label: value.label, appId: value.appId, kind: value.kind, processId: processId as number, processStartUtcTicks: ticks, windowHandle: hwnd, elevated: value.elevated }));
+  }
+  let selected: string | undefined;
+  try {
+    selected = await input.ui.select(
+      { title: "AppPilot attach target", message: "Choose the exact running target. This list is local metadata; the model never receives it." },
+      targets.map((target) => Object.freeze({ id: target.targetRef, label: target.label })),
+    );
+  } catch {
+    return fail("ATTACH_UI_UNAVAILABLE", "human target selection failed or was cancelled");
+  }
+  if (selected === undefined || selected === null) return fail("ATTACH_CANCELLED", "the human did not select a target; nothing was attached");
+  if (typeof selected !== "string" || !TARGET_REF.test(selected)) return fail("ATTACH_SELECTION_INVALID", "the selected target reference is not one bounded local identity");
+  const target = targets.find((candidate) => candidate.targetRef === selected);
+  if (!target) return fail("ATTACH_SELECTION_INVALID", "the selected target is not one of the bounded attach candidates");
+  if (supervisorTarget(target.appId, target.label)) return fail("ATTACH_SUPERVISOR_TARGET", "Pi, Pi Desktop and supervisor surfaces can never be attached");
+  if (target.elevated) return fail("ATTACH_ELEVATION_REFUSED", "an elevated target can never be attached");
+  return { ok: true, value: Object.freeze({ target, selectedAt: (input.now ?? Date.now)() }) };
+}
+
+/** Re-check the exact attached identity before the first effect. */
+export function verifyAttachedTarget(selection: AttachSelection, observed: Readonly<{
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+  readonly windowHandle: string;
+  readonly appId: string;
+  readonly elevated: boolean;
+}>): LaunchFlowResult<true> {
+  const target = selection.target;
+  if (observed.processId !== target.processId || observed.processStartUtcTicks !== target.processStartUtcTicks || observed.windowHandle !== target.windowHandle || observed.appId !== target.appId) {
+    return fail("ATTACH_TARGET_SUBSTITUTED", "the attached target identity changed; reattach explicitly instead of retargeting");
+  }
+  if (observed.elevated) return fail("ATTACH_ELEVATION_REFUSED", "the attached target became elevated");
+  return { ok: true, value: true };
+}
+
+/* ------------------------------------------------------------------ launch */
+
+export interface LaunchIdentityGuard {
+  /** Independent image identity for the exact entry, immediately before creation. */
+  openIdentity(entry: AppPilotLaunchCatalogEntry): Promise<LaunchObservedIdentity>;
+  /** Non-optional file identity/replace-write exclusion across creation. */
+  holdExclusion(entry: AppPilotLaunchCatalogEntry): Promise<{ release(): Promise<void>; readonly proof: string } | undefined>;
+}
+
+export interface LaunchProcessInspection {
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+  readonly imagePath: string;
+  readonly fileDigest: string;
+  readonly authenticode: LaunchObservedAuthenticode | null;
+  readonly sessionId: string;
+  readonly contained: boolean;
+  readonly elevated: boolean;
+}
+
+export interface LaunchWindowRecord {
+  readonly windowHandle: string;
+  readonly visible: boolean;
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+}
+
+export interface LaunchProcessPort {
+  /** Create the exact fixed-argument image without a shell. */
+  create(request: Readonly<{ executable: string; args: readonly string[]; appId: string; packageFamily?: string }>): Promise<Readonly<{ processId: number; processStartUtcTicks: string }>>;
+  inspect(processId: number): Promise<LaunchProcessInspection | undefined>;
+  windows(processId: number): Promise<readonly LaunchWindowRecord[]>;
+  stop(processId: number, processStartUtcTicks: string): Promise<void>;
+  proveStopped(processId: number, processStartUtcTicks: string): Promise<boolean>;
+}
+
+export interface LaunchApprovalUI {
+  confirm(prompt: Readonly<{ title: string; message: string }>): Promise<boolean>;
+}
+
+export interface BoundedLaunchReceipt {
+  readonly entryId: string;
+  readonly catalogRevision: number;
+  readonly catalogDigest: string;
+  readonly descriptorDigest: string;
+  readonly generation: number | null;
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+  readonly windowHandle: string;
+  readonly fileDigest: string;
+  readonly publisher: string | null;
+  readonly signer: string | null;
+  readonly startedAt: number;
+}
+
+type LaunchDelivery = "not-created" | "created-and-stopped" | "created-cleanup-uncertain";
+
+export type LaunchOutcome =
+  | { readonly ok: true; readonly launch: BoundedLaunchReceipt }
+  | { readonly ok: false; readonly code: LaunchFlowRefusalCode; readonly error: string; readonly delivery: LaunchDelivery };
+
+/** The default is unavailable: no packaged native launch/identity probe is qualified yet. */
+export const UNAVAILABLE_LAUNCH_IDENTITY_GUARD: LaunchIdentityGuard = Object.freeze({
+  async openIdentity(): Promise<LaunchObservedIdentity> { throw new Error("LAUNCH_BACKEND_UNAVAILABLE: no qualified Windows launch identity probe is provisioned"); },
+  async holdExclusion(): Promise<undefined> { return undefined; },
+});
+
+export const UNAVAILABLE_LAUNCH_PROCESS_PORT: LaunchProcessPort = Object.freeze({
+  async create(): Promise<never> { throw new Error("LAUNCH_BACKEND_UNAVAILABLE: no qualified Windows launch process port is provisioned"); },
+  async inspect(): Promise<undefined> { return undefined; },
+  async windows(): Promise<readonly LaunchWindowRecord[]> { return []; },
+  async stop(): Promise<void> { throw new Error("LAUNCH_BACKEND_UNAVAILABLE"); },
+  async proveStopped(): Promise<boolean> { return false; },
+});
+
+/** Request one exact, one-use human launch approval bound to the catalog entry. */
+export async function requestLaunchApproval(input: {
+  readonly catalog: AppPilotLaunchCatalog;
+  readonly entryId: string;
+  readonly generation: number;
+  readonly ledger: LaunchApprovalLedger;
+  readonly ui?: LaunchApprovalUI;
+  readonly allowDigestOnlyFixture?: boolean;
+  readonly timeoutMs?: number;
+}): Promise<LaunchFlowResult<{ readonly receipt: object; readonly approvalId: string }>> {
+  const resolved = resolveLaunchCatalogEntry(input.catalog, input.entryId);
+  if (!resolved.ok) return fail("LAUNCH_ENTRY_UNKNOWN", resolved.error);
+  const entry = resolved.value;
+  if (entry.signature.mode === "digest-only-fixture" && input.allowDigestOnlyFixture !== true) return fail("LAUNCH_FIXTURE_NOT_AUTHORIZED", "a digest-only fixture entry requires explicit fixture authorization and is never a release publisher");
+  if (!input.ui || typeof input.ui.confirm !== "function") return fail("LAUNCH_BACKEND_UNAVAILABLE", "no interactive human launch confirmation surface is available");
+  const binding = launchApprovalBinding(entry, input.catalog);
+  const signature = entry.signature.mode === "authenticode" ? `${entry.signature.publisher} / ${entry.signature.signer}` : "digest-only disposable fixture (not a release publisher)";
+  const timeoutMs = Number.isSafeInteger(input.timeoutMs) && (input.timeoutMs as number) >= 1 && (input.timeoutMs as number) <= 300_000 ? (input.timeoutMs as number) : 60_000;
+  let confirmed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    confirmed = await Promise.race([
+      input.ui.confirm({
+        title: "AppPilot launch confirmation",
+        message: [
+          "Confirm one exact launch of this approved local application. This approval is single-use and separate from capture/input permission.",
+          `Entry: ${entry.id} (revision ${entry.revision}, catalog ${input.catalog.revision})`,
+          `Executable: ${entry.executable}`,
+          `File SHA-256: ${entry.fileDigest}`,
+          `Publisher/signer: ${signature}`,
+          `Descriptor: ${JSON.stringify(entry.descriptor)}`,
+          `Generation: ${input.generation}`,
+          "The model supplied no path, arguments, digest or signer. Cancel if any of these differ from what you provisioned.",
+        ].join("\n"),
+      }),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+  } catch {
+    confirmed = false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (!confirmed) return fail("LAUNCH_APPROVAL_DENIED", "the human did not confirm this exact launch");
+  return { ok: true, value: input.ledger.issue({ generation: input.generation, binding }) };
+}
+
+function inspectionBinding(entry: AppPilotLaunchCatalogEntry, inspection: LaunchProcessInspection): LaunchObservedIdentity {
+  return {
+    descriptor: entry.descriptor,
+    executable: inspection.imagePath,
+    fileDigest: inspection.fileDigest,
+    authenticode: inspection.authenticode,
+    elevated: inspection.elevated,
+    sessionId: inspection.sessionId,
+  };
+}
+
+async function cleanupCreatedLaunch(input: {
+  readonly process: LaunchProcessPort;
+  readonly entry: AppPilotLaunchCatalogEntry;
+  readonly created: Readonly<{ processId: number; processStartUtcTicks: string }>;
+}): Promise<LaunchDelivery> {
+  let current: LaunchProcessInspection | undefined;
+  try {
+    current = await input.process.inspect(input.created.processId);
+  } catch {
+    current = undefined;
+  }
+  if (current && (current.processStartUtcTicks !== input.created.processStartUtcTicks || current.processId !== input.created.processId)) {
+    // A different lifetime now owns that pid: never kill it.
+    return "created-cleanup-uncertain";
+  }
+  try {
+    await input.process.stop(input.created.processId, input.created.processStartUtcTicks);
+  } catch {
+    // Stop may report an already-exited process; only independent proof decides.
+  }
+  const proved = await input.process.proveStopped(input.created.processId, input.created.processStartUtcTicks).catch(() => false);
+  return proved ? "created-and-stopped" : "created-cleanup-uncertain";
+}
+
+/**
+ * Launch one approved catalog entry. The model-facing input is `entryId` only;
+ * every path/argument/digest/signer decision comes from the pinned catalog.
+ */
+export async function launchApprovedCatalogEntry(input: {
+  readonly catalog: AppPilotLaunchCatalog;
+  readonly entryId: string;
+  readonly approvalReceipt: unknown;
+  readonly ledger: LaunchApprovalLedger;
+  readonly identity: LaunchIdentityGuard;
+  readonly process: LaunchProcessPort;
+  readonly interlock?: Pick<AppPilotLaunchRevisionInterlock, "requirePinnedEntry" | "pin">;
+  readonly allowDigestOnlyFixture?: boolean;
+  readonly now?: () => number;
+}): Promise<LaunchOutcome> {
+  const notCreated = (code: LaunchFlowRefusalCode, error: string): LaunchOutcome => ({ ok: false, code, error, delivery: "not-created" });
+  const resolved = resolveLaunchCatalogEntry(input.catalog, input.entryId);
+  if (!resolved.ok) return notCreated("LAUNCH_ENTRY_UNKNOWN", resolved.error);
+  const entry = resolved.value;
+  if (entry.signature.mode === "digest-only-fixture" && input.allowDigestOnlyFixture !== true) return notCreated("LAUNCH_FIXTURE_NOT_AUTHORIZED", "a digest-only fixture entry requires explicit fixture authorization and is never a release publisher");
+
+  let pinnedGeneration: number | undefined;
+  if (input.interlock) {
+    const gate = input.interlock.requirePinnedEntry(entry.id);
+    if (!gate.ok) return notCreated(gate.code, gate.error);
+    if (gate.value.catalogDigest !== input.catalog.digest || gate.value.catalogRevision !== input.catalog.revision) {
+      return notCreated("LAUNCH_APPROVAL_BINDING_CHANGED", "the supplied catalog is not the pinned running selection");
+    }
+    pinnedGeneration = gate.value.generation;
+  }
+
+  const inspectedApproval = input.ledger.inspect(input.approvalReceipt);
+  if (!inspectedApproval.live) return notCreated(inspectedApproval.code, inspectedApproval.error);
+  if (pinnedGeneration !== undefined && inspectedApproval.generation !== pinnedGeneration) return notCreated("LAUNCH_APPROVAL_STALE_GENERATION", "the approval belongs to a prior generation; fresh admission and approval are required");
+
+  // 1. Re-verify path/digest/signer immediately before creation.
+  let observed: LaunchObservedIdentity;
+  try {
+    observed = await input.identity.openIdentity(entry);
+  } catch (error) {
+    return notCreated("LAUNCH_BACKEND_UNAVAILABLE", error instanceof Error ? error.message : "launch identity probe unavailable");
+  }
+  const bindingCheck = verifyLaunchCatalogBinding(entry, observed, input.allowDigestOnlyFixture === true ? { allowDigestOnlyFixture: true } : {});
+  if (!bindingCheck.ok) return notCreated(bindingCheck.code, bindingCheck.error);
+
+  // 2. Hold file identity / replace-write exclusion across the creation boundary.
+  let hold: { release(): Promise<void>; readonly proof: string } | undefined;
+  try {
+    hold = await input.identity.holdExclusion(entry);
+  } catch {
+    hold = undefined;
+  }
+  if (!hold || typeof hold.release !== "function" || typeof hold.proof !== "string" || hold.proof.length < 1) {
+    return notCreated("LAUNCH_EXCLUSION_UNPROVABLE", "a file identity/replace-write exclusion cannot be held across the launch boundary");
+  }
+
+  // 3. Consume the exact one-use approval after re-verification, before creation.
+  const binding = launchApprovalBinding(entry, input.catalog);
+  const consumed = input.ledger.consume(input.approvalReceipt, binding);
+  if (!consumed.ok) {
+    await hold.release().catch(() => {});
+    return notCreated(consumed.code, consumed.error);
+  }
+
+  // 4. Create without a shell. The port receives only the fixed descriptor.
+  let created: Readonly<{ processId: number; processStartUtcTicks: string }>;
+  try {
+    created = await input.process.create({
+      executable: entry.executable,
+      args: [...entry.descriptor.args],
+      appId: entry.descriptor.appId,
+      ...(entry.descriptor.packageFamily === undefined ? {} : { packageFamily: entry.descriptor.packageFamily }),
+    });
+  } catch (error) {
+    await hold.release().catch(() => {});
+    const message = error instanceof Error ? error.message : "launch creation failed";
+    return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery: "created-cleanup-uncertain" };
+  }
+  if (!created || !Number.isSafeInteger(created.processId) || created.processId < 1 || typeof created.processStartUtcTicks !== "string" || !TICKS.test(created.processStartUtcTicks) || created.processStartUtcTicks === "0") {
+    const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created: { processId: created?.processId ?? 0, processStartUtcTicks: created?.processStartUtcTicks ?? "0" } });
+    await hold.release().catch(() => {});
+    return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: "process creation returned no bounded lifetime identity", delivery };
+  }
+
+  try {
+    // 5. Corroborate the created image, lifetime, session and containment.
+    const inspection = await input.process.inspect(created.processId).catch(() => undefined);
+    const corroboration = inspection
+      ? verifyLaunchCatalogBinding(entry, inspectionBinding(entry, inspection), input.allowDigestOnlyFixture === true ? { allowDigestOnlyFixture: true } : {})
+      : fail("LAUNCH_CORROBORATION_FAILED", "the created process cannot be independently inspected");
+    if (!inspection || !corroboration.ok
+      || inspection.processId !== created.processId
+      || inspection.processStartUtcTicks !== created.processStartUtcTicks
+      || !inspection.contained
+      || inspection.sessionId !== observed.sessionId) {
+      const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
+      return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: "the created image/lifetime/session/containment is not the approved one", delivery };
+    }
+
+    // 6. Require exactly one visible window for the created lifetime.
+    const windows = await input.process.windows(created.processId).catch(() => [] as readonly LaunchWindowRecord[]);
+    const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
+    if (matching.length !== 1 || !matching[0].visible || typeof matching[0].windowHandle !== "string" || !HWND.test(matching[0].windowHandle)) {
+      const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
+      return { ok: false, code: "LAUNCH_WINDOW_NOT_UNIQUE", error: "the created process does not own exactly one visible selected window", delivery };
+    }
+
+    return {
+      ok: true,
+      launch: Object.freeze({
+        entryId: entry.id,
+        catalogRevision: input.catalog.revision,
+        catalogDigest: input.catalog.digest,
+        descriptorDigest: binding.descriptorDigest,
+        generation: pinnedGeneration ?? null,
+        processId: created.processId,
+        processStartUtcTicks: created.processStartUtcTicks,
+        windowHandle: matching[0].windowHandle,
+        fileDigest: entry.fileDigest,
+        publisher: entry.signature.mode === "authenticode" ? entry.signature.publisher : null,
+        signer: entry.signature.mode === "authenticode" ? entry.signature.signer : null,
+        startedAt: (input.now ?? Date.now)(),
+      }),
+    };
+  } finally {
+    await hold.release().catch(() => {});
+  }
+}
+
+/**
+ * Stop only the exact launch this attempt created. A pid reused by a different
+ * process lifetime is refused, never killed. Independent proof is mandatory.
+ */
+export async function stopOwnedLaunch(input: {
+  readonly process: LaunchProcessPort;
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+}): Promise<LaunchFlowResult<{ readonly stopped: boolean; readonly proved: boolean }>> {
+  if (!isRecord(input) || !Number.isSafeInteger(input.processId) || input.processId < 1 || typeof input.processStartUtcTicks !== "string" || !TICKS.test(input.processStartUtcTicks)) {
+    return fail("LAUNCH_STOP_IDENTITY_MISMATCH", "an exact pid and start-ticks pair is required to stop an owned launch");
+  }
+  const current = await input.process.inspect(input.processId).catch(() => undefined);
+  if (current && (current.processId !== input.processId || current.processStartUtcTicks !== input.processStartUtcTicks)) {
+    return fail("LAUNCH_STOP_IDENTITY_MISMATCH", "the pid now names a different process lifetime; it was not stopped");
+  }
+  let stopped = false;
+  try {
+    await input.process.stop(input.processId, input.processStartUtcTicks);
+    stopped = true;
+  } catch {
+    stopped = false;
+  }
+  const proved = await input.process.proveStopped(input.processId, input.processStartUtcTicks).catch(() => false);
+  if (!proved) return fail("LAUNCH_CLEANUP_UNCERTAIN", `the owned process ${input.processId}:${input.processStartUtcTicks} stop is not independently proved`);
+  return { ok: true, value: Object.freeze({ stopped, proved }) };
+}
+
+/** Hash helper for a bounded attach selection reference (diagnostics only). */
+export function attachSelectionDigest(selection: AttachSelection): string {
+  return createHash("sha256").update(JSON.stringify({
+    ref: selection.target.targetRef,
+    appId: selection.target.appId,
+    pid: selection.target.processId,
+    ticks: selection.target.processStartUtcTicks,
+    hwnd: selection.target.windowHandle,
+  })).digest("hex");
+}
+
+/** Verify the approval receipt's generation/binding without consuming it. */
+export function launchApprovalLive(ledger: LaunchApprovalLedger, receipt: unknown): boolean {
+  return ledger.inspect(receipt).live;
+}
+
+/** Unused export guard: keep a stable random nonce helper for host receipts. */
+export function launchReceiptNonce(): string {
+  return randomBytes(8).toString("hex");
+}
+
+/** Normalize an entry executable for a bounded receipt comparison. */
+export function normalizeLaunchExecutable(value: string): string {
+  return path.resolve(value).replaceAll("/", "\\").toLowerCase();
+}

@@ -731,6 +731,17 @@ import {
 } from "./shell-guard-config.ts";
 import { describeShellLimits, type ShellLimits } from "./shell-guard.ts";
 import { readOrchestratorLimits, orchestratorInstructionWarning } from "./orchestrator-config.ts";
+import {
+  publishSessionLiveCeiling,
+  type WorkflowAppPilotLiveState,
+  type WorkflowLiveRole,
+} from "./app-pilot-live-ceiling.ts";
+import { appPilotPlanToolRefusal } from "./app-pilot-plan-gate.ts";
+import {
+  buildHumanApproval,
+  prepareChildHandoff,
+  publishChildGrant,
+} from "./app-pilot-handoff.ts";
 
 // ── Plannotator Bridge ───────────────────────────────────────────────
 const PLANNOTATOR_REQUEST = "plannotator:request" as const;
@@ -1125,6 +1136,14 @@ export default function workflowExtension(
   registerReviewEntryRenderers(pi);
   registerOrchestratorChildRenderers(pi);
   let workflowMode: WorkflowMode = null;
+  /**
+   * Unpublish handle for this instance's published AppPilot live ceiling.
+   *
+   * Factory-scoped, NOT module-scoped: the in-process Orchestrator child loads
+   * the same module URL and re-invokes this factory, so a module-level handle
+   * would let one session's shutdown unpublish the other session's entry.
+   */
+  let unpublishAppPilotCeiling: (() => void) | undefined;
   /** Durable control metadata for the current direct-Build execution. */
   /** Shell quarantine restored from the workflow entry; re-adopted on reload. */
   let restoredShellQuarantine:
@@ -19241,6 +19260,36 @@ export default function workflowExtension(
     // even after the handoff decision settles later in boot.
     if (reviewTurn === "handoff") reviewOwnerSession = true;
     currentSessionCtx = ctx as any;
+    // ── AppPilot live role/mode ceiling ── Publish exactly one entry for this
+    // live session so the independent AppPilot extension can re-read the
+    // CURRENT mode/role/review ownership at every effect. The closure reads the
+    // live variables per call; nothing here snapshots authority. A reload/rebind
+    // replaces the previous instance's entry for the same session id, so a dead
+    // closure can never keep deciding.
+    try {
+      unpublishAppPilotCeiling?.();
+      const ceilingSessionId =
+        typeof (ctx.sessionManager as any)?.getSessionId === "function"
+          ? String((ctx.sessionManager as any).getSessionId())
+          : undefined;
+      unpublishAppPilotCeiling = ceilingSessionId
+        ? publishSessionLiveCeiling({
+            sessionId: ceilingSessionId,
+            live: (): WorkflowAppPilotLiveState => ({
+              mode: workflowMode,
+              role: roleForMode(workflowMode) as WorkflowLiveRole,
+              forcedRole: roleConfig.activeRole ?? null,
+              reviewerOwned: reviewOwnerSession,
+              sessionId: ceilingSessionId,
+            }),
+          })
+        : undefined;
+    } catch (_e) {
+      // A ceiling publication failure must never block the session; AppPilot
+      // fails closed when it cannot resolve exactly one live entry.
+      unpublishAppPilotCeiling = undefined;
+      void _e;
+    }
     // Give Tab back to autocomplete while a suggestion list is visible; the raw
     // `tab` shortcut keeps cycling modes otherwise.
     ensureWorkflowTabEditor(ctx as any);
@@ -19260,6 +19309,14 @@ export default function workflowExtension(
 
   pi.on("session_shutdown", async (event, ctx) => {
     custodyFence.invalidate();
+    // Drop this instance's AppPilot ceiling entry: the session is going away,
+    // so a dead closure must not keep answering for it.
+    try {
+      unpublishAppPilotCeiling?.();
+    } catch (_e) {
+      void _e;
+    }
+    unpublishAppPilotCeiling = undefined;
     // The session is going away: no pending nudge may outlive it.
     try {
       orchestratorContinuity?.cancel();
@@ -21146,6 +21203,20 @@ export default function workflowExtension(
 
   pi.on("tool_call", async (event, ctx) => {
     const cwd = (ctx as ExtensionContext).cwd;
+    // ── AppPilot plan/review gate ── The AppPilot plan-surface tools do not call
+    // the native helper, so they never reach AppPilot's own live ceiling. They
+    // still mutate the task/step authority that gates native effects, so Plan and
+    // reviewer-owned turns refuse every non-safe `app_pilot_*` name here. The
+    // allowlist (five passive/emergency controls) means a future or renamed tool
+    // cannot regain desktop action by not appearing on an old denylist.
+    const appPilotRefusal = appPilotPlanToolRefusal({
+      mode: workflowMode,
+      toolName: event.toolName,
+      reviewerOwned: reviewOwnerSession,
+    });
+    if (appPilotRefusal) {
+      return { block: true, reason: appPilotRefusal } as any;
+    }
     // ── Child row contract execution gate ── Defence in depth: a child may not
     // call a tool its row contract forbids, even if the tool was subsequently
     // reactivated or reached through a subagent. This only ever denies; the
@@ -24185,6 +24256,39 @@ export default function workflowExtension(
               "the parent callable tool surface is not captured, so the child would not have the same tools as direct Build; nothing was created",
           };
         }
+        // ── AppPilot parent→child handoff ── The parent holds the
+        // human-approved target. Each row asks the human to hand it to THIS
+        // child, then releases the parent helper (awaiting its drain) so the
+        // child can take the desktop lease. A refused release aborts the
+        // dispatch before a child exists; a declined handoff simply leaves the
+        // child without a grant (its AppPilot calls fail closed).
+        const parentSessionId =
+          typeof (ctx as any).sessionManager?.getSessionId === "function"
+            ? String((ctx as any).sessionManager.getSessionId())
+            : undefined;
+        const childModelRecord = (currentSessionCtx as any)?.modelRegistry?.find?.(
+          plan.provider,
+          plan.id,
+        );
+        const visionCapable =
+          !!childModelRecord &&
+          Array.isArray(childModelRecord.input) &&
+          childModelRecord.input.includes("image");
+        const handoff = await prepareChildHandoff({
+          ...(parentSessionId === undefined ? {} : { parentSessionId }),
+          rowRef: input.ref,
+          childModel: { provider: plan.provider, id: plan.id },
+          childCwd: input.cwd ?? orchestratorRoot(),
+          ui: (ctx as any).ui,
+          visionCapable,
+        });
+        if (handoff.status === "refused") {
+          return {
+            ok: false,
+            error: `the parent AppPilot target could not be released (${handoff.error}); run /app-pilot stop and retry; nothing was dispatched`,
+          };
+        }
+        let childGrantUnpublish: (() => void) | undefined;
         const built = await createChild({
           context: {
             version: ORCHESTRATOR_CHILD_VERSION,
@@ -24222,6 +24326,8 @@ export default function workflowExtension(
             : {}),
           sessionId: input.sessionId,
           onDispose: () => {
+            childGrantUnpublish?.();
+            childGrantUnpublish = undefined;
             orchestratorChildCompositions.delete(input.sessionId);
             const teardown = orchestratorChildTeardowns.take(input.sessionId);
             try {
@@ -24231,16 +24337,59 @@ export default function workflowExtension(
             }
           },
         });
-        return built.ok && built.child
-          ? (() => {
-              orchestratorChildCompositions.set(input.sessionId, built.generation ?? "");
-              return {
-                ok: true as const,
-                child: built.child,
-                modelLabel: built.modelLabel,
-              };
-            })()
-          : { ok: false as const, error: built.error ?? "child creation failed" };
+        if (!built.ok || !built.child) {
+          return {
+            ok: false as const,
+            error:
+              handoff.status === "released"
+                ? `the parent AppPilot target was released and the child could not be created (${built.error ?? "child creation failed"}); re-run /app-pilot authorize before the next dispatch`
+                : built.error ?? "child creation failed",
+          };
+        }
+        if (handoff.status === "released" && parentSessionId) {
+          const destinationChange = {
+            from: {
+              provider: handoff.parent.scope.provider,
+              model: handoff.parent.scope.model,
+            },
+            to: { provider: plan.provider, model: plan.id },
+          };
+          try {
+            childGrantUnpublish = publishChildGrant({
+              childSessionId: input.sessionId,
+              parentSessionId,
+              parentScope: handoff.parent.scope,
+              destination: destinationChange.to,
+              expiresAt: handoff.parent.expiresAt,
+              approval: buildHumanApproval({
+                authorityId: "workflow-orchestrator",
+                reason: `row ${input.ref} human handoff`,
+                destinationChange,
+                expiresAt: handoff.parent.expiresAt,
+              }),
+            });
+          } catch (error) {
+            try {
+              built.child.dispose();
+            } catch {
+              /* teardown is best-effort */
+            }
+            const message =
+              error instanceof Error && error.message
+                ? error.message
+                : "unknown publish failure";
+            return {
+              ok: false as const,
+              error: `the AppPilot child grant could not be published (${message}); the child was torn down`,
+            };
+          }
+        }
+        orchestratorChildCompositions.set(input.sessionId, built.generation ?? "");
+        return {
+          ok: true as const,
+          child: built.child,
+          modelLabel: built.modelLabel,
+        };
       },
       buildPrompt: (input) => {
         const { run, row } = runContext(input);

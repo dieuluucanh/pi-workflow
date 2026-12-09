@@ -1,0 +1,341 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Windows.Automation;
+
+namespace AppPilot.Helper;
+
+internal sealed class WindowObservation(IObservationAuthorization authorization) : IAuthenticatedObservationBackend
+{
+    private const int NodeLimit = 256, DepthLimit = 12, MaxPixels = 16_000_000, MaxCaptureBytes = 8 * 1024 * 1024, MaxSnapshotBytes = 256 * 1024;
+    private static readonly TimeSpan SnapshotBudget = TimeSpan.FromSeconds(2);
+    private const uint DwmwaCloaked = 14, MonitorDefaultToNearest = 2;
+    private const int PwRenderFullContent = 2;
+    static WindowObservation() { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+
+    internal IReadOnlyList<WindowEntry> Enumerate(string requestedCanonicalAppId)
+    {
+        if (string.IsNullOrWhiteSpace(requestedCanonicalAppId) || requestedCanonicalAppId.Length > 128) return Array.Empty<WindowEntry>();
+        var handles = new List<IntPtr>();
+        EnumWindows((hwnd, _) => { handles.Add(hwnd); return true; }, IntPtr.Zero);
+        var result = new List<WindowEntry>();
+        foreach (var hwnd in handles)
+        {
+            var entry = Describe(hwnd);
+            if (entry is null || !StringComparer.OrdinalIgnoreCase.Equals(entry.Identity.App.CanonicalId, requestedCanonicalAppId)) continue;
+            if (!authorization.Allows("enumerate", entry.Identity.App.CanonicalId, entry.Identity.ProcessId, entry.Identity.ProcessStartUtcTicks)) continue;
+            result.Add(entry);
+            if (result.Count >= 64) break;
+        }
+        return result;
+    }
+
+    internal IReadOnlyList<WindowEntry> EnumerateProcess(string requestedCanonicalAppId, int requestedProcessId, long requestedStartUtcTicks)
+    {
+        if (string.IsNullOrWhiteSpace(requestedCanonicalAppId) || requestedCanonicalAppId.Length > 256 || requestedProcessId <= 0 ||
+            !authorization.Allows("enumerate", requestedCanonicalAppId, requestedProcessId, requestedStartUtcTicks)) return Array.Empty<WindowEntry>();
+        var result = new List<WindowEntry>();
+        bool complete = EnumWindows((hwnd, _) =>
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid != requestedProcessId) return true; // Do not inspect unrelated process/window identities.
+            var entry = Describe(hwnd);
+            if (entry is not null && entry.Identity.ProcessId == requestedProcessId && entry.Identity.ProcessStartUtcTicks == requestedStartUtcTicks &&
+                StringComparer.OrdinalIgnoreCase.Equals(entry.Identity.App.CanonicalId, requestedCanonicalAppId)) result.Add(entry);
+            return result.Count < 65;
+        }, IntPtr.Zero);
+        if (!complete || result.Count > 64) throw new InvalidOperationException("APPROVED_WINDOW_ENUMERATION_UNVERIFIABLE_OR_AMBIGUOUS");
+        return result;
+    }
+
+    internal Snapshot Observe(WindowIdentity target)
+    {
+        var window = ValidateCurrent(target);
+        Demand("observe", window.Identity);
+        EnsureSafeContext(window.Identity);
+        if (!window.Identity.App.Verified) return new Snapshot(window, Array.Empty<UiaNode>(), false, "PACKAGED_IDENTITY_UNAVAILABLE");
+        var nodes = new List<UiaNode>();
+        bool truncated = false;
+        try
+        {
+            var root = AutomationElement.FromHandle(new IntPtr(target.Handle));
+            var walker = TreeWalker.ControlViewWalker;
+            var timer = Stopwatch.StartNew();
+            Walk(root, 0, walker, nodes, ref truncated, timer);
+            int bytes = nodes.Sum(n => System.Text.Encoding.UTF8.GetByteCount(n.ControlType) + System.Text.Encoding.UTF8.GetByteCount(n.Name) + 64);
+            if (timer.Elapsed > SnapshotBudget) return new Snapshot(window, Array.Empty<UiaNode>(), true, "UIA_TIME_LIMIT_OR_UNVERIFIABLE");
+            Demand("observe", window.Identity);
+            if (bytes > MaxSnapshotBytes) return new Snapshot(window, Array.Empty<UiaNode>(), true, "UIA_BYTE_LIMIT");
+            return new Snapshot(window, nodes, truncated, truncated ? "UIA_SNAPSHOT_INCOMPLETE" : null);
+        }
+        catch (ElementNotAvailableException) { throw new InvalidOperationException("STALE_WINDOW"); }
+        catch (UnauthorizedAccessException) { throw new InvalidOperationException("UIA_ACCESS_DENIED"); }
+        catch (COMException) { throw new InvalidOperationException("UIA_UNAVAILABLE"); }
+    }
+
+    internal CapturedFrame Capture(WindowIdentity target)
+    {
+        var window = ValidateCurrent(target);
+        Demand("capture", window.Identity);
+        EnsureSafeContext(window.Identity);
+        if (!window.Identity.App.Verified) throw new InvalidOperationException("PACKAGED_IDENTITY_UNAVAILABLE");
+        EnsureCaptureSurface(window);
+        if (!GetWindowDisplayAffinity(new IntPtr(target.Handle), out uint affinity)) throw new InvalidOperationException("CAPTURE_PROTECTION_UNVERIFIABLE");
+        if (affinity != 0) throw new InvalidOperationException("PROTECTED_CONTENT");
+        var snapshot = Observe(target);
+        if (snapshot.BlockedReason is not null) throw new InvalidOperationException(snapshot.BlockedReason);
+        int width = window.Bounds.Width, height = window.Bounds.Height;
+        if ((long)width * height > MaxPixels) throw new InvalidOperationException("IMAGE_PIXEL_LIMIT");
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.Clear(Color.Transparent);
+            var hdc = graphics.GetHdc();
+            try { if (!PrintWindow(new IntPtr(target.Handle), hdc, PwRenderFullContent)) throw new InvalidOperationException("PRINTWINDOW_FAILED"); }
+            finally { graphics.ReleaseHdc(hdc); }
+        }
+        // Never accept a success-looking blank surface. Uniform/transparent output is blocked.
+        if (!HasVisiblePixels(bitmap)) throw new InvalidOperationException("BLANK_OR_PROTECTED_CONTENT");
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, ImageFormat.Png);
+        if (stream.Length is <= 0 or > MaxCaptureBytes) throw new InvalidOperationException("IMAGE_BYTE_LIMIT");
+        byte[] bytes = stream.ToArray();
+        var after = ValidateCurrent(target);
+        EnsureSafeContext(after.Identity);
+        EnsureCaptureSurface(after);
+        if (!GetWindowDisplayAffinity(new IntPtr(target.Handle), out affinity) || affinity != 0) throw new InvalidOperationException("CAPTURE_PROTECTION_UNVERIFIABLE");
+        var afterSnapshot = Observe(target);
+        Demand("capture", after.Identity);
+        if (afterSnapshot.BlockedReason is not null || afterSnapshot.Truncated) throw new InvalidOperationException(afterSnapshot.BlockedReason ?? "UIA_SNAPSHOT_INCOMPLETE");
+        var protectedRegions = afterSnapshot.Nodes.Where(n => n.IsPassword && !n.IsOffscreen).Select(n => n.Bounds ?? throw new InvalidOperationException("PROTECTED_REGION_BOUNDS_UNAVAILABLE")).ToArray();
+        if (after.Bounds != window.Bounds || after.Monitor?.DpiX != window.Monitor?.DpiX || after.Monitor?.DpiY != window.Monitor?.DpiY || after.Identity != window.Identity) throw new InvalidOperationException("FRAME_CHANGED_DURING_CAPTURE");
+        long capturedAt = DateTime.UtcNow.Ticks;
+        string frame = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{target.ProcessId}:{target.ProcessStartUtcTicks}:{target.Handle}:{window.Bounds}:{window.Monitor?.DpiX}:{window.Monitor?.DpiY}:{capturedAt}"))).ToLowerInvariant();
+        return new CapturedFrame(frame, capturedAt, window.Bounds, window.Monitor, width, height, "image/png", bytes, 1, protectedRegions, "uia-only; non-hwnd-overlay-and-custom-canvas-coverage-unknown");
+    }
+
+    private void Demand(string operation, WindowIdentity identity)
+    {
+        if (!authorization.Allows(operation, identity.App.CanonicalId, identity.ProcessId, identity.ProcessStartUtcTicks)) throw new InvalidOperationException("NO_LIVE_OBSERVATION_GRANT");
+    }
+
+    private static void Walk(AutomationElement element, int depth, TreeWalker walker, List<UiaNode> nodes, ref bool truncated, Stopwatch timer)
+    {
+        if (depth > DepthLimit || nodes.Count >= NodeLimit || timer.Elapsed > SnapshotBudget) { truncated = true; return; }
+        try
+        {
+            var current = element.Current;
+            var r = current.BoundingRectangle;
+            var bounds = r.IsEmpty ? null : new PhysicalRect((int)r.Left, (int)r.Top, (int)r.Width, (int)r.Height);
+            nodes.Add(new UiaNode(depth, current.ControlType?.ProgrammaticName ?? "unknown", "[REDACTED]", current.IsPassword, current.IsOffscreen, bounds));
+            for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
+            {
+                if (nodes.Count >= NodeLimit) { truncated = true; break; }
+                Walk(child, depth + 1, walker, nodes, ref truncated, timer);
+            }
+        }
+        catch (ElementNotAvailableException) { truncated = true; }
+    }
+
+    private static bool HasVisiblePixels(Bitmap bitmap)
+    {
+        var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        int samples = Math.Min(512, bitmap.Width * bitmap.Height), first = -1;
+        for (int i = 0; i < samples; i++)
+        {
+            int x = (int)((long)(i % Math.Min(bitmap.Width, samples)) * bitmap.Width / Math.Min(bitmap.Width, samples));
+            int y = (int)((long)i * bitmap.Height / samples);
+            var pixel = bitmap.GetPixel(x, Math.Min(y, bitmap.Height - 1));
+            int color = pixel.ToArgb();
+            if (pixel.A > 0 && first >= 0 && color != first) return true;
+            if (pixel.A > 0) first = color;
+        }
+        return false;
+    }
+
+    private static WindowEntry? Describe(IntPtr hwnd)
+    {
+        if (!IsWindow(hwnd)) return null;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        if (pid == 0) return null;
+        try
+        {
+            using var process = Process.GetProcessById((int)pid);
+            long start = process.StartTime.ToUniversalTime().Ticks;
+            string? exe = null;
+            AppIdentity identity;
+            try { exe = Path.GetFullPath(process.MainModule?.FileName ?? throw new InvalidOperationException()); }
+            catch { /* Packaged identity is queried below; never substitute a window title or package host path. */ }
+            var package = QueryPackageIdentity(process.Handle);
+            if (package.IsPackaged)
+                identity = package.AppId is { Length: > 0 } appId && package.Family is { Length: > 0 } family
+                    ? new AppIdentity("packaged", $"PACKAGE:{appId}", null, family)
+                    : new AppIdentity("packaged", "UNSUPPORTED:PACKAGED_IDENTITY", null, package.Family, false);
+            else if (exe is not null) identity = new AppIdentity("win32", exe.ToUpperInvariant(), exe, null);
+            else return null;
+            var rect = GetRect(hwnd);
+            if (DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, sizeof(int)) != 0) return null;
+            var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+            MonitorInfo? monitorInfo = monitor == IntPtr.Zero ? null : GetMonitor(monitor);
+            return new WindowEntry(new WindowIdentity((int)pid, start, hwnd.ToInt64(), identity), "[REDACTED]", IsWindowVisible(hwnd), IsIconic(hwnd), GetForegroundWindow() == hwnd, cloaked != 0, rect, monitorInfo);
+        }
+        catch { return null; }
+    }
+
+    IReadOnlyList<WindowEntry> IAuthenticatedObservationBackend.EnumerateProcess(string app, int processId, long processStartUtcTicks) => EnumerateProcess(app, processId, processStartUtcTicks);
+    WindowEntry IAuthenticatedObservationBackend.ValidateCurrent(WindowIdentity target) => ValidateCurrent(target);
+    Snapshot IAuthenticatedObservationBackend.Observe(WindowIdentity target) => Observe(target);
+    CapturedFrame IAuthenticatedObservationBackend.Capture(WindowIdentity target) => Capture(target);
+    void IAuthenticatedObservationBackend.EnsureTargetSet(WindowIdentity target) => EnsureTargetSet(target);
+
+    internal void EnsureTargetSet(WindowIdentity target)
+    {
+        var matches = EnumerateProcess(target.App.CanonicalId, target.ProcessId, target.ProcessStartUtcTicks);
+        if (matches.Count != 1 || matches[0].Identity != target) throw new InvalidOperationException("APPROVED_TARGET_SET_CHANGED");
+        EnsureNoCompetingWindow(target);
+    }
+
+    internal static void EnsureNoCompetingWindow(WindowIdentity target)
+    {
+        bool competing = false;
+        int visited = 0;
+        bool enumerationSucceeded = EnumWindows((hwnd, _) =>
+        {
+            if (++visited > 4096) return false;
+            if (hwnd == new IntPtr(target.Handle) || !IsWindowVisible(hwnd)) return true;
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == target.ProcessId) competing = true;
+            return true;
+        }, IntPtr.Zero);
+        if (!enumerationSucceeded) throw new InvalidOperationException("MODAL_STATE_UNVERIFIABLE");
+        if (competing) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW");
+    }
+
+    internal static void EnsureCaptureSurface(WindowEntry w)
+    {
+        if (!w.Visible) throw new InvalidOperationException("WINDOW_NOT_VISIBLE");
+        if (w.Minimized) throw new InvalidOperationException("WINDOW_MINIMIZED");
+        if (w.Cloaked) throw new InvalidOperationException("WINDOW_CLOAKED");
+        if (w.Monitor is null || w.Bounds.Width <= 0 || w.Bounds.Height <= 0) throw new InvalidOperationException("GEOMETRY_UNVERIFIABLE");
+        var monitorBounds = w.Monitor.Bounds;
+        if (w.Bounds.X < monitorBounds.X || w.Bounds.Y < monitorBounds.Y || (long)w.Bounds.X + w.Bounds.Width > (long)monitorBounds.X + monitorBounds.Width || (long)w.Bounds.Y + w.Bounds.Height > (long)monitorBounds.Y + monitorBounds.Height) throw new InvalidOperationException("WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR");
+        // PrintWindow does not prove visibility or exclude overlays. Reject any visible top-level
+        // window above the target whose frame intersects it; API errors make coverage unknown.
+        var target = new IntPtr(w.Identity.Handle);
+        var zOrder = new List<IntPtr>();
+        if (!EnumWindows((hwnd, _) => { zOrder.Add(hwnd); return zOrder.Count <= 4096; }, IntPtr.Zero) || zOrder.Count > 4096) throw new InvalidOperationException("OCCLUSION_UNVERIFIABLE");
+        int targetIndex = zOrder.IndexOf(target);
+        if (targetIndex < 0) throw new InvalidOperationException("TARGET_NOT_IN_Z_ORDER");
+        for (int i = 0; i < targetIndex; i++)
+        {
+            var hwnd = zOrder[i];
+            if (!IsWindow(hwnd)) throw new InvalidOperationException("OCCLUSION_UNVERIFIABLE");
+            if (!IsWindowVisible(hwnd)) continue;
+            if (!GetWindowRect(hwnd, out var rect)) throw new InvalidOperationException("OCCLUSION_UNVERIFIABLE");
+            if (Intersects(w.Bounds, rect)) throw new InvalidOperationException("WINDOW_OCCLUDED");
+        }
+        if (!w.Foreground) throw new InvalidOperationException("FOREGROUND_DRIFT");
+    }
+
+    private static bool Intersects(PhysicalRect a, NativeRect b) => Math.Max(a.X, b.Left) < Math.Min((long)a.X + a.Width, b.Right) && Math.Max(a.Y, b.Top) < Math.Min((long)a.Y + a.Height, b.Bottom);
+
+    internal static void EnsureSafeContext(WindowIdentity target)
+    {
+        if (GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) != 2) throw new InvalidOperationException("PHYSICAL_DPI_CONTEXT_UNVERIFIABLE");
+        IntPtr desktop = OpenInputDesktop(0, false, 0x0001);
+        if (desktop == IntPtr.Zero) throw new InvalidOperationException("INPUT_DESKTOP_UNAVAILABLE");
+        try
+        {
+            var name = new System.Text.StringBuilder(256);
+            if (!GetUserObjectInformation(desktop, 2, name, 512, out _)) throw new InvalidOperationException("INPUT_DESKTOP_UNVERIFIABLE");
+            if (!StringComparer.Ordinal.Equals(name.ToString(), "Default")) throw new InvalidOperationException("SECURE_DESKTOP");
+        }
+        finally { CloseDesktop(desktop); }
+        using var targetProcess = Process.GetProcessById(target.ProcessId);
+        using var helperProcess = Process.GetCurrentProcess();
+        if (helperProcess.SessionId != targetProcess.SessionId) throw new InvalidOperationException("SESSION_DISCONNECTED_OR_MISMATCH");
+        uint activeSession = WTSGetActiveConsoleSessionId();
+        if (activeSession == uint.MaxValue || activeSession != (uint)helperProcess.SessionId) throw new InvalidOperationException("SESSION_DISCONNECTED");
+        if (!TryGetIntegrity(helperProcess.Handle, out int helperIntegrity) || !TryGetIntegrity(targetProcess.Handle, out int targetIntegrity)) throw new InvalidOperationException("INTEGRITY_UNVERIFIABLE");
+        if (helperIntegrity != targetIntegrity) throw new InvalidOperationException("INTEGRITY_MISMATCH");
+        if (helperIntegrity > 0x2000 || targetIntegrity > 0x2000) throw new InvalidOperationException("ELEVATED_PROCESS_BLOCKED");
+    }
+
+    private static bool TryGetIntegrity(IntPtr process, out int integrity)
+    {
+        integrity = 0;
+        if (!OpenProcessToken(process, 0x0008, out var token)) return false;
+        try
+        {
+            var data = new byte[1024];
+            if (!GetTokenInformation(token, 25, data, data.Length, out int size) || size < 16) return false;
+            IntPtr sid = Marshal.ReadIntPtr(data, 0);
+            if (sid == IntPtr.Zero) return false;
+            int count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
+            if (count <= 0) return false;
+            integrity = Marshal.ReadInt32(GetSidSubAuthority(sid, (uint)(count - 1)));
+            return true;
+        }
+        finally { CloseHandle(token); }
+    }
+
+    private static (bool IsPackaged, string? Family, string? AppId) QueryPackageIdentity(IntPtr process)
+    {
+        uint length = 0;
+        int rc = GetPackageFamilyName(process, ref length, null);
+        if (rc == 15700) return (false, null, null); // APPMODEL_ERROR_NO_PACKAGE
+        if (rc != 122 || length is 0 or > 256) return (true, null, null);
+        var family = new System.Text.StringBuilder((int)length);
+        if (GetPackageFamilyName(process, ref length, family) != 0) return (true, null, null);
+        length = 0;
+        rc = GetApplicationUserModelId(process, ref length, null);
+        if (rc != 122 || length is 0 or > 256) return (true, family.ToString(), null);
+        var appId = new System.Text.StringBuilder((int)length);
+        return GetApplicationUserModelId(process, ref length, appId) == 0 ? (true, family.ToString(), appId.ToString()) : (true, family.ToString(), null);
+    }
+
+    internal static WindowEntry ValidateCurrent(WindowIdentity expected)
+    {
+        var current = Describe(new IntPtr(expected.Handle));
+        if (current is null || current.Identity.ProcessId != expected.ProcessId || current.Identity.ProcessStartUtcTicks != expected.ProcessStartUtcTicks || current.Identity.App.CanonicalId != expected.App.CanonicalId) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
+        return current;
+    }
+    private static PhysicalRect GetRect(IntPtr hwnd) { if (!GetWindowRect(hwnd, out var r) || r.Right <= r.Left || r.Bottom <= r.Top) throw new InvalidOperationException("WINDOW_GEOMETRY_UNVERIFIABLE"); return new PhysicalRect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top); }
+    private static MonitorInfo GetMonitor(IntPtr monitor) { var info = new MonitorInfoNative { Size = Marshal.SizeOf<MonitorInfoNative>() }; if (!GetMonitorInfo(monitor, ref info) || GetDpiForMonitor(monitor, 0, out uint x, out uint y) != 0 || x is < 48 or > 960 || y is < 48 or > 960) throw new InvalidOperationException("MONITOR_GEOMETRY_UNVERIFIABLE"); return new MonitorInfo(info.Device, new PhysicalRect(info.Bounds.Left, info.Bounds.Top, info.Bounds.Right - info.Bounds.Left, info.Bounds.Bottom - info.Bounds.Top), x, y); }
+    private static string GetTitle(IntPtr hwnd) { int n = Math.Min(GetWindowTextLength(hwnd), 1024); var b = new System.Text.StringBuilder(n + 1); GetWindowText(hwnd, b, b.Capacity); return b.ToString(); }
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr state);
+    [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] private struct MonitorInfoNative { public int Size; public NativeRect Bounds, Work; public uint Flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device; }
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDpiAwarenessContext();
+    [DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] private static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool GetUserObjectInformation(IntPtr handle, int index, System.Text.StringBuilder info, int length, out int needed);
+    [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("kernel32.dll")] private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] private static extern bool GetTokenInformation(IntPtr token, int informationClass, byte[] information, int length, out int returnLength);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] private static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+    [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int GetPackageFamilyName(IntPtr process, ref uint length, System.Text.StringBuilder? familyName);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, System.Text.StringBuilder? applicationUserModelId);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int max);
+    [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfoNative info);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out int value, int size);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdc, int flags);
+}

@@ -1,0 +1,47 @@
+namespace AppPilot.Helper;
+
+/// <summary>Small deterministic ownership ledger fed only by the guardian's low-level hooks.</summary>
+internal sealed class GuardianLedger(int capacity, int maxEvents = 4096)
+{
+    private readonly HashSet<int> _baseline = [];
+    private readonly HashSet<int> _held = [];
+    private bool _conflict;
+    private int _events;
+    internal int HeldCount => _held.Count;
+    internal bool Conflicted => _conflict;
+
+    internal void SetBaseline(IEnumerable<int> codes)
+    {
+        foreach (int code in codes)
+        {
+            if (code <= 0 || code > 255) throw new ArgumentOutOfRangeException(nameof(codes));
+            _baseline.Add(code);
+        }
+    }
+
+    /// <returns>true when an observed ownership/security conflict requires uncertainty.</returns>
+    internal bool Observe(int code, bool down, bool up, bool injected, bool tagged)
+    {
+        if (_conflict) return true;
+        if (!injected)
+        {
+            // Any physical keyboard/pointer activity is an explicit human takeover signal;
+            // never swallow it or infer that unrelated input is safe to ignore.
+            _conflict = true;
+            return true;
+        }
+        if (!tagged) { _conflict = true; return true; }
+        if (!down && !up) return false;
+        if (++_events > maxEvents) { _conflict = true; return true; }
+        if (down)
+        {
+            if (_baseline.Contains(code) || (!_held.Contains(code) && _held.Count >= capacity)) _conflict = true;
+            else _held.Add(code);
+        }
+        if (up) _held.Remove(code);
+        return _conflict;
+    }
+
+    /// <summary>Returns only defensibly tagged holds; ambiguous state never triggers release.</summary>
+    internal int[] ReleaseSnapshot() => _conflict ? [] : _held.Order().ToArray();
+}

@@ -3,8 +3,8 @@
   "version": "0.0.0",
   "type": "module",
   "private": true,
-  "keywords": ["pi", "dotfiles", "workflow", "autocompact", "server-logs", "browser-inspector"],
-  "description": "Portable Pi dotfiles — four independently published extensions, sane defaults, and the local release tooling for them.",
+  "keywords": ["pi", "dotfiles", "workflow", "autocompact", "server-logs", "browser-inspector", "app-pilot"],
+  "description": "Portable Pi dotfiles — five independent extension packages (Workflow; Autocompact; Server Logs; Browser Inspector; and AppPilot for desktop interaction), sane defaults, and the local release tooling for them. Four are published on npm today; AppPilot is prepared but not yet published.",
   "license": "MIT",
   "scripts": {
     "release:verify": "node scripts/verify-packages.mjs",
@@ -13,6 +13,7 @@
     "release": "node scripts/release.mjs",
     "release:status": "node scripts/status.mjs",
     "gallery": "node scripts/check-gallery.mjs",
+    "check:package-closure": "node scripts/check-package-closure.mjs",
     "test:terminal-orchestrator": "node scripts/terminal-orchestrator-acceptance.mjs",
   "eval:refinement": "node scripts/eval-prompt-refinement.mjs",
     "test": "node --test scripts/check-gallery.test.mjs scripts/status.test.mjs scripts/release.test.mjs scripts/release-gate.test.mjs scripts/verify-packages.test.mjs scripts/audit-orchestrator-loops.test.mjs"

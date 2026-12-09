@@ -1,0 +1,154 @@
+# Changelog
+
+## Unreleased — standalone AppPilot delivery (row 14)
+
+- Added `standalone-task.ts`: the shared, Workflow-independent plan/task service. A sealed plan is a
+  proposal only; target/scope, plan, revision and exact one-use input/disclosure approvals are
+  human-confirmed through the shared `AppPilotApprovalAuthority`. Effects are checked against the
+  active step's effect/action/time ceilings and never dispatched by the service. `stop()` revokes
+  immediately; `cancel()` is terminal; uncertain outcomes record cooldown and cleanup uncertainty.
+- `index.ts` now registers `app_pilot_plan`, `app_pilot_propose`, `app_pilot_step`,
+  `app_pilot_report` and `app_pilot_stop` over that service, with zero grants at registration. The
+  exact shared `APP_PILOT_MODEL_GUIDANCE` is applied as model-facing tool guidelines; Workflow's
+  bridge reads the same block from this module namespace and now advertises the same tool surface.
+- Active plans gate the existing low-level observe/capture/input path: an effect outside the active
+  step is refused before any native dispatch. Without a plan the established human-grant path
+  remains explicit and separately guarded; there is no authority-field or observation backdoor.
+- Passive `status`/`report` diagnostics expose platform, assets, route, approval, cooldown and
+  uncertain-cleanup state as actionable lines without starting a helper or prompting.
+- Added `tests/standalone-task.test.ts` covering the passive factory, plan/propose/step/report,
+  approval/denial/cancel/stop, revision re-approval, hostile ERP text and out-of-scope effects with
+  no dispatch, the guarded legacy path, diagnostics and the provider route boundary.
+
+## Unreleased — production evidence and screenshot boundaries (row 13)
+
+- Added `privacy-map.ts`: one fresh, human-approved, view-bound map joins the native UIA
+  protected rectangles with the human app-specific regions. Missing, stale, incomplete or unknown
+  coverage, an expired/over-long approval, geometry/DPI mismatch, an out-of-frame region or mask
+  drift fails closed before storage, and the exact map/geometry/regions are rechecked again before
+  provider use. Captured text, labels, pixels and routing fields are refused as map authority.
+- **Removed the legacy owned-image tool-output path.** `app_pilot_capture`/`app_pilot_observe` and
+  `app_pilot_evidence` now return bounded metadata only; they never emit an image block, so SDK
+  history, hooks, nested dispatchers and warm/forked sessions cannot forward owned pixels. The
+  retained provenance record is hash-only. Owned pixels can reach a model only through the
+  separately authorized guarded vision route at its final permitted HTTP write.
+- Wired the two independent production gates through the hosted runtime: request authority before
+  the socket and again synchronously before the write, and separate capture disclosure at that
+  write. A media-only denial keeps independently permitted unrelated content; a stale request opens
+  no socket and writes nothing. Hosted admission is now bounded by the privacy-map approval
+  lifetime.
+- Added explicit retention/erasure facts (`APP_PILOT_RETENTION_LIMITS`) and a crash-orphan scavenger
+  (`scavengeOwnedEvidenceOrphans`). It removes only exact owned files in a fully expired
+  `app-pilot-evidence-*` root, requires an external Windows ACL attestation, and refuses active,
+  tampered, foreign-content or unverifiable roots. No secure-erasure or arbitrary mask-coverage
+  claim is made; already-sent bytes, renderer/session/transcript/spill/export and provider copies
+  remain outside AppPilot custody.
+- Added focused tests: `privacy-map.test.ts` (map creation/refusals/recheck/authority smuggling),
+  retention and scavenger cases in `evidence-store.test.ts`, and
+  `hosted-evidence-boundary.test.ts` (pre-admission, socket/body/media separation, media-only
+  revocation, stop/account/branch drift, hostile destination, one-use media). Existing runtime and
+  SDK replay tests now assert the metadata-only boundary while retaining revoke/reload/fork/
+  navigation/compaction replay defence.
+
+## Unreleased — readiness, role gates, and retention boundaries (local build only)
+
+- **Publication/delivery status: unpublished, with a real local pin.** No version here is on npm and
+  no tag/publish/push was performed. Pi Desktop's `resources/app-pilot.lock.json` is now `pinned`
+  for `0.2.0` (251 native files, `sdk` `10.0.404`, tarball
+  `resources/app-pilot/tarballs/dieulc-app-pilot-0.2.0.tgz`, sha512
+  `sha512-Xe1cqf1lsxoai7fmmz3pYVsLjgx9DtHujURrEZmqqU4uF8AESSeiWPWG01GtEWWYj3/54NxLtI2NGXl0t1U6Xg==`),
+  and the Desktop-side `app-pilot:stage`, `app-pilot:verify` and `app-pilot:package:verify` pass
+  against it. Staged/packaged acceptance itself was not run.
+- **Native pin aligned to the installed SDK and a local bundle built.** The pin moved from 10.0.100 to
+  .NET SDK **10.0.404** (`global.json` roll-forward disabled, `native-build.ts` version equality check,
+  asset manifest/build-metadata `sdk` value, `scripts/verify-packages.mjs` contract, tests, and CI).
+  Rationale is bounded: the CI image and this machine both carry one .NET 10 SDK, no second SDK may be
+  downloaded, and the helper targets `net10.0-windows` on the same .NET 10 runtime (10.0.15); the exact
+  string stays pinned and equality-checked rather than ranged. The helper project also needed two
+  source fixes to compile and speak the v1 protocol: the `InternalsVisibleTo` item moved into an
+  `ItemGroup` with an explicit `System.IO` implicit using (the WindowsDesktop SDK omits it), the
+  `AppIdentity` construction passes its required package-family argument, and helper responses are
+  serialized with a camelCase naming policy so the client's envelope contract matches.
+- **Native: built and smoke-tested locally, still unpublished.** `npm run build:native` produced
+  `native/artifacts/win-x64` (`AppPilot.Helper.exe` plus a 251-asset self-contained runtime closure,
+  `app-pilot-native-assets.json`, `app-pilot-build-metadata.json`, manifest `sdk` = `10.0.404`),
+  `npm run test:native` passed 15/15 with `APP_PILOT_HELPER_EXE` (14/15 otherwise, the lifecycle case
+  skipped), the full suite passed 119 tests (118 pass, 1 skipped), `npm pack --pack-destination dist`
+  wrote `dist/dieulc-app-pilot-0.2.0.tgz` (301 files, **69,300,314 bytes**, sha256
+  `0c183bbc8bc3f4de63fff739a580d5d37d384d1d3bff6d6d5827775b39df6551`), and `verify:native-package`
+  passed. The packed
+  helper passed the isolated-`PATH` installed smoke (zero-grant handshake/status and owner shutdown)
+  with no .NET SDK or runtime required. No tag, publish, push, or registry upload happened.
+- **Desktop-side consumption is now real (cited, not re-run here).** With the tarball pin above,
+  the Desktop repository reports helper lifecycle **5/5** (including no-.NET-runtime startup and
+  host-death cleanup), full `npm test` **532/532 files / 7,340 passed / 5 named skips / 0 failed**,
+  and a green typecheck. That is Desktop evidence, not a W-side execution and not staged
+  acceptance; no Pi Desktop file was edited for this record.
+- **Live desktop still not run.** The opt-in fixture suites (`test:observation:native`,
+  `test:input-crash:native`) remain unexecuted: no approved interactive desktop/consent was provided.
+- **Live desktop: not run.** No interactive desktop, human consent receipt, consented browser
+  profile or real app was used; no scan, capture, input or provider disclosure occurred. Live
+  acceptance remains blocked rather than passed.
+- Added the versioned, Workflow-independent **role-ceiling** integration surface consumed by
+  Workflow's direct/nested/aggregate/deferred/dynamic action gates; a scoped app grant never
+  overrides a role denial, and both extension load orders plus AppPilot-without-Workflow are
+  covered by deterministic tests.
+- Documented the three lifetimes explicitly: AppPilot-owned redacted **evidence** (opaque IDs,
+  7-day / 500-MiB / 500-record / 8-MiB defaults, best-effort cleanup) versus host **display** versus
+  the separately retained **SDK JSONL / host transcript / exports / provider copies**. Revoke
+  suppresses future replay and cleans owned files; it never retracts prior provider disclosure.
+- Documented the helper lifecycle in one place for operators: lazy packaged-path launch, foreground
+  target checks, per-user/per-session OS lease, tray indicator, global `Ctrl+Alt+Pause` stop
+  independent of Pi/LLM focus, physical-input takeover pause, ledger-bounded key release, and
+  honest uncertain/manual recovery.
+- Cross-role reference and the executed-command readiness matrix:
+  `docs/director-roles-operations-privacy.md` and `docs/director-final-readiness.md`.
+
+## 0.1.0
+
+- Added the dormant AppPilot protocol v1 bounded-stdio client and closed native operation envelope.
+- Added AppPilot.Helper .NET 10 source, SDK pin (10.0.100), and self-contained win-x64 `build:native` target.
+- Added deterministic protocol/client/build-error and cross-platform observation/geometry contract tests.
+- Added internal Windows observation and input components behind closed authorization interfaces. Input covers approved focus, pointer/click/double/right-click, drag, scroll, Unicode text, restricted chords, waits, close requests, and detach; the protocol remains deny-by-default and does not dispatch either capability.
+- Extended the dedicated WinForms fixture and native test sources with actual pointer/keyboard effects and injected stale-frame, geometry, focus, unsupported-desktop, invalid-gesture, and partial-delivery cases. Added opt-in `npm run test:input-crash:native`: it builds the helper/fixture/test runner, launches only a disposable fixture app, forwards real tagged keyboard and mouse-down events from blocked worker processes, kills those workers, and requires the independent production guardian to release ledger-observed holds with a clean zero-held acknowledgement. A third live case closes the owner pipe during a modifier hold and verifies the fixture receives the guardian's actual key-up before stopping the blocked worker. Requires Windows x64, .NET SDK 10.0.100, foreground interactive desktop, and explicit `APP_PILOT_LIVE_UI_CONSENT=1`. Native fixture tests have not run here; the missing SDK blocks compilation/execution.
+- Packaged fixture/test sources and added `test:observation:native`; no helper binary is bundled.
+
+## 0.3.0
+
+- Added an OS-enforced `Local\\` desktop mutex scoped to current Windows user SID and interactive session; live contention rejects without killing peers, and abandoned ownership is subject to fresh clean-input validation.
+- Connected production helper guardian binding to the authenticated input dispatcher. Guardian readiness now requires process/session/input-desktop validation, low-level keyboard/mouse hooks, a visible non-foreground tray indicator, and globally registered `Ctrl+Alt+Pause` emergency stop; failures refuse READY.
+- Added independent idle heartbeat, takeover/foreign-injection detection, lock/disconnect/desktop monitoring, prompt stop propagation, bounded tagged key/button cleanup, owner lease release, and uncertain/manual-recovery outcomes. Physical user input is never swallowed; only currently verified tagged own injection is ignored.
+- Added deterministic owner-loss/heartbeat and ledger classification tests plus opt-in native mutex contention/abandonment, global-stop, and crash/resource fixture source. No Windows native build or live desktop fixture was run; the pinned SDK is unavailable.
+- Public AppPilot tools remain status-only and import/status/authorization do not register hooks or start a helper. Added the ownership helper/test sources to package closure and documented operation/stop semantics.
+
+## 0.2.0
+
+- Added an explicit, in-memory human-confirmed consent authority with opaque object capabilities, narrow app/process/task/environment/data/origin/action/provider/model scope, expiry, revocation, and separate exact-action approval for sensitive operations.
+- Added a versioned live role-ceiling callback and provider/helper gate seams with revalidation across awaited preparation and action chunks; safe-control categories remain distinct from capture/disclosure and native action.
+- Added deterministic forgery, identity/origin/model drift, expiration/revoke/race, noninteractive denial, supervisor/shell escape, sensitive action, scope narrowing, and role-denial tests; strengthened native input source to recheck authorization immediately before delivery and after completion.
+- Consent remains opt-in host integration only: the extension factory creates no grants, no model-facing authorization tool exists, and the native dispatcher/helper grant binding is deliberately still closed. Native source changes are uncompiled in this environment.
+- Updated package metadata to 0.2.0.
+
+## Unreleased — native distribution (row 10)
+
+- Added pinned .NET SDK 10.0.100 Windows x64 self-contained deterministic publish, managed output cleanup, complete non-single-file runtime closure, native source/license notices, protocol/build metadata, and raw-buffer SHA-256 manifest generation.
+- Added strict package-owned asset resolver and per-worker/per-guardian launch validation for trusted path, exact closure, manifest/schema/protocol/platform/metadata, raw-byte size/hash, and bounded PE32+ AMD64 headers. Fake native transports remain explicit test-only injection.
+- Added `test:unit`, expanded `test:native`, opt-in `test:live`, safe no-.NET installed-helper smoke harness, and native distribution closure/tamper gates. Source-only package checks explicitly are not native release proof; strict distribution verification refuses absent real artifacts.
+- No helper was built or packaged here; SDK 10.0.100 and the production helper artifact are unavailable. Installed no-runtime operation remains intent, not execution proof.
+
+## Unreleased — evidence/privacy (row 9)
+
+- Added run/task/session-scoped private evidence storage with immutable opaque capture/action IDs, frame/geometry correlation, hash-checked atomic manifests, bounded byte lookup, 7-day/500-MiB/500-item/8-MiB limits, and best-effort expiry/revoke/stop/disposal cleanup. No thumbnails or original-image files are created.
+- Added a strict bounded PNG sanitizer for native-produced non-interlaced 8-bit RGB/RGBA: CRC/framing/dimension/inflate validation, ancillary metadata stripping, in-memory opaque masking of helper-observed UIA password rectangles, and fail-closed required-map/geometry/DPI/codec handling. Managed evidence, provenance/hash and provider images use sanitized pixels; authorized surrounding pixels remain useful.
+- Bumped disclosure terms to `app-pilot-evidence-privacy-v3`; fresh human confirmation explains required masks, allowed remaining pixels, limits of automatic secret discovery, local retention/caps, independently retained SDK JSONL/host transcript/exports/provider copies, replay suppression, and that deletion cannot retract previous disclosure.
+- Added scoped `app_pilot_evidence` byte lookup by opaque ID, hash/action/frame correlation, bounded whitelisted action logs, adapter-safe parent references, and a regression proving Workflow's existing parent summary copies text only—not image or tool-result media.
+- Added portable selective-pixel positive/negative tests and real SDK registered capture→sanitized image/hash→provider delivery→revoke cleanup/replay suppression checks; evidence files are removed while sanitized image bytes may remain in SDK JSONL. Updated native fixture source to assert capture-bound password rectangles and geometry (source-only until pinned SDK is available).
+
+All notable changes to AppPilot are documented here.
+
+## [0.1.0] - 2026-11-28
+
+- Scaffold independent `@dieulc/app-pilot` package and `/app-pilot` status entry.
+- Define versioned capability, task, authority-boundary, tool-request, and result contracts.
+- Register only a status tool; the internal observation component is not exposed. Capture/control/grants/evidence remain unavailable through the public provider.
+- Establish zero initial authority and dormant factory behavior.
