@@ -93,7 +93,11 @@ export async function waitForChildPauseSettlement(
           event && typeof event === "object"
             ? (event as Record<string, unknown>)
             : undefined;
-        if (record?.type === "agent_settled") finish(true);
+        if (record?.type !== "agent_settled") return;
+        // Only OUR cancellation or a proven-idle child ends the pause. An
+        // unrelated settle (a previous turn, a sibling wake) must not.
+        const aborted = record.aborted === true || record.stopReason === "aborted";
+        if (aborted || !streaming()) finish(true);
       });
     } catch {
       finish(!streaming());

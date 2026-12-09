@@ -741,6 +741,12 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * `review_pass_done` or the end of its run arrives — see `runPass()`.
    */
   let settleCount = 0;
+  /**
+   * Incremented for every pass. A deferred `agent_end` fallback scheduled in an
+   * older pass must not settle a newer one (the previous pass's zero-delay
+   * timer can fire after the next pass captured its baseline).
+   */
+  let settlePassGeneration = 0;
   let settleWaiters: Array<() => void> = [];
 
   // Request-scoped shell guard for the reviewer child. A warm child is reused
@@ -875,6 +881,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     send: () => Promise<void>,
   ): Promise<PassOutcome> {
     const baseline = settleCount;
+    settlePassGeneration += 1;
+    const generation = settlePassGeneration;
     // undefined ⇒ no cap (default): the pass ends on passDone/settle/abort/error.
     const remaining = (): number | undefined =>
       deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
@@ -1310,8 +1318,13 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
             // Fallback for a runtime without `agent_settled`: a retry or a
             // compaction continuation continues after agent_end, so only count
             // the event once the session is really idle — and only for the
-            // session that is still current.
+            // session that is still current. Bind the deferred check to the
+            // pass that scheduled it and to an unchanged settle baseline.
+            const scheduledAt = settleCount;
+            const scheduledGeneration = settlePassGeneration;
             setTimeout(() => {
+              if (scheduledGeneration !== settlePassGeneration) return;
+              if (settleCount !== scheduledAt) return;
               if (session === child && !child.isStreaming()) noteSettled();
             }, 0);
           }

@@ -788,6 +788,7 @@ test("accept: the parent decision provenance records the validated identity and 
     satisfied: 0,
     pending: 0,
     coverageComplete: true,
+    coverageObserved: true,
   });
 });
 

@@ -431,6 +431,12 @@ export interface DirectorChildController {
   markTimeout(): DirectorTransition;
   answer(): DirectorTransition;
   feedback(): DirectorTransition;
+  /**
+   * Roll back a warm turn that was never admitted: restore the exact phase
+   * without minting a token or incrementing a counter.
+   */
+  reopenQuestion(questionId: string): DirectorTransition;
+  reopenPlan(planHash: string): DirectorTransition;
   retry(): DirectorTransition;
   dispose(): DirectorTransition;
   retained(now?: number): boolean;
@@ -617,6 +623,26 @@ export function createDirectorChildController(
         return refuse(`the child is ${state.phase}; nothing to time out`);
       }
       return settle({ ...state }, "timeout", "timeout");
+    },
+
+    reopenQuestion(questionId) {
+      if (state.phase !== "running") {
+        return refuse(`the child is ${state.phase}, not running`);
+      }
+      if (!questionId.trim()) return refuse("a question id is required");
+      return accept({
+        ...state,
+        phase: "question_pending",
+        questionId,
+        startedAt: now(),
+      });
+    },
+
+    reopenPlan(planHash) {
+      if (state.phase !== "running") {
+        return refuse(`the child is ${state.phase}, not running`);
+      }
+      return settle({ ...state, planHash }, "plan_ready", "plan");
     },
 
     answer() {

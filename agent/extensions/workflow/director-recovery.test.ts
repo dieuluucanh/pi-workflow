@@ -57,6 +57,49 @@ test("restore is fail-closed for an unreadable record", () => {
   );
 });
 
+test("exact artifact provenance round-trips and malformed-present proof grants nothing", () => {
+  const run = bound();
+  const withArtifacts = {
+    ...run,
+    roadmapArtifact: { path: "/work/.pi/plans/roadmap-director.md", sha256: "a".repeat(64) },
+    rows: run.rows.map((row, index) =>
+      index === 0
+        ? {
+            ...row,
+            reviewedPlanArtifact: {
+              path: "/work/.pi/plans/plan.md",
+              sha256: "b".repeat(64),
+              bodySha256: "c".repeat(64),
+            },
+          }
+        : row,
+    ),
+  };
+  const restored = restoreDirectorRun(withArtifacts);
+  assert.equal(restored.ok, true);
+  if (!restored.ok) return;
+  assert.equal(restored.value.roadmapArtifact?.sha256, "a".repeat(64));
+  assert.equal(
+    restored.value.rows[0]?.reviewedPlanArtifact?.bodySha256,
+    "c".repeat(64),
+  );
+
+  // Malformed-present authority is dropped, never reinterpreted as absent-with-
+  // authority; the row stays readable history.
+  const malformed = restoreDirectorRun({
+    ...withArtifacts,
+    rows: [
+      {
+        ...withArtifacts.rows[0],
+        reviewedPlanArtifact: { path: "/x", sha256: "not-a-sha" },
+      },
+    ],
+  });
+  assert.equal(malformed.ok, true);
+  if (!malformed.ok) return;
+  assert.equal(malformed.value.rows[0]?.reviewedPlanArtifact, undefined);
+});
+
 test("a live run is interrupted on restore and resumes to pending", () => {
   const run = bound();
   const begun = beginPlanner(run, "1", { maxPlannerAttempts: 3 }, {

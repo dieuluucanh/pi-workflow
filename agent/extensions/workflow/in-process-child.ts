@@ -30,6 +30,12 @@ import {
   type ChildRuntimeStats,
   type ChildTokenTotals,
 } from "./child-stats.ts";
+import {
+  readNestedRunState as readNestedRunPortState,
+  stampNestedRunLease,
+  type DirectorNestedRunState,
+  type NestedRunPortLease,
+} from "./director-nested-run-port.ts";
 
 /**
  * Structural handle on the Pi SDK. Erased at compile time so importing this
@@ -95,6 +101,12 @@ export interface InProcessChildSession {
   appendTurnBinding?(binding: DirectorTurnBinding): boolean;
   /** Subscribe to the session's event stream. Returns an unsubscribe function. */
   subscribe(listener: (event: unknown) => void): () => void;
+  /**
+   * Host-owned projection of this retained child's native run, when this child
+   * is an in-process Orchestrator with a live nested-run registration. The
+   * parent never reads another instance's closure directly.
+   */
+  readNestedRunState?(): DirectorNestedRunState | undefined;
   /**
    * The live session's active branch. This is the ONLY authoritative settlement
    * cursor: callers capture the leaf before prompting and read the entries that
@@ -256,6 +268,13 @@ export interface CreateInProcessChildSessionOptions {
   onDispose?: () => void;
   /** Injectable for tests; defaults to a real dynamic import. */
   loadSdk?: InProcessChildSdkLoader;
+
+  /**
+   * Memory-only nested-run lease for a retained Orchestrator child. Stamped on
+   * its live manager so the child extension attaches its reader on its own
+   * `session_start`; the parent handle reads through the same lease.
+   */
+  nestedRunLease?: NestedRunPortLease;
 }
 
 export interface CreateInProcessChildSessionResult {
@@ -763,6 +782,7 @@ export function wrapAgentSession(
   runtimeDispose?: (session: unknown) => void | Promise<void>,
   sessionFile?: string,
   sessionManager?: unknown,
+  nestedRunLease?: NestedRunPortLease,
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
@@ -844,6 +864,13 @@ export function wrapAgentSession(
       } catch {
         return false;
       }
+    },
+    readNestedRunState() {
+      if (disposed || !nestedRunLease) return undefined;
+      return readNestedRunPortState(
+        nestedRunLease.sessionId,
+        nestedRunLease.token,
+      );
     },
     isStreaming() {
       return !disposed && Boolean(s.isStreaming);
@@ -1009,6 +1036,9 @@ export async function createInProcessChildSession(
     }
 
     const sessionManager = options.sessionManager(sdk, sessionId);
+    if (options.nestedRunLease) {
+      stampNestedRunLease(sessionManager, options.nestedRunLease);
+    }
     const createdSessionFile = readSessionFile(sessionManager);
     const settingsManager = createChildSettingsManager(
       sdk,
@@ -1239,6 +1269,7 @@ export async function createInProcessChildSession(
         options.runtimeDispose ?? options.runtimeDispose,
         createdSessionFile,
         sessionManager,
+        options.nestedRunLease,
       ),
     };
   } catch (e: unknown) {

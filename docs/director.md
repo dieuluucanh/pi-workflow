@@ -136,7 +136,39 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
   refused. Dispatching a `failed`/`interrupted` milestone first applies the
   documented retry reset.
 - An over-cap dispatch refuses before creating a child.
-- An incomplete run retries once (`director_retry`); a second retry refuses.
+- A run closed with UNDONE work is terminal `incomplete`: `director_retry` and
+  `/director retry` refuse with `director_run_incomplete` (never re-opened in
+  place). Continue with a separately authorized new Director run and a fresh
+  reviewed admission. A failed attempt on an otherwise OPEN milestone recovers
+  under its existing role cap.
+- Older bound v2 records that lack the required exact handoff/proof are readable
+  history but not executable; when the role has no attempts left the tool
+  returns `proof_required_attempt_cap` with the owner actions instead of a
+  generic cap dead end.
+- **Custody release is one lifecycle.** Every terminal path (timeout, refused or
+  failed settlement, accept, abort, retry/skip, mode/rebind/shutdown) stops the
+  coordinator turn, waits for its settle, claims the child's registered drain
+  (the retained Orchestrator stops its own Build child first), then disposes
+  leaf→parent. The durable `custodyBlocker` (`releasing` → cleared, or
+  `unconfirmed`) fences dispatch, root mutation/Git custody and acceptance until
+  the drain is verified. `director_status` renders `CUSTODY …`; the exact clear
+  path is a verified drain or the operator's `/director abort` (with confirmation
+  when a reload left no live handle). An unconfirmed hold is never cleared by a
+  model tool, a retry or a node status.
+- **Settlement follows the retained child's own run.** The parent never reads
+  its own `orchestratorRun` for a nested child; a host-owned leased port exposes
+  the child's native run id/phase/pending work. An intermediate turn that owns a
+  live Build child is a recorded wait, not `no_report`.
+- **Admission binds exact artifacts.** Containment is canonicalised (symlinks and
+  junctions resolved) before reading, relative paths resolve against the owner
+  cwd, and the reviewed plan's exact SHA-256/body digest is rechecked at
+  admission and after any awaited human gate. The approved roadmap binds its own
+  exact digest at `director_start`.
+- **Acceptance is native-proof-bound.** A terminal receipt is deduped per bound
+  native run, machine coverage is truthful (`coverageObserved`, never a
+  hardcoded `complete`), and unique/count-complete row proof is required.
+  Acceptance still performs **no** Git mutation; legacy commit requests are
+  ignored with a typed note.
 - `/director pause` aborts the in-flight turn and keeps the warm session;
   `/director resume` waits for that abort to settle, marks the phase running,
   and re-prompts with the queued steer (if any). `markResumed` runs before the

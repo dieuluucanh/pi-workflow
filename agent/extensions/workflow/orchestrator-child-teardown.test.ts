@@ -27,10 +27,10 @@ test("registry: entries are keyed by session and take() only returns its own", (
   assert.equal(registry.size(), 2);
   const a = registry.take("session-a");
   const b = registry.take("session-b");
-  assert.equal(typeof a, "function");
-  assert.equal(typeof b, "function");
-  a?.();
-  b?.();
+  assert.equal(typeof a?.teardown, "function");
+  assert.equal(typeof b?.teardown, "function");
+  a?.teardown();
+  b?.teardown();
   assert.deepEqual(calls, ["a", "b"]);
   // A take is consumed: a later session cannot run it twice.
   assert.equal(registry.take("session-a"), undefined);
@@ -50,7 +50,7 @@ test("registry: take() is idempotent and never runs another session's cleanup", 
 
   assert.equal(registry.has("a"), true);
   assert.equal(registry.has("c"), false);
-  registry.take("a")?.();
+  registry.take("a")?.teardown();
   assert.equal(registry.take("a"), undefined);
   assert.equal(aCalls, 1);
   assert.equal(bCalls, 0);
@@ -66,7 +66,7 @@ test("registry: re-register replaces only that session; a stale unregister canno
 
   staleUnregister();
   assert.equal(registry.has("child"), true);
-  registry.take("child")?.();
+  registry.take("child")?.teardown();
   assert.deepEqual(calls, ["new"]);
 });
 
@@ -79,17 +79,19 @@ test("registry: unregister is idempotent and scoped to the same closure", () => 
   assert.equal(registry.take("child"), undefined);
 });
 
-test("registry: bounded — the oldest entry is evicted, never unbounded growth", () => {
+test("registry: capacity is reported and never evicts a live child", () => {
   const registry = createChildTeardownRegistry({ maxEntries: 2, ttlMs: 60_000 });
-  registry.register("one", () => {});
-  registry.register("two", () => {});
-  registry.register("three", () => {});
-  assert.equal(registry.size(), 2);
-  assert.equal(registry.has("one"), false);
+  registry.register("one", () => {}, { isLive: () => true });
+  registry.register("two", () => {}, { isLive: () => true });
+  assert.equal(registry.capacityExhausted(), true);
+  assert.equal(registry.has("one"), true);
   assert.equal(registry.has("two"), true);
-  assert.equal(registry.has("three"), true);
-  // The documented default is a real bound, not "unbounded".
-  assert.ok(CHILD_TEARDOWN_MAX_ENTRIES >= 1 && CHILD_TEARDOWN_MAX_ENTRIES <= 32);
+  // An inactive entry makes room; the next registration can proceed normally.
+  registry.register("three", () => {});
+  // Registration never evicts live (or inactive) entries; the bound is
+  // reported so admission can refuse instead of destroying ownership.
+  assert.equal(registry.size(), 3);
+  assert.equal(registry.capacityExhausted(), false);
 });
 
 test("registry: a child that never disposes cannot retain cleanup past the TTL", () => {
@@ -145,6 +147,6 @@ test("registry: a live child survives the idle TTL, a dead one is pruned", () =>
   // The live entry is still reachable even though the idle TTL passed: a
   // Director run can legitimately outlast it.
   assert.equal(registry.size(), 1);
-  assert.equal(typeof registry.take("live"), "function");
+  assert.equal(typeof registry.take("live")?.teardown, "function");
   assert.equal(registry.take("dead"), undefined);
 });

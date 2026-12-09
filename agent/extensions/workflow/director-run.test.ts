@@ -194,7 +194,7 @@ test("director command transitions resume/abort/skip", () => {
   assert.equal(directorCommandTransition(complete, "resume", 60).ok, false);
 });
 
-test("an incomplete run retries once through the transition", () => {
+test("a run closed with UNDONE work is terminal and cannot be retried in place", () => {
   const bound = bindMilestones(
     createDirectorRun({
       runId: "run-incomplete",
@@ -210,10 +210,13 @@ test("an incomplete run retries once through the transition", () => {
   if (!bound.ok) return;
   const incomplete = { ...bound.value, phase: "incomplete" as const };
   const retried = directorCommandTransition(incomplete, "retry", 1);
-  assert.equal(retried.ok, true);
-  if (!retried.ok) return;
-  assert.equal(retried.value.phase, "running");
-  assert.equal(retried.value.rows[0]?.status, "pending");
+  assert.equal(retried.ok, false);
+  if (retried.ok) return;
+  assert.match(retried.reason, /director_run_incomplete/);
+  // A nested failed attempt on an OPEN run still recovers, but the run phase
+  // itself is never re-opened from `incomplete`.
+  const open = { ...bound.value, phase: "running" as const };
+  assert.equal(directorCommandTransition(open, "retry", 2).ok, true);
 });
 
 test("beginPlanner records the prepared node id", () => {

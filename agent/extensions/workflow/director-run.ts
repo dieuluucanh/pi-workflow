@@ -70,9 +70,34 @@ export interface DirectorMilestone {
   planPath?: string;
   planHash?: string;
   planHashBody?: string;
+  /**
+   * P1 optional exact-provenance identity for the reviewed plan artifact.
+   * Absent on older v2 rows (history only); never inferred or backfilled.
+   */
+  reviewedPlanArtifact?: {
+    path: string;
+    sha256: string;
+    bodySha256?: string;
+  };
+  /**
+   * P1 optional frozen Git baselines for the admitted repositories. A later
+   * HEAD/index identity change refuses replacement/acceptance; absence means
+   * the older, weaker contract.
+   */
+  repoBaselines?: Array<{
+    root: string;
+    head: string;
+    indexFingerprint: string;
+  }>;
   plannerNodeId?: string;
   orchestratorNodeId?: string;
+  /** Historical only: this field was populated with the DIRECTOR run id. */
   orchestratorRunId?: string;
+  /**
+   * The native run id minted by the retained Orchestrator child, set only when
+   * the live child/native-start join matched. Never inferred from the parent.
+   */
+  nativeOrchestratorRunId?: string;
   reviewVerdict?: "approved" | "rejected" | "off" | "failed";
   plannerAttempts: number;
   orchestratorAttempts: number;
@@ -88,6 +113,20 @@ export interface DirectorMilestone {
   consumedTurnToken?: string;
   /** Host-recorded waiting reason; never inferred from silence. */
   waitingFor?: string;
+  /**
+   * Release state for a child whose custody could not be verified. Present
+   * only while the milestone's owned descendant may still write; cleared by a
+   * verified drain or the owning operator verb. Never inferred live.
+   */
+  custodyBlocker?: {
+    attemptId: string;
+    turnToken: string;
+    childSessionId: string;
+    nodeId?: string;
+    phase: "releasing" | "unconfirmed";
+    reason: string;
+    since: number;
+  };
   commitOutcome?: DirectorCommitOutcome;
   openQuestion?: WorkflowQuestion;
   lastReport?: WorkflowReport;
@@ -101,6 +140,8 @@ export interface DirectorRun {
   runId: string;
   roadmapPath: string;
   roadmapHash: string;
+  /** P1 optional exact whole-roadmap provenance bound at human handoff. */
+  roadmapArtifact?: { path: string; sha256: string };
   gate: DirectorGate;
   phase: DirectorRunPhase;
   rows: DirectorMilestone[];
@@ -245,6 +286,13 @@ export function retryDirectorRow(
   ref: string,
   input: { role: "planner" | "orchestrator"; preservePlan?: boolean },
 ): DirectorRunValidation<DirectorRun> {
+  if (run.phase === "incomplete") {
+    return {
+      ok: false,
+      reason:
+        "director_run_incomplete: this run closed with UNDONE work and is terminal. Start a separately authorized new Director run with a fresh reviewed admission for the remaining work; the old proof/attempts are not reusable.",
+    };
+  }
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
   if (row.status === "accepted" || row.status === "skipped") {
@@ -437,6 +485,9 @@ export function planDelivered(
         ? {}
         : { planHashBody: input.planHashBody }),
       reviewVerdict: input.reviewVerdict,
+      ...(input.report?.reviewedPlanArtifact === undefined
+        ? {}
+        : { reviewedPlanArtifact: input.report.reviewedPlanArtifact }),
       ...(input.report === undefined ? {} : { lastReport: input.report }),
     })),
   };
@@ -515,6 +566,8 @@ export function beginOrchestrator(
     runId?: string;
     attemptId?: string;
     turnToken?: string;
+    /** The joined native run id, when the host already observed it. */
+    nativeRunId?: string;
   },
   caps: Pick<DirectorRunCaps, "maxOrchestratorAttempts">,
 ): DirectorRunValidation<DirectorRun> {
@@ -555,6 +608,9 @@ export function beginOrchestrator(
           ? {}
           : { orchestratorNodeId: input.nodeId }),
         ...(input.runId === undefined ? {} : { orchestratorRunId: input.runId }),
+        ...(input.nativeRunId === undefined
+          ? {}
+          : { nativeOrchestratorRunId: input.nativeRunId }),
       })),
       currentRef: ref,
       updatedAt: Date.now(),
@@ -770,6 +826,13 @@ export function directorCommandTransition(
   if (run.phase === "complete") {
     return { ok: false, reason: "the run is complete" };
   }
+  if (run.phase === "incomplete") {
+    return {
+      ok: false,
+      reason:
+        "director_run_incomplete: this run closed with UNDONE work and is terminal. Start a separately authorized new Director run for the remaining work; it is never re-opened in place.",
+    };
+  }
   const target = firstUnresolvedRow(run);
   if (!target) return { ok: false, reason: "no open milestone" };
   const rows = run.rows.map((row) => {
@@ -853,6 +916,88 @@ function isReviewVerdict(
     value === "off" ||
     value === "failed"
   );
+}
+
+function restoreCustodyBlocker(
+  raw: unknown,
+): Pick<DirectorMilestone, "custodyBlocker"> | Record<string, never> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const value = raw as Record<string, unknown>;
+  const attemptId = text(value.attemptId, 96);
+  const turnToken = text(value.turnToken, 200);
+  const childSessionId = text(value.childSessionId, 200);
+  const reason = text(value.reason, 500);
+  const phase =
+    value.phase === "releasing" || value.phase === "unconfirmed"
+      ? value.phase
+      : undefined;
+  const since = finite(value.since);
+  if (
+    !attemptId ||
+    !turnToken ||
+    !childSessionId ||
+    !reason ||
+    phase === undefined ||
+    since === undefined
+  ) {
+    return {};
+  }
+  const nodeId = text(value.nodeId, 200);
+  return {
+    custodyBlocker: {
+      attemptId,
+      turnToken,
+      childSessionId,
+      ...(nodeId === undefined ? {} : { nodeId }),
+      phase,
+      reason,
+      since,
+    },
+  };
+}
+
+function restoreRepoBaselines(
+  raw: unknown,
+): Pick<DirectorMilestone, "repoBaselines"> | Record<string, never> {
+  if (!Array.isArray(raw)) return {};
+  const out: NonNullable<DirectorMilestone["repoBaselines"]> = [];
+  for (const entry of raw.slice(0, 8)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const value = entry as Record<string, unknown>;
+    const root = text(value.root, 1_000);
+    const head = text(value.head, 128);
+    const indexFingerprint = text(value.indexFingerprint, 200);
+    if (!root || !head || !indexFingerprint) continue;
+    out.push({ root, head, indexFingerprint });
+  }
+  return out.length > 0 ? { repoBaselines: out } : {};
+}
+
+/** Validate an optional exact plan artifact; malformed-present fails closed. */
+function restoreReviewedPlanArtifact(
+  raw: unknown,
+):
+  | Pick<DirectorMilestone, "reviewedPlanArtifact">
+  | { ok: false }
+  | Record<string, never> {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const value = raw as Record<string, unknown>;
+  const artifactPath = text(value.path, 1_000);
+  const sha256 = text(value.sha256, 128);
+  if (!artifactPath || !sha256 || !/^[a-f0-9]{64}$/i.test(sha256)) {
+    // Malformed-present authority grants nothing; the row stays readable but
+    // is never executable from the missing proof.
+    return {};
+  }
+  const bodySha256 = text(value.bodySha256, 128);
+  return {
+    reviewedPlanArtifact: {
+      path: artifactPath,
+      sha256,
+      ...(bodySha256 === undefined ? {} : { bodySha256 }),
+    },
+  };
 }
 
 function restoreRow(
@@ -959,6 +1104,7 @@ function restoreRow(
       ...(typeof row.planHashBody === "string"
         ? { planHashBody: row.planHashBody }
         : {}),
+      ...(!legacy ? restoreReviewedPlanArtifact(row.reviewedPlanArtifact) : {}),
       ...(typeof row.plannerNodeId === "string"
         ? { plannerNodeId: row.plannerNodeId }
         : {}),
@@ -967,6 +1113,9 @@ function restoreRow(
         : {}),
       ...(typeof row.orchestratorRunId === "string"
         ? { orchestratorRunId: row.orchestratorRunId }
+        : {}),
+      ...(typeof row.nativeOrchestratorRunId === "string"
+        ? { nativeOrchestratorRunId: row.nativeOrchestratorRunId }
         : {}),
       ...(!legacy && isReviewVerdict(row.reviewVerdict)
         ? { reviewVerdict: row.reviewVerdict }
@@ -991,6 +1140,8 @@ function restoreRow(
       ...(!legacy && typeof row.waitingFor === "string"
         ? { waitingFor: row.waitingFor }
         : {}),
+      ...(!legacy ? restoreCustodyBlocker(row.custodyBlocker) : {}),
+      ...(!legacy ? restoreRepoBaselines(row.repoBaselines) : {}),
       ...(!legacy && restoredReport !== undefined
         ? { lastReport: restoredReport }
         : {}),
@@ -1081,6 +1232,22 @@ export function restoreDirectorRunOutcome(
       : undefined;
   const phase =
     legacy && record.phase === "ready" ? "ready" : (record.phase as DirectorRunPhase);
+  const roadmapArtifact = (() => {
+    const raw = record.roadmapArtifact;
+    if (!legacy && raw && typeof raw === "object" && !Array.isArray(raw)) {
+      const value = raw as Record<string, unknown>;
+      const artifactPath = text(value.path, 1_000);
+      const sha256 = text(value.sha256, 128);
+      if (
+        artifactPath &&
+        sha256 &&
+        /^[a-f0-9]{64}$/i.test(sha256)
+      ) {
+        return { path: artifactPath, sha256 };
+      }
+    }
+    return undefined;
+  })();
   return {
     kind: "restored",
     legacy,
@@ -1089,6 +1256,7 @@ export function restoreDirectorRunOutcome(
       runId,
       roadmapPath,
       roadmapHash,
+      ...(roadmapArtifact === undefined ? {} : { roadmapArtifact }),
       gate: record.gate,
       phase,
       rows,

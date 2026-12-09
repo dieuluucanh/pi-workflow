@@ -98,6 +98,25 @@ export interface WorkflowReport {
   attemptId?: string;
   turnToken?: string;
   revision?: number;
+  /**
+   * Optional exact-provenance extension. Absent on older bound v2 reports,
+   * which stay readable history but are not executable under the P1 gates.
+   */
+  reviewedPlanArtifact?: {
+    path: string;
+    sha256: string;
+    bodySha256?: string;
+  };
+  /**
+   * Optional terminal projection bound to the native Orchestrator run. Absent
+   * on older bound v2 reports (readable history, not acceptance proof under
+   * the P1 portal).
+   */
+  nativeProof?: {
+    nativeRunId: string;
+    rows: Array<{ ref: string; status: string }>;
+    allAccepted: boolean;
+  };
 }
 
 export type DirectorProtocolValidation<T> =

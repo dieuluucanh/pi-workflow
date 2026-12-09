@@ -28,8 +28,41 @@ export type GitPreflightCode =
   | "custody_conflict";
 
 export type GitPreflightResult =
-  | { ok: true; head: string }
+  | {
+      ok: true;
+      head: string;
+      /**
+       * Logical index identity (path/mode/blob/stage), not mtime: a later
+       * change means the admitted baseline moved.
+       */
+      indexFingerprint: string;
+    }
   | { ok: false; code: GitPreflightCode; reason: string; path?: string };
+
+/**
+ * Stable fingerprint of the logical index. Accepts `git ls-files -s -z`
+ * entries ("<mode> <oid> <stage>\t<path>\0"). Order-independent; ignores
+ * stat-cache churn and file mtimes.
+ */
+export function logicalIndexFingerprint(listing: string): string {
+  const parts = String(listing ?? "")
+    .split("\0")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const tab = entry.indexOf("\t");
+      if (tab < 0) return entry;
+      return `${entry.slice(0, tab)} ${entry.slice(tab + 1)}`;
+    })
+    .sort();
+  let h = 0x811c9dc5;
+  const text = parts.join("\n");
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `idx-${(h >>> 0).toString(16).padStart(8, "0")}-${text.length}`;
+}
 
 export interface GitPreflightInput {
   /** The repository the lane would write to. */
@@ -50,6 +83,10 @@ export interface GitPreflightInput {
   excludedReason?: (path: string) => string | undefined;
   /** A host-reported custody conflict (another owner holds the worktree). */
   custodyConflict?: string;
+  /** `git ls-files -s -z` output for the logical index identity. */
+  indexListing?: string;
+  /** Why the logical index could not be listed (separate from staged paths). */
+  indexListingError?: string;
 }
 
 /**
@@ -135,7 +172,65 @@ export function evaluateGitPreflight(
       };
     }
   }
-  return { ok: true, head: input.head.trim() };
+  if (input.indexListingError) {
+    return {
+      ok: false,
+      code: "unmerged_index",
+      reason: `the logical Git index could not be read: ${input.indexListingError}`,
+    };
+  }
+  return {
+    ok: true,
+    head: input.head.trim(),
+    indexFingerprint: logicalIndexFingerprint(input.indexListing ?? ""),
+  };
+}
+
+/** One admitted repository baseline (primary or a declared secondary root). */
+export interface RepoBaseline {
+  root: string;
+  head: string;
+  indexFingerprint: string;
+}
+
+export type RepoBaselineDrift =
+  | { ok: true }
+  | { ok: false; root: string; reason: string };
+
+/**
+ * Compare the frozen baselines with currently observed repository identities.
+ * Every root the run will touch must still match, including secondary roots
+ * declared after the primary was admitted. Pure: performs no Git work.
+ */
+export function compareRepoBaselines(
+  baselines: readonly RepoBaseline[],
+  observed: ReadonlyMap<string, RepoBaseline | undefined>,
+): RepoBaselineDrift {
+  for (const baseline of baselines) {
+    const current = observed.get(baseline.root);
+    if (!current) {
+      return {
+        ok: false,
+        root: baseline.root,
+        reason: "the admitted repository is no longer readable or resolvable",
+      };
+    }
+    if (current.head !== baseline.head) {
+      return {
+        ok: false,
+        root: baseline.root,
+        reason: "HEAD moved since admission",
+      };
+    }
+    if (current.indexFingerprint !== baseline.indexFingerprint) {
+      return {
+        ok: false,
+        root: baseline.root,
+        reason: "the logical index changed since admission",
+      };
+    }
+  }
+  return { ok: true };
 }
 
 /** The host-supplied predicates a candidate path must satisfy. */

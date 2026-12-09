@@ -1,3 +1,36 @@
+## Unreleased — Director nested custody and session-worktree ownership (2026-12-09)
+
+- **Fix (critical):** a retracted Orchestrator turn was failed from the ROOT
+  instance's `orchestratorRun` closure while the retained child owned an
+  unrelated run. Nested waits now read a leased, read-only port attached by the
+  retained child on its own `session_start` (native run id/phase/pending work),
+  and a turn that owns a live Build child is a recorded wait, not `no_report`.
+- **Fix:** terminal periods are child-derived and typed. Settlement uses the
+  child's own native state; a retracted deadline is a terminal timeout routed
+  through the same lifecycle, and diagnostics are captured before teardown.
+- **Fix:** ONE scoped `releaseDirectorCustody` is the only terminal release.
+  It aborts and awaits the coordinator's settle, claims the child's registered
+  drain (which stops the nested Build child first), then disposes leaf→parent.
+  A durable `custodyBlocker` (`releasing`/`unconfirmed`) fences dispatch, root
+  mutation/Git preflight and acceptance until verified, and is cleared only by a
+  verified drain or the operator's confirmed `/director abort`.
+- **Fix:** the teardown registry preserves live entries (capacity is reported,
+  never evicted) and supports awaitable drain plus live-lifetime hooks.
+- **Fix:** warm turns are transactional: the consumed token is captured before
+  minting, refused admissions roll back BOTH the row and the controller phase,
+  and an idle steer is never mistaken for a warm prompt.
+- **Fix:** a run closed with UNDONE work is terminal `incomplete` (no in-place
+  retry; `director_run_incomplete`), old proofs without remaining budget return
+  `proof_required_attempt_cap`, and wakes key on the admitted decision identity
+  (never `updatedAt`).
+- **Fix:** admission binds exact artifacts (canonical containment before read,
+  SHA-256 whole-file/body digests) and freezes the admitted repo baseline
+  (HEAD + logical index fingerprint); acceptance refuses drift without touching
+  Git. Receipts dedupe per bound native run and machine coverage is truthful.
+- **Fix:** the session-worktree root is written only by the root owner, is not
+  forced `running` outside Director, and the disabled gate covers the bare
+  overlay; the overlay abort confirms first.
+
 ## Unreleased — Director loop stabilization (2026-12-09)
 
 - **Fix (critical):** a real Planner `plan_ready` report was classified from a

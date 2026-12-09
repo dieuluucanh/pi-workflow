@@ -9,8 +9,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  compareRepoBaselines,
   evaluateGitPreflight,
   isAbsolutePath,
+  logicalIndexFingerprint,
   validateCandidatePaths,
 } from "./git-preflight.ts";
 
@@ -114,6 +116,60 @@ test("candidate paths: the same policy rejects protected targets", () => {
   if (result.ok) return;
   assert.equal(result.code, "protected_path");
   assert.equal(result.path, "vault/store.json");
+});
+
+test("logical index identity ignores order/stat churn and detects a real change", () => {
+  const z = "\u0000";
+  const a = `100644 aaaa 0\tsrc/a.ts${z}100644 bbbb 0\tsrc/b.ts${z}`;
+  const reordered = `100644 bbbb 0\tsrc/b.ts${z}100644 aaaa 0\tsrc/a.ts${z}`;
+  const changed = `100644 cccc 0\tsrc/a.ts${z}100644 bbbb 0\tsrc/b.ts${z}`;
+  assert.equal(logicalIndexFingerprint(a), logicalIndexFingerprint(reordered));
+  assert.notEqual(logicalIndexFingerprint(a), logicalIndexFingerprint(changed));
+
+  const ok = evaluateGitPreflight({
+    repoRoot: "/repo",
+    head: "abc123",
+    stagedPaths: [],
+    indexListing: a,
+  });
+  assert.equal(ok.ok, true);
+  if (!ok.ok) return;
+  assert.equal(ok.indexFingerprint, logicalIndexFingerprint(reordered));
+});
+
+test("a failed logical-index probe is a blocker, not a clean index", () => {
+  const result = evaluateGitPreflight({
+    repoRoot: "/repo",
+    head: "abc123",
+    indexListingError: "ls-files failed",
+  });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.code, "unmerged_index");
+});
+
+test("secondary roots are part of the frozen baseline scope", () => {
+  const baselines = [
+    { root: "/primary", head: "aaa", indexFingerprint: "idx-1" },
+    { root: "/secondary", head: "bbb", indexFingerprint: "idx-2" },
+  ];
+  const observed = new Map([
+    ["/primary", baselines[0]!],
+    ["/secondary", baselines[1]!],
+  ]);
+  assert.equal(compareRepoBaselines(baselines, observed).ok, true);
+  observed.set("/secondary", {
+    root: "/secondary",
+    head: "ccc",
+    indexFingerprint: "idx-2",
+  });
+  const drift = compareRepoBaselines(baselines, observed);
+  assert.equal(drift.ok, false);
+  if (drift.ok) return;
+  assert.equal(drift.root, "/secondary");
+  // A root that cannot be resolved is a blocker, never a silent pass.
+  observed.delete("/secondary");
+  assert.equal(compareRepoBaselines(baselines, observed).ok, false);
 });
 
 test("candidate paths: a valid exact list is deduplicated", () => {

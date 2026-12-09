@@ -145,6 +145,24 @@ change.
 - See [docs/session-worktree.md](../../../docs/session-worktree.md) for the
   store, identity entry, lifecycle and the deferred Director-era surface.
 
+### Director nested custody (2026-12-09)
+
+A retained Orchestrator is a SECOND Workflow factory call with its own closure.
+The parent must never inspect its own `orchestratorRun` to decide whether that
+child is still waiting: a host-owned leased port exposes the child's native run
+id/phase/pending work, and an intermediate turn that owns a live Build child is
+a recorded wait (never `no_report`).
+
+Every terminal path goes through one scoped `releaseDirectorCustody`: abort and
+await the coordinator settle, claim the child's registered drain (the retained
+Orchestrator stops its own Build child first), then dispose leaf→parent. A
+durable `custodyBlocker` (`releasing`/`unconfirmed`) fences dispatch, root
+mutation and Git preflight, and acceptance until verified; only a verified drain
+or the operator's confirmed `/director abort` clears it. A run closed with UNDONE
+work is terminal `incomplete`; `director_retry` refuses it rather than re-opening
+it in place. Admission binds exact plan/roadmap SHA-256 identities and a frozen
+HEAD + logical-index baseline, and acceptance refuses drift without touching Git.
+
 ## Director (experimental)
 
 Director is a **root-session** mode for a human-approved roadmap. `/director`

@@ -41,6 +41,12 @@ import {
   type WorkflowChildContext,
 } from "./session-lineage.ts";
 import {
+  reserveNestedRunPort,
+  revokeNestedRunPort,
+  type NestedRunPortLease,
+} from "./director-nested-run-port.ts";
+import { randomUUID } from "node:crypto";
+import {
   checkReviewerProviderAuth,
   describeSeedResult,
 } from "./review-providers.ts";
@@ -652,6 +658,25 @@ export async function createWorkflowChild(
   }
   const plan = composition.plan;
   const roleLabel = input.role === "planner" ? "Planner" : "Orchestrator";
+  // A retained Orchestrator may own a native run in its OWN closure. Reserve a
+  // memory-only lease BEFORE bind and stamp it on the live manager, so the
+  // child extension attaches its reader and the parent handle can read it.
+  const sessionId =
+    input.sessionId ??
+    `${input.role === "planner" ? "planner-child" : "orch-child"}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+  const nestedRunLease: NestedRunPortLease | undefined =
+    input.role === "orchestrator" ? reserveNestedRunPort(sessionId) : undefined;
+  const releaseNestedRunLease = (): void => {
+    if (!nestedRunLease) return;
+    revokeNestedRunPort(nestedRunLease.sessionId, nestedRunLease.token);
+  };
+  const onDisposeWithLease =
+    nestedRunLease === undefined
+      ? input.onDispose
+      : () => {
+          releaseNestedRunLease();
+          input.onDispose?.();
+        };
   const result = await createInProcessChildSession({
     cwd: input.cwd,
     agentDir: input.agentDir,
@@ -681,10 +706,14 @@ export async function createWorkflowChild(
       return manager;
     },
     ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+    sessionId,
+    ...(nestedRunLease === undefined ? {} : { nestedRunLease }),
     sessionIdPrefix: input.role === "planner" ? "planner-child" : "orch-child",
     bindMode: "print",
     ...(input.uiContext === undefined ? {} : { uiContext: input.uiContext }),
-    ...(input.onDispose === undefined ? {} : { onDispose: input.onDispose }),
+    ...(onDisposeWithLease === undefined
+      ? {}
+      : { onDispose: onDisposeWithLease }),
     missingModelError: (label) =>
       `${roleLabel} model ${label} is not in the model registry — set it with /role set ${input.role} <provider/model> or /profile.`,
     authCheck: async ({ modelRuntime, providerSeed }) => {

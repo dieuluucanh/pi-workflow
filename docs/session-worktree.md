@@ -136,10 +136,15 @@ keeps the warm session; resume writes `running` on the same node.
   child is live the widget switches to the active node's ancestor path (≤4
   lines); with nothing live it shows the tree. One 1 s `unref()`ed clock
   repaints it and stops when neither a run is bound nor an owned node is live.
+  Only the ROOT owner projects root status/activity (a child view never
+  overwrites it), a root outside Director is not forced permanently `running`,
+  and the clock is not armed while the widget gate is disabled.
 - The **active marker** is an explicit `activeNodeId` from the live, owned child
   (Director child node id, or the prepared builder/reviewer node). Only for
   nodes this session does not own does a bounded `activity.lastAt` freshness
   window (≤15 s) apply; a terminal node is never active.
+- The disabled gate applies to every verb, including the bare overlay, and the
+  overlay's `a` abort confirms before releasing the child/run.
 - `Ctrl`-free commands: `/worktree` opens the live **overlay** (↑/↓ select, `e`
   expand/collapse, `p` pause, `r` resume, `a` abort, `s` steer, `Esc` close),
   `/worktree status` prints the compact form, `/worktree tree` the full tree

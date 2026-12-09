@@ -5,6 +5,7 @@
  */
 
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -749,6 +750,11 @@ export function formatTodoNumberedList(
 export interface TodoContextBlockOptions {
   /** Unresolved refs from the previous turn (fed back so the model can fix them). */
   misses?: { refs: string[] };
+  /**
+   * True when these rows are bound to a Director run. A manual `done`/`[DONE]`
+   * is refused for them, so the context must not teach that path.
+   */
+  directorBound?: boolean;
 }
 
 /**
@@ -782,8 +788,12 @@ export function buildTodoContextBlock(
       ? `Current/next: ${todoRef(current)}. ${current.text}`
       : "All steps done.",
     `Remaining:\n${preview}${more}`,
-    `Finish a step → workflow_todo {action:"update", todos:[…COMPLETE LIST…]}, or {action:"done", step:${current ? todoRef(current) : "<N>"}}, or [DONE:${current ? todoRef(current) : "<N>"}].`,
-    `After finishing a step, mark it in the SAME turn. Never leave it unchecked.`,
+    opts?.directorBound === true
+      ? `These milestones are bound to the Director run record: a manual workflow_todo completion is refused. Act on the recorded child decision (or /director skip to close it UNDONE).`
+      : `Finish a step → workflow_todo {action:"update", todos:[…COMPLETE LIST…]}, or {action:"done", step:${current ? todoRef(current) : "<N>"}}, or [DONE:${current ? todoRef(current) : "<N>"}].`,
+    opts?.directorBound === true
+      ? `A milestone closes only through director_accept or director_skip; never mark it done yourself.`
+      : `After finishing a step, mark it in the SAME turn. Never leave it unchecked.`,
     missBlock,
   ]
     .filter(Boolean)
@@ -1884,6 +1894,56 @@ export function appendReviewChangelog(
  *
  * FNV-1a over whitespace-normalized text; stable across platforms.
  */
+/**
+ * Exact whole-file provenance (SHA-256), distinct from Review's normalized
+ * display hash. Admission and acceptance compare THIS for the exact bytes.
+ */
+export function exactArtifactHash(text: string): string {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
+/**
+ * Canonical containment check for a workspace artifact. Both sides are
+ * realpathed (symlinks/junctions resolved) and the target must exist; a
+ * relative target resolves against `cwd`, never the process directory.
+ */
+export function canonicalArtifactWithin(
+  root: string,
+  target: string,
+  cwd: string,
+): { ok: true; path: string } | { ok: false; reason: string } {
+  const resolvedTarget = path.isAbsolute(target)
+    ? target
+    : path.resolve(cwd, target);
+  let canonicalRoot: string;
+  let canonicalTarget: string;
+  try {
+    canonicalRoot = fs.realpathSync.native(path.resolve(root));
+    canonicalTarget = fs.realpathSync.native(resolvedTarget);
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      reason: `the artifact could not be resolved on disk: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    };
+  }
+  const relative = path.relative(canonicalRoot, canonicalTarget);
+  const cmp = (value: string): string =>
+    process.platform === "win32" ? value.toLowerCase() : value;
+  if (
+    relative.startsWith("..") ||
+    path.isAbsolute(relative) ||
+    cmp(relative) === ""
+  ) {
+    return {
+      ok: false,
+      reason: `the artifact ${canonicalTarget} is outside the approved workspace ${canonicalRoot}`,
+    };
+  }
+  return { ok: true, path: canonicalTarget };
+}
+
 export function planHash(planText: string): string {
   const normalized = stripReviewAppendix(planText)
     .replace(/\r\n/g, "\n")

@@ -260,7 +260,7 @@ test("two sessions and a resource-inspector load share no refiner/reviewer/subag
     assert.equal(orchestratorChildTeardowns.has("child-session-1"), true);
     assert.equal(orchestratorChildTeardowns.size(), 1);
     const childTeardown = orchestratorChildTeardowns.take("child-session-1");
-    assert.equal(typeof childTeardown, "function");
+    assert.equal(typeof childTeardown?.teardown, "function");
     assert.equal(orchestratorChildTeardowns.size(), 0);
 
     // Refiner/reviewer state: the same command invocation on A only touches A.

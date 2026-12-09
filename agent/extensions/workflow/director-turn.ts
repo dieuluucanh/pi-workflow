@@ -139,6 +139,8 @@ export interface DirectorContinuationCheck {
   waiting: boolean;
   /** Final text for the parent when `waiting` is false. */
   text: string;
+  /** Terminal reason; a deadline is a typed timeout, not a generic wake. */
+  outcome?: "timeout" | "error";
 }
 
 export interface ObserveDirectorSettlementInput {
@@ -211,6 +213,7 @@ export function observeDirectorSettlement(
     } catch (error: unknown) {
       result = {
         waiting: false,
+        outcome: "error",
         text: `the ${input.attempt.attemptId} settlement check failed: ${
           error instanceof Error ? error.message : String(error)
         }`,
@@ -242,6 +245,7 @@ export function observeDirectorSettlement(
   timer = setTimer(() => {
     finish({
       waiting: false,
+      outcome: "timeout",
       text: "the retained child reached its attempt deadline without a terminal report",
     });
   }, remaining);

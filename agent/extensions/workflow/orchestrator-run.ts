@@ -380,6 +380,11 @@ export interface OrchestratorAcceptanceMachineSnapshot {
   satisfied: number;
   pending: number;
   coverageComplete: boolean;
+  /**
+   * True only when authoritative evidence for the row's checks was actually
+   * evaluated. Older receipts omit it; absence never means "complete".
+   */
+  coverageObserved?: boolean;
 }
 
 /**
@@ -1995,15 +2000,20 @@ export function normalizeAcceptanceReviews(
 
 function machineAcceptanceSnapshot(
   items: readonly OrchestratorAcceptanceItem[],
+  coverageObserved = true,
 ): OrchestratorAcceptanceMachineSnapshot {
   const machine = items.filter((item) => item.check !== undefined);
+  const pending = machine.filter((item) => item.state === "pending").length;
   return {
     required: machine.length,
     satisfied: machine.filter(
       (item) => item.state === "satisfied" || item.state === "waived",
     ).length,
-    pending: machine.filter((item) => item.state === "pending").length,
-    coverageComplete: true,
+    pending,
+    // Truthful coverage: complete only when the checks were observed AND
+    // nothing is left pending. Never a hardcoded `true`.
+    coverageComplete: coverageObserved && pending === 0,
+    coverageObserved,
   };
 }
 
@@ -3569,6 +3579,10 @@ function restoreAcceptanceDecision(
       satisfied: snapshot.satisfied as number,
       pending: snapshot.pending as number,
       coverageComplete: snapshot.coverageComplete as boolean,
+      // Optional addition: older receipts omit it; never infer "observed".
+      ...(typeof snapshot.coverageObserved === "boolean"
+        ? { coverageObserved: snapshot.coverageObserved }
+        : {}),
     },
   };
 }
