@@ -39,13 +39,24 @@ yet” forever.
   `sessionId`/`sessionManager` and `finalize` the node.
 - Milestone transitions are routed through `director-run.ts` (retry reset,
   `beginPlanner` node id, `planDelivered`, `approveMilestone`,
-  `beginOrchestrator`, `runEnded`, `failMilestone` with an optional report), so
-  attempts, caps and timeouts are enforced.
+  `beginOrchestrator`, `runEnded`, `failMilestone` with an optional report).
+  **Amended 2026-12-09:** this did *not* mean attempts, caps and timeouts were
+  fully enforced. The 2026-12-09 audit found retry always resets a row to
+  `pending`/Planner, the feedback budget reads a row counter only the in-memory
+  controller increments, and Orchestrator pause/resume settlement reused the
+  Planner path. See `docs/verification-2026-12-09-director-session-reliability.md`.
 - Settlement consults the controller phase (timeout / paused / failed); the
   configured timeouts race the awaited turn; `markStarted()` runs before the
   await; a failure records the child's last assistant text, phase, attempts and
-  session file.
+  session file. **Amended 2026-12-09:** the await still blocked for the whole
+  child turn, so a nested run lasting longer than the fixed timeout was aborted
+  while progressing, and the Orchestrator settle path did not check timeout or
+  paused phases.
 - `director_accept` reads the same settlement instead of a stale `lastReport`.
+  **Amended 2026-12-09:** reading the settlement is not enough — acceptance
+  trusted any `run_end` kind without validating the active run/attempt or
+  terminal row authority, and the child-written report could contradict the
+  Reviewer's verdict (documented below).
 - The session tree renders the real hierarchy with progress, an active marker
   and frozen terminal elapsed; `/worktree` opens a live overlay.
 - `workflow.worktree.enabled` defaults to **true**; an explicit `false` remains
@@ -53,6 +64,9 @@ yet” forever.
   legacy in-memory path with one warning.
 
 ## Verification
+
+> Historical record. These results are preserved as reported on 2026-12-08 and
+> are **not** re-verified claims after the 2026-12-09 audit.
 
 - `npm run typecheck` (agent/extensions/workflow): clean.
 - Focused `node --test` set for the changed modules (director run/protocol/command,
@@ -67,7 +81,32 @@ yet” forever.
   (`@types/node` not packed) failure unrelated to the workflow change and
   present before it.
 
-## NOT RUN
+## Audit addendum — 2026-12-09
+
+A follow-up audit of a real Director session (`01a2562a…`, run
+`director-mxeuy0cd`) confirmed the original in-memory failure and found the
+repair incomplete. The full evidence record, including sanitized line anchors
+and owner actions for the retained-data finding, is
+`docs/verification-2026-12-09-director-session-reliability.md`.
+
+- **Confirmed:** the in-memory manager explains the original unreadable
+  settlement. Whether each historical child wrote a report that was then lost
+  cannot be recovered from the root log; it is unobservable, not proven.
+- **Not enforced as claimed:** retry is role-blind, the feedback cap reads a
+  counter the durable record never increments, Orchestrator pause/resume used
+  the Planner settlement path, and the nested Orchestrator settle path returned
+  `ok` with no terminal report while its child was already idle.
+- **Not sufficient for acceptance:** `run_end` kind alone was treated as
+  authority, and the headless handoff dropped the Reviewer verdict while
+  `director_approve` checked only the plan hash. A rejected durable report was
+  dispatched.
+- **Not a workflow conclusion:** forbidden shell syntax, shell quarantine, role
+  restrictions and a provider billing error also appeared in the session. They
+  are not causes of the missing child tool surfaces.
+- The original “NOT RUN” section below remains accurate: no manual terminal
+  walkthrough and no live-provider run of the repaired persisted path existed
+  when this note was written.
+
 
 - Manual terminal walkthrough (approve a roadmap, pause/resume/steer a live
   child, watch the pinned tree) — no interactive terminal was used.

@@ -133,3 +133,93 @@ test("the adapter takes exposure from ToolInfo, not AgentTool", () => {
   assert.equal(adapted.exposure, "direct");
   assert.equal((adapted.execute as (...args: unknown[]) => unknown).length, 5);
 });
+
+test("composed Orchestrator surface keeps its native coordinator tools", () => {
+  const names = parentToolNames(surface);
+  const policy = parentToolPolicyForRole("orchestrator", surface);
+  const built = buildParentToolComposition(surface, {
+    role: "orchestrator",
+    root: surface.cwd,
+    selfPath: "/test/workflow/index.ts",
+    allowNames: policy.activeDirect,
+    allowCallable: policy.callable,
+    requiredTools: policy.required,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  // The regression this pins: the composer used to strip every orchestrator_*
+  // name after the role policy added it, so the child could only emit prose.
+  assert.ok(built.plan.activeDirect.includes("orchestrator_start"));
+  assert.ok(built.plan.activeDirect.includes("orchestrator_dispatch"));
+  assert.ok(built.plan.callable.includes("orchestrator_accept"));
+  assert.ok(built.plan.requiredTools.includes("orchestrator_accept"));
+  assert.equal(built.plan.requiredTools.includes("plan_revision_done"), false);
+  assert.equal(built.plan.role, "orchestrator");
+
+  const validated = validateChildToolSurface({
+    plan: built.plan,
+    activeTools: policy.required,
+    callableTools: built.plan.callable,
+  });
+  assert.equal(validated.ok, true);
+  if (validated.ok) return;
+});
+
+test("composed Planner surface keeps plan_revision_done active", () => {
+  const names = parentToolNames(surface);
+  const policy = parentToolPolicyForRole("planner", surface);
+  const built = buildParentToolComposition(surface, {
+    role: "planner",
+    root: surface.cwd,
+    selfPath: "/test/workflow/index.ts",
+    allowNames: policy.activeDirect,
+    allowCallable: policy.callable,
+    requiredTools: policy.required,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  assert.ok(built.plan.activeDirect.includes("plan_revision_done"));
+  assert.ok(built.plan.requiredTools.includes("plan_revision_done"));
+  assert.equal(
+    built.plan.activeDirect.some((name) => name.startsWith("orchestrator_")),
+    false,
+  );
+});
+
+test("composed Builder surface never gains coordinator tools", () => {
+  const names = parentToolNames(surface);
+  const policy = parentToolPolicyForRole("builder", surface);
+  const built = buildParentToolComposition(surface, {
+    role: "builder",
+    root: surface.cwd,
+    selfPath: "/test/workflow/index.ts",
+    allowNames: [
+      ...policy.activeDirect,
+      "orchestrator_start",
+      "plan_revision_done",
+    ],
+    allowCallable: [...policy.callable, "orchestrator_start"],
+    requiredTools: policy.required,
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  assert.equal(
+    built.plan.activeDirect.some((name) => name.startsWith("orchestrator_")),
+    false,
+  );
+  assert.equal(built.plan.activeDirect.includes("plan_revision_done"), false);
+});
+
+test("a role contract that loses a required tool refuses before prompting", () => {
+  const built = buildParentToolComposition(surface, {
+    role: "planner",
+    root: surface.cwd,
+    selfPath: "/test/workflow/index.ts",
+    allowNames: ["read", "workflow_todo"],
+    requiredTools: ["read", "workflow_todo"],
+  });
+  assert.equal(built.ok, false);
+  if (built.ok) return;
+  assert.equal(built.code, "build_tools_incomplete");
+  assert.match(built.reason, /plan_revision_done/);
+});

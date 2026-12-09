@@ -30,10 +30,11 @@ import {
   type OrchestratorRunRow,
 } from "./orchestrator-run.ts";
 import type { TodoItem } from "./utils.ts";
-import type {
-  DirectorMilestone,
-  DirectorMilestoneStatus,
-  DirectorRun,
+import {
+  DIRECTOR_RUN_VERSION,
+  type DirectorMilestone,
+  type DirectorMilestoneStatus,
+  type DirectorRun,
 } from "./director-run.ts";
 
 function reportedRow(): { run: OrchestratorRun; row: OrchestratorRunRow } {
@@ -237,6 +238,7 @@ function directorMilestone(
     orchestratorAttempts: 0,
     feedbackRounds: 0,
     questions: 0,
+    attempts: [],
   };
 }
 
@@ -244,7 +246,7 @@ function directorRun(
   status: DirectorMilestoneStatus = "planner",
 ): DirectorRun {
   return {
-    version: 1,
+    version: DIRECTOR_RUN_VERSION,
     runId: "director-1",
     roadmapPath: "/work/.pi/plans/roadmap-director.md",
     roadmapHash: "h",

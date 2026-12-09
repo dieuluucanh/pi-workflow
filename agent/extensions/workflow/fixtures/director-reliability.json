@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "description": "Minimized, synthetic reproduction matrix for the Director reliability repair. Every entry describes an incident-class behaviour with invented identifiers only. No live session, profile, credential, token or Git object may be copied here; tests assert that shape.",
+  "source": "sanitized audit of Pi Preview session 01a2562a-fe52-76d4-9e1e-55aacaacb3ec; no transcript content reproduced",
+  "cases": [
+    {
+      "id": "no-report-in-memory-manager",
+      "area": "settlement",
+      "synthetic": true,
+      "reproduction": "A child is created without a persisted session file; the parent reads a settlement from undefined.",
+      "expectation": "No settlement is reported; a failure is typed and diagnostic, never a fabricated report.",
+      "owner": "step-1"
+    },
+    {
+      "id": "stale-question-replay",
+      "area": "settlement",
+      "synthetic": true,
+      "reproduction": "An open question is answered, then the next child turn ends without a new record.",
+      "expectation": "The answered question is not reopened, counted twice, or treated as fresh progress.",
+      "owner": "step-3"
+    },
+    {
+      "id": "foreign-branch-entry",
+      "area": "settlement",
+      "synthetic": true,
+      "reproduction": "An abandoned branch holds a newer report than the active attempt's branch.",
+      "expectation": "Only the active attempt's current-turn entries are authoritative; abandoned entries are ignored.",
+      "owner": "step-3"
+    },
+    {
+      "id": "unsupported-protocol-version",
+      "area": "settlement",
+      "synthetic": true,
+      "reproduction": "The active child record carries an unknown protocol version.",
+      "expectation": "A typed unsupported_protocol_version failure is surfaced; never no_report and never authority.",
+      "owner": "step-3"
+    },
+    {
+      "id": "planner-revision-tool-stripped",
+      "area": "role-tools",
+      "synthetic": true,
+      "reproduction": "The Planner role policy adds plan_revision_done, then generic composition removes it from active, callable and required.",
+      "expectation": "Composition and validation agree with the role contract; the Planner can submit a revision.",
+      "owner": "step-2"
+    },
+    {
+      "id": "orchestrator-tools-stripped",
+      "area": "role-tools",
+      "synthetic": true,
+      "reproduction": "A retained Orchestrator child receives no orchestrator_* tools, so it can only emit prose.",
+      "expectation": "The retained Orchestrator receives its canonical tools and a missing surface refuses before prompting.",
+      "owner": "step-2"
+    },
+    {
+      "id": "print-mode-retained-child-refused",
+      "area": "admission",
+      "synthetic": true,
+      "reproduction": "A retained in-process Orchestrator child is bound in print mode and is mistaken for a root one-shot host.",
+      "expectation": "Host lifetime/custody decides admission; print mode and hasUI are not spoofed or used as exemption.",
+      "owner": "step-7"
+    },
+    {
+      "id": "deadline-aborted-live-run",
+      "area": "lifecycle",
+      "synthetic": true,
+      "reproduction": "A nested run outlives the fixed blocking await and is aborted while its Build work is progressing.",
+      "expectation": "The tool returns after admission and settlement arrives as a durable decision with a bounded wake.",
+      "owner": "step-3"
+    },
+    {
+      "id": "review-verdict-contradiction",
+      "area": "review",
+      "synthetic": true,
+      "reproduction": "Reviewer approves and the headless handoff omits the verdict, so the durable planner report says rejected.",
+      "expectation": "The structured verdict flows through every handoff path; a rejected or missing verdict is non-executable.",
+      "owner": "step-5"
+    },
+    {
+      "id": "unborn-baseline",
+      "area": "git",
+      "synthetic": true,
+      "reproduction": "The repository has no readable HEAD and protected paths are already staged.",
+      "expectation": "Preflight reports a typed blocker without staging, committing, or spending an execution attempt.",
+      "owner": "step-6"
+    },
+    {
+      "id": "deferred-commits-share-baseline",
+      "area": "git",
+      "synthetic": true,
+      "reproduction": "Two accepted rows request commits against the same baseline HEAD; applying them sequentially moves HEAD.",
+      "expectation": "Requests are reconciled into one verified candidate per repo/baseline; a denial stages nothing and keeps receipts.",
+      "owner": "step-9"
+    },
+    {
+      "id": "incomplete-run-accepted",
+      "area": "acceptance",
+      "synthetic": true,
+      "reproduction": "A terminal run_end is produced for an incomplete or interrupted run with unsettled rows.",
+      "expectation": "Only rows closed by run-record authority satisfy acceptance; incomplete runs are reviewable, not accepted.",
+      "owner": "step-8"
+    },
+    {
+      "id": "unreadable-run-silently-dropped",
+      "area": "recovery",
+      "synthetic": true,
+      "reproduction": "A persisted Director record with an unknown version is discarded and a fresh run can start over it.",
+      "expectation": "An unreadable diagnostic preserves the record and intent; no fresh run replaces it silently.",
+      "owner": "step-8"
+    },
+    {
+      "id": "snapshot-bypasses-path-policy",
+      "area": "checkpoint",
+      "synthetic": true,
+      "reproduction": "A shadow snapshot captures paths that the effective sensitive/folder/harness policy refuses.",
+      "expectation": "Documented as a separate follow-up; this plan makes no runtime checkpoint/rewind change.",
+      "owner": "step-10"
+    }
+  ]
+}

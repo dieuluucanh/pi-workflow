@@ -131,3 +131,20 @@ test("singleton: is empty at module load (a losing builtin leaves no session sta
   unregister();
   assert.equal(orchestratorChildTeardowns.size(), 0);
 });
+
+test("registry: a live child survives the idle TTL, a dead one is pruned", () => {
+  let now = 1_000;
+  const registry = createChildTeardownRegistry({
+    now: () => now,
+    ttlMs: 1_000,
+    maxEntries: 4,
+  });
+  registry.register("live", () => {}, { isLive: () => true });
+  registry.register("dead", () => {}, { isLive: () => false });
+  now += 5_000;
+  // The live entry is still reachable even though the idle TTL passed: a
+  // Director run can legitimately outlast it.
+  assert.equal(registry.size(), 1);
+  assert.equal(typeof registry.take("live"), "function");
+  assert.equal(registry.take("dead"), undefined);
+});

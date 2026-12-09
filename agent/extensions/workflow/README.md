@@ -163,8 +163,35 @@ depth is capped at 2. It keeps the full Build-equivalent surface and
 `/commit`, plus eleven `director_*` tools; accepted-row auto-commit stays
 Orchestrator-only. A nested Orchestrator records bounded
 `DirectorCommitRequest`s instead of touching Git, and `director_accept` applies
-them through the shared `row-commit.ts` helper. See
-[Director mode](../../docs/director.md).
+them through the shared `row-commit.ts` helper.
+
+**Short admission.** `director_dispatch`, `director_approve`, `director_answer`
+and `director_feedback` return after the turn is ADMITTED, not after the child
+finishes: a multi-row nested run can outlast any fixed blocking wait. The
+durable run record stores the attempt/turn identity first, then one bounded
+parent wake delivers the recorded decision. Do not poll; a wake names the exact
+next action. A child that is waiting on its own Build work is a valid wait, not
+a lost report. Settlement is fenced by attempt + turn: a stale, foreign,
+duplicate, legacy (v1) or unsupported-version record never becomes progress.
+
+**Execution authority.** `director_approve` requires the Reviewer's recorded
+`approved` (or an explicitly recorded `off`) verdict for the exact plan hash;
+a rejected, failed, missing or stale review is non-executable, including in
+roadmap-gate mode. A read-only Git preflight refuses an unborn repository, a
+conflicted index or a protected staged path BEFORE an attempt is spent. A
+deferred commit batch is reconciled into one candidate per repository/baseline
+and validated with the same sensitive/folder policy as ordinary accepted-row
+commits; a refusal stages nothing.
+
+**Failure classes are different.** A provider/billing error (for example an
+HTTP 402 from the account) is an account/configuration problem, not a Workflow
+runtime defect: fix the provider or balance and retry. A shell-policy refusal,
+folder/sensitive-path block, role restriction or shell quarantine is a policy
+decision; do not work around it by editing settings or adding exemptions. A
+runtime `no_report` / `unsupported_protocol_version` / `stale_settlement` is a
+Workflow defect state and is reported with a typed code and a diagnostic.
+
+See [Director mode](../../docs/director.md).
 
 ## Orchestrator (experimental)
 

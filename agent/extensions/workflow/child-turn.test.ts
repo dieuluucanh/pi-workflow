@@ -1,0 +1,171 @@
+/**
+ * Shared child turn boundary — the role-neutral half of short admission.
+ *
+ * Synthetic handles only: no SDK session, provider or filesystem.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { startChildTurn } from "./child-turn.ts";
+import { launchDirectorTurn } from "./director-turn.ts";
+
+function fakeChild(script: {
+  settle?: "sync" | "async" | "never";
+  reject?: string;
+}) {
+  const listeners = new Set<(event: unknown) => void>();
+  const prompted: string[] = [];
+  let aborted = 0;
+  return {
+    prompted,
+    aborted: () => aborted,
+    child: {
+      subscribe(listener: (event: unknown) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      prompt(text: string) {
+        prompted.push(text);
+        if (script.reject) return Promise.reject(new Error(script.reject));
+        if (script.settle === "sync") {
+          for (const listener of [...listeners]) listener({ type: "agent_settled" });
+        }
+        if (script.settle === "async") {
+          queueMicrotask(() => {
+            for (const listener of [...listeners]) listener({ type: "agent_settled" });
+          });
+        }
+        // A real prompt resolves only when its turn ends; the "never" fake
+        // models a turn that is still running (the timeout owns it).
+        return script.settle === "never"
+          ? new Promise<void>(() => {})
+          : Promise.resolve();
+      },
+      async abort() {
+        aborted += 1;
+      },
+    },
+  };
+}
+
+test("a settle inside prompt() is not lost", async () => {
+  const fake = fakeChild({ settle: "sync" });
+  const handle = startChildTurn({
+    child: fake.child,
+    text: "go",
+    attempt: { attemptId: "a1", turnToken: "a1.1" },
+    timeoutMs: 5_000,
+  });
+  const outcome = await handle.outcome;
+  assert.equal(outcome.kind, "settled");
+  assert.equal(outcome.attemptId, "a1");
+  assert.equal(outcome.turnToken, "a1.1");
+});
+
+test("the launch returns before a delayed settle", async () => {
+  const fake = fakeChild({ settle: "async" });
+  const handle = startChildTurn({
+    child: fake.child,
+    text: "go",
+    attempt: { attemptId: "a2", turnToken: "a2.1" },
+    timeoutMs: 5_000,
+  });
+  assert.equal(fake.prompted.length, 1, "the prompt was launched immediately");
+  assert.equal(await handle.outcome.then((o) => o.kind), "settled");
+});
+
+test("a rejected prompt settles once as rejected", async () => {
+  const fake = fakeChild({ reject: "provider down" });
+  const handle = startChildTurn({
+    child: fake.child,
+    text: "go",
+    attempt: { attemptId: "a3", turnToken: "a3.1" },
+    timeoutMs: 5_000,
+  });
+  const outcome = await handle.outcome;
+  assert.equal(outcome.kind, "rejected");
+  if (outcome.kind !== "rejected") return;
+  assert.match(outcome.error, /provider down/);
+});
+
+test("a missing settle times out and aborts the child", async () => {
+  const fake = fakeChild({ settle: "never" });
+  const handle = startChildTurn({
+    child: fake.child,
+    text: "go",
+    attempt: { attemptId: "a4", turnToken: "a4.1" },
+    timeoutMs: 1_000,
+  });
+  const outcome = await handle.outcome;
+  assert.equal(outcome.kind, "timeout");
+  assert.equal(fake.aborted(), 1);
+});
+
+test("an explicit abort settles the turn as aborted, once", async () => {
+  const fake = fakeChild({ settle: "never" });
+  const handle = startChildTurn({
+    child: fake.child,
+    text: "go",
+    attempt: { attemptId: "a5", turnToken: "a5.1" },
+    timeoutMs: 30_000,
+  });
+  await handle.abort();
+  const outcome = await handle.outcome;
+  assert.equal(outcome.kind, "aborted");
+  assert.equal(fake.aborted(), 1);
+});
+
+test("the Director adapter records admission before the prompt", () => {
+  const fake = fakeChild({ settle: "async" });
+  const order: string[] = [];
+  const result = launchDirectorTurn({
+    child: fake.child,
+    text: "kickoff",
+    admission: {
+      ref: "1",
+      role: "planner",
+      attemptId: "a6",
+      turnToken: "a6.1",
+      warm: false,
+    },
+    timeoutMs: 5_000,
+    runtime: {
+      onAdmitted: () => {
+        order.push("admitted");
+      },
+      onOutcome: () => {
+        order.push("outcome");
+      },
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(order, ["admitted"]);
+  assert.equal(fake.prompted.length, 1);
+});
+
+test("the Director adapter refuses without recording an admission", () => {
+  const fake = fakeChild({ settle: "async" });
+  let admitted = 0;
+  const result = launchDirectorTurn({
+    child: fake.child,
+    text: "kickoff",
+    admission: {
+      ref: "1",
+      role: "planner",
+      attemptId: "",
+      turnToken: "",
+      warm: false,
+    },
+    timeoutMs: 5_000,
+    runtime: {
+      onAdmitted: () => {
+        admitted += 1;
+      },
+      onOutcome: () => {},
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(admitted, 0);
+  assert.equal(fake.prompted.length, 0);
+});

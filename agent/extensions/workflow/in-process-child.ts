@@ -62,6 +62,19 @@ export type ReviewSdkLoader = InProcessChildSdkLoader;
  * (or a test double) still satisfies the handle. Callers must treat `undefined`
  * as "this session cannot report/switch" rather than as a failure.
  */
+/** A bounded, read-only view of the child's live active branch. */
+export interface ChildBranchView {
+  /** The manager's current leaf, when the host reports one. */
+  readonly leafId?: string;
+  /** Active-branch entries, oldest first. Bounded by `CHILD_BRANCH_ENTRY_LIMIT`. */
+  readonly entries: readonly unknown[];
+  /** True when older entries were dropped from this view. */
+  readonly truncated: boolean;
+}
+
+/** Upper bound on branch entries a parent may read in one settlement check. */
+export const CHILD_BRANCH_ENTRY_LIMIT = 2_000;
+
 export interface InProcessChildSession {
   readonly sessionId: string;
   /** The persisted session file, when the caller supplied a file-backed manager. */
@@ -70,6 +83,12 @@ export interface InProcessChildSession {
   readonly modelLabel: string;
   /** Subscribe to the session's event stream. Returns an unsubscribe function. */
   subscribe(listener: (event: unknown) => void): () => void;
+  /**
+   * The live session's active branch. This is the ONLY authoritative settlement
+   * cursor: callers capture the leaf before prompting and read the entries that
+   * follow. Absent on a test double or a host that exposes no manager.
+   */
+  branch?(): ChildBranchView | undefined;
   /** Send a prompt. Queues as a steer when the session is already streaming. */
   prompt(text: string): Promise<void>;
   /** Send a prompt that is delivered only after the current run stops. */
@@ -731,6 +750,7 @@ export function wrapAgentSession(
   onDispose?: () => void,
   runtimeDispose?: (session: unknown) => void | Promise<void>,
   sessionFile?: string,
+  sessionManager?: unknown,
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
@@ -741,6 +761,33 @@ export function wrapAgentSession(
     // The model the session actually runs, not just what was requested.
     get modelLabel() {
       return childModelLabel(readRawChildModel(s), modelLabel);
+    },
+    branch() {
+      if (disposed) return undefined;
+      const manager = sessionManager as
+        | {
+            getBranch?: () => unknown;
+            getLeafId?: () => unknown;
+          }
+        | undefined;
+      if (!manager || typeof manager.getBranch !== "function") return undefined;
+      try {
+        const all = manager.getBranch();
+        if (!Array.isArray(all)) return undefined;
+        const truncated = all.length > CHILD_BRANCH_ENTRY_LIMIT;
+        const entries = truncated
+          ? all.slice(all.length - CHILD_BRANCH_ENTRY_LIMIT)
+          : all;
+        const leaf =
+          typeof manager.getLeafId === "function" ? manager.getLeafId() : null;
+        return {
+          ...(typeof leaf === "string" && leaf ? { leafId: leaf } : {}),
+          entries,
+          truncated,
+        };
+      } catch {
+        return undefined;
+      }
     },
     subscribe(listener) {
       const un = s.subscribe(listener);
@@ -1164,6 +1211,7 @@ export async function createInProcessChildSession(
         options.onDispose,
         options.runtimeDispose ?? options.runtimeDispose,
         createdSessionFile,
+        sessionManager,
       ),
     };
   } catch (e: unknown) {

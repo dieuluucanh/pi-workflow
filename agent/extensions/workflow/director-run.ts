@@ -9,11 +9,22 @@
 
 import {
   DIRECTOR_PROTOCOL_VERSION,
+  parseWorkflowQuestion,
+  parseWorkflowReport,
   type WorkflowQuestion,
   type WorkflowReport,
 } from "./director-protocol.ts";
 
-export const DIRECTOR_RUN_VERSION = 1 as const;
+/**
+ * v2 adds per-attempt durable identity and turn tokens, and restores the
+ * outcome fields the first version dropped. v1 records are decoded as HISTORY:
+ * closed rows keep their recorded disposition, open rows become interrupted
+ * and non-executable, and no old report/commit receipt is replayed.
+ */
+export const DIRECTOR_RUN_VERSION = 2 as const;
+export const LEGACY_DIRECTOR_RUN_VERSION = 1 as const;
+/** Upper bound on retained attempts per milestone. */
+export const DIRECTOR_MAX_ATTEMPTS_PER_ROW = 32;
 
 export type DirectorMilestoneStatus =
   | "pending"
@@ -42,6 +53,16 @@ export interface DirectorCommitOutcome {
   at: number;
 }
 
+/** One durable child attempt (fresh dispatch or a warm turn within it). */
+export interface DirectorAttempt {
+  attemptId: string;
+  role: "planner" | "orchestrator";
+  turnToken: string;
+  revision: number;
+  outcome?: "reported" | "failed" | "aborted" | "timeout" | "waiting";
+  at: number;
+}
+
 export interface DirectorMilestone {
   ref: string;
   text: string;
@@ -57,6 +78,16 @@ export interface DirectorMilestone {
   orchestratorAttempts: number;
   feedbackRounds: number;
   questions: number;
+  /** Bounded durable attempt history (newest last). */
+  attempts: DirectorAttempt[];
+  currentAttemptId?: string;
+  currentTurnToken?: string;
+  /** Last child-branch entry the parent consumed. */
+  settlementCursor?: string;
+  /** Last turn token whose settlement was consumed (replay fence). */
+  consumedTurnToken?: string;
+  /** Host-recorded waiting reason; never inferred from silence. */
+  waitingFor?: string;
   commitOutcome?: DirectorCommitOutcome;
   openQuestion?: WorkflowQuestion;
   lastReport?: WorkflowReport;
@@ -186,6 +217,7 @@ export function bindMilestones(
       orchestratorAttempts: 0,
       feedbackRounds: 0,
       questions: 0,
+      attempts: [],
       ...(milestone.notes === undefined ? {} : { notes: milestone.notes }),
     });
   }
@@ -195,6 +227,58 @@ export function bindMilestones(
       ...run,
       phase: "running",
       rows,
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+/**
+ * Retry ONE milestone by role.
+ *
+ * - A milestone with an approved/orchestrator phase retries the Orchestrator
+ *   on the SAME unchanged plan when the review verdict still authorizes it.
+ * - Anything else restarts the Planner.
+ * The attempt counters are never reset: retry consumes the same budget.
+ */
+export function retryDirectorRow(
+  run: DirectorRun,
+  ref: string,
+  input: { role: "planner" | "orchestrator"; preservePlan?: boolean },
+): DirectorRunValidation<DirectorRun> {
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
+  if (row.status === "accepted" || row.status === "skipped") {
+    return { ok: false, reason: `milestone ${ref} is already ${row.status}` };
+  }
+  const canPreserve =
+    input.role === "orchestrator" &&
+    input.preservePlan === true &&
+    typeof row.planPath === "string" &&
+    typeof row.planHash === "string" &&
+    (row.reviewVerdict === "approved" || row.reviewVerdict === "off");
+  // Clear the settled-only fields without carrying a stale question/wait into
+  // the retried attempt.
+  const rest: DirectorMilestone = { ...row };
+  delete rest.endedAt;
+  delete rest.openQuestion;
+  delete rest.waitingFor;
+  return {
+    ok: true,
+    value: {
+      ...update(run, ref, (current) => ({
+        ...rest,
+        status: canPreserve ? "approved" : "pending",
+        ...(canPreserve
+          ? {}
+          : {
+              planPath: undefined,
+              planHash: undefined,
+              planHashBody: undefined,
+              reviewVerdict: undefined,
+            }),
+      })),
+      currentRef: ref,
+      phase: "running",
       updatedAt: Date.now(),
     },
   };
@@ -218,7 +302,7 @@ export function beginPlanner(
   run: DirectorRun,
   ref: string,
   caps: Pick<DirectorRunCaps, "maxPlannerAttempts">,
-  input: { nodeId?: string } = {},
+  input: { nodeId?: string; attemptId?: string; turnToken?: string } = {},
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
@@ -231,6 +315,8 @@ export function beginPlanner(
       reason: `milestone ${ref} reached its Planner attempt cap (${caps.maxPlannerAttempts})`,
     };
   }
+  const attemptId =
+    input.attemptId ?? `${ref}-planner-${row.plannerAttempts + 1}`;
   return {
     ok: true,
     value: {
@@ -238,12 +324,62 @@ export function beginPlanner(
         ...current,
         status: "planner",
         plannerAttempts: current.plannerAttempts + 1,
+        attempts: appendAttempt(current.attempts, {
+          attemptId,
+          role: "planner",
+          turnToken: input.turnToken ?? `${attemptId}.1`,
+          revision: 0,
+          at: Date.now(),
+        }),
+        currentAttemptId: attemptId,
+        currentTurnToken: input.turnToken ?? `${attemptId}.1`,
         ...(input.nodeId === undefined ? {} : { plannerNodeId: input.nodeId }),
         startedAt: current.startedAt ?? Date.now(),
       })),
       currentRef: ref,
     },
   };
+}
+
+/** Append one attempt to a bounded history. */
+function appendAttempt(
+  attempts: readonly DirectorAttempt[],
+  attempt: DirectorAttempt,
+): DirectorAttempt[] {
+  const next = [...attempts, attempt];
+  return next.length > DIRECTOR_MAX_ATTEMPTS_PER_ROW
+    ? next.slice(next.length - DIRECTOR_MAX_ATTEMPTS_PER_ROW)
+    : next;
+}
+
+/**
+ * Record the outcome of the CURRENT attempt only. A stale attempt id or a
+ * disposed/terminal row is a no-op: late callbacks never rewrite the ledger.
+ */
+export function recordAttemptOutcome(
+  run: DirectorRun,
+  ref: string,
+  input: {
+    attemptId: string;
+    outcome: NonNullable<DirectorAttempt["outcome"]>;
+    at?: number;
+  },
+): DirectorRun {
+  return update(run, ref, (row) => {
+    const index = row.attempts.findIndex(
+      (attempt) => attempt.attemptId === input.attemptId,
+    );
+    if (index < 0) return row;
+    if (row.currentAttemptId !== undefined && row.currentAttemptId !== input.attemptId) {
+      return row;
+    }
+    const attempts = row.attempts.map((attempt, at) =>
+      at === index
+        ? { ...attempt, outcome: input.outcome, at: input.at ?? Date.now() }
+        : attempt,
+    );
+    return { ...row, attempts };
+  });
 }
 
 export function planDelivered(
@@ -293,6 +429,14 @@ export function approveMilestone(
       reason: `milestone ${ref} is ${row.status}, not plan_ready`,
     };
   }
+  // Authority is the Reviewer's recorded decision for THIS plan, not just a
+  // delivered plan. A missing, rejected or failed verdict is non-executable.
+  if (row.reviewVerdict !== "approved" && row.reviewVerdict !== "off") {
+    return {
+      ok: false,
+      reason: `milestone ${ref} has review verdict ${row.reviewVerdict ?? "missing"}, not an executable approval`,
+    };
+  }
   return {
     ok: true,
     value: update(run, ref, (current) => ({
@@ -305,7 +449,12 @@ export function approveMilestone(
 export function beginOrchestrator(
   run: DirectorRun,
   ref: string,
-  input: { nodeId?: string; runId?: string },
+  input: {
+    nodeId?: string;
+    runId?: string;
+    attemptId?: string;
+    turnToken?: string;
+  },
   caps: Pick<DirectorRunCaps, "maxOrchestratorAttempts">,
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
@@ -322,15 +471,33 @@ export function beginOrchestrator(
       reason: `milestone ${ref} reached its Orchestrator attempt cap (${caps.maxOrchestratorAttempts})`,
     };
   }
+  const attemptId =
+    input.attemptId ?? `${ref}-orchestrator-${row.orchestratorAttempts + 1}`;
+  const turnToken = input.turnToken ?? `${attemptId}.1`;
   return {
     ok: true,
-    value: update(run, ref, (current) => ({
-      ...current,
-      status: "orchestrator",
-      orchestratorAttempts: current.orchestratorAttempts + 1,
-      ...(input.nodeId === undefined ? {} : { orchestratorNodeId: input.nodeId }),
-      ...(input.runId === undefined ? {} : { orchestratorRunId: input.runId }),
-    })),
+    value: {
+      ...update(run, ref, (current) => ({
+        ...current,
+        status: "orchestrator",
+        orchestratorAttempts: current.orchestratorAttempts + 1,
+        attempts: appendAttempt(current.attempts, {
+          attemptId,
+          role: "orchestrator",
+          turnToken,
+          revision: 0,
+          at: Date.now(),
+        }),
+        currentAttemptId: attemptId,
+        currentTurnToken: turnToken,
+        ...(input.nodeId === undefined
+          ? {}
+          : { orchestratorNodeId: input.nodeId }),
+        ...(input.runId === undefined ? {} : { orchestratorRunId: input.runId }),
+      })),
+      currentRef: ref,
+      updatedAt: Date.now(),
+    },
   };
 }
 
@@ -592,60 +759,116 @@ const PHASES: readonly DirectorRunPhase[] = [
   "interrupted",
 ];
 
-export function restoreDirectorRun(
-  raw: unknown,
-): DirectorRunValidation<DirectorRun> {
-  if (!raw || typeof raw !== "object") {
-    return { ok: false, reason: "director run is not an object" };
+export type DirectorRunRestoreOutcome =
+  | { kind: "none" }
+  | { kind: "restored"; run: DirectorRun; legacy: boolean }
+  | { kind: "unreadable"; reason: string; version?: number };
+
+function isReviewVerdict(
+  value: unknown,
+): value is NonNullable<DirectorMilestone["reviewVerdict"]> {
+  return (
+    value === "approved" ||
+    value === "rejected" ||
+    value === "off" ||
+    value === "failed"
+  );
+}
+
+function restoreRow(
+  row: Record<string, unknown>,
+  legacy: boolean,
+): { ok: true; row: DirectorMilestone } | { ok: false; reason: string } {
+  const ref = text(row.ref, 20);
+  if (!ref || !/^[1-9][0-9]*$/.test(ref)) {
+    return { ok: false, reason: "invalid row ref" };
   }
-  const record = raw as Record<string, unknown>;
-  if (record.version !== DIRECTOR_RUN_VERSION) {
-    return {
-      ok: false,
-      reason: `unsupported director run version ${String(record.version)}`,
-    };
+  const rowText = text(row.text);
+  if (!rowText) return { ok: false, reason: `row ${ref} has no text` };
+  if (!STATUSES.includes(row.status as DirectorMilestoneStatus)) {
+    return { ok: false, reason: `row ${ref} has an invalid status` };
   }
-  const runId = id(record.runId);
-  if (!runId) return { ok: false, reason: "invalid runId" };
-  const roadmapPath = text(record.roadmapPath, 1_000);
-  if (!roadmapPath) return { ok: false, reason: "invalid roadmapPath" };
-  const roadmapHash = text(record.roadmapHash, 200);
-  if (!roadmapHash) return { ok: false, reason: "invalid roadmapHash" };
-  if (record.gate !== "roadmap" && record.gate !== "milestone") {
-    return { ok: false, reason: "invalid gate" };
+  const status = row.status as DirectorMilestoneStatus;
+  // v1 dropped every outcome field and has no attempt history. A v1 OPEN row is
+  // kept as interrupted and non-executable until fresh proof arrives; a closed
+  // row keeps its recorded disposition as history.
+  let open: DirectorMilestoneStatus = status;
+  if (legacy) {
+    const closed =
+      status === "accepted" || status === "skipped" || status === "failed";
+    open = closed ? status : "interrupted";
   }
-  if (!PHASES.includes(record.phase as DirectorRunPhase)) {
-    return { ok: false, reason: "invalid phase" };
-  }
-  if (!Array.isArray(record.rows)) {
-    return { ok: false, reason: "rows must be an array" };
-  }
-  if (record.rows.length > 50) {
-    return { ok: false, reason: "too many rows" };
-  }
-  const rows: DirectorMilestone[] = [];
-  const seen = new Set<string>();
-  for (const entry of record.rows) {
-    if (!entry || typeof entry !== "object") {
-      return { ok: false, reason: "invalid row" };
+  // Restore the outcome fields the first codec dropped, with the SAME
+  // validators the writers use. v1 never replays them as authority.
+  const restoredReport = legacy
+    ? undefined
+    : (() => {
+        const parsed = parseWorkflowReport(row.lastReport);
+        return parsed.ok ? parsed.value : undefined;
+      })();
+  const restoredQuestion = legacy
+    ? undefined
+    : (() => {
+        const parsed = parseWorkflowQuestion(row.openQuestion);
+        return parsed.ok ? parsed.value : undefined;
+      })();
+  const restoredCommitOutcome = legacy
+    ? undefined
+    : (() => {
+        if (!row.commitOutcome || typeof row.commitOutcome !== "object") {
+          return undefined;
+        }
+        const candidate = row.commitOutcome as Record<string, unknown>;
+        const state: DirectorCommitOutcome["state"] | undefined =
+          candidate.state === "committed" ||
+          candidate.state === "uncommitted" ||
+          candidate.state === "skipped"
+            ? candidate.state
+            : undefined;
+        const at = finite(candidate.at);
+        if (!state || at === undefined) return undefined;
+        return {
+          state,
+          at,
+          ...(typeof candidate.reason === "string"
+            ? { reason: candidate.reason }
+            : {}),
+        };
+      })();
+  const attempts: DirectorAttempt[] = [];
+  if (!legacy && Array.isArray(row.attempts)) {
+    for (const entry of row.attempts.slice(-DIRECTOR_MAX_ATTEMPTS_PER_ROW)) {
+      if (!entry || typeof entry !== "object") continue;
+      const candidate = entry as Record<string, unknown>;
+      const attemptId = id(candidate.attemptId);
+      const role =
+        candidate.role === "planner" || candidate.role === "orchestrator"
+          ? candidate.role
+          : undefined;
+      const turnToken = text(candidate.turnToken, 200);
+      if (!attemptId || !role || !turnToken) continue;
+      attempts.push({
+        attemptId,
+        role,
+        turnToken,
+        revision: clampCount(candidate.revision),
+        ...(candidate.outcome === "reported" ||
+        candidate.outcome === "failed" ||
+        candidate.outcome === "aborted" ||
+        candidate.outcome === "timeout" ||
+        candidate.outcome === "waiting"
+          ? { outcome: candidate.outcome }
+          : {}),
+        at: finite(candidate.at) ?? 0,
+      });
     }
-    const row = entry as Record<string, unknown>;
-    const ref = text(row.ref, 20);
-    if (!ref || !/^[1-9][0-9]*$/.test(ref) || seen.has(ref)) {
-      return { ok: false, reason: "invalid or duplicate row ref" };
-    }
-    seen.add(ref);
-    const rowText = text(row.text);
-    if (!rowText) return { ok: false, reason: `row ${ref} has no text` };
-    if (!STATUSES.includes(row.status as DirectorMilestoneStatus)) {
-      return { ok: false, reason: `row ${ref} has an invalid status` };
-    }
-    const createdAt = finite(row.createdAt);
-    void createdAt;
-    rows.push({
+  }
+  return {
+    ok: true,
+    row: {
       ref,
       text: rowText,
-      status: row.status as DirectorMilestoneStatus,
+      status: open,
       ...(typeof row.planPath === "string" ? { planPath: row.planPath } : {}),
       ...(typeof row.planHash === "string" ? { planHash: row.planHash } : {}),
       ...(typeof row.planHashBody === "string"
@@ -660,16 +883,38 @@ export function restoreDirectorRun(
       ...(typeof row.orchestratorRunId === "string"
         ? { orchestratorRunId: row.orchestratorRunId }
         : {}),
-      ...(row.reviewVerdict === "approved" ||
-      row.reviewVerdict === "rejected" ||
-      row.reviewVerdict === "off" ||
-      row.reviewVerdict === "failed"
+      ...(!legacy && isReviewVerdict(row.reviewVerdict)
         ? { reviewVerdict: row.reviewVerdict }
         : {}),
       plannerAttempts: clampCount(row.plannerAttempts),
       orchestratorAttempts: clampCount(row.orchestratorAttempts),
       feedbackRounds: clampCount(row.feedbackRounds),
       questions: clampCount(row.questions),
+      attempts,
+      ...(!legacy && typeof row.currentAttemptId === "string"
+        ? { currentAttemptId: row.currentAttemptId }
+        : {}),
+      ...(!legacy && typeof row.currentTurnToken === "string"
+        ? { currentTurnToken: row.currentTurnToken }
+        : {}),
+      ...(!legacy && typeof row.settlementCursor === "string"
+        ? { settlementCursor: row.settlementCursor }
+        : {}),
+      ...(!legacy && typeof row.consumedTurnToken === "string"
+        ? { consumedTurnToken: row.consumedTurnToken }
+        : {}),
+      ...(!legacy && typeof row.waitingFor === "string"
+        ? { waitingFor: row.waitingFor }
+        : {}),
+      ...(!legacy && restoredReport !== undefined
+        ? { lastReport: restoredReport }
+        : {}),
+      ...(!legacy && restoredQuestion !== undefined
+        ? { openQuestion: restoredQuestion }
+        : {}),
+      ...(!legacy && restoredCommitOutcome !== undefined
+        ? { commitOutcome: restoredCommitOutcome }
+        : {}),
       ...(typeof row.notes === "string" ? { notes: row.notes } : {}),
       ...(finite(row.startedAt) === undefined
         ? {}
@@ -677,29 +922,117 @@ export function restoreDirectorRun(
       ...(finite(row.endedAt) === undefined
         ? {}
         : { endedAt: finite(row.endedAt) }),
-    });
+    },
+  };
+}
+
+/**
+ * Decode a persisted Director run. Unknown versions fail closed as
+ * `unreadable` with the version, so the caller can surface a diagnostic and
+ * refuse to start a fresh run over it.
+ */
+export function restoreDirectorRunOutcome(
+  raw: unknown,
+): DirectorRunRestoreOutcome {
+  if (raw === undefined || raw === null) return { kind: "none" };
+  if (typeof raw !== "object") {
+    return { kind: "unreadable", reason: "director run is not an object" };
+  }
+  const record = raw as Record<string, unknown>;
+  const version = finite(record.version);
+  const legacy = version === LEGACY_DIRECTOR_RUN_VERSION;
+  if (!legacy && version !== DIRECTOR_RUN_VERSION) {
+    return {
+      kind: "unreadable",
+      reason: `unsupported director run version ${String(record.version)}`,
+      ...(version === undefined ? {} : { version }),
+    };
+  }
+  const runId = id(record.runId);
+  if (!runId) return { kind: "unreadable", reason: "invalid runId" };
+  const roadmapPath = text(record.roadmapPath, 1_000);
+  if (!roadmapPath) {
+    return { kind: "unreadable", reason: "invalid roadmapPath" };
+  }
+  const roadmapHash = text(record.roadmapHash, 200);
+  if (!roadmapHash) {
+    return { kind: "unreadable", reason: "invalid roadmapHash" };
+  }
+  if (record.gate !== "roadmap" && record.gate !== "milestone") {
+    return { kind: "unreadable", reason: "invalid gate" };
+  }
+  if (!PHASES.includes(record.phase as DirectorRunPhase)) {
+    return { kind: "unreadable", reason: "invalid phase" };
+  }
+  if (!Array.isArray(record.rows)) {
+    return { kind: "unreadable", reason: "rows must be an array" };
+  }
+  if (record.rows.length > 50) {
+    return { kind: "unreadable", reason: "too many rows" };
+  }
+  const rows: DirectorMilestone[] = [];
+  const seen = new Set<string>();
+  for (const entry of record.rows) {
+    if (!entry || typeof entry !== "object") {
+      return { kind: "unreadable", reason: "invalid row" };
+    }
+    const restored = restoreRow(entry as Record<string, unknown>, legacy);
+    if (!restored.ok) return { kind: "unreadable", reason: restored.reason };
+    if (seen.has(restored.row.ref)) {
+      return { kind: "unreadable", reason: "invalid or duplicate row ref" };
+    }
+    seen.add(restored.row.ref);
+    rows.push(restored.row);
   }
   const createdAt = finite(record.createdAt);
   const updatedAt = finite(record.updatedAt);
   if (createdAt === undefined || updatedAt === undefined) {
-    return { ok: false, reason: "invalid timestamps" };
+    return { kind: "unreadable", reason: "invalid timestamps" };
   }
+  const currentRef =
+    typeof record.currentRef === "string" &&
+    rows.some((row) => row.ref === record.currentRef)
+      ? record.currentRef
+      : undefined;
+  const phase =
+    legacy && record.phase === "ready" ? "ready" : (record.phase as DirectorRunPhase);
   return {
-    ok: true,
-    value: {
+    kind: "restored",
+    legacy,
+    run: {
       version: DIRECTOR_RUN_VERSION,
       runId,
       roadmapPath,
       roadmapHash,
       gate: record.gate,
-      phase: record.phase as DirectorRunPhase,
+      phase,
       rows,
-      ...(typeof record.currentRef === "string"
-        ? { currentRef: record.currentRef }
-        : {}),
+      ...(currentRef === undefined ? {} : { currentRef }),
       createdAt,
       updatedAt,
     },
+  };
+}
+
+/** Compatibility wrapper: the outcome, narrowed to the validation shape. */
+export function restoreDirectorRun(
+  raw: unknown,
+): DirectorRunValidation<DirectorRun> & { version?: number; legacy?: boolean } {
+  const outcome = restoreDirectorRunOutcome(raw);
+  if (outcome.kind === "none") {
+    return { ok: false, reason: "director run is missing" };
+  }
+  if (outcome.kind === "unreadable") {
+    return {
+      ok: false,
+      reason: outcome.reason,
+      ...(outcome.version === undefined ? {} : { version: outcome.version }),
+    };
+  }
+  return {
+    ok: true,
+    value: outcome.run,
+    ...(outcome.legacy ? { legacy: true } : {}),
   };
 }
 

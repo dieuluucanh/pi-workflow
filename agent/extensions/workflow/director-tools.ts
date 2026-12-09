@@ -69,7 +69,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_dispatch",
     description:
-      "Dispatch the Planner child for the current milestone. Returns the settled state (question_pending, plan_ready, failed or timeout). One Planner at a time.",
+      "Admit one Planner turn for the current milestone and return after ADMISSION. A recorded decision wakes you with the next action (answer, approve, retry); do not poll director_status. One Planner at a time.",
     parameters: {
       type: "object",
       properties: {},
@@ -79,7 +79,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_answer",
     description:
-      "Answer the Planner's open question and resume the same child. The answers go to the Planner; they are not a human escalation. Returns the next settled state.",
+      "Answer the Planner's open question exactly once and admit the warm reply turn. The answers go to the Planner; they are not a human escalation. Returns after admission; the next decision wakes you.",
     parameters: {
       type: "object",
       properties: {
@@ -98,7 +98,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_feedback",
     description:
-      "Send bounded feedback to the retained Planner and wait for a revised plan_ready. Does not execute anything.",
+      "Send bounded feedback to the retained Planner and admit the warm revision turn. Does not execute anything; returns after admission and wakes you when the revised plan (or another question) is ready.",
     parameters: {
       type: "object",
       properties: {
@@ -111,7 +111,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_approve",
     description:
-      "Approve the delivered plan (whole-file hash must match) and dispatch the Orchestrator child for this milestone. With gate=milestone the tool renders the human approve/feedback sheet first.",
+      "Approve the delivered plan (the Reviewer's approved verdict and whole-file hash must match) and admit the Orchestrator child. With gate=milestone the human approve/deny sheet runs first. Returns after admission; a run_end decision wakes you.",
     parameters: {
       type: "object",
       properties: {},
@@ -121,7 +121,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_accept",
     description:
-      "Close the current milestone after a run_end report whose rows are all terminal. Applies the child's bounded commit requests through the Director bridge, then advances.",
+      "Close the current milestone after the recorded run_end settlement where every nested row is accepted. Applies the child's bounded commit requests through the root Git policy, then advances. A disposed/open row is refused.",
     parameters: {
       type: "object",
       properties: {

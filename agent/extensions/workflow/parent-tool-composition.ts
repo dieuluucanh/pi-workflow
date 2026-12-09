@@ -78,6 +78,87 @@ export interface ParentToolNames {
 /** The three child roles a parent can compose a tool policy for. */
 export type ChildCompositionRole = "planner" | "orchestrator" | "builder";
 
+/**
+ * THE role tool contract.
+ *
+ * One declaration decides which coordinator/child tools each role owns — they
+ * are registered by the child's own Workflow instance and must never be
+ * imported from the parent — and which names the role must never receive.
+ * `parentToolPolicyForRole`, `buildParentToolComposition` and
+ * `validateChildToolSurface` all consume this; there is no second filter list.
+ */
+export interface RoleToolContract {
+  /** Registered by the child's Workflow instance; excluded from parent import. */
+  owned: readonly string[];
+  /** Names that must never be active/callable for this role. */
+  denied: readonly string[];
+  /** Owned names that must be active after SDK bind. */
+  required: readonly string[];
+}
+
+const BUILDER_OWNED = ["questionnaire", "workflow_todo", "explore"] as const;
+const COORDINATOR_OWNED = [...ORCHESTRATOR_TOOL_NAMES, "workflow_todo"] as const;
+const PLANNER_OWNED = [
+  ...BUILDER_OWNED,
+  "plan_revision_done",
+] as const;
+
+export function roleToolContract(role: ChildCompositionRole): RoleToolContract {
+  if (role === "planner") {
+    return {
+      owned: PLANNER_OWNED,
+      denied: [...ORCHESTRATOR_TOOL_NAMES],
+      required: ["workflow_todo", "questionnaire", "plan_revision_done"],
+    };
+  }
+  if (role === "orchestrator") {
+    return {
+      owned: COORDINATOR_OWNED,
+      denied: ["plan_revision_done"],
+      required: [...ORCHESTRATOR_TOOL_NAMES, "workflow_todo"],
+    };
+  }
+  return {
+    owned: BUILDER_OWNED,
+    denied: [...ORCHESTRATOR_TOOL_NAMES, "plan_revision_done"],
+    required: ["workflow_todo"],
+  };
+}
+
+/** True when a name must never appear in this role's surface. */
+export function toolDeniedForRole(
+  role: ChildCompositionRole,
+  name: string,
+): boolean {
+  if (isDirectorTool(name)) return true;
+  if (name.startsWith("orchestrator_")) return role !== "orchestrator";
+  if (name === "plan_revision_done") return role !== "planner";
+  return false;
+}
+
+/** True when the child's own Workflow instance registers this name. */
+export function toolOwnedByRole(
+  role: ChildCompositionRole,
+  name: string,
+): boolean {
+  return roleToolContract(role).owned.includes(name);
+}
+
+/**
+ * True when a parent tool must NOT be imported for this role: the child owns
+ * it, the role denies it, or it is a parent-only control surface.
+ */
+export function toolImportedFromParent(
+  role: ChildCompositionRole,
+  name: string,
+): boolean {
+  return (
+    toolOwnedByRole(role, name) ||
+    toolDeniedForRole(role, name) ||
+    PARENT_ONLY_TOOL_NAMES.has(name)
+  );
+}
+
 export interface ParentToolPolicy {
   role: ChildCompositionRole;
   /** The child's active direct set, derived from the parent surface. */
@@ -167,10 +248,7 @@ export function parentToolPolicyForRole(
     }
   }
 
-  const required =
-    role === "planner"
-      ? ["workflow_todo", "questionnaire", "plan_revision_done"]
-      : ["workflow_todo"];
+  const required = [...roleToolContract(role).required];
   return { role, activeDirect, callable, required, excluded };
 }
 
@@ -197,6 +275,8 @@ export interface SharedToolExpectation {
 export interface ParentToolCompositionPlan {
   source: "parent_tools";
   version: typeof PARENT_TOOL_COMPOSITION_VERSION;
+  /** The child role this surface was composed for. */
+  role: ChildCompositionRole;
   generation: string;
   /** Real extension files the child must load. */
   extensionPaths: string[];
@@ -345,20 +425,12 @@ export function parentToolNames(surface: ParentToolSurface): ParentToolNames {
   };
 }
 
+/** Tools that are never imported from the parent, even when the role owns them. */
 function isParentOnly(name: string): boolean {
   return (
     name.startsWith("orchestrator_") ||
     name.startsWith("director_") ||
     PARENT_ONLY_TOOL_NAMES.has(name)
-  );
-}
-
-/** Tools that are never part of a Build child, even when child-owned names are kept. */
-function isRecursiveParent(name: string): boolean {
-  return (
-    name.startsWith("orchestrator_") ||
-    name.startsWith("director_") ||
-    name === "plan_revision_done"
   );
 }
 
@@ -381,6 +453,8 @@ export function buildParentToolComposition(
     excludeNames?: readonly string[];
     allowCallable?: readonly string[];
     requiredTools?: readonly string[];
+    /** The role this composition targets; defaults to `builder`. */
+    role?: ChildCompositionRole;
     modelRef?: { provider: string; id: string; thinking?: string };
     contractKey?: string;
   },
@@ -404,6 +478,7 @@ export function buildParentToolComposition(
   const allow = new Set(options.allowNames);
   const allowCallable = new Set(options.allowCallable ?? options.allowNames);
   const exclude = new Set(options.excludeNames ?? []);
+  const role = options.role ?? "builder";
   const infoByName = new Map(surface.info.map((entry) => [entry.name, entry]));
   const self = normalizePath(options.selfPath);
   const extensionPaths: string[] = [options.selfPath];
@@ -481,16 +556,34 @@ export function buildParentToolComposition(
   }
 
   const activeDirect = [...new Set(options.allowNames)].filter(
-    (name) => !isRecursiveParent(name) && !exclude.has(name),
+    (name) =>
+      !toolDeniedForRole(role, name) && !exclude.has(name),
   );
   const callable = [...new Set([...activeDirect, ...(options.allowCallable ?? [])])].filter(
-    (name) => !isRecursiveParent(name) && !exclude.has(name),
+    (name) => !toolDeniedForRole(role, name) && !exclude.has(name),
   );
   const requiredTools = [...new Set(options.requiredTools ?? [])].filter(
-    (name) => !isRecursiveParent(name) && !exclude.has(name),
+    (name) => !toolDeniedForRole(role, name) && !exclude.has(name),
   );
+  // A required name must never disappear during filtering: the role contract
+  // is authoritative, so a contract/allowlist disagreement refuses instead of
+  // silently running a child that cannot finish its job.
+  const contract = roleToolContract(role);
+  const missingRequired = contract.required.filter(
+    (name) => !requiredTools.includes(name),
+  );
+  if (missingRequired.length > 0) {
+    return {
+      ok: false,
+      code: "build_tools_incomplete",
+      reason: `The ${role} role requires the tool(s) ${missingRequired.join(
+        ", ",
+      )}, but the composed surface would not expose them. Nothing was dispatched.`,
+    };
+  }
   const generation = computeParentToolGeneration({
     surface,
+    role,
     root: options.root,
     selfPath: options.selfPath,
     extensionPaths,
@@ -508,6 +601,7 @@ export function buildParentToolComposition(
     plan: {
       source: "parent_tools",
       version: PARENT_TOOL_COMPOSITION_VERSION,
+      role,
       generation,
       extensionPaths: [...new Set(extensionPaths)],
       customTools,
@@ -549,6 +643,7 @@ export function toChildToolDefinition(
 
 function computeParentToolGeneration(input: {
   surface: ParentToolSurface;
+  role: ChildCompositionRole;
   root: string;
   selfPath: string;
   extensionPaths: readonly string[];
@@ -562,6 +657,7 @@ function computeParentToolGeneration(input: {
 }): string {
   const payload = {
     version: PARENT_TOOL_COMPOSITION_VERSION,
+    role: input.role,
     root: normalizePath(input.root).toLowerCase(),
     selfPath: normalizePath(input.selfPath),
     extensionPaths: [...input.extensionPaths].map(normalizePath).sort(),
@@ -614,7 +710,13 @@ export function validateChildToolSurface(input: {
   }
   const activeSet = new Set(active);
   const callableSet = new Set(callable);
-  const missingRequired = input.plan.requiredTools.filter((name) => !activeSet.has(name));
+  const requiredNames = [
+    ...new Set([
+      ...input.plan.requiredTools,
+      ...roleToolContract(input.plan.role).required,
+    ]),
+  ];
+  const missingRequired = requiredNames.filter((name) => !activeSet.has(name));
   if (missingRequired.length > 0) {
     return {
       ok: false,

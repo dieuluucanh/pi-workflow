@@ -790,8 +790,16 @@ export function buildTodoContextBlock(
     .join("\n");
 }
 
-/** One-line footer appended to successful mutating tool results. */
-export function buildTodoFooter(items: TodoItem[]): string {
+/**
+ * One-line footer appended to successful mutating tool results.
+ *
+ * `directorBound` suppresses the "call workflow_todo done" nudge: a Director
+ * milestone row is bound to the run record and a manual completion is refused.
+ */
+export function buildTodoFooter(
+  items: TodoItem[],
+  options: { directorBound?: boolean } = {},
+): string {
   const list = items ?? [];
   if (list.length === 0) return "";
   const done = list.filter((t) => isDone(t)).length;
@@ -802,6 +810,9 @@ export function buildTodoFooter(items: TodoItem[]): string {
   if (remaining.length === 0) return "";
   const current =
     list.find((t) => itemStatus(t) === "in_progress") ?? remaining[0];
+  if (options.directorBound === true) {
+    return `[DIRECTOR ${done}/${total}] Milestone ${todoRef(current)} is bound to the Director run record; a manual workflow_todo completion is refused. Act on the recorded child decision (or /director skip to close it UNDONE).`;
+  }
   return `[TODO ${done}/${total} — sync status now: if the step you just worked on (${todoRef(current)}. ${current.text.slice(0, 50)}) is finished, call workflow_todo {action:"done", step:${todoRef(current)}} or [DONE:${todoRef(current)}].]`;
 }
 

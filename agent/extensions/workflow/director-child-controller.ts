@@ -376,6 +376,10 @@ export interface DirectorChildSnapshot {
   questionId?: string;
   planHash?: string;
   report?: WorkflowReport;
+  /** Durable attempt identity; a fresh dispatch mints a new one. */
+  attemptId?: string;
+  /** Per-turn token; an answer/feedback/retry mints a new one. */
+  turnToken?: string;
   attempts: number;
   questionsAsked: number;
   feedbackRounds: number;
@@ -402,7 +406,11 @@ export type DirectorTransition =
 
 export interface DirectorChildController {
   state(): DirectorChildSnapshot;
-  begin(kind: DirectorChildKind, milestoneRef: string): DirectorTransition;
+  begin(
+    kind: DirectorChildKind,
+    milestoneRef: string,
+    input?: { attemptId?: string; turnToken?: string },
+  ): DirectorTransition;
   markStarted(): DirectorTransition;
   markPaused(): DirectorTransition;
   markResumed(): DirectorTransition;
@@ -428,6 +436,20 @@ const ACTIVE_PHASES: ReadonlySet<DirectorChildPhase> = new Set([
   "plan_ready",
   "run_end",
 ]);
+
+/**
+ * Mint a fresh turn token for a warm reply. A stale callback carries the old
+ * token and is ignored by the settlement fence.
+ */
+export function nextTurnToken(
+  attemptId: string | undefined,
+  previous: string | undefined,
+): string {
+  const match = previous?.match(/^(.*)\.(\d+)$/);
+  const next = match ? Number(match[2]) + 1 : 1;
+  const base = match && match[1] ? match[1] : (attemptId ?? "attempt");
+  return `${base}.${next}`;
+}
 
 export function createDirectorChildController(
   options: DirectorChildControllerOptions = {},
@@ -470,7 +492,7 @@ export function createDirectorChildController(
   return {
     state: () => state,
 
-    begin(kind, milestoneRef) {
+    begin(kind, milestoneRef, input) {
       if (
         state.phase !== "idle" &&
         state.phase !== "disposed" &&
@@ -493,6 +515,12 @@ export function createDirectorChildController(
         planHash: undefined,
         report: undefined,
         failure: undefined,
+        ...(input?.attemptId === undefined
+          ? {}
+          : { attemptId: input.attemptId }),
+        ...(input?.turnToken === undefined
+          ? {}
+          : { turnToken: input.turnToken }),
       });
     },
 
@@ -582,6 +610,7 @@ export function createDirectorChildController(
         phase: "running",
         questionId: undefined,
         startedAt: now(),
+        turnToken: nextTurnToken(state.attemptId, state.turnToken),
       });
     },
 
@@ -598,6 +627,7 @@ export function createDirectorChildController(
         retainedUntil: undefined,
         startedAt: now(),
         feedbackRounds: state.feedbackRounds + 1,
+        turnToken: nextTurnToken(state.attemptId, state.turnToken),
       });
     },
 
@@ -621,6 +651,15 @@ export function createDirectorChildController(
         report: undefined,
         failure: undefined,
         attempts: state.attempts + 1,
+        ...(state.attemptId === undefined
+          ? {}
+          : { attemptId: `${state.attemptId}-r${state.attempts + 1}` }),
+        turnToken: nextTurnToken(
+          state.attemptId === undefined
+            ? undefined
+            : `${state.attemptId}-r${state.attempts + 1}`,
+          undefined,
+        ),
       });
     },
 

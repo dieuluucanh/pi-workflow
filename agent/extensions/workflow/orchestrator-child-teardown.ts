@@ -40,7 +40,11 @@ export interface ChildTeardownRegistry {
    * Publish `teardown` for `sessionId`. Returns an idempotent unregister that
    * removes the entry only while it is still this exact teardown.
    */
-  register(sessionId: string, teardown: () => void): () => void;
+  register(
+    sessionId: string,
+    teardown: () => void,
+    opts?: { isLive?: () => boolean },
+  ): () => void;
   /** Remove and return this session's teardown; never another session's. */
   take(sessionId: string): (() => void) | undefined;
   /** Whether a live (non-expired) entry exists for the session. */
@@ -57,13 +61,30 @@ export function createChildTeardownRegistry(
   const now = deps.now ?? Date.now;
   const ttlMs = deps.ttlMs ?? CHILD_TEARDOWN_TTL_MS;
   const maxEntries = Math.max(1, deps.maxEntries ?? CHILD_TEARDOWN_MAX_ENTRIES);
-  const entries = new Map<string, { teardown: () => void; at: number }>();
+  const entries = new Map<
+    string,
+    { teardown: () => void; at: number; isLive?: () => boolean }
+  >();
 
-  /** Drop expired entries, then the oldest ones above the bound. */
+  /** True when the child this entry belongs to is still alive. */
+  function stillLive(entry: { isLive?: () => boolean } | undefined): boolean {
+    if (!entry?.isLive) return false;
+    try {
+      return entry.isLive();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Drop expired entries, then the oldest ones above the bound. A live child
+   * is never dropped by the idle TTL: a Director run can legitimately outlast
+   * it, and losing the entry would leak the child's resources.
+   */
   function prune(): void {
     const cutoff = now() - ttlMs;
     for (const [sessionId, entry] of entries) {
-      if (entry.at <= cutoff) entries.delete(sessionId);
+      if (entry.at <= cutoff && !stillLive(entry)) entries.delete(sessionId);
     }
     while (entries.size > maxEntries) {
       const oldest = entries.keys().next().value as string | undefined;
@@ -73,12 +94,16 @@ export function createChildTeardownRegistry(
   }
 
   return {
-    register(sessionId, teardown) {
+    register(sessionId, teardown, opts) {
       if (!sessionId || typeof teardown !== "function") return () => {};
       prune();
       // Replace this session's entry only: another child's cleanup is not ours.
       entries.delete(sessionId);
-      entries.set(sessionId, { teardown, at: now() });
+      entries.set(sessionId, {
+        teardown,
+        at: now(),
+        ...(opts?.isLive === undefined ? {} : { isLive: opts.isLive }),
+      });
       prune();
       return () => {
         const current = entries.get(sessionId);
@@ -89,7 +114,7 @@ export function createChildTeardownRegistry(
       const current = entries.get(sessionId);
       if (!current) return undefined;
       entries.delete(sessionId);
-      if (now() - current.at > ttlMs) return undefined;
+      if (now() - current.at > ttlMs && !stillLive(current)) return undefined;
       return current.teardown;
     },
     has(sessionId) {

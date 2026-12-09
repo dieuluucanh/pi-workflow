@@ -11,10 +11,10 @@ import {
   type InProcessChildSession,
 } from "./in-process-child.ts";
 import {
-  PARENT_ONLY_TOOL_NAMES,
   buildParentToolComposition,
   parentToolNames,
   parentToolPolicyForRole,
+  toolImportedFromParent,
   validateChildToolSurface,
   type ChildCompositionRole,
   type ParentToolCompositionPlan,
@@ -141,12 +141,12 @@ export function resolveOrchestratorChildToolPolicy(input?: {
     // The parent surface supplies the real Build tool set. The row contract
     // only removes what it forbids; the child's own Workflow tools are added
     // explicitly and parent-only tools never cross the boundary.
+    // One shared import rule: the child owns its Workflow tools, coordinator
+    // surfaces never cross the boundary (including Director controls), and a
+    // parent-only control name is never imported.
     const parentOwned = (name: string): boolean =>
-      name.startsWith("orchestrator_") ||
-      name === "plan_revision_done" ||
-      PARENT_ONLY_TOOL_NAMES.has(name);
-    const recursiveParent = (name: string): boolean =>
-      name.startsWith("orchestrator_") || name === "plan_revision_done";
+      toolImportedFromParent("builder", name);
+    const recursiveParent = parentOwned;
     const exclude = new Set<string>();
     for (const name of forbidden) {
       if (name !== ORCHESTRATOR_CHILD_MANDATORY_TOOL) exclude.add(name);
@@ -400,6 +400,7 @@ export function resolveParentToolComposition(input: {
     };
   }
   return buildParentToolComposition(input.surface, {
+    role: "builder",
     root: input.root,
     selfPath: input.selfPath,
     allowNames: policy.selection.tools ?? [],
@@ -637,6 +638,7 @@ export async function createWorkflowChild(
   }
   const policy = parentToolPolicyForRole(input.role, surface);
   const composition = buildParentToolComposition(surface, {
+    role: input.role,
     root: input.cwd,
     selfPath: input.selfExtensionPath,
     allowNames: policy.activeDirect,

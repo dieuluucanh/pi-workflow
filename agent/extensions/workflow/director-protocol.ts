@@ -11,7 +11,13 @@
 
 import fs from "node:fs";
 
-export const DIRECTOR_PROTOCOL_VERSION = 1 as const;
+/**
+ * v2 adds attempt/turn binding so a settlement is authoritative only for the
+ * attempt that produced it. v1 records remain readable as HISTORY ONLY: they
+ * never grant progress, authority or a dispatch decision.
+ */
+export const DIRECTOR_PROTOCOL_VERSION = 2 as const;
+export const LEGACY_DIRECTOR_PROTOCOL_VERSION = 1 as const;
 export const WORKFLOW_QUESTION_ENTRY = "workflow-child-question";
 export const WORKFLOW_REPORT_ENTRY = "workflow-child-report";
 
@@ -54,6 +60,9 @@ export interface WorkflowQuestion {
   createdAt: number;
   answeredAt?: number;
   answeredBy?: "director";
+  /** v2: the attempt/turn this question belongs to. */
+  attemptId?: string;
+  turnToken?: string;
 }
 
 export interface DirectorCommitRequest {
@@ -85,6 +94,10 @@ export interface WorkflowReport {
   rows?: Array<{ ref: string; status: string }>;
   commitRequests?: DirectorCommitRequest[];
   createdAt: number;
+  /** v2: the attempt/turn/revision this report was produced for. */
+  attemptId?: string;
+  turnToken?: string;
+  revision?: number;
 }
 
 export type DirectorProtocolValidation<T> =
@@ -169,7 +182,13 @@ export function parseWorkflowQuestion(
 ): DirectorProtocolValidation<WorkflowQuestion> {
   if (!isRecord(raw)) return { ok: false, reason: "question must be an object" };
   if (raw.version !== DIRECTOR_PROTOCOL_VERSION) {
-    return { ok: false, reason: `unsupported question version ${String(raw.version)}` };
+    return {
+      ok: false,
+      reason:
+        raw.version === LEGACY_DIRECTOR_PROTOCOL_VERSION
+          ? "question version 1 is history only; it is not authoritative"
+          : `unsupported question version ${String(raw.version)}`,
+    };
   }
   const questionId = id(raw.id);
   if (!questionId) return { ok: false, reason: "invalid question id" };
@@ -217,6 +236,16 @@ export function parseWorkflowQuestion(
   if (raw.answeredBy !== undefined && raw.answeredBy !== "director") {
     return { ok: false, reason: "invalid answeredBy" };
   }
+  const attemptId =
+    raw.attemptId === undefined ? undefined : id(raw.attemptId);
+  if (raw.attemptId !== undefined && !attemptId) {
+    return { ok: false, reason: "invalid attemptId" };
+  }
+  const turnToken =
+    raw.turnToken === undefined ? undefined : text(raw.turnToken, 200);
+  if (raw.turnToken !== undefined && !turnToken) {
+    return { ok: false, reason: "invalid turnToken" };
+  }
   return {
     ok: true,
     value: {
@@ -231,6 +260,8 @@ export function parseWorkflowQuestion(
       createdAt,
       ...(answeredAt === undefined ? {} : { answeredAt }),
       ...(raw.answeredBy === "director" ? { answeredBy: "director" as const } : {}),
+      ...(attemptId === undefined ? {} : { attemptId }),
+      ...(turnToken === undefined ? {} : { turnToken }),
     },
   };
 }
@@ -291,7 +322,13 @@ export function parseWorkflowReport(
 ): DirectorProtocolValidation<WorkflowReport> {
   if (!isRecord(raw)) return { ok: false, reason: "report must be an object" };
   if (raw.version !== DIRECTOR_PROTOCOL_VERSION) {
-    return { ok: false, reason: `unsupported report version ${String(raw.version)}` };
+    return {
+      ok: false,
+      reason:
+        raw.version === LEGACY_DIRECTOR_PROTOCOL_VERSION
+          ? "report version 1 is history only; it is not authoritative"
+          : `unsupported report version ${String(raw.version)}`,
+    };
   }
   const reportId = id(raw.id);
   if (!reportId) return { ok: false, reason: "invalid report id" };
@@ -369,6 +406,21 @@ export function parseWorkflowReport(
   }
   const createdAt = finite(raw.createdAt);
   if (createdAt === undefined) return { ok: false, reason: "invalid createdAt" };
+  const attemptId =
+    raw.attemptId === undefined ? undefined : id(raw.attemptId);
+  if (raw.attemptId !== undefined && !attemptId) {
+    return { ok: false, reason: "invalid attemptId" };
+  }
+  const turnToken =
+    raw.turnToken === undefined ? undefined : text(raw.turnToken, 200);
+  if (raw.turnToken !== undefined && !turnToken) {
+    return { ok: false, reason: "invalid turnToken" };
+  }
+  const revision =
+    raw.revision === undefined ? undefined : finite(raw.revision);
+  if (raw.revision !== undefined && (revision === undefined || revision < 0)) {
+    return { ok: false, reason: "invalid revision" };
+  }
   return {
     ok: true,
     value: {
@@ -387,6 +439,9 @@ export function parseWorkflowReport(
       ...(rows === undefined ? {} : { rows }),
       ...(commitRequests === undefined ? {} : { commitRequests }),
       createdAt,
+      ...(attemptId === undefined ? {} : { attemptId }),
+      ...(turnToken === undefined ? {} : { turnToken }),
+      ...(revision === undefined ? {} : { revision }),
     },
   };
 }
@@ -423,6 +478,8 @@ export function buildWorkflowQuestion(input: {
   milestoneRef?: string;
   questions: readonly WorkflowQuestionItem[];
   createdAt: number;
+  attemptId?: string;
+  turnToken?: string;
 }): WorkflowQuestion {
   const parsed = parseWorkflowQuestion({
     version: DIRECTOR_PROTOCOL_VERSION,
@@ -434,9 +491,23 @@ export function buildWorkflowQuestion(input: {
     questions: input.questions,
     status: "open",
     createdAt: input.createdAt,
+    ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
+    ...(input.turnToken === undefined ? {} : { turnToken: input.turnToken }),
   });
   if (!parsed.ok) throw new Error(parsed.reason);
   return parsed.value;
+}
+
+/**
+ * True only when a terminal report proves every nested row was ACCEPTED. An
+ * undone/disposed row is closed but not accepted, so it cannot settle a
+ * Director milestone as complete.
+ */
+export function reportRowsAllAccepted(report: WorkflowReport): boolean {
+  if (report.kind !== "run_end") return false;
+  const rows = report.rows ?? [];
+  if (rows.length === 0) return false;
+  return rows.every((row) => row.status === "accepted");
 }
 
 /** The newest open question for one child, if any. */
@@ -486,6 +557,9 @@ export function buildWorkflowReport(input: {
   rows?: Array<{ ref: string; status: string }>;
   commitRequests?: DirectorCommitRequest[];
   createdAt: number;
+  attemptId?: string;
+  turnToken?: string;
+  revision?: number;
 }): WorkflowReport {
   const parsed = parseWorkflowReport({
     version: DIRECTOR_PROTOCOL_VERSION,
@@ -496,16 +570,181 @@ export function buildWorkflowReport(input: {
 }
 
 export type DirectorChildSettlementRecord =
-  | { kind: "question"; question: WorkflowQuestion }
-  | { kind: "report"; report: WorkflowReport };
+  | { kind: "question"; question: WorkflowQuestion; entryId?: string }
+  | { kind: "report"; report: WorkflowReport; entryId?: string }
+  /** A v1 record: readable history, never progress or authority. */
+  | { kind: "legacy"; recordKind: "question" | "report"; version: number; entryId?: string }
+  /** A recognized record whose version this runtime cannot read. */
+  | { kind: "unsupported"; recordKind: "question" | "report"; version: number; entryId?: string }
+  | { kind: "malformed"; recordKind: "question" | "report"; reason: string; entryId?: string };
+
+function entryIdOf(entry: Record<string, unknown>): string | undefined {
+  return typeof entry.id === "string" && entry.id.trim() ? entry.id : undefined;
+}
+
+function recordKindOf(
+  entry: Record<string, unknown>,
+): "question" | "report" | undefined {
+  if (entry.customType === WORKFLOW_QUESTION_ENTRY) return "question";
+  if (entry.customType === WORKFLOW_REPORT_ENTRY) return "report";
+  return undefined;
+}
+
+function settlementFromEntry(
+  entry: Record<string, unknown>,
+): DirectorChildSettlementRecord | undefined {
+  const recordKind = recordKindOf(entry);
+  if (recordKind === undefined) return undefined;
+  const entryId = entryIdOf(entry);
+  const data = isRecord(entry.data) ? entry.data : undefined;
+  const version = data ? finite(data.version) : undefined;
+  if (recordKind === "question") {
+    const parsed = parseWorkflowQuestion(entry.data);
+    if (parsed.ok) {
+      return { kind: "question", question: parsed.value, ...(entryId === undefined ? {} : { entryId }) };
+    }
+    if (version === LEGACY_DIRECTOR_PROTOCOL_VERSION) {
+      return { kind: "legacy", recordKind, version, ...(entryId === undefined ? {} : { entryId }) };
+    }
+    if (version !== undefined && version !== DIRECTOR_PROTOCOL_VERSION) {
+      return { kind: "unsupported", recordKind, version, ...(entryId === undefined ? {} : { entryId }) };
+    }
+    return { kind: "malformed", recordKind, reason: parsed.reason, ...(entryId === undefined ? {} : { entryId }) };
+  }
+  const parsed = parseWorkflowReport(entry.data);
+  if (parsed.ok) {
+    return { kind: "report", report: parsed.value, ...(entryId === undefined ? {} : { entryId }) };
+  }
+  if (version === LEGACY_DIRECTOR_PROTOCOL_VERSION) {
+    return { kind: "legacy", recordKind, version, ...(entryId === undefined ? {} : { entryId }) };
+  }
+  if (version !== undefined && version !== DIRECTOR_PROTOCOL_VERSION) {
+    return { kind: "unsupported", recordKind, version, ...(entryId === undefined ? {} : { entryId }) };
+  }
+  return { kind: "malformed", recordKind, reason: parsed.reason, ...(entryId === undefined ? {} : { entryId }) };
+}
+
+/**
+ * Read the newest recognized settlement after a cursor.
+ *
+ * `entries` is the child's ACTIVE branch (captured through the live child
+ * handle), not a whole-file scan. `afterEntryId` is the last entry the parent
+ * already consumed, so an answered question or an earlier report is never
+ * re-read as fresh progress. A malformed line is skipped; a record whose
+ * version this runtime cannot read is surfaced as `unsupported`, never as
+ * "no report".
+ */
+export function readDirectorChildSettlementFrom(
+  entries: readonly unknown[],
+  input?: { afterEntryId?: string },
+): DirectorChildSettlementRecord | undefined {
+  let start = 0;
+  if (input?.afterEntryId) {
+    const index = entries.findIndex(
+      (entry) =>
+        isRecord(entry) &&
+        entryIdOf(entry) === input.afterEntryId,
+    );
+    if (index >= 0) start = index + 1;
+  }
+  for (let index = entries.length - 1; index >= start; index -= 1) {
+    const entry = entries[index];
+    if (!isRecord(entry)) continue;
+    const settlement = settlementFromEntry(entry);
+    if (settlement) return settlement;
+  }
+  return undefined;
+}
+
+/** The entry id a parent may pass as `afterEntryId` next time. */
+export function settlementCursor(
+  entries: readonly unknown[],
+): string | undefined {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!isRecord(entry)) continue;
+    const id = entryIdOf(entry);
+    if (id) return id;
+  }
+  return undefined;
+}
+
+export type DirectorSettlementClass =
+  | "current"
+  | "stale_attempt"
+  | "duplicate_turn"
+  | "wrong_role"
+  | "wrong_milestone"
+  | "wrong_kind"
+  | "legacy"
+  | "unsupported"
+  | "malformed";
+
+export interface DirectorSettlementExpectation {
+  rootSessionId: string;
+  milestoneRef?: string;
+  role: "planner" | "orchestrator";
+  attemptId: string;
+  turnToken: string;
+  /** The last turn token already consumed for this attempt, if any. */
+  consumedTurnToken?: string;
+  /** Report kinds that may settle this phase. */
+  kinds: ReadonlyArray<WorkflowReport["kind"]>;
+}
+
+/**
+ * Decide whether a settlement belongs to the CURRENT attempt/turn. Pure: the
+ * caller persists the admission and passes the expected identity. The same
+ * stale/duplicate distinction Orchestrator rows use, without its evidence rules.
+ */
+export function classifyDirectorSettlement(
+  record: DirectorChildSettlementRecord | undefined,
+  expected: DirectorSettlementExpectation,
+): DirectorSettlementClass | "none" {
+  if (!record) return "none";
+  if (record.kind === "legacy") return "legacy";
+  if (record.kind === "unsupported") return "unsupported";
+  if (record.kind === "malformed") return "malformed";
+  const value = record.kind === "question" ? record.question : record.report;
+  if (value.rootSessionId !== expected.rootSessionId) return "wrong_role";
+  if (record.kind === "question") {
+    if (record.question.role !== "planner") return "wrong_role";
+  } else if (record.report.role !== expected.role) {
+    return "wrong_role";
+  }
+  if (
+    expected.milestoneRef !== undefined &&
+    value.milestoneRef !== undefined &&
+    value.milestoneRef !== expected.milestoneRef
+  ) {
+    return "wrong_milestone";
+  }
+  const attemptId = "attemptId" in value ? value.attemptId : undefined;
+  const turnToken = "turnToken" in value ? value.turnToken : undefined;
+  if (!attemptId || !turnToken) return "legacy";
+  if (attemptId !== expected.attemptId) return "stale_attempt";
+  if (turnToken === expected.consumedTurnToken) return "duplicate_turn";
+  if (turnToken !== expected.turnToken) return "stale_attempt";
+  if (
+    record.kind === "report" &&
+    !expected.kinds.includes(record.report.kind)
+  ) {
+    return "wrong_kind";
+  }
+  return "current";
+}
 
 /**
  * Read the newest question/report custom entry from a child's session file.
  * The child appends the record to its own branch; the Director reads it after
  * the child's turn settles. A malformed line is skipped, not trusted.
+ *
+ * Prefer `readDirectorChildSettlementFrom` with the live branch + cursor; the
+ * file form is kept for diagnostics and legacy callers.
  */
 export function readDirectorChildSettlement(
   sessionFile: string | undefined,
+  input?: { afterEntryId?: string },
 ): DirectorChildSettlementRecord | undefined {
   if (!sessionFile) return undefined;
   let content: string;
@@ -514,27 +753,16 @@ export function readDirectorChildSettlement(
   } catch {
     return undefined;
   }
-  const lines = content
-    .split(/\r?\n/)
-    .filter((line) => line.trim().length > 0);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    let entry: unknown;
+  const entries: unknown[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue;
     try {
-      entry = JSON.parse(lines[index]!);
+      entries.push(JSON.parse(line));
     } catch {
       continue;
     }
-    if (!isRecord(entry)) continue;
-    if (entry.customType === WORKFLOW_QUESTION_ENTRY) {
-      const parsed = parseWorkflowQuestion(entry.data);
-      if (parsed.ok) return { kind: "question", question: parsed.value };
-    }
-    if (entry.customType === WORKFLOW_REPORT_ENTRY) {
-      const parsed = parseWorkflowReport(entry.data);
-      if (parsed.ok) return { kind: "report", report: parsed.value };
-    }
   }
-  return undefined;
+  return readDirectorChildSettlementFrom(entries, input);
 }
 
 /** How much of the child transcript tail the diagnostic reads. */
