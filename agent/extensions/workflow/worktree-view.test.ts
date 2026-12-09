@@ -8,11 +8,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  ACTIVE_FRESHNESS_MS,
   READ_ONLY_NOTE,
   buildWorktreeView,
+  formatWorktreeProgress,
   renderWorktreeNodeDetail,
+  renderWorktreeStatus,
   renderWorktreeTree,
   renderWorktreeWidget,
+  resolveActiveNodeId,
+  worktreeOverlayAction,
 } from "./worktree-view.ts";
 import {
   WORKTREE_SCHEMA_VERSION,
@@ -74,13 +79,13 @@ function tree(): WorktreeNodeRecord[] {
       title: "[wt] builder",
       sessionFile: "C:\\sessions\\builder.jsonl",
       createdAt: 3_000,
-      updatedAt: 3_000,
+      updatedAt: 31_000,
       status: "reported",
     }),
   ];
 }
 
-test("buildWorktreeView includes the root, descendants, activity and elapsed", () => {
+test("buildWorktreeView keeps the hierarchy, activity, progress and elapsed", () => {
   const view = buildWorktreeView(tree(), { now: 61_000 });
   assert.deepEqual(
     view.rows.map((row) => [row.node.nodeId, row.depth]),
@@ -94,61 +99,152 @@ test("buildWorktreeView includes the root, descendants, activity and elapsed", (
   const reviewer = view.rows.find(
     (row) => row.node.nodeId === "reviewer-aaaaaa",
   );
-  assert.equal(reviewer?.activity, "bash · reviewing · 1/3 · provider/model");
+  // Progress is the bar; the activity line no longer repeats done/total.
+  assert.equal(reviewer?.activity, "bash · reviewing · provider/model");
+  assert.deepEqual(reviewer?.progress, { done: 1, total: 3 });
+  assert.equal(reviewer?.progressBar, "▓▓▓░░░░░ 1/3");
   assert.equal(reviewer?.elapsed, "01:00");
   assert.equal(reviewer?.status, "◐ running");
   assert.equal(view.root?.nodeId, "root");
 });
 
-test("the widget shows direct children, a descendant roll-up and a parent line", () => {
-  const view = buildWorktreeView(tree(), { now: 61_000 });
-  const rootWidget = renderWorktreeWidget(view);
-  assert.equal(rootWidget.length <= 3, true);
-  assert.match(rootWidget[0] ?? "", /4 nodes/);
-  assert.match(rootWidget[0] ?? "", /\+3 desc/);
-  const rootText = rootWidget.join("\n");
-  assert.match(rootText, /reviewer-aaaaaa/);
-  assert.match(rootText, /builder-cccccc/);
-
-  const childView = buildWorktreeView(tree(), {
-    now: 61_000,
-    viewNodeId: "reviewer-aaaaaa",
-  });
-  const childWidget = renderWorktreeWidget(childView);
-  assert.match(childWidget[0] ?? "", /↑ root/);
-  assert.match(childWidget.join("\n"), /reviewer-bbbbbb/);
+test("a terminal node's elapsed freezes at its last update", () => {
+  const nodes = tree().map((entry) =>
+    entry.nodeId === "builder-cccccc"
+      ? { ...entry, status: "accepted" as const }
+      : entry,
+  );
+  const view = buildWorktreeView(nodes, { now: 10_000_000 });
+  const builder = view.rows.find(
+    (row) => row.node.nodeId === "builder-cccccc",
+  );
+  assert.equal(builder?.elapsed, "00:28");
 });
 
-test("the widget caps direct children and reports overflow", () => {
+test("progress formatting is bounded and honours the ASCII fallback", () => {
+  assert.equal(formatWorktreeProgress(3, 7), "▓▓▓░░░░░ 3/7");
+  assert.equal(formatWorktreeProgress(0, 4, 4, true), "---- 0/4");
+  assert.equal(formatWorktreeProgress(9, 4), "▓▓▓▓▓▓▓▓ 4/4");
+  assert.equal(formatWorktreeProgress(1, 0), undefined);
+  assert.equal(formatWorktreeProgress(Number.NaN, 4), undefined);
+});
+
+test("the explicit active node wins over the freshness fallback", () => {
   const nodes = [
-    node(),
+    node({ activity: { tool: "director", lastAt: 61_000 } }),
     node({
-      nodeId: "reviewer-aaaaaa",
-      role: "reviewer",
+      nodeId: "planner-aaaaaa",
+      role: "planner",
       parentNodeId: "root",
-      sessionId: "s-reviewer",
+      sessionId: "s-planner",
+      activity: { tool: "write", lastAt: 61_000 },
     }),
-    ...Array.from({ length: 5 }, (_, index) =>
+    node({
+      nodeId: "builder-cccccc",
+      role: "builder",
+      parentNodeId: "root",
+      sessionId: "s-builder",
+      status: "accepted",
+      activity: { tool: "done", lastAt: 62_000 },
+    }),
+  ];
+  const explicit = buildWorktreeView(nodes, {
+    now: 62_000,
+    activeNodeId: "planner-aaaaaa",
+  });
+  assert.deepEqual(
+    explicit.rows.filter((row) => row.active).map((row) => row.node.nodeId),
+    ["planner-aaaaaa"],
+  );
+
+  // With no explicit id the freshest LIVE node wins; the terminal node with the
+  // newest lastAt is never active.
+  const fallback = buildWorktreeView(nodes, { now: 62_000 });
+  assert.deepEqual(
+    fallback.rows.filter((row) => row.active).map((row) => row.node.nodeId),
+    ["root"],
+  );
+
+  // Stale activity is not evidence of a working session.
+  const stale = buildWorktreeView(nodes, {
+    now: 61_000 + ACTIVE_FRESHNESS_MS + 1,
+  });
+  assert.equal(stale.rows.some((row) => row.active), false);
+});
+
+test("resolveActiveNodeId ignores a terminal explicit id", () => {
+  const nodes = [
+    node({ nodeId: "root", status: "running" }),
+    node({
+      nodeId: "builder-accepted",
+      role: "builder",
+      parentNodeId: "root",
+      sessionId: "s-a",
+      status: "accepted",
+      activity: { lastAt: 1_000 },
+    }),
+  ];
+  assert.equal(
+    resolveActiveNodeId(nodes, "builder-accepted", 1_000),
+    undefined,
+  );
+});
+
+test("the widget is compact while a child is live and expanded when idle", () => {
+  const live = buildWorktreeView(tree(), {
+    now: 1_000 + ACTIVE_FRESHNESS_MS - 1,
+    activeNodeId: "reviewer-aaaaaa",
+  });
+  const widget = renderWorktreeWidget(live);
+  assert.equal(widget.length <= 4, true);
+  assert.match(widget[0] ?? "", /\[wt\] root/);
+  assert.match(widget.join("\n"), /reviewer-aaaaaa/);
+  // The compact path is root → reviewer; the deeper child is not shown.
+  assert.doesNotMatch(widget.join("\n"), /reviewer-bbbbbb/);
+
+  const idle = buildWorktreeView(tree(), { now: 1_000_000 });
+  const expanded = renderWorktreeWidget(idle);
+  assert.equal(expanded.length > 4, true);
+  assert.match(expanded.join("\n"), /builder-cccccc/);
+});
+
+test("the widget header reads milestones from the root activity", () => {
+  const nodes = tree();
+  nodes[0] = node({
+    activity: { tool: "director", todos: { done: 2, total: 7 }, lastAt: 61_000 },
+  });
+  const widget = renderWorktreeWidget(buildWorktreeView(nodes, { now: 61_000 }));
+  assert.match(widget[0] ?? "", /▓▓░░░░░░ 2\/7/);
+});
+
+test("the widget caps its rows and reports overflow", () => {
+  const nodes = [
+    node({ status: "accepted", updatedAt: 1 }),
+    ...Array.from({ length: 14 }, (_, index) =>
       node({
-        nodeId: `builder-cccccc${index}`,
+        nodeId: `builder-${String(index).padStart(6, "0")}`,
         role: "builder",
         parentNodeId: "root",
         sessionId: `s-builder-${index}`,
+        status: "accepted",
         createdAt: 10 + index,
         updatedAt: 10 + index,
       }),
     ),
   ];
   const widget = renderWorktreeWidget(buildWorktreeView(nodes, { now: 100 }));
-  assert.equal(widget.length, 3);
-  assert.match(widget.join("\n"), /\+5 more/);
+  assert.equal(widget.length <= 10, true);
+  assert.match(widget.join("\n"), /more/);
 });
 
-test("the tree is indented, capped and read-only", () => {
-  const view = buildWorktreeView(tree(), { now: 61_000 });
+test("the tree is indented, marks the active node and is read-only", () => {
+  const view = buildWorktreeView(tree(), {
+    now: 1_000 + ACTIVE_FRESHNESS_MS - 1,
+    activeNodeId: "reviewer-aaaaaa",
+  });
   const lines = renderWorktreeTree(view);
-  assert.match(lines.join("\n"), /  ◐ running reviewer-aaaaaa/);
-  assert.match(lines.join("\n"), /    ⏸ paused reviewer-bbbbbb/);
+  assert.match(lines.join("\n"), /● ◐ running reviewer-aaaaaa/);
+  assert.match(lines.join("\n"), / {4}⏸ paused reviewer-bbbbbb/);
   assert.equal(lines.at(-1), READ_ONLY_NOTE);
 
   const capped = renderWorktreeTree(
@@ -157,7 +253,20 @@ test("the tree is indented, capped and read-only", () => {
   assert.match(capped.join("\n"), /… 2 more/);
 });
 
-test("node detail exposes session, refs, activity and the read-only note", () => {
+test("`status` is compact while live and full when idle", () => {
+  const live = buildWorktreeView(tree(), {
+    now: 1_000 + ACTIVE_FRESHNESS_MS - 1,
+    activeNodeId: "reviewer-aaaaaa",
+  });
+  const compact = renderWorktreeStatus(live);
+  assert.doesNotMatch(compact.join("\n"), /builder-cccccc/);
+  assert.equal(compact.at(-1), READ_ONLY_NOTE);
+
+  const idle = renderWorktreeStatus(buildWorktreeView(tree(), { now: 1_000_000 }));
+  assert.match(idle.join("\n"), /builder-cccccc/);
+});
+
+test("node detail exposes session, refs, progress, activity and the note", () => {
   const reviewer = tree()[1];
   assert.ok(reviewer);
   const lines = renderWorktreeNodeDetail(reviewer);
@@ -165,8 +274,9 @@ test("node detail exposes session, refs, activity and the read-only note", () =>
   assert.match(text, /\[wt\] reviewer plan/);
   assert.match(text, /reviewer-aaaaaa · running/);
   assert.match(text, /session: s-reviewer/);
+  assert.match(text, /progress: ▓▓▓░░░░░ 1\/3/);
   assert.match(text, /refs: planPath=\/plans\/x\.md/);
-  assert.match(text, /activity: bash · reviewing · 1\/3 · provider\/model/);
+  assert.match(text, /activity: bash · reviewing · provider\/model/);
   assert.equal(lines.at(-1), READ_ONLY_NOTE);
 });
 
@@ -175,6 +285,7 @@ test("an empty store renders nothing and no widget", () => {
   assert.deepEqual(view.rows, []);
   assert.equal(view.root, undefined);
   assert.deepEqual(renderWorktreeWidget(view), []);
+  assert.deepEqual(renderWorktreeStatus(view), []);
 });
 
 function directorTopology(): WorktreeNodeRecord[] {
@@ -230,7 +341,7 @@ function directorTopology(): WorktreeNodeRecord[] {
   ];
 }
 
-test("the three-level Director topology projects, narrows and details", () => {
+test("the three-level Director topology projects and narrows", () => {
   const nodes = directorTopology();
   const view = buildWorktreeView(nodes, { now: 10_000 });
   assert.deepEqual(
@@ -243,7 +354,6 @@ test("the three-level Director topology projects, narrows and details", () => {
       ["builder-dddddd", 2],
     ],
   );
-  assert.match(renderWorktreeWidget(view)[0] ?? "", /\+4 desc/);
 
   const plannerView = buildWorktreeView(nodes, {
     now: 10_000,
@@ -252,12 +362,6 @@ test("the three-level Director topology projects, narrows and details", () => {
   assert.deepEqual(
     plannerView.rows.map((row) => row.node.nodeId),
     ["root", "planner-aaaaaa", "reviewer-bbbbbb"],
-  );
-  assert.match(renderWorktreeWidget(plannerView)[0] ?? "", /↑ root/);
-  assert.match(renderWorktreeWidget(plannerView).join("\n"), /reviewer-bbbbbb/);
-  assert.match(
-    renderWorktreeTree(plannerView).join("\n"),
-    / {4}● reported reviewer-bbbbbb/,
   );
 
   const orchestratorView = buildWorktreeView(nodes, {
@@ -311,4 +415,16 @@ test("the Director widget/tree name the root and role refs render in detail", ()
   assert.match(reviewerDetail, /verdict=approved/);
   assert.match(reviewerDetail, /milestoneRef=1/);
   assert.match(builderDetail, /milestoneRef=1/);
+});
+
+test("the overlay key table refuses controls on unowned nodes", () => {
+  assert.equal(worktreeOverlayAction("\x1b", { selectedOwned: true }), "close");
+  assert.equal(worktreeOverlayAction("\x1b[A", { selectedOwned: false }), "up");
+  assert.equal(worktreeOverlayAction("j", { selectedOwned: false }), "down");
+  assert.equal(worktreeOverlayAction("e", { selectedOwned: false }), "toggle");
+  assert.equal(worktreeOverlayAction("p", { selectedOwned: false }), "none");
+  assert.equal(worktreeOverlayAction("p", { selectedOwned: true }), "pause");
+  assert.equal(worktreeOverlayAction("r", { selectedOwned: true }), "resume");
+  assert.equal(worktreeOverlayAction("a", { selectedOwned: true }), "abort");
+  assert.equal(worktreeOverlayAction("s", { selectedOwned: true }), "steer");
 });

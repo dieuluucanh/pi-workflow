@@ -6,6 +6,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 import {
   DIRECTOR_PROTOCOL_LIMITS,
@@ -15,6 +18,7 @@ import {
   parseWorkflowQuestion,
   parseWorkflowReport,
   parseDirectorCommitRequest,
+  readChildLastAssistant,
   validateQuestionAnswers,
   type WorkflowQuestion,
   type WorkflowReport,
@@ -163,4 +167,32 @@ test("commit requests are bounded and validated", () => {
     parseDirectorCommitRequest({ ...request, head: "" }).ok,
     false,
   );
+});
+
+test("readChildLastAssistant returns the newest assistant text", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dp-tail-"));
+  const file = path.join(dir, "child.jsonl");
+  try {
+    fs.writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          type: "message",
+          message: { role: "assistant", content: [{ type: "text", text: "first" }] },
+        }),
+        "not json",
+        JSON.stringify({ type: "message", message: { role: "user", content: "hello" } }),
+        JSON.stringify({
+          type: "message",
+          message: { role: "assistant", content: [{ type: "text", text: "second" }] },
+        }),
+      ].join("\n"),
+    );
+    assert.equal(readChildLastAssistant(file), "second");
+    assert.equal(readChildLastAssistant(undefined), undefined);
+    assert.equal(readChildLastAssistant(path.join(dir, "missing.jsonl")), undefined);
+    assert.equal(readChildLastAssistant(file, 3), "sec");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

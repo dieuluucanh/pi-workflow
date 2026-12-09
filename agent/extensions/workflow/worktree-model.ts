@@ -27,7 +27,7 @@ export const WORKTREE_LIMITS = {
   maxCwdChars: 400,
   maxPathChars: 1_000,
   maxTreeRows: 40,
-  maxWidgetLines: 3,
+  maxWidgetLines: 10,
   maxActivityToolChars: 80,
   maxActivityStepChars: 200,
   maxActivityModelChars: 200,

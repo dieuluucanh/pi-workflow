@@ -56,10 +56,10 @@ function enable(layout: Layout): void {
   );
 }
 
-test("default disabled: no store is written and the opt-in is off", () => {
+test("default enabled: nothing is written on start", () => {
   const tmp = layout();
   try {
-    assert.equal(readWorktreeEnabled(tmp.cwd, tmp.agentDir).enabled, false);
+    assert.equal(readWorktreeEnabled(tmp.cwd, tmp.agentDir).enabled, true);
     assert.deepEqual(listNodes(tmp.agentDir, "root-1"), []);
     assert.equal(fs.existsSync(path.join(tmp.agentDir, "worktrees")), false);
   } finally {
@@ -124,7 +124,8 @@ test("the first prepare writes root+child and the identity is readable", () => {
       viewNodeId: prepared.node.nodeId,
     });
     assert.equal(view.rows[0]?.node.nodeId, "root");
-    assert.match(renderWorktreeWidget(view).join("\n"), /↑ root/);
+    assert.match(renderWorktreeWidget(view).join("\n"), /\[wt\] root/);
+    assert.match(renderWorktreeWidget(view).join("\n"), new RegExp(prepared.node.nodeId));
     assert.match(renderWorktreeTree(view).join("\n"), new RegExp(prepared.node.nodeId));
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });

@@ -31,6 +31,7 @@ export type DirectorChildPhase =
   | "idle"
   | "starting"
   | "running"
+  | "paused"
   | "question_pending"
   | "plan_ready"
   | "run_end"
@@ -403,6 +404,8 @@ export interface DirectorChildController {
   state(): DirectorChildSnapshot;
   begin(kind: DirectorChildKind, milestoneRef: string): DirectorTransition;
   markStarted(): DirectorTransition;
+  markPaused(): DirectorTransition;
+  markResumed(): DirectorTransition;
   markQuestion(questionId: string): DirectorTransition;
   markPlanReady(planHash: string): DirectorTransition;
   markRunEnd(report: WorkflowReport): DirectorTransition;
@@ -496,6 +499,29 @@ export function createDirectorChildController(
     markStarted() {
       if (state.phase !== "starting") {
         return refuse(`the child is ${state.phase}, not starting`);
+      }
+      return accept({ ...state, phase: "running", startedAt: now() });
+    },
+
+    /**
+     * A user pause. Legal only while a turn can actually be stopped; the
+     * timeout clock is suspended for `paused` (`timeoutAt` returns undefined).
+     */
+    markPaused() {
+      if (
+        state.phase !== "starting" &&
+        state.phase !== "running" &&
+        state.phase !== "question_pending"
+      ) {
+        return refuse(`the child is ${state.phase}, not running`);
+      }
+      return accept({ ...state, phase: "paused" });
+    },
+
+    /** Resume must run before the awaited re-prompt so the timeout can fire. */
+    markResumed() {
+      if (state.phase !== "paused") {
+        return refuse(`the child is ${state.phase}, not paused`);
       }
       return accept({ ...state, phase: "running", startedAt: now() });
     },

@@ -1,17 +1,18 @@
 /**
  * Workflow Extension — read-only session-worktree rendering.
  *
- * The widget is a 1-3 line summary of the direct children (plus one parent line
- * inside a child). `/worktree` prints the full indented tree; the renderer is
- * depth-agnostic, so a grandparent can see a grandchild from the same
- * root-scoped store. Nothing here mutates a node or offers a control: the
- * existing domain tools remain the only accept/close/continue paths.
+ * One projection feeds every surface: the pinned widget, the transcript tree,
+ * `/worktree status|tree|show` and the interactive overlay. The tree is
+ * depth-agnostic, so a grandparent reads a grandchild from the same root-scoped
+ * store. Nothing here mutates a node or offers a control: the existing domain
+ * tools remain the only accept/close/continue paths.
  */
 
 import { formatElapsed } from "./child-stats.ts";
 import {
   WORKTREE_LIMITS,
   isLiveStatus,
+  isTerminalStatus,
   projectWorktreeTree,
   roleLabel,
   statusGlyph,
@@ -20,6 +21,18 @@ import {
 
 export const READ_ONLY_NOTE =
   "Read-only view; control stays with the direct parent session.";
+
+/**
+ * How long a node's `activity.lastAt` stays "fresh". Used only as the fallback
+ * active marker for nodes this session does not own; an explicit
+ * `activeNodeId` always wins.
+ */
+export const ACTIVE_FRESHNESS_MS = 15_000;
+
+export interface WorktreeViewProgress {
+  done: number;
+  total: number;
+}
 
 export interface WorktreeViewRow {
   node: WorktreeNodeRecord;
@@ -32,6 +45,11 @@ export interface WorktreeViewRow {
   status: string;
   activity?: string;
   elapsed?: string;
+  /** The live, owned child (or the freshness fallback) for this frame. */
+  active: boolean;
+  progress?: WorktreeViewProgress;
+  /** Rendered bar, e.g. `▓▓▓░░░░░ 3/7`. */
+  progressBar?: string;
 }
 
 export interface WorktreeView {
@@ -48,6 +66,29 @@ export interface WorktreeViewOptions {
   maxRows?: number;
   /** Deterministic elapsed in tests; defaults to `Date.now()`. */
   now?: number;
+  /** The live, owned child's node id. Wins over the freshness fallback. */
+  activeNodeId?: string;
+  /** Render the bar with ASCII glyphs instead of blocks. */
+  ascii?: boolean;
+}
+
+/** `▓▓▓░░░░░ 3/7`, width-bounded; `undefined` when there is no real total. */
+export function formatWorktreeProgress(
+  done: number,
+  total: number,
+  width = 8,
+  ascii = false,
+): string | undefined {
+  if (!Number.isFinite(done) || !Number.isFinite(total) || total <= 0) {
+    return undefined;
+  }
+  const safeTotal = Math.floor(total);
+  const safeDone = Math.max(0, Math.min(safeTotal, Math.floor(done)));
+  const cells = Math.max(1, Math.min(12, Math.floor(width)));
+  const filled = Math.round((safeDone / safeTotal) * cells);
+  const on = ascii ? "#" : "▓";
+  const off = ascii ? "-" : "░";
+  return `${on.repeat(filled)}${off.repeat(cells - filled)} ${safeDone}/${safeTotal}`;
 }
 
 function activityText(node: WorktreeNodeRecord): string | undefined {
@@ -56,14 +97,62 @@ function activityText(node: WorktreeNodeRecord): string | undefined {
   const parts: string[] = [];
   if (activity.tool) parts.push(activity.tool);
   if (activity.step) parts.push(activity.step);
-  if (activity.todos) parts.push(`${activity.todos.done}/${activity.todos.total}`);
   if (activity.model) parts.push(activity.model);
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
 function elapsedText(node: WorktreeNodeRecord, now: number): string | undefined {
-  const elapsed = now - node.createdAt;
+  // A terminal node's elapsed time is finished: never keep counting it.
+  const end = isTerminalStatus(node.status) ? node.updatedAt : now;
+  const elapsed = end - node.createdAt;
   return elapsed > 0 ? formatElapsed(elapsed) : undefined;
+}
+
+function progressFor(
+  node: WorktreeNodeRecord,
+  ascii: boolean,
+): { progress?: WorktreeViewProgress; bar?: string } {
+  const todos = node.activity?.todos;
+  if (!todos || todos.total <= 0) return {};
+  return {
+    progress: { done: todos.done, total: todos.total },
+    bar: formatWorktreeProgress(todos.done, todos.total, 8, ascii),
+  };
+}
+
+/**
+ * Resolve the one active node.
+ *
+ * 1. the explicit `activeNodeId` (the live, owned child) always wins;
+ * 2. otherwise the freshest live node whose `activity.lastAt` is within
+ *    `ACTIVE_FRESHNESS_MS` — only meaningful for nodes this session does not
+ *    own;
+ * 3. a terminal node is never active.
+ */
+export function resolveActiveNodeId(
+  nodes: readonly WorktreeNodeRecord[],
+  requested: string | undefined,
+  now: number,
+): string | undefined {
+  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
+  if (requested !== undefined) {
+    const node = byId.get(requested);
+    return node !== undefined && !isTerminalStatus(node.status)
+      ? requested
+      : undefined;
+  }
+  let best: string | undefined;
+  let bestAt = Number.NEGATIVE_INFINITY;
+  for (const node of nodes) {
+    if (isTerminalStatus(node.status) || !isLiveStatus(node.status)) continue;
+    const at = node.activity?.lastAt ?? 0;
+    if (now - at > ACTIVE_FRESHNESS_MS) continue;
+    if (at > bestAt) {
+      bestAt = at;
+      best = node.nodeId;
+    }
+  }
+  return best;
 }
 
 export function buildWorktreeView(
@@ -72,23 +161,33 @@ export function buildWorktreeView(
 ): WorktreeView {
   const projection = projectWorktreeTree(nodes, options);
   const now = options.now ?? Date.now();
+  const ascii = options.ascii === true;
+  const activeNodeId = resolveActiveNodeId(
+    nodes,
+    options.activeNodeId,
+    now,
+  );
   const byId = new Map(nodes.map((node) => [node.nodeId, node]));
   const viewNode = options.viewNodeId
     ? byId.get(options.viewNodeId)
     : projection.root;
-  const rows: WorktreeViewRow[] = projection.rows.map((row) => ({
-    node: row.node,
-    depth: row.depth,
-    label: row.node.nodeId,
-    title: row.node.title,
-    status: `${statusGlyph(row.node.status)} ${row.node.status}`,
-    ...(activityText(row.node) === undefined
-      ? {}
-      : { activity: activityText(row.node) }),
-    ...(elapsedText(row.node, now) === undefined
-      ? {}
-      : { elapsed: elapsedText(row.node, now) }),
-  }));
+  const rows: WorktreeViewRow[] = projection.rows.map((row) => {
+    const { progress, bar } = progressFor(row.node, ascii);
+    const activity = activityText(row.node);
+    const elapsed = elapsedText(row.node, now);
+    return {
+      node: row.node,
+      depth: row.depth,
+      label: row.node.nodeId,
+      title: row.node.title,
+      status: `${statusGlyph(row.node.status)} ${row.node.status}`,
+      ...(activity === undefined ? {} : { activity }),
+      ...(elapsed === undefined ? {} : { elapsed }),
+      active: row.node.nodeId === activeNodeId,
+      ...(progress === undefined ? {} : { progress }),
+      ...(bar === undefined ? {} : { progressBar: bar }),
+    };
+  });
   return {
     rows,
     total: projection.total,
@@ -98,66 +197,183 @@ export function buildWorktreeView(
   };
 }
 
-/**
- * A compact always-on widget: parent line (inside a child), summary, then up to
- * the remaining line budget of direct children. `+N more` handles overflow.
- */
-export function renderWorktreeWidget(view: WorktreeView): string[] {
-  const focus = view.viewNode ?? view.root;
-  if (!focus) return [];
-  const lines: string[] = [];
-  const parent = focus.parentNodeId
-    ? view.rows.find((row) => row.node.nodeId === focus.parentNodeId)?.node
-    : undefined;
-  if (parent) {
-    lines.push(`↑ ${parent.nodeId} · ${statusGlyph(parent.status)} ${parent.status}`);
-  }
-  const focusDepth =
-    view.rows.find((row) => row.node.nodeId === focus.nodeId)?.depth ?? 0;
-  const descendants = view.rows.filter((row) => row.depth > focusDepth).length;
+/** `◐ [wt] root · ▓▓░░░░░░ 2/7 · 1 live` — the root node is the only source. */
+export function renderWorktreeHeader(view: WorktreeView): string | undefined {
+  const root = view.root;
+  if (!root) return undefined;
+  const todos = root.activity?.todos;
+  const bar =
+    todos === undefined
+      ? undefined
+      : formatWorktreeProgress(todos.done, todos.total, 8);
   const live = view.rows.filter((row) => isLiveStatus(row.node.status)).length;
-  lines.push(
-    `worktree · ${focus.title} · ${view.total} node${view.total === 1 ? "" : "s"} · ${live} live` +
-      (descendants > 0 ? ` · +${descendants} desc` : "") +
-      (view.hidden > 0 ? ` · ${view.hidden} hidden` : ""),
-  );
-  const children = view.rows.filter(
-    (row) => row.node.parentNodeId === focus.nodeId,
-  );
-  const remaining = Math.max(0, WORKTREE_LIMITS.maxWidgetLines - lines.length);
-  const overflow = children.length > remaining;
-  const visible = overflow ? Math.max(0, remaining - 1) : remaining;
-  for (const child of children.slice(0, visible)) {
-    lines.push(
-      `  ${child.status} ${child.label}` +
-        (child.activity ? ` · ${child.activity}` : "") +
-        (child.elapsed ? ` · ${child.elapsed}` : ""),
-    );
-  }
-  if (children.length > visible) {
-    lines.push(`  +${children.length - visible} more`);
-  }
-  return lines.slice(0, WORKTREE_LIMITS.maxWidgetLines);
+  return [
+    `${statusGlyph(root.status)} ${root.title}`,
+    ...(bar === undefined ? [] : [bar]),
+    `${live} live`,
+    ...(view.hidden > 0 ? [`+${view.hidden} more`] : []),
+  ].join(" · ");
 }
 
-/** The full indented tree, capped by the projection (40 rows by default). */
+function rowLine(row: WorktreeViewRow): string {
+  const indent = "  ".repeat(row.depth);
+  const dot = row.active ? "● " : "";
+  const rootTitle = row.depth === 0 && row.title ? ` · ${row.title}` : "";
+  return (
+    `${indent}${dot}${row.status} ${row.label}${rootTitle}` +
+    (row.progressBar ? ` · ${row.progressBar}` : "") +
+    (row.activity ? ` · ${row.activity}` : "") +
+    (row.elapsed ? ` · ${row.elapsed}` : "")
+  );
+}
+
+/**
+ * The pinned widget: one header line plus either the full indented tree (idle)
+ * or the active node's ancestor path (compact, while a child is live).
+ */
+export function renderWorktreeWidget(view: WorktreeView): string[] {
+  const header = renderWorktreeHeader(view);
+  if (header === undefined) return [];
+  const budget = WORKTREE_LIMITS.maxWidgetLines;
+  const active = view.rows.find((row) => row.active);
+  const live = view.rows.some((row) => isLiveStatus(row.node.status));
+  if (live && active !== undefined) {
+    const byId = new Map(view.rows.map((row) => [row.node.nodeId, row]));
+    const path: WorktreeViewRow[] = [];
+    let cursor: WorktreeViewRow | undefined = active;
+    const seen = new Set<string>();
+    while (cursor !== undefined && !seen.has(cursor.node.nodeId)) {
+      seen.add(cursor.node.nodeId);
+      path.unshift(cursor);
+      cursor = cursor.node.parentNodeId
+        ? byId.get(cursor.node.parentNodeId)
+        : undefined;
+    }
+    return [header, ...path.slice(-3).map(rowLine)].slice(0, 4);
+  }
+  const lines = [header, ...view.rows.map(rowLine)];
+  if (view.hidden > 0) lines.push(`… ${view.hidden} more`);
+  if (lines.length <= budget) return lines;
+  const shown = Math.max(0, budget - 2);
+  return [
+    header,
+    ...view.rows.slice(0, shown).map(rowLine),
+    `… ${view.rows.length - shown} more`,
+  ];
+}
+
+/**
+ * `/worktree status`: the same header plus the active path when a child is
+ * live, otherwise the full tree (never a one-shot plain-text dump).
+ */
+export function renderWorktreeStatus(view: WorktreeView): string[] {
+  const header = renderWorktreeHeader(view);
+  if (header === undefined) return [];
+  const active = view.rows.find((row) => row.active);
+  const live = view.rows.some((row) => isLiveStatus(row.node.status));
+  if (!live || active === undefined) {
+    return [header, ...view.rows.map(rowLine), READ_ONLY_NOTE];
+  }
+  const byId = new Map(view.rows.map((row) => [row.node.nodeId, row]));
+  const path: WorktreeViewRow[] = [];
+  let cursor: WorktreeViewRow | undefined = active;
+  const seen = new Set<string>();
+  while (cursor !== undefined && !seen.has(cursor.node.nodeId)) {
+    seen.add(cursor.node.nodeId);
+    path.unshift(cursor);
+    cursor = cursor.node.parentNodeId
+      ? byId.get(cursor.node.parentNodeId)
+      : undefined;
+  }
+  return [header, ...path.map(rowLine), READ_ONLY_NOTE];
+}
+
+/** What the run-summary fallback line needs from the Director run. */
+export interface WorktreeRunSummaryInput {
+  phase: string;
+  settled: number;
+  total: number;
+  currentRef?: string;
+  childPhase?: string;
+}
+
+/**
+ * One plain line used when there is no node store to render (the worktree is
+ * explicitly disabled): `◐ director · 2/7 accepted · milestone 3 · child running`.
+ */
+export function renderWorktreeRunSummary(
+  input: WorktreeRunSummaryInput,
+): string {
+  const parts = [
+    `◐ director · ${input.settled}/${input.total} settled`,
+    ...(input.currentRef === undefined
+      ? []
+      : [`milestone ${input.currentRef}`]),
+    ...(input.childPhase === undefined
+      ? []
+      : [`child ${input.childPhase}`]),
+    `phase ${input.phase}`,
+  ];
+  return parts.join(" · ");
+}
+
+/** Overlay keys, resolved by a pure function so they are testable. */
+export type WorktreeOverlayAction =
+  | "none"
+  | "up"
+  | "down"
+  | "toggle"
+  | "pause"
+  | "resume"
+  | "abort"
+  | "steer"
+  | "close";
+
+/**
+ * Resolve one raw terminal key for the `/worktree` overlay. Control keys are
+ * refused for a node this session does not own (`selectedOwned === false`).
+ */
+export function worktreeOverlayAction(
+  data: string,
+  options: { selectedOwned: boolean },
+): WorktreeOverlayAction {
+  if (data === "\x1b") return "close";
+  if (data === "\x1b[A" || data === "k") return "up";
+  if (data === "\x1b[B" || data === "j") return "down";
+  if (data === "e") return "toggle";
+  if (data === "p" || data === "r" || data === "a" || data === "s") {
+    if (!options.selectedOwned) return "none";
+    if (data === "p") return "pause";
+    if (data === "r") return "resume";
+    if (data === "a") return "abort";
+    return "steer";
+  }
+  return "none";
+}
+
+/** Rendered tree rows without the note (shared by the overlay). */
+export function renderWorktreeRows(view: WorktreeView): string[] {
+  return view.rows.map(rowLine);
+}
+
+/** The full indented tree for the transcript, capped by the projection. */
 export function renderWorktreeTree(view: WorktreeView): string[] {
-  const lines = view.rows.map((row) => {
-    const indent = "  ".repeat(row.depth);
-    const rootTitle = row.depth === 0 && row.title ? ` · ${row.title}` : "";
-    return (
-      `${indent}${row.status} ${row.label}${rootTitle}` +
-      (row.activity ? ` · ${row.activity}` : "") +
-      (row.elapsed ? ` · ${row.elapsed}` : "")
-    );
-  });
+  const lines = view.rows.map(rowLine);
   if (view.hidden > 0) lines.push(`… ${view.hidden} more`);
   lines.push(READ_ONLY_NOTE);
   return lines;
 }
 
 /** Bounded detail for `/worktree show <nodeId>`. */
-export function renderWorktreeNodeDetail(node: WorktreeNodeRecord): string[] {
+export function renderWorktreeNodeDetail(
+  node: WorktreeNodeRecord,
+  options: { ascii?: boolean } = {},
+): string[] {
+  const todos = node.activity?.todos;
+  const bar =
+    todos === undefined
+      ? undefined
+      : formatWorktreeProgress(todos.done, todos.total, 8, options.ascii === true);
   const lines: string[] = [
     `${statusGlyph(node.status)} ${node.title}`,
     `${roleLabel(node.role)} · ${node.nodeId} · ${node.status}`,
@@ -167,6 +383,7 @@ export function renderWorktreeNodeDetail(node: WorktreeNodeRecord): string[] {
     ...(node.parentSessionFile === undefined
       ? []
       : [`parent session: ${node.parentSessionFile}`]),
+    ...(bar === undefined ? [] : [`progress: ${bar}`]),
     ...(node.refs === undefined
       ? []
       : [

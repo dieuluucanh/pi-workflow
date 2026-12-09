@@ -14,11 +14,13 @@ import {
   closeDirectorMilestone,
   createDirectorRun,
   directorCommandTransition,
+  failMilestone,
   interruptRun,
   planDelivered,
   restoreDirectorRun,
   type DirectorRunCaps,
 } from "./director-run.ts";
+import { buildWorkflowReport } from "./director-protocol.ts";
 
 const caps: DirectorRunCaps = {
   maxMilestones: 3,
@@ -212,4 +214,68 @@ test("an incomplete run retries once through the transition", () => {
   if (!retried.ok) return;
   assert.equal(retried.value.phase, "running");
   assert.equal(retried.value.rows[0]?.status, "pending");
+});
+
+test("beginPlanner records the prepared node id", () => {
+  const bound = bindMilestones(
+    createDirectorRun({
+      runId: "run-node",
+      roadmapPath: "/r.md",
+      roadmapHash: "h",
+      gate: "roadmap",
+      createdAt: 1,
+    }),
+    [{ text: "One" }],
+    caps,
+  );
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(
+    bound.value,
+    "1",
+    { maxPlannerAttempts: 2 },
+    { nodeId: "planner-abc123" },
+  );
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  assert.equal(begun.value.rows[0]?.plannerNodeId, "planner-abc123");
+});
+
+test("failMilestone keeps the optional report on the row", () => {
+  const bound = bindMilestones(
+    createDirectorRun({
+      runId: "run-fail",
+      roadmapPath: "/r.md",
+      roadmapHash: "h",
+      gate: "roadmap",
+      createdAt: 1,
+    }),
+    [{ text: "One" }],
+    caps,
+  );
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(
+    bound.value,
+    "1",
+    { maxPlannerAttempts: 2 },
+    { nodeId: "planner-abc123" },
+  );
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const report = buildWorkflowReport({
+    id: "failed-1",
+    rootSessionId: "root",
+    childKey: "planner-abc123",
+    role: "planner",
+    kind: "failed",
+    milestoneRef: "1",
+    summary: "the Planner did not report",
+    createdAt: 2,
+  });
+  const failed = failMilestone(begun.value, "1", "did not report", report);
+  assert.equal(failed.ok, true);
+  if (!failed.ok) return;
+  assert.equal(failed.value.rows[0]?.status, "failed");
+  assert.equal(failed.value.rows[0]?.lastReport?.kind, "failed");
 });

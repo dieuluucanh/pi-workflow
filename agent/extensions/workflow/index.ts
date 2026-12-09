@@ -433,16 +433,24 @@ import {
   buildWorkflowQuestion,
   buildWorkflowReport,
   findOpenQuestion,
+  readChildLastAssistant,
   readDirectorChildSettlement,
   validateQuestionAnswers,
   type WorkflowQuestionItem,
+  type WorkflowReport,
 } from "./director-protocol.ts";
 import {
+  approveMilestone,
+  beginOrchestrator,
+  beginPlanner,
   closeDirectorMilestone,
   createDirectorRun,
   directorCommandTransition,
+  failMilestone,
   interruptRun,
+  planDelivered,
   restoreDirectorRun,
+  runEnded,
   type DirectorCommandVerb,
   type DirectorRun,
 } from "./director-run.ts";
@@ -450,7 +458,10 @@ import { readDirectorConfig } from "./director-config.ts";
 import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
 import { applyDirectorCommit } from "./director-commit.ts";
 import { DIRECTOR_TOOLS } from "./director-tools.ts";
-import { createDirectorToolRuntime } from "./director-tool-runtime.ts";
+import {
+  createDirectorToolRuntime,
+  type DirectorToolResult,
+} from "./director-tool-runtime.ts";
 import {
   createDirectorChildController,
   directorChildExclusivePhase,
@@ -728,11 +739,18 @@ import {
   type ReviewTrigger,
 } from "./review.ts";
 import { createReviewRuntime, type ReviewRuntime } from "./review-runtime.ts";
+import {
+  abortChildSession,
+  promptChildSession,
+  waitForChildPauseSettlement,
+} from "./child-session-control.ts";
 import { readWorktreeEnabled } from "./worktree-config.ts";
 import {
+  prepareChildSession,
   prepareWorktreeNode,
   releaseWorktreeNode,
   updateWorktreeNode,
+  type ChildSessionPrepared,
   type WorktreePrepared,
 } from "./worktree-session.ts";
 import {
@@ -741,12 +759,17 @@ import {
   type WorktreeNodeRecord,
 } from "./worktree-model.ts";
 import { readWorktreeIdentity } from "./worktree-ledger.ts";
-import { listNodes } from "./worktree-store.ts";
+import { listNodes, readNode } from "./worktree-store.ts";
 import {
   buildWorktreeView,
+  renderWorktreeHeader,
   renderWorktreeNodeDetail,
+  renderWorktreeRows,
+  renderWorktreeRunSummary,
+  renderWorktreeStatus,
   renderWorktreeTree,
   renderWorktreeWidget,
+  worktreeOverlayAction,
 } from "./worktree-view.ts";
 import {
   disabledWorktreeNotice,
@@ -758,10 +781,14 @@ import { findParentProviderSurface } from "./review-providers.ts";
 import {
   createReviewBandGate,
   createReviewLineBuffer,
+  DIRECTOR_TRANSCRIPT_ENTRY,
   isTerminalPiHost,
+  registerDirectorTranscriptRenderers,
   registerReviewEntryRenderers,
+  registerWorktreeDiagnosticRenderer,
   REVIEW_MODE_ENTRY_TYPE,
   REVIEW_TRANSCRIPT_ENTRY_TYPE,
+  WORKTREE_DIAGNOSTIC_ENTRY,
   type ReviewLineBuffer,
   type ReviewModeBandData,
 } from "./review-ui.ts";
@@ -1200,6 +1227,8 @@ export default function workflowExtension(
   // display-only entries. Registering once here keeps /reload idempotent.
   registerReviewEntryRenderers(pi);
   registerOrchestratorChildRenderers(pi);
+  registerDirectorTranscriptRenderers(pi);
+  registerWorktreeDiagnosticRenderer(pi);
   let workflowMode: WorkflowMode = null;
   /** `/director` entered Plan mode for a roadmap; cleared on approval. */
   let directorIntent = false;
@@ -1329,15 +1358,21 @@ export default function workflowExtension(
   /** Director child controller; the Director tools populate it. */
   let directorChild: DirectorChildController | undefined;
   let directorIncompleteRetryUsed = false;
+  /** The prepared store node id for the live Director child (when persisted). */
+  let directorChildNodeId: string | undefined;
   let directorChildSession:
     | {
         prompt(text: string): Promise<void>;
         followUp(text: string): Promise<void>;
         abort(): Promise<void>;
         dispose(): void;
+        isStreaming?(): boolean;
+        subscribe?(listener: (event: unknown) => void): () => void;
         sessionFile?: string;
       }
     | undefined;
+  /** A steer delivered while the child was paused; handed to the resume. */
+  let directorChildQueuedNote: string | undefined;
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
   /**
    * The launch that currently owns child TODO presentation. Runtime-only: a
@@ -3239,10 +3274,14 @@ export default function workflowExtension(
   let reviewWorktreePrepared: WorktreePrepared | undefined;
   let reviewWorktreeRootId: string | undefined;
   let reviewWorktreeAgentDir: string | undefined;
-  let worktreeWidgetTimer: ReturnType<typeof setInterval> | undefined;
+  let worktreeClock: StatsClock | undefined;
   let worktreeWidgetRootId: string | undefined;
   let worktreeWidgetNodeId: string | undefined;
   let worktreeWidgetEnabled = false;
+  /** Last rendered widget text; re-registering on every tick churns the host. */
+  let worktreeWidgetAppliedKey: string | null = null;
+  /** Throttles the gate re-evaluation (`updateStatus` runs on every event). */
+  let worktreeGateCheckedAt = 0;
   /** Hash of the plan revision already reviewed, so a re-emit does not re-review. */
   let lastReviewedPlanHash: string | undefined;
   /** 1-based round within the current user-feedback cycle. */
@@ -3953,27 +3992,117 @@ export default function workflowExtension(
     reviewWorktreePrepared = undefined;
   }
 
-  function refreshWorktreeWidget(ctx: ExtensionContext): void {
-    if (!worktreeWidgetEnabled || !worktreeWidgetRootId) {
-      try {
-        setWorkflowWidget(ctx.ui, "workflow-worktree", []);
-      } catch (_e) {
-        void _e;
-      }
-      return;
-    }
-    let nodes: WorktreeNodeRecord[] = [];
+  /** The live, owned child's node id: explicit beats the freshness fallback. */
+  function activeWorktreeNodeId(): string | undefined {
+    return (
+      directorChildNodeId ??
+      builderWorktreePrepared?.node.nodeId ??
+      reviewWorktreePrepared?.node.nodeId
+    );
+  }
+
+  function worktreeRootIdNow(): string | undefined {
+    return (
+      worktreeWidgetRootId ??
+      sanitizeWorktreeId(sessionRefFor()) ??
+      `root-${process.pid}`
+    );
+  }
+
+  /** Keep `nodes/root.json` truthful: status + settled/total milestones. */
+  function syncWorktreeRoot(): void {
+    if (!worktreeWidgetEnabled) return;
+    const rootId = worktreeRootIdNow();
+    if (!rootId) return;
+    const run = directorRun;
+    const total = run?.rows.length ?? 0;
+    const settled = run
+      ? run.rows.filter(
+          (row) =>
+            row.status === "accepted" ||
+            row.status === "skipped" ||
+            row.status === "failed",
+        ).length
+      : 0;
+    const childPhase = directorChild?.state().phase;
+    const status =
+      childPhase === "paused"
+        ? "paused"
+        : directorChild !== undefined || run === undefined
+          ? "running"
+          : run.phase === "complete"
+            ? "reported"
+            : "running";
     try {
-      nodes = listNodes(reviewAgentDir(), worktreeWidgetRootId);
+      const current = readNode(reviewAgentDir(), rootId, "root");
+      if (!current) return;
+      updateWorktreeNode({
+        agentDir: reviewAgentDir(),
+        rootId,
+        nodeId: "root",
+        patch: {
+          status,
+          activity: {
+            ...(current.activity ?? {}),
+            tool: "director",
+            step: `${settled}/${total} milestones`,
+            ...(total > 0 ? { todos: { done: settled, total } } : {}),
+            lastAt: Date.now(),
+          },
+        },
+      });
     } catch {
-      nodes = [];
+      /* the root record is best-effort */
     }
-    const view = buildWorktreeView(nodes, {
-      ...(worktreeWidgetNodeId ? { viewNodeId: worktreeWidgetNodeId } : {}),
-      now: Date.now(),
-    });
+  }
+
+  function refreshWorktreeWidget(ctx: ExtensionContext): void {
+    const rootId = worktreeRootIdNow();
+    if (!rootId) return;
+    syncWorktreeRoot();
+    let nodes: WorktreeNodeRecord[] = [];
+    // Explicitly disabled (the rollback) reads no store; only the run-summary
+    // fallback line below may still render in the root session.
+    if (worktreeWidgetEnabled) {
+      try {
+        nodes = listNodes(reviewAgentDir(), rootId);
+      } catch {
+        nodes = [];
+      }
+    }
+    let lines: string[] = [];
+    if (nodes.length > 0) {
+      const view = buildWorktreeView(nodes, {
+        ...(worktreeWidgetNodeId ? { viewNodeId: worktreeWidgetNodeId } : {}),
+        activeNodeId: activeWorktreeNodeId(),
+        now: Date.now(),
+      });
+      lines = renderWorktreeWidget(view);
+    } else if (directorRun !== undefined) {
+      // No node store (the opt-in is explicitly off, or nothing prepared yet):
+      // one truthful run line instead of an empty panel.
+      lines = [
+        renderWorktreeRunSummary({
+          phase: directorRun.phase,
+          settled: directorRun.rows.filter(
+            (row) =>
+              row.status === "accepted" ||
+              row.status === "skipped" ||
+              row.status === "failed",
+          ).length,
+          total: directorRun.rows.length,
+          ...(directorRun.currentRef === undefined
+            ? {}
+            : { currentRef: directorRun.currentRef }),
+          childPhase: directorChild?.state().phase ?? "none",
+        }),
+      ];
+    }
+    const key = lines.join("\n");
+    if (key === worktreeWidgetAppliedKey) return;
+    worktreeWidgetAppliedKey = key;
     try {
-      setWorkflowWidget(ctx.ui, "workflow-worktree", renderWorktreeWidget(view), {
+      setWorkflowWidget(ctx.ui, "workflow-worktree", lines, {
         placement: "aboveEditor",
       });
     } catch (_e) {
@@ -3981,11 +4110,82 @@ export default function workflowExtension(
     }
   }
 
-  function stopWorktreeWidget(): void {
-    if (worktreeWidgetTimer) {
-      clearInterval(worktreeWidgetTimer);
-      worktreeWidgetTimer = undefined;
+  /**
+   * Recompute the store identity and the widget gate. The authoring → approval
+   * flow binds a run mid-session, so `session_start` is not the only pass.
+   */
+  function syncWorktreeGate(
+    ctx: ExtensionContext,
+    opts: { force?: boolean } = {},
+  ): void {
+    const now = Date.now();
+    if (opts.force !== true && now - worktreeGateCheckedAt < 1_000) {
+      syncWorktreeTicker();
+      return;
     }
+    worktreeGateCheckedAt = now;
+    const cwd = (ctx as any)?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
+    const resolved = readWorktreeEnabled(cwd, reviewAgentDir());
+    let branch: unknown[] = [];
+    try {
+      branch = (ctx.sessionManager.getBranch() as unknown[]) ?? [];
+    } catch {
+      branch = [];
+    }
+    const identity = readWorktreeIdentity(branch);
+    const identityValue = identity?.ok ? identity.identity : undefined;
+    const legacyChild = isChildSession() && identityValue === undefined;
+    worktreeWidgetEnabled = resolved.enabled && !legacyChild;
+    worktreeWidgetNodeId = identityValue?.nodeId;
+    worktreeWidgetRootId =
+      identityValue?.rootId ??
+      sanitizeWorktreeId(sessionRefFor()) ??
+      `root-${process.pid}`;
+    worktreeWidgetAppliedKey = null;
+    refreshWorktreeWidget(ctx);
+    syncWorktreeTicker();
+  }
+
+  /**
+   * `paused` is live only while the in-memory child is paused, so a reload can
+   * never leave a childless paused node repainting forever.
+   */
+  function isTickerLiveStatus(status: WorktreeNodeRecord["status"]): boolean {
+    if (status === "paused") {
+      return directorChild?.state().phase === "paused";
+    }
+    return isLiveStatus(status);
+  }
+
+  /** Arm the repaint clock while a run is bound or an owned node is live. */
+  function syncWorktreeTicker(): void {
+    const rootId = worktreeRootIdNow();
+    let live = false;
+    if (rootId) {
+      try {
+        live = listNodes(reviewAgentDir(), rootId).some((node) =>
+          isTickerLiveStatus(node.status),
+        );
+      } catch {
+        live = false;
+      }
+    }
+    const bound = directorRun !== undefined || orchestratorRun !== undefined;
+    if (worktreeClock === undefined) {
+      worktreeClock = createStatsClock({
+        onTick: () => {
+          if (currentSessionCtx) refreshWorktreeWidget(currentSessionCtx);
+        },
+      });
+    }
+    worktreeClock.setLive(live || bound);
+  }
+
+  function stopWorktreeWidget(): void {
+    worktreeClock?.dispose();
+    worktreeClock = undefined;
+    worktreeWidgetAppliedKey = null;
+    worktreeGateCheckedAt = 0;
     worktreeWidgetEnabled = false;
     worktreeWidgetRootId = undefined;
     worktreeWidgetNodeId = undefined;
@@ -4634,6 +4834,8 @@ export default function workflowExtension(
         }
       },
       onTranscriptOps: (ops) => pushReviewOps(ops),
+      appendWorktreeDiagnostic: (input) =>
+        appendWorktreeDiagnostic(input.scope, input.message),
       ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
       ...(worktree.enabled
         ? { worktree: { prepare: prepareReviewWorktree } }
@@ -8327,6 +8529,10 @@ export default function workflowExtension(
         ctx.ui.notify(formatWorktreeHelp(), "info");
         return;
       }
+      if (parsed.value.verb === "open" && (ctx as any).hasUI === true) {
+        await openWorktreeOverlay(ctx as any);
+        return;
+      }
       const resolved = readWorktreeEnabled(
         (currentSessionCtx as any)?.cwd ?? process.cwd(),
         reviewAgentDir(),
@@ -8382,6 +8588,7 @@ export default function workflowExtension(
       }
       const view = buildWorktreeView(nodes, {
         ...(identity ? { viewNodeId: identity.nodeId } : {}),
+        activeNodeId: activeWorktreeNodeId(),
         now: Date.now(),
       });
       if (view.rows.length === 0) {
@@ -8391,7 +8598,11 @@ export default function workflowExtension(
         );
         return;
       }
-      ctx.ui.notify(renderWorktreeTree(view).join("\n"), "info");
+      const lines =
+        parsed.value.verb === "tree"
+          ? renderWorktreeTree(view)
+          : renderWorktreeStatus(view);
+      ctx.ui.notify(lines.join("\n"), "info");
     },
   });
 
@@ -10838,6 +11049,17 @@ export default function workflowExtension(
             nodeId: sessionLineage.nodeId,
             patch: {
               status: "reported",
+              activity: {
+                ...(readNode(
+                  reviewAgentDir(),
+                  sessionLineage.rootId,
+                  sessionLineage.nodeId,
+                )?.activity ?? {}),
+                tool: "plan_ready",
+                step: "plan reported",
+                todos: { done: 4, total: 4 },
+                lastAt: Date.now(),
+              },
               refs: {
                 ...(planPath ? { planPath } : {}),
                 planHash: wholeHash,
@@ -12174,9 +12396,28 @@ export default function workflowExtension(
           );
           return;
         }
+        if (verb === "pause") {
+          const paused = await pauseDirectorChild();
+          ctx.ui.notify(paused.text, paused.ok ? "info" : "warning");
+          return;
+        }
+        if (verb === "steer") {
+          const text = String(args ?? "")
+            .trim()
+            .slice("steer".length)
+            .trim();
+          const steered = await steerDirectorChild(text);
+          ctx.ui.notify(steered.text, steered.ok ? "info" : "warning");
+          return;
+        }
         if (["retry", "resume", "abort", "skip"].includes(verb)) {
           const run = directorRun;
           if (!run) return;
+          if (verb === "resume" && directorChild?.state().phase === "paused") {
+            const resumed = await resumeDirectorChild();
+            ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
+            return;
+          }
           if (verb === "retry" || verb === "abort") {
             directorChild?.dispose();
             directorChildSession?.dispose();
@@ -16868,14 +17109,19 @@ export default function workflowExtension(
         cwd: rowRoot,
       });
     } catch (error: unknown) {
-      orchestratorPendingBaseline = undefined;
-      return {
-        ok: false,
-        code: "preflight",
-        text: `The session worktree could not be prepared: ${
-          error instanceof Error ? error.message : String(error)
-        }. Nothing was dispatched.`,
-      };
+      // Default-on: the Build report is read in-process, not from the node or
+      // session file, so a worktree hiccup degrades instead of refusing.
+      const message = error instanceof Error ? error.message : String(error);
+      try {
+        notifyWorkflow(
+          `Session worktree unavailable; dispatching the in-memory builder: ${message}`,
+          "warning",
+        );
+      } catch {
+        /* display-only */
+      }
+      appendWorktreeDiagnostic("builder", message);
+      worktreePrepared = undefined;
     }
     builderWorktreePrepared = worktreePrepared;
     if (worktreePrepared) sessionId = worktreePrepared.node.sessionId;
@@ -18493,6 +18739,7 @@ export default function workflowExtension(
             (definition.name === "orchestrator_accept" ||
               definition.name === "orchestrator_skip")
           ) {
+            syncOrchestratorNodeProgress();
             writeRunEndReport("settled");
           } else if (result.ok && definition.name === "orchestrator_abort") {
             writeRunEndReport("failed");
@@ -18521,20 +18768,475 @@ export default function workflowExtension(
   // ── Director tools (root Director mode only) ─────────────────────
   let lastDirectorToolCtx: any;
 
+  const DIRECTOR_PAUSE_SETTLE_MS = 5_000;
+
+  /** The configured phase timeout for the child role. */
+  function directorChildTimeoutMs(kind: "planner" | "orchestrator"): number {
+    const cfg = readDirectorConfig(
+      lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
+      getAgentDir(),
+    ).config;
+    return kind === "planner" ? cfg.plannerTimeoutMs : cfg.orchestratorTimeoutMs;
+  }
+
+  /**
+   * Evidence for a child failure: phase, attempts, node/last tool, the child's
+   * own last assistant text and its session file. Read from the persisted
+   * child JSONL — never appended to the child's branch.
+   */
+  function directorChildDiagnostic(ref: string | undefined): {
+    text: string;
+    details: Record<string, unknown>;
+  } {
+    const phase = directorChild?.state().phase ?? "none";
+    const row =
+      ref === undefined
+        ? undefined
+        : directorRun?.rows.find((candidate) => candidate.ref === ref);
+    const attempts = row ? row.plannerAttempts + row.orchestratorAttempts : 0;
+    const sessionFile = directorChildSession?.sessionFile;
+    const nodeId = directorChildNodeId;
+    let tool: string | undefined;
+    if (nodeId) {
+      try {
+        const node = readNode(
+          reviewAgentDir(),
+          currentReviewWorktreeRootId(),
+          nodeId,
+        );
+        tool = node?.activity?.tool;
+      } catch {
+        tool = undefined;
+      }
+    }
+    const lastAssistant = readChildLastAssistant(sessionFile);
+    const parts = [
+      `phase ${phase}`,
+      `attempts ${attempts}`,
+      ...(nodeId === undefined ? [] : [`node ${nodeId}`]),
+      ...(tool === undefined ? [] : [`last tool ${tool}`]),
+      ...(sessionFile === undefined ? [] : [`session ${sessionFile}`]),
+      lastAssistant === undefined
+        ? "no assistant text"
+        : `last assistant: ${lastAssistant}`,
+    ];
+    return {
+      text: parts.join(" · "),
+      details: {
+        phase,
+        attempts,
+        ...(nodeId === undefined ? {} : { nodeId }),
+        ...(tool === undefined ? {} : { tool }),
+        ...(sessionFile === undefined ? {} : { sessionFile }),
+        ...(lastAssistant === undefined ? {} : { lastAssistant }),
+      },
+    };
+  }
+
+  /** Release the live Director child's store node, first-wins. */
+  function releaseDirectorChildNode(
+    status: "failed" | "cancelled" | "accepted",
+  ): void {
+    const nodeId = directorChildNodeId;
+    if (!nodeId) return;
+    try {
+      releaseWorktreeNode({
+        agentDir: reviewAgentDir(),
+        rootId: currentReviewWorktreeRootId(),
+        nodeId,
+        status,
+      });
+    } catch {
+      /* best-effort */
+    }
+    directorChildNodeId = undefined;
+  }
+
+  /**
+   * Await one child turn, bounded by the configured phase timeout.
+   *
+   * A timeout aborts the child and settles the controller as `timeout`; the
+   * settlement read then owns the row text. `settled` covers a normal end and
+   * the expected abort of a user pause.
+   */
+  async function promptDirectorChildWithTimeout(input: {
+    controller: DirectorChildController;
+    child: NonNullable<typeof directorChildSession>;
+    text: string;
+    timeoutMs: number;
+  }): Promise<"settled" | "timeout"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => {
+        void abortChildSession(input.child);
+        resolve("timeout");
+      }, Math.max(1_000, input.timeoutMs));
+      // SAFETY: Node's Timeout exposes `unref()`; other hosts may not.
+      (timer as unknown as { unref?: () => void }).unref?.();
+    });
+    try {
+      const settled = input.child
+        .prompt(input.text)
+        .then(() => "settled" as const);
+      const outcome = await Promise.race([settled, timedOut]);
+      if (outcome === "timeout") input.controller.markTimeout();
+      return outcome;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Resume a paused Director child: wait for the abort to settle, mark the
+   * phase running, prompt with the queued note (or a continuation), then run
+   * the same settlement read as dispatch.
+   */
+  async function resumeDirectorChild(
+    note?: string,
+  ): Promise<
+    | { ok: true; text: string; details?: unknown }
+    | { ok: false; code: string; text: string; details?: unknown }
+  > {
+    const controller = directorChild;
+    const child = directorChildSession;
+    if (!controller || !child) {
+      return { ok: false, code: "state", text: "No Director child is bound." };
+    }
+    const phase = controller.state().phase;
+    if (phase === "question_pending") {
+      return {
+        ok: false,
+        code: "state",
+        text: "The Planner is awaiting an answer; use director_answer instead of resuming.",
+      };
+    }
+    if (phase !== "paused") {
+      return {
+        ok: false,
+        code: "state",
+        text: `The Planner is ${phase}, not paused.`,
+      };
+    }
+    const settled = await waitForChildPauseSettlement(
+      child,
+      DIRECTOR_PAUSE_SETTLE_MS,
+    );
+    if (!settled) {
+      return {
+        ok: false,
+        code: "settling",
+        text: "The pause is still settling; retry the resume.",
+      };
+    }
+    const resumed = controller.markResumed();
+    if (!resumed.ok) {
+      return { ok: false, code: "state", text: resumed.error };
+    }
+    persistState();
+    updateStatusIfBound();
+    const text =
+      note?.trim() ||
+      directorChildQueuedNote ||
+      "Continue the assigned milestone from where you stopped. Finish with plan_ready or a question.";
+    directorChildQueuedNote = undefined;
+    try {
+      await promptDirectorChildWithTimeout({
+        controller,
+        child,
+        text,
+        timeoutMs: directorChildTimeoutMs(controller.state().kind),
+      });
+    } catch (error: unknown) {
+      controller.markFailed(
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    return settlePlannerRecord(controller.state().milestoneRef);
+  }
+
+  /** Display-only transcript entry for a delivered steer. */
+  function appendDirectorTranscript(text: string): void {
+    try {
+      pi.appendEntry(DIRECTOR_TRANSCRIPT_ENTRY, {
+        at: Date.now(),
+        kind: "steer",
+        text: text.slice(0, 2_000),
+      });
+    } catch {
+      /* display-only */
+    }
+  }
+
+  /** One rendered diagnostic when a worktree prepare falls back to memory. */
+  function appendWorktreeDiagnostic(
+    scope: "reviewer" | "builder",
+    message: string,
+  ): void {
+    try {
+      pi.appendEntry(WORKTREE_DIAGNOSTIC_ENTRY, {
+        at: Date.now(),
+        scope,
+        message: message.slice(0, 2_000),
+      });
+    } catch {
+      /* display-only */
+    }
+  }
+
+  /**
+   * Deliver one instruction to the live Director child. The phase policy lives
+   * here, not in `child-session-control.ts`: a running child auto-steers, a
+   * paused child queues the note for `/director resume`, anything else refuses.
+   */
+  async function steerDirectorChild(text: string): Promise<DirectorToolResult> {
+    const controller = directorChild;
+    const child = directorChildSession;
+    const value = text.trim();
+    if (!value) {
+      return { ok: false, code: "invalid", text: "An instruction is required." };
+    }
+    if (!controller || !child) {
+      return { ok: false, code: "state", text: "No Director child is bound." };
+    }
+    const phase = controller.state().phase;
+    if (phase === "paused") {
+      directorChildQueuedNote = value.slice(0, 2_000);
+      return {
+        ok: true,
+        text: "Instruction queued for the paused child; /director resume delivers it.",
+      };
+    }
+    if (phase !== "running" && phase !== "starting") {
+      return {
+        ok: false,
+        code: "state",
+        text: `The child is ${phase}; a message is not queued in that phase.`,
+      };
+    }
+    try {
+      await promptChildSession(child, value);
+    } catch (error: unknown) {
+      return {
+        ok: false,
+        code: "deliver",
+        text: `The child could not receive the instruction: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      };
+    }
+    appendDirectorTranscript(value);
+    return { ok: true, text: "Instruction delivered to the live child." };
+  }
+
+  /** Pause a running Director child: mark paused, then abort the turn. */
+  async function pauseDirectorChild(): Promise<{
+    ok: boolean;
+    text: string;
+    details?: unknown;
+  }> {
+    const controller = directorChild;
+    const child = directorChildSession;
+    if (!controller || !child) {
+      return { ok: false, text: "No Director child is bound." };
+    }
+    const phase = controller.state().phase;
+    if (phase !== "starting" && phase !== "running") {
+      return {
+        ok: false,
+        text: `The child is ${phase}; only a running turn can be paused.`,
+      };
+    }
+    const marked = controller.markPaused();
+    if (!marked.ok) return { ok: false, text: marked.error };
+    await abortChildSession(child);
+    const settled = settlePlannerRecord(controller.state().milestoneRef);
+    return { ok: true, text: settled.text, details: settled.details };
+  }
+
+  /** Abort the Director run (overlay/verb path). */
+  async function abortDirectorChild(
+    reason: string,
+  ): Promise<{ ok: boolean; text: string }> {
+    const run = directorRun;
+    if (!run) return { ok: false, text: "No Director run is bound." };
+    directorChild?.dispose();
+    directorChildSession?.dispose();
+    directorChildSession = undefined;
+    directorChild = undefined;
+    directorChildQueuedNote = undefined;
+    releaseDirectorChildNode("cancelled");
+    const transition = directorCommandTransition(run, "abort");
+    if (!transition.ok) return { ok: false, text: transition.reason };
+    directorRun = transition.value;
+    directorIntent = false;
+    persistState();
+    updateStatusIfBound();
+    return {
+      ok: true,
+      text: `Director aborted.${reason ? ` ${reason}` : ""}`,
+    };
+  }
+
+  /**
+   * The interactive `/worktree` overlay: live read-only tree plus the four
+   * controls for the node this session owns. Ancestor-owned nodes refuse them.
+   */
+  async function openWorktreeOverlay(ctx: any): Promise<void> {
+    overlayDepth += 1;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    try {
+      await ctx.ui.custom(
+        (tui: any, theme: any, _kb: any, done: (value?: unknown) => void) => {
+          let selected = 0;
+          let expanded = true;
+          let closed = false;
+          const readView = () => {
+            const rootId = worktreeRootIdNow();
+            let nodes: WorktreeNodeRecord[] = [];
+            try {
+              nodes = rootId ? listNodes(reviewAgentDir(), rootId) : [];
+            } catch {
+              nodes = [];
+            }
+            return buildWorktreeView(nodes, {
+              activeNodeId: activeWorktreeNodeId(),
+              now: Date.now(),
+            });
+          };
+          const close = (): void => {
+            if (closed) return;
+            closed = true;
+            if (timer !== undefined) clearInterval(timer);
+            done(undefined);
+          };
+          timer = setInterval(() => {
+            try {
+              tui.requestRender?.();
+            } catch {
+              /* repaint is best-effort */
+            }
+          }, 1_000);
+          // SAFETY: Node's Timeout exposes `unref()`; other hosts may not.
+          (timer as unknown as { unref?: () => void }).unref?.();
+          const render = (width: number): string[] => {
+            const view = readView();
+            const header = renderWorktreeHeader(view) ?? "worktree";
+            const rows = renderWorktreeRows(view);
+            if (rows.length === 0) return [header, "No session worktree yet."];
+            const shown = expanded ? rows : rows.slice(0, 4);
+            const lines = [header];
+            const selectedRow = Math.min(selected, shown.length - 1);
+            shown.forEach((line, index) => {
+              lines.push(
+                index === selectedRow ? theme.fg("accent", `▶ ${line}`) : `  ${line}`,
+              );
+            });
+            if (!expanded && rows.length > shown.length) {
+              lines.push(theme.fg("muted", `… ${rows.length - shown.length} more`));
+            }
+            lines.push(
+              theme.fg(
+                "muted",
+                "↑/↓ select · e expand · p pause · r resume · a abort · s steer · Esc close",
+              ),
+            );
+            return lines.slice(0, Math.max(6, width > 0 ? 30 : 30));
+          };
+          const handleInput = async (data: string): Promise<void> => {
+            const view = readView();
+            const node = view.rows[Math.min(selected, view.rows.length - 1)]?.node;
+            const owned = node !== undefined && node.nodeId === directorChildNodeId;
+            const action = worktreeOverlayAction(data, { selectedOwned: owned });
+            if (action === "close") {
+              close();
+              return;
+            }
+            if (action === "up") {
+              selected = Math.max(0, selected - 1);
+            } else if (action === "down") {
+              selected = Math.min(Math.max(0, view.rows.length - 1), selected + 1);
+            } else if (action === "toggle") {
+              expanded = !expanded;
+            } else if (action === "pause") {
+              const result = await pauseDirectorChild();
+              ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
+            } else if (action === "resume") {
+              const result = await resumeDirectorChild();
+              ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
+            } else if (action === "abort") {
+              const result = await abortDirectorChild("overlay abort");
+              ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
+            } else if (action === "steer") {
+              const text = await ctx.ui.editor?.("Steer the Director child", "");
+              if (typeof text === "string" && text.trim()) {
+                const result = await steerDirectorChild(text);
+                ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
+              }
+            }
+            try {
+              tui.requestRender?.();
+            } catch {
+              /* repaint is best-effort */
+            }
+          };
+          return {
+            render,
+            handleInput,
+            invalidate: () => tui.requestRender?.(),
+            dispose: () => {
+              closed = true;
+              if (timer !== undefined) clearInterval(timer);
+            },
+          };
+        },
+        {
+          overlay: true,
+          overlayOptions: { anchor: "center", width: "80%", maxHeight: "70%" },
+        },
+      );
+    } finally {
+      if (timer !== undefined) clearInterval(timer);
+      overlayDepth = Math.max(0, overlayDepth - 1);
+    }
+  }
+
   function settlePlannerRecord(
-    run: DirectorRun,
     ref: string,
   ):
     | { ok: true; text: string; details?: unknown }
-    | { ok: false; code: string; text: string } {
+    | { ok: false; code: string; text: string; details?: unknown } {
     const controller = directorChild;
     if (!controller) {
       return { ok: false, code: "state", text: "No Director child is bound." };
     }
-    const record = readDirectorChildSettlement(directorChildSession?.sessionFile);
-    if (!run.rows.some((candidate) => candidate.ref === ref)) {
+    // Re-read at settle time: the awaited child turn may have spanned a user
+    // action (abort/retry), so the pre-dispatch snapshot must never win.
+    const run = directorRun;
+    if (!run || !run.rows.some((candidate) => candidate.ref === ref)) {
       return { ok: false, code: "state", text: `Unknown milestone ${ref}.` };
     }
+    const phase = controller.state().phase;
+    if (phase === "timeout") {
+      const failed = failMilestone(run, ref, "the child timed out");
+      if (failed.ok) directorRun = failed.value;
+      persistState();
+      updateStatusIfBound();
+      return {
+        ok: false,
+        code: "timeout",
+        text: `The ${controller.state().kind} timed out for milestone ${ref}; the row is failed. Call director_retry.`,
+      };
+    }
+    if (phase === "paused") {
+      // A user pause owns settlement: keep the warm child and the row status.
+      persistState();
+      updateStatusIfBound();
+      return {
+        ok: true,
+        text: `The ${controller.state().kind} is paused for milestone ${ref}. /director resume continues it.`,
+      };
+    }
+    const record = readDirectorChildSettlement(directorChildSession?.sessionFile);
     if (record?.kind === "question") {
       controller.markQuestion(record.question.id);
       directorRun = {
@@ -18564,31 +19266,25 @@ export default function workflowExtension(
     }
     if (record?.kind === "report" && record.report.kind === "plan_ready") {
       controller.markPlanReady(record.report.planHash ?? "");
-      directorRun = {
-        ...run,
-        rows: run.rows.map((candidate) => {
-          if (candidate.ref !== ref) return candidate;
-          const { openQuestion: _openQuestion, ...rest } = candidate;
-          void _openQuestion;
-          return {
-            ...rest,
-            status: "plan_ready" as const,
-            lastReport: record.report,
-            ...(record.report.planPath === undefined
-              ? {}
-              : { planPath: record.report.planPath }),
-            ...(record.report.planHash === undefined
-              ? {}
-              : { planHash: record.report.planHash }),
-            ...(record.report.planHashBody === undefined
-              ? {}
-              : { planHashBody: record.report.planHashBody }),
-          };
-        }),
-        currentRef: ref,
-        phase: "running",
-        updatedAt: Date.now(),
-      };
+      const delivered = planDelivered(run, ref, {
+        planPath: record.report.planPath ?? "",
+        planHash: record.report.planHash ?? "",
+        ...(record.report.planHashBody === undefined
+          ? {}
+          : { planHashBody: record.report.planHashBody }),
+        reviewVerdict:
+          record.report.reviewVerdict ??
+          (reviewEnabled() ? "rejected" : "off"),
+        report: record.report,
+      });
+      if (!delivered.ok) {
+        return {
+          ok: false,
+          code: "state",
+          text: `The plan report could not be recorded: ${delivered.reason}`,
+        };
+      }
+      directorRun = delivered.value;
       persistState();
       updateStatusIfBound();
       return {
@@ -18596,25 +19292,43 @@ export default function workflowExtension(
         text: `Plan ready for milestone ${ref}. Call director_approve with the whole-file plan hash.`,
       };
     }
-    controller.markFailed(
-      "the Planner settled without a question or plan_ready report",
-    );
-    directorRun = {
-      ...run,
-      rows: run.rows.map((candidate) =>
-        candidate.ref === ref
-          ? { ...candidate, status: "failed" as const }
-          : candidate,
-      ),
-      currentRef: ref,
-      updatedAt: Date.now(),
-    };
+    const reason =
+      "the Planner settled without a question or plan_ready report";
+    const failedPhase = controller.markFailed(reason);
+    if (!failedPhase.ok) {
+      return { ok: false, code: "state", text: failedPhase.error };
+    }
+    const diagnostic = directorChildDiagnostic(ref);
+    const kind = controller.state().kind;
+    let report: WorkflowReport | undefined;
+    try {
+      report = buildWorkflowReport({
+        id: `failed-${Date.now().toString(36)}`,
+        rootSessionId: sessionLineage?.rootSessionId ?? sessionRefFor(),
+        childKey: directorChildNodeId ?? directorChildSession?.sessionFile ?? ref,
+        role: kind,
+        kind: "failed",
+        milestoneRef: ref,
+        summary:
+          `The ${kind} did not report: ${reason}. ${diagnostic.text}`.slice(
+            0,
+            8_192,
+          ),
+        createdAt: Date.now(),
+      });
+    } catch {
+      report = undefined;
+    }
+    const failed = failMilestone(run, ref, reason, report);
+    if (failed.ok) directorRun = failed.value;
     persistState();
     updateStatusIfBound();
+    releaseDirectorChildNode("failed");
     return {
       ok: false,
       code: "no_report",
-      text: `The Planner settled without a question or plan_ready report (${controller.state().phase}).`,
+      text: `The ${kind} did not report for milestone ${ref} (${controller.state().phase}). ${diagnostic.text}`,
+      details: { ok: false, code: "no_report", ...diagnostic.details },
     };
   }
 
@@ -18696,12 +19410,20 @@ export default function workflowExtension(
         };
       }
       const childPhase = directorChild?.state().phase ?? "none";
+      const diagnostic =
+        directorChild === undefined
+          ? undefined
+          : directorChildDiagnostic(run.currentRef);
       const rows = run.rows
         .map((row) => `${row.ref}. ${row.text} [${row.status}]`)
         .join("\n");
       return {
         ok: true,
-        text: `Director ${run.runId} (${run.phase}); child ${childPhase}\n${rows}`,
+        text: `Director ${run.runId} (${run.phase}); child ${childPhase}${
+          directorChildNodeId === undefined
+            ? ""
+            : ` · node ${directorChildNodeId}`
+        }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}`,
       };
     },
     dispatch: async () => {
@@ -18745,6 +19467,18 @@ export default function workflowExtension(
       if (!row) {
         return { ok: false, code: "none", text: "Every milestone is settled." };
       }
+      // `beginPlanner` refuses terminal rows, so a failed/interrupted milestone
+      // is normalized through the documented retry transition first.
+      if (row.status === "failed" || row.status === "interrupted") {
+        const reset = directorCommandTransition(run, "retry");
+        if (!reset.ok) {
+          return { ok: false, code: "state", text: reset.reason };
+        }
+        directorRun = reset.value;
+      }
+      const preAttempts =
+        directorRun?.rows.find((candidate) => candidate.ref === row.ref)
+          ?.plannerAttempts ?? 0;
       const owner = lastDirectorToolCtx ?? currentSessionCtx;
       if (!owner) {
         return { ok: false, code: "unavailable", text: "No live session context." };
@@ -18761,13 +19495,82 @@ export default function workflowExtension(
           text: "No current model is available for the Planner.",
         };
       }
-      const rootId =
+      const rootSessionId =
         sessionLineage?.rootSessionId ??
         owner.sessionManager?.getSessionId?.() ??
         "director-root";
+      // One store root for the whole session tree: the same helper every other
+      // prepare site uses, so planner/orchestrator nodes and their
+      // reviewer/builder children cannot land in different directories.
+      const rootId = currentReviewWorktreeRootId();
+      const agentDirNow = reviewAgentDir();
+      const ownerSession = owner.sessionManager as
+        | { getSessionFile?: () => unknown; getSessionName?: () => unknown }
+        | undefined;
+      const readOwnerSession = (
+        fn: (() => unknown) | undefined,
+      ): string | undefined => {
+        if (typeof fn !== "function") return undefined;
+        try {
+          const value = fn.call(ownerSession);
+          return typeof value === "string" && value.length > 0
+            ? value
+            : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      const selfSessionFile = readOwnerSession(ownerSession?.getSessionFile);
+      const rootTitle = readOwnerSession(ownerSession?.getSessionName);
+      const persistNode = readWorktreeEnabled(
+        owner.cwd ?? process.cwd(),
+        agentDirNow,
+      ).enabled;
+      let prepared: ChildSessionPrepared;
+      try {
+        prepared = prepareChildSession({
+          agentDir: agentDirNow,
+          rootId,
+          cwd: owner.cwd ?? process.cwd(),
+          role: "planner",
+          title: `[wt] planner ${row.ref}`,
+          task: row.text,
+          refs: { milestoneRef: row.ref },
+          parentNodeId: "root",
+          ...(selfSessionFile === undefined
+            ? {}
+            : { parentSessionFile: selfSessionFile }),
+          ...(selfSessionFile === undefined
+            ? {}
+            : { rootSessionFile: selfSessionFile }),
+          ...(rootTitle === undefined ? {} : { rootTitle }),
+          persistNode,
+        });
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          code: "worktree",
+          text: `The Planner session worktree could not be prepared: ${
+            error instanceof Error ? error.message : String(error)
+          }. Nothing was dispatched.`,
+        };
+      }
+      const begun = beginPlanner(
+        directorRun as DirectorRun,
+        row.ref,
+        { maxPlannerAttempts: cfg.maxPlannerAttempts },
+        prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId },
+      );
+      if (!begun.ok) {
+        prepared.release("failed");
+        return { ok: false, code: "planner_cap", text: begun.reason };
+      }
+      directorRun = begun.value;
+      persistState();
+      updateStatusIfBound();
       const dispatched = await dispatchPlannerChild({
         cwd: owner.cwd ?? process.cwd(),
-        agentDir: getAgentDir(),
+        agentDir: agentDirNow,
         modelRef: {
           provider: model.provider,
           id: model.id,
@@ -18777,40 +19580,61 @@ export default function workflowExtension(
           owner.modelRegistry?.find?.(provider, id),
         selfExtensionPath: fileURLToPath(import.meta.url),
         ...(parentToolSurface ? { parentToolSurface } : {}),
-        rootSessionId: rootId,
-        parentSessionId: rootId,
+        rootSessionId,
+        parentSessionId: rootSessionId,
+        rootId,
+        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        sessionId: prepared.sessionId,
+        sessionManager: prepared.sessionManager,
         milestoneRef: row.ref,
         milestoneText: row.text,
         roadmapPath: run.roadmapPath,
         reviewRequired: true,
         questionsAsked: row.questions,
         maxQuestions: cfg.maxQuestionsPerMilestone,
-        plannerAttempts: row.plannerAttempts,
+        plannerAttempts: preAttempts,
         maxPlannerAttempts: cfg.maxPlannerAttempts,
       });
       if (!dispatched.ok) {
+        prepared.release("failed");
         return { ok: false, code: dispatched.code, text: dispatched.error };
       }
       const childSession = dispatched.child.child;
       if (!childSession) {
+        prepared.release("failed");
         return {
           ok: false,
           code: "no_child",
           text: "The Planner child was created without a session handle.",
         };
       }
+      prepared.finalize(childSession.sessionFile);
+      directorChildNodeId = prepared.nodeId;
       directorChildSession = childSession as typeof directorChildSession;
-      directorChild = createDirectorChildController();
+      directorChild = createDirectorChildController({
+        timeouts: {
+          starting: cfg.plannerTimeoutMs,
+          running: cfg.plannerTimeoutMs,
+          question_pending: cfg.plannerTimeoutMs,
+        },
+      });
       directorChild.begin("planner", row.ref);
+      directorChild.markStarted();
       try {
-        await childSession.prompt(dispatched.kickoff);
-        directorChild.markStarted();
+        const outcome = await promptDirectorChildWithTimeout({
+          controller: directorChild,
+          child: childSession,
+          text: dispatched.kickoff,
+          timeoutMs: cfg.plannerTimeoutMs,
+        });
+        if (outcome === "timeout") prepared.release("failed");
       } catch (error: unknown) {
+        prepared.release("failed");
         directorChild.markFailed(
           error instanceof Error ? error.message : String(error),
         );
       }
-      return settlePlannerRecord(run, row.ref);
+      return settlePlannerRecord(row.ref);
     },
     answer: async (input) => {
       const run = directorRun;
@@ -18866,8 +19690,19 @@ export default function workflowExtension(
         )
         .join("\n\n");
       controller.answer();
-      await directorChildSession.followUp(`[Director answers]\n${text}`);
-      return settlePlannerRecord(run, ref);
+      try {
+        await promptDirectorChildWithTimeout({
+          controller,
+          child: directorChildSession,
+          text: `[Director answers]\n${text}`,
+          timeoutMs: directorChildTimeoutMs("planner"),
+        });
+      } catch (error: unknown) {
+        controller.markFailed(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return settlePlannerRecord(ref);
     },
     feedback: async (input) => {
       const run = directorRun;
@@ -18897,10 +19732,19 @@ export default function workflowExtension(
         return { ok: false, code: allowed.code, text: allowed.error };
       }
       controller.feedback();
-      await directorChildSession.followUp(
-        `[Director feedback]\n${input.notes}`,
-      );
-      return settlePlannerRecord(run, ref);
+      try {
+        await promptDirectorChildWithTimeout({
+          controller,
+          child: directorChildSession,
+          text: `[Director feedback]\n${input.notes}`,
+          timeoutMs: directorChildTimeoutMs("planner"),
+        });
+      } catch (error: unknown) {
+        controller.markFailed(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return settlePlannerRecord(ref);
     },
     approve: async () => {
       const run = directorRun;
@@ -18961,13 +19805,90 @@ export default function workflowExtension(
           text: "No current model is available for the Orchestrator.",
         };
       }
-      const rootId =
+      const approved = approveMilestone(
+        directorRun as DirectorRun,
+        row.ref,
+      );
+      if (!approved.ok) {
+        return { ok: false, code: "state", text: approved.reason };
+      }
+      directorRun = approved.value;
+      const preAttempts =
+        directorRun.rows.find((candidate) => candidate.ref === row.ref)
+          ?.orchestratorAttempts ?? 0;
+      const rootSessionId =
         sessionLineage?.rootSessionId ??
         owner.sessionManager?.getSessionId?.() ??
         "director-root";
+      const storeRootId = currentReviewWorktreeRootId();
+      const agentDirNow = reviewAgentDir();
+      const ownerSession = owner.sessionManager as
+        | { getSessionFile?: () => unknown; getSessionName?: () => unknown }
+        | undefined;
+      const readOwnerSession = (
+        fn: (() => unknown) | undefined,
+      ): string | undefined => {
+        if (typeof fn !== "function") return undefined;
+        try {
+          const value = fn.call(ownerSession);
+          return typeof value === "string" && value.length > 0
+            ? value
+            : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      const selfSessionFile = readOwnerSession(ownerSession?.getSessionFile);
+      const rootTitle = readOwnerSession(ownerSession?.getSessionName);
+      const persistNode = readWorktreeEnabled(
+        owner.cwd ?? process.cwd(),
+        agentDirNow,
+      ).enabled;
+      let prepared: ChildSessionPrepared;
+      try {
+        prepared = prepareChildSession({
+          agentDir: agentDirNow,
+          rootId: storeRootId,
+          cwd: owner.cwd ?? process.cwd(),
+          role: "orchestrator",
+          title: `[wt] orchestrator ${row.ref}`,
+          task: row.text,
+          refs: { milestoneRef: row.ref, planPath },
+          parentNodeId: "root",
+          ...(selfSessionFile === undefined
+            ? {}
+            : { parentSessionFile: selfSessionFile }),
+          ...(selfSessionFile === undefined
+            ? {}
+            : { rootSessionFile: selfSessionFile }),
+          ...(rootTitle === undefined ? {} : { rootTitle }),
+          persistNode,
+        });
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          code: "worktree",
+          text: `The Orchestrator session worktree could not be prepared: ${
+            error instanceof Error ? error.message : String(error)
+          }. Nothing was dispatched.`,
+        };
+      }
+      const begun = beginOrchestrator(
+        directorRun as DirectorRun,
+        row.ref,
+        prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId },
+        { maxOrchestratorAttempts: cfg.maxOrchestratorAttempts },
+      );
+      if (!begun.ok) {
+        prepared.release("failed");
+        return { ok: false, code: "orchestrator_cap", text: begun.reason };
+      }
+      directorRun = begun.value;
+      persistState();
+      updateStatusIfBound();
       const dispatched = await dispatchOrchestratorChild({
         cwd: owner.cwd ?? process.cwd(),
-        agentDir: getAgentDir(),
+        agentDir: agentDirNow,
         modelRef: {
           provider: model.provider,
           id: model.id,
@@ -18977,52 +19898,100 @@ export default function workflowExtension(
           owner.modelRegistry?.find?.(provider, id),
         selfExtensionPath: fileURLToPath(import.meta.url),
         ...(parentToolSurface ? { parentToolSurface } : {}),
-        rootSessionId: rootId,
-        parentSessionId: rootId,
+        rootSessionId,
+        parentSessionId: rootSessionId,
+        rootId: storeRootId,
+        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        sessionId: prepared.sessionId,
+        sessionManager: prepared.sessionManager,
         milestoneRef: row.ref,
         milestoneText: row.text,
         planPath,
         planHash: expectedHash,
-        orchestratorAttempts: row.orchestratorAttempts,
+        orchestratorAttempts: preAttempts,
         maxOrchestratorAttempts: cfg.maxOrchestratorAttempts,
       });
       if (!dispatched.ok) {
+        prepared.release("failed");
         return { ok: false, code: dispatched.code, text: dispatched.error };
       }
       const childSession = dispatched.child.child;
       if (!childSession) {
+        prepared.release("failed");
         return {
           ok: false,
           code: "no_child",
           text: "The Orchestrator child was created without a session handle.",
         };
       }
+      prepared.finalize(childSession.sessionFile);
+      directorChildNodeId = prepared.nodeId;
       directorChildSession = childSession as typeof directorChildSession;
-      directorChild = createDirectorChildController();
+      directorChild = createDirectorChildController({
+        timeouts: {
+          starting: cfg.orchestratorTimeoutMs,
+          running: cfg.orchestratorTimeoutMs,
+          question_pending: cfg.orchestratorTimeoutMs,
+        },
+      });
       directorChild.begin("orchestrator", row.ref);
+      directorChild.markStarted();
       try {
-        await childSession.prompt(dispatched.kickoff);
-        directorChild.markStarted();
+        const outcome = await promptDirectorChildWithTimeout({
+          controller: directorChild,
+          child: childSession,
+          text: dispatched.kickoff,
+          timeoutMs: cfg.orchestratorTimeoutMs,
+        });
+        if (outcome === "timeout") prepared.release("failed");
       } catch (error: unknown) {
+        prepared.release("failed");
         directorChild.markFailed(
           error instanceof Error ? error.message : String(error),
         );
       }
       const record = readDirectorChildSettlement(childSession.sessionFile);
       const report = record?.kind === "report" ? record.report : undefined;
+      const currentRun = directorRun as DirectorRun;
+      if (report?.kind === "run_end") {
+        directorChild?.markRunEnd(report);
+        const ended = runEnded(currentRun, row.ref, report);
+        directorRun = ended.ok ? ended.value : currentRun;
+        persistState();
+        updateStatusIfBound();
+        return {
+          ok: true,
+          text: `Orchestrator run_end recorded for milestone ${row.ref}. Call director_accept.`,
+        };
+      }
+      if (report?.kind === "failed") {
+        directorChild?.markFailed("the Orchestrator reported failed");
+        const diagnostic = directorChildDiagnostic(row.ref);
+        const failedRow = failMilestone(
+          currentRun,
+          row.ref,
+          "the Orchestrator reported failed",
+          report,
+        );
+        directorRun = failedRow.ok ? failedRow.value : currentRun;
+        persistState();
+        updateStatusIfBound();
+        releaseDirectorChildNode("failed");
+        return {
+          ok: false,
+          code: "child_failed",
+          text: `The Orchestrator reported failed for milestone ${row.ref}. ${diagnostic.text}`,
+          details: diagnostic.details,
+        };
+      }
+      // No terminal report: the row stays retryable in `orchestrator` with the
+      // same evidence a Planner failure carries.
+      const diagnostic = directorChildDiagnostic(row.ref);
       directorRun = {
-        ...run,
-        rows: run.rows.map((candidate) =>
+        ...currentRun,
+        rows: currentRun.rows.map((candidate) =>
           candidate.ref === row.ref
-            ? {
-                ...candidate,
-                status:
-                  report?.kind === "failed"
-                    ? ("failed" as const)
-                    : ("orchestrator" as const),
-                ...(report ? { lastReport: report } : {}),
-                orchestratorAttempts: candidate.orchestratorAttempts + 1,
-              }
+            ? { ...candidate, status: "orchestrator" as const }
             : candidate,
         ),
         currentRef: row.ref,
@@ -19033,9 +20002,8 @@ export default function workflowExtension(
       updateStatusIfBound();
       return {
         ok: true,
-        text: report
-          ? `Orchestrator dispatched for milestone ${row.ref}; ${report.kind}. Call director_accept.`
-          : `Orchestrator dispatched for milestone ${row.ref}; awaiting its run_end report. Call director_accept when it settles.`,
+        text: `Orchestrator dispatched for milestone ${row.ref}; no terminal report yet. Call director_accept after it settles. ${diagnostic.text}`,
+        details: diagnostic.details,
       };
     },
     accept: async (input) => {
@@ -19053,13 +20021,16 @@ export default function workflowExtension(
       const record = readDirectorChildSettlement(
         directorChildSession?.sessionFile,
       );
-      const report =
-        record?.kind === "report" ? record.report : row.lastReport;
+      // The settlement is the only acceptance source: a `lastReport`-only
+      // fallback turned a missing file into a permanent `not_ready`.
+      const report = record?.kind === "report" ? record.report : undefined;
       if (!report || report.kind !== "run_end") {
+        const diagnostic = directorChildDiagnostic(row.ref);
         return {
           ok: false,
           code: "not_ready",
-          text: "The Orchestrator has not reported run_end yet.",
+          text: `The Orchestrator has not reported run_end yet. ${diagnostic.text}`,
+          details: diagnostic.details,
         };
       }
       const outcomes: Awaited<ReturnType<typeof applyDirectorCommit>>[] = [];
@@ -19205,6 +20176,7 @@ export default function workflowExtension(
         text: `Director aborted: ${interrupted} open milestone(s) interrupted.${input.reason ? ` Reason: ${input.reason}` : ""}`,
       };
     },
+    steer: async (input) => steerDirectorChild(input.text),
   });
   for (const spec of DIRECTOR_TOOLS) {
     pi.registerTool({
@@ -19620,6 +20592,17 @@ export default function workflowExtension(
               nodeId: sessionLineage.nodeId,
               patch: {
                 status: "paused",
+                activity: {
+                  ...(readNode(
+                    reviewAgentDir(),
+                    sessionLineage.rootId,
+                    sessionLineage.nodeId,
+                  )?.activity ?? {}),
+                  tool: "question",
+                  step: `question ${record.questions.length}`,
+                  todos: { done: 1, total: 4 },
+                  lastAt: Date.now(),
+                },
                 refs: {
                   ...(sessionLineage.planPath === undefined
                     ? {}
@@ -20397,46 +21380,11 @@ export default function workflowExtension(
     } catch {
       /* a branch read failure must not block an ordinary session */
     }
-    // Read-only session worktree: identity + live widget. session_start only
-    // reads the store; the root record is created by the first prepare.
+    // Read-only session worktree: identity + live widget. The gate is
+    // re-evaluated after authoring binds a run (`syncWorktreeGate`).
     try {
-      const branch = (ctx.sessionManager.getBranch() as unknown[]) ?? [];
-      const identity = readWorktreeIdentity(branch);
-      const identityValue = identity?.ok ? identity.identity : undefined;
-      const resolved = readWorktreeEnabled(
-        (currentSessionCtx as any)?.cwd ?? process.cwd(),
-        reviewAgentDir(),
-      );
-      const legacyChild = isChildSession() && identityValue === undefined;
-      worktreeWidgetEnabled = resolved.enabled && !legacyChild;
-      worktreeWidgetNodeId = identityValue?.nodeId;
-      worktreeWidgetRootId =
-        identityValue?.rootId ??
-        sanitizeWorktreeId(sessionRefFor()) ??
-        `root-${process.pid}`;
-      if (worktreeWidgetEnabled) {
-        refreshWorktreeWidget(ctx);
-        if (worktreeWidgetTimer) clearInterval(worktreeWidgetTimer);
-        worktreeWidgetTimer = setInterval(() => {
-          refreshWorktreeWidget(ctx);
-          try {
-            const nodes = worktreeWidgetRootId
-              ? listNodes(reviewAgentDir(), worktreeWidgetRootId)
-              : [];
-            if (!nodes.some((node) => isLiveStatus(node.status))) {
-              if (worktreeWidgetTimer) {
-                clearInterval(worktreeWidgetTimer);
-                worktreeWidgetTimer = undefined;
-              }
-            }
-          } catch {
-            /* the ticker is best-effort */
-          }
-        }, 1_000);
-        (worktreeWidgetTimer as { unref?: () => void }).unref?.();
-      } else {
-        setWorkflowWidget(ctx.ui, "workflow-worktree", []);
-      }
+      worktreeGateCheckedAt = 0;
+      syncWorktreeGate(ctx, { force: true });
     } catch (_e) {
       void _e;
     }
@@ -20631,7 +21579,7 @@ export default function workflowExtension(
                   directorRun = interruptRun(directorRun);
                   directorIntent = false;
                 }
-                const rootId = sessionLineage?.rootId;
+                const rootId = currentReviewWorktreeRootId();
                 if (rootId) {
                   for (const row of directorRun.rows) {
                     for (const nodeId of [
@@ -20640,11 +21588,13 @@ export default function workflowExtension(
                     ]) {
                       if (!nodeId) continue;
                       try {
-                        updateWorktreeNode({
+                        // The live child is gone after a reload: a `paused`
+                        // node would otherwise repaint forever.
+                        releaseWorktreeNode({
                           agentDir: reviewAgentDir(),
                           rootId,
                           nodeId,
-                          patch: { status: "paused" },
+                          status: "cancelled",
                         });
                       } catch (_e) {
                         void _e;
@@ -23707,6 +24657,10 @@ export default function workflowExtension(
     }
     manager?.appendCustomEntry?.(WORKFLOW_REPORT_ENTRY, report);
     if (sessionLineage.rootId && sessionLineage.nodeId) {
+      const closed = run.rows.filter(
+        (row) =>
+          row.disposition !== undefined || row.acceptance.status === "accepted",
+      ).length;
       try {
         updateWorktreeNode({
           agentDir: reviewAgentDir(),
@@ -23714,6 +24668,19 @@ export default function workflowExtension(
           nodeId: sessionLineage.nodeId,
           patch: {
             status: "reported",
+            activity: {
+              ...(readNode(
+                reviewAgentDir(),
+                sessionLineage.rootId,
+                sessionLineage.nodeId,
+              )?.activity ?? {}),
+              tool: "run_end",
+              step: `${closed}/${run.rows.length} rows closed`,
+              ...(run.rows.length === 0
+                ? {}
+                : { todos: { done: closed, total: run.rows.length } }),
+              lastAt: Date.now(),
+            },
             refs: {
               runId: run.runId,
               ...(sessionLineage.milestoneRef === undefined
@@ -23725,6 +24692,40 @@ export default function workflowExtension(
       } catch {
         /* the report is the durable record; the node is best-effort */
       }
+    }
+  }
+
+  /** Mirror the Orchestrator's closed/total rows onto its worktree node. */
+  function syncOrchestratorNodeProgress(): void {
+    const run = orchestratorRun;
+    if (!run || !sessionLineage?.rootId || !sessionLineage.nodeId) return;
+    const closed = run.rows.filter(
+      (row) =>
+        row.disposition !== undefined || row.acceptance.status === "accepted",
+    ).length;
+    try {
+      updateWorktreeNode({
+        agentDir: reviewAgentDir(),
+        rootId: sessionLineage.rootId,
+        nodeId: sessionLineage.nodeId,
+        patch: {
+          activity: {
+            ...(readNode(
+              reviewAgentDir(),
+              sessionLineage.rootId,
+              sessionLineage.nodeId,
+            )?.activity ?? {}),
+            tool: "orchestrator",
+            step: `${closed}/${run.rows.length} rows closed`,
+            ...(run.rows.length === 0
+              ? {}
+              : { todos: { done: closed, total: run.rows.length } }),
+            lastAt: Date.now(),
+          },
+        },
+      });
+    } catch {
+      /* best-effort */
     }
   }
 
@@ -25788,6 +26789,11 @@ export default function workflowExtension(
     if (!currentSessionCtx) return;
     try {
       updateStatus(currentSessionCtx);
+    } catch (_e) {
+      void _e;
+    }
+    try {
+      syncWorktreeGate(currentSessionCtx);
     } catch (_e) {
       void _e;
     }

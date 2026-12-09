@@ -218,6 +218,7 @@ export function beginPlanner(
   run: DirectorRun,
   ref: string,
   caps: Pick<DirectorRunCaps, "maxPlannerAttempts">,
+  input: { nodeId?: string } = {},
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
@@ -237,6 +238,7 @@ export function beginPlanner(
         ...current,
         status: "planner",
         plannerAttempts: current.plannerAttempts + 1,
+        ...(input.nodeId === undefined ? {} : { plannerNodeId: input.nodeId }),
         startedAt: current.startedAt ?? Date.now(),
       })),
       currentRef: ref,
@@ -412,6 +414,7 @@ export function failMilestone(
   run: DirectorRun,
   ref: string,
   reason: string,
+  report?: WorkflowReport,
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
@@ -423,6 +426,7 @@ export function failMilestone(
         ...current,
         status: "failed",
         notes: reason,
+        ...(report === undefined ? {} : { lastReport: report }),
         endedAt: Date.now(),
       })),
       currentRef: undefined,

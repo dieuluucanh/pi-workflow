@@ -42,11 +42,11 @@ function writeJson(filePath: string, value: unknown): void {
   fs.writeFileSync(filePath, JSON.stringify(value), "utf8");
 }
 
-test("defaults to disabled when neither settings file exists", () => {
+test("defaults to enabled when neither settings file exists", () => {
   const layout = makeLayout();
   try {
     const resolved = readWorktreeEnabled(layout.cwd, layout.agentDir);
-    assert.equal(resolved.enabled, false);
+    assert.equal(resolved.enabled, true);
     assert.equal(resolved.sources.enabled, "default");
     assert.equal(resolved.sources.global, false);
     assert.equal(resolved.sources.project, false);
@@ -85,7 +85,7 @@ test("project false overrides global true field by field", () => {
   }
 });
 
-test("an invalid value is disabled with a diagnostic", () => {
+test("an invalid value resolves to the default (true) with a diagnostic", () => {
   const layout = makeLayout();
   try {
     writeJson(layout.globalPath, { workflow: { worktree: { enabled: true } } });
@@ -93,7 +93,7 @@ test("an invalid value is disabled with a diagnostic", () => {
       workflow: { worktree: { enabled: "yes" } },
     });
     const resolved = readWorktreeEnabled(layout.cwd, layout.agentDir);
-    assert.equal(resolved.enabled, false);
+    assert.equal(resolved.enabled, true);
     assert.equal(resolved.sources.enabled, "project");
     assert.equal(resolved.diagnostics.length, 1);
     assert.match(resolved.diagnostics[0] ?? "", /project settings must be a boolean/);
@@ -109,19 +109,19 @@ test("unrelated workflow fragments are ignored", () => {
       workflow: { reviewMode: { enabled: true } },
     });
     const resolved = readWorktreeEnabled(layout.cwd, layout.agentDir);
-    assert.equal(resolved.enabled, false);
+    assert.equal(resolved.enabled, true);
     assert.equal(resolved.sources.global, false);
   } finally {
     fs.rmSync(layout.root, { recursive: true, force: true });
   }
 });
 
-test("a corrupt settings file falls back to disabled", () => {
+test("a corrupt settings file falls back to the default (true)", () => {
   const layout = makeLayout();
   try {
     fs.writeFileSync(layout.globalPath, "{not json", "utf8");
     const resolved = readWorktreeEnabled(layout.cwd, layout.agentDir);
-    assert.equal(resolved.enabled, false);
+    assert.equal(resolved.enabled, true);
     assert.equal(resolved.sources.enabled, "default");
   } finally {
     fs.rmSync(layout.root, { recursive: true, force: true });

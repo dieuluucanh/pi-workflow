@@ -14,8 +14,12 @@ import {
   worktreeCompletionItems,
 } from "./worktree-command.ts";
 
-test("defaults to status and parses the three read-only verbs", () => {
-  assert.deepEqual(parseWorktreeInvocation(""), { ok: true, value: { verb: "status" } });
+test("defaults to open and parses the overlay/read-only verbs", () => {
+  assert.deepEqual(parseWorktreeInvocation(""), { ok: true, value: { verb: "open" } });
+  assert.deepEqual(parseWorktreeInvocation("open"), {
+    ok: true,
+    value: { verb: "open" },
+  });
   assert.deepEqual(parseWorktreeInvocation("status"), {
     ok: true,
     value: { verb: "status" },
@@ -45,23 +49,24 @@ test("refuses missing/extra/bad arguments and unknown verbs", () => {
   }
 });
 
-test("help names the verbs, the opt-in gate and the read-only rule", () => {
+test("help names the verbs, the on-by-default rollback and the read-only rule", () => {
   const help = formatWorktreeHelp();
   assert.match(help, /\/worktree tree/);
-  assert.match(help, /workflow\.worktree\.enabled=true/);
+  assert.match(help, /workflow\.worktree\.enabled=false/);
+  assert.match(help, /On by default/);
   assert.match(help, /read-only/);
 });
 
-test("the disabled notice names the exact setting", () => {
+test("the disabled notice names the exact rollback setting", () => {
   const notice = disabledWorktreeNotice();
   assert.match(notice, /Session worktree is disabled/);
-  assert.match(notice, /workflow\.worktree\.enabled=true/);
+  assert.match(notice, /workflow\.worktree\.enabled=false/);
 });
 
 test("completions offer verbs first and node ids after show", () => {
   assert.deepEqual(
     worktreeCompletionItems("").map((item) => item.value),
-    ["status", "tree", "show", "help"],
+    ["open", "status", "tree", "show", "help"],
   );
   assert.deepEqual(
     worktreeCompletionItems("tr").map((item) => item.value),

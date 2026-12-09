@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { fakeSdk } from "./test-support.ts";
 import { createInProcessChildSession } from "./in-process-child.ts";
 import {
+  prepareChildSession,
   prepareWorktreeNode,
   recordWorktreeActivity,
   setWorktreeNodeStatus,
@@ -453,6 +454,80 @@ test("a duplicate session id is refused by the store", () => {
         }),
       /already owned/,
     );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("prepareChildSession without persistNode writes no store record", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const { sdk } = fakeSdk({});
+    const prepared = prepareChildSession({
+      agentDir: tmp.agentDir,
+      rootId: "root-nostore",
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+      persistNode: false,
+    });
+    assert.equal(prepared.node, undefined);
+    assert.equal(prepared.nodeId, undefined);
+    const manager = prepared.sessionManager(sdk, prepared.sessionId);
+    const paths = worktreeStorePaths(tmp.agentDir, "root-nostore");
+    assert.equal(typeof manager.getSessionFile?.(), "string");
+    assert.equal(fs.existsSync(paths.rootFile), false);
+    assert.equal(fs.existsSync(paths.rootNodeFile), false);
+    assert.deepEqual(listNodes(tmp.agentDir, "root-nostore"), []);
+    prepared.finalize("ignored.jsonl");
+    prepared.release("failed");
+    assert.deepEqual(listNodes(tmp.agentDir, "root-nostore"), []);
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("prepareChildSession persists the node when asked and skips the parent check when not", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const prepared = prepareChildSession({
+      agentDir: tmp.agentDir,
+      rootId: "root-store",
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+      parentNodeId: "root",
+      persistNode: true,
+    });
+    assert.equal(prepared.node?.status, "starting");
+    assert.equal(prepared.nodeId, prepared.node?.nodeId);
+    assert.equal(listNodes(tmp.agentDir, "root-store").length, 2);
+    prepared.finalize("/tmp/child.jsonl");
+    assert.equal(
+      readNode(tmp.agentDir, "root-store", prepared.nodeId as string)?.status,
+      "running",
+    );
+    prepared.release("failed");
+    assert.equal(
+      readNode(tmp.agentDir, "root-store", prepared.nodeId as string)?.status,
+      "failed",
+    );
+
+    const disabled = prepareChildSession({
+      agentDir: tmp.agentDir,
+      rootId: "root-store",
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+      parentNodeId: "planner-missing",
+      persistNode: false,
+    });
+    assert.equal(disabled.node, undefined);
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });
   }

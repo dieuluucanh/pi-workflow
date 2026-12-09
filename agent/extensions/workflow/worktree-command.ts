@@ -9,7 +9,7 @@
 
 import { sanitizeWorktreeId } from "./worktree-model.ts";
 
-export const WORKTREE_VERBS = ["status", "tree", "show", "help"] as const;
+export const WORKTREE_VERBS = ["open", "status", "tree", "show", "help"] as const;
 
 export type WorktreeVerb = (typeof WORKTREE_VERBS)[number];
 
@@ -30,22 +30,23 @@ export interface WorktreeCompletionItem {
 }
 
 const VERB_DESCRIPTIONS: Record<WorktreeVerb, string> = {
+  open: "live read-only tree + pause/resume/abort/steer controls",
   status: "compact status of this session's worktree",
   tree: "full indented tree (max 40 rows)",
   show: "detail for one node (read-only)",
   help: "show this help",
 };
 
-/** Parse `/worktree [status|tree|show <nodeId>|help]`. Never throws. */
+/** Parse `/worktree [open|status|tree|show <nodeId>|help]`. Never throws. */
 export function parseWorktreeInvocation(args: string): WorktreeParseResult {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return { ok: true, value: { verb: "status" } };
+  if (tokens.length === 0) return { ok: true, value: { verb: "open" } };
   const rawVerb = (tokens[0] ?? "").toLowerCase();
   if (rawVerb === "help" || rawVerb === "--help" || rawVerb === "-h") {
     if (tokens.length > 1) return { ok: false, error: "help takes no arguments" };
     return { ok: true, value: { verb: "help" } };
   }
-  if (rawVerb === "status" || rawVerb === "tree") {
+  if (rawVerb === "open" || rawVerb === "status" || rawVerb === "tree") {
     if (tokens.length > 1) {
       return { ok: false, error: `${rawVerb} takes no arguments` };
     }
@@ -73,20 +74,23 @@ export function parseWorktreeInvocation(args: string): WorktreeParseResult {
 export function formatWorktreeHelp(): string {
   return [
     "/worktree — session worktree (read-only)",
+    "  /worktree                 live tree + pause/resume/abort/steer overlay (Esc closes)",
     "  /worktree status          compact status of this session's tree",
     "  /worktree tree            full indented tree (max 40 rows)",
     "  /worktree show <nodeId>   detail for one node (read-only)",
     "  /worktree help            this help",
     "",
-    "Opt-in: set workflow.worktree.enabled=true in settings.json.",
+    "On by default: set workflow.worktree.enabled=false to opt back into the",
+    "legacy in-memory reviewer/builder path.",
     "Ancestors can inspect; accept/close stays with the direct parent session.",
   ].join("\n");
 }
 
 export function disabledWorktreeNotice(): string {
   return [
-    "Session worktree is disabled.",
-    "Set workflow.worktree.enabled=true in settings.json to persist reviewer and builder child sessions.",
+    "Session worktree is disabled (workflow.worktree.enabled=false).",
+    "Reviewer and Build children run in-memory again; Director children still",
+    "persist their own session file for reports.",
   ].join("\n");
 }
 

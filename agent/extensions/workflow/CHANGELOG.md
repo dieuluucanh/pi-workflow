@@ -1,3 +1,44 @@
+## Unreleased — Director child reports and the session tree (2026-12-08)
+
+- **Fix (critical):** Director children were created with an in-memory
+  `SessionManager`, so `getSessionFile()` was `undefined` and every settlement
+  read (`readDirectorChildSettlement`) returned `undefined`. A Planner that had
+  written a plan was reported as `no_report`, and an Orchestrator could never
+  be accepted. `prepareChildSession` now always creates a durable session under
+  `<agentDir>/worktrees/<rootId>/sessions/`; `persistNode` only controls the
+  `root.json`/`nodes/*.json` records.
+- **Fix:** milestone transitions go through `director-run.ts`
+  (`beginPlanner` now takes a `nodeId`, `planDelivered`, `approveMilestone`,
+  `beginOrchestrator`, `runEnded`, `failMilestone`), so attempts/timeouts/caps
+  are real. A failed/interrupted row is reset through the documented retry
+  transition before dispatch, and the max-th attempt still runs.
+- **Fix:** the configured phase timeouts are enforced while the child runs
+  (prompt-vs-timer race, abort on timeout); `markStarted()` runs before the
+  awaited turn; settlement consults the controller phase (timeout / paused /
+  failed) instead of always writing `failed`. A failure now carries evidence:
+  phase, attempts, node/last tool, the child's last assistant text and its
+  session file, read from the persisted JSONL.
+- **Fix:** `director_accept` reads the same settlement and no longer falls back
+  to a `lastReport` that was never written.
+- **UI:** the session tree now renders `root → planner → reviewer` and
+  `root → orchestrator → builder` with a per-node progress bar, an active-node
+  marker (explicit owned child first, bounded freshness fallback) and frozen
+  elapsed for terminal nodes. The pinned widget shows the full indented tree
+  (up to 10 lines) and switches to the active path while a child is live.
+  `/worktree` opens a live overlay (`p` pause, `r` resume, `a` abort, `s` steer,
+  `e` expand, `Esc` close); `/worktree status` is compact, `/worktree tree` is
+  the full tree.
+- **Defaults:** `workflow.worktree.enabled` now defaults to **true**, so
+  reviewer and Build children persist without configuration. An explicit
+  `false` (global or project) remains the rollback. A prepare failure degrades
+  the reviewer/Build child to the legacy in-memory path with one warning (the
+  Build report never depended on the node/session file); Director
+  planner/orchestrator stay fail-closed because their report is read from the
+  child session file.
+- **Tool surface:** eleven `director_*` tools (`director_steer` added); the
+  steer is rendered as a `workflow-director-transcript` entry. No worktree
+  schema bump — progress reuses the persisted `activity.todos` field.
+
 ## Unreleased — Director in the Terminal cycle (2026-12-08)
 
 - **Terminal** mode cycle is now `Default → Director → Plan → Orchestrator →

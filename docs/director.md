@@ -76,12 +76,15 @@ modify stable profiles just to see Director.
 
 ## Tools
 
-The Director has the **full Build-equivalent** surface plus `/commit`, and ten
-parent tools: `director_start`, `director_dispatch`, `director_answer`,
-`director_feedback`, `director_approve`, `director_accept`, `director_status`,
-`director_retry`, `director_skip`, `director_abort`. It has no
-`plan_revision_done` and no `orchestrator_*`; accepted-row auto-commit remains
-Orchestrator-only.
+The Director has the **full Build-equivalent** surface plus `/commit`, and
+**eleven** parent tools: `director_start`, `director_dispatch`,
+`director_answer`, `director_feedback`, `director_approve`, `director_accept`,
+`director_status`, `director_retry`, `director_skip`, `director_abort`,
+`director_steer`. It has no `plan_revision_done` and no `orchestrator_*`;
+accepted-row auto-commit remains Orchestrator-only. `director_steer` delivers
+one bounded instruction to the live child (queued while it is paused and
+rendered as a `workflow-director-transcript` entry); `/director pause`,
+`/director resume` and `/director steer <text>` expose the same controls.
 
 ## Loop
 
@@ -114,12 +117,31 @@ Orchestrator-only.
 `maxPlanFeedbackRounds` 5, `plannerTimeoutMs` 1,800,000,
 `orchestratorTimeoutMs` 5,400,000.
 
-- A question that exceeds its phase timeout fails the milestone.
+- **Timeouts are enforced while the child runs.** The awaited turn races the
+  configured `plannerTimeoutMs`/`orchestratorTimeoutMs`; a timeout aborts the
+  child and settles the row `failed` with `code: "timeout"` (never
+  `no_report`). The question/feedback waits use the same race.
+- **Settlement consults the phase.** `timeout` → retryable failed row; `paused`
+  → the row keeps its status and the warm child survives; `question_pending` /
+  `plan_ready` → the recorded settlement; anything else → `failed` +
+  `no_report` **plus** the diagnostic.
+- **A failure carries evidence:** phase, attempts, node/last tool, the child's
+  last assistant text and the absolute child session file (read from the
+  persisted JSONL) appear in the tool text, `details` and `director_status`.
+- **Attempts and caps are real.** Dispatch increments through `beginPlanner` /
+  `beginOrchestrator`; the max-th attempt still runs and the (max+1)-th is
+  refused. Dispatching a `failed`/`interrupted` milestone first applies the
+  documented retry reset.
 - An over-cap dispatch refuses before creating a child.
 - An incomplete run retries once (`director_retry`); a second retry refuses.
+- `/director pause` aborts the in-flight turn and keeps the warm session;
+  `/director resume` waits for that abort to settle, marks the phase running,
+  and re-prompts with the queued steer (if any). `markResumed` runs before the
+  awaited re-prompt so the timeout clock applies again. Resume from
+  `question_pending` is refused — answer it with `director_answer`.
 - A reload marks a `running`/`paused` run `interrupted` (a live child cannot
-  survive the reload), pauses its worktree nodes, and refuses to silently
-  resume a child. `/director resume` resets the current milestone to `pending`.
+  survive the reload), releases its child nodes `cancelled`, and refuses to
+  silently resume a child.
 - `/director abort` marks every open milestone `interrupted`; `/director skip`
   closes the current one `skipped`.
 
@@ -133,11 +155,16 @@ machine, caps, TODO projection and restore codec live in `director-run.ts`
 
 ## Worktree
 
-The session worktree is schema **v2** (v1 records remain readable): roles
-`planner` and `orchestrator`, refs `planHash`/`verdict`/`questionId`/
-`milestoneRef`, `WORKTREE_MAX_DEPTH = 2`, and parent/role/depth validation in
-`prepareWorktreeNode`. The read-only tree renders `root → planner → reviewer`
-and `root → orchestrator → builder`.
+The session worktree is **on by default** (`workflow.worktree.enabled=false` is
+the rollback) and schema **v2** (v1 records remain readable): roles `planner`
+and `orchestrator`, refs `planHash`/`verdict`/`questionId`/`milestoneRef`,
+`WORKTREE_MAX_DEPTH = 2`, and parent/role/depth validation in
+`prepareWorktreeNode`. Director children always persist their session file (the
+report is read from it); `persistNode` decides whether the store records are
+written. The tree renders `root → planner → reviewer` and
+`root → orchestrator → builder` with a progress bar per node; `/worktree` opens
+the live overlay (pause/resume/abort/steer) and `/worktree status|tree|show`
+stay read-only.
 
 ## Commit bridge
 

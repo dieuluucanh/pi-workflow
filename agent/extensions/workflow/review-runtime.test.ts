@@ -145,3 +145,17 @@ test("worktree: prepare/finalize on success and accepted teardown is first-wins"
   );
   assert.equal(calls.includes("release:cancelled"), false);
 });
+
+test("a throwing worktree prepare degrades to the in-memory reviewer", async () => {
+  const { runtime, capture } = makeRuntime({
+    worktree: {
+      prepare: () => {
+        throw new Error("disk full");
+      },
+    },
+  });
+  // The reviewer does not need the node/session file: the round must start and
+  // no worktree `SessionManager.create` may run for it.
+  assert.equal(await runtime.ensureStarted(), true);
+  assert.deepEqual(capture.sessionManagerCreates, []);
+});

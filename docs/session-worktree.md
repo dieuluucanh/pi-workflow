@@ -1,23 +1,31 @@
-# Session worktree (opt-in, v2)
+# Session worktree (default on, v2)
 
 The session worktree gives the shipped child loops a durable session
 substrate: each planner, reviewer, orchestrator and Build child is a normal Pi
 session with its own file, id, `parentSession` header, immutable identity entry,
-status and transcript. The feature is **opt-in** and does not change the
-default loops.
+status and transcript. It is **on by default**; reviewer and Build children use
+it without configuration.
 
-## Enable
+## Enable / rollback
 
 ```json
-{ "workflow": { "worktree": { "enabled": true } } }
+{ "workflow": { "worktree": { "enabled": false } } }
 ```
 
 `workflow.worktree.enabled` is read by `readWorktreeEnabled(cwd, agentDir)` in
 `worktree-config.ts` with the usual precedence: defaults < global
 `<agentDir>/settings.json` < project `<cwd>/.pi/settings.json`. The default is
-`false`; an invalid value is `false` with a diagnostic. Setting it back to
-`false` is the complete rollback: the legacy in-memory child path is used and
-no store is read or written.
+`true`; an invalid value resolves to `true` with a diagnostic. An explicit
+`false` (global or project) is the rollback: no store record and no reviewer/
+Build child session is written, and those children use the legacy in-memory
+path again. Director planner/orchestrator children are unaffected — their
+report channel always persists its own session file under
+`worktrees/<rootId>/sessions/`.
+
+A prepare failure never refuses the work on the default path: the reviewer and
+the Build child degrade to the legacy in-memory session with one warning plus a
+`workflow-worktree-diagnostic` entry. Director planner/orchestrator children
+stay fail-closed because their settlement is read from `sessionFile`.
 
 ## Node graph
 
@@ -52,6 +60,10 @@ mode, not a node.
 - `ensureRoot` writes `root.json` and `nodes/root.json` on the first
   `prepareWorktreeNode`, not on `session_start`. The root row is
   `[wt] root` (or the session name); a `--no-session` root omits `sessionFile`.
+- **Growth:** there is no cap or pruning. One node plus one full child session
+  file is written per reviewer round and per Build attempt, and retained for the
+  session (v2 has no archive). This is deliberate; the escape is the explicit
+  `false` rollback above, or deleting `<agentDir>/worktrees/<rootId>/`.
 - Writes are temp-file + `rename` with a small Windows retry. There is no
   mailbox, cursor, lease or archive in v2.
 
@@ -85,7 +97,15 @@ demotes those old markers).
 
 ## Lifecycle
 
-`prepareWorktreeNode(input)` returns the one contract both loops use:
+Two entry points share one body:
+
+- `prepareWorktreeNode(input)` — the shipped loops' entry point (store record +
+  session);
+- `prepareChildSession({ …, persistNode })` — always creates the file-backed
+  session and writes `root.json`/`nodes/*.json` only when `persistNode` is true
+  (used by Director children, whose report is read from the session file).
+
+`prepareWorktreeNode(input)` returns the contract both loops use:
 
 ```ts
 interface WorktreePrepared {
@@ -108,12 +128,23 @@ keeps the warm session; resume writes `running` on the same node.
 
 ## Visibility
 
-- `workflow-worktree` (1-3 lines, `aboveEditor`) shows the direct children with
-  role, status, current tool, TODO step and elapsed; a `+N descendants` roll-up;
-  inside a child it also shows one parent line. A 1 s ticker runs only while a
-  node is live and stops when nothing is running.
-- `/worktree` prints the full indented tree (max 40 rows) and
-  `/worktree show <nodeId>` prints one node detail.
+- `workflow-worktree` (`aboveEditor`, up to 10 lines) renders the **full
+  indented tree** from the root node: status glyph, role/label, a progress bar
+  (`▓▓▓░░░░░ 3/7`, from the persisted `activity.todos`), the current tool/step,
+  the model and the elapsed time. Elapsed freezes at a terminal status. The
+  header reads the root node's status and settled/total milestones. While a
+  child is live the widget switches to the active node's ancestor path (≤4
+  lines); with nothing live it shows the tree. One 1 s `unref()`ed clock
+  repaints it and stops when neither a run is bound nor an owned node is live.
+- The **active marker** is an explicit `activeNodeId` from the live, owned child
+  (Director child node id, or the prepared builder/reviewer node). Only for
+  nodes this session does not own does a bounded `activity.lastAt` freshness
+  window (≤15 s) apply; a terminal node is never active.
+- `Ctrl`-free commands: `/worktree` opens the live **overlay** (↑/↓ select, `e`
+  expand/collapse, `p` pause, `r` resume, `a` abort, `s` steer, `Esc` close),
+  `/worktree status` prints the compact form, `/worktree tree` the full tree
+  (max 40 rows), and `/worktree show <nodeId>` one node's detail (session file,
+  progress, refs).
 - The store is root-scoped and the renderer is depth-agnostic, so an ancestor
   reads every descendant directly; there is no propagation chain. v1 ships
   two-level topologies; a synthetic deeper store is tested view-only.
@@ -133,6 +164,7 @@ worktree identity.
 `worktree-model.test.ts`, `worktree-config.test.ts`, `worktree-store.test.ts`,
 `worktree-ledger.test.ts`, `worktree-session.test.ts`, `worktree-view.test.ts`,
 `worktree-command.test.ts`, `worktree-wiring.test.ts`,
+`child-session-control.test.ts`, `director-command.test.ts`,
 `review-node.integration.test.ts`, `session-lineage.test.ts`,
 `planner-child.test.ts`, `director-protocol.test.ts`,
 `director-child-controller.test.ts`, `director-commit.test.ts`, plus the

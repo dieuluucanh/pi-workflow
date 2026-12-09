@@ -116,24 +116,32 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 
 Mode commands (`/plan`, `/build`, `/default`) and the `Tab` / `Ctrl+Alt+P` shortcuts are refused while a **reviewer round or review-owned handoff** owns the turn — `running`, `paused`, or a handoff produced by `/review`/Review Mode, or applying one (Tab still completes a visible suggestion list); see [Controlling a running review](#controlling-a-running-review). A **plain plan handoff** (Review Mode off) does not lock modes or prompts: switching or typing a new prompt supersedes it, and the plan file stays on disk.
 
-## Session worktree (opt-in)
+## Session worktree (default on)
 
-`workflow.worktree.enabled` (default `false`) makes the reviewer and each Build
+`workflow.worktree.enabled` (default `true`) makes the reviewer and each Build
 child a real persisted Pi session: own file under
 `<agentDir>/worktrees/<rootId>/sessions`, `parentSession` header, immutable
 `worktree-node` identity, and a durable node record. The two shipped loops keep
 their exact semantics; only the session substrate, lineage and visibility
 change.
 
-- `/worktree` prints the read-only tree; `/worktree show <nodeId>` prints one
-  node. A compact `workflow-worktree` widget shows live children and a
-  `+N descendants` roll-up. Ancestors are read-only; accept/close stays with the
-  direct parent's existing domain tools.
+- `/worktree` opens a live read-only overlay (pause/resume/abort/steer for the
+  direct child); `/worktree status` prints the compact form, `/worktree tree`
+  the full tree and `/worktree show <nodeId>` one node. The pinned
+  `workflow-worktree` widget renders the full indented tree with a per-node
+  progress bar and an active-node marker. Ancestors are read-only; accept/close
+  stays with the direct parent's existing domain tools.
 - Child sessions are **not** listed by `/resume` (dedicated store dir), which is
   what prevents a second writer. After a run, open the printed file with
   `pi --session <path>` if needed.
-- Rollback: set `workflow.worktree.enabled=false`; the legacy in-memory child
-  path is used and no store is read or written.
+- Rollback: set `workflow.worktree.enabled=false`; reviewer and Build children
+  return to the legacy in-memory path and no store record is written. Director
+  planner/orchestrator children still persist their session file for reports.
+  A prepare failure degrades the reviewer/Build child with one warning rather
+  than refusing the work.
+- There is no cap or pruning: one node plus one full child session file is kept
+  per reviewer round and per Build attempt for the session. Delete
+  `<agentDir>/worktrees/<rootId>/` to reclaim it.
 - See [docs/session-worktree.md](../../../docs/session-worktree.md) for the
   store, identity entry, lifecycle and the deferred Director-era surface.
 
@@ -152,7 +160,7 @@ every phase; leaving Director is refused while the run is `running`/`paused` or
 a child owns custody. `/role` and `/profile` show Director before Planner. The
 Director is not a child session: the human's session is the root, and worktree
 depth is capped at 2. It keeps the full Build-equivalent surface and
-`/commit`, plus ten `director_*` tools; accepted-row auto-commit stays
+`/commit`, plus eleven `director_*` tools; accepted-row auto-commit stays
 Orchestrator-only. A nested Orchestrator records bounded
 `DirectorCommitRequest`s instead of touching Git, and `director_accept` applies
 them through the shared `row-commit.ts` helper. See

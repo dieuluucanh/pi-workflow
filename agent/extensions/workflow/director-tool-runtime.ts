@@ -90,6 +90,14 @@ export function validateDirectorToolInput(
       if (!reason) return { ok: false, error: "reason is required" };
       return { ok: true, value: { reason } };
     }
+    case "director_steer": {
+      const text = nonEmpty(params.text);
+      if (!text) return { ok: false, error: "text is required" };
+      if (text.length > 2_000) {
+        return { ok: false, error: "text must be at most 2000 characters" };
+      }
+      return { ok: true, value: { text } };
+    }
     case "director_retry": {
       if (
         params.instructions !== undefined &&
@@ -150,6 +158,8 @@ export interface DirectorToolPorts {
   retry(input: { instructions?: string }): Promise<DirectorToolResult>;
   skip(input: { reason: string }): Promise<DirectorToolResult>;
   abort(input: { reason: string }): Promise<DirectorToolResult>;
+  /** Steer/queue one instruction for the live Director child. */
+  steer(input: { text: string }): Promise<DirectorToolResult>;
 }
 
 export interface DirectorToolRuntime {
@@ -208,6 +218,8 @@ export function createDirectorToolRuntime(
           return ports.skip({ reason: validated.value.reason as string });
         case "director_abort":
           return ports.abort({ reason: validated.value.reason as string });
+        case "director_steer":
+          return ports.steer({ text: validated.value.text as string });
       }
     },
   };

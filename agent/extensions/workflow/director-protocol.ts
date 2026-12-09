@@ -536,3 +536,81 @@ export function readDirectorChildSettlement(
   }
   return undefined;
 }
+
+/** How much of the child transcript tail the diagnostic reads. */
+export const CHILD_TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+
+/** Collapse control characters and bound the text for a one-line diagnostic. */
+function sanitizeAssistantText(text: string, maxChars: number): string {
+  let out = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    out += code < 32 && code !== 9 && code !== 10 && code !== 13 ? " " : ch;
+  }
+  const collapsed = out.replace(/[ \t]+/g, " ").trim();
+  return collapsed.length > maxChars ? collapsed.slice(0, maxChars) : collapsed;
+}
+
+/**
+ * Read the newest assistant text from a child's session JSONL. Bounded to the
+ * tail of the file, so a long transcript is never fully loaded; malformed
+ * lines are skipped and a missing/unreadable file yields `undefined`.
+ */
+export function readChildLastAssistant(
+  sessionFile: string | undefined,
+  maxChars = 2_000,
+): string | undefined {
+  if (!sessionFile) return undefined;
+  let fd: number | undefined;
+  try {
+    const size = fs.statSync(sessionFile).size;
+    const start = Math.max(0, size - CHILD_TRANSCRIPT_TAIL_BYTES);
+    const length = size - start;
+    if (length <= 0) return undefined;
+    const buffer = Buffer.alloc(length);
+    fd = fs.openSync(sessionFile, "r");
+    fs.readSync(fd, buffer, 0, length, start);
+    const lines = buffer.toString("utf8").split(/\r?\n/);
+    // A tail read can start mid-line; that fragment is not a JSON record.
+    if (start > 0) lines.shift();
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      const line = lines[index]?.trim();
+      if (!line) continue;
+      let entry: unknown;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isRecord(entry) || entry.type !== "message") continue;
+      const message = entry.message;
+      if (!isRecord(message) || message.role !== "assistant") continue;
+      const content = message.content;
+      let text = "";
+      if (typeof content === "string") {
+        text = content;
+      } else if (Array.isArray(content)) {
+        text = content
+          .filter(isRecord)
+          .filter((part) => part.type === "text" && typeof part.text === "string")
+          .map((part) => String(part.text))
+          .join("\n");
+      }
+      const clean = sanitizeAssistantText(text, maxChars);
+      if (!clean) continue;
+      return clean;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* close is best-effort */
+      }
+    }
+  }
+}
+

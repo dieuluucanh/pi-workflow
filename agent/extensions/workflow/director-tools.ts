@@ -23,7 +23,8 @@ export type DirectorToolName =
   | "director_status"
   | "director_retry"
   | "director_skip"
-  | "director_abort";
+  | "director_abort"
+  | "director_steer";
 
 export interface DirectorToolSpec {
   name: DirectorToolName;
@@ -174,6 +175,19 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
         reason: STRING("Why the child is being stopped."),
       },
       required: ["reason"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "director_steer",
+    description:
+      "Send one bounded instruction to the live Director child. While it is running the message steers the current turn; while it is paused the message is queued and delivered by /director resume. Refused when no child is live.",
+    parameters: {
+      type: "object",
+      properties: {
+        text: STRING("Concrete instruction for the child (bounded)."),
+      },
+      required: ["text"],
       additionalProperties: false,
     },
   },

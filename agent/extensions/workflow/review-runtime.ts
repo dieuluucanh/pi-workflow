@@ -174,6 +174,14 @@ export interface ReviewRuntimeDeps {
   worktree?: {
     prepare: () => WorktreePrepared;
   };
+  /**
+   * Display-only diagnostic for a prepare fallback. Any thrown error degrades
+   * the reviewer to the legacy in-memory session with one warning.
+   */
+  appendWorktreeDiagnostic?: (input: {
+    scope: "reviewer" | "builder";
+    message: string;
+  }) => void;
 }
 
 /**
@@ -1142,7 +1150,28 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           );
         }
 
-        worktreePrepared = deps.worktree?.prepare();
+        try {
+          worktreePrepared = deps.worktree?.prepare();
+        } catch (error: unknown) {
+          // Default-on: a worktree hiccup must not fail the review. The reviewer
+          // does not need the node/session file, so degrade to the legacy path.
+          const message =
+            error instanceof Error ? error.message : String(error);
+          try {
+            deps.log(
+              `Session worktree unavailable; continuing with an in-memory reviewer: ${message}`,
+              "warning",
+            );
+          } catch {
+            /* display-only */
+          }
+          try {
+            deps.appendWorktreeDiagnostic?.({ scope: "reviewer", message });
+          } catch {
+            /* display-only */
+          }
+          worktreePrepared = undefined;
+        }
         const createOptions: CreateReviewSessionOptions = {
           cwd: deps.cwd,
           agentDir: deps.agentDir,

@@ -6,8 +6,8 @@
  * plus `reviewConfigPaths`) so global and project files keep the same
  * precedence as the other workflow blocks: defaults < global < project.
  *
- * An invalid value is never silently treated as enabled. It falls back to
- * `false` and reports a diagnostic, so a typo cannot persist child sessions.
+ * An invalid value resolves to the new default (`true`) with a diagnostic, so a
+ * typo is visible instead of silently rewriting the feature's state.
  */
 
 import * as fs from "node:fs";
@@ -68,15 +68,15 @@ function readEnabled(
   const value = raw.enabled;
   if (typeof value === "boolean") return value;
   diagnostics.push(
-    `workflow.worktree.enabled in ${scope} settings must be a boolean; treating it as false`,
+    `workflow.worktree.enabled in ${scope} settings must be a boolean; using the default (true)`,
   );
-  return false;
+  return true;
 }
 
 /**
- * Resolve the effective opt-in flag from disk. Never throws: a missing or
- * corrupt file is the default (`false`), and every invalid `enabled` value is
- * named in `diagnostics`.
+ * Resolve the effective flag from disk. Never throws: a missing or corrupt
+ * file is the default (`true`), and every invalid `enabled` value is named in
+ * `diagnostics`.
  */
 export function readWorktreeEnabled(
   cwd: string,
@@ -90,7 +90,7 @@ export function readWorktreeEnabled(
   const globalValue = readEnabled(globalRaw, "global", diagnostics);
   const projectValue = readEnabled(projectRaw, "project", diagnostics);
 
-  let enabled = false;
+  let enabled = true;
   let enabledSource: WorktreeEnabledSource = "default";
   if (projectValue !== undefined) {
     enabled = projectValue;
