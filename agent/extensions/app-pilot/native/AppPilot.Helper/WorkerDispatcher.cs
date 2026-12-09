@@ -103,8 +103,8 @@ internal sealed class WorkerDispatcher(int workerPid, string workerStartUtcTicks
         int? consumed = null;
         long? staged = null;
         string kind = "unknown";
-        WorkerResponse Reply(string status, string code, string outcome, object? data = null) =>
-            new(NativeWire.Version, req.Id, status, code, req.Owner, req.SessionId, data, new(kind, outcome, consumed, staged));
+        WorkerResponse Reply(string status, string code, string outcome, object? data = null, string? postcondition = null) =>
+            new(NativeWire.Version, req.Id, status, code, req.Owner, req.SessionId, data, new(kind, outcome, consumed, staged, postcondition));
         if (_verifier is null || _guardian is null || !req.HasPayload) return Reply("denied", "GRANT_CHANNEL_UNAVAILABLE", "refused");
 
         GrantEnvelope envelope;
@@ -129,7 +129,7 @@ internal sealed class WorkerDispatcher(int workerPid, string workerStartUtcTicks
                 var result = dispatchInput(_verifier, wire, _guardian);
                 return result.Delivery switch
                 {
-                    InputDelivery.Delivered => Reply("ok", result.Code, "delivered"),
+                    InputDelivery.Delivered => Reply("ok", result.Code, "delivered", null, result.Postcondition.ToString().ToLowerInvariant()),
                     InputDelivery.NoInput => Reply("ok", result.Code, "no-input"),
                     InputDelivery.NotDelivered => Reply("denied", result.Code, "refused"),
                     _ => Reply("error", result.Code, "uncertain")

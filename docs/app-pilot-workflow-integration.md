@@ -53,7 +53,7 @@ end of the extraction/integration work (the same pre-existing entries).
 
 1. `tests/standalone-task.test.ts` imported the excluded Workflow bridge. That
    one test was re-anchored on the package's **real exports**: the
-   `APP_PILOT_MODEL_GUIDANCE` constant, the actual 11-tool/`/app-pilot`
+   `APP_PILOT_MODEL_GUIDANCE` constant, the actual 12-tool/`/app-pilot`
    registration, and the real plan-tool `promptGuidelines`. It no longer claims
    cross-package parity; that coverage lives in the workflow
    `app-pilot-live-ceiling.test.ts` and `app-pilot-plan-gate.test.ts` tests.

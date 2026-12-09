@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import { AppPilotConsentAuthority, createAppPilotRoleCeiling, narrowChildConsentRequest, type ConfirmedGrantApproval, type ConsentPrompt, type ConsentRequest, type ConsentScope, type HumanCapturePolicy, type LiveRoleCeiling } from "./consent.ts";
 import { createAppPilotProviderGate, runGuardedAppPilotEffect, type AppPilotLiveContext } from "./enforcement.ts";
 import { APP_PILOT_CONTRACT_VERSION, type AppPilotTaskIdentity } from "./contracts.ts";
@@ -7,10 +8,11 @@ import { decodeDiscovery, decodeCapture, NATIVE_PRIVACY_COVERAGE, type ExactObse
 import { randomBytes } from "node:crypto";
 import type { NativeGrantWire } from "./native-grant-wire.ts";
 import type { InputIntent } from "./input.ts";
+import { recheckInputDelivery, type AppPilotInputBindingPolicy, type AppPilotTargetView } from "./input-binding.ts";
 import { AppPilotEvidenceStore, redactPngRegions, type EvidenceMetadata, type SafeActionLog } from "./evidence-store.ts";
 import { APP_PILOT_PRIVACY_MAP_MAX_LIFETIME_MS, createApprovedPrivacyMap, privacyMapAllows, privacyMaskRegions, recheckPrivacyMap, type ApprovedPrivacyMap, type HumanPrivacyApproval, type NativePrivacyMap, type PrivacyViewIdentity } from "./privacy-map.ts";
 import { APP_PILOT_ACTION_LIMIT_DEFAULT, AppPilotBackendError, type AppPilotBackend, type AppPilotBackendSession } from "./backend.ts";
-import { canonicalWindowsInputPayload, createWindowsAppPilotBackend, evaluateWindowsInput, windowsHelperTransportIdentity, windowsHumanInputAction, windowsNativeTicks } from "./windows-backend.ts";
+import { canonicalWindowsInputPayload, createWindowsAppPilotBackend, evaluateWindowsInput, windowsHelperTransportIdentity, windowsHumanInputAction, windowsNativeTicks, windowsTicksToEpochMs } from "./windows-backend.ts";
 import type { AppPilotConfigValues } from "./config.ts";
 import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 import { AppPilotTaskLifecycle, type TaskCustodyOutcome } from "./task-lifecycle.ts";
@@ -61,9 +63,12 @@ export class AppPilotSessionRuntime {
   readonly #evidence: AppPilotEvidenceStore;
   /** View-bound privacy maps for captures that are still live in this exact attempt. */
   readonly #privacyMaps = new Map<string, ApprovedPrivacyMap>();
+  /** Construction-time beta policy; host handoff is refused while it is set. */
+  readonly #betaEffects: boolean;
 
   constructor(host: RuntimeHost, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling?: LiveRoleCeiling, trustedTask?: AppPilotTaskIdentity, config?: AppPilotConfigValues, backend?: AppPilotBackend) {
     this.#host = host;
+    this.#betaEffects = config?.mode === "beta";
     this.#snapshot = snapshot(host, this.generation);
     const identity = trustedTask ?? { rootId: this.generation, taskId: "standalone-app-pilot", attemptId: this.generation, sessionId: this.#snapshot.sessionId, environmentId: environmentId(this.#snapshot.cwd) };
     if (![identity.rootId, identity.taskId, identity.attemptId, identity.sessionId, identity.environmentId].every((value) => typeof value === "string" && value.length > 0 && value.length <= 128) || identity.sessionId !== this.#snapshot.sessionId) throw new TypeError("trusted AppPilot task identity must match the live host session");
@@ -81,10 +86,12 @@ export class AppPilotSessionRuntime {
     const evidencePolicy = config ? { retentionMs: Math.min(DEFAULT_EVIDENCE_POLICY.retentionMs, config.evidenceRetentionDays * 24 * 60 * 60 * 1000), maxBytes: Math.min(DEFAULT_EVIDENCE_POLICY.maxBytes, config.evidenceMaxMiB * 1024 * 1024) } : undefined;
     this.#evidence = new AppPilotEvidenceStore({ owner: this.identity.taskId, sessionId: this.identity.sessionId, attemptId: this.identity.attemptId }, { ...(host.evidenceDirectory ? { baseDirectory: host.evidenceDirectory } : {}), ...(evidencePolicy ? { policy: evidencePolicy } : {}) });
     // Passive until the first native attempt: opening the journal performs no I/O here.
-    const nativePort = host.journalNativePort ?? (host.journalHostPath ? createWin32JournalNativePort({ executable: host.journalHostPath }) : undefined);
+    const journalDirectory = host.journalDirectory ? path.resolve(host.journalDirectory) : undefined;
+    const nativePort = host.journalNativePort ?? (host.journalHostPath ? createWin32JournalNativePort({ executable: host.journalHostPath, root: journalDirectory }) : undefined);
     const journalOptions = {
       ...(nativePort ? { nativePort } : {}),
       ...(host.journalQualification === undefined ? {} : { qualification: host.journalQualification }),
+      betaUnqualifiedEffects: this.#betaEffects,
     };
     this.#journal = host.journalDirectory ? new AppPilotExecutionJournal(host.journalDirectory, journalOptions) : undefined;
     this.#custody = this.#journal ? createJournalCustody(this.#journal, () => ({
@@ -214,6 +221,18 @@ export class AppPilotSessionRuntime {
     return Object.freeze(this.#evidence.logs.slice(0, 500).map((row) => Object.freeze({ actionId: row.actionId, frameId: row.frameId, action: row.action, outcome: row.outcome, createdAt: row.createdAt })));
   }
   async logAction(action: string, frameId: string, outcome: "captured" | "blocked" | "failed"): Promise<void> { await this.#lifecycle.runOwned(() => this.#evidence.logAction(action, frameId, outcome)); }
+  /** Bounded refusal code in the existing action log; never content or secrets. */
+  logRefusal(code: string): void {
+    if (!this.#active) return;
+    const bounded = String(code).replace(/[^A-Za-z0-9_:.-]/gu, "_").slice(0, 64);
+    if (!bounded) return;
+    void this.#evidence.logAction(`refusal:${bounded}`, "none", "blocked").catch(() => {});
+  }
+  /** Last bounded refusal code from the existing action log, or null. */
+  lastRefusalCode(): string | null {
+    const row = this.#evidence.logs.slice().reverse().find((entry) => entry.action.startsWith("refusal:"));
+    return row ? row.action.slice("refusal:".length) : null;
+  }
   /** Own the whole composite pipeline as one tracked lifecycle operation, registered before its first await.
    *  A refused registration (already fenced/stopped/not-live) performs no work at all and is reported as a
    *  fail-closed denial instead of a detached rejection; the pipeline body never runs in that case. The
@@ -261,9 +280,28 @@ export class AppPilotSessionRuntime {
    * host-supplied fact and the store clearance is re-checked at admission.
    */
   journalStatus() {
-    if (!this.#journal) return Object.freeze({ supplied: false as const, port: "none" as const, qualified: false, writeThrough: false, noReplace: false, lockFilePersistent: false, ownerAclVerified: false, blocker: "JOURNAL_NOT_SUPPLIED" as const });
+    if (!this.#journal) return Object.freeze({ supplied: false as const, port: "none" as const, qualified: false, betaEffects: false, writeThrough: false, noReplace: false, lockFilePersistent: false, ownerAclVerified: false, blocker: "JOURNAL_NOT_SUPPLIED" as const });
     const described = this.#journal.describe();
-    return Object.freeze({ supplied: true as const, ...described, blocker: described.qualified ? null : "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" as const });
+    return Object.freeze({ supplied: true as const, ...described, betaEffects: this.#journal.betaEffectsEnabled, blocker: described.qualified ? null : "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" as const });
+  }
+
+  /** Human-only custody inspection; never a model tool. */
+  async journalStoreStatus() { return this.#journal ? this.#journal.inspect() : undefined; }
+
+  /** Human-only acknowledgment that a held attempt's outcome is unknown. It never settles it or authorizes it. */
+  async acknowledgeUnknownCustody(input: Readonly<{ run: string; attempt: string; confirmation: string }>): Promise<{ acknowledged: boolean; reason?: string; run?: string; attempt?: string }> {
+    if (!this.#journal) return { acknowledged: false, reason: "JOURNAL_NOT_SUPPLIED" };
+    if (!this.#betaEffects) return { acknowledged: false, reason: "BETA_MODE_REQUIRED" };
+    if (this.#nativeClient) return { acknowledged: false, reason: "HELPER_LIVE" };
+    const lifecycle = this.#lifecycle.status();
+    if (lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) return { acknowledged: false, reason: "WORKER_LIVE" };
+    try {
+      const result = await this.#journal.acknowledgeUnknownAttempt(input);
+      return { acknowledged: true, run: result.run, attempt: result.attempt };
+    } catch (error) {
+      const reason = error && typeof error === "object" && "code" in error ? String((error as { code: unknown }).code) : "ACKNOWLEDGEMENT_FAILED";
+      return { acknowledged: false, reason };
+    }
   }
   isCurrent(): boolean {
     if (!this.#active) return false;
@@ -305,6 +343,7 @@ export class AppPilotSessionRuntime {
     expiresAt: number;
     approval: ConfirmedGrantApproval;
   }): Promise<{ granted: boolean; handle?: object; reason: string }> {
+    if (this.#betaEffects) return { granted: false, reason: "BETA_HOST_HANDOFF_REFUSED" };
     if (!this.isCurrent() || !this.#host.model) {
       return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
     }
@@ -390,7 +429,7 @@ export class AppPilotSessionRuntime {
       const stillAllowed = this.isCurrent() && after.allowed;
       if (receipt.outcome === "no-input") return { allowed: stillAllowed, reason: stillAllowed ? result.code : "AUTHORITY_REVOKED_DURING_NATIVE_ADMISSION", delivery: "no-input" };
       if (!stillAllowed) return { allowed: false, reason: "AUTHORITY_REVOKED_DURING_NATIVE_ADMISSION", delivery: "uncertain" };
-      return { allowed: true, reason: result.code, delivery: "delivered" };
+      return { allowed: true, reason: result.code, delivery: "delivered", postcondition: receipt.postcondition ?? "unverified" };
     } catch (error) {
       if (error instanceof NativeInputNotDispatched) { this.invalidate(); return { allowed: false, reason: "NATIVE_INPUT_NOT_DISPATCHED", delivery: "not-delivered" }; }
       if (!this.isCurrent()) return { allowed: false, reason: "STALE_RUNTIME_IDENTITY", delivery: "uncertain" };
@@ -476,13 +515,19 @@ export function discoverTrustedAppPilotAdapter(version: typeof APP_PILOT_RUNTIME
   return Object.freeze({ version, runtime, capabilities: createAppPilotNodeCapabilityFactory(runtime) });
 }
 
-type NativeInputOutcome = { allowed: boolean; reason: string; delivery: "not-delivered" | "no-input" | "delivered" | "uncertain" };
+type NativeInputOutcome = { allowed: boolean; reason: string; delivery: "not-delivered" | "no-input" | "delivered" | "uncertain"; postcondition?: "verified" | "failed" | "unverified" };
+export type AppPilotNativeInputExpectation = Readonly<{
+  /** The exact model-seen view; for native windows `frameId` is the approved scene digest. */
+  view: AppPilotTargetView;
+  policy: AppPilotInputBindingPolicy;
+  payloadDigest: string;
+}>;
 export type AppPilotNodeCapabilityFactory = Readonly<{
   observeNative(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, deliver: (observation: unknown) => Promise<unknown>, signal?: AbortSignal): Promise<{ allowed: boolean; reason: string; delivered?: unknown }>;
   observe<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
   disclose<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
   act<T>(handle: object, operation: AppPilotLiveContext["operation"], target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, perform: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
-  actNative(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, intent: InputIntent): Promise<NativeInputOutcome>;
+  actNative(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, intent: InputIntent, expected?: AppPilotNativeInputExpectation): Promise<NativeInputOutcome>;
   lookupEvidence(handle: object, captureId: string, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }>;
   parentSafeReference(metadata: EvidenceMetadata): Readonly<{ captureId: string; sha256: string; frameId: string; observedFrameId: string; actionId: string; outcome: EvidenceMetadata["outcome"]; width: number; height: number; bounds: EvidenceMetadata["bounds"]; createdAt: number }>;
 }>;
@@ -548,7 +593,7 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
     act: (handle, operation, target, prepare, perform, chunks = 1) => runtime.adapter.run({ ...target, effect: "native-action", operation }, handle, prepare, perform, chunks),
     lookupEvidence: (handle, captureId, target) => runtime.readEvidence(captureId, handle, { ...target, effect: "capture", operation: "capture" }),
     parentSafeReference: (metadata) => Object.freeze({ captureId: metadata.captureId, sha256: metadata.sha256, frameId: metadata.frameId, observedFrameId: metadata.observedFrameId, actionId: metadata.actionId, outcome: metadata.outcome, width: metadata.width, height: metadata.height, bounds: Object.freeze({ ...metadata.bounds }), createdAt: metadata.createdAt }),
-    actNative: (handle, target, frame, intent) => runtime.runOwnedForLifecycle<NativeInputOutcome>(async () => {
+    actNative: (handle, target, frame, intent, expected) => runtime.runOwnedForLifecycle<NativeInputOutcome>(async () => {
       const action = intent?.action;
       if (!windowsHumanInputAction(action)) return { allowed: false, reason: "INPUT_ACTION_UNSUPPORTED", delivery: "not-delivered" };
       const context = { ...target, effect: "native-action" as const, operation: action };
@@ -568,6 +613,22 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
       if (!image || image.privacyCoverage !== NATIVE_PRIVACY_COVERAGE) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_CAPTURE_REPLY", delivery: "not-delivered" }; }
       // Input frame validation uses this capture only in bounded memory; it is neither stored nor disclosed.
       const capturedTarget = Object.freeze({ ...found.target, frameId: image.frameId, capturedAtUtcTicks: image.capturedAtUtcTicks });
+      // Existing modules enforce the model-seen scene; v1 compares the fresh capture to the
+      // approved scene digest exactly (no volatile carve-out) and refuses rather than retargeting.
+      if (expected) {
+        const freshScene = createHash("sha256").update(Buffer.from(image.bytes, "base64")).digest("hex");
+        if (freshScene !== expected.view.frameId) return { allowed: false, reason: "REFRESH_REQUIRED", delivery: "not-delivered" };
+        const capturedAtMs = windowsTicksToEpochMs(image.capturedAtUtcTicks);
+        const probe = Object.freeze({
+          observedAt: Date.now(), surface: expected.view.surface, surfaceId: expected.view.surfaceId, surfaceGeneration: expected.view.surfaceGeneration,
+          tabId: null, frameId: freshScene, frameCapturedAt: capturedAtMs, targetId: expected.view.targetId, processId: expected.view.processId,
+          processStartTime: expected.view.processStartTime, origin: expected.view.origin, contentRect: image.bounds, dpiX: image.bounds.dpiX, dpiY: image.bounds.dpiY,
+          foreground: true, modal: "approved-target" as const, backend: expected.policy.backend, guardian: expected.policy.guardian,
+          containment: "unproven" as const, payloadDigest: expected.payloadDigest,
+        });
+        const drift = recheckInputDelivery(probe, { view: expected.view, operation: action, policy: expected.policy, payloadDigest: expected.payloadDigest, now: Date.now() });
+        if (drift) return { allowed: false, reason: drift.requiresFreshObservation ? "REFRESH_REQUIRED" : drift.code, delivery: "not-delivered" };
+      }
       // Fresh target/frame/DPI policy is evaluated by the Windows backend, never inline here.
       const proposalCheck = evaluateWindowsInput(capturedTarget, intent);
       if (!proposalCheck.allowed) return { allowed: false, reason: proposalCheck.code, delivery: "not-delivered" };

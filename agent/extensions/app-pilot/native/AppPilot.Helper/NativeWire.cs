@@ -67,7 +67,8 @@ internal sealed record WorkerResponse([property: JsonPropertyName("version")] in
 internal sealed record AdmissionReceipt([property: JsonPropertyName("kind")] string Kind, [property: JsonPropertyName("outcome")] string Outcome,
     // Null means this request consumed no sequence; it never reports a previous request's consumption.
     [property: JsonPropertyName("consumedSequence"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] int? ConsumedSequence,
-    [property: JsonPropertyName("stagedGuardianSequence"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? StagedGuardianSequence);
+    [property: JsonPropertyName("stagedGuardianSequence"), JsonIgnore(Condition = JsonIgnoreCondition.Never)] long? StagedGuardianSequence,
+    [property: JsonPropertyName("postcondition"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Postcondition = null);
 internal sealed record HelloPayload([property: JsonPropertyName("workerStartUtcTicks")] string WorkerStartUtcTicks);
 internal sealed record StatusPayload([property: JsonPropertyName("grants")] int Grants, [property: JsonPropertyName("supportedOperations")] string[] SupportedOperations);
 internal sealed record GrantInitialization([property: JsonPropertyName("version")] int Version, [property: JsonPropertyName("owner")] string Owner,

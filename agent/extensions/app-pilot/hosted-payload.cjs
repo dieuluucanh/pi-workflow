@@ -24,6 +24,7 @@ exports.WINDOWS_X64_PLATFORM = Object.freeze({
     sdk: "10.0.404",
     bundle: "native/artifacts/win-x64",
     helper: "AppPilot.Helper.exe",
+    journalHost: "AppPilot.JournalHost.exe",
     executableFormat: "pe32+amd64",
     capabilities: Object.freeze(["observe", "capture", "input", "cleanup"]),
     unavailableCapabilities: Object.freeze(["launch"]),
@@ -69,7 +70,7 @@ function selectNativePlatform(query = {}) {
 function nativeBundleSegments(descriptor = exports.WINDOWS_X64_PLATFORM) {
     return Object.freeze(descriptor.bundle.split("/"));
 }
-/** Exact manifest keys a schema-2 asset manifest may carry. */
+/** Exact manifest keys a schema-3 asset manifest may carry. */
 exports.NATIVE_ASSET_MANIFEST_KEYS = Object.freeze([
     "schema",
     "package",
@@ -79,6 +80,7 @@ exports.NATIVE_ASSET_MANIFEST_KEYS = Object.freeze([
     "sdk",
     "selfContained",
     "helper",
+    "journalHost",
     "capabilities",
     "files",
 ]);

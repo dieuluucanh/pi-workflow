@@ -21,6 +21,10 @@ internal static class AuthenticatedInputDispatcher
             !NativeWire.Tick(wire.CapturedAtUtcTicks, out long captured)) return new(InputDelivery.NotDelivered, "INVALID_SIGNED_INPUT_TARGET");
         var target = new WindowIdentity(wire.ProcessId, start, unchecked((long)hwnd), new AppIdentity("win32", wire.App, wire.App, null));
         var frame = new InputFrame(target, new PhysicalRect(wire.X, wire.Y, wire.Width, wire.Height), wire.DpiX, wire.DpiY, wire.FrameId, captured);
+        // The helper ledger, not the host's self-assertion, proves this exact frame was captured
+        // by this verifier and is consumed once here.
+        try { AuthenticatedObservationDispatcher.RequireCapturedInputFrame(verifier, wire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); }
+        catch (InvalidOperationException ex) { return new(InputDelivery.NotDelivered, ex.Message); }
         var request = new InputRequest(payload.Operation, frame, payload.X, payload.Y, payload.EndX, payload.EndY, payload.Amount, payload.Text, payload.Chord?.ToArray(), payload.WaitMs);
         var authorization = new AuthenticatedInputAuthorization(verifier, wire, request);
         // Expected validation errors are exclusively before delivery. NativeInput handles

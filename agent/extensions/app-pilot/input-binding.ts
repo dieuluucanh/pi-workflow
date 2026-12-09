@@ -32,6 +32,14 @@ export const APP_PILOT_INPUT_MAX_PAYLOAD_BYTES = 900;
 export const APP_PILOT_INPUT_SURFACES = Object.freeze(["win32-window", "edge-browser"] as const);
 export type AppPilotInputSurface = (typeof APP_PILOT_INPUT_SURFACES)[number];
 
+/** The trusted v1 standalone policy for a plain Windows window; never model-supplied. */
+export const APP_PILOT_WINDOWS_INPUT_POLICY = Object.freeze({
+  allowedSurfaces: Object.freeze(["win32-window"] as AppPilotInputSurface[]),
+  browserOrigin: null,
+  backend: "windows-native",
+  guardian: "windows-cleanup-guardian",
+}) satisfies AppPilotInputBindingPolicy;
+
 export type AppPilotInputBindingCode =
   | "INPUT_BINDING_OK"
   | "INPUT_PROPOSAL_INVALID"

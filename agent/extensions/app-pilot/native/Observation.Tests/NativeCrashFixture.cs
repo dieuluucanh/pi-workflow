@@ -9,7 +9,7 @@ namespace AppPilot.Observation.Tests;
 /// <summary>Opt-in real-process test. This operates only on a newly launched AppPilot Fixture.App.</summary>
 internal static class NativeCrashFixture
 {
-    private sealed record Frame(int Version, string Owner, string Session, long Generation, long Sequence = 0, string Action = "", string FrameId = "", string Tag = "", int WorkerPid = 0, string WorkerStartUtcTicks = "", int GuardianPid = 0, string GuardianStartUtcTicks = "", int GrantSequence = 0, string PayloadDigest = "");
+    private sealed record Frame(int Version, string Owner, string Session, long Generation, long Sequence = 0, string Action = "", string FrameId = "", string Tag = "", int WorkerPid = 0, string WorkerStartUtcTicks = "", int GuardianPid = 0, string GuardianStartUtcTicks = "", int GrantSequence = 0, string PayloadDigest = "", int X = 0, int Y = 0, int Width = 0, int Height = 0, uint DpiX = 0, uint DpiY = 0, string CapturedAtUtcTicks = "");
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
@@ -68,11 +68,13 @@ internal static class NativeCrashFixture
             foreach (var scenario in new[] { (Operation: "chord", OwnerPipeDeath: false), (Operation: "drag", OwnerPipeDeath: false), (Operation: "chord", OwnerPipeDeath: true) })
             {
                 string operation = scenario.Operation;
-                frame = observation.Capture(window.Identity);
                 string owner = Guid.NewGuid().ToString("N").PadLeft(64, '0');
                 string session = "native-crash-" + Guid.NewGuid().ToString("N");
                 long generation = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 int buttonX = (int)(buttonRect.Left + buttonRect.Width / 2), buttonY = (int)(buttonRect.Top + buttonRect.Height / 2);
+                // Start the worker before the guardian handshake, then send it the fresh frame
+                // only after READY/ARM. A frame captured before the handshake can exceed the
+                // 5 s native input lifetime and be refused as STALE_INPUT_FRAME.
                 worker = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--crash-worker {fixture.Id} {fixtureStart} {window.Identity.Handle} {frame.Bounds.X} {frame.Bounds.Y} {frame.Bounds.Width} {frame.Bounds.Height} {frame.Monitor!.DpiX} {frame.Monitor.DpiY} {frame.FrameId} {frame.CapturedAtUtcTicks} {operation} {buttonX} {buttonY}") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true }) ?? throw new InvalidOperationException("WORKER_START_FAILED");
                 long ownerStart = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
                 guardian = Process.Start(new ProcessStartInfo(helperExe, "--input-guardian") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true }) ?? throw new InvalidOperationException("GUARDIAN_START_FAILED");
@@ -80,7 +82,9 @@ internal static class NativeCrashFixture
                 await NativeWire.WriteFrame(guardian.StandardInput.BaseStream, control, NativeWire.MaxGuardianFrame);
                 GuardianReply ready = await ReadReply(guardian.StandardOutput.BaseStream, TimeSpan.FromSeconds(8));
                 if (ready.Status != "ready" || ready.Code != "GUARDIAN_READY" || ready.Tag is null || ready.Version != NativeWire.Version || ready.Owner != owner || ready.Session != session || ready.Generation != generation || ready.GuardianPid != guardian.Id || ready.OwnerStartUtcTicks != control.OwnerStartUtcTicks || ready.WorkerStartUtcTicks != control.WorkerStartUtcTicks) throw new InvalidOperationException($"GUARDIAN_NOT_READY:{ready.Code}");
-                await WriteFrame(worker.StandardInput.BaseStream, new Frame(1, owner, session, generation, Tag: ready.Tag, WorkerPid: worker.Id, WorkerStartUtcTicks: worker.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), GuardianPid: guardian.Id, GuardianStartUtcTicks: guardian.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                frame = observation.Capture(window.Identity);
+                (buttonX, buttonY) = ((int)(buttonRect.Left + buttonRect.Width / 2), (int)(buttonRect.Top + buttonRect.Height / 2));
+                await WriteFrame(worker.StandardInput.BaseStream, new Frame(1, owner, session, generation, Tag: ready.Tag, WorkerPid: worker.Id, WorkerStartUtcTicks: worker.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), GuardianPid: guardian.Id, GuardianStartUtcTicks: guardian.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), X: frame.Bounds.X, Y: frame.Bounds.Y, Width: frame.Bounds.Width, Height: frame.Bounds.Height, DpiX: frame.Monitor!.DpiX, DpiY: frame.Monitor.DpiY, FrameId: frame.FrameId, CapturedAtUtcTicks: frame.CapturedAtUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
                 string action = operation == "chord" ? "chord" : "drag";
                 string frameId = frame.FrameId;
@@ -90,7 +94,7 @@ internal static class NativeCrashFixture
                 await NativeWire.WriteFrame(guardian.StandardInput.BaseStream, control with { Command = "arm-sequence", Sequence = 1, Action = action, FrameId = frameId, GrantSequence = 1, PayloadDigest = fixtureDigest }, NativeWire.MaxGuardianFrame);
                 GuardianReply armed = await ReadReply(guardian.StandardOutput.BaseStream, TimeSpan.FromSeconds(3));
                 if (armed.Status != "armed" || armed.Code != "INPUT_ARMED" || armed.ConsumedSequence != 1 || armed.GrantSequence != 1 || armed.Action != action || armed.FrameId != frameId || armed.PayloadDigest != fixtureDigest) throw new InvalidOperationException("GUARDIAN_ARM_REJECTED");
-                await WriteFrame(worker.StandardInput.BaseStream, new Frame(1, owner, session, generation, 1, action, frameId, ready.Tag, GrantSequence: 1, PayloadDigest: fixtureDigest));
+                await WriteFrame(worker.StandardInput.BaseStream, new Frame(1, owner, session, generation, 1, action, frameId, ready.Tag, GrantSequence: 1, PayloadDigest: fixtureDigest, X: frame.Bounds.X, Y: frame.Bounds.Y, Width: frame.Bounds.Width, Height: frame.Bounds.Height, DpiX: frame.Monitor!.DpiX, DpiY: frame.Monitor.DpiY, CapturedAtUtcTicks: frame.CapturedAtUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)));
                 string marker = await worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) ?? throw new InvalidOperationException("WORKER_DID_NOT_REACH_SEND_BARRIER");
                 if (marker != "FIRST_NATIVE_EVENT_FORWARDED") throw new InvalidOperationException("WORKER_DID_NOT_FORWARD_NATIVE_EVENT");
                 await WaitForObservedEffect(root, operation, TimeSpan.FromSeconds(3));
@@ -186,7 +190,12 @@ internal static class NativeCrashFixture
             using var binding = new PrivateGuardianBinding(ready.Owner, ready.Session, ready.Generation, ready.Tag, ready.WorkerPid, ready.WorkerStartUtcTicks, ready.GuardianPid, ready.GuardianStartUtcTicks);
             var armed = ReadControlFrame(control);
             if (!binding.Stage(armed.Owner, armed.Session, armed.Generation, armed.Sequence, armed.GrantSequence, armed.Action, armed.FrameId, armed.PayloadDigest, armed.Tag)) throw new InvalidOperationException("GUARDIAN_ARM_BINDING_REJECTED");
-            InputRequest request = a[12] == "chord" ? new("chord", target, Chord: ["CTRL", "A"]) : new("drag", target, int.Parse(a[13]), int.Parse(a[14]), target.Bounds.X + target.Bounds.Width - 40, target.Bounds.Y + target.Bounds.Height - 40);
+            // Prefer the fresh post-handshake frame the owner sends with the arm; the spawn-time
+            // args remain a fallback for a fixed fixture flow.
+            var frame = armed.Width > 0 && armed.Height > 0 && armed.FrameId.Length > 0
+                ? new InputFrame(identity, new PhysicalRect(armed.X, armed.Y, armed.Width, armed.Height), armed.DpiX, armed.DpiY, armed.FrameId, long.Parse(armed.CapturedAtUtcTicks, System.Globalization.CultureInfo.InvariantCulture))
+                : target;
+            InputRequest request = a[12] == "chord" ? new("chord", frame, Chord: ["CTRL", "A"]) : new("drag", frame, int.Parse(a[13]), int.Parse(a[14]), frame.Bounds.X + frame.Bounds.Width - 40, frame.Bounds.Y + frame.Bounds.Height - 40);
             _ = DispatchSignedInput(request, binding, new FirstEventBarrierPlatform());
             return 3; // Reaching this means the barrier unexpectedly returned.
         }
@@ -212,6 +221,9 @@ internal static class NativeCrashFixture
         string signature = Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(key, AuthenticatedGrantVerifier.Canonical(wire))).ToLowerInvariant();
         System.Security.Cryptography.CryptographicOperations.ZeroMemory(key);
         if (!verifier.Accept(wire, signature)) throw new InvalidOperationException("SIGNED_FIXTURE_INPUT_REJECTED");
+        // This harness signs its own frame without running helper discovery; register the exact
+        // frame so the production input ledger check still proves the frame was captured.
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(verifier, wire, now);
         return AuthenticatedInputDispatcher.Dispatch(verifier, wire, guardian, platform);
     }
 

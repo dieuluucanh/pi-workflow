@@ -19,6 +19,24 @@ test("canonical authenticated wire matches shared large-process-start golden vec
   assert.equal(verifyNativeGrantWire({ ...message, payload: changedPayload, payloadDigest: changedDigest }, signature, key), false, "a changed payload plus matching digest still invalidates the canonical signature");
 });
 
+test("canonical wire keeps Unicode, quotes, backslashes and separators byte-stable across JS and .NET", () => {
+  const payload = JSON.stringify({ operation: "type", x: 0, y: 0, endX: 0, endY: 0, amount: 0, text: "a\"b\\c😀漢\u2028\u00a0\ufeff", chord: null, waitMs: 0 });
+  const unicode: NativeGrantWire = { ...message, app: "C:/应用/😀/\"A\"\\B", frame: "look/😀\\漢\u2028\u2029", payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex") };
+  // Shared literal also asserted by the .NET verifier golden test.
+  const expected = '[2,"s","t","a","e","g",7,"9223372036854775807","C:/应用/😀/\\"A\\"\\\\B",42,"9223372036854775806","p","m","discovery","observe","0","","look/😀\\\\漢\u2028\u2029",0,0,0,0,0,0,"0",' + JSON.stringify(payload) + ',"' + unicode.payloadDigest + '","0123456789abcdef0123456789abcdef",1,1000,2000]';
+  assert.equal(canonicalNativeGrantWire(unicode), expected);
+  assert.equal(verifyNativeGrantWire(unicode, signNativeGrantWire(unicode, key), key), true);
+});
+
+test("unpaired UTF-16 surrogates are rejected before signing instead of producing an unadmittable MAC", () => {
+  for (const bad of ["\ud800", "\udc00", "a\ud800b", "\ud800\ud800"]) {
+    const candidate = { ...message, app: bad };
+    assert.throws(() => signNativeGrantWire(candidate, key), /invalid native grant wire/u, `signed lone surrogate ${JSON.stringify(bad)}`);
+  }
+  const badPayload = "{\"text\":\"\ud800\"}";
+  assert.throws(() => signNativeGrantWire({ ...message, payload: badPayload, payloadDigest: createHash("sha256").update(badPayload, "utf8").digest("hex") }, key), /invalid native grant wire/u);
+});
+
 test("private wire verification binds owner/task/environment and rejects forgery, replay, expiry, and excessive lifetime", () => {
   let now = 1000;
   const verifier = new NativeGrantWireVerifier(key, binding, () => now, 1000);

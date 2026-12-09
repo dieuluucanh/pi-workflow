@@ -8,7 +8,7 @@ const path = require("node:path");
 const { createRequire } = require("node:module");
 
 const PACKAGE_NAME = "@dieulc/app-pilot";
-const PACKAGE_VERSION = "0.2.0";
+const PACKAGE_VERSION = "0.3.0-beta.1";
 const ENTRY = "protected-host.ts";
 const CLOSURE = Object.freeze([
   "backend.ts",
@@ -19,6 +19,7 @@ const CLOSURE = Object.freeze([
   "enforcement.ts",
   "evidence-store.ts",
   "execution-journal.ts",
+  "input-binding.ts",
   "input.ts",
   "launch-catalog.ts",
   "native-assets.ts",

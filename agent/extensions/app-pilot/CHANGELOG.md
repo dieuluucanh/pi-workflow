@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0-beta.1 — local beta (non-durable)
+
+Beta posture only. This build does not claim crash durability or production readiness, and no VM
+hard-cut qualification or live desktop acceptance has been run.
+
+- Explicit beta contract: config schema 4 `mode: "off" | "beta"`, `approval: "session" | "per-action"`,
+  bounded `beta.sessionMinutes`/`beta.sessionActions` (a window over `maxActionsPerSession`); global-only,
+  v3 migration leaves mode off.
+- Beta journal narrows only the external qualification record; the packaged win32 journal host with live
+  `writeThrough`/`noReplace`/`lockFilePersistent`/`ownerAclVerified` and every effect check stay required.
+  Receipts remain `durable:false`/`qualified:false`; custody acknowledgment keeps the old attempt held.
+- Session approval auto-confirms only per-effect sensitive exact-action prompts, bounded by
+  session/binding/scope/target/route/plan step/expiry/cap; scope, plan, revision and broker disclosure
+  still require fresh human decisions.
+- Broker-backed attach/capture for text-only main models; broker disclosure consumption is persisted per
+  runtime so one capture cannot be sent twice.
+- Live client-area/UIA capture fidelity gate (`CAPTURE_FIDELITY_UNPROVEN`, `UIA_CONTENT_UNVERIFIED`) and a
+  human-only `scripts/app-pilot-capture-fidelity.mjs` aggregate diagnostic; no stored attestation or
+  class-name bypass.
+- Host-owned postconditions: model postconditions are removed; a step completes only on a host UIA
+  read-back bound to the exact receipt/step.
+- Beta status/refusal diagnostics, README beta limits, and the unchanged production qualification doc.
+- Deferred: `.github` Windows CI, publication/tagging, VM qualification, live beta matrix.
+
 ## Unreleased — standalone AppPilot delivery (row 14)
 
 - Added `standalone-task.ts`: the shared, Workflow-independent plan/task service. A sealed plan is a

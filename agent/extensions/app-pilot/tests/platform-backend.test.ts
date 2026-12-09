@@ -57,7 +57,7 @@ const throwsCode = (code: string) => (error: unknown) => refusalCode(error) === 
 function host(sessionId: string) {
   return { sessionManager: { getSessionId: () => sessionId, getCwd: () => "C:/work" }, cwd: "C:/work", model: { provider: "p", id: "m" } };
 }
-const config = (maxActionsPerSession = 5) => ({ enabled: true, maxActionsPerSession, evidenceRetentionDays: 1, evidenceMaxMiB: 1 });
+const config = (maxActionsPerSession = 5) => ({ enabled: true, maxActionsPerSession, evidenceRetentionDays: 1, evidenceMaxMiB: 1, mode: "off" as const, approval: "per-action" as const, beta: { sessionMinutes: 15, sessionActions: Math.min(40, maxActionsPerSession) } });
 
 test("the selector table is the one frozen source of native tuples and carries no ambient resolution", () => {
   assert.equal(NATIVE_PLATFORM_TABLE.length, 1);
@@ -244,20 +244,26 @@ test("hosted closure grows from the shared core and exposes no native effect", a
 });
 
 test("asset schema migration is explicit and both directions refuse incompatible bundles", () => {
-  const files = [{ path: "AppPilot.Helper.exe", size: PE.length, sha256: "a".repeat(64), kind: "helper" as const }];
-  const current = { schema: 2, package: "@dieulc/app-pilot", platform: "win-x64", architecture: "AMD64", protocol: NATIVE_PROTOCOL_VERSION, sdk: "10.0.404", selfContained: true, helper: "AppPilot.Helper.exe", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], files };
+  const files = [{ path: "AppPilot.Helper.exe", size: PE.length, sha256: "a".repeat(64), kind: "helper" as const }, { path: "AppPilot.JournalHost.exe", size: PE.length, sha256: "b".repeat(64), kind: "journal-host" as const }];
+  const current = { schema: 3, package: "@dieulc/app-pilot", platform: "win-x64", architecture: "AMD64", protocol: NATIVE_PROTOCOL_VERSION, sdk: "10.0.404", selfContained: true, helper: "AppPilot.Helper.exe", journalHost: "AppPilot.JournalHost.exe", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], files };
   const migrated = migrateNativeAssetManifest(current);
   assert.equal(migrated.migratedFrom, null);
-  assert.equal(migrated.sourceSchema, 2);
+  assert.equal(migrated.sourceSchema, 3);
+  assert.equal(migrated.manifest.journalHost, "AppPilot.JournalHost.exe");
+  const { journalHost: _journalHost, ...schema2 } = current;
+  const migrated2 = migrateNativeAssetManifest({ ...schema2, schema: 2 });
+  assert.equal(migrated2.migratedFrom, 2);
+  assert.equal(migrated2.sourceSchema, 2);
+  assert.equal(migrated2.manifest.journalHost, null);
   assert.deepEqual([...migrated.capabilities], [...WINDOWS_X64_PLATFORM.capabilities]);
-  const { architecture: _architecture, capabilities: _capabilities, ...legacy } = current;
+  const { architecture: _architecture, capabilities: _capabilities, journalHost: _journalHost2, ...legacy } = current;
   const legacyView = migrateNativeAssetManifest({ ...legacy, schema: 1 });
   assert.equal(legacyView.migratedFrom, 1);
   assert.equal(legacyView.sourceSchema, 1);
   assert.equal(legacyView.manifest.architecture, "AMD64");
   assert.deepEqual([...legacyView.capabilities], [...WINDOWS_X64_PLATFORM.capabilities]);
   const refusals: ReadonlyArray<readonly [unknown, string]> = [
-    [{ ...current, schema: 3 }, "NATIVE_ASSET_SCHEMA_UNSUPPORTED"],
+    [{ ...current, schema: 4 }, "NATIVE_ASSET_SCHEMA_UNSUPPORTED"],
     [{ ...current, schema: 0 }, "NATIVE_ASSET_SCHEMA_UNSUPPORTED"],
     [{ ...current, capabilities: ["observe"] }, "NATIVE_ASSET_INVALID"],
     [{ ...current, capabilities: ["observe", "observe"] }, "NATIVE_ASSET_INVALID"],
@@ -271,24 +277,25 @@ test("asset schema migration is explicit and both directions refuse incompatible
     [{ schema: 2 }, "NATIVE_ASSET_INVALID"],
   ];
   for (const [value, code] of refusals) assert.throws(() => migrateNativeAssetManifest(value), (error: unknown) => error instanceof Error && (error as { code?: string }).code === code);
-  assert.match(String((() => { try { migrateNativeAssetManifest({ ...current, schema: 3 }); } catch (error) { return (error as Error).message; } })()), /NATIVE_ASSET_SCHEMA_UNSUPPORTED/);
+  assert.match(String((() => { try { migrateNativeAssetManifest({ ...current, schema: 4 }); } catch (error) { return (error as Error).message; } })()), /NATIVE_ASSET_SCHEMA_UNSUPPORTED/);
 });
 
-async function bundleFixture(t: { after(fn: () => Promise<void>): void }, options: { schema?: 1 | 2; protocol?: number; metadataCapabilities?: string[]; metadataSchema?: 1 | 2; extraFile?: boolean } = {}) {
+async function bundleFixture(t: { after(fn: () => Promise<void>): void }, options: { schema?: 1 | 2 | 3; protocol?: number; metadataCapabilities?: string[]; metadataSchema?: 1 | 2 | 3; extraFile?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "app-pilot-platform-assets-"));
   const bundle = path.join(root, "native", "artifacts", "win-x64");
   await mkdir(bundle, { recursive: true });
   const hash = createHash("sha256").update(PE).digest("hex");
-  const files = [{ path: "AppPilot.Helper.exe", size: PE.length, sha256: hash, kind: "helper" as const }];
+  const schema = options.schema ?? 3;
+  const files = [{ path: "AppPilot.Helper.exe", size: PE.length, sha256: hash, kind: "helper" as const }, ...(schema === 3 ? [{ path: "AppPilot.JournalHost.exe", size: PE.length, sha256: hash, kind: "journal-host" as const }] : [])];
   await writeFile(path.join(bundle, "AppPilot.Helper.exe"), PE);
+  if (schema === 3) await writeFile(path.join(bundle, "AppPilot.JournalHost.exe"), PE);
   if (options.extraFile) await writeFile(path.join(bundle, "unexpected.dll"), PE);
-  const schema = options.schema ?? 2;
   const protocol = options.protocol ?? NATIVE_PROTOCOL_VERSION;
   const base = { schema, package: "@dieulc/app-pilot", platform: "win-x64", protocol, sdk: "10.0.404", selfContained: true, helper: "AppPilot.Helper.exe", files };
-  const manifest = schema === 2 ? { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities] } : base;
+  const manifest = schema === 3 ? { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], journalHost: "AppPilot.JournalHost.exe" } : schema === 2 ? { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities] } : base;
   const metadataSchema = options.metadataSchema ?? schema;
-  const metadataBase = { schema: metadataSchema, package: base.package, platform: base.platform, architecture: "AMD64", sdk: base.sdk, configuration: "Release", runtime: "win-x64", selfContained: true, protocol, helper: base.helper, integrity: "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation", files: files.map(({ path: file, size, sha256 }) => ({ path: file, size, sha256 })) };
-  const metadata = metadataSchema === 2 ? { ...metadataBase, capabilities: options.metadataCapabilities ?? [...WINDOWS_X64_PLATFORM.capabilities] } : metadataBase;
+  const metadataBase = { schema: metadataSchema, package: base.package, platform: base.platform, architecture: "AMD64", sdk: base.sdk, configuration: "Release", runtime: "win-x64", selfContained: true, protocol, helper: base.helper, ...(metadataSchema === 3 ? { journalHost: "AppPilot.JournalHost.exe" } : {}), integrity: "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation", files: files.map(({ path: file, size, sha256 }) => ({ path: file, size, sha256 })) };
+  const metadata = metadataSchema >= 2 ? { ...metadataBase, capabilities: options.metadataCapabilities ?? [...WINDOWS_X64_PLATFORM.capabilities] } : metadataBase;
   await writeFile(path.join(bundle, "app-pilot-native-assets.json"), JSON.stringify(manifest));
   await writeFile(path.join(bundle, "app-pilot-build-metadata.json"), JSON.stringify(metadata));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -298,7 +305,7 @@ async function bundleFixture(t: { after(fn: () => Promise<void>): void }, option
 test("verified schema-2 bundles validate; mixed schema, capability drift and closure tamper refuse", async (t) => {
   const valid = await bundleFixture(t);
   const verified = await validateNativeBundle(valid.executable, valid.root);
-  assert.equal(verified.manifest.schema, 2);
+  assert.equal(verified.manifest.schema, 3);
   assert.equal(verified.migratedFrom, null);
   assert.deepEqual([...verified.capabilities], [...WINDOWS_X64_PLATFORM.capabilities]);
   assert.equal(verified.executable, valid.executable);
@@ -340,9 +347,12 @@ test("Windows HWND/tick/input specifics live behind the backend and stay bounded
   assert.throws(() => windowsNativeTicks(1.5), /lossless UTC ticks/);
   const identity = { pid: 42, processStartTime: 1234, hwnd: "18446744073709551615", identity: { kind: "win32" as const, canonicalId: "C:/APP.EXE" } };
   assert.notEqual(windowsFrameId(identity, { x: 0, y: 0, width: 10, height: 10 }, 1), windowsFrameId(identity, { x: 0, y: 0, width: 10, height: 10 }, 2));
-  const target = { x: 0, y: 0, width: 100, height: 50, dpiX: 96, dpiY: 96, frameId: "a".repeat(64), windowHandle: "18446744073709551615", capturedAtUtcTicks: "1234" };
+  const nowTicks = ((BigInt(Date.now()) + 11644473600000n) * 10_000n).toString();
+  const target = { x: 0, y: 0, width: 100, height: 50, dpiX: 96, dpiY: 96, frameId: "a".repeat(64), windowHandle: "18446744073709551615", capturedAtUtcTicks: nowTicks };
   assert.deepEqual(evaluateWindowsInput(target, { action: "click", point: { x: 10, y: 10 } }), { allowed: true, code: "INPUT_APPROVED" });
   assert.equal(evaluateWindowsInput(target, { action: "click", point: { x: 1000, y: 10 } }).code, "INPUT_POINT_OUT_OF_BOUNDS");
+  // The native capture time is real, not `now`: an old frame cannot be replayed as fresh.
+  assert.equal(evaluateWindowsInput({ ...target, capturedAtUtcTicks: "1234" }, { action: "click", point: { x: 10, y: 10 } }).code, "STALE_INPUT_FRAME");
   assert.deepEqual([...WINDOWS_HUMAN_INPUT_ACTIONS].slice(0, 3), ["focus", "move", "click"]);
   assert.equal(JSON.parse(canonicalWindowsInputPayload({ action: "type", text: "hello" })).text, "hello");
   assert.throws(() => canonicalWindowsInputPayload({ action: "type", text: "x".repeat(513) }), /bounded native input/);

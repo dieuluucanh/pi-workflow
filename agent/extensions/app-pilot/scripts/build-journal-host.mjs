@@ -24,13 +24,14 @@ function fail(message) {
 }
 
 const args = process.argv.slice(2);
+const singleFile = args.includes("--single-file");
 const outputIndex = args.indexOf("--output");
 if (outputIndex < 0 || !args[outputIndex + 1]) fail("--output <absolute directory> is required");
 const output = path.resolve(args[outputIndex + 1]);
 if (!path.isAbsolute(args[outputIndex + 1])) fail("--output must be an absolute path");
 const relative = path.relative(PACKAGE_ROOT, output);
 if (!relative.startsWith("..") && !path.isAbsolute(relative)) fail("--output must be outside the package tree");
-if (output.toLowerCase().startsWith(path.join(PACKAGE_ROOT, "native", "artifacts").toLowerCase())) fail("refusing to write the package's shared native artifact");
+if (output.toLowerCase().startsWith(path.join(PACKAGE_ROOT, "native", "artifacts").toLowerCase())) fail("refusing to write the package's shared native artifact; use --single-file with an external output and pass APP_PILOT_JOURNAL_HOST_EXE to build:native");
 
 const dotnet = process.env.APP_PILOT_DOTNET_EXE;
 if (!dotnet || !path.isAbsolute(dotnet) || !existsSync(dotnet)) fail("APP_PILOT_DOTNET_EXE must be an absolute existing dotnet executable");
@@ -51,7 +52,8 @@ const publish = spawnSync(dotnet, [
   "--runtime", "win-x64",
   "--self-contained", "true",
   "--output", path.join(output, "bin"),
-  "-p:PublishSingleFile=false",
+  "-p:PublishSingleFile=" + (singleFile ? "true" : "false"),
+  ...(singleFile ? ["-p:IncludeNativeLibrariesForSelfExtract=true"] : []),
   "-p:Deterministic=true",
   "-p:ContinuousIntegrationBuild=true",
   "-p:DebugType=None",

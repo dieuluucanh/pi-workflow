@@ -33,6 +33,7 @@ export type NativePlatformDescriptor = Readonly<{
   /** Package-relative bundle directory, POSIX separators in the table. */
   bundle: "native/artifacts/win-x64";
   helper: "AppPilot.Helper.exe";
+  journalHost: "AppPilot.JournalHost.exe";
   executableFormat: "pe32+amd64";
   /** Capabilities this tuple actually implements and verifies. */
   capabilities: NativeCapabilityList;
@@ -51,6 +52,7 @@ export const WINDOWS_X64_PLATFORM: NativePlatformDescriptor = Object.freeze({
   sdk: "10.0.404",
   bundle: "native/artifacts/win-x64",
   helper: "AppPilot.Helper.exe",
+  journalHost: "AppPilot.JournalHost.exe",
   executableFormat: "pe32+amd64",
   capabilities: Object.freeze(["observe", "capture", "input", "cleanup"] as NativeCapability[]),
   unavailableCapabilities: Object.freeze(["launch"] as NativeCapability[]),
@@ -120,7 +122,7 @@ export function nativeBundleSegments(descriptor: NativePlatformDescriptor = WIND
   return Object.freeze(descriptor.bundle.split("/"));
 }
 
-/** Exact manifest keys a schema-2 asset manifest may carry. */
+/** Exact manifest keys a schema-3 asset manifest may carry. */
 export const NATIVE_ASSET_MANIFEST_KEYS = Object.freeze([
   "schema",
   "package",
@@ -130,6 +132,7 @@ export const NATIVE_ASSET_MANIFEST_KEYS = Object.freeze([
   "sdk",
   "selfContained",
   "helper",
+  "journalHost",
   "capabilities",
   "files",
 ] as const);

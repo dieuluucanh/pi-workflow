@@ -12,7 +12,7 @@
  * path, so a refusal here always means no effect was attempted.
  */
 import { createHash } from "node:crypto";
-import { inputExactAction } from "./input-binding.ts";
+import { inputExactAction, AppPilotInputBinding, APP_PILOT_WINDOWS_INPUT_POLICY, type AppPilotInputProposal, type AppPilotTargetView } from "./input-binding.ts";
 import type { InputIntent } from "./input.ts";
 import { canonicalWindowsInputPayload } from "./windows-backend.ts";
 import {
@@ -66,12 +66,18 @@ export type AppPilotStandaloneTarget = Readonly<{
   executableDigest: string;
 }>;
 
+// SAFETY: this module-private sentinel is only compared by identity inside this service; it is
+// never returned to a caller, serialized, or accepted from model/tool input.
+const SESSION_APPROVAL_HANDLE = Object.freeze({ betaSessionApproval: true }) as unknown as AppPilotApprovalHandle;
+
 export type AppPilotStandaloneHostFacts = Readonly<{
   identity: AppPilotTaskIdentity;
   branchId: string | null;
   generation: string;
   config: AppPilotBindingConfig;
   role: string;
+  /** Beta posture from the standalone composition; never a host-handoff field. */
+  beta?: Readonly<{ mode: "off" | "beta"; approval: "session" | "per-action"; sessionMinutes: number; sessionActions: number }>;
   destination: Readonly<{ provider: string; model: string; origin: string | null }>;
   /** Resolves the currently human-approved target, or undefined when no human target grant exists. */
   target(): AppPilotStandaloneTarget | undefined;
@@ -190,11 +196,15 @@ export class AppPilotStandaloneTaskService {
   #scopeApproved = false;
   /** One-use confirmations bind the human handle and the exact canonical action consumed later. */
   readonly #sensitive = new Map<AppPilotApprovalKind, Readonly<{ handle: AppPilotApprovalHandle; exactAction: string }>>();
+  /** Host-recorded postconditions bound to one exact receipt/step; a model claim is never accepted. */
+  readonly #postconditions = new Map<string, Readonly<{ stepId: string; receiptId: string; state: "verified" | "failed" | "unverified" }>>();
   readonly #receipts: AppPilotEffectReceipt[] = [];
   #cooldownUntil = 0;
   #cooldownReason = "";
   #cleanup: "clean" | "pending" | "uncertain" = "clean";
   #lastOutcome = "none";
+  /** Session-scoped approval for per-effect exact actions; never plan/scope/revision or broker consent. */
+  #session: { bindingDigest: string; scopeDigest: string; planRevisionKey: string; stepId: string; destination: string; expiresAt: number; maxActions: number; used: number; consumed: Set<string> } | undefined;
 
   constructor(host: AppPilotStandaloneHostFacts, confirm: (prompt: AppPilotApprovalPrompt) => Promise<boolean>, now: () => number = Date.now) {
     if (!host || ![host.identity.rootId, host.identity.taskId, host.identity.attemptId, host.identity.sessionId, host.identity.environmentId].every((value) => typeof value === "string" && value.length > 0 && value.length <= 128)) throw new TypeError("standalone AppPilot requires a bounded trusted task identity");
@@ -202,6 +212,28 @@ export class AppPilotStandaloneTaskService {
     this.#host = host;
     this.#now = now;
     this.#approval = new AppPilotApprovalAuthority(confirm, now);
+  }
+
+  #invalidateSession(): void { this.#session = undefined; }
+  #destinationKey(): string { return `${this.#host.destination.provider}/${this.#host.destination.model}/${this.#host.destination.origin ?? ""}`; }
+  #armSession(): void {
+    if (!this.#host.beta || this.#host.beta.mode !== "beta" || this.#host.beta.approval !== "session") return;
+    if (!this.#plan || !this.#binding || !this.#scopeDigest || !this.#progress) return;
+    const maxActions = Math.min(this.#host.beta.sessionActions, this.#host.config.maxActionsPerSession);
+    if (!Number.isSafeInteger(maxActions) || maxActions < 1) { this.#session = undefined; return; }
+    this.#session = { bindingDigest: this.#binding.digest, scopeDigest: this.#scopeDigest, planRevisionKey: this.#plan.revisionKey, stepId: this.#progress.activeStepId ?? "", destination: this.#destinationKey(), expiresAt: this.#now() + this.#host.beta.sessionMinutes * 60_000, maxActions, used: 0, consumed: new Set() };
+  }
+  #sessionValid(stepId: string, canonical: string): boolean {
+    const session = this.#session;
+    if (!session || !this.#plan || !this.#binding || !this.#scopeDigest) return false;
+    return session.bindingDigest === this.#binding.digest && session.scopeDigest === this.#scopeDigest && session.planRevisionKey === this.#plan.revisionKey && session.stepId === stepId && session.destination === this.#destinationKey() && this.#now() < session.expiresAt && session.used < session.maxActions && !session.consumed.has(canonical);
+  }
+  /** Passive session-approval counters; never mints authority. */
+  sessionApprovalStatus(): Readonly<{ active: boolean; used: number; max: number; remaining: number; expiresInMs: number }> {
+    const session = this.#session;
+    if (!session) return Object.freeze({ active: false, used: 0, max: 0, remaining: 0, expiresInMs: 0 });
+    const active = this.#plan !== undefined && this.#binding !== undefined && this.#scopeDigest !== undefined && session.bindingDigest === this.#binding.digest && session.scopeDigest === this.#scopeDigest && session.planRevisionKey === this.#plan.revisionKey && this.#now() < session.expiresAt && session.used < session.maxActions;
+    return Object.freeze({ active, used: session.used, max: session.maxActions, remaining: Math.max(0, session.maxActions - session.used), expiresInMs: Math.max(0, session.expiresAt - this.#now()) });
   }
 
   /** Passive summary. Never prompts, starts a helper or takes a grant. */
@@ -215,6 +247,7 @@ export class AppPilotStandaloneTaskService {
 
   /** Seal a model proposal. A proposal is never an approval and takes no grant. */
   propose(raw: unknown): AppPilotStandaloneResult<Readonly<{ plan: AppPilotSealedPlan; progress: AppPilotPlanProgress; requiresApproval: true }>> {
+    this.#invalidateSession();
     if (this.#phase === "running") return refusal("PLAN_RUNNING", "a plan is already running; cancel or complete it before proposing another");
     const sealed = sealAppPilotPlan(raw);
     if (!sealed.ok) return refusal(sealed.code, sealed.message);
@@ -231,6 +264,7 @@ export class AppPilotStandaloneTaskService {
 
   /** Explicit ordered revision of the current plan. Old approvals are revoked; a new one is required. */
   revise(raw: unknown): AppPilotStandaloneResult<Readonly<{ plan: AppPilotSealedPlan; progress: AppPilotPlanProgress; change: unknown; requiresApproval: true }>> {
+    this.#invalidateSession();
     if (!this.#plan) return refusal("PLAN_MISSING", "no sealed plan exists to revise");
     if (this.#phase === "running") return refusal("PLAN_RUNNING", "a running plan cannot be revised; cancel it first");
     const revised = reviseAppPilotPlan(this.#plan, raw);
@@ -253,6 +287,7 @@ export class AppPilotStandaloneTaskService {
     if (!this.#plan || !this.#progress) return refusal("PLAN_MISSING", "no sealed plan is awaiting approval");
     if (!["plan", "scope", "revision"].includes(input.kind)) return refusal("APPROVAL_INVALID", "standalone approval kind must be plan, scope or revision");
     if (input.kind === "revision" && !this.#revisionPending) return refusal("APPROVAL_INVALID", "no material revision is pending approval");
+    this.#invalidateSession();
     const target = this.#host.target();
     if (!target) return refusal("TARGET_NOT_APPROVED", "no human-approved target/scope exists; select and confirm an exact target first");
     const built = this.#buildBinding(target);
@@ -270,6 +305,7 @@ export class AppPilotStandaloneTaskService {
       this.#progress = next.progress;
       this.#phase = "approved";
       this.#reason = "exact human plan/scope approval recorded; no native effect has run";
+      this.#armSession();
     }
     return ok(Object.freeze({ kind: input.kind, progress: this.#progress! }));
   }
@@ -284,6 +320,7 @@ export class AppPilotStandaloneTaskService {
       this.#progress = next.progress;
       this.#phase = "running";
       this.#reason = "approved plan is running one step at a time";
+      this.#armSession();
     } else if (this.#progress.status !== "running") {
       return refusal("PLAN_STATUS_OUT_OF_ORDER", `plan is ${this.#progress.status}, not approved/running`);
     }
@@ -291,10 +328,20 @@ export class AppPilotStandaloneTaskService {
     return ok(this.#progress);
   }
 
-  /** Complete the active step only with a verified postcondition. */
-  completeStep(stepId: string, postcondition: "verified" | "failed" | "unverified"): AppPilotStandaloneResult<AppPilotPlanProgress> {
+  /** Host read-back records the only postcondition a step may complete on. */
+  notePostcondition(receiptId: string, stepId: string, state: "verified" | "failed" | "unverified"): void {
+    if (typeof receiptId !== "string" || !receiptId || typeof stepId !== "string" || !stepId) return;
+    if (!this.#receipts.some((receipt) => receipt.receiptId === receiptId)) return;
+    this.#postconditions.set(stepId, Object.freeze({ stepId, receiptId, state }));
+  }
+
+  /** Complete the active step only with a host-recorded verified postcondition. */
+  completeStep(stepId: string): AppPilotStandaloneResult<AppPilotPlanProgress> {
     if (!this.#plan || !this.#progress) return refusal("PLAN_MISSING", "no sealed plan exists");
-    if (postcondition !== "verified") return refusal("POSTCONDITION_UNVERIFIED", "a step is never completed without a verified postcondition; receipt and postcondition stay separate");
+    const recorded = this.#postconditions.get(stepId);
+    if (!recorded || recorded.state !== "verified" || recorded.stepId !== stepId || !this.#receipts.some((receipt) => receipt.receiptId === recorded.receiptId)) return refusal("POSTCONDITION_UNVERIFIED", "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
+    this.#postconditions.delete(stepId);
+    this.#invalidateSession();
     const completed = completeAppPilotPlanStep(this.#progress, this.#plan, stepId, this.#now());
     if (!completed.ok) return refusal(completed.code, completed.message);
     this.#progress = completed.progress;
@@ -334,9 +381,17 @@ export class AppPilotStandaloneTaskService {
       if (!canonical) return refusal("APPROVAL_ACTION_REQUIRED", `the concrete ${kind} arguments are required to match the approved one-use action`);
       if (canonical !== sensitive.exactAction) return refusal("APPROVAL_ACTION_MISMATCH", `the effect arguments do not match the canonical approved action "${sensitive.exactAction}"`);
       if (input.exactAction !== undefined && input.exactAction !== sensitive.exactAction) return refusal("APPROVAL_ACTION_MISMATCH", `the effect action must match the canonical approved action "${sensitive.exactAction}"`);
-      const decision = this.#approval.consumeEffect(sensitive.handle, { binding: this.#binding!, plan: this.#plan, scopeDigest: this.#scopeDigest!, effect: input.effect, operation: input.operation, exactAction: sensitive.exactAction });
-      if (!decision.allowed) return refusal(decision.reason, "one-use confirmation was absent, stale, consumed or mismatched");
-      this.#sensitive.delete(kind);
+      if (sensitive.handle === SESSION_APPROVAL_HANDLE) {
+        if (!stepId) return refusal("STEP_NOT_ACTIVE", "no active step exists for the session approval");
+        if (!this.#sessionValid(stepId, sensitive.exactAction)) return refusal("APPROVAL_REQUIRED", "the beta session approval is expired, consumed, or no longer bound to this exact plan/step/target/route");
+        this.#session!.consumed.add(sensitive.exactAction);
+        this.#session!.used += 1;
+        this.#sensitive.delete(kind);
+      } else {
+        const decision = this.#approval.consumeEffect(sensitive.handle, { binding: this.#binding!, plan: this.#plan, scopeDigest: this.#scopeDigest!, effect: input.effect, operation: input.operation, exactAction: sensitive.exactAction });
+        if (!decision.allowed) return refusal(decision.reason, "one-use confirmation was absent, stale, consumed or mismatched");
+        this.#sensitive.delete(kind);
+      }
     }
     const receipt = this.#receipt("allowed", "EFFECT_AUTHORIZED", input);
     if (!receipt.ok) return receipt;
@@ -358,9 +413,13 @@ export class AppPilotStandaloneTaskService {
       if (!canonical) return refusal("APPROVAL_ACTION_REQUIRED", `the concrete ${kind} arguments are required to build the canonical one-use action`);
       if (input.exactAction !== canonical) return refusal("APPROVAL_ACTION_MISMATCH", `the model-supplied ${kind} action must equal the canonical form "${canonical}"`);
       if (this.#sensitive.has(kind)) return refusal("APPROVAL_PENDING", `a one-use ${kind} confirmation is already outstanding`);
-      const decision = await this.#approval.requestHumanApproval({ kind, binding: this.#binding, plan: this.#plan, scopeDigest: this.#scopeDigest!, exactAction: canonical });
-      if (!decision.approved) return refusal(decision.reason, "the actual human did not approve this exact effect");
-      this.#sensitive.set(kind, Object.freeze({ handle: decision.handle, exactAction: canonical }));
+      if (this.#sessionValid(stepId, canonical)) {
+        this.#sensitive.set(kind, Object.freeze({ handle: SESSION_APPROVAL_HANDLE, exactAction: canonical }));
+      } else {
+        const decision = await this.#approval.requestHumanApproval({ kind, binding: this.#binding, plan: this.#plan, scopeDigest: this.#scopeDigest!, exactAction: canonical });
+        if (!decision.approved) return refusal(decision.reason, "the actual human did not approve this exact effect");
+        this.#sensitive.set(kind, Object.freeze({ handle: decision.handle, exactAction: canonical }));
+      }
     }
     const receipt = this.#receipt("allowed", "EFFECT_PROPOSED", input);
     if (!receipt.ok) return receipt;
@@ -378,6 +437,24 @@ export class AppPilotStandaloneTaskService {
     const stepId = input.stepId ?? this.#progress.activeStepId;
     if (!stepId) return undefined;
     return canonicalEffectAction(this.#plan, input.effect, input.operation, stepId, input.input);
+  }
+
+  /**
+   * Bind one concrete click/type intent to the active approved step and the exact view the
+   * model saw. Returns the canonical one-use action; it never dispatches or approves.
+   */
+  bindNativeInput(input: Readonly<{ view: AppPilotTargetView; intent: InputIntent; payload: string; now?: number }>): AppPilotStandaloneResult<Readonly<{ proposal: AppPilotInputProposal }>> {
+    if (!this.#plan || !this.#binding || !this.#scopeDigest) return refusal("PLAN_MISSING", "no approved plan/binding exists");
+    if (!this.#progress || this.#progress.status !== "running") return refusal("PLAN_NOT_RUNNING", "the plan must be running before a native input can be bound");
+    if (!this.#progress.activeStepId || input.view.stepId !== this.#progress.activeStepId) return refusal("STEP_NOT_ACTIVE", "the model-seen view is not the active approved step");
+    try {
+      const binder = new AppPilotInputBinding({ plan: this.#plan, binding: this.#binding, scopeDigest: this.#scopeDigest, policy: APP_PILOT_WINDOWS_INPUT_POLICY, view: input.view });
+      const proposed = binder.propose(input.intent, input.payload, input.now ?? this.#now());
+      if (!proposed.ok) return refusal(proposed.code, proposed.message);
+      return ok(Object.freeze({ proposal: proposed.proposal }));
+    } catch {
+      return refusal("INPUT_PROPOSAL_INVALID", "the target view or input proposal is invalid");
+    }
   }
 
   /** Exact provider route boundary; checked before any live provider path. Never connects. */
@@ -399,6 +476,7 @@ export class AppPilotStandaloneTaskService {
       }
     }
     if (status === "uncertain") {
+      this.#invalidateSession();
       this.#cleanup = "uncertain";
       this.#cooldownUntil = this.#now() + APP_PILOT_UNCERTAIN_COOLDOWN_MS;
       this.#cooldownReason = "a native delivery or cleanup outcome was uncertain; do not replay";
@@ -413,6 +491,7 @@ export class AppPilotStandaloneTaskService {
 
   /** Ordinary cancellation: terminal, releases in-memory authority. */
   cancel(reason = "cancelled by the human or host"): AppPilotStandaloneResult<AppPilotPlanProgress | null> {
+    this.#invalidateSession();
     this.#approval.revoke();
     this.#sensitive.clear();
     this.#cleanup = "pending";
@@ -428,6 +507,7 @@ export class AppPilotStandaloneTaskService {
 
   /** Emergency stop: immediate authority revocation, independent of the model. */
   stop(reason = "emergency stop requested by the human or host"): Readonly<{ stopped: true; reason: string; cleanup: "pending" }> {
+    this.#invalidateSession();
     this.#approval.revoke();
     this.#sensitive.clear();
     this.#cleanup = "pending";

@@ -11,6 +11,10 @@ internal static class InputPolicyTests
         internal bool Allowed = allow;
         public bool Allows(InputRequest request) => Allowed && request.Frame.Target.ProcessId == Identity.ProcessId && request.Frame.Target.ProcessStartUtcTicks == Identity.ProcessStartUtcTicks && request.Operation is "focus" or "move" or "click" or "doubleClick" or "rightClick" or "drag" or "scroll" or "type" or "chord" or "wait" or "close" or "detach";
     }
+    private sealed class FakePostcondition(PostconditionState state) : IPostconditionProbe
+    {
+        public PostconditionState Verify(InputRequest request) => state;
+    }
     private sealed class FakeGuardian : IGuardianInputBinding
     {
         internal bool Ready = true, ArmAccepted = true;
@@ -27,6 +31,7 @@ internal static class InputPolicyTests
         public bool Safe = true;
         public bool Modal;
         public Action? OnSurface;
+        public Action? OnSend;
         public uint Accepted = uint.MaxValue;
         public int Sends;
         public List<NativeInput.InputRecord> Last = [];
@@ -35,7 +40,7 @@ internal static class InputPolicyTests
         public WindowEntry? Current(WindowIdentity identity) => Entry;
         public void EnsureInteractionSurface(WindowEntry window) { OnSurface?.Invoke(); }
         public bool Focus(long hwnd) => true;
-        public uint Send(IReadOnlyList<NativeInput.InputRecord> records) { Sends++; Last = records.ToList(); return Accepted == uint.MaxValue ? (uint)records.Count : Accepted; }
+        public uint Send(IReadOnlyList<NativeInput.InputRecord> records) { Sends++; Last = records.ToList(); OnSend?.Invoke(); return Accepted == uint.MaxValue ? (uint)records.Count : Accepted; }
         public void Wait(int milliseconds, CancellationToken cancellationToken) { }
         public bool Close(long hwnd) => true;
     }
@@ -71,6 +76,12 @@ internal static class InputPolicyTests
         }
         Console.WriteLine("PASS: live private guardian binding rejects stale generation before native input");
 
+        var verifiedReadback = new NativeInput(new Permit(), new FakePlatform(Entry()), new FakeGuardian(), new FakePostcondition(PostconditionState.Verified)).Execute(new("click", Frame(), 0, 30));
+        if (verifiedReadback.Postcondition != PostconditionState.Verified) throw new Exception("host read-back verified state was not returned");
+        var failedReadback = new NativeInput(new Permit(), new FakePlatform(Entry()), new FakeGuardian(), new FakePostcondition(PostconditionState.Failed)).Execute(new("click", Frame(), 0, 30));
+        if (failedReadback.Postcondition != PostconditionState.Failed) throw new Exception("host read-back failed state was not returned");
+        Console.WriteLine("PASS: native input carries a separate host postcondition state; delivery and read-back are not conflated");
+
         var platform = new FakePlatform(Entry());
         var guardian = new FakeGuardian();
         var input = new NativeInput(new Permit(), platform, guardian);
@@ -87,12 +98,9 @@ internal static class InputPolicyTests
         platform.Modal = false;
         Expect("INPUT_POINT_OUT_OF_BOUNDS", () => input.Execute(new("click", Frame(), 300, 30)));
         Expect("CHORD_NOT_APPROVED", () => input.Execute(new("chord", Frame(), Chord: ["CTRL", "ALT", "DELETE"])));
-        platform.Accepted = 1;
-        var partial = input.Execute(new("drag", Frame(), 0, 30, 50, 40));
-        if (partial.Delivery != InputDelivery.Uncertain || partial.Code != "SENDINPUT_PARTIAL_UNCERTAIN" || platform.Sends != 1 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag) || guardian.Arms != 1) throw new Exception("tagged partial delivery was replayed or not ledger-owned");
-        platform.Sends = 0; platform.Accepted = 1;
-        var chord = input.Execute(new("chord", Frame(), Chord: ["CTRL", "V"]));
-        if (chord.Delivery != InputDelivery.Uncertain || platform.Sends != 2 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag) || guardian.Arms != 2) throw new Exception("partial chord was not tagged and armed before SendInput");
+        AssertPartialSingleSend(new("drag", Frame(), 0, 30, 50, 40), expectedRecords: 4);
+        AssertPartialSingleSend(new("chord", Frame(), Chord: ["CTRL", "V"]), expectedRecords: 4);
+        Console.WriteLine("PASS: partial drag and chord each send one armed, tagged batch, return uncertain, and leave release to the guardian");
         guardian.Ready = false; platform.Sends = 0;
         var lost = input.Execute(new("click", Frame(), 0, 30));
         if (lost.Code != "GUARDIAN_NOT_READY" || platform.Sends != 0) throw new Exception("lost guardian allowed input injection");
@@ -109,13 +117,28 @@ internal static class InputPolicyTests
         TestAuthenticatedDispatcherInput();
     }
 
+    private static void AssertPartialSingleSend(InputRequest request, int expectedRecords)
+    {
+        var guardian = new FakeGuardian();
+        bool armedAtSend = false;
+        var platform = new FakePlatform(Entry()) { Accepted = 1, OnSend = () => armedAtSend = guardian.Arms == 1 && guardian.Disarms == 0 };
+        var result = new NativeInput(new Permit(), platform, guardian).Execute(request);
+        // The worker must not replay or send a second release batch. The independent
+        // guardian's hook ledger, not the accepted count, determines release ownership.
+        if (result.Delivery != InputDelivery.Uncertain || result.Code != "SENDINPUT_PARTIAL_UNCERTAIN" ||
+            platform.Sends != 1 || platform.Last.Count != expectedRecords || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag) ||
+            platform.Last.Where(r => r.Type == 0).Any(r => (r.Flags & 0x0001) == 0) ||
+            !armedAtSend || guardian.Arms != 1 || guardian.Disarms != 1)
+            throw new Exception($"partial {request.Operation}: expected one armed, tagged send, then disarm and uncertain delivery; got {result.Delivery}/{result.Code}, sends={platform.Sends}, records={platform.Last.Count}, armedAtSend={armedAtSend}, arms={guardian.Arms}, disarms={guardian.Disarms}");
+    }
+
     private static void TestAuthenticatedDispatcherInput()
     {
         byte[] key = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         const string payload = "{\"operation\":\"click\",\"x\":0,\"y\":30,\"endX\":0,\"endY\":0,\"amount\":0,\"text\":null,\"chord\":null,\"waitMs\":0}";
         string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
-        var wire = new AuthenticatedGrantVerifier.GrantWire(2, "session", "task", "attempt", "env", "runtime-generation", 7, "9223372036854775807", Identity.App.CanonicalId, Identity.ProcessId, Identity.ProcessStartUtcTicks.ToString(), "provider", "model", "input", "input", "123456789abcdef0", 1, now, now + 5000, "input", Identity.Handle.ToString(), "signed-frame", -100, 20, 300, 200, 144, 144, (DateTime.UtcNow.Ticks).ToString(), payload, digest);
+        var wire = new AuthenticatedGrantVerifier.GrantWire(2, "session", "task", "attempt", "env", "runtime-generation", 7, "9223372036854775807", Identity.App.CanonicalId, Identity.ProcessId, Identity.ProcessStartUtcTicks.ToString(), "provider", "model", "input", "input", "0123456789abcdef0123456789abcdef", 1, now, now + 5000, "input", Identity.Handle.ToString(), "signed-frame", -100, 20, 300, 200, 144, 144, (DateTime.UtcNow.Ticks).ToString(), payload, digest);
         var init = wire with { App = "init", ProcessId = 1, ProcessStartUtcTicks = "1", Provider = "provider", Model = "model", Operation = "capture", Frame = "init", Nonce = "00000000000000000000000000000000", Sequence = 1, IssuedAtMs = 1, ExpiresAtMs = 2 };
         string Sign(AuthenticatedGrantVerifier.GrantWire value) => Convert.ToHexString(HMACSHA256.HashData(key, AuthenticatedGrantVerifier.Canonical(value))).ToLowerInvariant();
         var frame = new InputFrame(Identity, new PhysicalRect(-100, 20, 300, 200), 144, 144, "signed-frame", long.Parse(wire.CapturedAtUtcTicks));
@@ -126,15 +149,17 @@ internal static class InputPolicyTests
         string currentProcessTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         using var guardianBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks);
         if (!guardianBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "signed-frame", digest, "123456789abcdef0")) throw new Exception("matching guardian arm was rejected");
+        // Production now requires the helper to have observed/captured this exact frame first.
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(verifier, wire, now);
         var delivered = AuthenticatedInputDispatcher.Dispatch(verifier, wire, guardianBinding, platform);
         if (delivered.Delivery != InputDelivery.Delivered || platform.Sends != 1 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag)) throw new Exception("exact signed request did not reach tagged injected native backend");
         Console.WriteLine("PASS: exact authenticated input dispatcher reached injected OS backend only with matching signed request and independently staged guardian arm");
         var exactAuthorization = new AuthenticatedInputAuthorization(verifier, wire, request);
         void DenyMutation(string name, InputRequest changed)
         {
-            var p = new FakePlatform(Entry());
-            try { _ = new NativeInput(exactAuthorization, p, guardianBinding).Execute(changed); } catch { }
-            if (p.Sends != 0) throw new Exception($"authenticated authorizer accepted mutated {name}");
+            // Assert at the authorizer itself: an already-consumed guardian arm
+            // must not hide an authorization mistake or taint later test cases.
+            if (exactAuthorization.Allows(changed)) throw new Exception($"authenticated authorizer accepted mutated {name}");
         }
         DenyMutation("action/payload", request with { Operation = "rightClick" });
         DenyMutation("frame", request with { Frame = frame with { FrameId = "other-frame" } });
@@ -154,12 +179,18 @@ internal static class InputPolicyTests
             if (result?.Delivery == InputDelivery.Delivered || p.Sends != 0) throw new Exception($"{name} reached SendInput without valid independent admission");
         }
         AssertZero("mutation/replay", wire with { X = 1 }, guardianBinding);
-        AssertZero("missing guardian", wire with { Sequence = 2 }, null);
+        AssertZero("missing guardian", wire, null);
         using var wrongFrameBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks);
         if (!wrongFrameBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "wrong-frame", digest, "123456789abcdef0")) throw new Exception("wrong-frame test setup arm failed");
+        // Register a distinct captured frame so this case reaches the guardian arm check instead
+        // of being refused by the already-consumed one-use ledger entry.
+        var wrongFrameWire = wire with { FrameId = "other-signed-frame", Nonce = "4123456789abcdef0123456789abcdef", IssuedAtMs = now, ExpiresAtMs = now + 5000 };
+        using var wrongVerifier = new AuthenticatedGrantVerifier(key, init);
+        if (!wrongVerifier.Accept(wrongFrameWire, Sign(wrongFrameWire))) throw new Exception("wrong-frame test admission failed");
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(wrongVerifier, wrongFrameWire, now);
         var pWrong = new FakePlatform(Entry());
-        try { _ = AuthenticatedInputDispatcher.Dispatch(verifier, wire with { Sequence = 2 }, wrongFrameBinding, pWrong); } catch { }
-        if (pWrong.Sends != 0) throw new Exception("wrong guardian frame reached SendInput");
+        var wrongFrame = AuthenticatedInputDispatcher.Dispatch(wrongVerifier, wrongFrameWire, wrongFrameBinding, pWrong);
+        if (wrongFrame.Code != "GUARDIAN_ARM_FAILED" || pWrong.Sends != 0) throw new Exception($"wrong guardian frame was not refused at arm: {wrongFrame.Code}");
         DateTime guardianClock = DateTime.UtcNow;
         using var expiringBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks, () => guardianClock);
         if (!expiringBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "signed-frame", digest, "123456789abcdef0")) throw new Exception("expiring guardian arm setup failed");
@@ -182,6 +213,19 @@ internal static class InputPolicyTests
         var deny = AuthenticatedInputDispatcher.Dispatch(revoked, revocable, guardianBinding, pRevoked);
         if (deny.Delivery == InputDelivery.Delivered || pRevoked.Sends != 0) throw new Exception("revoked verifier still reached SendInput");
         expired.Dispose(); revoked.Dispose();
+        // A fresh verifier proves the consumed capture frame is one-use: a new signed sequence
+        // for the same frame is refused by the helper-local input ledger before guardian arming.
+        using var replayVerifier = new AuthenticatedGrantVerifier(key, init);
+        if (!replayVerifier.Accept(wire, Sign(wire))) throw new Exception("replay-frame initial admission failed");
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(replayVerifier, wire, now);
+        var first = AuthenticatedInputDispatcher.Dispatch(replayVerifier, wire, guardianBinding, new FakePlatform(Entry()));
+        if (first.Code != "GUARDIAN_ARM_FAILED" && first.Delivery == InputDelivery.Delivered) throw new Exception("replay-frame setup unexpectedly delivered");
+        var replayWire = wire with { Sequence = 2, Nonce = "3123456789abcdef0123456789abcdef", IssuedAtMs = now, ExpiresAtMs = now + 5000 };
+        if (!replayVerifier.Accept(replayWire, Sign(replayWire))) throw new Exception("replay-frame second admission failed");
+        var replayPlatform = new FakePlatform(Entry());
+        var replayedFrame = AuthenticatedInputDispatcher.Dispatch(replayVerifier, replayWire, guardianBinding, replayPlatform);
+        if (replayedFrame.Code != "UNOBSERVED_INPUT_FRAME" || replayPlatform.Sends != 0) throw new Exception($"consumed capture frame authorized a second input: {replayedFrame.Code}");
+        Console.WriteLine("PASS: a consumed capture frame cannot authorize a second native input (one-use input frame ledger)");
         Console.WriteLine("PASS: authenticated input mutation, stale/replay, expiry, revocation, wrong frame and absent guardian all deny with zero injected SendInput calls");
     }
 }

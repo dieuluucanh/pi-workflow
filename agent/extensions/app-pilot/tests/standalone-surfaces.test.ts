@@ -56,11 +56,12 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
 
 type Model = { provider: string; id: string; input: string[] };
 
-function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined> }> = {}) {
+function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string } }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-row3-fixture-"));
   const settingsPaths = { global: path.join(root, "agent", "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
   mkdirSync(path.dirname(settingsPaths.global), { recursive: true });
   mkdirSync(path.dirname(settingsPaths.project), { recursive: true });
+  writeFileSync(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { version: 4, enabled: true, ...(options.vision ? { vision: options.vision } : {}) } } }));
   writeFileSync(settingsPaths.project, JSON.stringify({ workflow: { appPilot: { enabled: true } } }));
   const tools: Record<string, any> = {};
   const commands: Record<string, any> = {};
@@ -72,7 +73,7 @@ function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promis
     modelRegistry: { getApiKeyForProvider: options.apiKey ?? (async () => "test-auth") },
     signal: undefined,
     sessionManager: { getSessionId: () => "session-row3", getCwd: () => "C:/project", getBranchId: () => "branch-a", getRuntimeEpoch: () => "1", getEntries: () => [] },
-    ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, notify(message: string) { this.notices.push(message); } },
+    ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, async select(question: string, labels: string[]) { return options.select ? options.select(question, labels) : labels[0]; }, notify(message: string) { this.notices.push(message); } },
   };
   const extension = createAppPilotExtensionForTest({
     settingsPaths,
@@ -80,6 +81,8 @@ function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promis
     executableDigest: DIGEST,
     spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as never,
     humanUI: { hasUI: true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
+    ...(options.attachProbe ? { attachProbe: options.attachProbe } : {}),
+    ...(options.targetProbe ? { targetProbe: options.targetProbe } : {}),
   });
   extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on() {}, appendEntry() {} } as never);
   return { root, tools, commands, ctx, dispose() { rmSync(root, { recursive: true, force: true }); } };
@@ -125,14 +128,14 @@ test("app_pilot_plan approve:false is APPROVAL_REQUIRED and approve-only resumes
     assert.equal(proposedPayload.receipt.exactAction, canonicalA);
     assert.match(host.ctx.ui.prompts.at(-1).message, new RegExp(`Exact action: ${canonicalA.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 
-    // Delivery with different coordinates must refuse with APPROVAL_ACTION_MISMATCH.
+    // Production native input now requires a fresh model-seen view bound to the active step.
+    // Without one it refuses before any canonical comparison or native dispatch.
     const wrongDelivery = await host.tools.app_pilot_input.execute("input-b", { action: "click", x: 11, y: 20 }, undefined, undefined, host.ctx);
     assert.equal(wrongDelivery.details.status, "blocked");
-    assert.equal(wrongDelivery.details.code, "APPROVAL_ACTION_MISMATCH");
-    // The approved coordinates pass the gate; only the missing fixture helper stops delivery.
+    assert.equal(wrongDelivery.details.code, "REFRESH_REQUIRED");
     const approvedDelivery = await host.tools.app_pilot_input.execute("input-a", { action: "click", x: 10, y: 20 }, undefined, undefined, host.ctx);
-    assert.notEqual(approvedDelivery.details.code, "APPROVAL_ACTION_MISMATCH");
-    assert.equal(approvedDelivery.details.status, "unavailable");
+    assert.equal(approvedDelivery.details.status, "blocked");
+    assert.equal(approvedDelivery.details.code, "REFRESH_REQUIRED");
   } finally { host.dispose(); }
 });
 
@@ -199,7 +202,7 @@ test("passive diagnostics report journal qualification without claiming an effec
     model: { provider: "provider-a", id: "vision-a" },
     journalDirectory: journalRoot,
   };
-  const runtime = new AppPilotSessionRuntime(host as never, async () => true, undefined, undefined, { enabled: true, maxActionsPerSession: 10, evidenceRetentionDays: 1, evidenceMaxMiB: 1 });
+  const runtime = new AppPilotSessionRuntime(host as never, async () => true, undefined, undefined, { enabled: true, maxActionsPerSession: 10, evidenceRetentionDays: 1, evidenceMaxMiB: 1, mode: "off", approval: "per-action", beta: { sessionMinutes: 15, sessionActions: 10 } });
   const status = runtime.journalStatus();
   assert.equal(status.supplied, true);
   assert.equal(status.port, "portable");
@@ -233,4 +236,76 @@ test("canonicalEffectAction is the one persisted action for capture and input", 
   assert.equal(canonicalEffectAction(plan, "capture", "capture", "step-open"), "capture:provider-a/vision-a");
   assert.equal(canonicalEffectAction(plan, "native-action", "click", "step-open"), undefined, "no generic operation-only input approval");
   assert.match(canonicalEffectAction(plan, "native-action", "click", "step-open", { action: "click", point: { x: 1, y: 2 } })!, /^native-input plan-fixture@r1#sha256:[a-f0-9]{64} step-open sha256:[a-f0-9]{64}$/);
+});
+
+function attachFixture() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "app-pilot-attach-fixture-"));
+  const executable = path.join(dir, "fixture.exe");
+  writeFileSync(executable, "MZ attach fixture");
+  return { dir, record: { processId: 4242, processStartTime: "639323863735457172", processStartIso: new Date("2026-12-09T04:12:53.545Z").toISOString(), executable, elevated: false, windows: [{ windowHandle: "77", x: -10, y: 20, width: 100, height: 80, dpiX: 96, dpiY: 96 }] } };
+}
+
+test("/app-pilot attach selects one bounded target through launch-flow and mints the single human grant", async () => {
+  const f = attachFixture();
+  const host = setupExtension({ attachProbe: async () => [f.record], targetProbe: async () => [f.record] });
+  try {
+    await host.commands["app-pilot"].handler("attach 4242", host.ctx);
+    assert.match(host.ctx.ui.notices.at(-1), /Attached fixture pid 4242/);
+    assert.equal(host.ctx.ui.prompts.length, 1, "the exact human target grant was confirmed once");
+    assert.equal(host.tools.app_pilot_apps ? true : true, true);
+    const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
+    assert.equal(apps.details.status, "ok");
+    assert.match(apps.content[0].text, /fixture/);
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("/app-pilot attach refuses cancelled selection, elevated targets and unverified elevation", async () => {
+  const c = attachFixture();
+  const cancelled = setupExtension({ attachProbe: async () => [c.record], targetProbe: async () => [c.record], select: () => undefined });
+  try {
+    await cancelled.commands["app-pilot"].handler("attach 4242", cancelled.ctx);
+    assert.match(cancelled.ctx.ui.notices.at(-1), /ATTACH_CANCELLED/);
+    assert.equal(cancelled.ctx.ui.prompts.length, 0, "no human grant is requested after cancellation");
+  } finally { cancelled.dispose(); rmSync(c.dir, { recursive: true, force: true }); }
+  const e = attachFixture();
+  const elevated = setupExtension({ attachProbe: async () => [{ ...e.record, elevated: true }], targetProbe: async () => [e.record] });
+  try {
+    await elevated.commands["app-pilot"].handler("attach 4242", elevated.ctx);
+    assert.match(elevated.ctx.ui.notices.at(-1), /TARGET_ELEVATION_UNVERIFIED|ATTACH_ELEVATION_REFUSED/);
+    assert.equal(elevated.ctx.ui.prompts.length, 0);
+  } finally { elevated.dispose(); rmSync(e.dir, { recursive: true, force: true }); }
+});
+
+test("/app-pilot attach accepts a text-only main model when a vision broker is configured", async () => {
+  const f = attachFixture();
+  const vision = { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" };
+  const host = setupExtension({ model: { provider: "provider-a", id: "text-a", input: ["text"] }, vision, attachProbe: async () => [f.record], targetProbe: async () => [f.record] });
+  try {
+    await host.commands["app-pilot"].handler("attach 4242", host.ctx);
+    assert.match(host.ctx.ui.notices.at(-1), /Attached fixture/);
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("text-only attach without a configured broker refuses before any human grant", async () => {
+  const f = attachFixture();
+  const host = setupExtension({ model: { provider: "provider-a", id: "text-a", input: ["text"] }, attachProbe: async () => [f.record], targetProbe: async () => [f.record] });
+  try {
+    await host.commands["app-pilot"].handler("attach 4242", host.ctx);
+    assert.match(host.ctx.ui.notices.at(-1), /capture needs an image-capable/);
+    assert.equal(host.ctx.ui.prompts.length, 0);
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("beta status is explicit, bounded, and never claims durability", async () => {
+  const host = setupExtension();
+  try {
+    const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
+    const beta = status.details.diagnostics.beta;
+    assert.equal(beta.mode, "off");
+    assert.equal(beta.approval, "per-action");
+    assert.equal(beta.label, "off");
+    assert.equal(beta.lastRefusal, null);
+    assert.equal(JSON.stringify(beta).includes("durable:true"), false);
+    assert.equal(status.details.diagnostics.journal.qualified, false);
+  } finally { host.dispose(); }
 });

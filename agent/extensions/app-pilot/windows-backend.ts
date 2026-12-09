@@ -179,7 +179,15 @@ export type WindowsObservedTarget = Readonly<Rect & { frameId: string; windowHan
  * that was just taken for this proposal, so observed/bounds/DPI equality is exact;
  * authorization itself is never inferred here.
  */
+/** Windows FILETIME ticks (100 ns since 1601) to epoch milliseconds, lossless for real timestamps. */
+export function windowsTicksToEpochMs(ticks: string): number {
+  const value = BigInt(ticks);
+  return value > 116444736000000000n ? Number((value - 116444736000000000n) / 10_000n) : 0;
+}
+
 export function evaluateWindowsInput(target: WindowsObservedTarget, intent: InputIntent, now = Date.now()): InputDecision {
+  // Fabricating capturedAt = now would defeat STALE_INPUT_FRAME entirely.
+  const capturedAt = windowsTicksToEpochMs(target.capturedAtUtcTicks);
   return decideInput({
     authorized: true,
     security: "safe",
@@ -187,7 +195,7 @@ export function evaluateWindowsInput(target: WindowsObservedTarget, intent: Inpu
     observedTargetId: target.windowHandle,
     frameId: target.frameId,
     observedFrameId: target.frameId,
-    capturedAt: now,
+    capturedAt,
     now,
     bounds: { x: target.x, y: target.y, width: target.width, height: target.height },
     observedBounds: { x: target.x, y: target.y, width: target.width, height: target.height },

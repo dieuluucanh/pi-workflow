@@ -122,9 +122,12 @@ export type JournalBlockedCode =
   | "JOURNAL_MARKER_FAILED"
   | "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY"
   | "JOURNAL_QUALIFICATION_MISSING"
+  | "JOURNAL_QUALIFICATION_MISMATCH"
   | "JOURNAL_INTENT_EXPIRED"
   | "JOURNAL_NO_DURABLE_INTENT"
-  | "JOURNAL_STALE_RECEIPT";
+  | "JOURNAL_STALE_RECEIPT"
+  | "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"
+  | "JOURNAL_ACKNOWLEDGEMENT_REPLAY";
 
 export class JournalError extends Error {
   readonly code: JournalBlockedCode;
@@ -203,6 +206,8 @@ export type JournalNativePort = Readonly<{
   stat(filePath: string): Promise<{ kind: "file" | "directory" | "symlink" | "other"; size: number; mtimeMs: number } | undefined>;
   /** Win32 host only: attested primitives and storage facts for diagnostics/qualification evidence. */
   probe?(storePath: string): Promise<JournalNativeProbe>;
+  /** Win32 host only: live owner/DACL proof for the store root; false when unverified. */
+  verifyOwnerAcl?(storePath: string): Promise<boolean>;
   /** Release the host process/handles. The fixed lock file itself is never deleted. */
   close?(): Promise<void>;
 }>;
@@ -291,7 +296,14 @@ export function createNodeJournalNativePort(options: { now?: () => number; stale
     }
     try {
       const owner = await readLockOwner(lockPath);
-      if (!owner) { await unlink(lockPath).catch(() => {}); return true; }
+      if (!owner) {
+        // A just-created lock may not have its owner written yet. Never steal a fresh sentinel:
+        // only an old unreadable lock is treated as abandoned, which preserves one writer.
+        const info = await lstat(lockPath).catch(() => undefined);
+        if (!info || now() - info.mtimeMs < staleLockMs) return false;
+        await unlink(lockPath).catch(() => {});
+        return true;
+      }
       if (!pidAlive(owner.pid) && owner.ageMs >= staleLockMs) { await unlink(lockPath).catch(() => {}); return true; }
       return false;
     } finally {
@@ -320,6 +332,10 @@ export function createNodeJournalNativePort(options: { now?: () => number; stale
             await handle.writeFile(JSON.stringify({ schema: 1, pid: process.pid, token, at: now() }));
             await handle.sync();
           } finally { await handle.close(); }
+          // A concurrent stealer can unlink a just-created lock; the creator must confirm the
+          // path still names its own token or it never reports ownership.
+          const ownership = await readLockOwner(lockPath);
+          if (!ownership || ownership.token !== token || ownership.pid !== process.pid) throw new JournalError("JOURNAL_WRITER_BUSY", "writer lease was taken during creation");
           return Object.freeze({ path: lockPath, token });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -379,7 +395,7 @@ export function createNodeJournalNativePort(options: { now?: () => number; stale
   });
 }
 
-export type JournalWin32PortOptions = Readonly<{ executable: string; timeoutMs?: number }>;
+export type JournalWin32PortOptions = Readonly<{ executable: string; timeoutMs?: number; /** Canonical store root; every host path must stay under it. */ root?: string }>;
 
 /** Internal refusal carrying the bounded host code; never exposed as a raw payload. */
 class JournalHostRefusal extends Error {
@@ -471,7 +487,7 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
     if (process.platform !== "win32") throw new JournalError("JOURNAL_NATIVE_PORT_UNAVAILABLE", "Win32 journal host is only available on Windows");
     starting = (async () => {
       await assertExecutable(options.executable);
-      const proc = spawn(options.executable, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams;
+      const proc = spawn(options.executable, options.root ? ["--root", options.root] : [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams;
       child = proc;
       proc.stdout.on("data", onData);
       proc.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-1024); });
@@ -592,6 +608,12 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
         return probed;
       } catch (error) { failure(error, "JOURNAL_NATIVE_PORT_UNAVAILABLE"); }
     },
+    async verifyOwnerAcl(storePath: string): Promise<boolean> {
+      try {
+        const response = await call("acl", { path: storePath });
+        return response.ownerAclVerified === true;
+      } catch (error) { return failure(error, "JOURNAL_STORE_OWNER_ACL_UNVERIFIED") as never; }
+    },
     async close(): Promise<void> {
       closed = true;
       if (!child) return;
@@ -704,6 +726,8 @@ type JournalRecord = Readonly<{
 type Scan = Readonly<{
   attempts: readonly JournalAttemptState[];
   holds: readonly { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[];
+  /** Held attempts whose outcome a human explicitly acknowledged as unknown. */
+  acknowledged: ReadonlySet<string>;
   usedBytes: number;
   reservedBytes: number;
   /** Actual record bytes that are already covered by an outstanding reservation. */
@@ -872,12 +896,18 @@ export class AppPilotExecutionJournal {
   readonly #receipts = new Map<string, InternalReceipt>();
   #fenced: { reason: string; at: number } | undefined;
   #closed = false;
+  /** Construction-time beta policy; never a per-effect caller flag. */
+  readonly #betaEffects: boolean;
+  #acknowledged = new Set<string>();
+  /** Live owner/DACL proof from the native host; never a configuration or fixture claim. */
+  #aclVerified = false;
 
-  constructor(root: string, options: { nativePort?: JournalNativePort; qualification?: unknown; now?: () => number; limits?: Partial<Pick<typeof JOURNAL_LIMITS, "sharedMaxBytes" | "attemptMaxBytes" | "attemptMaxRecords" | "retentionMs">> } = {}) {
+  constructor(root: string, options: { nativePort?: JournalNativePort; qualification?: unknown; betaUnqualifiedEffects?: boolean; now?: () => number; limits?: Partial<Pick<typeof JOURNAL_LIMITS, "sharedMaxBytes" | "attemptMaxBytes" | "attemptMaxRecords" | "retentionMs">> } = {}) {
     if (typeof root !== "string" || !path.isAbsolute(root)) throw new TypeError("journal root must be an absolute protected directory");
     this.root = path.resolve(root);
     this.lockPath = path.join(this.root, LOCK_NAME);
     this.#port = options.nativePort ?? createNodeJournalNativePort();
+    this.#betaEffects = options.betaUnqualifiedEffects === true;
     if (options.qualification !== undefined) {
       const qualification = validateJournalQualification(options.qualification);
       if (!qualification) throw new TypeError("journal qualification is invalid or does not prove the supported tuple");
@@ -891,6 +921,9 @@ export class AppPilotExecutionJournal {
 
   get qualification(): JournalQualification | undefined { return this.#qualification; }
 
+  /** Construction-time policy: beta effects are still not durable/qualified. */
+  get betaEffectsEnabled(): boolean { return this.#betaEffects; }
+
   /**
    * Passive port/qualification classification for diagnostics. It performs no I/O,
    * opens no store and never claims that a clear store exists; `qualified` is only
@@ -898,13 +931,33 @@ export class AppPilotExecutionJournal {
    */
   describe(): Readonly<{ port: "win32" | "portable"; qualified: boolean; writeThrough: boolean; noReplace: boolean; lockFilePersistent: boolean; ownerAclVerified: boolean }> {
     const description = this.#port.description;
-    const qualified = this.#qualification !== undefined && this.#port.kind === "win32" && description.writeThrough && description.noReplace && description.lockFilePersistent && description.ownerAclVerified;
-    return Object.freeze({ port: this.#port.kind, qualified, writeThrough: description.writeThrough, noReplace: description.noReplace, lockFilePersistent: description.lockFilePersistent, ownerAclVerified: description.ownerAclVerified });
+    const qualified = this.#qualification !== undefined && this.#port.kind === "win32" && description.writeThrough && description.noReplace && description.lockFilePersistent && this.#aclVerified;
+    return Object.freeze({ port: this.#port.kind, qualified, writeThrough: description.writeThrough, noReplace: description.noReplace, lockFilePersistent: description.lockFilePersistent, ownerAclVerified: this.#aclVerified });
+  }
+
+  /**
+   * Bootstrap the store root and prove the live security tuple before the writer lock is taken.
+   * A supplied qualification is bound to the actual OS build, filesystem, fixed volume and
+   * owner-only DACL; anything mismatched refuses admission rather than trusting a record.
+   */
+  async #proveStore(): Promise<void> {
+    if (this.#port.kind !== "win32") return;
+    // The production Win32 port proves owner/DACL live. A fixture/alternate port without that
+    // capability can only report its own descriptor, which is exactly why it is not production.
+    this.#aclVerified = this.#port.verifyOwnerAcl ? await this.#port.verifyOwnerAcl(this.root).catch(() => false) : this.#port.description.ownerAclVerified === true;
+    if (this.#qualification && this.#port.probe) {
+      const probe = await this.#port.probe(this.root).catch(() => undefined);
+      if (!probe) throw new JournalError("JOURNAL_QUALIFICATION_MISMATCH", "the live journal host tuple could not be probed");
+      const q = this.#qualification;
+      if (probe.osBuild !== q.osBuild || probe.filesystem !== q.filesystem || probe.volume !== q.volume || q.storage !== "local-fixed" || probe.driveType !== "Fixed") throw new JournalError("JOURNAL_QUALIFICATION_MISMATCH", "the live store tuple does not match the qualification record");
+    }
   }
 
   /** Read-only classification of the protected store; serialized under the writer lock. */
   async inspect(): Promise<JournalStoreState> {
     this.#assertOpen();
+    await this.#ensureRoot();
+    await this.#proveStore();
     return this.#withWriter(async () => {
       await this.#ensureRoot();
       const scan = await this.#scanLocked();
@@ -920,6 +973,8 @@ export class AppPilotExecutionJournal {
   async admitIntent(input: JournalIntentInput): Promise<JournalIntentReceipt> {
     this.#assertOpen();
     if (this.#fenced) throw new JournalError("JOURNAL_FENCED", "execution journal is fenced");
+    await this.#ensureRoot();
+    await this.#proveStore();
     const runSource = boundedInput(input?.run, "run");
     const attemptSource = boundedInput(input?.attempt, "attempt");
     const run = journalTag("r", runSource);
@@ -938,7 +993,7 @@ export class AppPilotExecutionJournal {
       await this.#ensureRoot();
       let scan = await this.#scanLocked();
       scan = await this.#retentionSweep(scan);
-      const barriers = [...scan.holds, ...scan.attempts.filter((state) => state.status === "open" || state.status === "undrained").map((state) => ({ code: "JOURNAL_CUSTODY_HELD" as const, run: state.run, attempt: state.attempt, ref: state.records.at(-1)?.digest ?? state.attempt }))];
+      const barriers = [...scan.holds, ...scan.attempts.filter((state) => (state.status === "open" || state.status === "undrained") && !scan.acknowledged.has(`${state.run}/${state.attempt}`)).map((state) => ({ code: "JOURNAL_CUSTODY_HELD" as const, run: state.run, attempt: state.attempt, ref: state.records.at(-1)?.digest ?? state.attempt }))];
       if (barriers.length) throw new JournalError("JOURNAL_CUSTODY_HELD", `unresolved custody blocks admission (${barriers[0]!.code})`);
       if (scan.usedBytes - scan.reservedOwnBytes + scan.reservedBytes + reservation.bytes > this.#limits.sharedMaxBytes) throw new JournalError("JOURNAL_CAP_REACHED", "shared journal cap including outstanding reservations would be exceeded");
 
@@ -952,7 +1007,7 @@ export class AppPilotExecutionJournal {
       const published = await this.#readRecord(path.join(attemptDirectory, RECORD_FILES[0]), run, attempt, 1, "intent");
       if (published.digest !== record.digest) throw new JournalError("JOURNAL_PUBLICATION_FAILED", "intent read-back digest mismatch");
 
-      const qualified = this.#port.kind === "win32" && this.#qualification !== undefined && this.#port.description.writeThrough && this.#port.description.noReplace && this.#port.description.lockFilePersistent && this.#port.description.ownerAclVerified;
+      const qualified = this.#port.kind === "win32" && this.#qualification !== undefined && this.#port.description.writeThrough && this.#port.description.noReplace && this.#port.description.lockFilePersistent && this.#aclVerified;
       const publicReceipt: JournalIntentReceipt = Object.freeze({
         run, attempt, sequence: 1 as const, digest: record.digest,
         receiptId: sha256(`${run}\u0000${attempt}\u0000${record.digest}\u0000${writer}`),
@@ -1044,9 +1099,31 @@ export class AppPilotExecutionJournal {
     const internal = this.#receipts.get(receipt.receiptId);
     if (!internal || internal.public.digest !== receipt.digest) return { allowed: false, reason: "JOURNAL_STALE_RECEIPT" };
     if (internal.drained) return { allowed: false, reason: "JOURNAL_NO_DURABLE_INTENT" };
-    if (!this.#qualification || this.#port.kind !== "win32" || !this.#port.description.writeThrough || !this.#port.description.noReplace || !this.#port.description.lockFilePersistent || !this.#port.description.ownerAclVerified || !internal.public.durable || !internal.public.qualified) return { allowed: false, reason: "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" };
+    if (this.#acknowledged.has(`${receipt.run}/${receipt.attempt}`)) return { allowed: false, reason: "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN" };
+    const hostOk = this.#port.kind === "win32" && this.#port.description.writeThrough && this.#port.description.noReplace && this.#port.description.lockFilePersistent && this.#aclVerified;
+    if (!hostOk) return { allowed: false, reason: "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" };
     if (this.#now() >= receivingExpiry(internal.public)) return { allowed: false, reason: "JOURNAL_INTENT_EXPIRED" };
+    if (this.#betaEffects) return { allowed: true, reason: "JOURNAL_BETA_UNQUALIFIED_EFFECT" };
+    if (!this.#qualification || !internal.public.durable || !internal.public.qualified) return { allowed: false, reason: "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" };
     return { allowed: true, reason: "JOURNAL_INTENT_DURABLE" };
+  }
+
+  /** Explicit human acknowledgment that a held attempt's outcome is unknown. It never settles the
+   * attempt, never removes its records, and never authorizes another effect on it. */
+  async acknowledgeUnknownAttempt(input: Readonly<{ run: string; attempt: string; confirmation: string }>): Promise<Readonly<{ acknowledged: true; run: string; attempt: string; held: true }>> {
+    this.#assertOpen();
+    if (this.#fenced) throw new JournalError("JOURNAL_FENCED", "execution journal is fenced");
+    const expected = `ACKNOWLEDGE UNKNOWN ${input.run}/${input.attempt}`;
+    if (typeof input.confirmation !== "string" || input.confirmation !== expected) throw new JournalError("JOURNAL_INVALID_RECORD", "custody acknowledgment requires the exact typed phrase");
+    return this.#withWriter(async () => {
+      const scan = await this.#scanLocked();
+      const attempt = scan.attempts.find((state) => state.run === input.run && state.attempt === input.attempt && (state.status === "open" || state.status === "undrained"));
+      if (!attempt) throw new JournalError("JOURNAL_UNKNOWN_RECEIPT", "no held attempt matches this acknowledgment");
+      if (scan.acknowledged.has(`${input.run}/${input.attempt}`)) throw new JournalError("JOURNAL_ACKNOWLEDGEMENT_REPLAY", "this attempt was already acknowledged");
+      await this.#writeMarker(input.run, input.attempt, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN", 0, 0);
+      await this.#scanLocked();
+      return Object.freeze({ acknowledged: true as const, run: input.run, attempt: input.attempt, held: true as const });
+    });
   }
 
   fence(reason: string): void {
@@ -1134,6 +1211,7 @@ export class AppPilotExecutionJournal {
   async #scanLocked(): Promise<Scan> {
     const holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[] = [];
     const attempts: JournalAttemptState[] = [];
+    const acknowledged = new Set<string>();
     let usedBytes = 0, reservedBytes = 0, reservedOwnBytes = 0, tempBytes = 0, markerBytes = 0;
     const rootEntries = await this.#port.list(this.root).catch(() => undefined);
     if (!rootEntries) throw new JournalError("JOURNAL_STORE_UNCLASSIFIABLE", "journal root cannot be listed");
@@ -1170,9 +1248,12 @@ export class AppPilotExecutionJournal {
       if (!parsed) { holds.push({ code: "JOURNAL_UNCLASSIFIABLE_METADATA", run: null, attempt: null, ref: sha256(marker.name) }); continue; }
       const matching = attempts.find((state) => state.run === parsed.run && state.attempt === parsed.attempt);
       if (matching && matching.status === "settled" && matching.released) { await this.#port.remove(markerPath).catch(() => {}); continue; }
+      if (parsed.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN" && parsed.run && parsed.attempt && matching && (matching.status === "open" || matching.status === "undrained")) { acknowledged.add(`${parsed.run}/${parsed.attempt}`); continue; }
       holds.push({ code: "JOURNAL_CUSTODY_HELD", run: parsed.run, attempt: parsed.attempt, ref: parsed.digest });
     }
-    return Object.freeze({ attempts: Object.freeze(attempts), holds: Object.freeze(holds), usedBytes, reservedBytes, reservedOwnBytes, tempBytes, markerBytes });
+    this.#acknowledged = acknowledged;
+    const visibleHolds = holds.filter((hold) => !(hold.run && hold.attempt && acknowledged.has(`${hold.run}/${hold.attempt}`)));
+    return Object.freeze({ attempts: Object.freeze(attempts), holds: Object.freeze(visibleHolds), acknowledged: Object.freeze(acknowledged), usedBytes, reservedBytes, reservedOwnBytes, tempBytes, markerBytes });
   }
 
   async #classifyAttempt(run: string, attempt: string, directory: string, entries: readonly { name: string; kind: string; size: number }[], holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[]): Promise<{ state: JournalAttemptState; bytes: number; reservationBytes: number; tempBytes: number }> {
@@ -1268,19 +1349,22 @@ export class AppPilotExecutionJournal {
   }
 
   #state(scan: Scan): JournalStoreState {
-    const blockers = [...new Set(scan.holds.map((hold) => hold.code))];
-    const effectsAllowed = this.#qualification !== undefined && this.#port.kind === "win32" && this.#port.description.writeThrough && this.#port.description.noReplace && this.#port.description.lockFilePersistent && this.#port.description.ownerAclVerified && scan.holds.length === 0;
+    const acknowledgedHolds = scan.attempts.filter((attempt) => (attempt.status === "open" || attempt.status === "undrained") && scan.acknowledged.has(`${attempt.run}/${attempt.attempt}`)).map((attempt) => ({ code: "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN" as const, run: attempt.run, attempt: attempt.attempt, ref: attempt.records.at(-1)?.digest ?? attempt.attempt }));
+    const holds = [...scan.holds, ...acknowledgedHolds];
+    const blockers = [...new Set(holds.map((hold) => hold.code))];
+    const hostOk = this.#port.kind === "win32" && this.#port.description.writeThrough && this.#port.description.noReplace && this.#port.description.lockFilePersistent && this.#aclVerified;
+    const effectsAllowed = hostOk && (this.#betaEffects || this.#qualification !== undefined) && scan.holds.length === 0;
     return Object.freeze({
       schema: 1 as const,
       scannedAt: this.#now(),
       rootDigest: sha256(this.root),
       attempts: scan.attempts,
-      holds: scan.holds,
+      holds,
       usedBytes: scan.usedBytes,
       reservedBytes: scan.reservedBytes,
       tempBytes: scan.tempBytes,
       markerBytes: scan.markerBytes,
-      custody: scan.holds.length ? "held" : "clear",
+      custody: holds.length ? "held" : "clear",
       effectsAllowed,
       blockers: Object.freeze(blockers),
     });

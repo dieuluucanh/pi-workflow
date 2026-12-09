@@ -24,7 +24,7 @@ internal sealed class AuthenticatedInputAuthorization : IInputAuthorization
 
     public bool Allows(InputRequest request)
     {
-        if (request is null) return false;
+        if (request is null || request.Frame != _request.Frame) return false;
         if (!_verifier.TryGetLiveAdmission(out var live) || live is null || !Equals(live, _grant) ||
             _grant.Version != 2 || _grant.Purpose != "input" || _grant.Operation != "input" ||
             !StringComparer.OrdinalIgnoreCase.Equals(_grant.App, _request.Frame.Target.App.CanonicalId) ||

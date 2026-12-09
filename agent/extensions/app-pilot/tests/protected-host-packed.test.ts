@@ -37,7 +37,7 @@ function provision(options: Readonly<{ jiti?: "copy" | "absent" | "outside"; bin
     copyFileSync(path.join(ROOT, module), path.join(packageRoot, module));
   }
   copyFileSync(ARTIFACT, path.join(packageRoot, "protected-host.cjs"));
-  writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ name: "@dieulc/app-pilot", version: "0.2.0", type: "module" }));
+  writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ name: "@dieulc/app-pilot", version: JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")).version, type: "module" }));
   mkdirSync(path.join(root, "resources-empty"), { recursive: true });
   const selection = {
     deploymentId: "deploy-packed",

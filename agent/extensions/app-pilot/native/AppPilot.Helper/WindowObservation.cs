@@ -88,16 +88,25 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
         if (snapshot.BlockedReason is not null) throw new InvalidOperationException(snapshot.BlockedReason);
         int width = window.Bounds.Width, height = window.Bounds.Height;
         if ((long)width * height > MaxPixels) throw new InvalidOperationException("IMAGE_PIXEL_LIMIT");
-        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        // Opaque RGB only: Format32bppRgb has no meaningful alpha channel, so a GDI
+        // PrintWindow result that leaves alpha untouched cannot be mistaken for blank.
+        // The clear colour is the "unpainted" sentinel; only painted RGB content passes.
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
         using (var graphics = Graphics.FromImage(bitmap))
         {
-            graphics.Clear(Color.Transparent);
+            graphics.Clear(Color.Black);
             var hdc = graphics.GetHdc();
             try { if (!PrintWindow(new IntPtr(target.Handle), hdc, PwRenderFullContent)) throw new InvalidOperationException("PRINTWINDOW_FAILED"); }
             finally { graphics.ReleaseHdc(hdc); }
         }
-        // Never accept a success-looking blank surface. Uniform/transparent output is blocked.
+        // Never accept a success-looking blank surface. A fully black result is the
+        // unpainted sentinel and stays refused; a uniform non-black surface is treated
+        // as painted because PrintWindow produced real content beyond the sentinel.
         if (!HasVisiblePixels(bitmap)) throw new InvalidOperationException("BLANK_OR_PROTECTED_CONTENT");
+        int uiaContentNodes = snapshot.Nodes.Count(node => node.Depth > 0 && node.Bounds is not null);
+        var clientRect = ClientRectangleInBitmap(new IntPtr(target.Handle), window);
+        var fidelity = AnalyzeClientFidelity(bitmap, clientRect, uiaContentNodes);
+        if (!fidelity.ok) throw new InvalidOperationException(fidelity.code ?? "CAPTURE_FIDELITY_UNPROVEN");
         using var stream = new MemoryStream();
         bitmap.Save(stream, ImageFormat.Png);
         if (stream.Length is <= 0 or > MaxCaptureBytes) throw new InvalidOperationException("IMAGE_BYTE_LIMIT");
@@ -139,20 +148,112 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
         catch (ElementNotAvailableException) { truncated = true; }
     }
 
-    private static bool HasVisiblePixels(Bitmap bitmap)
+    internal sealed record CaptureDiagnostic(bool printed, bool cloaked, uint affinity, int clientWidth, int clientHeight, int sampled, int nonBlack, int distinct, int uiaNodes, int uiaContentNodes, int passwordNodes, string? code);
+
+    /// <summary>Human-only aggregate diagnostic. Never returns pixels, titles or per-element labels.</summary>
+    internal CaptureDiagnostic Diagnose(WindowIdentity target)
     {
-        var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
-        int samples = Math.Min(512, bitmap.Width * bitmap.Height), first = -1;
-        for (int i = 0; i < samples; i++)
+        var window = ValidateCurrent(target);
+        Demand("capture", window.Identity);
+        EnsureSafeContext(window.Identity);
+        int width = window.Bounds.Width, height = window.Bounds.Height;
+        if ((long)width * height > MaxPixels) throw new InvalidOperationException("IMAGE_PIXEL_LIMIT");
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+        bool printed;
+        using (var graphics = Graphics.FromImage(bitmap))
         {
-            int x = (int)((long)(i % Math.Min(bitmap.Width, samples)) * bitmap.Width / Math.Min(bitmap.Width, samples));
-            int y = (int)((long)i * bitmap.Height / samples);
-            var pixel = bitmap.GetPixel(x, Math.Min(y, bitmap.Height - 1));
-            int color = pixel.ToArgb();
-            if (pixel.A > 0 && first >= 0 && color != first) return true;
-            if (pixel.A > 0) first = color;
+            graphics.Clear(Color.Black);
+            var hdc = graphics.GetHdc();
+            try { printed = PrintWindow(new IntPtr(target.Handle), hdc, PwRenderFullContent); }
+            finally { graphics.ReleaseHdc(hdc); }
         }
-        return false;
+        Snapshot? snapshot = null; string? code = null;
+        try { snapshot = Observe(target); } catch (InvalidOperationException error) { code = error.Message; }
+        int uiaNodes = snapshot?.Nodes.Count ?? 0;
+        int content = snapshot?.Nodes.Count(node => node.Depth > 0 && node.Bounds is not null) ?? 0;
+        int passwords = snapshot?.Nodes.Count(node => node.IsPassword) ?? 0;
+        var client = ClientRectangleInBitmap(new IntPtr(target.Handle), window);
+        var analysis = AnalyzeClientFidelity(bitmap, client, content);
+        code ??= analysis.code;
+        if (code is null && !printed) code = "PRINTWINDOW_FAILED";
+        bool cloaked = DwmGetWindowAttribute(new IntPtr(target.Handle), DwmwaCloaked, out int cloakedValue, sizeof(int)) == 0 && cloakedValue != 0;
+        bool affinityKnown = GetWindowDisplayAffinity(new IntPtr(target.Handle), out uint affinity);
+        return new CaptureDiagnostic(printed, cloaked, affinityKnown ? affinity : uint.MaxValue, client.Width, client.Height, analysis.sampled, analysis.nonBlack, analysis.distinct, uiaNodes, content, passwords, code);
+    }
+
+    /// <summary>Client-area fidelity: a painted frame with a black client is not usable content,
+    /// and missing UIA content is never silently accepted. Aggregate counts only; no pixels leave.</summary>
+    internal static (bool ok, string? code, int sampled, int nonBlack, int distinct) AnalyzeClientFidelity(Bitmap bitmap, Rectangle client, int uiaContentNodes)
+    {
+        if (uiaContentNodes < 1) return (false, "UIA_CONTENT_UNVERIFIED", 0, 0, 0);
+        if (client.Width <= 0 || client.Height <= 0 || client.X < 0 || client.Y < 0 || client.Right > bitmap.Width || client.Bottom > bitmap.Height) return (false, "CAPTURE_FIDELITY_UNPROVEN", 0, 0, 0);
+        int samples = 0, nonBlack = 0;
+        var colors = new HashSet<int>();
+        int stepX = Math.Max(1, client.Width / 64), stepY = Math.Max(1, client.Height / 64);
+        var data = bitmap.LockBits(new Rectangle(0, 0, bitmap.Width, bitmap.Height), ImageLockMode.ReadOnly, bitmap.PixelFormat);
+        try
+        {
+            int stride = Math.Abs(data.Stride);
+            for (int y = client.Top; y < client.Bottom; y += stepY)
+            {
+                int row = data.Stride < 0 ? bitmap.Height - 1 - y : y;
+                for (int x = client.Left; x < client.Right; x += stepX)
+                {
+                    IntPtr p = IntPtr.Add(data.Scan0, row * stride + x * 4);
+                    int b = Marshal.ReadByte(p), g = Marshal.ReadByte(p, 1), r = Marshal.ReadByte(p, 2);
+                    samples++;
+                    if (b != 0 || g != 0 || r != 0) { nonBlack++; colors.Add((r << 16) | (g << 8) | b); }
+                }
+            }
+        }
+        finally { bitmap.UnlockBits(data); }
+        if (samples < 1) return (false, "CAPTURE_FIDELITY_UNPROVEN", samples, nonBlack, colors.Count);
+        bool ok = nonBlack * 100 >= samples * 2 && (colors.Count >= 2 || nonBlack * 100 >= samples * 50);
+        return (ok, ok ? null : "CAPTURE_FIDELITY_UNPROVEN", samples, nonBlack, colors.Count);
+    }
+
+    private static Rectangle ClientRectangleInBitmap(IntPtr hwnd, WindowEntry window)
+    {
+        if (!GetClientRect(hwnd, out var client)) throw new InvalidOperationException("CAPTURE_FIDELITY_UNPROVEN");
+        var origin = new NativePoint { X = 0, Y = 0 };
+        if (!ClientToScreen(hwnd, ref origin)) throw new InvalidOperationException("CAPTURE_FIDELITY_UNPROVEN");
+        return new Rectangle(origin.X - window.Bounds.X, origin.Y - window.Bounds.Y, client.Right - client.Left, client.Bottom - client.Top);
+    }
+
+    /// <summary>Bounded opaque-RGB content check. Any non-black pixel (including sparse
+    /// painted content that a diagonal sample would miss) counts as painted; an entirely
+    /// black bitmap is the refused unpainted sentinel. Small images are scanned fully;
+    /// large images use a bounded grid plus border rows/columns.</summary>
+    internal static bool HasVisiblePixels(Bitmap bitmap)
+    {
+        int width = bitmap.Width, height = bitmap.Height;
+        if (width < 1 || height < 1) return false;
+        var rect = new Rectangle(0, 0, width, height);
+        // Lock the bitmap's own format and read only the 3 colour bytes (BGRA/BGR order):
+        // 32bppRgb's unused 4th byte and 32bppArgb's alpha are never content authority.
+        var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, bitmap.PixelFormat);
+        try
+        {
+            int stride = data.Stride, rowStride = Math.Abs(stride);
+            IntPtr RowStart(int y) => stride >= 0 ? IntPtr.Add(data.Scan0, y * stride) : IntPtr.Add(data.Scan0, (height - 1 - y) * rowStride);
+            bool Painted(int x, int y)
+            {
+                IntPtr p = IntPtr.Add(RowStart(y), x * 4);
+                return Marshal.ReadByte(p) != 0 || Marshal.ReadByte(p, 1) != 0 || Marshal.ReadByte(p, 2) != 0;
+            }
+            long area = (long)width * height;
+            if (area <= 2_000_000)
+            {
+                for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) if (Painted(x, y)) return true;
+                return false;
+            }
+            int step = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(area / 262_144d)));
+            for (int y = 0; y < height; y += step) for (int x = 0; x < width; x += step) if (Painted(x, y)) return true;
+            for (int x = 0; x < width; x++) if (Painted(x, 0) || Painted(x, height - 1)) return true;
+            for (int y = 0; y < height; y++) if (Painted(0, y) || Painted(width - 1, y)) return true;
+            return false;
+        }
+        finally { bitmap.UnlockBits(data); }
     }
 
     private static WindowEntry? Describe(IntPtr hwnd)
@@ -243,7 +344,10 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
 
     internal static void EnsureSafeContext(WindowIdentity target)
     {
-        if (GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) != 2) throw new InvalidOperationException("PHYSICAL_DPI_CONTEXT_UNVERIFIABLE");
+        int awareness = GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext());
+        if (awareness == 0) throw new InvalidOperationException("DPI_AWARENESS_UNAWARE");
+        if (awareness == 1) throw new InvalidOperationException("DPI_AWARENESS_SYSTEM_UNSUPPORTED");
+        if (awareness != 2) throw new InvalidOperationException("PHYSICAL_DPI_CONTEXT_UNVERIFIABLE");
         IntPtr desktop = OpenInputDesktop(0, false, 0x0001);
         if (desktop == IntPtr.Zero) throw new InvalidOperationException("INPUT_DESKTOP_UNAVAILABLE");
         try
@@ -308,6 +412,7 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
 
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr state);
     [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct NativePoint { public int X, Y; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] private struct MonitorInfoNative { public int Size; public NativeRect Bounds, Work; public uint Flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device; }
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr state);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
@@ -333,6 +438,8 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int max);
     [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref NativePoint point);
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfoNative info);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint attribute, out int value, int size);

@@ -16,7 +16,20 @@ export type NativeGrantWire = Readonly<{
 }>;
 
 const fields = ["version", "session", "task", "attempt", "environment", "generation", "workerPid", "workerStartUtcTicks", "app", "processId", "processStartUtcTicks", "provider", "model", "purpose", "operation", "windowHandle", "frameId", "frame", "x", "y", "width", "height", "dpiX", "dpiY", "capturedAtUtcTicks", "payload", "payloadDigest", "nonce", "sequence", "issuedAtMs", "expiresAtMs"] as const;
-const text = (value: unknown, max = 256): value is string => typeof value === "string" && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+const text = (value: unknown, max = 256): value is string => typeof value === "string" && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f-\u009f]/u.test(value) && wellFormed(value);
+/** Reject unpaired UTF-16 surrogates before signing: .NET's UTF-8 writer refuses them, so a
+ * signature over such text could never admit natively and must never be treated as valid. */
+function wellFormed(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return false;
+  }
+  return true;
+}
 const int32 = (v: number) => Number.isInteger(v) && v >= -0x80000000 && v <= 0x7fffffff;
 const uint32 = (v: number) => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
 
@@ -64,6 +77,7 @@ export class NativeGrantWireVerifier {
 
 function validate(m: NativeGrantWire): void {
   if (!m || m.version !== NATIVE_GRANT_WIRE_VERSION || ![m.session, m.task, m.attempt, m.environment, m.generation, m.provider, m.model].every(v => text(v, 128)) || !text(m.app) || !text(m.frame) || !text(m.payload, 1024) ||
+      !wellFormed(m.payload) ||
       !safePositive(m.workerPid, 0x7fffffff) || !safePositive(m.processId, 0x7fffffff) || !safePositive(m.sequence, 0x7fffffff) || !safePositive(m.issuedAtMs) || !safePositive(m.expiresAtMs) ||
       !nativeTicksString(m.workerStartUtcTicks) || !nativeTicksString(m.processStartUtcTicks) || !/^[a-f0-9]{64}$/u.test(m.payloadDigest) || !/^[a-f0-9]{32}$/u.test(m.nonce) || !validTarget(m)) throw new TypeError("invalid native grant wire");
 }

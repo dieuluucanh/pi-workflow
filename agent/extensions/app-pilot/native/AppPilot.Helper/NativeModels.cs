@@ -21,7 +21,8 @@ internal interface IAuthenticatedObservationBackend
     void EnsureTargetSet(WindowIdentity target);
 }
 internal enum InputDelivery { NotDelivered, NoInput, Delivered, Uncertain }
-internal sealed record InputResult(InputDelivery Delivery, string Code);
+internal enum PostconditionState { Unverified, Verified, Failed }
+internal sealed record InputResult(InputDelivery Delivery, string Code, PostconditionState Postcondition = PostconditionState.Unverified);
 internal interface IWorkerGuardianBinding : IDisposable
 {
     bool Stage(string owner, string session, long generation, long sequence, long grantSequence, string action, string frameId, string payloadDigest, string tag);

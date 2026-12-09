@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { inflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { APP_PILOT_RETENTION_LIMITS, AppPilotEvidenceStore, redactAllPixelsToBlack, redactPngRegions, scavengeOwnedEvidenceOrphans, type EvidenceScope } from "../evidence-store.ts";
 import { syntheticPng } from "./sdk-native-fixture.ts";
 
@@ -226,5 +226,28 @@ test("selective PNG sanitizer masks required pixels, preserves authorized pixels
   assert.equal(redactPngRegions(withSecretText,2,2,[]).includes(Buffer.from("secret=credential")),false,"ancillary textual secret is stripped by canonical re-encoding");
   assert.throws(() => redactPngRegions(source, 2, 2, [], 32), /bounds/);
   assert.throws(() => redactPngRegions(source, 4096, 4096, []), /dimensions|bounds/);
+  // A compressed input that re-encodes larger (GDI+ adaptive filters -> canonical filter 0)
+  // must fail before storage instead of passing an unreadable oversized image downstream.
+  const overflowCrc = (buf: Buffer) => { let c = 0xffffffff; for (const b of buf) { c ^= b; for (let k=0;k<8;k++) c=c&1?(c>>>1)^0xedb88320:c>>>1; } return (c^0xffffffff)>>>0; };
+  const overflowChunk = (type: string, data: Buffer) => { const name = Buffer.from(type), len = Buffer.alloc(4); len.writeUInt32BE(data.length); const body = Buffer.concat([name, data]), sum = Buffer.alloc(4); sum.writeUInt32BE(overflowCrc(body)); return Buffer.concat([len, body, sum]); };
+  const w = 64, h = 64, stride = w * 3, rows: Buffer[] = [];
+  for (let y = 0; y < h; y++) {
+    const row = Buffer.alloc(stride + 1); row[0] = 4;
+    for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
+      const v = (x * 3 + y * 2 + c * 17) & 255;
+      const left = x ? (x - 1) * 3 + y * 2 + c * 17 : 0;
+      const up = y ? x * 3 + (y - 1) * 2 + c * 17 : 0;
+      const ul = x && y ? (x - 1) * 3 + (y - 1) * 2 + c * 17 : 0;
+      const p = left + up - ul, pa = Math.abs(p - left), pb = Math.abs(p - up), pc = Math.abs(p - ul);
+      const predictor = pa <= pb && pa <= pc ? left : pb <= pc ? up : ul;
+      row[1 + x * 3 + c] = (v - predictor) & 255;
+    }
+    rows.push(row);
+  }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+  const adaptive = Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), overflowChunk("IHDR", ihdr), overflowChunk("IDAT", deflateSync(Buffer.concat(rows), { level: 9 })), overflowChunk("IEND", Buffer.alloc(0))]);
+  const canonical = redactPngRegions(adaptive, w, h, []);
+  assert(canonical.length > adaptive.length, "fixture must re-encode larger for this negative case");
+  assert.throws(() => redactPngRegions(adaptive, w, h, [], adaptive.length + 1), /sanitized image exceeds size limit/);
   assert.notEqual(redactAllPixelsToBlack(source, 2, 2).length, 0, "metadata-only blackout remains explicit fallback");
 });

@@ -87,6 +87,7 @@ export type TargetIdentityRefusalCode =
   | "TARGET_PROBE_UNAVAILABLE"
   | "TARGET_PROBE_FAILED"
   | "TARGET_PROBE_INVALID"
+  | "TARGET_ELEVATION_UNVERIFIED"
   | "TARGET_NOT_FOUND"
   | "TARGET_AMBIGUOUS"
   | "TARGET_PROCESS_ID_MISMATCH"
@@ -191,6 +192,18 @@ public static class AppPilotTargetProbe {
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, out uint info, uint length, out uint returned);
+  public static bool Elevated(uint pid) {
+    var process = OpenProcess(0x1000, false, pid);
+    if (process == IntPtr.Zero) return true; // unverifiable is never treated as non-elevated
+    try { IntPtr token; if (!OpenProcessToken(process, 0x0008, out token)) return true;
+      try { uint elevated; uint returned; return !GetTokenInformation(token, 20, out elevated, 4, out returned) || elevated != 0; }
+      finally { CloseHandle(token); } }
+    finally { CloseHandle(process); }
+  }
   public static string[] Windows(uint target) {
     var rows = new List<string>();
     EnumWindows((h, l) => {
@@ -220,7 +233,8 @@ foreach ($p in $processes) {
     $f = $row -split ','
     $windows += [pscustomobject]@{ windowHandle = [string]$f[0]; x = [int]$f[1]; y = [int]$f[2]; width = [int]$f[3]; height = [int]$f[4]; dpiX = [int]$f[5]; dpiY = [int]$f[5] }
   }
-  $records.Add([pscustomobject]@{ processId = [int]$p.Id; processStartTime = $start.Ticks.ToString(); processStartIso = $start.ToString('o'); executable = [string]$p.Path; windows = @($windows) })
+  $elevated = [AppPilotTargetProbe]::Elevated([uint32]$p.Id)
+  $records.Add([pscustomobject]@{ processId = [int]$p.Id; processStartTime = $start.Ticks.ToString(); processStartIso = $start.ToString('o'); executable = [string]$p.Path; elevated = $elevated; windows = @($windows) })
 }
 $records.ToArray() | ConvertTo-Json -Depth 6 -Compress
 `;
@@ -254,6 +268,31 @@ export const probeTargetIdentityOnWindows: TargetIdentityProbe = async (query) =
  * supplies PID/start time/HWND/bounds/DPI and is validated. Every ambiguity or mismatch is a
  * refusal with a stable code, never a best-effort guess.
  */
+export type TargetAttachCandidate = Readonly<{ label: string; appId: string; kind: "win32"; processId: number; processStartUtcTicks: string; windowHandle: string; elevated: boolean }>;
+
+/** Pure bounded mapping of probe records to the human-only attach inventory. No titles or content. */
+export function boundedAttachCandidates(records: readonly unknown[]): { ok: true; value: readonly TargetAttachCandidate[] } | TargetIdentityRefusal {
+  const candidates: TargetAttachCandidate[] = [];
+  for (const record of records) {
+    const parsed = parseProbeProcess(record);
+    if ("code" in parsed) return parsed;
+    if ((record as Record<string, unknown>).elevated !== false) return refusal("TARGET_ELEVATION_UNVERIFIED", "target elevation could not be verified; attach refused");
+    for (const window of parsed.windows) {
+      const appId = targetAppId({ executable: parsed.executable } as TargetIdentity);
+      candidates.push(Object.freeze({ label: `${appId} pid ${parsed.processId} hwnd ${window.windowHandle}`.slice(0, 200), appId, kind: "win32" as const, processId: parsed.processId, processStartUtcTicks: parsed.processStartTime, windowHandle: window.windowHandle, elevated: false }));
+      if (candidates.length > 64) return refusal("TARGET_PROBE_INVALID", "attach inventory exceeds its bound");
+    }
+  }
+  if (!candidates.length) return refusal("TARGET_PROBE_INVALID", "no attachable visible window was found");
+  return { ok: true as const, value: Object.freeze(candidates) };
+}
+
+export async function probeAttachCandidates(query: TargetProbeQuery, probe: TargetIdentityProbe = probeTargetIdentityOnWindows): Promise<{ ok: true; value: readonly TargetAttachCandidate[] } | TargetIdentityRefusal> {
+  let records: readonly unknown[];
+  try { records = await probe(query); } catch { return refusal("TARGET_PROBE_UNAVAILABLE", "the bounded local target probe is unavailable"); }
+  return boundedAttachCandidates(records);
+}
+
 export async function resolveTargetIdentity(query: TargetIdentityQuery, options: Readonly<{ probe?: TargetIdentityProbe }> = {}): Promise<TargetIdentityResult> {
   if (!query || typeof query !== "object") return refusal("TARGET_REQUIRED", "a target executable path or PID is required");
   const hasPid = query.processId !== undefined;

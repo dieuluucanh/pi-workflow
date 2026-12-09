@@ -7,15 +7,17 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import appPilotExtension, { createAppPilotExtensionForTest } from "../index.ts";
+import { createAppPilotExtensionForTest } from "../index.ts";
 import { APP_PILOT_RUNTIME_VERSION, AppPilotSessionRuntime, createAppPilotNodeCapabilityFactory, createTrustedAppPilotTaskRuntime } from "../runtime.ts";
 import type { RuntimeHost } from "../runtime.ts";
 import type { AppPilotTaskIdentity } from "../contracts.ts";
 import type { AppPilotOperation } from "../consent.ts";
-import { AppPilotClient, encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
+import { encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
 import { NativeGrantWireVerifier, type NativeGrantWire } from "../native-grant-wire.ts";
-import { FakeNativeCaptureProcess, fakeObservationPayload, syntheticPng } from "./sdk-native-fixture.ts";
+import { currentNativeTicks, FakeNativeCaptureProcess, fakeObservationPayload, syntheticPng } from "./sdk-native-fixture.ts";
 import { NATIVE_PROTOCOL_VERSION, type AdmissionOutcome, type AdmissionReceipt, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
+import { APP_PILOT_WINDOWS_INPUT_POLICY } from "../input-binding.ts";
+import { canonicalWindowsInputPayload } from "../windows-backend.ts";
 
 const scope = { appId: "fixture", executable: "C:/Apps/fixture.exe", processId: 42, processStartTime: 1234, data: ["fixture-data"], capturePolicy: { windowHandle: "18446744073709551615", bounds: { x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120 }, regions: [{ x: 0, y: 20, width: 1, height: 1 }], coverage: "human-defined-app-regions" as const }, origins: ["https://fixture.test"], operations: ["observe", "capture", "click"] as const, lifetimeMs: 60_000 };
 const fakeObservedFrameId = createHash("sha256").update("18446744073709551615|9223372036854775807|-10|20|100|80|144|120").digest("hex");
@@ -157,7 +159,7 @@ test("runtime adapter scopes byte lookup and cleanup removes run files without e
   const base = await mkdtemp(path.join(os.tmpdir(), "app-pilot-runtime-evidence-"));
   try {
     const pair = runtimeHost(); pair.host.evidenceDirectory = base;
-    const runtime = new AppPilotSessionRuntime(pair.host, async () => true, undefined, undefined, { enabled: true, maxActionsPerSession: 1, evidenceRetentionDays: 1, evidenceMaxMiB: 1 });
+    const runtime = new AppPilotSessionRuntime(pair.host, async () => true, undefined, undefined, { enabled: true, maxActionsPerSession: 1, evidenceRetentionDays: 1, evidenceMaxMiB: 1, mode: "off", approval: "per-action", beta: { sessionMinutes: 15, sessionActions: 1 } });
     const grant = await runtime.requestHumanGrant({ ...scope }); assert.equal(grant.granted, true);
     const sourceBytes = syntheticPng(2, 2);
     const imageBounds = { x: -1, y: 2, width: 2, height: 2, dpiX: 96, dpiY: 96 };
@@ -266,7 +268,7 @@ class RuntimeTransport extends EventEmitter {
           if (this.inputCode !== "CLICKED") return reply("denied", this.inputCode, undefined, receipt("refused"));
           return reply("ok", this.inputCode, undefined, receipt("delivered"));
         }
-        const target = { windowHandle: "18446744073709551615", frameId: fakeObservedFrameId, x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120, capturedAtUtcTicks: "9223372036854775807" };
+        const target = { windowHandle: "18446744073709551615", frameId: fakeObservedFrameId, x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120, capturedAtUtcTicks: currentNativeTicks() };
         const payload = this.malformedPurpose === wire.purpose ? {} : this.exactObservation || wire.purpose === "observed-target" ? fakeObservationPayload(wire, target, this.badGeometry) : { observation: { nodes: [] } };
         return reply("ok", "NATIVE_OBSERVATION_COMPLETED", payload, receipt("observed"));
       };
@@ -477,13 +479,33 @@ test("actual runtime capability factory obtains exact observed frame then signs 
   const f = await nativeActionFixture();
   try {
     const result = await f.cap.actNative(f.grant.handle!, f.target, "model-frame-claim-is-ignored", { action: "click", point: { x: 20, y: 30 } });
-    assert.deepEqual(result, { allowed: true, reason: "CLICKED", delivery: "delivered" });
+    assert.deepEqual(result, { allowed: true, reason: "CLICKED", delivery: "delivered", postcondition: "unverified" });
     assert.deepEqual(f.child.grants.map(g => [g.purpose, g.operation]), [["discovery", "observe"], ["observed-target", "capture"], ["input", "input"]]);
     const input = f.child.lastGrant!; assert.equal(input.frameId, "b".repeat(64)); assert.equal(input.windowHandle, "18446744073709551615");
     assert.deepEqual(JSON.parse(input.payload), { operation: "click", x: 20, y: 30, endX: 0, endY: 0, amount: 0, text: null, chord: null, waitMs: 0 });
     assert.equal(input.payloadDigest, createHash("sha256").update(input.payload).digest("hex"));
     assert.deepEqual(f.guardian.arms.map(a => [a.action, a.frameId, a.grantSequence]), [["click", "b".repeat(64), 3]]);
     assert.equal(f.child.grants.length, 3, "exact action was submitted once; no retries");
+  } finally { f.runtime.invalidate(); await rm(f.dir, { recursive: true, force: true }); }
+});
+
+test("a native input bound to a different model-seen scene refuses with REFRESH_REQUIRED and sends no input", async () => {
+  const f = await nativeActionFixture();
+  try {
+    const intent = { action: "click" as const, point: { x: 20, y: 30 } };
+    const expected = {
+      view: { viewId: `ev_${"a".repeat(32)}`, surface: "win32-window" as const, surfaceId: String(scope.processId), surfaceGeneration: String(scope.processStartTime),
+        stepId: "step-open", frameId: "f".repeat(64), capturedAt: Date.now(), appId: scope.appId, targetId: scope.appId,
+        processId: scope.processId, processStartTime: String(scope.processStartTime), origin: "https://fixture.test",
+        contentRect: { x: -10, y: 20, width: 100, height: 80 }, dpiX: 144, dpiY: 120, containment: "unproven" as const },
+      policy: APP_PILOT_WINDOWS_INPUT_POLICY,
+      payloadDigest: createHash("sha256").update(canonicalWindowsInputPayload(intent)).digest("hex"),
+    };
+    const result = await f.cap.actNative(f.grant.handle!, f.target, "frame", intent, expected);
+    assert.equal(result.allowed, false);
+    assert.equal(result.reason, "REFRESH_REQUIRED");
+    assert.equal(result.delivery, "not-delivered");
+    assert.equal(f.child.grants.filter(g => g.purpose === "input").length, 0, "no input was dispatched for a drifted scene");
   } finally { f.runtime.invalidate(); await rm(f.dir, { recursive: true, force: true }); }
 });
 
@@ -591,4 +613,17 @@ test("production entrypoint always supplies the protected journal directory", ()
   assert.match(host, /journalHostPath: JOURNAL_HOST_PATH/u);
   assert.doesNotMatch(host, /journalDirectory:\s*undefined/u);
   assert.match(source, /new AppPilotSessionRuntime\(host, /u);
+});
+
+test("a beta runtime refuses a host handoff before minting or widening any grant", async () => {
+  const pair = runtimeHost();
+  const runtime = new AppPilotSessionRuntime(pair.host, async () => true, undefined, undefined, {
+    enabled: true, maxActionsPerSession: 10, evidenceRetentionDays: 1, evidenceMaxMiB: 1,
+    mode: "beta", approval: "session", beta: { sessionMinutes: 15, sessionActions: 10 },
+  });
+  try {
+    const result = await runtime.adoptHostGrant({} as never);
+    assert.equal(result.granted, false);
+    assert.equal(result.reason, "BETA_HOST_HANDOFF_REFUSED");
+  } finally { runtime.invalidate(); }
 });

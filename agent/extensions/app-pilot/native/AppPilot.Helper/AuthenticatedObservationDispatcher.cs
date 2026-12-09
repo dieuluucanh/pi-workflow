@@ -9,16 +9,46 @@ namespace AppPilot.Helper;
 internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservationBackend backend)
 {
     private sealed record FrameState(WindowIdentity Identity, string FrameId, string Handle, PhysicalRect Bounds, uint DpiX, uint DpiY, string CapturedAtTicks, long ExpiresAtMs);
-    private sealed class FrameLedger { internal readonly object Gate = new(); internal readonly Dictionary<string, FrameState> Frames = new(StringComparer.Ordinal); }
+    private sealed class FrameLedger { internal readonly object Gate = new(); internal readonly Dictionary<string, FrameState> Frames = new(StringComparer.Ordinal); internal readonly Dictionary<string, FrameState> InputFrames = new(StringComparer.Ordinal); }
     private static readonly ConditionalWeakTable<AuthenticatedGrantVerifier, FrameLedger> Ledgers = new();
     private static Func<long> _clock = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     internal static void SetClockForTests(Func<long>? clock) => _clock = clock ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     private static FrameLedger LedgerFor(AuthenticatedGrantVerifier verifier) => Ledgers.GetValue(verifier, key =>
     {
         var ledger = new FrameLedger();
-        key.Disposed += () => { lock (ledger.Gate) ledger.Frames.Clear(); Ledgers.Remove(key); };
+        key.Disposed += () => { lock (ledger.Gate) { ledger.Frames.Clear(); ledger.InputFrames.Clear(); } Ledgers.Remove(key); };
         return ledger;
     });
+
+    /// <summary>Input may only reference a frame this verifier actually captured. The entry is
+    /// one-use and expires with the short native input lifetime, mirroring the capture ledger.</summary>
+    internal static void RequireCapturedInputFrame(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire, long now)
+    {
+        var ledger = LedgerFor(verifier);
+        lock (ledger.Gate)
+        {
+            foreach (var expired in ledger.InputFrames.Where(pair => pair.Value.ExpiresAtMs <= now).Select(pair => pair.Key).ToArray()) ledger.InputFrames.Remove(expired);
+            if (!ledger.InputFrames.TryGetValue(wire.FrameId, out var state)) throw new InvalidOperationException("UNOBSERVED_INPUT_FRAME");
+            ledger.InputFrames.Remove(wire.FrameId);
+            if (state.ExpiresAtMs <= now || wire.WindowHandle != state.Handle ||
+                wire.ProcessId != state.Identity.ProcessId || wire.ProcessStartUtcTicks != state.Identity.ProcessStartUtcTicks.ToString(CultureInfo.InvariantCulture) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(wire.App, state.Identity.App.CanonicalId) || wire.X != state.Bounds.X || wire.Y != state.Bounds.Y ||
+                wire.Width != state.Bounds.Width || wire.Height != state.Bounds.Height || wire.DpiX != state.DpiX || wire.DpiY != state.DpiY ||
+                wire.CapturedAtUtcTicks != state.CapturedAtTicks) throw new InvalidOperationException("INPUT_FRAME_CONTEXT_MISMATCH");
+        }
+    }
+
+    /// <summary>Test-only fixture registration for a verifier that did not run discovery on this process.</summary>
+    internal static void RegisterInputFrameForTests(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire, long now)
+    {
+        var ledger = LedgerFor(verifier);
+        lock (ledger.Gate)
+        {
+            var identity = new WindowIdentity(wire.ProcessId, long.Parse(wire.ProcessStartUtcTicks, CultureInfo.InvariantCulture), unchecked((long)ulong.Parse(wire.WindowHandle, CultureInfo.InvariantCulture)),
+                new AppIdentity("win32", wire.App, wire.App, null));
+            ledger.InputFrames[wire.FrameId] = new FrameState(identity, wire.FrameId, wire.WindowHandle, new PhysicalRect(wire.X, wire.Y, wire.Width, wire.Height), wire.DpiX, wire.DpiY, wire.CapturedAtUtcTicks, Math.Min(wire.ExpiresAtMs, now + 5000));
+        }
+    }
 
     internal object Dispatch(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
     {
@@ -85,6 +115,14 @@ internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservati
         backend.EnsureTargetSet(state.Identity);
         if (frame.Bounds != state.Bounds || frame.Monitor?.DpiX != state.DpiX || frame.Monitor?.DpiY != state.DpiY)
             throw new InvalidOperationException("CAPTURE_RESULT_CONTEXT_MISMATCH");
+        // The captured frame (not the discovery frame) is the only frame an input may bind to.
+        var inputLedger = LedgerFor(verifier);
+        lock (inputLedger.Gate)
+        {
+            foreach (var expired in inputLedger.InputFrames.Where(pair => pair.Value.ExpiresAtMs <= _clock()).Select(pair => pair.Key).ToArray()) inputLedger.InputFrames.Remove(expired);
+            var inputState = new FrameState(state.Identity, frame.FrameId, state.Handle, frame.Bounds, frame.Monitor!.DpiX, frame.Monitor.DpiY, frame.CapturedAtUtcTicks.ToString(CultureInfo.InvariantCulture), Math.Min(wire.ExpiresAtMs, _clock() + 5000));
+            inputLedger.InputFrames[frame.FrameId] = inputState;
+        }
         return frame;
     }
 

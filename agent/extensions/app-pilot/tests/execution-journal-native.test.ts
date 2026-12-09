@@ -281,3 +281,46 @@ test("real provider keeps the fixed lock file after release", timeout, async (t)
     assert.ok((await journal.inspect()).usedBytes <= JOURNAL_LIMITS.sharedMaxBytes);
   } finally { await journal.close(); }
 });
+
+function rootedPort(root: string): JournalNativePort { return createWin32JournalNativePort({ executable: requireHost(), root }); }
+
+test("a host bound to a canonical root refuses every path outside it", timeout, async (t) => {
+  const root = await tempRoot(t);
+  const native = rootedPort(root);
+  try {
+    const outside = path.join(os.tmpdir(), `app-pilot-outside-${process.pid}.json`);
+    await assert.rejects(native.readBounded(outside, 1024), (error: unknown) => error instanceof JournalError && error.code === "JOURNAL_STORE_UNCLASSIFIABLE");
+    await assert.rejects(native.stat("C:/Windows/win.ini"), (error: unknown) => error instanceof JournalError);
+    assert.equal(typeof (await native.verifyOwnerAcl?.(root)), "boolean");
+  } finally { await native.close?.(); }
+});
+
+test("a qualified store requires the live owner/DACL proof and the exact probed tuple", timeout, async (t) => {
+  const root = await tempRoot(t);
+  const native = rootedPort(root);
+  try {
+    const probe = await native.probe?.(root);
+    assert.ok(probe && probe.filesystem === "NTFS" && probe.driveType === "Fixed");
+    const acl = await native.verifyOwnerAcl?.(root);
+    assert.equal(typeof acl, "boolean");
+    const qualification = {
+      contract: "app-pilot-journal-publication-v1", os: "win32", osBuild: probe.osBuild, filesystem: "NTFS", storage: "local-fixed",
+      elevation: "non-elevated", volume: probe.volume, noReplace: "proved", atomicPublish: "proved", writeThrough: "proved",
+      flushFileBuffers: "proved", ownerAcl: "proved", crashTest: "proved", provedAt: Date.now(), evidenceRef: "jr_nativetest1",
+    };
+    const journal = new AppPilotExecutionJournal(root, { nativePort: native, qualification });
+    try {
+      const receipt = await journal.admitIntent({ run: "run-qualified", attempt: "attempt-qualified", binding: binding() });
+      // Owner/DACL is a live host result, never taken from the record itself.
+      assert.equal(receipt.qualified, acl === true);
+      if (receipt.qualified) assert.deepEqual(journal.effectDecision(receipt), { allowed: true, reason: "JOURNAL_INTENT_DURABLE" });
+      else assert.equal(journal.effectDecision(receipt).reason, "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY");
+      await journal.appendTerminal(receipt, { outcome: "completed", delivery: "delivered", code: "TERMINAL_OK" });
+      await journal.appendDrain(receipt, { ack: "drained", released: true, code: "CUSTODY_DRAINED" });
+    } finally { await journal.close(); }
+    const mismatched = new AppPilotExecutionJournal(root, { nativePort: rootedPort(root), qualification: { ...qualification, volume: "0000000000000001" } });
+    try {
+      await assert.rejects(mismatched.inspect(), (error: unknown) => error instanceof JournalError && error.code === "JOURNAL_QUALIFICATION_MISMATCH");
+    } finally { await mismatched.close(); }
+  } finally { await native.close?.(); }
+});

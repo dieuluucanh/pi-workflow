@@ -335,7 +335,7 @@ export function checkNativeDistribution(packedFiles, readFile) {
   const errors = [];
   const prefix = "native/artifacts/win-x64/";
   const set = new Set(packedFiles.map((file) => String(file).replace(/\\/g, "/")));
-  const required = ["NATIVE-NOTICES.md", `${prefix}AppPilot.Helper.exe`, `${prefix}app-pilot-native-assets.json`, `${prefix}app-pilot-build-metadata.json`];
+  const required = ["NATIVE-NOTICES.md", `${prefix}AppPilot.Helper.exe`, `${prefix}AppPilot.JournalHost.exe`, `${prefix}app-pilot-native-assets.json`, `${prefix}app-pilot-build-metadata.json`];
   for (const file of required) if (!set.has(file)) errors.push(`native distribution is missing ${file}; source npm pack is not a native release`);
   const helperSources = ["AuthenticatedGrantVerifier.cs", "AuthenticatedInputAuthorization.cs", "AuthenticatedInputDispatcher.cs", "AuthenticatedObservationAuthorization.cs", "AuthenticatedObservationDispatcher.cs", "DesktopOwnership.cs", "GuardianDispatcher.cs", "GuardianLedger.cs", "GuardianWire.cs", "InputGuardianHost.cs", "NativeInput.cs", "NativeModels.cs", "NativeWire.cs", "ObservationWire.cs", "PrivateGuardianBinding.cs", "Program.cs", "WindowObservation.cs", "WorkerDispatcher.cs"].map(file => `native/AppPilot.Helper/${file}`);
   for (const source of ["native/AppPilot.Helper/AppPilot.Helper.csproj", ...helperSources, "global.json", "LICENSE"]) if (!set.has(source)) errors.push(`native distribution is missing source/license notice ${source}`);
@@ -346,16 +346,18 @@ export function checkNativeDistribution(packedFiles, readFile) {
   catch { return ["native distribution manifest/metadata is malformed"]; }
   const nativeCapabilities = ["observe", "capture", "input", "cleanup"];
   const manifestCapabilities = Array.isArray(manifest.capabilities) ? manifest.capabilities : [];
-  if (manifest.schema !== 2 || manifest.package !== "@dieulc/app-pilot" || manifest.platform !== "win-x64" || manifest.architecture !== "AMD64" || manifest.protocol !== 2 || manifest.sdk !== "10.0.404" || manifest.selfContained !== true || manifest.helper !== "AppPilot.Helper.exe" || !Array.isArray(manifest.files) || manifestCapabilities.length !== nativeCapabilities.length || nativeCapabilities.some(capability => !manifestCapabilities.includes(capability))) errors.push("native distribution manifest contract is invalid");
+  if (manifest.schema !== 3 || manifest.package !== "@dieulc/app-pilot" || manifest.platform !== "win-x64" || manifest.architecture !== "AMD64" || manifest.protocol !== 2 || manifest.sdk !== "10.0.404" || manifest.selfContained !== true || manifest.helper !== "AppPilot.Helper.exe" || manifest.journalHost !== "AppPilot.JournalHost.exe" || !Array.isArray(manifest.files) || manifestCapabilities.length !== nativeCapabilities.length || nativeCapabilities.some(capability => !manifestCapabilities.includes(capability))) errors.push("native distribution manifest contract is invalid");
   const expected = new Set([`${prefix}app-pilot-native-assets.json`, `${prefix}app-pilot-build-metadata.json`]);
   const assetNames = new Set();
-  let helperCount = 0;
+  let helperCount = 0, journalHostCount = 0;
   for (const entry of manifest.files ?? []) {
-    if (!entry || !/^[A-Za-z0-9._-]+$/.test(entry.path ?? "") || !Number.isSafeInteger(entry.size) || entry.size <= 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "") || !["helper", "runtime"].includes(entry.kind)) { errors.push("native distribution has invalid file metadata"); continue; }
+    if (!entry || !/^[A-Za-z0-9._-]+$/.test(entry.path ?? "") || !Number.isSafeInteger(entry.size) || entry.size <= 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "") || !["helper", "runtime", "journal-host"].includes(entry.kind)) { errors.push("native distribution has invalid file metadata"); continue; }
     if (assetNames.has(entry.path)) errors.push(`native distribution manifest duplicates ${entry.path}`);
     assetNames.add(entry.path);
     if (entry.kind === "helper") helperCount++;
+    if (entry.kind === "journal-host") journalHostCount++;
     if (entry.path === manifest.helper && entry.kind !== "helper") errors.push("native helper manifest entry has the wrong asset kind");
+    if (entry.path === manifest.journalHost && entry.kind !== "journal-host") errors.push("native journal host manifest entry has the wrong asset kind");
     const packaged = `${prefix}${entry.path}`; expected.add(packaged);
     if (!set.has(packaged)) { errors.push(`native distribution is missing runtime asset ${packaged}`); continue; }
     try {
@@ -366,11 +368,12 @@ export function checkNativeDistribution(packedFiles, readFile) {
     } catch { errors.push(`native distribution cannot read ${packaged}`); }
   }
   if (helperCount !== 1 || !assetNames.has(manifest.helper)) errors.push("native distribution manifest must contain exactly one helper executable");
+  if (journalHostCount !== 1 || !assetNames.has(manifest.journalHost)) errors.push("native distribution manifest must contain exactly one journal host executable");
   const bundled = [...set].filter(file => file.startsWith(prefix));
   for (const file of expected) if (!set.has(file)) errors.push(`native distribution is missing expected closure file ${file}`);
   for (const file of bundled) if (!expected.has(file)) errors.push(`native distribution contains unexpected executable/runtime asset ${file}`);
   const metadataCapabilities = Array.isArray(metadata.capabilities) ? metadata.capabilities : [];
-  if (metadata.schema !== 2 || metadata.package !== manifest.package || metadata.platform !== "win-x64" || metadata.architecture !== "AMD64" || metadata.protocol !== 2 || metadata.helper !== manifest.helper || metadata.sdk !== "10.0.404" || metadata.configuration !== "Release" || metadata.runtime !== "win-x64" || metadata.selfContained !== true || metadata.integrity !== "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation" || metadataCapabilities.length !== nativeCapabilities.length || nativeCapabilities.some(capability => !metadataCapabilities.includes(capability)) || !Array.isArray(metadata.files) || JSON.stringify(metadata.files) !== JSON.stringify((manifest.files ?? []).map(({ path, size, sha256 }) => ({ path, size, sha256 })))) errors.push("native distribution build metadata does not match its asset manifest");
+  if (metadata.schema !== 3 || metadata.package !== manifest.package || metadata.platform !== "win-x64" || metadata.architecture !== "AMD64" || metadata.protocol !== 2 || metadata.helper !== manifest.helper || metadata.journalHost !== manifest.journalHost || metadata.sdk !== "10.0.404" || metadata.configuration !== "Release" || metadata.runtime !== "win-x64" || metadata.selfContained !== true || metadata.integrity !== "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation" || metadataCapabilities.length !== nativeCapabilities.length || nativeCapabilities.some(capability => !metadataCapabilities.includes(capability)) || !Array.isArray(metadata.files) || JSON.stringify(metadata.files) !== JSON.stringify((manifest.files ?? []).map(({ path, size, sha256 }) => ({ path, size, sha256 })))) errors.push("native distribution build metadata does not match its asset manifest");
   return errors;
 }
 

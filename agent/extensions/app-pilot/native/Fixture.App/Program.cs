@@ -10,17 +10,19 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
         bool overlay = Environment.GetCommandLineArgs().Contains("--overlay");
-        var form = new Form { Text = "AppPilot Observation Fixture", Name = "AppPilotFixture", Width = overlay ? 300 : 720, Height = overlay ? 220 : 480, StartPosition = FormStartPosition.CenterScreen, BackColor = overlay ? Color.Red : Color.FromArgb(30, 80, 140), TopMost = overlay };
-        var title = new Label { Name = "fixture-title", Text = overlay ? "Covering fixture overlay" : "Visible deterministic fixture surface", AutoSize = true, Font = new Font("Segoe UI", 18, FontStyle.Bold), ForeColor = Color.White, Location = new Point(30, 30) };
-        var details = new Label { Name = "fixture-details", Text = "Blue background / gold marker", AutoSize = true, ForeColor = Color.Gold, Font = new Font("Segoe UI", 14), Location = new Point(30, 160) };
+        var form = new Form { Text = "AppPilot Observation Fixture", Name = "AppPilotFixture", Width = overlay ? 300 : 640, Height = overlay ? 220 : 520, StartPosition = FormStartPosition.CenterScreen, BackColor = overlay ? Color.Red : Color.FromArgb(30, 80, 140), TopMost = overlay };
+        var title = new Label { Name = "fixture-title", Text = overlay ? "Covering fixture overlay" : "Visible deterministic fixture surface", AutoSize = true, Font = new Font("Segoe UI", 18, FontStyle.Bold), ForeColor = Color.White, Location = new Point(30, 20) };
+        var details = new Label { Name = "fixture-details", Text = "Blue background / gold marker", AutoSize = true, ForeColor = Color.Gold, Font = new Font("Segoe UI", 14), Location = new Point(30, 60) };
         form.Controls.Add(title);
-        var input = new TextBox { Name = "fixture-input", AccessibleName = "Fixture input", Location = new Point(30, 90), Width = 260, TabIndex = 0 };
-        var effects = new Label { Name = "fixture-effects", Text = "clicks=0;scrolls=0;drag=none", AutoSize = true, ForeColor = Color.White, Location = new Point(30, 130) };
+        // Every interactive surface is disjoint and uniquely identifiable so a click can
+        // never be intercepted by an overlapping label or land in the password field.
+        var input = new TextBox { Name = "fixture-input", AccessibleName = "Fixture input", Location = new Point(30, 110), Width = 260, TabIndex = 0 };
+        var effects = new Label { Name = "fixture-effects", AccessibleName = "Fixture effects", Text = "clicks=0;scrolls=0;drag=none", AutoSize = true, ForeColor = Color.White, Location = new Point(30, 150) };
         int clicks = 0, scrolls = 0;
         form.KeyPreview = true;
         form.KeyDown += (_, e) => { effects.Text = $"observed-keydown={e.KeyCode};clicks={clicks};scrolls={scrolls};drag=none"; };
         form.KeyUp += (_, e) => { effects.Text = $"observed-keyup={e.KeyCode};clicks={clicks};scrolls={scrolls};drag=none"; };
-        var button = new Button { Name = "fixture-button", AccessibleName = "Fixture button", Text = "Click or drag", Location = new Point(30, 165), Width = 150, Height = 40, TabIndex = 1 };
+        var button = new Button { Name = "fixture-button", AccessibleName = "Fixture button", Text = "Click or drag", Location = new Point(30, 190), Width = 150, Height = 40, TabIndex = 1 };
         button.Click += (_, _) => { clicks++; effects.Text = $"clicks={clicks};scrolls={scrolls};drag=none"; };
         Point? downAt = null;
         button.MouseDown += (_, e) => { downAt = e.Location; effects.Text = $"observed-mousedown;clicks={clicks};scrolls={scrolls};drag=none"; };
@@ -32,7 +34,7 @@ internal static class Program
         form.Controls.Add(button);
         form.ActiveControl = input;
         if (!Environment.GetCommandLineArgs().Contains("--no-sensitive"))
-            form.Controls.Add(new TextBox { Name = "fixture-password", UseSystemPasswordChar = true, AccessibleName = "Fixture protected password", Location = new Point(30, 100), Width = 260, Text = "fixture-secret-not-for-capture" });
+            form.Controls.Add(new TextBox { Name = "fixture-password", UseSystemPasswordChar = true, AccessibleName = "Fixture protected password", Location = new Point(30, 260), Width = 260, Text = "fixture-secret-not-for-capture" });
         form.Controls.Add(details);
         Application.Run(form);
     }

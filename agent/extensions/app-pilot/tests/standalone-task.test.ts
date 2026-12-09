@@ -43,7 +43,7 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
-function setup(confirm: () => Promise<boolean> = async () => true, target = TARGET, destination = DESTINATION) {
+function setup(confirm: () => Promise<boolean> = async () => true, target = TARGET, destination = DESTINATION, beta?: { mode: "off" | "beta"; approval: "session" | "per-action"; sessionMinutes: number; sessionActions: number }) {
   let now = 1_000;
   const prompts: any[] = [];
   const host: AppPilotStandaloneHostFacts = {
@@ -51,6 +51,7 @@ function setup(confirm: () => Promise<boolean> = async () => true, target = TARG
     branchId: "branch-1",
     generation: "gen-1",
     config: { contractVersion: APP_PILOT_CONTRACT_VERSION, enabled: true, maxActionsPerSession: 100, evidenceRetentionDays: 7, evidenceMaxMiB: 100 },
+    ...(beta ? { beta } : {}),
     role: "standalone",
     destination,
     target: () => target,
@@ -82,7 +83,7 @@ test("installed factory loads passively with zero grants, the shared guidance an
   extension({ registerTool(tool: any) { tools.push(tool); }, registerCommand() {}, on(name: string) { events.push(name); }, appendEntry() {} } as never);
   assert.deepEqual(tools.map((tool) => tool.name), [
     "app_pilot_status", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop",
-    "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_evidence",
+    "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_describe", "app_pilot_evidence",
   ]);
   for (const name of APP_PILOT_STANDALONE_TASK_TOOLS) {
     const tool = tools.find((candidate) => candidate.name === name);
@@ -134,11 +135,23 @@ test("standalone plan/propose/step/status/report flow keeps effects one-use and 
   assert.equal(replay.ok, false);
   if (!replay.ok) assert.equal(replay.code, "APPROVAL_REQUIRED");
 
-  assert.equal(service.completeStep("step-open", "unverified").ok, false, "an unverified postcondition never completes");
-  const first = service.completeStep("step-open", "verified");
+  assert.equal(service.completeStep("step-open").ok, false, "a model-claimed postcondition never completes");
+  const openReceipt = consumed.ok ? consumed.value.receipt : undefined;
+  assert.ok(openReceipt);
+  service.notePostcondition(openReceipt!.receiptId, "step-open", "unverified");
+  assert.equal(service.completeStep("step-open").ok, false, "an unverified host read-back never completes");
+  service.notePostcondition(openReceipt!.receiptId, "step-open", "verified");
+  const first = service.completeStep("step-open");
   assert.equal(first.ok, true);
   if (first.ok) assert.equal(first.value.status, "running");
-  const second = service.completeStep("step-confirm", "verified");
+  const captureAction = canonicalEffectAction(service.plan!, "capture", "observe", "step-confirm")!;
+  assert.equal((await service.proposeEffect({ effect: "capture", operation: "observe", stepId: "step-confirm", exactAction: captureAction })).ok, true);
+  const confirmGate = service.gateEffect({ effect: "capture", operation: "observe", stepId: "step-confirm" });
+  assert.equal(confirmGate.ok, true);
+  const confirmReceipt = confirmGate.ok ? confirmGate.value.receipt : undefined;
+  assert.ok(confirmReceipt);
+  service.notePostcondition(confirmReceipt!.receiptId, "step-confirm", "verified");
+  const second = service.completeStep("step-confirm");
   assert.equal(second.ok, true);
   if (second.ok) assert.equal(second.value.status, "completed");
 
@@ -146,8 +159,8 @@ test("standalone plan/propose/step/status/report flow keeps effects one-use and 
   assert.equal(report.status, "completed");
   assert.equal(report.plan?.activeStepId, null);
   assert.deepEqual(report.remainingSteps, []);
-  assert.equal(report.receipts.length, 2);
-  assert.deepEqual(report.receipts.map((receipt) => receipt.code), ["EFFECT_PROPOSED", "EFFECT_AUTHORIZED"]);
+  assert.equal(report.receipts.length, 4, "the two host read-back capture receipts are recorded too");
+  assert.deepEqual(report.receipts.map((receipt) => receipt.code), ["EFFECT_PROPOSED", "EFFECT_AUTHORIZED", "EFFECT_PROPOSED", "EFFECT_AUTHORIZED"]);
   ics(report.approvals.includes("plan") && report.approvals.includes("scope"));
 });
 
@@ -352,11 +365,12 @@ test("the default factory registration registers the documented tool surface wit
   const tools: any[] = [], commands: string[] = [];
   appPilotExtension({ registerTool(tool: any) { tools.push(tool); }, registerCommand(name: string) { commands.push(name); }, on() {}, appendEntry() {} } as never);
   assert.deepEqual(commands, ["app-pilot"]);
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 12);
   const names = tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
     "app_pilot_apps",
     "app_pilot_capture",
+    "app_pilot_describe",
     "app_pilot_evidence",
     "app_pilot_input",
     "app_pilot_observe",
@@ -377,4 +391,73 @@ test("the default factory registration registers the documented tool surface wit
     assert.deepEqual(tool.promptGuidelines, [APP_PILOT_MODEL_GUIDANCE]);
   }
   assert.equal(tools.find((candidate) => candidate.name === "app_pilot_stop").promptGuidelines, undefined);
+});
+
+async function sessionApproved(beta = { mode: "beta" as const, approval: "session" as const, sessionMinutes: 15, sessionActions: 2 }) {
+  const fixture = setup(async () => true, TARGET, DESTINATION, beta);
+  assert.equal(fixture.service.propose(planInput()).ok, true);
+  assert.equal((await fixture.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await fixture.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(fixture.service.startStep("step-open").ok, true);
+  return fixture;
+}
+const click = (x: number) => ({ action: "click" as const, point: { x, y: 20 } });
+const exact = (fixture: any, intent: any) => canonicalEffectAction(fixture.service.plan!, "native-action", "click", "step-open", intent)!;
+
+test("beta session approval auto-confirms only the bounded per-effect exact action", async () => {
+  const fixture = await sessionApproved();
+  assert.equal(fixture.prompts.length, 2, "plan and scope still required human approval");
+  const first = click(10);
+  const proposed = await fixture.service.proposeEffect({ effect: "native-action", operation: "click", stepId: "step-open", input: first, exactAction: exact(fixture, first) });
+  assert.equal(proposed.ok, true);
+  assert.equal(fixture.prompts.length, 2, "session approval did not prompt for the exact action");
+  assert.equal(fixture.service.sessionApprovalStatus().used, 0, "consumption happens at the effect gate, not the proposal");
+  const gated = fixture.service.gateEffect({ effect: "native-action", operation: "click", stepId: "step-open", input: first, exactAction: exact(fixture, first) });
+  assert.equal(gated.ok, true);
+  assert.equal(fixture.service.sessionApprovalStatus().used, 1);
+  const second = click(11);
+  assert.equal((await fixture.service.proposeEffect({ effect: "native-action", operation: "click", stepId: "step-open", input: second, exactAction: exact(fixture, second) })).ok, true);
+  assert.equal(fixture.service.gateEffect({ effect: "native-action", operation: "click", stepId: "step-open", input: second, exactAction: exact(fixture, second) }).ok, true);
+  assert.equal(fixture.service.sessionApprovalStatus().remaining, 0);
+  // Cap reached: the next exact action falls back to a human one-use prompt.
+  const third = click(12);
+  assert.equal((await fixture.service.proposeEffect({ effect: "native-action", operation: "click", stepId: "step-open", input: third, exactAction: exact(fixture, third) })).ok, true);
+  assert.equal(fixture.prompts.length, 3, "a capped session must ask the human again");
+});
+
+test("beta session approval expires, is invalidated by step/plan changes, and never approves plan or scope", async () => {
+  const fixture = await sessionApproved({ mode: "beta", approval: "session", sessionMinutes: 1, sessionActions: 10 });
+  assert.equal(fixture.service.sessionApprovalStatus().active, true);
+  fixture.advance(60_001);
+  assert.equal(fixture.service.sessionApprovalStatus().active, false);
+  const afterExpiry = click(10);
+  assert.equal((await fixture.service.proposeEffect({ effect: "native-action", operation: "click", stepId: "step-open", input: afterExpiry, exactAction: exact(fixture, afterExpiry) })).ok, true);
+  assert.equal(fixture.prompts.length, 3, "an expired session must ask the human again");
+
+  const revised = setup(async () => true, TARGET, DESTINATION, { mode: "beta", approval: "session", sessionMinutes: 15, sessionActions: 10 });
+  assert.equal(revised.service.propose(planInput()).ok, true);
+  assert.equal((await revised.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await revised.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(revised.service.sessionApprovalStatus().active, true);
+  const before = revised.prompts.length;
+  const basePlan = planInput();
+  const revisionSteps = (basePlan.steps as any[]).map((step, index) => index === 0 ? { ...step, expectedPostconditions: ["Order form is visible", "Revision marker"] } : step);
+  const revision = revised.service.revise({ ...basePlan, revision: 2, steps: revisionSteps });
+  assert.equal(revision.ok, true);
+  assert.equal(revised.service.sessionApprovalStatus().active, false, "a revision invalidates the session");
+  await revised.service.approve({ kind: "revision" });
+  assert.equal(revised.prompts.length, before + 1, "revision approval is never auto-confirmed");
+});
+
+test("beta session approval cannot confirm a scope/target change and is inactive outside beta", async () => {
+  const fixture = await sessionApproved();
+  const before = fixture.prompts.length;
+  await fixture.service.approve({ kind: "scope" });
+  assert.equal(fixture.prompts.length, before + 1, "scope/target approval always needs the human, never the session");
+  const nonBeta = setup(async () => true, TARGET, DESTINATION);
+  assert.equal(nonBeta.service.propose(planInput()).ok, true);
+  assert.equal((await nonBeta.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await nonBeta.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(nonBeta.service.startStep("step-open").ok, true);
+  assert.equal(nonBeta.service.sessionApprovalStatus().active, false, "session approval only exists in explicit beta mode");
 });

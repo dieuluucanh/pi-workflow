@@ -14,6 +14,9 @@ export function syntheticPng(width = 2, height = 2): string {
   for (let y = 0; y < height; y++) { const row = y * (width * 4 + 1); raw[row] = 0; for (let x = 0; x < width; x++) { const i = row + 1 + x * 4; raw[i] = 255; raw[i + 1] = (x * 17) & 255; raw[i + 2] = (y * 13) & 255; raw[i + 3] = 255; } }
   return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64");
 }
+/** Current FILETIME ticks (100 ns since 1601) for fixtures that must look freshly captured. */
+export const currentNativeTicks = (): string => ((BigInt(Date.now()) + 11644473600000n) * 10_000n).toString();
+
 export function fakeObservationPayload(wire: NativeGrantWire, target: ExactObservedTarget, badGeometry = false) {
   if (wire.purpose === "discovery") {
     const { x, y, width, height, dpiX, dpiY } = target;
@@ -23,7 +26,7 @@ export function fakeObservationPayload(wire: NativeGrantWire, target: ExactObser
   }
   const { x, y, width, height, dpiX, dpiY } = wire;
   const bounds = { x, y, width, height }, monitor = { device: "fake", bounds, dpiX, dpiY };
-  return { frameId: "b".repeat(64), capturedAtUtcTicks: "9223372036854775806", bounds, monitor, width: badGeometry ? width - 1 : width, height,
+  return { frameId: "b".repeat(64), capturedAtUtcTicks: currentNativeTicks(), bounds, monitor, width: badGeometry ? width - 1 : width, height,
     mimeType: "image/png", bytes: syntheticPng(badGeometry ? width - 1 : width, height), privacyMapVersion: 1,
     privacyCoverage: "uia-only; non-hwnd-overlay-and-custom-canvas-coverage-unknown", protectedRegions: [{ x, y, width: 1, height: 1 }] };
 }
@@ -43,7 +46,7 @@ export class FakeNativeCaptureProcess extends EventEmitter {
       if (message.operation === "grant-admission") {
         const envelope = message.payload as any; this.admissions.push(envelope.message);
         const accepted = this.verifier?.accept(envelope.message, envelope.signature) ?? false;
-        const target = { windowHandle: "42", frameId: createHash("sha256").update("42|ticks|-1|2|20|20|96|96").digest("hex"), x: -1, y: 2, width: 2, height: 2, dpiX: 96, dpiY: 96, capturedAtUtcTicks: "9223372036854775806" };
+        const target = { windowHandle: "42", frameId: createHash("sha256").update("42|ticks|-1|2|20|20|96|96").digest("hex"), x: -1, y: 2, width: 2, height: 2, dpiX: 96, dpiY: 96, capturedAtUtcTicks: currentNativeTicks() };
         const payload = accepted ? fakeObservationPayload(envelope.message, target) : undefined;
         reply(accepted ? "ok" : "denied", accepted ? "NATIVE_OBSERVATION_COMPLETED" : "AUTHENTICATED_GRANT_REJECTED", payload,
           { kind: "observation", outcome: accepted ? "observed" : "refused", consumedSequence: accepted ? envelope.message.sequence : null, stagedGuardianSequence: null }); return;

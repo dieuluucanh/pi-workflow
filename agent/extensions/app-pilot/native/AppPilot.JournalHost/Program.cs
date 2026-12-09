@@ -41,6 +41,8 @@ internal static class Program
     private static SafeFileHandle? _writerLock;
     private static int _nextHandle = 1;
     private static bool _running = true;
+    /// <summary>Canonical store root supplied by the owner; every path operation must stay under it.</summary>
+    private static string? _root;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Overlapped
@@ -73,8 +75,30 @@ internal static class Program
     [DllImport("kernel32.dll", EntryPoint = "GetVolumePathNameW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern bool GetVolumePathNameW(string fileName, StringBuilder volumePathName, uint bufferLength);
 
-    private static int Main()
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AclSizeInformation { public uint AceCount; public uint AclBytesInUse; public uint AclBytesFree; }
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetNamedSecurityInfoW(string objectName, int objectType, uint securityInfo, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr securityDescriptor);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityInfo(SafeFileHandle handle, int objectType, uint securityInfo, IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr securityDescriptor);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetSecurityDescriptorOwner(IntPtr securityDescriptor, out IntPtr owner, out bool ownerDefaulted);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetSecurityDescriptorDacl(IntPtr securityDescriptor, out bool daclPresent, out IntPtr dacl, out bool daclDefaulted);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetAclInformation(IntPtr acl, out AclSizeInformation aclInformation, uint aclInformationLength, uint aclInformationClass);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetAce(IntPtr acl, uint aceIndex, out IntPtr ace);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr stringSid);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    private static int Main(string[] args)
     {
+        var rootIndex = Array.IndexOf(args, "--root");
+        if (rootIndex >= 0 && rootIndex + 1 < args.Length) _root = NormalizeRoot(args[rootIndex + 1]);
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         try
@@ -136,6 +160,7 @@ internal static class Program
                     },
                 }),
                 "probe" => Probe(id, root),
+                "acl" => Acl(id, root),
                 "lock" => Lock(id, root),
                 "unlock" => Unlock(id),
                 "open" => Open(id, root),
@@ -180,6 +205,74 @@ internal static class Program
                 ["noReplace"] = true,
             },
         });
+    }
+
+    private static Dictionary<string, object?> Acl(int id, JsonElement root)
+    {
+        var path = SafePath(root, "path");
+        if (path is null) return Error(id, "INVALID_PATH");
+        if (!Directory.Exists(path)) return Error(id, "MISSING_DIRECTORY");
+        var check = VerifyOwnerAcl(path);
+        return Ok(id, new Dictionary<string, object?>
+        {
+            ["ownerAclVerified"] = check.Verified,
+            ["owner"] = check.Owner ?? "",
+            ["reason"] = check.Reason,
+        });
+    }
+
+    private readonly record struct AclCheck(bool Verified, string? Owner, string Reason);
+
+    /// <summary>Owner must be the current user and every write-granting ACE must be limited to
+    /// the owner or an allowlisted OS principal. A null/absent DACL is never access authority.</summary>
+    private static AclCheck VerifyOwnerAcl(string path)
+    {
+        IntPtr sd = IntPtr.Zero, ownerSid = IntPtr.Zero, dacl = IntPtr.Zero, ownerString = IntPtr.Zero;
+        SafeFileHandle? handle = null;
+        try
+        {
+            // Reject redirected ancestors first; then read the DACL from an opened directory
+            // handle (never from a path that could be swapped between check and use).
+            var directory = path;
+            for (int depth = 0; depth < 64 && directory is not null; depth++)
+            {
+                if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return new(false, null, "ANCESTOR_REDIRECTED");
+                directory = Path.GetDirectoryName(directory);
+            }
+            handle = CreateFileW(path, 0x00020000 | 0x80, FileShareRead | FileShareWrite | FileShareDelete, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero);
+            if (handle.IsInvalid) return new(false, null, "ACL_OPEN_FAILED");
+            if (GetSecurityInfo(handle, 1, 0x1 | 0x4, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out sd) != 0 || sd == IntPtr.Zero) return new(false, null, "ACL_UNREADABLE");
+            if (!GetSecurityDescriptorOwner(sd, out ownerSid, out _) || ownerSid == IntPtr.Zero) return new(false, null, "OWNER_UNREADABLE");
+            if (!ConvertSidToStringSidW(ownerSid, out ownerString)) return new(false, null, "OWNER_UNVERIFIABLE");
+            var owner = Marshal.PtrToStringUni(ownerString) ?? "";
+            var current = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+            if (string.IsNullOrEmpty(current) || !string.Equals(owner, current, StringComparison.OrdinalIgnoreCase)) return new(false, owner, "OWNER_MISMATCH");
+            if (!GetSecurityDescriptorDacl(sd, out var present, out dacl, out _) || !present || dacl == IntPtr.Zero) return new(false, owner, "DACL_ABSENT_OR_UNREADABLE");
+            if (!GetAclInformation(dacl, out var info, (uint)Marshal.SizeOf<AclSizeInformation>(), 2)) return new(false, owner, "DACL_UNREADABLE");
+            if (info.AceCount == 0) return new(false, owner, "DACL_EMPTY");
+            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { owner, "S-1-5-18", "S-1-5-32-544", "S-1-5-19", "S-1-5-20" };
+            const uint writeBits = 0x1 | 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x10000;
+            for (uint i = 0; i < info.AceCount; i++)
+            {
+                if (!GetAce(dacl, i, out var ace) || ace == IntPtr.Zero) return new(false, owner, "DACL_UNREADABLE");
+                if (Marshal.ReadByte(ace, 0) != 0) continue; // only ACCESS_ALLOWED_ACE_TYPE grants access
+                if (((uint)Marshal.ReadInt32(ace, 4) & writeBits) == 0) continue;
+                if (!ConvertSidToStringSidW(IntPtr.Add(ace, 8), out var trusteeString)) return new(false, owner, "DACL_TRUSTEE_UNVERIFIABLE");
+                try
+                {
+                    if (!allowed.Contains(Marshal.PtrToStringUni(trusteeString) ?? "")) return new(false, owner, "WRITE_GRANT_TO_FOREIGN_PRINCIPAL");
+                }
+                finally { LocalFree(trusteeString); }
+            }
+            return new(true, owner, "OWNER_ONLY_DACL");
+        }
+        catch { return new(false, null, "ACL_UNVERIFIABLE"); }
+        finally
+        {
+            if (ownerString != IntPtr.Zero) LocalFree(ownerString);
+            if (sd != IntPtr.Zero) LocalFree(sd);
+            handle?.Dispose();
+        }
     }
 
     private static Dictionary<string, object?> Lock(int id, JsonElement root)
@@ -402,7 +495,42 @@ internal static class Program
         string full;
         try { full = Path.GetFullPath(value); }
         catch (Exception) { return null; }
-        return string.Equals(full, value, StringComparison.OrdinalIgnoreCase) ? full : null;
+        if (!string.Equals(full, value, StringComparison.OrdinalIgnoreCase)) return null;
+        // A root supplied by the owner is mandatory for containment; without one the host is a
+        // primitive-test transport only (the production client always supplies the store root).
+        if (_root is not null && !IsUnderRoot(full)) return null;
+        try
+        {
+            if (File.Exists(full) || Directory.Exists(full))
+            {
+                if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return null;
+                var directory = Directory.Exists(full) ? full : Path.GetDirectoryName(full);
+                if (directory is not null && Directory.Exists(directory) && (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) return null;
+            }
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        return full;
+    }
+
+    private static string? NormalizeRoot(string path)
+    {
+        if (string.IsNullOrEmpty(path) || path.Length > 4096 || !Path.IsPathFullyQualified(path)) return null;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            if (!string.Equals(full, path, StringComparison.OrdinalIgnoreCase)) return null;
+            if (!Directory.Exists(full) || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0) return null;
+            return full.TrimEnd('\\');
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static bool IsUnderRoot(string full)
+    {
+        if (_root is null) return false;
+        return string.Equals(full, _root, StringComparison.OrdinalIgnoreCase) ||
+            full.StartsWith(_root + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string HashVolume(string name)

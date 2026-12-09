@@ -301,3 +301,64 @@ The native helper has a bounded private initialization and `grant-admission` rou
 ## Remaining work and validation gaps
 
 Native compilation is no longer blocked: the self-contained win-x64 helper, hashed runtime closure, asset manifest, and build metadata were published with the locally installed .NET SDK 10.0.404, `npm run test:native` passed against that bundle (15/15 including the real helper lifecycle case when `APP_PILOT_HELPER_EXE` points at it), and the local `npm pack` tarball passed `verify:native-package`. Actual fixture desktop execution remains unrun (no approved interactive desktop/consent). LSP diagnostics were unavailable/inconclusive. Native source still cannot prove universal semantic redaction or coverage of non-HWND desktop overlays. A blocked provider call is cut off by killing the isolated helper at the supervising client boundary, rather than by the cooperative UIA timer; native API behavior remains uncompiled/unexecuted here. The SDK 1.5.0 deterministic end-to-end capture→metadata-only tool result→guarded-route final-write media→revoke→next-request/provider-switch/reload/fork/tree/compaction tests exercise the supported paths described above; arbitrary external provider APIs and SDK versions other than the installed 1.5.0 are not established. AppPilot evidence-file retention, redaction and explicit orphan scavenging are implemented in source with portable tests; selective redaction combines the helper-observed password rectangles with fresh human-approved app-specific regions in the privacy map; native UIA coverage and real desktop behavior remain source-only/unverified, while non-HWND overlays and custom canvases remain explicitly uncovered. Live desktop acceptance remains unrun; packaged helper integrity verification is outstanding. The signed native authorizer/operation binding and private guardian transport are connected in source but have not been compiled or exercised on Windows. Consent APIs currently validate exact task/session/attempt/environment, canonical executable/app and PID/process lifetime, data/origin/action/provider/model context, finite expiry, and revocation; scope is process-local and intentionally not persisted. They are not a claim that Workflow role gates, provider replay guards, or native live enforcement are integrated. Input calls run as one bounded SendInput batch; the in-process worker releases only inputs identified in a confirmed accepted prefix after a short SendInput return. The opt-in real-process crash fixture source blocks inside a test-only platform adapter after forwarding a real first tagged SendInput event; the worker is killed before returning its accepted count, and the guardian's observed ledger must release that key/button and acknowledge zero held events. It also contains explicitly consent-gated OS lease contention/abandonment and global stop scenarios. This fixture source is not yet compiled or executed here. There is no protection against whole-job/whole-machine termination or universal ownership ambiguity. No operation was run against the user's applications. No runtime or desktop interaction is implied by this dormant scaffold.
+
+## Standalone terminal: minimal isolated setup (verification record, 2026-12-09)
+
+This is the smallest isolated install that was actually exercised. It does **not** use the
+normal profile and it publishes nothing.
+
+1. Local tarball only: `npm pack` in this package directory (no publish/tag/sign).
+2. Unpack it into a disposable directory and load **only** that extension:
+   `pi --agent-dir <disposable-agent-dir> -ne -e <unpacked>/index.ts --no-mcp`.
+   `-ne` disables discovery, so Workflow and the normal profile's resources are not loaded.
+   The CLI created only disposable state (`auth.json`, `models-store.json`) under
+   `--agent-dir`; the normal `~/.pi/agent` profile was not used.
+3. Enable explicitly in that agent dir's **global** settings:
+   `{ "workflow": { "appPilot": { "version": 3, "enabled": true,
+   "vision": { "endpoint": "https://<host>/v1/chat/completions", "model": "<model>", "provider": "<provider>" } } } }`.
+   `vision` is global-only, has no default, and a project file may not set it. The bearer
+   comes from the host credential store via `getApiKeyForProvider(provider)`; it is never
+   written to settings, tool arguments, evidence or logs.
+4. Journal proof is operator-installed at
+   `<agentDir>/runtime/app-pilot/journal-qualification.json`. It binds the exact shipped
+   Helper/JournalHost SHA-256, OS build, fixed-NTFS volume and owner-only DACL. Missing,
+   stale, substituted or mismatched proof keeps capture/input blocked; see
+   `docs/app-pilot-journal-qualification.md`.
+5. Human flow: `/app-pilot attach <pid>` (bounded local selection through `launch-flow`),
+   capture/observe (returns an opaque `viewId`), `app_pilot_describe {captureId}` (separate
+   one-use broker disclosure, text-only), then `app_pilot_input {action:"click"|"type", viewId}`
+   with fresh pre-dispatch scene verification.
+6. `git diff --check`, `npm run typecheck`, `npm run test:unit` (332 pass / 3 skipped),
+   `npm run test:native` (14 pass / 1 skipped), `npm run test:journal-native` (14 pass),
+   package closure and both `verify` gates passed on this machine. The packed helper
+   handshake/status passed with an isolated `PATH` and no .NET runtime.
+7. **NOT RUN:** a model-driven real CLI turn (the configured provider returned a billing
+   error before any model call), external VM hard-cut qualification, the second-principal
+   ACL negative proof, and the qualified VS Code/Notepad live walkthrough. Deterministic
+   tests, Debug fixtures and this install check are not live desktop production acceptance.
+
+## Beta mode (local, non-durable)
+
+Beta is an explicit `workflow.appPilot.mode: "beta"` posture, never implied by `enabled: true`.
+It narrows only the external journal qualification: the packaged win32 `AppPilot.JournalHost`
+with live `writeThrough`/`noReplace`/`lockFilePersistent`/`ownerAclVerified` is still required,
+and every `effectDecision` check remains. Receipts stay `durable:false`/`qualified:false`; the
+status label is “beta — non-durable”. **Do not treat a beta run as crash-safe.**
+
+- `approval: "session"` (beta default) auto-confirms only per-effect sensitive exact-action
+  prompts while bound to the session/binding/scope/target/route/plan step and an expiry/cap.
+  It never approves the target/scope grant, plan/revision approval, or broker disclosure.
+- `/app-pilot journal` shows custody; `/app-pilot journal acknowledge <run> <attempt>
+  ACKNOWLEDGE UNKNOWN <run>/<attempt>` releases only store-level custody after a typed human
+  acknowledgment. The old attempt stays held, is never authorized again, and any new action
+  needs reattach plus a fresh plan/grant.
+- Capture requires an image-capable active model **or** a configured vision broker with
+  credentials. Pixels never enter tool output/history; broker disclosure is one-use per capture
+  even across tool calls.
+- Electron/Chromium capture is gated by a live client-area/UIA fidelity check. If it fails the
+  app is blocked (`CAPTURE_FIDELITY_UNPROVEN`/`UIA_CONTENT_UNVERIFIED`) rather than silently
+  capturing a black client. `scripts/app-pilot-capture-fidelity.mjs <pid>` is a human-only
+  aggregate diagnostic and is not a model tool.
+- Postconditions are host-recorded UIA read-back facts bound to the exact receipt/step. A model
+  cannot claim completion; without a verified host read-back the step stays blocked.
+- Production qualification is unchanged and separate; beta does not imply it.

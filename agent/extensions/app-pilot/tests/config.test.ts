@@ -13,8 +13,8 @@ test("AppPilot config defaults are finite, disabled, and carry provenance", () =
 });
 
 test("AppPilot explicit settings validate version, type, bounds and unknown fields", () => {
-  assert.equal(resolveAppPilotConfig({ version: 3 }).ok, false);
-  assert.equal(APP_PILOT_CONFIG_VERSION, 2);
+  assert.equal(resolveAppPilotConfig({ version: 5 }).ok, false);
+  assert.equal(APP_PILOT_CONFIG_VERSION, 4);
   assert.equal(resolveAppPilotConfig({ enabled: "yes" }).ok, false);
   assert.equal(resolveAppPilotConfig({ evidenceMaxMiB: Number.MAX_SAFE_INTEGER }).ok, false);
   assert.equal(resolveAppPilotConfig({ extra: true }).ok, false);
@@ -64,13 +64,13 @@ function catalogRaw(overrides: Record<string, unknown> = {}): Record<string, unk
   };
 }
 
-test("schema 2 carries the launch catalog; schema 1 migrates with an empty catalog", () => {
+test("schema 4 carries the launch catalog; schema 1/2/3 migrate with an empty catalog", () => {
   const legacy = resolveAppPilotConfig({ version: 1, enabled: true });
   assert.equal(legacy.ok, true);
   assert.equal(legacy.ok && legacy.config.value.launchCatalog?.revision, 0);
   assert.equal(legacy.ok && legacy.config.provenance.launchCatalog, "default");
   assert.equal(resolveAppPilotConfig({ version: 1, launchCatalog: catalogRaw() }).ok, false);
-  const current = resolveAppPilotConfig({ version: 2, launchCatalog: catalogRaw() });
+  const current = resolveAppPilotConfig({ version: 4, launchCatalog: catalogRaw() });
   assert.equal(current.ok, true);
   assert.equal(current.ok && current.config.value.launchCatalog?.revision, 2);
   assert.equal(current.ok && current.config.value.launchCatalog?.entries[0].id, "ledger-app");
@@ -79,13 +79,13 @@ test("schema 2 carries the launch catalog; schema 1 migrates with an empty catal
 
 test("source-aware resolution refuses a catalog outside the global settings file", () => {
   for (const source of ["project-settings", "model", "tool", "overlay"] as const) {
-    const result = resolveAppPilotConfig({ version: 2, launchCatalog: catalogRaw() }, { source });
+    const result = resolveAppPilotConfig({ version: 4, launchCatalog: catalogRaw() }, { source });
     assert.equal(result.ok, false);
     assert.match(result.ok ? "" : result.error, /global human\/admin/u);
   }
-  assert.equal(resolveAppPilotConfig({ version: 2, launchCatalog: catalogRaw() }, { source: "global-settings" }).ok, true);
+  assert.equal(resolveAppPilotConfig({ version: 4, launchCatalog: catalogRaw() }, { source: "global-settings" }).ok, true);
   const malformedEntry = { ...(catalogRaw() as { entries: Record<string, unknown>[] }).entries[0], fileDigest: "bad" };
-  const malformed = resolveAppPilotConfig({ version: 2, launchCatalog: { version: 1, revision: 2, entries: [malformedEntry] } });
+  const malformed = resolveAppPilotConfig({ version: 4, launchCatalog: { version: 1, revision: 2, entries: [malformedEntry] } });
   assert.equal(malformed.ok, false);
 });
 
@@ -106,5 +106,45 @@ test("persisted reader reads the launch catalog only from global settings and re
     assert.equal(project.ok, false);
     assert.match(project.ok ? "" : project.error, /project settings may not contain/u);
     assert.deepEqual(await Promise.all([readFile(paths.global, "utf8"), readFile(paths.project, "utf8")]), [before[0], await readFile(paths.project, "utf8")]);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("schema 4 beta is explicit, global-only, bounded, and never implied by enabled", () => {
+  const off = resolveAppPilotConfig({ enabled: true });
+  assert.equal(off.ok && off.config.value.mode, "off");
+  assert.equal(off.ok && off.config.value.approval, "per-action");
+  assert.equal(resolveAppPilotConfig({ version: 3, mode: "beta" }).ok, false, "legacy schema cannot carry beta");
+  const beta = resolveAppPilotConfig({ mode: "beta" }, { source: "global-settings" });
+  assert.equal(beta.ok, true);
+  assert.equal(beta.ok && beta.config.value.mode, "beta");
+  assert.equal(beta.ok && beta.config.value.approval, "session", "session is the beta default");
+  assert.equal(beta.ok && beta.config.value.beta.sessionMinutes, 15);
+  assert.equal(beta.ok && beta.config.value.beta.sessionActions, 40);
+  const bounded = resolveAppPilotConfig({ mode: "beta", maxActionsPerSession: 10, beta: { sessionMinutes: 5, sessionActions: 10 } }, { source: "global-settings" });
+  assert.equal(bounded.ok, true);
+  assert.equal(bounded.ok && bounded.config.value.beta.sessionActions, 10);
+  for (const source of ["project-settings", "model", "tool", "overlay"] as const) {
+    assert.equal(resolveAppPilotConfig({ mode: "beta" }, { source }).ok, false);
+  }
+  assert.equal(resolveAppPilotConfig({ approval: "session" }).ok, false, "approval without beta mode is refused");
+  assert.equal(resolveAppPilotConfig({ mode: "beta", maxActionsPerSession: 10, beta: { sessionMinutes: 5, sessionActions: 20 } }, { source: "global-settings" }).ok, false);
+  assert.equal(resolveAppPilotConfig({ mode: "beta", beta: { sessionMinutes: 0, sessionActions: 5 } }, { source: "global-settings" }).ok, false);
+});
+
+test("the persisted reader refuses a project beta posture and reads it only from global settings", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "app-pilot-config-beta-"));
+  try {
+    const paths = appPilotSettingsPaths(path.join(root, "project"), path.join(root, "agent"));
+    await Promise.all([mkdir(path.dirname(paths.global), { recursive: true }), mkdir(path.dirname(paths.project), { recursive: true })]);
+    await writeFile(paths.global, JSON.stringify({ workflow: { appPilot: { enabled: true, mode: "beta", approval: "session", beta: { sessionMinutes: 5, sessionActions: 10 } } } }));
+    const global = readAppPilotConfig(paths);
+    assert.equal(global.ok, true);
+    assert.equal(global.ok && global.config.value.mode, "beta");
+    assert.equal(global.ok && global.config.value.approval, "session");
+    assert.equal(global.ok && global.config.provenance.mode, "global");
+    await writeFile(paths.project, JSON.stringify({ workflow: { appPilot: { mode: "beta" } } }));
+    const project = readAppPilotConfig(paths);
+    assert.equal(project.ok, false);
+    assert.match(project.ok ? "" : project.error, /project settings may not contain/u);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

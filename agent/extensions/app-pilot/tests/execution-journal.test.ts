@@ -549,3 +549,98 @@ test("task-lifecycle keeps the hosted closure Node-free", async () => {
   const source = await readFile(path.join(ROOT, "task-lifecycle.ts"), "utf8");
   assert.doesNotMatch(source, /(?:from|import)\s*\(?\s*["'](?:\.\/execution-journal|node:)/);
 });
+
+test("beta narrows only the external qualification while keeping the win32 host and effect checks", async (t) => {
+  const betaRoot = await tempRoot(t);
+  const beta = new AppPilotExecutionJournal(betaRoot, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  try {
+    const receipt = await beta.admitIntent({ run: "beta-run", attempt: "beta-attempt", binding: binding() });
+    assert.equal(receipt.durable, false);
+    assert.equal(receipt.qualified, false);
+    assert.deepEqual(beta.effectDecision(receipt), { allowed: true, reason: "JOURNAL_BETA_UNQUALIFIED_EFFECT" });
+    assert.deepEqual(beta.describe(), { port: "win32", qualified: false, writeThrough: true, noReplace: true, lockFilePersistent: true, ownerAclVerified: true });
+  } finally { await beta.close(); }
+
+  const portableRoot = await tempRoot(t);
+  const portable = new AppPilotExecutionJournal(portableRoot, { nativePort: createNodeJournalNativePort({ staleLockMs: 50 }), betaUnqualifiedEffects: true });
+  try {
+    const receipt = await portable.admitIntent({ run: "beta-portable", attempt: "beta-portable", binding: binding() });
+    assert.equal(receipt.qualified, false);
+    assert.equal(portable.effectDecision(receipt).allowed, false);
+  } finally { await portable.close(); }
+
+  const productionRoot = await tempRoot(t);
+  const production = new AppPilotExecutionJournal(productionRoot, { nativePort: qualifiedPort() });
+  try {
+    const receipt = await production.admitIntent({ run: "beta-off", attempt: "beta-off", binding: binding() });
+    assert.equal(production.effectDecision(receipt).allowed, false);
+    assert.equal(production.effectDecision(receipt).reason, "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY");
+  } finally { await production.close(); }
+});
+
+test("beta still refuses fenced, expired and drained receipts", async (t) => {
+  const fencedRoot = await tempRoot(t);
+  const fenced = new AppPilotExecutionJournal(fencedRoot, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  try {
+    const receipt = await fenced.admitIntent({ run: "beta-fenced", attempt: "beta-fenced", binding: binding() });
+    fenced.fence("BETA_TEST");
+    assert.equal(fenced.effectDecision(receipt).reason, "JOURNAL_FENCED");
+  } finally { await fenced.close(); }
+
+  const expiredRoot = await tempRoot(t);
+  let now = 1_000;
+  const expired = new AppPilotExecutionJournal(expiredRoot, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true, now: () => now });
+  try {
+    const receipt = await expired.admitIntent({ run: "beta-expired", attempt: "beta-expired", binding: binding(), lifetimeMs: 1_000 });
+    now = 2_000;
+    assert.equal(expired.effectDecision(receipt).reason, "JOURNAL_INTENT_EXPIRED");
+  } finally { await expired.close(); }
+
+  const drainedRoot = await tempRoot(t);
+  const drained = new AppPilotExecutionJournal(drainedRoot, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  try {
+    const receipt = await drained.admitIntent({ run: "beta-drained", attempt: "beta-drained", binding: binding() });
+    await drained.appendTerminal(receipt, { outcome: "completed", delivery: "delivered", code: "TERMINAL_OK" });
+    await drained.appendDrain(receipt, { ack: "drained", released: true, code: "CUSTODY_DRAINED" });
+    assert.equal(drained.effectDecision(receipt).reason, "JOURNAL_NO_DURABLE_INTENT");
+  } finally { await drained.close(); }
+});
+
+test("beta custody acknowledgment keeps the old attempt held, allows only a fresh attempt, and never replays", async (t) => {
+  const root = await tempRoot(t);
+  const first = new AppPilotExecutionJournal(root, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  const receipt = await first.admitIntent({ run: "ack-run", attempt: "ack-attempt", binding: binding() });
+  await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: "WRONG" }), "JOURNAL_INVALID_RECORD");
+  const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
+  assert.equal(ack.acknowledged, true);
+  const state = await first.inspect();
+  assert.equal(state.attempts[0]!.status, "open");
+  assert.ok(state.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
+  assert.equal(state.custody, "held");
+  assert.equal(first.effectDecision(receipt).allowed, false);
+  assert.equal(first.effectDecision(receipt).reason, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN");
+  await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_REPLAY");
+  await first.close();
+
+  await first.close();
+
+  // A fresh process with an unacknowledged attempt refuses new work until the human acknowledges it.
+  const crashRoot = await tempRoot(t);
+  const crashed = new AppPilotExecutionJournal(crashRoot, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  const held = await crashed.admitIntent({ run: "crash-run", attempt: "crash-attempt", binding: binding() });
+  await crashed.close();
+  const restarted = new AppPilotExecutionJournal(crashRoot, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  try {
+    await rejectsCode(restarted.admitIntent({ run: "crash-run-2", attempt: "crash-attempt-2", binding: binding() }), "JOURNAL_CUSTODY_HELD");
+    const restartedState = await restarted.inspect();
+    assert.ok(restartedState.attempts.some((attempt) => attempt.run === held.run && attempt.status === "open"));
+    assert.ok(restartedState.holds.some((hold) => hold.code === "JOURNAL_CUSTODY_HELD"));
+    const ack2 = await restarted.acknowledgeUnknownAttempt({ run: held.run, attempt: held.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${held.run}/${held.attempt}` });
+    assert.equal(ack2.acknowledged, true);
+    const next = await restarted.admitIntent({ run: "crash-run-2", attempt: "crash-attempt-2", binding: binding() });
+    assert.ok(next.receiptId);
+    const settledState = await restarted.inspect();
+    assert.ok(settledState.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
+    assert.ok(settledState.attempts.some((attempt) => attempt.run === held.run && attempt.status === "open"));
+  } finally { await restarted.close(); }
+});

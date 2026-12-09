@@ -5,7 +5,7 @@ export const NATIVE_PRIVACY_COVERAGE = "uia-only; non-hwnd-overlay-and-custom-ca
 export type Operation = "handshake" | "status" | "enumerate" | "observe" | "capture" | "input" | "launch" | "grant-init" | "grant-admission" | "shutdown";
 export type Request = { version: typeof NATIVE_PROTOCOL_VERSION; id: string; operation: Operation; sessionId: string; owner: string; payload?: unknown };
 export type AdmissionOutcome = "refused" | "truncated" | "observed" | "delivered" | "no-input" | "uncertain";
-export type AdmissionReceipt = { kind: "unknown" | "observation" | "input"; outcome: AdmissionOutcome; consumedSequence: number | null; stagedGuardianSequence: number | null };
+export type AdmissionReceipt = { kind: "unknown" | "observation" | "input"; outcome: AdmissionOutcome; consumedSequence: number | null; stagedGuardianSequence: number | null; postcondition?: "verified" | "failed" | "unverified" };
 export type Response = { version: typeof NATIVE_PROTOCOL_VERSION; id: string; status: "ok" | "not-implemented" | "denied" | "error"; code: string; owner: string; sessionId: string; payload?: unknown; admission?: AdmissionReceipt };
 export type GrantInitialization = { version: typeof NATIVE_PROTOCOL_VERSION; owner: string; session: string; task: string; attempt: string; environment: string; generation: string; workerPid: number; workerStartUtcTicks: string; guardianGeneration: number; guardianTag: string; guardianPid: number; guardianStartUtcTicks: string; key: string };
 export type GuardianArm = { generation: number; sequence: number; grantSequence: number; action: string; frameId: string; payloadDigest: string; tag: string };
@@ -71,7 +71,7 @@ export function parseRequest(bytes: Buffer): Request {
 }
 
 function isReceipt(v: unknown): v is AdmissionReceipt {
-  if (!fields(v, ["kind", "outcome", "consumedSequence", "stagedGuardianSequence"]) || (v.consumedSequence !== null && !safePositive(v.consumedSequence, 0x7fffffff)) || (v.stagedGuardianSequence !== null && !safePositive(v.stagedGuardianSequence))) return false;
+  if (!fields(v, ["kind", "outcome", "consumedSequence", "stagedGuardianSequence"], ["postcondition"]) || (v.postcondition !== undefined && !["verified", "failed", "unverified"].includes(v.postcondition as string)) || (v.consumedSequence !== null && !safePositive(v.consumedSequence, 0x7fffffff)) || (v.stagedGuardianSequence !== null && !safePositive(v.stagedGuardianSequence))) return false;
   if (v.kind === "unknown") return v.outcome === "refused" && v.consumedSequence === null && v.stagedGuardianSequence === null;
   if (v.kind === "observation") return v.stagedGuardianSequence === null && (v.outcome === "refused" || (v.consumedSequence !== null && (v.outcome === "observed" || v.outcome === "truncated")));
   return v.kind === "input" && (v.outcome === "refused" ? v.consumedSequence !== null || v.stagedGuardianSequence === null
@@ -125,7 +125,7 @@ export function decodeDiscovery(value: unknown, truncated: boolean, approved?: {
   const app = id.app;
   if (!fields(app, ["kind", "canonicalId", "verified"], ["executable", "packageFamily"]) || (app.kind !== "win32" && app.kind !== "packaged") || !text(app.canonicalId, 256) || typeof app.verified !== "boolean" || (app.executable !== undefined && !text(app.executable, 1024)) || (app.packageFamily !== undefined && !text(app.packageFamily, 128))) return undefined;
   if (approved && (id.processId !== approved.processId || id.processStartUtcTicks !== approved.processStartUtcTicks || app.canonicalId.toUpperCase() !== approved.app.toUpperCase())) return undefined;
-  if (s.nodes.some(n => !fields(n, ["depth", "controlType", "name", "isPassword", "isOffscreen"], ["bounds"]) || !(n.depth === 0 || safePositive(n.depth, 12)) || !text(n.controlType, 512) || n.name !== "[REDACTED]" || typeof n.isPassword !== "boolean" || typeof n.isOffscreen !== "boolean" || (n.bounds !== undefined && (!fields(n.bounds, rectKeys) || !rectKeys.every(k => Number.isSafeInteger((n.bounds as Record<string, unknown>)[k])))))) return undefined;
+  if (s.nodes.some(n => !fields(n, ["depth", "controlType", "name", "isPassword", "isOffscreen"], ["bounds"]) || !(n.depth === 0 || safePositive(n.depth, 12)) || !text(n.controlType, 512) || n.name !== "[REDACTED]" || typeof n.isPassword !== "boolean" || typeof n.isOffscreen !== "boolean" || (n.bounds !== undefined && !isRect(n.bounds)))) return undefined;
   if (truncated) return { observation: s }; // Incomplete snapshots have no usable frame identity.
   const t = value.target;
   if (!targetShape(t) || id.windowHandle !== t.windowHandle || !sameRect(w.bounds, t) || !monitor(w.monitor) || w.monitor.dpiX !== t.dpiX || w.monitor.dpiY !== t.dpiY) return undefined;
@@ -133,7 +133,7 @@ export function decodeDiscovery(value: unknown, truncated: boolean, approved?: {
 }
 
 export function decodeCapture(value: unknown, target: Pick<ExactObservedTarget, keyof Rect | "dpiX" | "dpiY">) {
-  if (!fields(value, ["frameId", "capturedAtUtcTicks", "bounds", "monitor", "width", "height", "mimeType", "bytes", "privacyMapVersion", "protectedRegions", "privacyCoverage"]) || !hex64(value.frameId) || !nativeTicksString(value.capturedAtUtcTicks) || value.mimeType !== "image/png" || value.privacyMapVersion !== 1 || !text(value.privacyCoverage, 256) || !isRect(value.bounds) || !sameRect(value.bounds, target) || !monitor(value.monitor) || value.monitor.dpiX !== target.dpiX || value.monitor.dpiY !== target.dpiY || value.width !== target.width || value.height !== target.height || !Array.isArray(value.protectedRegions) || value.protectedRegions.length > 256) return undefined;
+  if (!fields(value, ["frameId", "capturedAtUtcTicks", "bounds", "monitor", "width", "height", "mimeType", "bytes", "privacyMapVersion", "protectedRegions", "privacyCoverage"]) || !hex64(value.frameId) || !nativeTicksString(value.capturedAtUtcTicks) || value.mimeType !== "image/png" || value.privacyMapVersion !== 1 || value.privacyCoverage !== NATIVE_PRIVACY_COVERAGE || !isRect(value.bounds) || !sameRect(value.bounds, target) || !monitor(value.monitor) || value.monitor.dpiX !== target.dpiX || value.monitor.dpiY !== target.dpiY || value.width !== target.width || value.height !== target.height || !Array.isArray(value.protectedRegions) || value.protectedRegions.length > 256) return undefined;
   const bytes = value.bytes;
   if (typeof bytes !== "string" || bytes.length === 0 || bytes.length % 4 !== 0 || bytes.length > Math.ceil((8 * 1024 * 1024) / 3) * 4 || /[^A-Za-z0-9+/=]/u.test(bytes)) return undefined;
   const decoded = Buffer.from(bytes, "base64");

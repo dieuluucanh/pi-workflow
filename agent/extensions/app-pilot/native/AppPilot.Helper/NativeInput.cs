@@ -15,6 +15,42 @@ internal interface IInputAuthorization
 internal sealed record InputFrame(WindowIdentity Target, PhysicalRect Bounds, uint DpiX, uint DpiY, string FrameId, long CapturedAtUtcTicks);
 internal sealed record InputRequest(string Operation, InputFrame Frame, int X = 0, int Y = 0, int EndX = 0, int EndY = 0, int Amount = 0, string? Text = null, string[]? Chord = null, int WaitMs = 0);
 
+internal interface IPostconditionProbe { PostconditionState Verify(InputRequest request); }
+
+internal sealed class WindowsPostconditionProbe : IPostconditionProbe
+{
+    public PostconditionState Verify(InputRequest request)
+    {
+        try
+        {
+            var focused = System.Windows.Automation.AutomationElement.FocusedElement;
+            if (focused is null) return PostconditionState.Failed;
+            if (request.Operation == "click")
+            {
+                var rect = focused.Current.BoundingRectangle;
+                if (rect.IsEmpty) return PostconditionState.Unverified;
+                return request.X >= rect.Left && request.X < rect.Right && request.Y >= rect.Top && request.Y < rect.Bottom ? PostconditionState.Verified : PostconditionState.Failed;
+            }
+            if (request.Operation == "type")
+            {
+                if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern))
+                {
+                    var value = ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
+                    return value.Contains(request.Text ?? "", StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
+                }
+                if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern))
+                {
+                    var text = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(4096) ?? "";
+                    return text.Contains(request.Text ?? "", StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
+                }
+                return PostconditionState.Unverified;
+            }
+            return PostconditionState.Unverified;
+        }
+        catch { return PostconditionState.Unverified; }
+    }
+}
+
 internal interface IGuardianInputBinding
 {
     bool IsReady { get; }
@@ -41,11 +77,12 @@ internal sealed class NativeInput
     private readonly IInputAuthorization _authorization;
     private readonly IInputPlatform _platform;
     private readonly IGuardianInputBinding? _guardian;
+    private readonly IPostconditionProbe _postcondition;
     private readonly object _gate = new();
     private const int MaxText = 512, MaxWaitMs = 5000;
     private static readonly HashSet<string> AllowedKeys = new(StringComparer.OrdinalIgnoreCase)
         { "ENTER", "TAB", "ESC", "BACKSPACE", "DELETE", "HOME", "END", "LEFT", "RIGHT", "UP", "DOWN", "CTRL", "SHIFT", "ALT", "A", "C", "V", "X", "Z", "Y", "F2" };
-    internal NativeInput(IInputAuthorization authorization, IInputPlatform? platform = null, IGuardianInputBinding? guardian = null) { _authorization = authorization; _platform = platform ?? new WindowsInputPlatform(); _guardian = guardian; }
+    internal NativeInput(IInputAuthorization authorization, IInputPlatform? platform = null, IGuardianInputBinding? guardian = null, IPostconditionProbe? postcondition = null) { _authorization = authorization; _platform = platform ?? new WindowsInputPlatform(); _guardian = guardian; _postcondition = postcondition ?? new WindowsPostconditionProbe(); }
     internal static NativeInput ComposeProduction(IInputAuthorization authorization, IGuardianInputBinding? binding) => new(authorization, guardian: binding);
     internal static NativeInput ComposeProduction(IInputAuthorization authorization) => new(authorization, guardian: null);
 
@@ -98,7 +135,7 @@ internal sealed class NativeInput
             }
             else
             {
-                try { ValidateObservedTarget(request.Frame); Demand(request); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED"); }
+                try { ValidateObservedTarget(request.Frame); Demand(request); var state = _postcondition.Verify(request); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
                 catch { delivery = new(InputDelivery.Uncertain, "POST_INPUT_STATE_UNCERTAIN"); }
             }
             return Finish(delivery);
@@ -155,7 +192,14 @@ internal sealed class NativeInput
             case "click": Click(list, r.Frame.Bounds, r.X, r.Y, 0x0002, 0x0004); break;
             case "doubleClick": Click(list, r.Frame.Bounds, r.X, r.Y, 0x0002, 0x0004); Click(list, r.Frame.Bounds, r.X, r.Y, 0x0002, 0x0004); break;
             case "rightClick": Click(list, r.Frame.Bounds, r.X, r.Y, 0x0008, 0x0010); break;
-            case "drag": list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0x0002)); list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0)); list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0x0004)); break;
+            case "drag":
+                // Explicit move-to-start, press, move, release: the midpoint must be a real
+                // movement event or the drag never leaves the source control.
+                list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0));
+                list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0x0002));
+                list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0));
+                list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0x0004));
+                break;
             case "scroll": list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0x0800, unchecked((uint)r.Amount))); break;
             case "type": foreach (char unit in r.Text!) { list.Add(new(1, 0, unit, 0x0004)); list.Add(new(1, 0, unit, 0x0006)); } break;
             case "chord": foreach (var key in r.Chord!) list.Add(Key(key, false)); foreach (var key in r.Chord!.Reverse()) list.Add(Key(key, true)); break;
@@ -170,7 +214,10 @@ internal sealed class NativeInput
         if (width <= 0 || height <= 0 || x < left || y < top || (long)x >= (long)left + width || (long)y >= (long)top + height) throw new InvalidOperationException("VIRTUAL_DESKTOP_GEOMETRY_UNVERIFIABLE");
         int absoluteX = (int)Math.Clamp(Math.Round((x - left) * 65535d / Math.Max(1, width - 1)), 0, 65535);
         int absoluteY = (int)Math.Clamp(Math.Round((y - top) * 65535d / Math.Max(1, height - 1)), 0, 65535);
-        return new(0, 0, 0, flags | 0x8000 | 0x4000, absoluteX, absoluteY, data);
+        // Every coordinate-bearing record must actually move the pointer. Without
+        // MOUSEEVENTF_MOVE an absolute down/up (and the drag midpoint) applies at the
+        // current cursor position, so a click/drag/scroll can land on the wrong target.
+        return new(0, 0, 0, flags | 0x0001 | 0x8000 | 0x4000, absoluteX, absoluteY, data);
     }
     private static InputRecord Key(string key, bool up)
     {

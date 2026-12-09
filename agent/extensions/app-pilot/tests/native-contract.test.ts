@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { packageRoot, pinnedDotnet, requireContractAssembly } from "../scripts/native-contract-host.mjs";
 import { AppPilotClient, encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES } from "../protocol.ts";
-import { decodeCapture, decodeDiscovery, decodeGuardianReply, decodeWorkerResponse, NATIVE_PROTOCOL_VERSION, type GuardianArm, type GuardianIdentity, type Request } from "../native-wire.ts";
+import { decodeCapture, decodeDiscovery, decodeGuardianReply, decodeWorkerResponse, NATIVE_PRIVACY_COVERAGE, NATIVE_PROTOCOL_VERSION, type GuardianArm, type GuardianIdentity, type Request } from "../native-wire.ts";
 import { signNativeGrantWire, type NativeGrantWire } from "../native-grant-wire.ts";
 import { NativeGuardianClient } from "../native-guardian-client.ts";
 
@@ -118,6 +118,14 @@ test("real worker frames: exact identity/geometry, separate signed discovery and
   assert.deepEqual(decoded.privacyMap.regions, [bounds]);
   assert.equal(decodeCapture({ ...image.payload as object, capturedAtUtcTicks: Number(frameTicks) }, target), undefined);
   assert.equal(decodeCapture({ ...image.payload as object, CapturedAtUtcTicks: frameTicks }, target), undefined);
+  // Coverage labels are trusted constants, never a helper-claimed free-form string.
+  for (const coverage of ["full", "uia-only", NATIVE_PRIVACY_COVERAGE.toUpperCase(), "", undefined]) {
+    assert.equal(decodeCapture({ ...image.payload as object, privacyCoverage: coverage }, target), undefined, `accepted coverage label ${String(coverage)}`);
+  }
+  // Discovery node geometry is a real rectangle (positive size, bounded), not four integers.
+  for (const badBounds of [{ x: 0, y: 0, width: 0, height: 10 }, { x: 0, y: 0, width: -5, height: 10 }, { x: 0, y: 0, width: 100_001, height: 10 }, { x: 0, y: 0, width: 10 }]) {
+    assert.equal(decodeDiscovery({ ...reply.payload as object, observation: { ...(reply.payload as any).observation, nodes: [{ ...(reply.payload as any).observation.nodes[0], bounds: badBounds }] } }, false, command), undefined, `accepted node bounds ${JSON.stringify(badBounds)}`);
+  }
   const reused = (await pipe.request("grant-admission", envelope(make(3, { ...target, purpose: "observed-target", operation: "capture" })))).reply;
   assert.equal(reused.code, "NATIVE_OBSERVATION_BLOCKED");
   assert.deepEqual(reused.admission, { kind: "observation", outcome: "refused", consumedSequence: 3, stagedGuardianSequence: null });
