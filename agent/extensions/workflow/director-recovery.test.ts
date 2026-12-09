@@ -9,6 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  beginPlanner,
   bindMilestones,
   closeDirectorMilestone,
   createDirectorRun,
@@ -58,7 +59,12 @@ test("restore is fail-closed for an unreadable record", () => {
 
 test("a live run is interrupted on restore and resumes to pending", () => {
   const run = bound();
-  const interrupted = interruptRun(run);
+  const begun = beginPlanner(run, "1", { maxPlannerAttempts: 3 }, {
+    attemptId: "a1",
+  });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const interrupted = interruptRun(begun.value);
   assert.equal(interrupted.phase, "interrupted");
   assert.equal(interrupted.rows[0]?.status, "interrupted");
 

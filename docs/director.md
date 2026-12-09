@@ -103,12 +103,15 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
    Orchestrator child with `planPath`/`planHash`; a nested Orchestrator may not
    adopt another plan.
 5. The Orchestrator runs the ordinary Orchestrator↔Build loop. A nested
-   Orchestrator never commits: it records bounded `DirectorCommitRequest`s on
-   its rows and writes them in the `run_end` report.
-6. `director_accept` applies those requests through the shared `row-commit.ts`
-   helper (path-scoped, baseline-dirty paths excluded, HEAD must not have
-   moved) and closes the milestone **accepted**. `director_skip` closes it
-   **UNDONE**; it is never accepted.
+   Orchestrator never commits. The deferred `DirectorCommitRequest` bridge is
+   **inactive** in this version: no request is generated and no request is
+   applied (see Commit bridge below).
+6. `director_accept` consumes the validated `run_end` for the exact
+   attempt/turn/child, closes the milestone **accepted**, and advances.
+   Acceptance records verified completion; it does **not** stage or commit (the
+   root keeps its own `/commit`). Any legacy `commitRequests` payload is ignored
+   and recorded as a bounded `director_commit_requests_ignored` note.
+   `director_skip` closes it **UNDONE**; it is never accepted.
 
 ## Caps, failure and recovery
 
@@ -168,12 +171,13 @@ stay read-only.
 
 ## Commit bridge
 
-A nested Orchestrator does not touch Git. `row-commit.ts` is the one shared
-accepted-row helper (Pi-free; injected Git executor); `director-commit.ts`
-validates a `DirectorCommitRequest` (protocol + absolute/`..` path refusal)
-before applying it. A failed commit leaves acceptance intact and `/commit`
-remains the recovery; no second Git path and no widening of the accepted-row
-auto-commit guard.
+A nested Orchestrator does not touch Git. The deferred `DirectorCommitRequest`
+bridge is **inactive** in this version: `director_accept` never stages or
+commits, and a legacy request payload is ignored with a bounded typed note.
+`row-commit.ts` remains the one shared accepted-row helper for the ordinary
+Orchestrator path. Activating the Director bridge (per-repository candidate
+policy, HEAD/index atomicity, partial-batch recovery) is a separately
+authorized follow-up; the root keeps `/commit` for recovery.
 
 ## Configuration
 

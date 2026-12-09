@@ -28,6 +28,9 @@ function controlledChild() {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
+      appendTurnBinding() {
+        return true;
+      },
       prompt() {
         // The turn stays live until the test explicitly settles it.
         return new Promise<void>((resolve) => {
@@ -61,6 +64,17 @@ test("dispatch returns after admission while the child is still live", async () 
       turnToken: "a1.1",
       warm: false,
     },
+    binding: {
+      version: 1,
+      rootSessionId: "root",
+      childKey: "child-1",
+      role: "planner",
+      milestoneRef: "1",
+      attemptId: "a1",
+      turnToken: "a1.1",
+      revision: 0,
+      at: Date.now(),
+    },
     timeoutMs: 30_000,
     runtime: {
       onAdmitted: (admission) => {
@@ -92,6 +106,17 @@ test("one settled turn produces exactly one recorded decision", async () => {
       attemptId: "a2",
       turnToken: "a2.1",
       warm: false,
+    },
+    binding: {
+      version: 1,
+      rootSessionId: "root",
+      childKey: "child-1",
+      role: "orchestrator",
+      milestoneRef: "1",
+      attemptId: "a2",
+      turnToken: "a2.1",
+      revision: 0,
+      at: Date.now(),
     },
     timeoutMs: 30_000,
     runtime: {
@@ -158,7 +183,9 @@ test("a reload restores the decision but never starts a child", () => {
   if (restored.kind !== "restored") return;
   assert.equal(restored.run.version, DIRECTOR_RUN_VERSION);
   assert.equal(restored.run.rows[0]?.currentAttemptId, "orch-1");
-  // Restore is a read: no child, no attempt increment, no success.
+  // Restore is a read: no child, no attempt increment, no success. A v2 live
+  // turn cannot survive the restore, so it is interrupted (never a ghost the
+  // dispatcher would skip).
   assert.equal(restored.run.rows[0]?.plannerAttempts, 1);
-  assert.equal(restored.run.rows[0]?.status, "planner");
+  assert.equal(restored.run.rows[0]?.status, "interrupted");
 });

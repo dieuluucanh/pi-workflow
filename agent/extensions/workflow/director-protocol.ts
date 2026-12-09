@@ -674,8 +674,10 @@ export type DirectorSettlementClass =
   | "stale_attempt"
   | "duplicate_turn"
   | "wrong_role"
+  | "wrong_child"
   | "wrong_milestone"
   | "wrong_kind"
+  | "unbound"
   | "legacy"
   | "unsupported"
   | "malformed";
@@ -683,6 +685,8 @@ export type DirectorSettlementClass =
 export interface DirectorSettlementExpectation {
   rootSessionId: string;
   milestoneRef?: string;
+  /** The child this attempt is bound to (`nodeId ?? sessionId`). */
+  childKey?: string;
   role: "planner" | "orchestrator";
   attemptId: string;
   turnToken: string;
@@ -707,21 +711,24 @@ export function classifyDirectorSettlement(
   if (record.kind === "malformed") return "malformed";
   const value = record.kind === "question" ? record.question : record.report;
   if (value.rootSessionId !== expected.rootSessionId) return "wrong_role";
+  if (expected.childKey !== undefined && value.childKey !== expected.childKey) {
+    return "wrong_child";
+  }
   if (record.kind === "question") {
     if (record.question.role !== "planner") return "wrong_role";
   } else if (record.report.role !== expected.role) {
     return "wrong_role";
   }
-  if (
-    expected.milestoneRef !== undefined &&
-    value.milestoneRef !== undefined &&
-    value.milestoneRef !== expected.milestoneRef
-  ) {
-    return "wrong_milestone";
+  // A scoped expectation requires the record to name that milestone. An absent
+  // milestone on a milestone-scoped settlement is not "current".
+  if (expected.milestoneRef !== undefined) {
+    if (value.milestoneRef !== expected.milestoneRef) return "wrong_milestone";
   }
   const attemptId = "attemptId" in value ? value.attemptId : undefined;
   const turnToken = "turnToken" in value ? value.turnToken : undefined;
-  if (!attemptId || !turnToken) return "legacy";
+  // v2 without attempt/turn binding is its own class: it is neither v1 history
+  // nor a settlement for this attempt.
+  if (!attemptId || !turnToken) return "unbound";
   if (attemptId !== expected.attemptId) return "stale_attempt";
   if (turnToken === expected.consumedTurnToken) return "duplicate_turn";
   if (turnToken !== expected.turnToken) return "stale_attempt";

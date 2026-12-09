@@ -28,6 +28,129 @@ export const WORKFLOW_CHILD_VERSION = 1 as const;
 export const WORKFLOW_CHILD_MAX_DEPTH: SessionDepth = 2;
 
 /**
+ * Host-owned per-turn binding. Written by the parent through the live child
+ * handle BEFORE each prompt, so a warm turn (answer/feedback/resume) can stamp
+ * its report with the turn the parent actually admitted. This is its own entry
+ * type with its own version: the creation-time `workflow-child` marker stays
+ * v1 and never has to change.
+ */
+export const WORKFLOW_TURN_BINDING_ENTRY = "workflow-director-turn-binding";
+export const DIRECTOR_TURN_BINDING_VERSION = 1 as const;
+
+export interface DirectorTurnBinding {
+  version: typeof DIRECTOR_TURN_BINDING_VERSION;
+  rootSessionId: string;
+  /** `nodeId ?? sessionId` of the child this turn belongs to. */
+  childKey: string;
+  role: "planner" | "orchestrator";
+  runId?: string;
+  rowRef?: string;
+  milestoneRef?: string;
+  attemptId: string;
+  turnToken: string;
+  revision: number;
+  at: number;
+}
+
+/** The newest binding, or a typed refusal. An invalid newest binding wins. */
+export type TurnBindingRead =
+  | { kind: "ok"; binding: DirectorTurnBinding; entryId?: string }
+  | { kind: "missing" }
+  | { kind: "invalid"; reason: string; entryId?: string };
+
+function bindingText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > max) return undefined;
+  return trimmed;
+}
+
+function bindingCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.min(value, 1_000_000)
+    : 0;
+}
+
+/** Validate one binding entry payload. Pure; no I/O. */
+export function parseDirectorTurnBinding(
+  raw: unknown,
+): { ok: true; value: DirectorTurnBinding } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, reason: "turn binding is not an object" };
+  }
+  const value = raw as Record<string, unknown>;
+  if (value.version !== DIRECTOR_TURN_BINDING_VERSION) {
+    return { ok: false, reason: `unsupported turn binding version ${String(value.version)}` };
+  }
+  const rootSessionId = bindingText(value.rootSessionId, 96);
+  const childKey = bindingText(value.childKey, 200);
+  const attemptId = bindingText(value.attemptId, 96);
+  const turnToken = bindingText(value.turnToken, 200);
+  if (!rootSessionId || !childKey || !attemptId || !turnToken) {
+    return { ok: false, reason: "turn binding is incomplete" };
+  }
+  if (value.role !== "planner" && value.role !== "orchestrator") {
+    return { ok: false, reason: "turn binding has an invalid role" };
+  }
+  const optional = (key: string, max: number): string | undefined => {
+    if (value[key] === undefined) return undefined;
+    return bindingText(value[key], max);
+  };
+  const runId = optional("runId", 96);
+  const rowRef = optional("rowRef", 20);
+  const milestoneRef = optional("milestoneRef", 200);
+  const at = bindingCount(value.at);
+  return {
+    ok: true,
+    value: {
+      version: DIRECTOR_TURN_BINDING_VERSION,
+      rootSessionId,
+      childKey,
+      role: value.role,
+      ...(runId === undefined ? {} : { runId }),
+      ...(rowRef === undefined ? {} : { rowRef }),
+      ...(milestoneRef === undefined ? {} : { milestoneRef }),
+      attemptId,
+      turnToken,
+      revision: bindingCount(value.revision),
+      at,
+    },
+  };
+}
+
+/**
+ * Read the NEWEST turn binding from a child branch. A missing binding is
+ * `missing`; a newest binding that cannot be validated is `invalid` and grants
+ * no authority — the reader never looks further back for an older turn.
+ */
+export function readNewestTurnBinding(
+  entries: readonly unknown[],
+): TurnBindingRead {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (record.customType !== WORKFLOW_TURN_BINDING_ENTRY) continue;
+    const entryId =
+      typeof record.id === "string" && record.id.trim() ? record.id : undefined;
+    const parsed = parseDirectorTurnBinding(record.data);
+    if (parsed.ok) {
+      return {
+        kind: "ok",
+        binding: parsed.value,
+        ...(entryId === undefined ? {} : { entryId }),
+      };
+    }
+    return {
+      kind: "invalid",
+      reason: parsed.reason,
+      ...(entryId === undefined ? {} : { entryId }),
+    };
+  }
+  return { kind: "missing" };
+}
+
+/**
  * The Plan-mode addendum for a Director roadmap. It is deliberately prose:
  * the roadmap is still an ordinary plan, reviewed and handed off normally.
  */

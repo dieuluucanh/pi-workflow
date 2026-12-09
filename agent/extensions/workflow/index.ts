@@ -425,6 +425,8 @@ import {
   childCapabilities,
   childRoleToolRefusal,
   isDirectorRoadmapPath,
+  readNewestTurnBinding,
+  type DirectorTurnBinding,
   type WorkflowChildContext,
 } from "./session-lineage.ts";
 import {
@@ -450,12 +452,13 @@ import {
   beginPlanner,
   closeDirectorMilestone,
   createDirectorRun,
-  currentMilestone,
   directorCommandTransition,
   failMilestone,
+  firstUnresolvedRow,
   interruptRun,
   planDelivered,
   recordAttemptOutcome,
+  releaseProvisionalAttempt,
   restoreDirectorRunOutcome,
   retryDirectorRow,
   runEnded,
@@ -465,13 +468,12 @@ import {
 } from "./director-run.ts";
 import { readDirectorConfig } from "./director-config.ts";
 import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
-import { launchDirectorTurn } from "./director-turn.ts";
+import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
 import {
   evaluateGitPreflight,
   type GitPreflightResult,
 } from "./git-preflight.ts";
 import { admitOrchestratorHost } from "./orchestrator-host-admission.ts";
-import { applyDirectorCommitBatch } from "./director-commit.ts";
 import { DIRECTOR_TOOLS } from "./director-tools.ts";
 import {
   createDirectorToolRuntime,
@@ -1362,19 +1364,21 @@ export default function workflowExtension(
   function directorContinuityFingerprint(): string | undefined {
     const run = directorRun;
     if (!run) return undefined;
-    const row = run.currentRef
-      ? run.rows.find((candidate) => candidate.ref === run.currentRef)
+    const ref = run.currentRef ?? firstUnresolvedRow(run)?.ref;
+    const row = ref
+      ? run.rows.find((candidate) => candidate.ref === ref)
       : undefined;
     const state = directorChild?.state();
     return JSON.stringify({
       phase: run.phase,
-      currentRef: run.currentRef ?? null,
+      ref: ref ?? null,
       status: row?.status ?? null,
       questions: row?.questions ?? null,
       openQuestion: row?.openQuestion?.id ?? null,
       attempt: state?.attemptId ?? row?.currentAttemptId ?? null,
       turn: state?.turnToken ?? row?.currentTurnToken ?? null,
       outcome: state?.settlement ?? null,
+      updatedAt: run.updatedAt,
     });
   }
 
@@ -1417,6 +1421,31 @@ export default function workflowExtension(
    * Read-only Git readiness for the Director execution lane. Uses the resolved
    * sensitive/folder policy, never an incident-specific directory name.
    */
+  /**
+   * Re-read the human-approved roadmap before ANY dispatch. An edited roadmap
+   * invalidates the run's authority; nothing is dispatched against it.
+   */
+  function approvedRoadmapStillValid(
+    run: DirectorRun,
+  ): { ok: true } | { ok: false; text: string } {
+    let text = "";
+    try {
+      text = fs.readFileSync(run.roadmapPath, "utf8");
+    } catch {
+      return {
+        ok: false,
+        text: `The approved roadmap at ${run.roadmapPath} is unreadable; nothing was dispatched.`,
+      };
+    }
+    if (!text || planHash(text) !== run.roadmapHash) {
+      return {
+        ok: false,
+        text: `The approved roadmap at ${run.roadmapPath} changed after approval; nothing was dispatched. Re-approve the roadmap.`,
+      };
+    }
+    return { ok: true };
+  }
+
   function directorGitPreflight(owner: any): {
     repoRoot: string;
     result: GitPreflightResult;
@@ -1463,29 +1492,54 @@ export default function workflowExtension(
       ...(headProbe.ok
         ? {}
         : { headError: headProbe.error ?? "git rev-parse failed" }),
-      stagedPaths: staged.ok ? staged.paths : [],
-      unmergedPaths: unmerged.ok ? unmerged.paths : [],
+      // A failed index probe is NOT a clean index: block before an attempt is
+      // spent instead of treating unreadable state as empty.
+      ...(staged.ok ? { stagedPaths: staged.paths } : {}),
+      ...(unmerged.ok ? { unmergedPaths: unmerged.paths } : {}),
+      ...(staged.ok && unmerged.ok
+        ? {}
+        : {
+            indexError:
+              staged.error ??
+              unmerged.error ??
+              "the Git index could not be read",
+          }),
       protectedReason,
       excludedReason,
     });
     return { repoRoot, result };
   }
 
+  /** Cancel the pending Director wake once its decision has been acted on. */
+  function consumeDirectorDecision(): void {
+    try {
+      directorContinuity?.cancel();
+    } catch {
+      /* best effort */
+    }
+    directorContinuity = undefined;
+  }
+
   /** Deliver one recorded Director decision to the parent, bounded. */
-  function wakeDirectorWithDecision(ref: string, text: string): void {
+  function wakeDirectorWithDecision(
+    ref: string,
+    text: string,
+    nextAction?: string,
+  ): void {
     const coordinator = directorContinuityFor(currentSessionCtx);
     if (!coordinator) return;
     const run = directorRun;
     const row = run?.rows.find((candidate) => candidate.ref === ref);
     const state = directorChild?.state();
+    const action = nextAction ?? "director_answer, director_approve, director_accept, or director_retry";
     coordinator.wake({
       key: {
-        sessionGeneration: "active",
+        sessionGeneration: `gen-${modeSessionGeneration}`,
         runId: run?.runId ?? "none",
         rowRef: ref,
         attemptId: state?.attemptId ?? row?.currentAttemptId ?? "none",
         revision: row?.attempts.length ?? 0,
-        actionKind: row?.status ?? "settled",
+        actionKind: `${row?.status ?? "settled"}:${run?.updatedAt ?? 0}`,
       },
       fingerprint: directorContinuityFingerprint() ?? "none",
       send: () => {
@@ -1502,7 +1556,7 @@ export default function workflowExtension(
           /* display-only */
         }
       },
-      nudge: `[DIRECTOR CONTINUITY — milestone ${ref}] The recorded child decision still needs your next permitted action (director_answer, director_approve, director_accept, or director_retry). Read director_status and act; do not poll and do not wait for the user.`,
+      nudge: `[DIRECTOR CONTINUITY — milestone ${ref}] The recorded decision still needs your next permitted action (${action}). Read director_status and act; do not poll and do not wait for the user.`,
     });
   }
 
@@ -1522,6 +1576,12 @@ export default function workflowExtension(
       return { ok: false, code: "state", text: "No Director child is bound." };
     }
     const state = controller.state();
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === input.ref);
+    const childKey =
+      directorChildNodeId ??
+      (child as { sessionId?: string }).sessionId ??
+      input.ref;
     const admission = {
       ref: input.ref,
       role: state.kind,
@@ -1529,13 +1589,48 @@ export default function workflowExtension(
       turnToken: state.turnToken ?? "",
       warm: input.warm,
     };
+    const binding: DirectorTurnBinding = {
+      version: 1,
+      rootSessionId: sessionLineage?.rootSessionId ?? sessionRefFor(),
+      childKey,
+      role: state.kind,
+      ...(run === undefined ? {} : { runId: run.runId }),
+      ...(row === undefined ? {} : { rowRef: row.ref }),
+      milestoneRef: input.ref,
+      attemptId: admission.attemptId,
+      turnToken: admission.turnToken,
+      revision: row?.attempts.length ?? 0,
+      at: Date.now(),
+    };
+    const timeoutMs = directorChildTimeoutMs(state.kind);
+    const deadlineAt = Date.now() + timeoutMs;
     const launched = launchDirectorTurn({
       child,
       text: input.text,
       admission,
-      timeoutMs: directorChildTimeoutMs(state.kind),
+      binding,
+      timeoutMs,
       runtime: {
         onAdmitted: () => {
+          // The binding already landed on the child branch. Mirror the same
+          // turn onto the parent row BEFORE the prompt, so a settlement can be
+          // matched from either side.
+          if (directorRun) {
+            directorRun = {
+              ...directorRun,
+              rows: directorRun.rows.map((candidate) =>
+                candidate.ref === input.ref
+                  ? {
+                      ...candidate,
+                      currentAttemptId: admission.attemptId,
+                      currentTurnToken: admission.turnToken,
+                      waitingFor: undefined,
+                    }
+                  : candidate,
+              ),
+              updatedAt: Date.now(),
+            };
+          }
           persistState();
           updateStatusIfBound();
         },
@@ -1558,12 +1653,47 @@ export default function workflowExtension(
             if (live.phase === "paused") return;
           }
           const settled = settleDirectorChildRecord(input.ref);
+          // A nested Orchestrator legitimately ends its first turn after
+          // dispatching Build work. Keep observing it across its own wakes
+          // instead of failing the milestone or waking the parent to poll.
+          if (settled.ok && settled.waiting === true) {
+            directorContinuation?.cancel();
+            directorContinuation = observeDirectorSettlement({
+              child,
+              attempt: {
+                attemptId: admission.attemptId,
+                turnToken: admission.turnToken,
+              },
+              deadlineAt,
+              check: () => {
+                const again = settleDirectorChildRecord(input.ref);
+                return {
+                  waiting: again.ok && again.waiting === true,
+                  text: again.text,
+                };
+              },
+              onSettled: (result) => {
+                directorContinuation = undefined;
+                wakeDirectorWithDecision(input.ref, result.text);
+              },
+            });
+            return;
+          }
+          directorContinuation?.cancel();
+          directorContinuation = undefined;
           wakeDirectorWithDecision(input.ref, settled.text);
         },
       },
     });
     if (!launched.ok) {
-      return { ok: false, code: "admission_refused", text: launched.error };
+      // Typed admission refusal: nothing was prompted, so no milestone failure
+      // and no new attempt. Release the provisional reservation and hand the
+      // operator a fresh-child recovery action.
+      return {
+        ok: false,
+        code: "admission_refused",
+        text: `${launched.error} The attempt was not started; use /director retry to start a fresh child.`,
+      };
     }
     return {
       ok: true,
@@ -1602,9 +1732,12 @@ export default function workflowExtension(
         dispose(): void;
         isStreaming?(): boolean;
         subscribe?(listener: (event: unknown) => void): () => void;
+        appendTurnBinding?(binding: DirectorTurnBinding): boolean;
         sessionFile?: string;
       }
     | undefined;
+  /** Persistent re-check of a retained nested child across its own turns. */
+  let directorContinuation: { cancel(): void } | undefined;
   /** A steer delivered while the child was paused; handed to the resume. */
   let directorChildQueuedNote: string | undefined;
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
@@ -11255,6 +11388,7 @@ export default function workflowExtension(
       const childKey =
         sessionLineage.nodeId ??
         String((ctx.sessionManager as any)?.getSessionId?.() ?? "planner-child");
+      const turnBinding = directorTurnBindingFrom(ctx.sessionManager);
       const report = buildWorkflowReport({
         id: `plan-${wholeHash.slice(0, 12)}-${Date.now().toString(36)}`,
         rootSessionId: sessionLineage.rootSessionId,
@@ -11270,6 +11404,15 @@ export default function workflowExtension(
         reviewVerdict: verdict,
         summary: `Plan ready (${verdict}).`,
         createdAt: Date.now(),
+        ...(turnBinding.attemptId === undefined
+          ? {}
+          : { attemptId: turnBinding.attemptId }),
+        ...(turnBinding.turnToken === undefined
+          ? {}
+          : { turnToken: turnBinding.turnToken }),
+        ...(turnBinding.revision === undefined
+          ? {}
+          : { revision: turnBinding.revision }),
       });
       const manager = ctx.sessionManager as {
         appendCustomEntry?: (customType: string, data?: unknown) => unknown;
@@ -12652,12 +12795,15 @@ export default function workflowExtension(
             ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
             return;
           }
-          if (verb === "retry" || verb === "abort") {
-            directorChild?.dispose();
-            directorChildSession?.dispose();
-            directorChildSession = undefined;
-            directorChild = undefined;
+          if (verb === "resume" && directorChild !== undefined) {
+            ctx.ui.notify(
+              `/director resume refused: the child is ${directorChild?.state().phase}; only a paused child can resume.`,
+              "warning",
+            );
+            return;
           }
+          // Validate BEFORE any cleanup: a refused transition must leave the
+          // live child, its node and its record untouched.
           const transition = directorCommandTransition(
             run,
             verb as DirectorCommandVerb,
@@ -12668,6 +12814,17 @@ export default function workflowExtension(
               "warning",
             );
             return;
+          }
+          if (verb !== "resume") {
+            directorChild?.dispose();
+            directorChildSession?.dispose();
+            directorChildSession = undefined;
+            directorChild = undefined;
+            directorContinuation?.cancel();
+            directorContinuation = undefined;
+            releaseDirectorChildNode(
+              verb === "skip" ? "cancelled" : "failed",
+            );
           }
           directorRun = transition.value;
           if (verb === "abort") directorIntent = false;
@@ -17257,7 +17414,11 @@ export default function workflowExtension(
         workspaceId = alias.id;
       } else if (path.isAbsolute(requested)) {
         const containing = run.workspaces?.find((workspace) =>
-          isInsideWorkspaceRoot(requested, workspace.root, false),
+          isInsideWorkspaceRoot(
+            requested,
+            workspace.root,
+            process.platform === "win32",
+          ),
         );
         if (!containing) {
           return {
@@ -18936,9 +19097,7 @@ export default function workflowExtension(
         hasUI: host?.hasUI,
         mode: host?.mode,
         childBinding:
-          sessionLineage !== undefined && inProcessChildContext !== undefined
-            ? "in-process"
-            : "none",
+          sessionLineage !== undefined ? "in-process" : "none",
         lineageRole: sessionLineage?.role,
         depth: sessionLineage?.depth ?? 0,
       });
@@ -19155,6 +19314,7 @@ export default function workflowExtension(
     if (!resumed.ok) {
       return { ok: false, code: "state", text: resumed.error };
     }
+    consumeDirectorDecision();
     persistState();
     updateStatusIfBound();
     const text =
@@ -19263,6 +19423,7 @@ export default function workflowExtension(
     }
     const marked = controller.markPaused();
     if (!marked.ok) return { ok: false, text: marked.error };
+    consumeDirectorDecision();
     await abortChildSession(child);
     const settled = settlePlannerRecord(controller.state().milestoneRef);
     return { ok: true, text: settled.text, details: settled.details };
@@ -19355,7 +19516,7 @@ export default function workflowExtension(
                 "↑/↓ select · e expand · p pause · r resume · a abort · s steer · Esc close",
               ),
             );
-            return lines.slice(0, Math.max(6, width > 0 ? 30 : 30));
+            return lines.slice(0, Math.max(6, width > 0 ? 30 : 12));
           };
           const handleInput = async (data: string): Promise<void> => {
             const view = readView();
@@ -19455,6 +19616,37 @@ export default function workflowExtension(
     return { record };
   }
 
+  /**
+   * Mirror the Director run onto the bound parent TODO list. The milestone ref
+   * is the stable binding; accepted rows are completed and skipped rows are
+   * cancelled, so the list never claims work that was closed UNDONE.
+   */
+  function syncDirectorTodos(): void {
+    const run = directorRun;
+    if (!run || run.rows.length === 0) return;
+    try {
+      todos.update(
+        run.rows.map((row) => ({
+          ref: row.ref,
+          text: row.text,
+          status:
+            row.status === "accepted"
+              ? ("completed" as const)
+              : row.status === "skipped"
+                ? ("cancelled" as const)
+                : row.status === "planner" ||
+                    row.status === "orchestrator" ||
+                    row.status === "plan_ready" ||
+                    row.status === "approved"
+                  ? ("in_progress" as const)
+                  : ("pending" as const),
+        })),
+      );
+    } catch {
+      /* display-only: the run record is authoritative */
+    }
+  }
+
   /** Patch one milestone row on the CURRENT run, never a pre-dispatch copy. */
   function patchDirectorRow(
     ref: string,
@@ -19471,6 +19663,37 @@ export default function workflowExtension(
     };
   }
 
+  /**
+   * The newest host-written turn binding on this session's own branch. The
+   * producers call this at emit time; an invalid newest binding grants no
+   * authority and is never replaced by an older one.
+   */
+  function directorTurnBindingFrom(manager: unknown): {
+    attemptId?: string;
+    turnToken?: string;
+    childKey?: string;
+    revision?: number;
+  } {
+    const getBranch = (manager as { getBranch?: unknown } | undefined)
+      ?.getBranch;
+    if (typeof getBranch !== "function") return {};
+    let entries: unknown;
+    try {
+      entries = (getBranch as () => unknown).call(manager);
+    } catch {
+      return {};
+    }
+    if (!Array.isArray(entries)) return {};
+    const read = readNewestTurnBinding(entries);
+    if (read.kind !== "ok") return {};
+    return {
+      attemptId: read.binding.attemptId,
+      turnToken: read.binding.turnToken,
+      childKey: read.binding.childKey,
+      revision: read.binding.revision,
+    };
+  }
+
   function directorFailureReport(input: {
     ref: string;
     kind: "planner" | "orchestrator";
@@ -19478,6 +19701,9 @@ export default function workflowExtension(
     code: string;
   }): WorkflowReport | undefined {
     try {
+      const row = directorRun?.rows.find(
+        (candidate) => candidate.ref === input.ref,
+      );
       return buildWorkflowReport({
         id: `failed-${Date.now().toString(36)}`,
         rootSessionId: sessionLineage?.rootSessionId ?? sessionRefFor(),
@@ -19492,6 +19718,12 @@ export default function workflowExtension(
             8_192,
           ),
         createdAt: Date.now(),
+        ...(row?.currentAttemptId === undefined
+          ? {}
+          : { attemptId: row.currentAttemptId }),
+        ...(row?.currentTurnToken === undefined
+          ? {}
+          : { turnToken: row.currentTurnToken }),
       });
     } catch {
       return undefined;
@@ -19508,7 +19740,7 @@ export default function workflowExtension(
   function settleDirectorChildRecord(
     ref: string,
   ):
-    | { ok: true; text: string; details?: unknown }
+    | { ok: true; text: string; details?: unknown; waiting?: boolean }
     | { ok: false; code: string; text: string; details?: unknown } {
     const controller = directorChild;
     if (!controller) {
@@ -19523,13 +19755,22 @@ export default function workflowExtension(
     if (state.phase === "timeout") {
       const failed = failMilestone(run, ref, "the child timed out");
       if (failed.ok) directorRun = failed.value;
-      recordAttemptOutcome(directorRun as DirectorRun, ref, {
-        attemptId: state.attemptId ?? row.currentAttemptId ?? "",
-        outcome: "timeout",
-      });
+      if (directorRun) {
+        directorRun = recordAttemptOutcome(directorRun, ref, {
+          attemptId: state.attemptId ?? row.currentAttemptId ?? "",
+          outcome: "timeout",
+        });
+      }
       persistState();
       updateStatusIfBound();
       releaseDirectorChildNode("failed");
+      directorContinuation?.cancel();
+      directorContinuation = undefined;
+      // A timed-out child owns no further work: release the session before the
+      // operator retries, so a later callback cannot write with stale custody.
+      directorChildSession?.dispose();
+      directorChildSession = undefined;
+      directorChild = undefined;
       return {
         ok: false,
         code: "timeout",
@@ -19547,9 +19788,13 @@ export default function workflowExtension(
     }
 
     const { record, cursor } = readCurrentDirectorSettlement(ref);
+    const childKey =
+      directorChildNodeId ??
+      (directorChildSession as { sessionId?: string } | undefined)?.sessionId;
     const verdict = classifyDirectorSettlement(record, {
       rootSessionId: sessionLineage?.rootSessionId ?? sessionRefFor(),
       milestoneRef: ref,
+      ...(childKey === undefined ? {} : { childKey }),
       role: state.kind,
       attemptId: state.attemptId ?? row.currentAttemptId ?? "",
       turnToken: state.turnToken ?? row.currentTurnToken ?? "",
@@ -19575,14 +19820,24 @@ export default function workflowExtension(
       );
       if (failed.ok) directorRun = failed.value;
       if (state.attemptId !== undefined) {
-        recordAttemptOutcome(directorRun as DirectorRun, ref, {
-          attemptId: state.attemptId,
-          outcome: "failed",
-        });
+        if (directorRun) {
+          directorRun = recordAttemptOutcome(directorRun, ref, {
+            attemptId: state.attemptId,
+            outcome: "failed",
+          });
+        }
       }
       persistState();
       updateStatusIfBound();
       releaseDirectorChildNode("failed");
+      // A failed settlement owns no further work: stop the retained child and
+      // its continuation before the operator retries, so no late callback can
+      // write with custody the parent no longer shows.
+      directorContinuation?.cancel();
+      directorContinuation = undefined;
+      directorChildSession?.dispose();
+      directorChildSession = undefined;
+      directorChild = undefined;
       void failedPhase;
       const diagnostic = directorChildDiagnostic(ref);
       return {
@@ -19601,6 +19856,12 @@ export default function workflowExtension(
         `unsupported ${state.kind} protocol version ${String(version)}`,
       );
     }
+    if (verdict === "unbound") {
+      return refuseSettlement(
+        "unbound_protocol_record",
+        "the record carries no attempt/turn binding, so it cannot settle this attempt",
+      );
+    }
     if (verdict === "legacy") {
       return refuseSettlement(
         "legacy_protocol_record",
@@ -19616,6 +19877,7 @@ export default function workflowExtension(
       verdict === "stale_attempt" ||
       verdict === "duplicate_turn" ||
       verdict === "wrong_role" ||
+      verdict === "wrong_child" ||
       verdict === "wrong_milestone" ||
       verdict === "wrong_kind"
     ) {
@@ -19628,7 +19890,11 @@ export default function workflowExtension(
     if (verdict === "current" && record?.kind === "question") {
       if (row.openQuestion?.id === record.question.id) {
         // The same question is already open: a duplicate, not new progress.
-        if (cursor !== undefined) patchDirectorRow(ref, { settlementCursor: cursor });
+        const token = record.question.turnToken;
+        patchDirectorRow(ref, {
+          ...(cursor === undefined ? {} : { settlementCursor: cursor }),
+          ...(token === undefined ? {} : { consumedTurnToken: token }),
+        });
         persistState();
         updateStatusIfBound();
         return {
@@ -19640,6 +19906,16 @@ export default function workflowExtension(
       if (!marked.ok) {
         return { ok: false, code: "state", text: marked.error };
       }
+      const capCfg = readDirectorConfig(
+        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
+        getAgentDir(),
+      ).config;
+      if (row.questions >= capCfg.maxQuestionsPerMilestone) {
+        return refuseSettlement(
+          "question_cap",
+          `the Planner exceeded the per-milestone question cap (${capCfg.maxQuestionsPerMilestone})`,
+        );
+      }
       directorRun = {
         ...(directorRun as DirectorRun),
         rows: (directorRun as DirectorRun).rows.map((candidate) =>
@@ -19649,6 +19925,7 @@ export default function workflowExtension(
                 status: "planner" as const,
                 questions: candidate.questions + 1,
                 openQuestion: record.question,
+                waitingFor: undefined,
                 ...(cursor === undefined ? {} : { settlementCursor: cursor }),
               }
             : candidate,
@@ -19697,6 +19974,7 @@ export default function workflowExtension(
           candidate.ref === ref
             ? {
                 ...candidate,
+                waitingFor: undefined,
                 ...(cursor === undefined ? {} : { settlementCursor: cursor }),
                 ...(state.attemptId === undefined
                   ? {}
@@ -19706,7 +19984,7 @@ export default function workflowExtension(
         ),
         updatedAt: Date.now(),
       };
-      recordAttemptOutcome(directorRun, ref, {
+      directorRun = recordAttemptOutcome(directorRun, ref, {
         attemptId: state.attemptId ?? "",
         outcome: "reported",
       });
@@ -19726,26 +20004,34 @@ export default function workflowExtension(
     ) {
       controller.markRunEnd(record.report);
       const ended = runEnded(directorRun as DirectorRun, ref, record.report);
-      directorRun = ended.ok
-        ? {
-            ...ended.value,
-            rows: ended.value.rows.map((candidate) =>
-              candidate.ref === ref
-                ? {
-                    ...candidate,
-                    ...(cursor === undefined
-                      ? {}
-                      : { settlementCursor: cursor }),
-                    ...(state.attemptId === undefined
-                      ? {}
-                      : { consumedTurnToken: state.turnToken }),
-                  }
-                : candidate,
-            ),
-            updatedAt: Date.now(),
-          }
-        : (directorRun as DirectorRun);
-      recordAttemptOutcome(directorRun, ref, {
+      if (!ended.ok) {
+        // Never claim a settlement the ledger refused (for example a row that
+        // is no longer orchestrator). This is a typed state error, not success.
+        return {
+          ok: false,
+          code: "state",
+          text: `The run_end could not be recorded for milestone ${ref}: ${ended.reason}`,
+        };
+      }
+      directorRun = {
+        ...ended.value,
+        rows: ended.value.rows.map((candidate) =>
+          candidate.ref === ref
+            ? {
+                ...candidate,
+                waitingFor: undefined,
+                ...(cursor === undefined
+                  ? {}
+                  : { settlementCursor: cursor }),
+                ...(state.attemptId === undefined
+                  ? {}
+                  : { consumedTurnToken: state.turnToken }),
+              }
+            : candidate,
+        ),
+        updatedAt: Date.now(),
+      };
+      directorRun = recordAttemptOutcome(directorRun, ref, {
         attemptId: state.attemptId ?? "",
         outcome: "reported",
       });
@@ -19773,7 +20059,7 @@ export default function workflowExtension(
         record.report,
       );
       if (failed.ok) directorRun = failed.value;
-      recordAttemptOutcome(directorRun as DirectorRun, ref, {
+      directorRun = recordAttemptOutcome(directorRun as DirectorRun, ref, {
         attemptId: state.attemptId ?? "",
         outcome: "failed",
       });
@@ -19790,12 +20076,46 @@ export default function workflowExtension(
     }
 
     // Nothing current settled this attempt. A host-recorded wait is respected;
-    // otherwise this is a typed failure, never a running ghost.
+    // a nested Orchestrator whose run is still live is waiting on its own Build
+    // work, not missing a report. Anything else is a typed failure.
+    if (state.kind === "orchestrator" && orchestratorRun) {
+      const livePhase = String(orchestratorRun.phase);
+      const terminalPhase = new Set([
+        "completed",
+        "incomplete",
+        "interrupted",
+        "cancelled",
+        "stopped",
+      ]);
+      if (!terminalPhase.has(livePhase)) {
+        directorRun = {
+          ...(directorRun as DirectorRun),
+          rows: (directorRun as DirectorRun).rows.map((candidate) =>
+            candidate.ref === ref
+              ? { ...candidate, waitingFor: "nested Build work" }
+              : candidate,
+          ),
+          updatedAt: Date.now(),
+        };
+        directorRun = recordAttemptOutcome(directorRun, ref, {
+          attemptId: state.attemptId ?? "",
+          outcome: "waiting",
+        });
+        persistState();
+        updateStatusIfBound();
+        return {
+          ok: true,
+          waiting: true,
+          text: `The Orchestrator is waiting on its own Build work for milestone ${ref}. Do not re-dispatch; the terminal report will wake the Director.`,
+        };
+      }
+    }
     if (row.waitingFor !== undefined) {
       persistState();
       updateStatusIfBound();
       return {
         ok: true,
+        waiting: true,
         text: `The ${state.kind} is waiting on ${row.waitingFor} for milestone ${ref}.`,
       };
     }
@@ -19885,6 +20205,14 @@ export default function workflowExtension(
       }
       persistState();
       updateStatusIfBound();
+      const nextRef = firstUnresolvedRow(started.value)?.ref;
+      if (nextRef !== undefined) {
+        wakeDirectorWithDecision(
+          nextRef,
+          `Director run ${started.value.runId} is bound with ${started.value.rows.length} milestone(s). Call director_dispatch for milestone ${nextRef}.`,
+          "director_dispatch",
+        );
+      }
       return {
         ok: true,
         text: `Director run ${started.value.runId} started with ${started.value.rows.length} milestone(s).`,
@@ -19904,6 +20232,21 @@ export default function workflowExtension(
         directorChild === undefined
           ? undefined
           : directorChildDiagnostic(run.currentRef);
+      const accepted = run.rows.filter((row) => row.status === "accepted").length;
+      const undone = run.rows.filter((row) => row.status === "skipped").length;
+      const next = firstUnresolvedRow(run);
+      const nextLine = next
+        ? ` · next ${next.ref} (${next.status})
+      `
+        : run.phase === "complete"
+          ? " · complete"
+          : "";
+      const waitLine = next?.waitingFor
+        ? ` · waiting ${next.waitingFor}`
+        : "";
+      const attemptLine = next?.currentAttemptId
+        ? ` · attempt ${next.currentAttemptId}`
+        : "";
       const rows = run.rows
         .map((row) => `${row.ref}. ${row.text} [${row.status}]`)
         .join("\n");
@@ -19917,17 +20260,21 @@ export default function workflowExtension(
       }
       return {
         ok: true,
-        text: `Director ${run.runId} (${run.phase}); child ${childPhase}${baselineLine}${
+        text: `Director ${run.runId} (${run.phase}); child ${childPhase} · ${accepted} accepted, ${undone} UNDONE${waitLine}${attemptLine}${baselineLine}${
           directorChildNodeId === undefined
             ? ""
             : ` · node ${directorChildNodeId}`
-        }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}`,
+        }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}${nextLine}`,
       };
     },
     dispatch: async () => {
       const run = directorRun;
       if (!run) {
         return { ok: false, code: "no_run", text: "No Director run is bound." };
+      }
+      const roadmap = approvedRoadmapStillValid(run);
+      if (!roadmap.ok) {
+        return { ok: false, code: "roadmap_changed", text: roadmap.text };
       }
       const live = directorChild?.state();
       const timeoutAt = directorChild?.timeoutAt();
@@ -19956,18 +20303,29 @@ export default function workflowExtension(
       ) {
         return { ok: true, text: `The Planner child is ${live.phase}.` };
       }
-      const row = run.rows.find(
-        (candidate) =>
-          candidate.status === "pending" ||
-          candidate.status === "failed" ||
-          candidate.status === "interrupted",
-      );
+      // Always take the FIRST unresolved milestone: a later row must never be
+      // advanced past an earlier one, and a closed (accepted/UNDONE) row is
+      // never revisited.
+      const row = firstUnresolvedRow(run);
       if (!row) {
         return { ok: false, code: "none", text: "Every milestone is settled." };
       }
-      // `beginPlanner` refuses terminal rows, so a failed/interrupted milestone
-      // is normalized through the documented retry transition first.
-      if (row.status === "failed" || row.status === "interrupted") {
+      if (row.status === "plan_ready" || row.status === "approved") {
+        return {
+          ok: true,
+          text: `Milestone ${row.ref} is ${row.status}; call director_approve to start its Orchestrator.`,
+        };
+      }
+      if (row.status !== "pending") {
+        // failed/interrupted are normalized through the documented retry path;
+        // anything else (a live turn) is not dispatchable here.
+        if (row.status !== "failed" && row.status !== "interrupted") {
+          return {
+            ok: false,
+            code: "state",
+            text: `Milestone ${row.ref} is ${row.status}; it is not dispatchable. Use director_retry or director_status.`,
+          };
+        }
         const reset = directorCommandTransition(run, "retry");
         if (!reset.ok) {
           return { ok: false, code: "state", text: reset.reason };
@@ -20053,11 +20411,15 @@ export default function workflowExtension(
           }. Nothing was dispatched.`,
         };
       }
+      const dispatchAttemptId = `${row.ref}-planner-${preAttempts + 1}`;
       const begun = beginPlanner(
         directorRun as DirectorRun,
         row.ref,
         { maxPlannerAttempts: cfg.maxPlannerAttempts },
-        prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId },
+        {
+          ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+          attemptId: dispatchAttemptId,
+        },
       );
       if (!begun.ok) {
         prepared.release("failed");
@@ -20082,6 +20444,9 @@ export default function workflowExtension(
         parentSessionId: rootSessionId,
         rootId,
         ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        runId: run.runId,
+        rowRef: row.ref,
+        attemptId: dispatchAttemptId,
         sessionId: prepared.sessionId,
         sessionManager: prepared.sessionManager,
         milestoneRef: row.ref,
@@ -20117,8 +20482,8 @@ export default function workflowExtension(
         },
       });
       directorChild.begin("planner", row.ref, {
-        attemptId: `${row.ref}-planner-${preAttempts + 1}`,
-        turnToken: `${row.ref}-planner-${preAttempts + 1}.1`,
+        attemptId: dispatchAttemptId,
+        turnToken: `${dispatchAttemptId}.1`,
       });
       directorChild.markStarted();
       const admitted = launchDirectorChildTurn({
@@ -20129,6 +20494,16 @@ export default function workflowExtension(
       if (!admitted.ok) {
         prepared.release("failed");
         directorChild.markFailed(admitted.text);
+        // The binding could not be written: this was never a real turn, so
+        // return the provisional reservation to the operator's budget.
+        if (directorRun) {
+          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "planner",
+          });
+        }
+        persistState();
+        updateStatusIfBound();
         return admitted;
       }
       return { ok: true, text: admitted.text };
@@ -20186,7 +20561,11 @@ export default function workflowExtension(
             `${question.question}\nAnswer: ${answers.value[index]}`,
         )
         .join("\n\n");
+      // The token minted by `answer()` belongs to the NEW turn; the token that
+      // was just consumed is the one the open question was produced under.
+      const consumedToken = controller.state().turnToken;
       controller.answer();
+      consumeDirectorDecision();
       // Consume the question durably BEFORE the answer prompt: the child branch
       // already holds it behind the cursor, so a turn that ends with no new
       // report can never re-open the answered question.
@@ -20197,7 +20576,10 @@ export default function workflowExtension(
             ? {
                 ...candidate,
                 openQuestion: undefined,
-                consumedTurnToken: controller.state().turnToken,
+                waitingFor: undefined,
+                ...(consumedToken === undefined
+                  ? {}
+                  : { consumedTurnToken: consumedToken }),
                 status: "planner" as const,
               }
             : candidate,
@@ -20205,11 +20587,26 @@ export default function workflowExtension(
         updatedAt: Date.now(),
       };
       persistState();
-      return launchDirectorChildTurn({
+      const launched = launchDirectorChildTurn({
         ref,
         text: `[Director answers]\n${text}`,
         warm: true,
       });
+      if (!launched.ok) {
+        // Nothing was prompted, so the question was not actually consumed.
+        directorRun = {
+          ...(directorRun as DirectorRun),
+          rows: (directorRun as DirectorRun).rows.map((candidate) =>
+            candidate.ref === ref
+              ? { ...candidate, openQuestion: open }
+              : candidate,
+          ),
+          updatedAt: Date.now(),
+        };
+        persistState();
+        updateStatusIfBound();
+      }
+      return launched;
     },
     feedback: async (input) => {
       const run = directorRun;
@@ -20239,33 +20636,69 @@ export default function workflowExtension(
         return { ok: false, code: allowed.code, text: allowed.error };
       }
       controller.feedback();
+      consumeDirectorDecision();
+      // A feedback round invalidates the previously delivered plan authority:
+      // the row returns to `planner` (so the next plan_ready can be recorded)
+      // and the old hash/verdict/report are cleared, so a stale approval can
+      // never execute during the round.
+      const consumedToken = controller.state().turnToken;
       directorRun = {
         ...(directorRun as DirectorRun),
         rows: (directorRun as DirectorRun).rows.map((candidate) =>
           candidate.ref === ref
             ? {
                 ...candidate,
+                status: "planner" as const,
                 feedbackRounds: candidate.feedbackRounds + 1,
-                consumedTurnToken: controller.state().turnToken,
+                planPath: undefined,
+                planHash: undefined,
+                planHashBody: undefined,
+                reviewVerdict: undefined,
+                lastReport: undefined,
+                waitingFor: undefined,
+                ...(consumedToken === undefined
+                  ? {}
+                  : { consumedTurnToken: consumedToken }),
               }
             : candidate,
         ),
         updatedAt: Date.now(),
       };
       persistState();
-      return launchDirectorChildTurn({
+      const beforeFeedback = run.rows.find((candidate) => candidate.ref === ref);
+      const launchedFeedback = launchDirectorChildTurn({
         ref,
         text: `[Director feedback]\n${input.notes}`,
         warm: true,
       });
+      if (!launchedFeedback.ok && beforeFeedback) {
+        // The feedback turn was never admitted: restore the exact pre-call row
+        // so the delivered plan, verdict and rounds are not lost.
+        directorRun = {
+          ...(directorRun as DirectorRun),
+          rows: (directorRun as DirectorRun).rows.map((candidate) =>
+            candidate.ref === ref ? beforeFeedback : candidate,
+          ),
+          updatedAt: Date.now(),
+        };
+        persistState();
+        updateStatusIfBound();
+      }
+      return launchedFeedback;
     },
     approve: async () => {
       const run = directorRun;
       if (!run) {
         return { ok: false, code: "no_run", text: "No Director run is bound." };
       }
+      const roadmap = approvedRoadmapStillValid(run);
+      if (!roadmap.ok) {
+        return { ok: false, code: "roadmap_changed", text: roadmap.text };
+      }
       const row = run.rows.find(
-        (candidate) => candidate.status === "plan_ready",
+        (candidate) =>
+          candidate.status === "plan_ready" ||
+          candidate.status === "approved",
       );
       const planPath = row?.planPath;
       const expectedHash = row?.planHash;
@@ -20306,6 +20739,36 @@ export default function workflowExtension(
           text: `The plan at ${planPath} changed after the Planner reported it. Ask the Planner to revise; nothing was dispatched.`,
         };
       }
+      // Containment: the executable plan must be inside the approved workspace
+      // `.pi/plans/` directory, never an arbitrary path the child named.
+      const ownerForPath = lastDirectorToolCtx ?? currentSessionCtx;
+      const plansRoot = path.resolve(
+        ownerForPath?.cwd ?? process.cwd(),
+        ".pi",
+        "plans",
+      );
+      const resolvedPlan = path.resolve(planPath);
+      const relativePlan = path.relative(plansRoot, resolvedPlan);
+      if (
+        relativePlan.startsWith("..") ||
+        path.isAbsolute(relativePlan)
+      ) {
+        return {
+          ok: false,
+          code: "plan_outside",
+          text: `The plan at ${planPath} is outside the approved .pi/plans directory; nothing was dispatched.`,
+        };
+      }
+      if (
+        row.planHashBody !== undefined &&
+        planHash(splitReviewerAppendix(planText).body) !== row.planHashBody
+      ) {
+        return {
+          ok: false,
+          code: "plan_changed",
+          text: `The reviewed body of ${planPath} changed after the Planner reported it; nothing was dispatched.`,
+        };
+      }
       const owner = lastDirectorToolCtx ?? currentSessionCtx;
       if (!owner) {
         return { ok: false, code: "unavailable", text: "No live session context." };
@@ -20330,7 +20793,14 @@ export default function workflowExtension(
           },
         };
       }
-      if (run.gate === "milestone" && typeof owner.ui?.select === "function") {
+      if (run.gate === "milestone") {
+        if (typeof owner.ui?.select !== "function") {
+          return {
+            ok: false,
+            code: "approval_unavailable",
+            text: `Milestone ${row.ref} requires per-milestone human approval, but this host exposes no approval UI. Nothing was dispatched; enter a Terminal/Desktop host, or set workflow.director.gate to "roadmap".`,
+          };
+        }
         const choice = await owner.ui.select(
           `Approve milestone ${row.ref}: ${row.text}?`,
           ["Approve", "Deny"],
@@ -20340,6 +20810,22 @@ export default function workflowExtension(
             ok: false,
             code: "denied",
             text: `Milestone ${row.ref} was not approved; nothing was dispatched.`,
+          };
+        }
+        // The decision was pinned to a specific candidate BEFORE the await;
+        // re-check that the row and its plan are still the same one.
+        const stillCurrent = directorRun?.rows.find(
+          (candidate) => candidate.ref === row.ref,
+        );
+        if (
+          !stillCurrent ||
+          stillCurrent.planHash !== expectedHash ||
+          stillCurrent.status !== row.status
+        ) {
+          return {
+            ok: false,
+            code: "stale_decision",
+            text: `Milestone ${row.ref} changed while its approval was pending; nothing was dispatched. Re-read director_status.`,
           };
         }
       }
@@ -20355,14 +20841,15 @@ export default function workflowExtension(
           text: "No current model is available for the Orchestrator.",
         };
       }
-      const approved = approveMilestone(
-        directorRun as DirectorRun,
-        row.ref,
-      );
+      const approved =
+        row.status === "approved"
+          ? { ok: true as const, value: directorRun as DirectorRun }
+          : approveMilestone(directorRun as DirectorRun, row.ref);
       if (!approved.ok) {
         return { ok: false, code: "state", text: approved.reason };
       }
       directorRun = approved.value;
+      consumeDirectorDecision();
       const preAttempts =
         directorRun.rows.find((candidate) => candidate.ref === row.ref)
           ?.orchestratorAttempts ?? 0;
@@ -20423,10 +20910,15 @@ export default function workflowExtension(
           }. Nothing was dispatched.`,
         };
       }
+      const dispatchAttemptId = `${row.ref}-orchestrator-${preAttempts + 1}`;
       const begun = beginOrchestrator(
         directorRun as DirectorRun,
         row.ref,
-        prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId },
+        {
+          ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+          runId: run.runId,
+          attemptId: dispatchAttemptId,
+        },
         { maxOrchestratorAttempts: cfg.maxOrchestratorAttempts },
       );
       if (!begun.ok) {
@@ -20452,6 +20944,9 @@ export default function workflowExtension(
         parentSessionId: rootSessionId,
         rootId: storeRootId,
         ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        runId: run.runId,
+        rowRef: row.ref,
+        attemptId: dispatchAttemptId,
         sessionId: prepared.sessionId,
         sessionManager: prepared.sessionManager,
         milestoneRef: row.ref,
@@ -20485,8 +20980,8 @@ export default function workflowExtension(
         },
       });
       directorChild.begin("orchestrator", row.ref, {
-        attemptId: `${row.ref}-orchestrator-${preAttempts + 1}`,
-        turnToken: `${row.ref}-orchestrator-${preAttempts + 1}.1`,
+        attemptId: dispatchAttemptId,
+        turnToken: `${dispatchAttemptId}.1`,
       });
       directorChild.markStarted();
       const admitted = launchDirectorChildTurn({
@@ -20497,6 +20992,14 @@ export default function workflowExtension(
       if (!admitted.ok) {
         prepared.release("failed");
         directorChild.markFailed(admitted.text);
+        if (directorRun) {
+          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "orchestrator",
+          });
+        }
+        persistState();
+        updateStatusIfBound();
         return admitted;
       }
       return { ok: true, text: admitted.text };
@@ -20534,13 +21037,13 @@ export default function workflowExtension(
         };
       }
       if (
-        report.milestoneRef !== undefined &&
+        report.milestoneRef === undefined ||
         report.milestoneRef !== row.ref
       ) {
         return {
           ok: false,
           code: "not_ready",
-          text: `The recorded settlement belongs to milestone ${report.milestoneRef}, not ${row.ref}.`,
+          text: `The recorded settlement does not name milestone ${row.ref}; nothing was accepted.`,
         };
       }
       if (!reportRowsAllAccepted(report)) {
@@ -20550,87 +21053,81 @@ export default function workflowExtension(
           text: "The nested run is not fully accepted: a disposed/open row cannot settle this milestone as complete. Review it, retry, or close the milestone undone.",
         };
       }
-      const ownerCtx = lastDirectorToolCtx ?? currentSessionCtx;
-      const candidatePolicy = (() => {
-        const cwd = ownerCtx?.cwd ?? process.cwd();
-        const repoRoot = detectRepoRoot(cwd) ?? cwd;
-        const folderConfig = readFolderPolicyConfig(repoRoot, getAgentDir(), {
-          trusted: ownerCtx?.isProjectTrusted?.() === true,
-        }).config;
+      // The receipt must belong to the exact live attempt/turn. A retained
+      // report from an earlier attempt never authorizes acceptance.
+      if (
+        report.attemptId === undefined ||
+        report.attemptId !== row.currentAttemptId ||
+        report.turnToken === undefined ||
+        report.turnToken !== row.currentTurnToken
+      ) {
         return {
-          protectedReason: (entry: string) => {
-            const absolute = path.isAbsolute(entry)
-              ? entry
-              : path.join(repoRoot, entry);
-            const hit = matchSensitivePath(absolute, folderConfig, repoRoot);
-            return hit.sensitive ? (hit.pattern ?? "sensitive path") : undefined;
-          },
-          excludedReason: (entry: string) => {
-            const absolute = path.isAbsolute(entry)
-              ? entry
-              : path.join(repoRoot, entry);
-            const evaluation = evaluateFolderTargets(
-              [{ path: absolute, kind: "file" as const }],
-              {
-                config: folderConfig,
-                grants: [],
-                cwd: repoRoot,
-                action: "commit",
-              },
-            );
-            return evaluation.excluded[0]?.pattern;
-          },
+          ok: false,
+          code: "not_ready",
+          text: `The recorded settlement is not bound to the current attempt/turn for milestone ${row.ref}; nothing was accepted. Re-read director_status.`,
         };
-      })();
-      // One reconciled candidate per repository/baseline, validated before the
-      // first write. Applying the requests one by one against the same
-      // baseline could never commit: the first write moves HEAD.
-      const applied = await applyDirectorCommitBatch(
-        report.commitRequests ?? [],
-        (args, cwd) => piExecGit(args, cwd),
-        Date.now,
-        candidatePolicy,
-      );
-      const outcomes = applied.map((entry) => entry.outcome);
-      const committed = outcomes.filter(
-        (outcome) => outcome.state === "committed",
-      ).length;
-      const uncommitted = outcomes.filter(
-        (outcome) => outcome.state === "uncommitted",
-      ).length;
-      const skipped = outcomes.filter(
-        (outcome) => outcome.state === "skipped",
-      ).length;
-      const firstReason = outcomes.find((outcome) => outcome.reason)?.reason;
+      }
+      const liveChildKey =
+        directorChildNodeId ??
+        (directorChildSession as { sessionId?: string } | undefined)?.sessionId;
+      if (liveChildKey !== undefined && report.childKey !== liveChildKey) {
+        return {
+          ok: false,
+          code: "not_ready",
+          text: `The recorded settlement belongs to child ${report.childKey}, not the bound child ${liveChildKey}; nothing was accepted.`,
+        };
+      }
+      // The deferred Git bridge is intentionally inert: acceptance records
+      // verified completion and never stages or commits. A legacy payload is
+      // ignored and surfaced as a bounded typed note, never silently dropped.
+      const ignoredRequests = report.commitRequests?.length ?? 0;
+      const ignoredNote =
+        ignoredRequests === 0
+          ? undefined
+          : `director_commit_requests_ignored: ${ignoredRequests}`;
       const next = closeDirectorMilestone(run, row.ref, {
         status: "accepted",
         report,
-        ...(input.notes === undefined ? {} : { notes: input.notes }),
-        ...(outcomes.length === 0
+        ...((input.notes === undefined && ignoredNote === undefined)
+          ? {}
+          : {
+              notes: [input.notes, ignoredNote]
+                .filter((value): value is string => Boolean(value))
+                .join(" · ")
+                .slice(0, 2_000),
+            }),
+        ...(ignoredRequests === 0
           ? {}
           : {
               commitOutcome: {
-                state:
-                  committed > 0
-                    ? ("committed" as const)
-                    : uncommitted > 0
-                      ? ("uncommitted" as const)
-                      : ("skipped" as const),
-                ...(firstReason === undefined ? {} : { reason: firstReason }),
+                state: "skipped" as const,
+                reason: "director_commit_requests_ignored",
                 at: Date.now(),
               },
             }),
       });
       directorRun = next;
+      directorContinuation?.cancel();
+      directorContinuation = undefined;
+      consumeDirectorDecision();
       directorChildSession?.dispose();
       directorChildSession = undefined;
       directorChild = undefined;
       releaseDirectorChildNode("accepted");
+      syncDirectorTodos();
       persistState();
       updateStatusIfBound();
+      const advanced = firstUnresolvedRow(next);
+      if (advanced !== undefined) {
+        wakeDirectorWithDecision(
+          advanced.ref,
+          `Milestone ${row.ref} was accepted. Call director_dispatch for milestone ${advanced.ref}.`,
+          "director_dispatch",
+        );
+      }
       return {
         ok: true,
-        text: `Milestone ${row.ref} accepted: ${committed} committed, ${uncommitted} uncommitted, ${skipped} skipped.${next.phase === "complete" ? " The run is complete." : ""}`,
+        text: `Milestone ${row.ref} accepted.${ignoredNote === undefined ? "" : ` ${ignoredNote}.`}${next.phase === "complete" ? " The run is complete." : advanced ? ` Next milestone: ${advanced.ref}. Call director_dispatch.` : ""}`,
       };
     },
     retry: async (input) => {
@@ -20645,43 +21142,41 @@ export default function workflowExtension(
           text: "This incomplete run already used its one retry. Start a new Director run, or accept the remaining work.",
         };
       }
-      const retryTarget =
-        currentMilestone(run) ??
-        run.rows.find(
-          (candidate) =>
-            candidate.status !== "accepted" && candidate.status !== "skipped",
-        );
+      const retryTarget = firstUnresolvedRow(run);
+      if (!retryTarget) {
+        return {
+          ok: false,
+          code: "state",
+          text: "No open milestone can be retried.",
+        };
+      }
+      // Decide the transition BEFORE disposing anything: a refused retry must
+      // leave the live child and its record untouched.
+      const keepPlan =
+        (retryTarget.status === "orchestrator" ||
+          retryTarget.status === "approved" ||
+          retryTarget.status === "plan_ready") &&
+        typeof retryTarget.planPath === "string" &&
+        typeof retryTarget.planHash === "string" &&
+        (retryTarget.reviewVerdict === "approved" ||
+          retryTarget.reviewVerdict === "off");
+      const retried = retryDirectorRow(run, retryTarget.ref, {
+        role: keepPlan ? "orchestrator" : "planner",
+        preservePlan: keepPlan,
+      });
+      if (!retried.ok) {
+        return { ok: false, code: "state", text: retried.reason };
+      }
       directorChild?.dispose();
       directorChildSession?.dispose();
       directorChildSession = undefined;
       directorChild = undefined;
+      directorContinuation?.cancel();
+      directorContinuation = undefined;
       releaseDirectorChildNode("failed");
-      if (retryTarget) {
-        // A failed/interrupted Orchestrator keeps the reviewed plan when its
-        // verdict still authorizes execution; otherwise the Planner restarts.
-        const keepPlan =
-          (retryTarget.status === "orchestrator" ||
-            retryTarget.status === "approved") &&
-          typeof retryTarget.planPath === "string" &&
-          typeof retryTarget.planHash === "string" &&
-          (retryTarget.reviewVerdict === "approved" ||
-            retryTarget.reviewVerdict === "off");
-        const retried = retryDirectorRow(run, retryTarget.ref, {
-          role: keepPlan ? "orchestrator" : "planner",
-          preservePlan: keepPlan,
-        });
-        if (!retried.ok) {
-          return { ok: false, code: "state", text: retried.reason };
-        }
-        directorRun = retried.value;
-      } else {
-        const transition = directorCommandTransition(run, "retry");
-        if (!transition.ok) {
-          return { ok: false, code: "state", text: transition.reason };
-        }
-        directorRun = transition.value;
-      }
+      directorRun = retried.value;
       if (run.phase === "incomplete") directorIncompleteRetryUsed = true;
+      syncDirectorTodos();
       if (input.instructions !== undefined && directorRun.currentRef) {
         const ref = directorRun.currentRef;
         directorRun = {
@@ -20700,15 +21195,14 @@ export default function workflowExtension(
       updateStatusIfBound();
       return {
         ok: true,
-        text: `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to pending; phase running.`,
+        text: keepPlan
+          ? `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to approved with its reviewed plan; call director_approve to start the Orchestrator.`
+          : `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to pending; phase running. Call director_dispatch.`,
       };
     },
     skip: async (input) => {
       const run = directorRun;
-      const row = run?.rows.find(
-        (candidate) =>
-          candidate.status !== "accepted" && candidate.status !== "skipped",
-      );
+      const row = run ? firstUnresolvedRow(run) : undefined;
       if (!run || !row) {
         return {
           ok: false,
@@ -20720,12 +21214,16 @@ export default function workflowExtension(
       directorChildSession?.dispose();
       directorChildSession = undefined;
       directorChild = undefined;
+      directorContinuation?.cancel();
+      directorContinuation = undefined;
       releaseDirectorChildNode("cancelled");
       const next = closeDirectorMilestone(run, row.ref, {
         status: "skipped",
         notes: input.reason,
       });
       directorRun = next;
+      consumeDirectorDecision();
+      syncDirectorTodos();
       persistState();
       updateStatusIfBound();
       return {
@@ -20749,6 +21247,8 @@ export default function workflowExtension(
       }
       directorRun = transition.value;
       directorIntent = false;
+      consumeDirectorDecision();
+      syncDirectorTodos();
       persistState();
       updateStatusIfBound();
       const interrupted = directorRun.rows.filter(
@@ -21131,6 +21631,7 @@ export default function workflowExtension(
         ).toString(36)}`;
         let record;
         try {
+          const turnBinding = directorTurnBindingFrom(ctx.sessionManager);
           record = buildWorkflowQuestion({
             id: questionId,
             rootSessionId: sessionLineage.rootSessionId,
@@ -21140,6 +21641,12 @@ export default function workflowExtension(
               : { milestoneRef: sessionLineage.milestoneRef }),
             questions: rawQuestions,
             createdAt: Date.now(),
+            ...(turnBinding.attemptId === undefined
+              ? {}
+              : { attemptId: turnBinding.attemptId }),
+            ...(turnBinding.turnToken === undefined
+              ? {}
+              : { turnToken: turnBinding.turnToken }),
           });
         } catch (error) {
           return {
@@ -22743,6 +23250,18 @@ export default function workflowExtension(
       /* best effort */
     }
     orchestratorContinuity = undefined;
+    try {
+      directorContinuity?.cancel();
+    } catch {
+      /* best effort */
+    }
+    directorContinuity = undefined;
+    try {
+      directorContinuation?.cancel();
+    } catch {
+      /* best effort */
+    }
+    directorContinuation = undefined;
     // The session is going away: queued transitions must observe a stale
     // lifetime and stop before persisting/publishing with this context.
     modeSessionGeneration += 1;
@@ -25254,6 +25773,7 @@ export default function workflowExtension(
         : allAccepted ? ("run_end" as const) : ("failed" as const);
     let report;
     try {
+      const turnBinding = directorTurnBindingFrom(manager);
       report = buildWorkflowReport({
         id: `run-${run.runId}-${Date.now().toString(36)}`,
         rootSessionId: sessionLineage.rootSessionId,
@@ -25278,6 +25798,15 @@ export default function workflowExtension(
         })),
         ...(commitRequests.length === 0 ? {} : { commitRequests }),
         createdAt: Date.now(),
+        ...(turnBinding.attemptId === undefined
+          ? {}
+          : { attemptId: turnBinding.attemptId }),
+        ...(turnBinding.turnToken === undefined
+          ? {}
+          : { turnToken: turnBinding.turnToken }),
+        ...(turnBinding.revision === undefined
+          ? {}
+          : { revision: turnBinding.revision }),
       });
     } catch {
       return;
@@ -25917,6 +26446,9 @@ export default function workflowExtension(
       const fingerprint = continuityFingerprint();
       if (fingerprint === undefined) orchestratorContinuity?.cancel();
       else orchestratorContinuity?.observeProgress(fingerprint);
+      const directorFingerprint = directorContinuityFingerprint();
+      if (directorFingerprint === undefined) directorContinuity?.cancel();
+      else directorContinuity?.observeProgress(directorFingerprint);
     } catch {
       /* continuity is best-effort */
     }

@@ -38,6 +38,8 @@ export interface GitPreflightInput {
   head: string | undefined;
   /** Why HEAD could not be read, when a read failed for another reason. */
   headError?: string;
+  /** Why the index could not be read; a failed probe is never a clean index. */
+  indexError?: string;
   /** Paths currently staged in the index. */
   stagedPaths?: readonly string[];
   /** Unmerged index entries (`git ls-files -u`). */
@@ -91,6 +93,13 @@ export function evaluateGitPreflight(
       ok: false,
       code: "head_unreadable",
       reason: "HEAD did not resolve to a commit object",
+    };
+  }
+  if (input.indexError) {
+    return {
+      ok: false,
+      code: "unmerged_index",
+      reason: `the Git index could not be read: ${input.indexError}`,
     };
   }
   const unmerged = input.unmergedPaths ?? [];

@@ -25,6 +25,9 @@ function fakeChild(script: {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
+      appendTurnBinding() {
+        return true;
+      },
       prompt(text: string) {
         prompted.push(text);
         if (script.reject) return Promise.reject(new Error(script.reject));
@@ -129,6 +132,17 @@ test("the Director adapter records admission before the prompt", () => {
       turnToken: "a6.1",
       warm: false,
     },
+    binding: {
+      version: 1,
+      rootSessionId: "root",
+      childKey: "child-1",
+      role: "planner",
+      milestoneRef: "1",
+      attemptId: "a6",
+      turnToken: "a6.1",
+      revision: 0,
+      at: Date.now(),
+    },
     timeoutMs: 5_000,
     runtime: {
       onAdmitted: () => {
@@ -156,6 +170,17 @@ test("the Director adapter refuses without recording an admission", () => {
       attemptId: "",
       turnToken: "",
       warm: false,
+    },
+    binding: {
+      version: 1,
+      rootSessionId: "root",
+      childKey: "child-1",
+      role: "planner",
+      milestoneRef: "1",
+      attemptId: "",
+      turnToken: "",
+      revision: 0,
+      at: Date.now(),
     },
     timeoutMs: 5_000,
     runtime: {

@@ -109,8 +109,12 @@ export function createOrchestratorContinuity(
   const arm = (): void => {
     if (!pending) return;
     cancelTimer();
-    pending.timer = schedule(() => {
-      if (!pending || pending.timer === undefined) return;
+    // The callback must own the CURRENT timer: a scheduler whose cancelled
+    // timer still fires (a fake clock, a race, or a host rearm) must never
+    // deliver a superseded decision.
+    let owner: ContinuityTimer | undefined;
+    owner = schedule(() => {
+      if (!pending || owner === undefined || pending.timer !== owner) return;
       pending.timer = undefined;
       // A stale decision is never re-sent. A busy parent is not a lost wake:
       // re-arm for the same decision without consuming a delivery attempt, so
@@ -130,6 +134,7 @@ export function createOrchestratorContinuity(
       options.send(pending.nudge);
       arm();
     }, delayMs);
+    pending.timer = owner;
   };
 
   return {

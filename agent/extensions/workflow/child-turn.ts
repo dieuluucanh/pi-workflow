@@ -47,6 +47,8 @@ export interface ChildTurnHandleSource {
   subscribe?: (listener: (event: unknown) => void) => () => void;
   prompt(text: string): Promise<void>;
   abort(): Promise<void>;
+  /** Host-only: append the admitted turn binding before the prompt. */
+  appendTurnBinding?(binding: unknown): boolean;
 }
 
 export interface StartChildTurnInput {

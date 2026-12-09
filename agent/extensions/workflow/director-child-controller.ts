@@ -81,6 +81,10 @@ export interface DirectorRootRef {
   parentSessionId: string;
   rootId?: string;
   nodeId?: string;
+  /** Durable Director identity, when the caller knows it at creation. */
+  runId?: string;
+  rowRef?: string;
+  attemptId?: string;
 }
 
 export type DirectorDispatchResult =
@@ -128,6 +132,9 @@ export function plannerLineageFor(
     parentSessionId: input.parentSessionId,
     ...(input.rootId === undefined ? {} : { rootId: input.rootId }),
     ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+    ...(input.runId === undefined ? {} : { runId: input.runId }),
+    ...(input.rowRef === undefined ? {} : { rowRef: input.rowRef }),
+    ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
     milestoneRef: input.milestoneRef,
     ...(input.planPathHint === undefined ? {} : { planPath: input.planPathHint }),
     createdAt: Date.now(),
@@ -256,6 +263,9 @@ export function orchestratorLineageFor(
     parentSessionId: input.parentSessionId,
     ...(input.rootId === undefined ? {} : { rootId: input.rootId }),
     ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+    ...(input.runId === undefined ? {} : { runId: input.runId }),
+    ...(input.rowRef === undefined ? {} : { rowRef: input.rowRef }),
+    ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
     milestoneRef: input.milestoneRef,
     planPath: input.planPath,
     planHash: input.planHash,
@@ -551,7 +561,15 @@ export function createDirectorChildController(
       if (state.phase !== "paused") {
         return refuse(`the child is ${state.phase}, not paused`);
       }
-      return accept({ ...state, phase: "running", startedAt: now() });
+      // A resumed turn is a NEW turn: mint a fresh token so a report written
+      // before the pause can never settle it as the current turn.
+      const turnToken = nextTurnToken(state.attemptId, state.turnToken);
+      return accept({
+        ...state,
+        phase: "running",
+        turnToken,
+        startedAt: now(),
+      });
     },
 
     markQuestion(questionId) {

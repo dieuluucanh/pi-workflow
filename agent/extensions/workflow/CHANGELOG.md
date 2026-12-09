@@ -1,3 +1,42 @@
+## Unreleased — Director loop stabilization (2026-12-09)
+
+- **Fix (critical):** a real Planner `plan_ready` report was classified from a
+  missing attempt/turn binding as v1 history, so a reviewed and approved plan
+  failed the milestone with a misleading "version-1 record" message. The parent
+  now writes a versioned `workflow-director-turn-binding` custom entry through
+  the live child handle BEFORE every prompt (cold and warm turns); the Planner
+  question/plan and Orchestrator `run_end` producers resolve the newest binding
+  from their own branch. A v2 record without a binding is its own `unbound`
+  classification, and an incompatible child is refused before any prompt
+  without spending an attempt.
+- **Fix:** warm turns are atomic. `director_answer`/`director_feedback` consume
+  the PREVIOUS turn token, feedback invalidates the old plan authority before
+  the round, and resume mints a fresh turn token. The per-milestone question cap
+  is enforced on warm questions too.
+- **Fix:** the Director Orchestrator is admitted as a retained print-mode child
+  from its host-written lineage; the nested run keeps a bounded observation
+  across its own Build turns (`waitingFor` + `attempts[].outcome: "waiting"`)
+  and settles exactly once from the terminal `run_end`.
+- **Fix:** transitions target the first unresolved milestone in approved order,
+  retry clears stale report/cursor/token/wait fields and preserves attempt
+  history, a closed row clears `currentRef`, reload interrupts only live turns
+  (accepted/UNDONE dispositions survive), and refused transitions no longer
+  dispose the live child.
+- **Fix:** the approved roadmap is re-read for every dispatch/approve; a
+  milestone must quote a distinct, ordered span of the approved body. Plan paths
+  are contained to `.pi/plans/`, the reviewed body hash is checked, and the
+  milestone gate fails closed when the host exposes no approval UI.
+- **Fix:** `director_accept` consumes the exact live attempt/turn/child receipt
+  and never stages or commits. The deferred Git bridge is inactive; a legacy
+  `commitRequests` payload is ignored with a bounded
+  `director_commit_requests_ignored` note.
+- **Fix:** continuity wakes are keyed by the real session generation and the
+  run/row/attempt revision, cancel on every consumed decision and session
+  shutdown, and a superseded timer can no longer deliver a stale nudge. Start
+  and the next eligible milestone wake the parent instead of leaving it idle.
+- **UI:** status shows accepted/UNDONE counts, the next milestone, wait and
+  attempt, and the bound TODO list mirrors accepted/cancelled rows.
+
 ## Unreleased — Director child reports and the session tree (2026-12-08)
 
 - **Fix (critical):** Director children were created with an in-memory

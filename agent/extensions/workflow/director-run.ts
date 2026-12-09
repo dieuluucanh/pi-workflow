@@ -256,16 +256,23 @@ export function retryDirectorRow(
     typeof row.planPath === "string" &&
     typeof row.planHash === "string" &&
     (row.reviewVerdict === "approved" || row.reviewVerdict === "off");
-  // Clear the settled-only fields without carrying a stale question/wait into
-  // the retried attempt.
+  // Clear every settled/live-only field: a retried row must not inherit a
+  // stale report, cursor, turn token or wait from the attempt that failed.
   const rest: DirectorMilestone = { ...row };
   delete rest.endedAt;
   delete rest.openQuestion;
   delete rest.waitingFor;
+  delete rest.lastReport;
+  delete rest.commitOutcome;
+  delete rest.currentAttemptId;
+  delete rest.currentTurnToken;
+  delete rest.consumedTurnToken;
+  delete rest.settlementCursor;
+  delete rest.orchestratorRunId;
   return {
     ok: true,
     value: {
-      ...update(run, ref, (current) => ({
+      ...update(run, ref, () => ({
         ...rest,
         status: canPreserve ? "approved" : "pending",
         ...(canPreserve
@@ -296,6 +303,24 @@ export function nextMilestone(
   run: DirectorRun,
 ): DirectorMilestone | undefined {
   return run.rows.find((row) => row.status === "pending");
+}
+
+/**
+ * The first milestone that is not closed, in approved roadmap order. Every
+ * picker uses THIS, so a later row can never be advanced past an earlier one
+ * and a closed disposition is never revisited.
+ */
+export function firstUnresolvedRow(
+  run: DirectorRun,
+): DirectorMilestone | undefined {
+  return run.rows.find(
+    (row) => row.status !== "accepted" && row.status !== "skipped",
+  );
+}
+
+/** True for a row whose status means a live child turn owns it. */
+export function isLiveTurnStatus(status: DirectorMilestoneStatus): boolean {
+  return status === "planner" || status === "orchestrator";
 }
 
 export function beginPlanner(
@@ -444,6 +469,42 @@ export function approveMilestone(
       status: "approved",
     })),
   };
+}
+
+/**
+ * Release a provisional attempt that never prompted (a typed admission
+ * refusal). The reservation is rolled back so a refused admission does not
+ * spend the row's attempt budget; attempt history keeps every ADMITTED turn.
+ */
+export function releaseProvisionalAttempt(
+  run: DirectorRun,
+  ref: string,
+  input: { attemptId: string; role: "planner" | "orchestrator" },
+): DirectorRun {
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  if (!row) return run;
+  if (row.currentAttemptId !== input.attemptId) return run;
+  return update(run, ref, (current) => {
+    const attempts = current.attempts.filter(
+      (attempt) => attempt.attemptId !== input.attemptId,
+    );
+    return {
+      ...current,
+      status: input.role === "orchestrator" ? "approved" : "pending",
+      attempts,
+      plannerAttempts:
+        input.role === "planner"
+          ? Math.max(0, current.plannerAttempts - 1)
+          : current.plannerAttempts,
+      orchestratorAttempts:
+        input.role === "orchestrator"
+          ? Math.max(0, current.orchestratorAttempts - 1)
+          : current.orchestratorAttempts,
+      currentAttemptId: undefined,
+      currentTurnToken: undefined,
+      waitingFor: undefined,
+    };
+  });
 }
 
 export function beginOrchestrator(
@@ -602,17 +663,24 @@ export function failMilestone(
 }
 
 export function interruptRun(run: DirectorRun): DirectorRun {
-  const current =
-    currentMilestone(run) ??
-    run.rows.find((row) => !terminal(row.status) && row.status !== "interrupted");
-  return {
-    ...(current
-      ? update(run, current.ref, (row) => ({
+  // Only a live child turn is interrupted. A closed disposition keeps its
+  // record and a plan_ready/approved/pending row stays executable; the old
+  // single-row version could rewrite an ACCEPTED milestone on reload.
+  const rows = run.rows.map((row) =>
+    isLiveTurnStatus(row.status)
+      ? {
           ...row,
-          status: "interrupted",
+          status: "interrupted" as const,
           endedAt: Date.now(),
-        }))
-      : run),
+          openQuestion: undefined,
+          waitingFor: undefined,
+        }
+      : row,
+  );
+  return {
+    ...run,
+    rows,
+    currentRef: undefined,
     phase: "interrupted",
     updatedAt: Date.now(),
   };
@@ -633,8 +701,9 @@ export function closeDirectorMilestone(
   const at = input.now ?? Date.now();
   const rows = run.rows.map((row) => {
     if (row.ref !== ref) return row;
-    const { openQuestion: _open, ...rest } = row;
+    const { openQuestion: _open, waitingFor: _waiting, ...rest } = row;
     void _open;
+    void _waiting;
     return {
       ...rest,
       status: input.status,
@@ -652,6 +721,9 @@ export function closeDirectorMilestone(
   return {
     ...run,
     rows,
+    // The closed row is never the current target again; the next picker takes
+    // the first unresolved row in approved order.
+    currentRef: undefined,
     phase: settled ? "complete" : "running",
     updatedAt: at,
   };
@@ -666,11 +738,7 @@ export function directorCommandTransition(
   now = Date.now(),
 ): DirectorRunValidation<DirectorRun> {
   if (verb === "skip") {
-    const target =
-      currentMilestone(run) ??
-      run.rows.find(
-        (row) => row.status !== "accepted" && row.status !== "skipped",
-      );
+    const target = firstUnresolvedRow(run);
     if (!target) return { ok: false, reason: "no open milestone to skip" };
     return {
       ok: true,
@@ -702,17 +770,29 @@ export function directorCommandTransition(
   if (run.phase === "complete") {
     return { ok: false, reason: "the run is complete" };
   }
-  const target =
-    currentMilestone(run) ??
-    run.rows.find(
-      (row) => row.status !== "accepted" && row.status !== "skipped",
-    );
+  const target = firstUnresolvedRow(run);
   if (!target) return { ok: false, reason: "no open milestone" };
   const rows = run.rows.map((row) => {
     if (row.ref !== target.ref) return row;
-    const { endedAt: _ended, openQuestion: _open, ...rest } = row;
+    const {
+      endedAt: _ended,
+      openQuestion: _open,
+      waitingFor: _waiting,
+      lastReport: _report,
+      currentAttemptId: _attempt,
+      currentTurnToken: _turn,
+      consumedTurnToken: _consumed,
+      settlementCursor: _cursor,
+      ...rest
+    } = row;
     void _ended;
     void _open;
+    void _waiting;
+    void _report;
+    void _attempt;
+    void _turn;
+    void _consumed;
+    void _cursor;
     return { ...rest, status: "pending" as const };
   });
   return {
@@ -797,6 +877,11 @@ function restoreRow(
     const closed =
       status === "accepted" || status === "skipped" || status === "failed";
     open = closed ? status : "interrupted";
+  } else if (isLiveTurnStatus(status)) {
+    // A v2 row whose live turn cannot survive the restore is interrupted, never
+    // left as a ghost the dispatcher skips. Plan-ready/approved rows keep their
+    // executable state and closed dispositions are untouched.
+    open = "interrupted";
   }
   // Restore the outcome fields the first codec dropped, with the SAME
   // validators the writers use. v1 never replays them as authority.

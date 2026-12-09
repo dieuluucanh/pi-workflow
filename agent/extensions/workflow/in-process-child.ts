@@ -20,6 +20,10 @@ import { randomUUID } from "node:crypto";
 import type { ProviderSeedResult } from "./review-providers.ts";
 import { seedChildRuntimeProviders } from "./review-providers.ts";
 import {
+  WORKFLOW_TURN_BINDING_ENTRY,
+  type DirectorTurnBinding,
+} from "./session-lineage.ts";
+import {
   childModelLabel,
   type ChildContextUsage,
   type ChildModelRef,
@@ -81,6 +85,14 @@ export interface InProcessChildSession {
   readonly sessionFile?: string;
   /** The model this session is actually running (launch label as fallback). */
   readonly modelLabel: string;
+  /**
+   * Append one host-owned turn binding to this child's own branch. The parent
+   * calls this BEFORE prompting, so a warm turn carries the attempt/turn the
+   * parent actually admitted. Returns false when the host exposes no writable
+   * session manager (a pre-change child), which the caller treats as a typed
+   * admission refusal. Never throws.
+   */
+  appendTurnBinding?(binding: DirectorTurnBinding): boolean;
   /** Subscribe to the session's event stream. Returns an unsubscribe function. */
   subscribe(listener: (event: unknown) => void): () => void;
   /**
@@ -816,6 +828,21 @@ export function wrapAgentSession(
         await s.abort();
       } catch {
         /* aborted sessions can throw; cancellation is best-effort */
+      }
+    },
+    appendTurnBinding(binding: DirectorTurnBinding) {
+      if (disposed) return false;
+      const manager = sessionManager as
+        | { appendCustomEntry?: (customType: string, data?: unknown) => unknown }
+        | undefined;
+      if (!manager || typeof manager.appendCustomEntry !== "function") {
+        return false;
+      }
+      try {
+        manager.appendCustomEntry(WORKFLOW_TURN_BINDING_ENTRY, binding);
+        return true;
+      } catch {
+        return false;
       }
     },
     isStreaming() {

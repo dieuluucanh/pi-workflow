@@ -121,7 +121,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_accept",
     description:
-      "Close the current milestone after the recorded run_end settlement where every nested row is accepted. Applies the child's bounded commit requests through the root Git policy, then advances. A disposed/open row is refused.",
+      "Close the current milestone after the recorded run_end settlement where every nested row is accepted. Records verified completion and advances the loop; it does NOT stage or commit (the root keeps its own /commit). A stale, disposed or open row is refused, and any legacy commit-request payload is ignored with a typed note.",
     parameters: {
       type: "object",
       properties: {

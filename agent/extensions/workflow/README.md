@@ -161,9 +161,10 @@ a child owns custody. `/role` and `/profile` show Director before Planner. The
 Director is not a child session: the human's session is the root, and worktree
 depth is capped at 2. It keeps the full Build-equivalent surface and
 `/commit`, plus eleven `director_*` tools; accepted-row auto-commit stays
-Orchestrator-only. A nested Orchestrator records bounded
-`DirectorCommitRequest`s instead of touching Git, and `director_accept` applies
-them through the shared `row-commit.ts` helper.
+Orchestrator-only. A nested Orchestrator never touches Git. The deferred
+`DirectorCommitRequest` bridge is **inactive**: `director_accept` records
+verified completion and does not stage or commit, and a legacy request payload
+is ignored with a bounded typed note.
 
 **Short admission.** `director_dispatch`, `director_approve`, `director_answer`
 and `director_feedback` return after the turn is ADMITTED, not after the child

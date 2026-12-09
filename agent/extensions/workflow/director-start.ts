@@ -6,7 +6,7 @@
  * execution prompt is prose the mode adds; the tools remain the only actions.
  */
 
-import { planHash } from "./utils.ts";
+import { planHash, stripReviewAppendix } from "./utils.ts";
 import {
   bindMilestones,
   type DirectorRun,
@@ -22,6 +22,81 @@ export interface DirectorStartInput {
   caps: Pick<DirectorRunCaps, "maxMilestones">;
 }
 
+/** Whitespace/line-ending normalization only: words and punctuation survive. */
+function normalizeMilestoneText(value: string): string {
+  return stripReviewAppendix(String(value ?? ""))
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Bind the model's milestone proposals to the human-approved roadmap body.
+ *
+ * This is deliberately NOT a plan engine: no headings are parsed, no schema is
+ * introduced and no new section rule exists. Each proposal must quote the
+ * approved body; the first eligible occurrence at or after the previous one is
+ * its canonical position. Repeated copies of the same text (summary, detail,
+ * acceptance) are the same milestone, not a second row.
+ */
+export function bindRoadmapMilestones(
+  run: DirectorRun,
+  roadmapText: string,
+  milestones: readonly { text: string; notes?: string }[],
+): DirectorRunValidation<DirectorRun> {
+  const body = normalizeMilestoneText(roadmapText);
+  if (!body) return { ok: false, reason: "the approved roadmap body is empty" };
+  if (milestones.length === 0) {
+    return { ok: false, reason: "at least one milestone is required" };
+  }
+  const seen = new Set<string>();
+  const spans: Array<{ text: string; notes?: string; start: number; end: number }> = [];
+  let searchFrom = 0;
+  for (const [index, milestone] of milestones.entries()) {
+    const excerpt = normalizeMilestoneText(milestone.text);
+    if (!excerpt) {
+      return { ok: false, reason: `milestone ${index + 1} has no valid text` };
+    }
+    if (seen.has(excerpt)) {
+      return {
+        ok: false,
+        reason: `milestone ${index + 1} repeats an earlier milestone identity; quote a distinct, longer span of the approved roadmap`,
+      };
+    }
+    const start = body.indexOf(excerpt, searchFrom);
+    if (start < 0) {
+      const anywhere = body.indexOf(excerpt);
+      return {
+        ok: false,
+        reason:
+          anywhere < 0
+            ? `milestone ${index + 1} is not quoted from the approved roadmap body`
+            : `milestone ${index + 1} reverses the roadmap order; quote it in the approved order`,
+      };
+    }
+    const end = start + excerpt.length;
+    seen.add(excerpt);
+    spans.push({
+      text: milestone.text.trim(),
+      ...(milestone.notes === undefined ? {} : { notes: milestone.notes }),
+      start,
+      end,
+    });
+    searchFrom = end;
+  }
+  // Refs come from canonical source positions, never the model's array order.
+  const ordered = [...spans].sort((a, b) => a.start - b.start);
+  return bindMilestones(
+    run,
+    ordered.map((span) => ({
+      text: span.text,
+      ...(span.notes === undefined ? {} : { notes: span.notes }),
+    })),
+    { maxMilestones: run.rows.length === 0 ? 50 : 50 },
+  );
+}
+
 export function startDirectorRun(
   input: DirectorStartInput,
 ): DirectorRunValidation<DirectorRun> {
@@ -35,7 +110,19 @@ export function startDirectorRun(
         "the roadmap changed after the human approved it; present the handoff again before binding milestones",
     };
   }
-  return bindMilestones(input.run, input.milestones, input.caps);
+  const bound = bindRoadmapMilestones(
+    input.run,
+    input.roadmapText,
+    input.milestones,
+  );
+  if (!bound.ok) return bound;
+  if (bound.value.rows.length > input.caps.maxMilestones) {
+    return {
+      ok: false,
+      reason: `at most ${input.caps.maxMilestones} milestones are allowed`,
+    };
+  }
+  return bound;
 }
 
 /** The `before_agent_start` Director mission. Bounded, prose-only. */
@@ -46,13 +133,13 @@ export const DIRECTOR_EXECUTION_PROMPT = [
   "1. director_dispatch admits the Planner for the current milestone, then END YOUR TURN.",
   "2. A recorded decision wakes you: a Planner question → director_answer (same pattern: admit, end turn, await the next wake); a ready plan → director_approve.",
   "3. director_approve admits the Orchestrator, then ends your turn. With gate=milestone it first renders the human approve/deny sheet.",
-  "4. A run_end wake → director_accept. It consumes the recorded, validated settlement and applies the milestone's bounded commit requests through the root policy.",
+  "4. A run_end wake → director_accept. It records verified milestone completion; it does not stage or commit (the root keeps its own /commit).",
   "",
   "Rules:",
   "- Do NOT poll director_status after an admission. Wait for the decision wake; polling burns turns and cannot make the child finish.",
   "- A wake names the exact next action. If a wake says the child is waiting on its own Build work, do not treat that as a failure and do not re-dispatch.",
   "- Answer from the roadmap and record the assumption in the milestone notes; do not relay routine implementation questions to the human.",
-  "- Delegate implementation by default. You keep the full Build-equivalent capability to inspect, verify, unblock and commit; while a child is live the custody gate blocks mutations.",
+  "- Delegate implementation by default. You keep the full Build-equivalent capability to inspect, verify and unblock, plus the root's own commit path; while a child is live the custody gate blocks mutations.",
   "- Accept only from the recorded run_end evidence where every nested row is accepted. A disposed or open row is not completion; review, retry, or close the milestone UNDONE with director_skip.",
   "- A forbidden command, a shell quarantine, a role restriction and a provider billing error are NOT runtime bugs: fix the command/policy/account, do not retry the same call.",
   "- One child at a time. A reload interrupts the run; /director retry starts a fresh child (or retries the Orchestrator on the same approved plan).",

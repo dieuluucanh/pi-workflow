@@ -501,7 +501,8 @@ async function approveRoadmap(
   );
 }
 
-const ROADMAP_TEXT = "# Roadmap: one milestone\n\n## Steps\n\n1. Do the thing.\n";
+const ROADMAP_TEXT =
+  "# Roadmap: one milestone\n\n## Steps\n\n1. milestone one\n";
 
 test("handoff: approving a roadmap starts Director with ZERO execution chooser", async () => {
   const b = await boot({ hasUI: true, customAnswer: approveAnswer() });
