@@ -67,7 +67,8 @@ const fail = (code: string, message: string): VisionBrokerResult => Object.freez
 const pinnedUrl = (endpoint: string): URL | undefined => {
   try {
     const url = new URL(endpoint);
-    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash && url.pathname === "/v1/chat/completions" && url.href === endpoint ? url : undefined;
+    // A provider may publish under a base path; the exact URL is still pinned.
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash && url.pathname.endsWith("/v1/chat/completions") && url.href === endpoint ? url : undefined;
   } catch { return undefined; }
 };
 
@@ -107,7 +108,7 @@ export function createVisionBroker(dependencies: VisionBrokerDependencies): { de
       const config = dependencies.config;
       if (!config) return fail("VISION_UNCONFIGURED", "no operator-configured vision broker exists; no request was attempted");
       const url = pinnedUrl(config.endpoint);
-      if (!url) return fail("VISION_ENDPOINT_INVALID", "the configured broker endpoint is not a pinned direct HTTPS /v1/chat/completions URL");
+      if (!url) return fail("VISION_ENDPOINT_INVALID", "the configured broker endpoint is not a pinned direct HTTPS Chat Completions URL ending in /v1/chat/completions");
       if (!dependencies.apiKey) return fail("VISION_CREDENTIAL_UNAVAILABLE", "the broker provider credential is unavailable");
       const question = input.question ?? "Describe this window and list actionable controls with their physical coordinates.";
       if (typeof question !== "string" || question.length > MAX_QUESTION || /[\u0000-\u001f\u007f]/u.test(question)) return fail("VISION_QUESTION_INVALID", "the broker question must be bounded text");

@@ -156,8 +156,14 @@ export function resolveAppPilotConfig(raw: unknown, options: ResolveAppPilotConf
     if (typeof record.endpoint !== "string" || typeof record.model !== "string" || typeof record.provider !== "string") return { ok: false, error: "AppPilot vision fields must be strings" };
     let url: URL | undefined;
     try { url = new URL(record.endpoint); } catch { url = undefined; }
-    if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/v1/chat/completions" || url.href !== record.endpoint) return { ok: false, error: "AppPilot vision endpoint must be a pinned direct HTTPS /v1/chat/completions URL" };
-    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(record.model) || !/^[A-Za-z0-9._-]{1,128}$/.test(record.provider)) return { ok: false, error: "AppPilot vision model/provider are out of bounds" };
+    // A provider may publish its OpenAI-compatible API under a base path
+    // (for example `https://api.commandcode.ai/provider/v1/chat/completions`).
+    // The exact URL stays pinned: HTTPS, no credentials, query or fragment, and a
+    // path that ends in the Chat Completions route.
+    if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash || !url.pathname.endsWith("/v1/chat/completions") || url.href !== record.endpoint) return { ok: false, error: "AppPilot vision endpoint must be a pinned direct HTTPS Chat Completions URL ending in /v1/chat/completions" };
+    // Model IDs commonly carry a provider prefix (`deepseek/deepseek-v4.1-flash`);
+    // keep the value bounded and control-free but do not reject `/`.
+    if (!/^[A-Za-z0-9._:/-]{1,128}$/.test(record.model) || !/^[A-Za-z0-9._-]{1,128}$/.test(record.provider)) return { ok: false, error: "AppPilot vision model/provider are out of bounds" };
     config[APP_PILOT_VISION_FIELD] = Object.freeze({ endpoint: record.endpoint, model: record.model, provider: record.provider });
     provenance[APP_PILOT_VISION_FIELD] = "settings";
   } else {

@@ -11,8 +11,8 @@ internal sealed class AuthenticatedObservationAuthorization(AuthenticatedGrantVe
                 System.Globalization.CultureInfo.InvariantCulture, out long start) || start != processStartUtcTicks) return false;
 
         // A discovery grant can enumerate and read a bounded snapshot, never capture pixels.
-        // Observed-target capture is a distinct purpose and must name the exact helper-issued frame.
-        if (grant.Purpose == "discovery") return grant.WindowHandle == "0" && grant.Operation == "observe" && (operation == "enumerate" || operation == "observe");
+        // It may carry either the legacy process-wide handle "0" or the approved exact HWND.
+        if (grant.Purpose == "discovery") return grant.Operation == "observe" && (operation == "enumerate" || operation == "observe");
         return grant.Purpose == "observed-target" && grant.Operation == "capture" && grant.FrameId.Length > 0 &&
             grant.WindowHandle != "0" && (operation == "enumerate" || operation == "capture" || operation == "observe");
     }

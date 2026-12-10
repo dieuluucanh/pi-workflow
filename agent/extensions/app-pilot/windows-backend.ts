@@ -113,6 +113,17 @@ export function resolveWindowsObservedIdentity(lookup: WindowsIdentityLookup): {
   return { identity: { kind: "packaged", canonicalId: `PACKAGE:${lookup.applicationUserModelId}`, packageFamily: lookup.packageFamily } };
 }
 
+/**
+ * The exact app string the signed native wire must carry: the same canonical id
+ * `WindowObservation.Describe` checks. Lives here so the platform-neutral runtime
+ * keeps no Windows literal; an unverifiable executable fails closed.
+ */
+export function canonicalWireApp(executable: string): { ok: true; app: string } | { ok: false; reason: string } {
+  const resolved = resolveWindowsObservedIdentity({ kind: "win32", executable });
+  if (!resolved.identity) return { ok: false, reason: resolved.blocked ?? "WIN32_EXECUTABLE_IDENTITY_UNVERIFIABLE" };
+  return { ok: true, app: resolved.identity.canonicalId };
+}
+
 /** HWND/pid/start-tick/geometry frame identity. Ticks and handles stay lossless strings upstream. */
 export function windowsFrameId(identity: WindowsProcessWindowIdentity, geometry: Rect, capturedAt: number): string {
   if (!Number.isSafeInteger(identity.pid) || identity.pid <= 0 || !Number.isFinite(identity.processStartTime) || !identity.hwnd || !Number.isFinite(capturedAt)) throw new Error("invalid frame identity");

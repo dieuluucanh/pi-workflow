@@ -1,5 +1,53 @@
 # Changelog
 
+## Target identity and window selection (2026-12-10)
+
+- Inventory is eligible-window based and lenient: visible, titled, top-level, non-minimised,
+  non-cloaked, positive bounds and a 48..960 DPI; invalid/elevated/unreadable records are skipped
+  (`boundedInventoryCandidates`, `NO_ELIGIBLE_TARGETS`) and more than 64 eligible candidates
+  truncate deterministically in probe order. The strict PID parser is unchanged.
+- Exact-HWND resolution (`windowHandle` in `resolveTargetIdentity`; `TARGET_WINDOW_HANDLE_INVALID`,
+  `TARGET_WINDOW_MISSING`, `TARGET_MULTIPLE_WINDOWS`) and native target-set parity
+  (`EnumerateProcess` eligibility, `ResolveExactProcess` handle, `EnsureTargetSet` exact handle,
+  owned/modal-only competing windows, discovery grants carry the approved handle and still cannot
+  capture pixels).
+- The signed wire `app` is the native canonical id derived from the approved executable (full path
+  uppercase, or `PACKAGE:<AUMID>`); an unverifiable identity fails closed with
+  `WIN32_EXECUTABLE_IDENTITY_UNVERIFIABLE`. `appId` stays the human-readable basename.
+- Chrome-less windows use a bounded title-strip fallback with a verbatim one-use disclosure; the
+  same gate covers `/app-pilot attach` as well as the picker. Framed windows keep one prompt.
+- `app_pilot_status` reports a real `nextAction`; `app_pilot_select_target` builds only the passive
+  runtime (no grant, no helper, no desktop access).
+- Live Notepad/VS Code matrix: **NOT RUN** (human-consented; see README). The deferred list is
+  per-window WGC capture, host-side UIA surface selection, conditional packaged identity and
+  visual/pixel-diff postconditions.
+
+## Local beta usability pass (2026-12-10)
+
+One launcher for a real terminal; no PID hunting, JSON, or test matrix.
+
+- `scripts/app-pilot-launch.mjs` loads this worktree's AppPilot in the normal Pi profile with the
+  tool surface pinned to `app_pilot_*` (no shell/file/browser/MCP fallback), a neutral cwd, a
+  verified native build ID, and one plain-language readiness error at a time.
+- `scripts/app-pilot-profile-setup.mjs` previews/applies/undoes only `workflow.appPilot`
+  (schema 4, beta, bounded session approval, optional pinned vision broker) with an exact
+  preimage manifest; it refuses project overrides and the legacy managed-child lane.
+- `app_pilot_select_target` opens a host-owned picker: the model cannot name a PID, title or
+  region. Only the verified window's content area is approved; the rest of the window and UIA
+  protected regions stay masked, and a full-window surface is refused.
+- Input scene identity is one canonical raw-pixel digest on both sides (redacted PNGs are never
+  compared to raw captures), with a separate bounded model-view authorization age and the
+  unchanged 5s native frame TTL. A bounded 10s foreground hand-off retries discovery without
+  stealing focus.
+- The host derives the canonical one-use exact action from concrete input arguments; the model
+  no longer has to compute a SHA-256. The broker rechecks the view-bound privacy map immediately
+  before provider use.
+- Postcondition recording is gated on an actual delivered effect, and refusals/verification are
+  reported in plain language.
+- **Not run here:** the human-consented Notepad and VS Code click-and-type walkthrough. Unit,
+  native and packaging checks passed; live acceptance is still outstanding and the beta remains
+  non-durable.
+
 ## 0.3.0-beta.1 — local beta (non-durable)
 
 Beta posture only. This build does not claim crash durability or production readiness, and no VM

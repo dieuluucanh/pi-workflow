@@ -82,7 +82,7 @@ test("installed factory loads passively with zero grants, the shared guidance an
   });
   extension({ registerTool(tool: any) { tools.push(tool); }, registerCommand() {}, on(name: string) { events.push(name); }, appendEntry() {} } as never);
   assert.deepEqual(tools.map((tool) => tool.name), [
-    "app_pilot_status", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop",
+    "app_pilot_status", "app_pilot_select_target", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop",
     "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_describe", "app_pilot_evidence",
   ]);
   for (const name of APP_PILOT_STANDALONE_TASK_TOOLS) {
@@ -365,7 +365,7 @@ test("the default factory registration registers the documented tool surface wit
   const tools: any[] = [], commands: string[] = [];
   appPilotExtension({ registerTool(tool: any) { tools.push(tool); }, registerCommand(name: string) { commands.push(name); }, on() {}, appendEntry() {} } as never);
   assert.deepEqual(commands, ["app-pilot"]);
-  assert.equal(tools.length, 12);
+  assert.equal(tools.length, 13);
   const names = tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
     "app_pilot_apps",
@@ -377,6 +377,7 @@ test("the default factory registration registers the documented tool surface wit
     "app_pilot_plan",
     "app_pilot_propose",
     "app_pilot_report",
+    "app_pilot_select_target",
     "app_pilot_status",
     "app_pilot_step",
     "app_pilot_stop",

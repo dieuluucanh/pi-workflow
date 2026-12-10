@@ -195,6 +195,35 @@ export function redactPngRegions(input: Uint8Array, width: number, height: numbe
     raw.fill(0); if(output.length>maxBytes) { output.fill(0); throw new Error("UNSAFE_CAPTURE_BLOCKED: sanitized image exceeds size limit"); } return output;
   } finally { decoded.pixels.fill(0); }
 }
+/**
+ * Canonical scene identity over decoded, opaque RGB pixels.
+ *
+ * This is the only representation both the model-seen view and the fresh
+ * pre-dispatch frame hash: encoded PNG bytes are never compared, and a redacted
+ * capture is never compared to a raw one. Alpha is dropped so a uniform alpha
+ * change cannot look like a scene change; masks are applied by the caller when a
+ * masked representation is required. A missing, unsupported or tampered PNG
+ * throws instead of yielding a digest.
+ */
+export function canonicalSceneDigest(input: Uint8Array, width: number, height: number): string {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width < 1 || height < 1 || width * height > 16_000_000) {
+    throw new Error("UNSAFE_CAPTURE_BLOCKED: scene digest bounds invalid");
+  }
+  const decoded = decodeSafePng(Buffer.from(input), width, height, DEFAULT_EVIDENCE_POLICY.maxImageBytes);
+  const rgb = Buffer.alloc(width * height * 3);
+  try {
+    for (let source = 0, target = 0; source < decoded.pixels.length; source += decoded.channels, target += 3) {
+      rgb[target] = decoded.pixels[source] ?? 0;
+      rgb[target + 1] = decoded.pixels[source + 1] ?? 0;
+      rgb[target + 2] = decoded.pixels[source + 2] ?? 0;
+    }
+    return createHash("sha256").update(`app-pilot-scene-v1\0${width}x${height}\0`, "utf8").update(rgb).digest("hex");
+  } finally {
+    rgb.fill(0);
+    decoded.pixels.fill(0);
+  }
+}
+
 /** Explicit whole-blackout fallback; callers must label it metadata-only. */
 export function redactAllPixelsToBlack(input: Uint8Array, width: number, height: number): Buffer {
   const decoded=decodeSafePng(Buffer.from(input),width,height,DEFAULT_EVIDENCE_POLICY.maxImageBytes);
@@ -203,18 +232,61 @@ export function redactAllPixelsToBlack(input: Uint8Array, width: number, height:
 type DecodedPng={pixels:Buffer;channels:3|4};
 function decodeSafePng(bytes:Buffer,width:number,height:number,maxBytes:number):DecodedPng {
   if(bytes.length>maxBytes||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<1||height<1||width*height>16_000_000) throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG bounds invalid");
-  const sig=Buffer.from([137,80,78,71,13,10,26,10]);if(!bytes.subarray(0,8).equals(sig))throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG signature invalid");
-  let at=8,seenHeader=false,seenEnd=false;const idats:Buffer[]=[];let idatBytes=0,channels:3|4=4;
-  while(at<bytes.length){if(at+12>bytes.length)throw new Error("UNSAFE_CAPTURE_BLOCKED: truncated PNG chunk");const len=bytes.readUInt32BE(at);if(len>maxBytes||at+12+len>bytes.length)throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG chunk bounds invalid");const type=bytes.toString("ascii",at+4,at+8),data=bytes.subarray(at+8,at+8+len);if(crc32(bytes.subarray(at+4,at+8+len))!==bytes.readUInt32BE(at+8+len))throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG CRC mismatch");
-    if(!seenHeader){if(type!=="IHDR"||len!==13||data.readUInt32BE(0)!==width||data.readUInt32BE(4)!==height||data[8]!==8||![2,6].includes(data[9]!)||data[10]!==0||data[11]!==0||data[12]!==0)throw new Error("UNSAFE_CAPTURE_BLOCKED: unsupported PNG encoding");channels=data[9]===2?3:4;seenHeader=true;}
-    else if(type==="IDAT"){if(seenEnd||idatBytes+len>maxBytes)throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG IDAT bounds invalid");idats.push(Buffer.from(data));idatBytes+=len;}
-    else if(type==="IEND"){if(len!==0||at+12!==bytes.length)throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG trailing/polyglot data");seenEnd=true;at+=12;break;}
-    else if(type.charCodeAt(0)>=65&&type.charCodeAt(0)<=90)throw new Error("UNSAFE_CAPTURE_BLOCKED: unknown critical PNG chunk");
+  const sig=Buffer.from([137,80,78,71,13,10,26,10]);
+  if(!bytes.subarray(0,8).equals(sig)) throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG signature invalid");
+  let at=8,seenHeader=false,seenEnd=false;
+  const idats:Buffer[]=[];
+  let idatBytes=0,channels:3|4=4;
+  while(at<bytes.length){
+    if(at+12>bytes.length) throw new Error("UNSAFE_CAPTURE_BLOCKED: truncated PNG chunk");
+    const len=bytes.readUInt32BE(at);
+    if(len>maxBytes||at+12+len>bytes.length) throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG chunk bounds invalid");
+    const type=bytes.toString("ascii",at+4,at+8),data=bytes.subarray(at+8,at+8+len);
+    if(crc32(bytes.subarray(at+4,at+8+len))!==bytes.readUInt32BE(at+8+len)) throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG CRC mismatch");
+    if(!seenHeader){
+      if(type!=="IHDR"||len!==13||data.readUInt32BE(0)!==width||data.readUInt32BE(4)!==height||data[8]!==8||![2,6].includes(data[9]??-1)||data[10]!==0||data[11]!==0||data[12]!==0) throw new Error("UNSAFE_CAPTURE_BLOCKED: unsupported PNG encoding");
+      channels=data[9]===2?3:4;seenHeader=true;
+    } else if(type==="IDAT"){
+      if(seenEnd||idatBytes+len>maxBytes) throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG IDAT bounds invalid");
+      idats.push(Buffer.from(data));idatBytes+=len;
+    } else if(type==="IEND"){
+      if(len!==0||at+12!==bytes.length) throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG trailing/polyglot data");
+      seenEnd=true;at+=12;break;
+    } else if(type.charCodeAt(0)>=65&&type.charCodeAt(0)<=90){
+      throw new Error("UNSAFE_CAPTURE_BLOCKED: unknown critical PNG chunk");
+    }
     at+=12+len;
   }
-  const stride=width*channels, expected=(stride+1)*height;if(!seenHeader||!seenEnd||!idats.length||expected>64*1024*1024)throw new Error("UNSAFE_CAPTURE_BLOCKED: incomplete PNG");
-  let inflated:Buffer;try{inflated=inflateSync(Buffer.concat(idats),{maxOutputLength:expected});}catch{throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG inflate failed or exceeded bounds");}if(inflated.length!==expected){inflated.fill(0);throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG decoded length mismatch");}
-  const pixels=Buffer.alloc(stride*height);for(let y=0;y<height;y++){const src=y*(stride+1),filter=inflated[src]!;if(filter>4){inflated.fill(0);pixels.fill(0);throw new Error("UNSAFE_CAPTURE_BLOCKED: unsupported PNG filter");}for(let x=0;x<stride;x++){const raw=inflated[src+1+x]!,left=x>=channels?pixels[y*stride+x-channels]!:0,up=y?pixels[(y-1)*stride+x]!:0,ul=y&&x>=channels?pixels[(y-1)*stride+x-channels]!:0;let predictor=0;if(filter===1)predictor=left;else if(filter===2)predictor=up;else if(filter===3)predictor=Math.floor((left+up)/2);else if(filter===4){const p=left+up-ul,pa=Math.abs(p-left),pb=Math.abs(p-up),pc=Math.abs(p-ul);predictor=pa<=pb&&pa<=pc?left:pb<=pc?up:ul;}pixels[y*stride+x]=(raw+predictor)&255;}}inflated.fill(0);return{pixels,channels};
+  const stride=width*channels,expected=(stride+1)*height;
+  if(!seenHeader||!seenEnd||!idats.length||expected>64*1024*1024) throw new Error("UNSAFE_CAPTURE_BLOCKED: incomplete PNG");
+  let inflated:Buffer;
+  try{inflated=inflateSync(Buffer.concat(idats),{maxOutputLength:expected});}catch{throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG inflate failed or exceeded bounds");}
+  if(inflated.length!==expected){inflated.fill(0);throw new Error("UNSAFE_CAPTURE_BLOCKED: PNG decoded length mismatch");}
+  const pixels=Buffer.alloc(stride*height);
+  for(let y=0;y<height;y++){
+    const rowStart=y*(stride+1),filter=inflated[rowStart]??0;
+    if(filter>4){inflated.fill(0);pixels.fill(0);throw new Error("UNSAFE_CAPTURE_BLOCKED: unsupported PNG filter");}
+    for(let x=0;x<stride;x++){
+      const raw=inflated[rowStart+1+x]??0;
+      const left=x>=channels?pixels[y*stride+x-channels]??0:0;
+      const up=y?pixels[(y-1)*stride+x]??0:0;
+      const upperLeft=y&&x>=channels?pixels[(y-1)*stride+x-channels]??0:0;
+      pixels[y*stride+x]=(raw+pngPredictor(filter,left,up,upperLeft))&255;
+    }
+  }
+  inflated.fill(0);
+  return{pixels,channels};
+}
+function pngPredictor(filter:number,left:number,up:number,upperLeft:number):number {
+  if(filter===1) return left;
+  if(filter===2) return up;
+  if(filter===3) return Math.floor((left+up)/2);
+  if(filter!==4) return 0;
+  const estimate=left+up-upperLeft;
+  const distanceLeft=Math.abs(estimate-left),distanceUp=Math.abs(estimate-up),distanceUpperLeft=Math.abs(estimate-upperLeft);
+  if(distanceLeft<=distanceUp&&distanceLeft<=distanceUpperLeft) return left;
+  if(distanceUp<=distanceUpperLeft) return up;
+  return upperLeft;
 }
 function pngChunk(type: string, data: Buffer): Buffer { const name = Buffer.from(type), length = Buffer.alloc(4); length.writeUInt32BE(data.length); const crcInput = Buffer.concat([name, data]), crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(crcInput)); return Buffer.concat([length, crcInput, crc]); }
 function crc32(buf: Buffer): number { let c = 0xffffffff; for (const b of buf) { c ^= b; for (let k=0;k<8;k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1; } return (c ^ 0xffffffff) >>> 0; }

@@ -309,3 +309,19 @@ test("beta status is explicit, bounded, and never claims durability", async () =
     assert.equal(status.details.diagnostics.journal.qualified, false);
   } finally { host.dispose(); }
 });
+
+test("app_pilot_select_target preflight builds only the passive runtime and mints no grant", async () => {
+  const host = setupExtension({
+    vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" },
+    attachProbe: async () => [{ processId: 4242, processStartTime: "638000000000000000", processStartIso: "2026-12-07T00:00:00.000Z", executable: "C:/Apps/fixture.exe", elevated: false, windows: [{ windowHandle: "42", x: 0, y: 0, width: 100, height: 100, dpiX: 96, dpiY: 96 }] }],
+    select: () => undefined,
+  });
+  try {
+    const result = await host.tools.app_pilot_select_target.execute("select", {}, undefined, undefined, host.ctx);
+    assert.equal(result.details.status, "blocked");
+    assert.equal(result.details.code, "ATTACH_CANCELLED");
+    assert.equal(host.ctx.ui.prompts.length, 0, "the preflight must not open a consent dialog");
+    const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
+    assert.equal(apps.details.code, "NO_ACTIVE_TARGET_GRANT");
+  } finally { host.dispose(); }
+});

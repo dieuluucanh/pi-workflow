@@ -105,7 +105,7 @@ test("factory is registration-only and registers exact AppPilot names", async ()
   }
   assert.deepEqual(calls, []);
   assert.deepEqual(eventRegistrations.map((e: any) => e[0]), ["session_start", "session_tree", "session_shutdown", "model_select", "context", "context_with_system", "before_provider_request"]);
-  assert.deepEqual(Object.keys(tools), ["app_pilot_status", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop", "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_describe", "app_pilot_evidence"]);
+  assert.deepEqual(Object.keys(tools), ["app_pilot_status", "app_pilot_select_target", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop", "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_describe", "app_pilot_evidence"]);
   assert.ok(Object.values(tools).every((tool: any) => tool.executionMode === "sequential"));
   assert.deepEqual(Object.keys(commands), ["app-pilot"]);
   assert.equal(tools.app_pilot_status.parameters.additionalProperties, false);

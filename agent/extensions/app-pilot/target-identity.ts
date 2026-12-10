@@ -52,6 +52,8 @@ export type TargetIdentityQuery = Readonly<{
   /** Exactly one target source is required; supplying both cross-checks them. */
   executable?: string;
   processId?: number;
+  /** When set, resolve exactly this HWND instead of requiring one visible window. */
+  windowHandle?: string;
   /** Optional host-supplied facts the live probe must still agree with. */
   expected?: Readonly<{ processId?: number; executable?: string; processStartTime?: string }>;
 }>;
@@ -75,7 +77,7 @@ export type TargetProbeProcess = Readonly<{
   windows: readonly TargetProbeWindow[];
 }>;
 
-export type TargetProbeQuery = Readonly<{ processId?: number; executable?: string }>;
+export type TargetProbeQuery = Readonly<{ processId?: number; executable?: string; all?: boolean }>;
 /** Test seam: the only host access this module performs. */
 export type TargetIdentityProbe = (query: TargetProbeQuery) => Promise<readonly unknown[]>;
 
@@ -100,7 +102,8 @@ export type TargetIdentityRefusalCode =
   | "TARGET_DPI_INVALID"
   | "TARGET_RECORD_INVALID"
   | "TARGET_EXECUTABLE_UNREADABLE"
-  | "TARGET_EXECUTABLE_TOO_LARGE";
+  | "TARGET_EXECUTABLE_TOO_LARGE"
+  | "NO_ELIGIBLE_TARGETS";
 
 export type TargetIdentityRefusal = Readonly<{ ok: false; code: TargetIdentityRefusalCode; message: string }>;
 export type TargetIdentityResult = Readonly<{ ok: true; identity: TargetIdentity }> | TargetIdentityRefusal;
@@ -189,6 +192,10 @@ public static class AppPilotTargetProbe {
   [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
   [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -203,6 +210,35 @@ public static class AppPilotTargetProbe {
       try { uint elevated; uint returned; return !GetTokenInformation(token, 20, out elevated, 4, out returned) || elevated != 0; }
       finally { CloseHandle(token); } }
     finally { CloseHandle(process); }
+  }
+  public static uint[] VisiblePids() {
+    var set = new HashSet<uint>();
+    EnumWindows((h, l) => {
+      if (!IsWindowVisible(h) || GetWindowTextLength(h) <= 0) return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (pid != 0) set.Add(pid);
+      return true;
+    }, IntPtr.Zero);
+    var list = new List<uint>(set);
+    return list.ToArray();
+  }
+  public static string[] EligibleWindows(uint target) {
+    var rows = new List<string>();
+    EnumWindows((h, l) => {
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      if (pid != target || !IsWindowVisible(h)) return true;
+      if (GetWindow(h, 4) != IntPtr.Zero) return true;
+      if (GetWindowTextLength(h) <= 0 || IsIconic(h)) return true;
+      int cloaked; if (DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked != 0) return true;
+      RECT r; if (!GetWindowRect(h, out r)) return true;
+      int width = r.Right - r.Left, height = r.Bottom - r.Top;
+      if (width <= 0 || height <= 0) return true;
+      uint dpi = GetDpiForWindow(h);
+      if (dpi < 48 || dpi > 960) return true;
+      rows.Add(string.Join(",", new string[] { h.ToInt64().ToString(), r.Left.ToString(), r.Top.ToString(), width.ToString(), height.ToString(), dpi.ToString() }));
+      return true;
+    }, IntPtr.Zero);
+    return rows.ToArray();
   }
   public static string[] Windows(uint target) {
     var rows = new List<string>();
@@ -226,10 +262,21 @@ elseif ($env:APP_PILOT_PROBE_EXE) {
   $target = [string]$env:APP_PILOT_PROBE_EXE
   $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $candidate = $null; try { $candidate = $_.Path } catch { $candidate = $null }; $candidate -and [string]::Equals($candidate, $target, [StringComparison]::OrdinalIgnoreCase) })
 }
+elseif ($env:APP_PILOT_PROBE_ALL) {
+  $visible = @([AppPilotTargetProbe]::VisiblePids())
+  $excluded = @('node.exe','pi.exe','pi-desktop.exe','windowsterminal.exe','conhost.exe','cmd.exe','powershell.exe','pwsh.exe')
+  $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    if (-not ($visible -contains [uint32]$_.Id)) { return $false }
+    $name = $null; try { $name = [System.IO.Path]::GetFileName($_.Path) } catch { $name = $null }
+    if (-not $name -or ($excluded -contains $name.ToLowerInvariant())) { return $false }
+    return -not [AppPilotTargetProbe]::Elevated([uint32]$_.Id)
+  })
+}
 foreach ($p in $processes) {
   $start = $p.StartTime.ToUniversalTime()
   $windows = @()
-  foreach ($row in [AppPilotTargetProbe]::Windows([uint32]$p.Id)) {
+  $rows = if ($env:APP_PILOT_PROBE_ALL) { [AppPilotTargetProbe]::EligibleWindows([uint32]$p.Id) } else { [AppPilotTargetProbe]::Windows([uint32]$p.Id) }
+  foreach ($row in $rows) {
     $f = $row -split ','
     $windows += [pscustomobject]@{ windowHandle = [string]$f[0]; x = [int]$f[1]; y = [int]$f[2]; width = [int]$f[3]; height = [int]$f[4]; dpiX = [int]$f[5]; dpiY = [int]$f[5] }
   }
@@ -247,9 +294,10 @@ function powershellExecutable(): string {
 /** Default test-only host probe: one inline named PowerShell call, target supplied via env (no interpolation). */
 export const probeTargetIdentityOnWindows: TargetIdentityProbe = async (query) => {
   if (process.platform !== "win32") throw Object.assign(new Error("target identity probe requires Windows"), { code: "TARGET_PROBE_UNAVAILABLE" });
-  const env: NodeJS.ProcessEnv = { ...process.env, APP_PILOT_PROBE_PID: "", APP_PILOT_PROBE_EXE: "" };
+  const env: NodeJS.ProcessEnv = { ...process.env, APP_PILOT_PROBE_PID: "", APP_PILOT_PROBE_EXE: "", APP_PILOT_PROBE_ALL: "" };
   if (query.processId !== undefined) env.APP_PILOT_PROBE_PID = String(query.processId);
   if (query.executable !== undefined) env.APP_PILOT_PROBE_EXE = query.executable;
+  if (query.all === true) env.APP_PILOT_PROBE_ALL = "1";
   const { stdout } = await promisify(execFile)(powershellExecutable(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_PROBE], {
     env,
     encoding: "utf8",
@@ -293,6 +341,46 @@ export async function probeAttachCandidates(query: TargetProbeQuery, probe: Targ
   return boundedAttachCandidates(records);
 }
 
+const MAX_INVENTORY_CANDIDATES = 64;
+/**
+ * Lenient OS-wide inventory used only by the picker. One bad, elevated, minimised or
+ * unreadable record cannot poison the list: it is skipped and grants nothing. The strict
+ * `boundedAttachCandidates`/`resolveTargetIdentity` path is unchanged. Overflow truncates
+ * deterministically to the first 64 eligible candidates in probe enumeration order.
+ */
+export function boundedInventoryCandidates(records: readonly unknown[]): { ok: true; value: readonly TargetAttachCandidate[] } | TargetIdentityRefusal {
+  if (!Array.isArray(records)) return refusal("TARGET_PROBE_INVALID", "the inventory probe did not return a record list");
+  const candidates: TargetAttachCandidate[] = [];
+  const seen = new Set<string>();
+  for (const record of records) {
+    if (!record || typeof record !== "object" || Array.isArray(record)) continue;
+    const row = record as Record<string, unknown>;
+    if (row.elevated !== false) continue;
+    const processId = row.processId;
+    if (!safeInt(processId, 1, 0x7fffffff)) continue;
+    const processStart = row.processStartTime;
+    if (typeof processStart !== "string" || !validTicks(processStart)) continue;
+    const executable = row.executable;
+    if (typeof executable !== "string" || !executable.length || executable.length > 1024 || !path.isAbsolute(executable)) continue;
+    if (!Array.isArray(row.windows)) continue;
+    const appId = targetAppId({ executable } as TargetIdentity);
+    for (const candidate of row.windows) {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
+      const window = candidate as Record<string, unknown>;
+      if (!validHandle(window.windowHandle)) continue;
+      if (boundsFault(window as { x: unknown; y: unknown; width: unknown; height: unknown; dpiX: unknown; dpiY: unknown })) continue;
+      const handle = window.windowHandle as string;
+      const identity = `${processId as number}|${processStart}|${handle}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      candidates.push(Object.freeze({ label: `${appId} pid ${processId as number} hwnd ${handle}`.slice(0, 200), appId, kind: "win32" as const, processId: processId as number, processStartUtcTicks: processStart, windowHandle: handle, elevated: false }));
+      if (candidates.length >= MAX_INVENTORY_CANDIDATES) return { ok: true as const, value: Object.freeze(candidates) };
+    }
+  }
+  if (!candidates.length) return refusal("NO_ELIGIBLE_TARGETS", "no eligible visible window was found; open the app window and retry");
+  return { ok: true as const, value: Object.freeze(candidates) };
+}
+
 export async function resolveTargetIdentity(query: TargetIdentityQuery, options: Readonly<{ probe?: TargetIdentityProbe }> = {}): Promise<TargetIdentityResult> {
   if (!query || typeof query !== "object") return refusal("TARGET_REQUIRED", "a target executable path or PID is required");
   const hasPid = query.processId !== undefined;
@@ -300,6 +388,8 @@ export async function resolveTargetIdentity(query: TargetIdentityQuery, options:
   if (!hasPid && !hasExecutable) return refusal("TARGET_REQUIRED", "supply exactly one target: executable path or PID");
   if (hasPid && !safeInt(query.processId, 1, 0x7fffffff)) return refusal("TARGET_PROCESS_ID_INVALID", "target PID must be a positive safe integer");
   if (hasExecutable && (typeof query.executable !== "string" || !query.executable.length || query.executable.length > 1024 || !path.isAbsolute(query.executable))) return refusal("TARGET_EXECUTABLE_INVALID", "target executable must be an absolute path");
+  const exactHandle = query.windowHandle;
+  if (exactHandle !== undefined && !validHandle(exactHandle)) return refusal("TARGET_WINDOW_HANDLE_INVALID", "target window handle must be a positive decimal string");
   const expected = query.expected;
   if (expected && (expected.processId !== undefined && !safeInt(expected.processId, 1, 0x7fffffff))) return refusal("TARGET_QUERY_INVALID", "expected PID is invalid");
   if (expected && (expected.executable !== undefined && (typeof expected.executable !== "string" || !path.isAbsolute(expected.executable)))) return refusal("TARGET_QUERY_INVALID", "expected executable is invalid");
@@ -330,9 +420,17 @@ export async function resolveTargetIdentity(query: TargetIdentityQuery, options:
   if (expected?.processId !== undefined && expected.processId !== process.processId) return refusal("TARGET_PROCESS_ID_MISMATCH", "target PID changed since the expected identity was recorded");
   if (expected?.executable !== undefined && !samePath(process.executable, expected.executable)) return refusal("TARGET_EXECUTABLE_MISMATCH", "target executable path changed since the expected identity was recorded");
   if (expected?.processStartTime !== undefined && expected.processStartTime !== process.processStartTime) return refusal("TARGET_START_TIME_MISMATCH", "target process start time changed since the expected identity was recorded");
-  if (process.windows.length === 0) return refusal("TARGET_WINDOW_MISSING", "target has no visible top-level window");
-  if (process.windows.length !== 1) return refusal("TARGET_MULTIPLE_WINDOWS", `target has ${process.windows.length} visible top-level windows; supply one exact target`);
-  const window = process.windows[0];
+  let window: TargetProbeWindow;
+  if (exactHandle !== undefined) {
+    const matches = process.windows.filter((candidate) => candidate.windowHandle === exactHandle);
+    if (matches.length === 0) return refusal("TARGET_WINDOW_MISSING", "the selected window handle is gone; reattach explicitly instead of retargeting");
+    if (matches.length > 1) return refusal("TARGET_MULTIPLE_WINDOWS", `target window handle is ambiguous: ${matches.length} records match`);
+    window = matches[0]!;
+  } else {
+    if (process.windows.length === 0) return refusal("TARGET_WINDOW_MISSING", "target has no visible top-level window");
+    if (process.windows.length !== 1) return refusal("TARGET_MULTIPLE_WINDOWS", `target has ${process.windows.length} visible top-level windows; supply one exact target`);
+    window = process.windows[0]!;
+  }
   const fault = boundsFault(window);
   if (fault) return refusal(fault, fault === "TARGET_DPI_INVALID" ? "target window DPI is outside 48..960" : "target window bounds are invalid");
   const digest = await readExecutableDigest(process.executable);
@@ -462,4 +560,104 @@ export function buildAuthorizeScope(identity: TargetIdentity, options: TargetAut
     lifetimeMs,
   };
   return Object.freeze({ ok: true as const, scope: Object.freeze(scope) });
+}
+
+/* ------------------------------------------------- bounded local inventory */
+
+/**
+ * Bounded, human-only local target inventory. It enumerates visible top-level
+ * windows, excludes supervisor/terminal surfaces and elevated processes, and
+ * returns the same validated candidate shape the PID attach path uses. Window
+ * titles never leave the host; labels are appId + pid + hwnd.
+ */
+export async function probeLocalTargets(probe: TargetIdentityProbe = probeTargetIdentityOnWindows): Promise<{ ok: true; value: readonly TargetAttachCandidate[] } | TargetIdentityRefusal> {
+  let records: readonly unknown[];
+  try { records = await probe({ all: true }); } catch { return refusal("TARGET_PROBE_UNAVAILABLE", "the bounded local target probe is unavailable"); }
+  return boundedInventoryCandidates(records);
+}
+
+/** One window's client area in screen pixels, derived by the host probe (no pixels). */
+export type TargetClientRect = Readonly<{ x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }>;
+export type ClientRectProbe = (windowHandle: string) => Promise<readonly unknown[]>;
+
+const POWERSHELL_CLIENT_PROBE = String.raw`
+$ErrorActionPreference = 'Stop'
+if (-not ('AppPilotClientProbe' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class AppPilotClientProbe {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
+  [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hWnd);
+  public static string Read(long handle) {
+    IntPtr h = new IntPtr(handle);
+    RECT r; if (!GetClientRect(h, out r)) return null;
+    POINT p = new POINT(); if (!ClientToScreen(h, ref p)) return null;
+    uint dpi = GetDpiForWindow(h);
+    return string.Join(",", new string[] { p.X.ToString(), p.Y.ToString(), (r.Right - r.Left).ToString(), (r.Bottom - r.Top).ToString(), dpi.ToString() });
+  }
+}
+'@
+}
+$row = [AppPilotClientProbe]::Read([long]$env:APP_PILOT_CLIENT_HWND)
+if ($row) { $f = $row -split ','; [pscustomobject]@{ x = [int]$f[0]; y = [int]$f[1]; width = [int]$f[2]; height = [int]$f[3]; dpiX = [int]$f[4]; dpiY = [int]$f[4] } | ConvertTo-Json -Compress }
+`;
+
+/** Default host client-area probe: one bounded PowerShell call, hwnd supplied via env. */
+export const probeClientRectOnWindows: ClientRectProbe = async (windowHandle) => {
+  if (process.platform !== "win32") throw Object.assign(new Error("client rect probe requires Windows"), { code: "TARGET_PROBE_UNAVAILABLE" });
+  const { stdout } = await promisify(execFile)(powershellExecutable(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", POWERSHELL_CLIENT_PROBE], {
+    env: { ...process.env, APP_PILOT_CLIENT_HWND: windowHandle },
+    encoding: "utf8", windowsHide: true, timeout: APP_PILOT_TARGET_PROBE_TIMEOUT_MS, maxBuffer: 64 * 1024,
+  });
+  const text = String(stdout).trim();
+  if (!text) return [];
+  const parsed: unknown = JSON.parse(text);
+  return Array.isArray(parsed) ? parsed : [parsed];
+};
+
+export async function resolveClientRect(windowHandle: string, probe: ClientRectProbe = probeClientRectOnWindows): Promise<{ ok: true; value: TargetClientRect } | TargetIdentityRefusal> {
+  if (!validHandle(windowHandle)) return refusal("TARGET_WINDOW_HANDLE_INVALID", "a positive decimal window handle is required");
+  let raw: readonly unknown[];
+  try { raw = await probe(windowHandle); } catch { return refusal("TARGET_PROBE_UNAVAILABLE", "the client-area probe is unavailable"); }
+  const record = raw[0];
+  if (!record || typeof record !== "object" || Array.isArray(record)) return refusal("TARGET_PROBE_INVALID", "the client-area probe returned no window");
+  const row = record as Record<string, unknown>;
+  const fault = boundsFault(row as { x: unknown; y: unknown; width: unknown; height: unknown; dpiX: unknown; dpiY: unknown });
+  if (fault) return refusal(fault, "the client area is outside bounded geometry");
+  return Object.freeze({ ok: true as const, value: Object.freeze({ x: row.x as number, y: row.y as number, width: row.width as number, height: row.height as number, dpiX: row.dpiX as number, dpiY: row.dpiY as number }) });
+}
+
+/**
+ * Convert a human-approved content surface into outside-area masks. The surface
+ * itself is permitted; everything else inside the window stays masked. A surface
+ * that covers the whole window is refused instead of producing an unmasked window.
+ */
+/** Bounded top title-bar strip used only when the client area covers the whole window. */
+const TITLE_STRIP_MIN_PX = 8;
+const TITLE_STRIP_MAX_PX = 64;
+
+export function complementRegions(bounds: TargetIdentityBounds, surface: TargetIdentityRect): { ok: true; regions: readonly TargetIdentityRect[]; fallback?: "title-strip" } | TargetIdentityRefusal {
+  const left = Math.max(bounds.x, surface.x), top = Math.max(bounds.y, surface.y);
+  const right = Math.min(bounds.x + bounds.width, surface.x + surface.width);
+  const bottom = Math.min(bounds.y + bounds.height, surface.y + surface.height);
+  if (right - left < 1 || bottom - top < 1) return refusal("TARGET_BOUNDS_INVALID", "the selected content surface does not overlap the target window");
+  const regions: TargetIdentityRect[] = [];
+  const push = (x: number, y: number, width: number, height: number) => { if (width > 0 && height > 0) regions.push(Object.freeze({ x, y, width, height })); };
+  push(bounds.x, bounds.y, bounds.width, top - bounds.y);
+  push(bounds.x, bottom, bounds.width, bounds.y + bounds.height - bottom);
+  push(bounds.x, top, left - bounds.x, bottom - top);
+  push(right, top, bounds.x + bounds.width - right, bottom - top);
+  if (regions.length === 0) {
+    // The client area covers the window: permit the content and mask a bounded top strip instead of
+    // refusing the only usable surface. The picker must disclose this fallback before any grant.
+    const stripHeight = Math.min(TITLE_STRIP_MAX_PX, Math.max(TITLE_STRIP_MIN_PX, Math.round(bounds.height * 0.08)));
+    if (bounds.height <= 1 || stripHeight < 1 || stripHeight >= bounds.height) return refusal("TARGET_BOUNDS_INVALID", "a title strip cannot be computed for this window; refusing to grant an unmasked window");
+    return Object.freeze({ ok: true as const, regions: Object.freeze([Object.freeze({ x: bounds.x, y: bounds.y, width: bounds.width, height: stripHeight })]), fallback: "title-strip" as const });
+  }
+  if (regions.length > 64) return refusal("TARGET_BOUNDS_INVALID", "the content surface covers the whole window; refusing to grant an unmasked window");
+  return Object.freeze({ ok: true as const, regions: Object.freeze(regions) });
 }

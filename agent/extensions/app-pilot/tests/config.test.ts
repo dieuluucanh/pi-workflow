@@ -148,3 +148,15 @@ test("the persisted reader refuses a project beta posture and reads it only from
     assert.match(project.ok ? "" : project.error, /project settings may not contain/u);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test("vision broker endpoint accepts a pinned provider base path but refuses loose paths", () => {
+  const base = { version: 4, enabled: true, mode: "beta", approval: "session" };
+  const withEndpoint = (endpoint: string) => resolveAppPilotConfig({ ...base, vision: { endpoint, model: "deepseek/deepseek-v4.1-flash", provider: "command-code" } }, { source: "global-settings" });
+  const prefixed = withEndpoint("https://api.commandcode.ai/provider/v1/chat/completions");
+  assert.equal(prefixed.ok, true);
+  if (prefixed.ok) assert.equal(prefixed.config.value.vision?.endpoint, "https://api.commandcode.ai/provider/v1/chat/completions");
+  assert.equal(withEndpoint("https://api.commandcode.ai/provider/v1/chat/completions/").ok, false);
+  assert.equal(withEndpoint("https://api.commandcode.ai/provider/v1/chat").ok, false);
+  assert.equal(withEndpoint("https://api.commandcode.ai/provider/v1/chat/completions?x=1").ok, false);
+  assert.equal(withEndpoint("http://api.commandcode.ai/provider/v1/chat/completions").ok, false);
+});

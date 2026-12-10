@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:
 import os from "node:os";
 import path from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
-import { APP_PILOT_RETENTION_LIMITS, AppPilotEvidenceStore, redactAllPixelsToBlack, redactPngRegions, scavengeOwnedEvidenceOrphans, type EvidenceScope } from "../evidence-store.ts";
+import { APP_PILOT_RETENTION_LIMITS, AppPilotEvidenceStore, canonicalSceneDigest, redactAllPixelsToBlack, redactPngRegions, scavengeOwnedEvidenceOrphans, type EvidenceScope } from "../evidence-store.ts";
 import { syntheticPng } from "./sdk-native-fixture.ts";
 
 const scope: EvidenceScope = { owner: "task-a", sessionId: "session-a", attemptId: "attempt-a" };
@@ -250,4 +250,17 @@ test("selective PNG sanitizer masks required pixels, preserves authorized pixels
   assert(canonical.length > adaptive.length, "fixture must re-encode larger for this negative case");
   assert.throws(() => redactPngRegions(adaptive, w, h, [], adaptive.length + 1), /sanitized image exceeds size limit/);
   assert.notEqual(redactAllPixelsToBlack(source, 2, 2).length, 0, "metadata-only blackout remains explicit fallback");
+});
+
+test("canonical scene digest is representation-stable and mask-independent", () => {
+  const png = Buffer.from(syntheticPng(), "base64");
+  const digest = canonicalSceneDigest(png, 2, 2);
+  assert.match(digest, /^[a-f0-9]{64}$/);
+  // Re-encoding with different PNG bytes for the same pixels must not change the scene identity.
+  const reencoded = redactPngRegions(png, 2, 2, []);
+  assert.equal(canonicalSceneDigest(reencoded, 2, 2), digest);
+  // A mask changes pixels, so the scene identity changes; a raw redacted-vs-raw comparison would not.
+  const masked = redactPngRegions(png, 2, 2, [{ x: 0, y: 0, width: 1, height: 1 }]);
+  assert.notEqual(canonicalSceneDigest(masked, 2, 2), digest);
+  assert.throws(() => canonicalSceneDigest(Buffer.from("not a png"), 2, 2), /PNG/);
 });

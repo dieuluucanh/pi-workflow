@@ -82,6 +82,6 @@ function validate(m: NativeGrantWire): void {
       !nativeTicksString(m.workerStartUtcTicks) || !nativeTicksString(m.processStartUtcTicks) || !/^[a-f0-9]{64}$/u.test(m.payloadDigest) || !/^[a-f0-9]{32}$/u.test(m.nonce) || !validTarget(m)) throw new TypeError("invalid native grant wire");
 }
 function validTarget(m: NativeGrantWire): boolean {
-  if (m.purpose === "discovery") return m.operation === "observe" && m.windowHandle === "0" && m.frameId === "" && m.capturedAtUtcTicks === "0" && [m.x, m.y, m.width, m.height, m.dpiX, m.dpiY].every(v => v === 0);
+  if (m.purpose === "discovery") return m.operation === "observe" && (m.windowHandle === "0" || nativeHandleString(m.windowHandle)) && m.frameId === "" && m.capturedAtUtcTicks === "0" && [m.x, m.y, m.width, m.height, m.dpiX, m.dpiY].every(v => v === 0);
   return ((m.purpose === "observed-target" && m.operation === "capture") || (m.purpose === "input" && m.operation === "input")) && nativeHandleString(m.windowHandle) && nativeTicksString(m.capturedAtUtcTicks) && text(m.frameId) && [m.x, m.y, m.width, m.height].every(int32) && m.width > 0 && m.height > 0 && [m.dpiX, m.dpiY].every(v => uint32(v) && v > 0);
 }

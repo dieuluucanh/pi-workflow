@@ -59,7 +59,7 @@ internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservati
 
     private object Discover(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
     {
-        if (wire.Operation != "observe" || wire.WindowHandle != "0" || wire.FrameId.Length != 0) throw new InvalidOperationException("DISCOVERY_CANNOT_AUTHORIZE_CAPTURE");
+        if (wire.Operation != "observe" || wire.FrameId.Length != 0) throw new InvalidOperationException("DISCOVERY_CANNOT_AUTHORIZE_CAPTURE");
         WindowIdentity target = ResolveExactProcess(wire);
         backend.EnsureTargetSet(target);
         var before = backend.ValidateCurrent(target);
@@ -131,8 +131,23 @@ internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservati
         if (wire.Operation != "observe" || !long.TryParse(wire.ProcessStartUtcTicks, NumberStyles.None, CultureInfo.InvariantCulture, out long processStart))
             throw new InvalidOperationException("APPROVED_PROCESS_LIFETIME_INVALID");
         var candidates = backend.EnumerateProcess(wire.App, wire.ProcessId, processStart);
-        if (candidates.Count != 1) throw new InvalidOperationException(candidates.Count == 0 ? "APPROVED_TARGET_WINDOW_NOT_FOUND" : "AMBIGUOUS_APPROVED_TARGET_WINDOW");
-        var identity = candidates[0].Identity;
+        WindowEntry? match = null;
+        if (wire.WindowHandle == "0")
+        {
+            if (candidates.Count != 1) throw new InvalidOperationException(candidates.Count == 0 ? "APPROVED_TARGET_WINDOW_NOT_FOUND" : "AMBIGUOUS_APPROVED_TARGET_WINDOW");
+            match = candidates[0];
+        }
+        else
+        {
+            foreach (var candidate in candidates)
+            {
+                if (candidate.Identity.Handle.ToString(CultureInfo.InvariantCulture) != wire.WindowHandle) continue;
+                if (match is not null) throw new InvalidOperationException("AMBIGUOUS_APPROVED_TARGET_WINDOW");
+                match = candidate;
+            }
+            if (match is null) throw new InvalidOperationException("APPROVED_TARGET_WINDOW_NOT_FOUND");
+        }
+        var identity = match.Identity;
         if (identity.ProcessId != wire.ProcessId || identity.ProcessStartUtcTicks != processStart || identity.Handle == 0 ||
             !StringComparer.OrdinalIgnoreCase.Equals(identity.App.CanonicalId, wire.App)) throw new InvalidOperationException("APPROVED_TARGET_IDENTITY_MISMATCH");
         return identity;

@@ -90,7 +90,7 @@ internal sealed class AuthenticatedGrantVerifier : IDisposable
         Text(m.Environment, 128) && Text(m.Generation, 128) && m.WorkerPid > 0 && NativeWire.Tick(m.WorkerStartUtcTicks, out _) && Text(m.App, 256) &&
         m.ProcessId > 0 && NativeWire.Tick(m.ProcessStartUtcTicks, out _) && Text(m.Provider, 128) && Text(m.Model, 128) && ((m.Purpose, m.Operation) is ("discovery", "observe") or ("observed-target", "capture") or ("input", "input")) && HandleString(m.WindowHandle) &&
         Text(m.Frame, 256) && (m.Purpose == "discovery"
-            ? m.WindowHandle == "0" && m.FrameId == "" && m.X == 0 && m.Y == 0 && m.Width == 0 && m.Height == 0 && m.DpiX == 0 && m.DpiY == 0 && m.CapturedAtUtcTicks == "0"
+            ? m.FrameId == "" && m.X == 0 && m.Y == 0 && m.Width == 0 && m.Height == 0 && m.DpiX == 0 && m.DpiY == 0 && m.CapturedAtUtcTicks == "0"
             : m.WindowHandle != "0" && Text(m.FrameId, 256) && m.Width > 0 && m.Height > 0 && m.DpiX > 0 && m.DpiY > 0 && NativeWire.Tick(m.CapturedAtUtcTicks, out _)) &&
         Text(m.Payload, 1024) && NativeWire.Hex(m.PayloadDigest, 64) &&
         CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(m.Payload)), Convert.FromHexString(m.PayloadDigest)) && m.Nonce.Length == 32 && m.Nonce.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f') &&

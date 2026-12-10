@@ -25,6 +25,13 @@ import type { Rect } from "./observation.ts";
 export const APP_PILOT_INPUT_BINDING_VERSION = 1 as const;
 /** The model-seen view must be at most this old when the proposal is bound. */
 export const APP_PILOT_INPUT_VIEW_MAX_AGE_MS = 5_000;
+/**
+ * Bounded authorization age for the model-seen view. Human prompts, a model turn and
+ * reading back a capture normally take longer than the native frame TTL, so the view
+ * keeps a bounded authorization window while the fresh pre-dispatch frame is still
+ * required to be at most `APP_PILOT_INPUT_VIEW_MAX_AGE_MS` old.
+ */
+export const APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS = 60_000;
 /** A proposal that sits unanswered longer than this is refused as late; it is not replayed. */
 export const APP_PILOT_INPUT_PROPOSAL_MAX_AGE_MS = 60_000;
 export const APP_PILOT_INPUT_MAX_PAYLOAD_BYTES = 900;
@@ -139,6 +146,8 @@ export interface AppPilotInputBindingPolicy {
   readonly backend: string;
   readonly guardian: string;
   readonly maxViewAgeMs?: number;
+  /** Separate bound for the model-seen view; the native frame keeps `maxViewAgeMs`. */
+  readonly maxViewAuthorizationAgeMs?: number;
 }
 
 export interface AppPilotInputProposal {
@@ -179,7 +188,7 @@ export interface AppPilotInputBindRequest {
 
 const PROPOSAL_REQUEST_KEYS = new Set(["plan", "binding", "scopeDigest", "activeStepId", "view", "intent", "payload", "policy", "now", "proposalId"]);
 const VIEW_KEYS = new Set(["viewId", "surface", "surfaceId", "surfaceGeneration", "stepId", "frameId", "capturedAt", "appId", "targetId", "processId", "processStartTime", "origin", "contentRect", "dpiX", "dpiY", "containment"]);
-const POLICY_KEYS = new Set(["allowedSurfaces", "browserOrigin", "backend", "guardian", "maxViewAgeMs"]);
+const POLICY_KEYS = new Set(["allowedSurfaces", "browserOrigin", "backend", "guardian", "maxViewAgeMs", "maxViewAuthorizationAgeMs"]);
 
 const digestOf = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -196,6 +205,8 @@ function validatePolicy(policy: unknown): AppPilotInputBindingRefusal | undefine
   if (!safeText(policy.backend, 128) || !safeText(policy.guardian, 128)) return refusal("INPUT_PROPOSAL_INVALID", "input policy requires exact backend and guardian identities");
   const maxViewAgeMs = policy.maxViewAgeMs;
   if (maxViewAgeMs !== undefined && (!Number.isSafeInteger(maxViewAgeMs) || (maxViewAgeMs as number) < 1 || (maxViewAgeMs as number) > APP_PILOT_INPUT_VIEW_MAX_AGE_MS)) return refusal("INPUT_PROPOSAL_INVALID", "input policy view age is out of range");
+  const maxViewAuthorizationAgeMs = policy.maxViewAuthorizationAgeMs;
+  if (maxViewAuthorizationAgeMs !== undefined && (!Number.isSafeInteger(maxViewAuthorizationAgeMs) || (maxViewAuthorizationAgeMs as number) < 1 || (maxViewAuthorizationAgeMs as number) > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS)) return refusal("INPUT_PROPOSAL_INVALID", "input policy view authorization age is out of range");
   return undefined;
 }
 
@@ -260,7 +271,7 @@ export function bindInputToApprovedStep(raw: AppPilotInputBindRequest): AppPilot
     if (!raw.view.origin || raw.view.origin !== raw.policy.browserOrigin) return refusal("ORIGIN_OUTSIDE_SCOPE", "the Edge target view origin is not the approved loopback ERP origin");
   }
 
-  const maxAge = raw.policy.maxViewAgeMs ?? APP_PILOT_INPUT_VIEW_MAX_AGE_MS;
+  const maxAge = raw.policy.maxViewAuthorizationAgeMs ?? APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS;
   const age = raw.now - raw.view.capturedAt;
   if (!Number.isFinite(age) || age < 0 || age > maxAge) return refusal("STALE_TARGET_VIEW", "the model-seen view is stale; take a fresh observation and bind again", true);
 

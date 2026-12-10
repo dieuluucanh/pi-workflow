@@ -42,7 +42,7 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
             GetWindowThreadProcessId(hwnd, out uint pid);
             if (pid != requestedProcessId) return true; // Do not inspect unrelated process/window identities.
             var entry = Describe(hwnd);
-            if (entry is not null && entry.Identity.ProcessId == requestedProcessId && entry.Identity.ProcessStartUtcTicks == requestedStartUtcTicks &&
+            if (entry is not null && EligibleWindow(hwnd, entry) && entry.Identity.ProcessId == requestedProcessId && entry.Identity.ProcessStartUtcTicks == requestedStartUtcTicks &&
                 StringComparer.OrdinalIgnoreCase.Equals(entry.Identity.App.CanonicalId, requestedCanonicalAppId)) result.Add(entry);
             return result.Count < 65;
         }, IntPtr.Zero);
@@ -294,7 +294,9 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
     internal void EnsureTargetSet(WindowIdentity target)
     {
         var matches = EnumerateProcess(target.App.CanonicalId, target.ProcessId, target.ProcessStartUtcTicks);
-        if (matches.Count != 1 || matches[0].Identity != target) throw new InvalidOperationException("APPROVED_TARGET_SET_CHANGED");
+        bool present = false;
+        foreach (var match in matches) if (match.Identity == target) { present = true; break; }
+        if (!present) throw new InvalidOperationException("APPROVED_TARGET_SET_CHANGED");
         EnsureNoCompetingWindow(target);
     }
 
@@ -306,12 +308,23 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
         {
             if (++visited > 4096) return false;
             if (hwnd == new IntPtr(target.Handle) || !IsWindowVisible(hwnd)) return true;
-            GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == target.ProcessId) competing = true;
+            // Only an owned/modal window of the exact target competes; an independent same-PID window does not.
+            if (GetWindow(hwnd, GwOwner) != new IntPtr(target.Handle)) return true;
+            competing = true;
             return true;
         }, IntPtr.Zero);
         if (!enumerationSucceeded) throw new InvalidOperationException("MODAL_STATE_UNVERIFIABLE");
         if (competing) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW");
+    }
+
+    /// <summary>The same eligibility rule as the JS inventory: visible, titled, top-level, non-minimised, non-cloaked, positive bounds and a bounded DPI.</summary>
+    private static bool EligibleWindow(IntPtr hwnd, WindowEntry entry)
+    {
+        if (!entry.Visible || entry.Minimized || entry.Cloaked) return false;
+        if (GetWindowTextLength(hwnd) <= 0) return false;
+        if (GetWindow(hwnd, GwOwner) != IntPtr.Zero) return false;
+        if (entry.Monitor is null || entry.Bounds.Width <= 0 || entry.Bounds.Height <= 0) return false;
+        return entry.Monitor.DpiX is >= 48 and <= 960 && entry.Monitor.DpiY is >= 48 and <= 960;
     }
 
     internal static void EnsureCaptureSurface(WindowEntry w)
@@ -418,6 +431,8 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    private const uint GwOwner = 4;
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] private static extern IntPtr GetThreadDpiAwarenessContext();

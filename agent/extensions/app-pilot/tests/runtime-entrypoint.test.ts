@@ -10,14 +10,13 @@ import { createHash } from "node:crypto";
 import { createAppPilotExtensionForTest } from "../index.ts";
 import { APP_PILOT_RUNTIME_VERSION, AppPilotSessionRuntime, createAppPilotNodeCapabilityFactory, createTrustedAppPilotTaskRuntime } from "../runtime.ts";
 import type { RuntimeHost } from "../runtime.ts";
-import type { AppPilotTaskIdentity } from "../contracts.ts";
 import type { AppPilotOperation } from "../consent.ts";
 import { encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
 import { NativeGrantWireVerifier, type NativeGrantWire } from "../native-grant-wire.ts";
 import { currentNativeTicks, FakeNativeCaptureProcess, fakeObservationPayload, syntheticPng } from "./sdk-native-fixture.ts";
 import { NATIVE_PROTOCOL_VERSION, type AdmissionOutcome, type AdmissionReceipt, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
 import { APP_PILOT_WINDOWS_INPUT_POLICY } from "../input-binding.ts";
-import { canonicalWindowsInputPayload } from "../windows-backend.ts";
+import { canonicalWindowsInputPayload, canonicalWireApp } from "../windows-backend.ts";
 
 const scope = { appId: "fixture", executable: "C:/Apps/fixture.exe", processId: 42, processStartTime: 1234, data: ["fixture-data"], capturePolicy: { windowHandle: "18446744073709551615", bounds: { x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120 }, regions: [{ x: 0, y: 20, width: 1, height: 1 }], coverage: "human-defined-app-regions" as const }, origins: ["https://fixture.test"], operations: ["observe", "capture", "click"] as const, lifetimeMs: 60_000 };
 const fakeObservedFrameId = createHash("sha256").update("18446744073709551615|9223372036854775807|-10|20|100|80|144|120").digest("hex");
@@ -153,7 +152,6 @@ function runtimeHost(): { host: RuntimeHost; append(): void; setBranch(value: st
   const host: RuntimeHost = { sessionManager: { getSessionId: () => session, getCwd: () => cwd, getBranchId: () => branch, getLeafId: () => leaf } as any, cwd: "C:/work", model: { provider: "p", id: "m" } };
   return { host, append() { leaf = `tip-${Number(leaf.slice(4)) + 1}`; }, setBranch(value) { branch = value; } };
 }
-function validRequest(task: AppPilotTaskIdentity, extra: Record<string, unknown> = {}) { return { ...scope, task, environmentId: task.environmentId, provider: "p", model: "m", ...extra } as any; }
 
 test("runtime adapter scopes byte lookup and cleanup removes run files without exposing media to parent references", async () => {
   const base = await mkdtemp(path.join(os.tmpdir(), "app-pilot-runtime-evidence-"));
@@ -294,6 +292,13 @@ test("runtime issues/verifies large lossless process identity across append, the
     pair.setBranch("replacement-branch"); assert.equal((await runtime.adapter.authorize(context, humanGrant.handle!)).reason, "STALE_RUNTIME_IDENTITY");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+test("signed wire app is the native canonical id and a blocked identity fails closed", () => {
+  assert.deepEqual(canonicalWireApp("C:/Apps/fixture.exe"), { ok: true, app: "C:\\APPS\\FIXTURE.EXE" });
+  const blocked = canonicalWireApp("relative.exe");
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) assert.equal(blocked.reason, "WIN32_EXECUTABLE_IDENTITY_UNVERIFIABLE");
+});
+
 test("native capability refuses unsigned operation substitution before helper admission", async () => {
   const pair = runtimeHost(), runtime = new AppPilotSessionRuntime(pair.host, async () => true);
   const grant = await runtime.requestHumanGrant({ ...scope }); assert.equal(grant.granted, true);
@@ -316,7 +321,7 @@ test("production runtime signs exact observed HWND/frame geometry, DPI, time, op
     assert.equal(signed.windowHandle, target.windowHandle); assert.equal(signed.processStartUtcTicks, "9223372036854775806"); assert.equal(signed.frameId, target.frameId);
     assert.deepEqual([signed.x, signed.y, signed.width, signed.height, signed.dpiX, signed.dpiY, signed.capturedAtUtcTicks], [-10, 20, 800, 600, 144, 120, target.capturedAtUtcTicks]);
     assert.equal(signed.payloadDigest, createHash("sha256").update(signed.payload).digest("hex"));
-    assert.deepEqual(JSON.parse(signed.payload), { operation: "capture", app: scope.appId, processId: scope.processId, ...target });
+    assert.deepEqual(JSON.parse(signed.payload), { operation: "capture", app: "C:\\APPS\\FIXTURE.EXE", processId: scope.processId, ...target });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

@@ -61,7 +61,7 @@ test("SDK registered AppPilot capture stays in owned evidence: tool output/histo
       assert.equal(native.admissions[0].operation, "observe"); assert.equal(native.admissions[1].operation, "capture");
       assert.equal(native.admissions[0].session, manager.getSessionId()); assert.equal(native.admissions[1].session, manager.getSessionId());
       assert.equal(native.admissions[0].task, "standalone-app-pilot"); assert.equal(native.admissions[1].task, "standalone-app-pilot");
-      assert.equal(native.admissions[0].app, "fixture"); assert.equal(native.admissions[1].app, "fixture");
+      assert.equal(native.admissions[0].app, "C:\\APPS\\FIXTURE.EXE"); assert.equal(native.admissions[1].app, "C:\\APPS\\FIXTURE.EXE");
       assert.equal(native.admissions[0].processId, 42); assert.equal(native.admissions[1].processId, 42);
       assert.equal(native.admissions[1].provider, "recording"); assert.equal(native.admissions[1].model, "vision");
       assert.deepEqual([native.admissions[1].windowHandle, native.admissions[1].x, native.admissions[1].y, native.admissions[1].width, native.admissions[1].height, native.admissions[1].dpiX, native.admissions[1].dpiY], ["42", -1, 2, 2, 2, 96, 96]);

@@ -302,6 +302,88 @@ The native helper has a bounded private initialization and `grant-admission` rou
 
 Native compilation is no longer blocked: the self-contained win-x64 helper, hashed runtime closure, asset manifest, and build metadata were published with the locally installed .NET SDK 10.0.404, `npm run test:native` passed against that bundle (15/15 including the real helper lifecycle case when `APP_PILOT_HELPER_EXE` points at it), and the local `npm pack` tarball passed `verify:native-package`. Actual fixture desktop execution remains unrun (no approved interactive desktop/consent). LSP diagnostics were unavailable/inconclusive. Native source still cannot prove universal semantic redaction or coverage of non-HWND desktop overlays. A blocked provider call is cut off by killing the isolated helper at the supervising client boundary, rather than by the cooperative UIA timer; native API behavior remains uncompiled/unexecuted here. The SDK 1.5.0 deterministic end-to-end capture→metadata-only tool result→guarded-route final-write media→revoke→next-request/provider-switch/reload/fork/tree/compaction tests exercise the supported paths described above; arbitrary external provider APIs and SDK versions other than the installed 1.5.0 are not established. AppPilot evidence-file retention, redaction and explicit orphan scavenging are implemented in source with portable tests; selective redaction combines the helper-observed password rectangles with fresh human-approved app-specific regions in the privacy map; native UIA coverage and real desktop behavior remain source-only/unverified, while non-HWND overlays and custom canvases remain explicitly uncovered. Live desktop acceptance remains unrun; packaged helper integrity verification is outstanding. The signed native authorizer/operation binding and private guardian transport are connected in source but have not been compiled or exercised on Windows. Consent APIs currently validate exact task/session/attempt/environment, canonical executable/app and PID/process lifetime, data/origin/action/provider/model context, finite expiry, and revocation; scope is process-local and intentionally not persisted. They are not a claim that Workflow role gates, provider replay guards, or native live enforcement are integrated. Input calls run as one bounded SendInput batch; the in-process worker releases only inputs identified in a confirmed accepted prefix after a short SendInput return. The opt-in real-process crash fixture source blocks inside a test-only platform adapter after forwarding a real first tagged SendInput event; the worker is killed before returning its accepted count, and the guardian's observed ledger must release that key/button and acknowledge zero held events. It also contains explicitly consent-gated OS lease contention/abandonment and global stop scenarios. This fixture source is not yet compiled or executed here. There is no protection against whole-job/whole-machine termination or universal ownership ambiguity. No operation was run against the user's applications. No runtime or desktop interaction is implied by this dormant scaffold.
 
+## Try it locally (beta launcher)
+
+One command loads this worktree's AppPilot into a normal interactive Pi terminal with the tool
+surface pinned to `app_pilot_*` (no shell, file-editing, browser or MCP tools). It reuses your
+existing model configuration and credentials in place; it does not copy secrets, install into
+`<agentDir>/extensions`, or change the default model.
+
+```sh
+# 1. Enable only workflow.appPilot in the normal global settings (preview first, then apply)
+node scripts/app-pilot-profile-setup.mjs --setup
+node scripts/app-pilot-profile-setup.mjs --setup --apply --vision-provider <p> --vision-model <m> --vision-endpoint https://<host>/v1/chat/completions
+
+# 2. Check readiness and the exact build, then launch
+node scripts/app-pilot-launch.mjs --check
+node scripts/app-pilot-launch.mjs
+
+# Undo later (restores the exact previous workflow.appPilot section)
+node scripts/app-pilot-profile-setup.mjs --undo --apply
+```
+
+The vision broker is required for the model to *see* a capture: capture returns metadata and an
+opaque `viewId` only, and `app_pilot_describe` performs the separate one-use disclosure. A model
+that advertises image input still never receives pixels.
+
+Then ask in plain language, for example:
+
+> Use AppPilot to click in my blank editor and type `Hello from AppPilot`. Don't save anything.
+
+The model calls `app_pilot_select_target`; the picker is host-owned, so the model never names a
+PID, window title or region. Choose the running app, confirm the content area, then bring that
+window forward when Pi says to (AppPilot waits up to 10 seconds and never steals focus). Approve
+the plan/scope prompt and any per-action prompt in `per-action` mode. Watch the real desktop;
+completion is reported only after host read-back, and an unverified edit is never claimed.
+`/app-pilot stop` stops everything.
+
+### Target identity and window selection (2026-12-10)
+
+The picker now binds the exact HWND the human chose, not "the process's only window":
+
+- `app_pilot_select_target` and `/app-pilot attach <pid>` filter the inventory to visible,
+  titled, top-level, non-minimised, non-cloaked windows with positive bounds and a 48..960 DPI.
+  A bad, elevated or unreadable record is skipped (it grants nothing); more than 64 eligible
+  candidates truncate deterministically in probe order. New code: `NO_ELIGIBLE_TARGETS`.
+- The selected handle is re-resolved before every effect; `TARGET_WINDOW_HANDLE_INVALID`
+  (malformed/zero), `TARGET_WINDOW_MISSING` (gone) and `TARGET_MULTIPLE_WINDOWS` (ambiguous)
+  are the ordered refusals.
+- The signed native wire `app` is the helper's canonical id, derived from the approved
+  executable: the uppercased full Windows path (or `PACKAGE:<AUMID>` for a packaged app).
+  An empty/non-absolute executable fails closed with `WIN32_EXECUTABLE_IDENTITY_UNVERIFIABLE`
+  instead of sending an empty `app`. `appId` remains the human-readable basename.
+- If the client rect covers the whole window, the picker masks a bounded top title strip and
+  requires an extra one-use confirmation whose text is exactly: "Nearly the whole client area
+  will be visible to the model; only the title strip and UIA-protected fields are masked."
+  The same disclosure gates `/app-pilot attach`. Framed windows keep the single grant prompt.
+- Human approvals are: target selection; the content-surface disclosure when the fallback is
+  used; the target/scope grant; the plan/scope approval; and each one-use input/disclosure.
+
+#### Live matrix (2026-12-10)
+
+| App | Result |
+|---|---|
+| Notepad | **NOT RUN** — human-consented desktop proof pending |
+| VS Code | **NOT RUN** — human-consented desktop proof pending |
+
+The deterministic suite and the hashed native bundle are green. This plan's step 7 requires the
+operator's unlocked desktop and explicit consent; an agent cannot attest it. Record the exact
+refusal code (`CAPTURE_FIDELITY_UNPROVEN`, `UIA_CONTENT_UNVERIFIED`, `PRINTWINDOW_FAILED`,
+`PROTECTED_CONTENT`, `TARGET_*`), delivered vs uncertain, and the host postcondition.
+
+#### Deliberately deferred
+
+- Per-window `Windows.Graphics.Capture` (WGC) for composited/Electron clients, with its
+  privacy-coverage/version/terms changes. This plan does not add a desktop-DC crop or weaken the
+  PrintWindow/UIA gate.
+- Host-side UIA surface selection (the current fallback is the bounded title strip).
+- Packaged/AUMID identity if the live run shows the target is Win32 (step 8 is conditional).
+- Visual/pixel-diff postcondition verification (the existing host read-back rule still applies).
+- Publication; the beta remains non-durable.
+
+Native rebuilds are staged: back up `native/artifacts/win-x64`, build, run the hashed-closure
+verify, and restore the backup on failure (see the plan's Verification).
+
 ## Standalone terminal: minimal isolated setup (verification record, 2026-12-09)
 
 This is the smallest isolated install that was actually exercised. It does **not** use the
@@ -309,14 +391,14 @@ normal profile and it publishes nothing.
 
 1. Local tarball only: `npm pack` in this package directory (no publish/tag/sign).
 2. Unpack it into a disposable directory and load **only** that extension:
-   `pi --agent-dir <disposable-agent-dir> -ne -e <unpacked>/index.ts --no-mcp`.
+   `PI_CODING_AGENT_DIR=<disposable-agent-dir> pi -ne -e <unpacked>/index.ts --no-mcp`.
    `-ne` disables discovery, so Workflow and the normal profile's resources are not loaded.
    The CLI created only disposable state (`auth.json`, `models-store.json`) under
-   `--agent-dir`; the normal `~/.pi/agent` profile was not used.
+   the agent dir; the normal `~/.pi/agent` profile was not used.
 3. Enable explicitly in that agent dir's **global** settings:
-   `{ "workflow": { "appPilot": { "version": 3, "enabled": true,
+   `{ "workflow": { "appPilot": { "version": 4, "enabled": true, "mode": "beta", "approval": "session", "beta": { "sessionMinutes": 15, "sessionActions": 40 },
    "vision": { "endpoint": "https://<host>/v1/chat/completions", "model": "<model>", "provider": "<provider>" } } } }`.
-   `vision` is global-only, has no default, and a project file may not set it. The bearer
+   `vision` and the beta posture are global-only, have no default, and a project file may not set them. The bearer
    comes from the host credential store via `getApiKeyForProvider(provider)`; it is never
    written to settings, tool arguments, evidence or logs.
 4. Journal proof is operator-installed at

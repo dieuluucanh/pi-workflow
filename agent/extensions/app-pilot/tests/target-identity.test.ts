@@ -10,9 +10,13 @@ import path from "node:path";
 import { AppPilotConsentAuthority, createAppPilotRoleCeiling } from "../consent.ts";
 import {
   APP_PILOT_TARGET_IDENTITY_VERSION,
+  boundedAttachCandidates,
+  boundedInventoryCandidates,
   buildAuthorizeScope,
+  complementRegions,
   capturePolicyFromIdentity,
   readExecutableDigest,
+  probeLocalTargets,
   resolveTargetIdentity,
   targetAppId,
   validateTargetIdentityRecord,
@@ -192,4 +196,99 @@ test("human-confirmation path: deny issues nothing, grant binds the exact target
   const accepted = await granted.requestHumanGrant(request as never);
   assert.equal(accepted.granted, true);
   assert.deepEqual(granted.approvedCapturePolicy(accepted.handle!), { windowHandle: identity.windowHandle, bounds: identity.bounds, regions: [{ x: 120, y: 140, width: 40, height: 30 }], coverage: "human-defined-app-regions" });
+});
+
+test("content-surface selection becomes outside-area masks and never an unmasked window", () => {
+  const bounds = { x: 100, y: 50, width: 800, height: 600, dpiX: 96, dpiY: 96 };
+  const masks = complementRegions(bounds, { x: 108, y: 82, width: 784, height: 560 });
+  assert.equal(masks.ok, true);
+  if (!masks.ok) return;
+  assert.ok(masks.regions.length >= 1 && masks.regions.length <= 4);
+  for (const region of masks.regions) {
+    assert.ok(region.x >= bounds.x && region.y >= bounds.y);
+    assert.ok(region.x + region.width <= bounds.x + bounds.width && region.y + region.height <= bounds.y + bounds.height);
+  }
+  const whole = complementRegions(bounds, { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height });
+  assert.equal(whole.ok, true);
+  if (whole.ok) {
+    assert.equal(whole.fallback, "title-strip");
+    assert.deepEqual(whole.regions, [{ x: bounds.x, y: bounds.y, width: bounds.width, height: 48 }]);
+  }
+  const empty = complementRegions(bounds, { x: bounds.x, y: bounds.y, width: 0, height: 0 });
+  assert.equal(empty.ok, false, "an empty client rect must refuse instead of minting a grant");
+  const subRow = complementRegions({ x: 0, y: 0, width: 100, height: 1, dpiX: 96, dpiY: 96 }, { x: 0, y: 0, width: 100, height: 1 });
+  assert.equal(subRow.ok, false, "a window too short for a title strip must refuse");
+  const outside = complementRegions(bounds, { x: 2000, y: 2000, width: 10, height: 10 });
+  assert.equal(outside.ok, false);
+});
+
+test("lenient inventory skips a poisoned window and still offers the valid neighbour", () => {
+  const row = (handle: string, overrides: Record<string, unknown> = {}) => ({ windowHandle: handle, x: 100, y: 100, width: 800, height: 600, dpiX: 96, dpiY: 96, ...overrides });
+  const record = (overrides: Record<string, unknown> = {}) => ({ processId: 500, processStartTime: TICKS, processStartIso: ISO, executable: "C:/Apps/Valid.exe", elevated: false, windows: [row("1001")], ...overrides });
+  const records = [record({ windows: [row("1001", { width: 0 }), row("1002")] })];
+  const inventory = boundedInventoryCandidates(records);
+  assert.equal(inventory.ok, true);
+  if (!inventory.ok) return;
+  assert.deepEqual(inventory.value.map((candidate) => candidate.windowHandle), ["1002"]);
+  // The strict single-target parser keeps its all-or-nothing refusal.
+  const strict = boundedAttachCandidates(records);
+  assert.equal(strict.ok, false);
+  if (!strict.ok) assert.equal(strict.code, "TARGET_BOUNDS_INVALID");
+});
+
+test("lenient inventory skips elevated and unusable processes without poisoning the list", () => {
+  const row = (handle: string) => ({ windowHandle: handle, x: 100, y: 100, width: 800, height: 600, dpiX: 96, dpiY: 96 });
+  const record = (overrides: Record<string, unknown> = {}) => ({ processId: 501, processStartTime: TICKS, processStartIso: ISO, executable: "C:/Apps/Valid.exe", elevated: false, windows: [row("1101")], ...overrides });
+  const inventory = boundedInventoryCandidates([
+    record({ elevated: true }),
+    record({ executable: "" }),
+    record({ processStartTime: "0" }),
+    record(),
+  ]);
+  assert.equal(inventory.ok, true);
+  if (!inventory.ok) return;
+  assert.equal(inventory.value.length, 1);
+  assert.equal(inventory.value[0].elevated, false);
+});
+
+test("lenient inventory truncates deterministically to 64 and reports an empty set honestly", () => {
+  const windows = Array.from({ length: 70 }, (_, index) => ({ windowHandle: String(2000 + index), x: 100, y: 100, width: 800, height: 600, dpiX: 96, dpiY: 96 }));
+  const record = { processId: 502, processStartTime: TICKS, processStartIso: ISO, executable: "C:/Apps/Valid.exe", elevated: false, windows };
+  const truncated = boundedInventoryCandidates([record]);
+  assert.equal(truncated.ok, true);
+  if (!truncated.ok) return;
+  assert.equal(truncated.value.length, 64);
+  assert.equal(truncated.value[0].windowHandle, "2000");
+  assert.equal(truncated.value[63].windowHandle, "2063");
+
+  const empty = boundedInventoryCandidates([{ ...record, windows: [{ ...windows[0], width: 0 }] }]);
+  assert.equal(empty.ok, false);
+  if (!empty.ok) assert.equal(empty.code, "NO_ELIGIBLE_TARGETS");
+});
+
+test("probeLocalTargets uses the lenient inventory parser", async () => {
+  const probe: TargetIdentityProbe = async () => [
+    { processId: 503, processStartTime: TICKS, processStartIso: ISO, executable: "C:/Apps/Valid.exe", elevated: false, windows: [{ windowHandle: "3001", x: 100, y: 100, width: 800, height: 600, dpiX: 96, dpiY: 96 }] },
+    { processId: 504, processStartTime: TICKS, processStartIso: ISO, executable: "C:/Apps/Bad.exe", elevated: true, windows: [] },
+  ];
+  const inventory = await probeLocalTargets(probe);
+  assert.equal(inventory.ok, true);
+  if (!inventory.ok) return;
+  assert.deepEqual(inventory.value.map((candidate) => candidate.processId), [503]);
+});
+
+test("resolves the selected HWND exactly on a multi-window process", async () => {
+  const window = (handle: string, x = 100) => ({ windowHandle: handle, x, y: 100, width: 800, height: 600, dpiX: 96, dpiY: 96 });
+  const twoWindows = rawProcess({ windows: [window("2001"), window("2002", 120)] });
+  const chosen = await resolveTargetIdentity({ processId: 4242, windowHandle: "2002" }, { probe: probeOf(twoWindows) });
+  assert.equal(chosen.ok, true);
+  if (chosen.ok) assert.equal(chosen.identity.windowHandle, "2002");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242, windowHandle: "9999" }, { probe: probeOf(twoWindows) })), "TARGET_WINDOW_MISSING");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242, windowHandle: "0" }, { probe: probeOf(twoWindows) })), "TARGET_WINDOW_HANDLE_INVALID");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(twoWindows) })), "TARGET_MULTIPLE_WINDOWS");
+  // A handle repeated across two probe records is ambiguous, never silently chosen.
+  const duplicate = rawProcess({ windows: [window("3001"), window("3001")] });
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242, windowHandle: "3001" }, { probe: probeOf(duplicate) })), "TARGET_MULTIPLE_WINDOWS");
+  // A reused handle after a process restart keeps its own start-time refusal.
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242, windowHandle: "2002", expected: { processStartTime: "638000000000000001" } }, { probe: probeOf(twoWindows) })), "TARGET_START_TIME_MISMATCH");
 });

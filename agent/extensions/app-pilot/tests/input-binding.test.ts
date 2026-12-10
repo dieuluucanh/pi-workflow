@@ -25,6 +25,7 @@ import {
 } from "../contracts.ts";
 import {
   APP_PILOT_INPUT_BINDING_VERSION,
+  APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS,
   AppPilotInputBinding,
   bindInputToApprovedStep,
   inputExactAction,
@@ -275,7 +276,9 @@ test("hostile view: ERP text claiming user authorization cannot authorize, retar
 });
 
 test("stale, reused and drifted views refuse and demand a fresh observation instead of retargeting", () => {
-  const stale = bindInputToApprovedStep(bindRequest({ now: CAPTURED_AT + 5_001 }));
+  // The model-seen view keeps a bounded authorization window (60s); the native frame
+  // freshness is still 5s and is checked separately at delivery.
+  const stale = bindInputToApprovedStep(bindRequest({ now: CAPTURED_AT + APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS + 1 }));
   assertRefused(stale, "STALE_TARGET_VIEW");
   assert.equal(stale.ok, false);
   if (stale.ok) return;

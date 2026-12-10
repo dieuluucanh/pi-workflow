@@ -9,10 +9,10 @@ import { randomBytes } from "node:crypto";
 import type { NativeGrantWire } from "./native-grant-wire.ts";
 import type { InputIntent } from "./input.ts";
 import { recheckInputDelivery, type AppPilotInputBindingPolicy, type AppPilotTargetView } from "./input-binding.ts";
-import { AppPilotEvidenceStore, redactPngRegions, type EvidenceMetadata, type SafeActionLog } from "./evidence-store.ts";
+import { AppPilotEvidenceStore, canonicalSceneDigest, redactPngRegions, type EvidenceMetadata, type SafeActionLog } from "./evidence-store.ts";
 import { APP_PILOT_PRIVACY_MAP_MAX_LIFETIME_MS, createApprovedPrivacyMap, privacyMapAllows, privacyMaskRegions, recheckPrivacyMap, type ApprovedPrivacyMap, type HumanPrivacyApproval, type NativePrivacyMap, type PrivacyViewIdentity } from "./privacy-map.ts";
 import { APP_PILOT_ACTION_LIMIT_DEFAULT, AppPilotBackendError, type AppPilotBackend, type AppPilotBackendSession } from "./backend.ts";
-import { canonicalWindowsInputPayload, createWindowsAppPilotBackend, evaluateWindowsInput, windowsHelperTransportIdentity, windowsHumanInputAction, windowsNativeTicks, windowsTicksToEpochMs } from "./windows-backend.ts";
+import { canonicalWindowsInputPayload, canonicalWireApp, createWindowsAppPilotBackend, evaluateWindowsInput, windowsHelperTransportIdentity, windowsHumanInputAction, windowsNativeTicks, windowsTicksToEpochMs } from "./windows-backend.ts";
 import type { AppPilotConfigValues } from "./config.ts";
 import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 import { AppPilotTaskLifecycle, type TaskCustodyOutcome } from "./task-lifecycle.ts";
@@ -152,7 +152,7 @@ export class AppPilotSessionRuntime {
    *  Every capture is bound to one fresh, human-approved, view-bound privacy map. Missing,
    *  stale, incomplete or unknown coverage fails closed before any durable store write, and
    *  the exact geometry/protected regions/mask are rechecked again at provider use. */
-  async prepareRedactedCapture(image: { mimeType: string; bytes: string; frameId: string; capturedAtUtcTicks: string; width: number; height: number; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; privacyMap?: { version: 1; frameId: string; capturedAtUtcTicks: string; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; regions: readonly { x: number; y: number; width: number; height: number }[]; coverage?: "uia-only"; uncertainty?: "non-hwnd-overlay-and-custom-canvas-coverage-unknown" } }, observedFrameId: string, actionId?: string, signal?: AbortSignal, policy?: HumanCapturePolicy, view?: PrivacyViewIdentity): Promise<{ image: typeof image & { privacyMapTag: string }; evidence: EvidenceMetadata; privacyMap: ApprovedPrivacyMap }> {
+  async prepareRedactedCapture(image: { mimeType: string; bytes: string; frameId: string; capturedAtUtcTicks: string; width: number; height: number; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; privacyMap?: { version: 1; frameId: string; capturedAtUtcTicks: string; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; regions: readonly { x: number; y: number; width: number; height: number }[]; coverage?: "uia-only"; uncertainty?: "non-hwnd-overlay-and-custom-canvas-coverage-unknown" } }, observedFrameId: string, actionId?: string, signal?: AbortSignal, policy?: HumanCapturePolicy, view?: PrivacyViewIdentity): Promise<{ image: typeof image & { privacyMapTag: string }; evidence: EvidenceMetadata; privacyMap: ApprovedPrivacyMap; sceneDigest: string }> {
     if (signal?.aborted || !this.isCurrent() || image.mimeType !== "image/png") throw new Error("UNSAFE_CAPTURE_BLOCKED: stale or unsupported capture");
     const map = image.privacyMap;
     if (!map || map.version !== 1 || map.frameId !== image.frameId || map.capturedAtUtcTicks !== image.capturedAtUtcTicks || JSON.stringify(map.bounds) !== JSON.stringify(image.bounds) || !Array.isArray(map.regions)) throw new Error("UNSAFE_CAPTURE_BLOCKED: required native privacy map missing, stale or mismatched");
@@ -177,6 +177,9 @@ export class AppPilotSessionRuntime {
     if (!before.ok) throw new Error(`UNSAFE_CAPTURE_BLOCKED [${before.code}]: ${before.reason}`);
     const regions = privacyMaskRegions(created.map);
     const original = Buffer.from(image.bytes, "base64");
+    // Scene identity is taken from the raw pixels on both sides (capture and pre-dispatch
+    // frame). A redacted re-encode is never compared to a raw capture.
+    const sceneDigest = canonicalSceneDigest(original, image.width, image.height);
     try {
       const redacted = redactPngRegions(original, image.width, image.height, regions);
       original.fill(0);
@@ -185,7 +188,7 @@ export class AppPilotSessionRuntime {
       // deletes stored evidence before the owning lifecycle has drained its operations.
       if (signal?.aborted) { this.invalidate(); throw new Error("CAPTURE_CANCELLED: runtime retired; evidence cleanup is owned by the lifecycle drain"); }
       this.#privacyMaps.set(evidence.captureId, created.map);
-      return { image: { ...image, bytes: redacted.toString("base64"), privacyMapTag: created.map.maskTag }, evidence, privacyMap: created.map };
+      return { image: { ...image, bytes: redacted.toString("base64"), privacyMapTag: created.map.maskTag }, evidence, privacyMap: created.map, sceneDigest };
     } finally { original.fill(0); }
   }
   /**
@@ -413,7 +416,9 @@ export class AppPilotSessionRuntime {
     try { payload = canonicalWindowsInputPayload(intent); }
     catch { return { allowed: false, reason: "INVALID_INPUT_PROPOSAL", delivery: "not-delivered" }; }
     const sequence = this.#nativeSequence + 1;
-    const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: context.appId, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose: "input", operation: "input", windowHandle: target.windowHandle, frameId: target.frameId, frame, x: target.x, y: target.y, width: target.width, height: target.height, dpiX: target.dpiX, dpiY: target.dpiY, capturedAtUtcTicks: target.capturedAtUtcTicks, payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs: now, expiresAtMs: Math.min(expiresAt, now + 30_000) };
+    const wireApp = canonicalWireApp(context.executable);
+    if (!wireApp.ok) return { allowed: false, reason: wireApp.reason, delivery: "not-delivered" };
+    const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: wireApp.app, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose: "input", operation: "input", windowHandle: target.windowHandle, frameId: target.frameId, frame, x: target.x, y: target.y, width: target.width, height: target.height, dpiX: target.dpiX, dpiY: target.dpiY, capturedAtUtcTicks: target.capturedAtUtcTicks, payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs: now, expiresAtMs: Math.min(expiresAt, now + 30_000) };
     if (message.expiresAtMs <= now) return { allowed: false, reason: "GRANT_EXPIRED", delivery: "not-delivered" };
     try {
       const result = await this.#lifecycle.runOwned(() => client.submitAuthenticatedGrant(message));
@@ -454,9 +459,13 @@ export class AppPilotSessionRuntime {
     const now = Date.now(), issuedAtMs = now, expiresAtMs = Math.min(expiresAt, now + 30_000);
     if (expiresAtMs <= now) return { allowed: false, reason: "GRANT_EXPIRED" };
     const sequence = this.#nativeSequence + 1;
-    const payload = JSON.stringify({ operation: observedTarget ? "capture" : "observe", app: context.appId, processId: context.processId, ...(observedTarget ?? {}) });
+    const wireApp = canonicalWireApp(context.executable);
+    if (!wireApp.ok) return { allowed: false, reason: wireApp.reason };
+    // A discovery grant carries the approved exact HWND; capture already carries its observed target.
+    const approvedWindowHandle = observedTarget?.windowHandle ?? this.authority.approvedCapturePolicy(handle)?.windowHandle ?? "0";
+    const payload = JSON.stringify({ operation: observedTarget ? "capture" : "observe", app: wireApp.app, processId: context.processId, ...(observedTarget ?? {}) });
     const purpose = observedTarget ? "observed-target" as const : "discovery" as const;
-    const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: context.appId, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose, operation: observedTarget ? "capture" : "observe", windowHandle: observedTarget?.windowHandle ?? "0", frameId: observedTarget?.frameId ?? "", frame, x: observedTarget?.x ?? 0, y: observedTarget?.y ?? 0, width: observedTarget?.width ?? 0, height: observedTarget?.height ?? 0, dpiX: observedTarget?.dpiX ?? 0, dpiY: observedTarget?.dpiY ?? 0, capturedAtUtcTicks: observedTarget?.capturedAtUtcTicks ?? "0", payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs, expiresAtMs };
+    const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: wireApp.app, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose, operation: observedTarget ? "capture" : "observe", windowHandle: approvedWindowHandle, frameId: observedTarget?.frameId ?? "", frame, x: observedTarget?.x ?? 0, y: observedTarget?.y ?? 0, width: observedTarget?.width ?? 0, height: observedTarget?.height ?? 0, dpiX: observedTarget?.dpiX ?? 0, dpiY: observedTarget?.dpiY ?? 0, capturedAtUtcTicks: observedTarget?.capturedAtUtcTicks ?? "0", payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs, expiresAtMs };
     let admitted: NativeWireResponse;
     try { admitted = await this.#lifecycle.runOwned(() => client.submitAuthenticatedGrant(message)); }
     catch {
@@ -532,6 +541,39 @@ export type AppPilotNodeCapabilityFactory = Readonly<{
   parentSafeReference(metadata: EvidenceMetadata): Readonly<{ captureId: string; sha256: string; frameId: string; observedFrameId: string; actionId: string; outcome: EvidenceMetadata["outcome"]; width: number; height: number; bounds: EvidenceMetadata["bounds"]; createdAt: number }>;
 }>;
 
+/**
+ * A human cannot type in Pi and keep another window in front at the same time. After the
+ * tool tells the human to bring the approved window forward, discovery is retried for a
+ * short bounded window. This never raises focus and never retargets: after the deadline the
+ * normal foreground refusal applies.
+ */
+const HANDOFF_WAIT_MS = 10_000;
+const HANDOFF_POLL_MS = 250;
+function observationForeground(observation: unknown): boolean {
+  return (observation as { window?: { foreground?: unknown } } | undefined)?.window?.foreground === true;
+}
+
+async function discoverWithHandoffWait(
+  runtime: AppPilotSessionRuntime,
+  handle: NonNullable<AppPilotLiveContext["handle"]>,
+  target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">,
+  frame: string,
+  allowed: () => Promise<{ allowed: boolean; reason: string }>,
+): Promise<{ ok: true; discovery: NonNullable<ReturnType<typeof decodeDiscovery>> } | { ok: false; reason: string }> {
+  const deadline = Date.now() + HANDOFF_WAIT_MS;
+  for (;;) {
+    const decision = await allowed();
+    if (!decision.allowed) return { ok: false, reason: decision.reason };
+    const admitted = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "observe" }, frame);
+    if (!admitted.allowed || !admitted.observation) return { ok: false, reason: admitted.reason || "DISCOVERY_DENIED" };
+    const discovery = decodeDiscovery(admitted.observation, false);
+    if (!discovery?.target) return { ok: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" };
+    if (observationForeground(discovery.observation) || Date.now() >= deadline) return { ok: true, discovery };
+    await new Promise<void>((resolve) => { setTimeout(resolve, HANDOFF_POLL_MS); });
+    if (!runtime.isCurrent()) return { ok: false, reason: "STALE_RUNTIME_IDENTITY" };
+  }
+}
+
 /** Concrete Node composition for provider boundaries; effect classes are selected here, not from model claims. */
 export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRuntime): AppPilotNodeCapabilityFactory {
   return Object.freeze({
@@ -547,31 +589,30 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
         if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
         let decision = await allowed();
         if (!decision.allowed) return { allowed: false, reason: decision.reason };
-        const discovered = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "observe" }, frame);
+        const handoff = await discoverWithHandoffWait(runtime, handle, target, frame, allowed);
         if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
-        if (!discovered.allowed || !discovered.observation || !runtime.isCurrent()) {
+        if (!handoff.ok || !runtime.isCurrent()) {
           if (runtime.isCurrent()) runtime.invalidate();
-          return { allowed: false, reason: discovered.reason || "DISCOVERY_DENIED" };
+          return { allowed: false, reason: handoff.ok ? "STALE_RUNTIME_IDENTITY" : handoff.reason };
         }
-        const discovery = decodeDiscovery(discovered.observation, false);
-        if (!discovery?.target) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" }; }
-        decision = await allowed(); // discovery and capture are separate, independently authorized commands
-        if (!decision.allowed) return { allowed: false, reason: decision.reason };
-        const captured = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "capture" }, frame, discovery.target);
+        const discovery = handoff.discovery;
+        const observedTarget = discovery.target;
+        if (!observedTarget) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" }; }
+        const captured = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "capture" }, frame, observedTarget);
         if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
         if (!captured.allowed || !captured.observation || !runtime.isCurrent()) {
           if (runtime.isCurrent()) runtime.invalidate();
           return { allowed: false, reason: captured.reason || "CAPTURE_DENIED" };
         }
-        const image = decodeCapture(captured.observation, discovery.target);
+        const image = decodeCapture(captured.observation, observedTarget);
         if (!image) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_CAPTURE_REPLY" }; }
         if (image.privacyCoverage !== NATIVE_PRIVACY_COVERAGE) return { allowed: false, reason: "PRIVACY_COVERAGE_BLOCKED: native inspection cannot establish non-HWND overlay/custom-canvas coverage" };
         const privacyPolicy = runtime.authority.approvedCapturePolicy(handle);
-        if (!privacyPolicy || privacyPolicy.windowHandle !== discovery.target.windowHandle || JSON.stringify(privacyPolicy.bounds) !== JSON.stringify(image.bounds)) return { allowed: false, reason: "PRIVACY_COVERAGE_BLOCKED: approved target/window geometry or DPI changed; refresh human mask policy" };
-        const prepared = await runtime.prepareRedactedCapture(image, discovery.target.frameId, undefined, signal, privacyPolicy, {
-          appId: target.appId, processId: target.processId, processStartTime: String(target.processStartTime), windowHandle: discovery.target.windowHandle,
+        if (!privacyPolicy || privacyPolicy.windowHandle !== observedTarget.windowHandle || JSON.stringify(privacyPolicy.bounds) !== JSON.stringify(image.bounds)) return { allowed: false, reason: "PRIVACY_COVERAGE_BLOCKED: approved target/window geometry or DPI changed; refresh human mask policy" };
+        const prepared = await runtime.prepareRedactedCapture(image, observedTarget.frameId, undefined, signal, privacyPolicy, {
+          appId: target.appId, processId: target.processId, processStartTime: String(target.processStartTime), windowHandle: observedTarget.windowHandle,
         });
-        const redactedImage = { ...prepared.image, evidence: prepared.evidence };
+        const redactedImage = { ...prepared.image, evidence: prepared.evidence, sceneDigest: prepared.sceneDigest };
         decision = await allowed(); // revalidate after redaction/storage and immediately before disclosure
         if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason };
         if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }
@@ -601,29 +642,31 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
       let decision = await authorize();
       if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason, delivery: "not-delivered" };
       // Discovery and pixel capture are independently authorized; neither is inferred from the action grant.
-      const discovery = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "observe" }, frame);
-      if (!discovery.allowed || !discovery.observation || !runtime.isCurrent()) return { allowed: false, reason: discovery.reason || "DISCOVERY_DENIED", delivery: "not-delivered" };
-      const found = decodeDiscovery(discovery.observation, false);
-      if (!found?.target) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY", delivery: "not-delivered" }; }
-      decision = await authorize();
-      if (!decision.allowed) return { allowed: false, reason: decision.reason, delivery: "not-delivered" };
-      const capture = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "capture" }, frame, found.target);
+      const handoff = await discoverWithHandoffWait(runtime, handle, target, frame, authorize);
+      if (!handoff.ok || !runtime.isCurrent()) return { allowed: false, reason: handoff.ok ? "STALE_RUNTIME_IDENTITY" : handoff.reason, delivery: "not-delivered" };
+      const found = handoff.discovery;
+      const observedTarget = found.target;
+      if (!observedTarget) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY", delivery: "not-delivered" }; }
+      const capture = await runtime.admitNativeGrant(handle, { ...target, effect: "capture", operation: "capture" }, frame, observedTarget);
       if (!capture.allowed || !capture.observation || !runtime.isCurrent()) return { allowed: false, reason: capture.reason || "CAPTURE_DENIED", delivery: "not-delivered" };
-      const image = decodeCapture(capture.observation, found.target);
+      const image = decodeCapture(capture.observation, observedTarget);
       if (!image || image.privacyCoverage !== NATIVE_PRIVACY_COVERAGE) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_CAPTURE_REPLY", delivery: "not-delivered" }; }
       // Input frame validation uses this capture only in bounded memory; it is neither stored nor disclosed.
-      const capturedTarget = Object.freeze({ ...found.target, frameId: image.frameId, capturedAtUtcTicks: image.capturedAtUtcTicks });
+      const capturedTarget = Object.freeze({ ...observedTarget, frameId: image.frameId, capturedAtUtcTicks: image.capturedAtUtcTicks });
       // Existing modules enforce the model-seen scene; v1 compares the fresh capture to the
       // approved scene digest exactly (no volatile carve-out) and refuses rather than retargeting.
       if (expected) {
-        const freshScene = createHash("sha256").update(Buffer.from(image.bytes, "base64")).digest("hex");
+        const freshScene = canonicalSceneDigest(Buffer.from(image.bytes, "base64"), image.width, image.height);
         if (freshScene !== expected.view.frameId) return { allowed: false, reason: "REFRESH_REQUIRED", delivery: "not-delivered" };
         const capturedAtMs = windowsTicksToEpochMs(image.capturedAtUtcTicks);
+        // The discovery snapshot is the host-owned observation; an absent or non-boolean
+        // foreground fact fails closed rather than being assumed.
+        const observedForeground = (found.observation as { window?: { foreground?: unknown } } | undefined)?.window?.foreground === true;
         const probe = Object.freeze({
           observedAt: Date.now(), surface: expected.view.surface, surfaceId: expected.view.surfaceId, surfaceGeneration: expected.view.surfaceGeneration,
           tabId: null, frameId: freshScene, frameCapturedAt: capturedAtMs, targetId: expected.view.targetId, processId: expected.view.processId,
           processStartTime: expected.view.processStartTime, origin: expected.view.origin, contentRect: image.bounds, dpiX: image.bounds.dpiX, dpiY: image.bounds.dpiY,
-          foreground: true, modal: "approved-target" as const, backend: expected.policy.backend, guardian: expected.policy.guardian,
+          foreground: observedForeground, modal: "approved-target" as const, backend: expected.policy.backend, guardian: expected.policy.guardian,
           containment: "unproven" as const, payloadDigest: expected.payloadDigest,
         });
         const drift = recheckInputDelivery(probe, { view: expected.view, operation: action, policy: expected.policy, payloadDigest: expected.payloadDigest, now: Date.now() });
