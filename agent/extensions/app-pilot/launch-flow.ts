@@ -48,6 +48,10 @@ export type LaunchFlowRefusalCode =
   | "LAUNCH_CREATE_FAILED"
   | "LAUNCH_CREATE_UNCERTAIN"
   | "LAUNCH_CORROBORATION_FAILED"
+  | "LAUNCH_WINDOW_NOT_FOUND"
+  | "LAUNCH_WINDOW_AMBIGUOUS"
+  | "LAUNCH_WINDOW_INVALID"
+  | "LAUNCH_WINDOW_PROBE_FAILED"
   | "LAUNCH_WINDOW_NOT_UNIQUE"
   | "LAUNCH_STOP_IDENTITY_MISMATCH"
   | "LAUNCH_CLEANUP_UNCERTAIN"
@@ -445,12 +449,27 @@ export async function launchApprovedCatalogEntry(input: {
       return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: "the created image/lifetime/session/containment is not the approved one", delivery };
     }
 
-    // 6. Require exactly one visible window for the created lifetime.
-    const windows = await input.process.windows(created.processId).catch(() => [] as readonly LaunchWindowRecord[]);
-    const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
-    if (matching.length !== 1 || !matching[0].visible || typeof matching[0].windowHandle !== "string" || !HWND.test(matching[0].windowHandle)) {
+    // 6. Require exactly one visible window for the created lifetime. A probe refusal,
+    // no eligible window and multiple candidate windows are different facts.
+    let windows: readonly LaunchWindowRecord[];
+    try {
+      windows = await input.process.windows(created.processId);
+    } catch (error) {
       const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
-      return { ok: false, code: "LAUNCH_WINDOW_NOT_UNIQUE", error: "the created process does not own exactly one visible selected window", delivery };
+      return { ok: false, code: "LAUNCH_WINDOW_PROBE_FAILED", error: error instanceof Error ? error.message : "the created window inventory could not be probed", delivery };
+    }
+    const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
+    if (matching.length === 0) {
+      const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
+      return { ok: false, code: "LAUNCH_WINDOW_NOT_FOUND", error: "the created process owns no eligible visible window", delivery };
+    }
+    if (matching.length > 1) {
+      const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
+      return { ok: false, code: "LAUNCH_WINDOW_AMBIGUOUS", error: "the created process owns more than one eligible visible window", delivery };
+    }
+    if (!matching[0]!.visible || typeof matching[0]!.windowHandle !== "string" || !HWND.test(matching[0]!.windowHandle)) {
+      const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
+      return { ok: false, code: "LAUNCH_WINDOW_INVALID", error: "the single owned window is not a valid visible window handle", delivery };
     }
 
     return {

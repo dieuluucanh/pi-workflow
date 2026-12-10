@@ -446,7 +446,7 @@ export async function resolveTargetIdentity(query: TargetIdentityQuery, options:
       executableSha256: digest.sha256,
       windowHandle: window.windowHandle,
       bounds: Object.freeze({ x: window.x, y: window.y, width: window.width, height: window.height, dpiX: window.dpiX, dpiY: window.dpiY }),
-      capturedAtUtcTicks: String(BigInt(Date.now()) * 10_000n),
+      capturedAtUtcTicks: String((BigInt(Date.now()) + 11644473600000n) * 10_000n),
     }),
   });
 }

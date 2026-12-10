@@ -176,7 +176,8 @@ test("real worker distinguishes pre-effect refusal, successful no-input, deliver
     const next = { ...input, sequence: 2 };
     const arm = { generation: 7, sequence: 1, grantSequence: next.sequence, action: "click", frameId: next.frameId, payloadDigest: next.payloadDigest, tag };
     const reply = (await pipe.request("grant-admission", envelope(next, arm))).reply;
-    assert.deepEqual(reply.admission, { kind: "input", outcome, consumedSequence: 2, stagedGuardianSequence: 1 });
+    // Delivered input carries the host read-back state; it never implies the step goal.
+    assert.deepEqual(reply.admission, { kind: "input", outcome, consumedSequence: 2, stagedGuardianSequence: 1, ...(outcome === "delivered" ? { postcondition: "unverified" } : {}) });
     assert.equal(reply.status, status); assert.equal(reply.code, code); assert.equal(reply.payload, undefined);
     if (outcome === "uncertain") assert.deepEqual(await pipe.done, [4, null]);
     else { await pipe.request("shutdown"); assert.deepEqual(await pipe.done, [0, null]); }

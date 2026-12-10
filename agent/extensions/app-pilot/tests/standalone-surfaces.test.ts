@@ -308,13 +308,16 @@ test("/app-pilot attach accepts a text-only main model when a vision broker is c
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test("text-only attach without a configured broker refuses before any human grant", async () => {
+test("text-only attach without a broker attaches the window; capture keeps its own gate", async () => {
   const f = attachFixture();
   const host = setupExtension({ model: { provider: "provider-a", id: "text-a", input: ["text"] }, attachProbe: async () => [f.record], targetProbe: async () => [f.record] });
   try {
     await host.commands["app-pilot"].handler("attach 4242", host.ctx);
-    assert.match(host.ctx.ui.notices.at(-1), /capture needs an image-capable/);
-    assert.equal(host.ctx.ui.prompts.length, 0);
+    assert.match(host.ctx.ui.notices.at(-1), /Attached fixture/);
+    assert.equal(host.ctx.ui.prompts.length, 1, "the exact human target grant is still requested");
+    // Pixel capture remains separately gated: a text-only profile has no capture route.
+    const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
+    assert.match(capture.content[0].text, /capture needs an image-capable/);
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
@@ -414,10 +417,13 @@ test("next action ordering distinguishes configuration, session surface and back
     const status = await disabled.tools.app_pilot_status.execute("status", {}, undefined, undefined, disabled.ctx);
     assert.match(status.details.nextAction, /enable AppPilot/);
   } finally { disabled.dispose(); }
-  const noVision = setupExtension({ mode: "beta", hasUI: false });
+  const noVision = setupExtension({ mode: "beta" });
   try {
     const status = await noVision.tools.app_pilot_status.execute("status", {}, undefined, undefined, noVision.ctx);
-    assert.match(status.details.nextAction, /configure workflow\.appPilot\.vision/);
+    // Attaching and non-pixel observation no longer require a broker; the separate
+    // capture/describe gates report that requirement at their own tool.
+    assert.doesNotMatch(status.details.nextAction, /configure workflow\.appPilot\.vision/);
+    assert.ok(status.details.nextAction.length > 0, "passive guidance still names the next non-vision step");
   } finally { noVision.dispose(); }
 });
 
@@ -652,7 +658,7 @@ test("a failed single-instance launch refuses and app-directed selection attache
   try {
     const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(launched.details.status, "blocked");
-    assert.match(launched.content[0].text, /LAUNCH_WINDOW_NOT_UNIQUE/);
+    assert.match(launched.content[0].text, /LAUNCH_WINDOW_NOT_FOUND/);
     assert.equal(host.ctx.ui.prompts.length, 0, "no post-binding confirmation is shown without a unique window");
     const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(selected.details.status, "ok");

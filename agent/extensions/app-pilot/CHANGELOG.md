@@ -1,5 +1,31 @@
 # Changelog
 
+## Desktop interaction repair and non-pixel observe (2026-12-10)
+
+- Refusals now carry one bounded, content-free `stage` (preflight, journal-admission,
+  worker-spawn, handshake, guardian, grant-init, operation) in the existing details/logRefusal
+  path. A failed capture fences the runtime/grant but preserves a read-only plan/step/receipt/
+  refusal/cleanup snapshot for `app_pilot_report` instead of retiring the task.
+- One clock contract: process lifetime and native frame times are .NET UTC ticks. The launch port
+  now emits the same ticks as attach/the helper; the `Date.now()*10_000` target-identity epoch and
+  the FILETIME frame-age decode are fixed; a fresh native frame passes the real TS input policy.
+- Partial startup now reports typed ownership (`no-spawn`/`closed`/`unproven`), awaits the
+  bounded drain before surfacing the failure, and releases journal custody only on proved
+  no-spawn/closed startup. An unproved spawn keeps the attempt held.
+- `app_pilot_propose` derives the host canonical disclosure action for capture/observe; a
+  model-supplied value is checked, never trusted. The pending one-use confirmation binds the
+  concrete operation, so an observe approval cannot authorize capture.
+- `app_pilot_observe` is now a separate non-pixel tool over the existing guardian-bound signed
+  discovery path. It returns bounded non-text UIA structure (control type, depth, in-scope bounds,
+  focus/password/offscreen) and never names/titles/values. Attach/select and `nextActionFor` no
+  longer require a vision broker; capture and describe keep their separate gates.
+- Launch reports zero/ambiguous/invalid/unprobed windows distinctly and uses real OS session ids
+  instead of the `SESSIONNAME` environment string.
+- Tests: registered-tool staged failures, held custody, clock vectors, operation-bound approval,
+  broker-off attach/observe with signed discovery, projector leak checks, launch window
+  distinctions. Live Notepad/VS Code/Paint and native guardian fixtures: **NOT RUN**
+  (human-consented; no interactive desktop was used).
+
 ## Launch, app-directed attach and truthful beta journal (2026-12-10)
 
 - Added `app_pilot_launch`: one saved catalog entry, no shell, unique window, one post-binding

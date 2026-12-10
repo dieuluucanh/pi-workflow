@@ -190,10 +190,21 @@ export type WindowsObservedTarget = Readonly<Rect & { frameId: string; windowHan
  * that was just taken for this proposal, so observed/bounds/DPI equality is exact;
  * authorization itself is never inferred here.
  */
-/** Windows FILETIME ticks (100 ns since 1601) to epoch milliseconds, lossless for real timestamps. */
+/**
+ * .NET UTC ticks (100 ns since 0001-01-01) to epoch milliseconds. This is the one
+ * native capture/process encoding; a FILETIME value is converted at its producer
+ * boundary instead of being guessed here. Invalid/past-boundary input yields 0 so
+ * the input policy still refuses it rather than fabricating a fresh timestamp.
+ */
+export const DOTNET_EPOCH_UNIX_MS = 62135596800000n;
 export function windowsTicksToEpochMs(ticks: string): number {
   const value = BigInt(ticks);
-  return value > 116444736000000000n ? Number((value - 116444736000000000n) / 10_000n) : 0;
+  return value > 621355968000000000n ? Number((value - 621355968000000000n) / 10_000n) : 0;
+}
+/** Unix milliseconds to the .NET UTC tick encoding used on the wire. */
+export function epochMsToWindowsTicks(ms: number): string {
+  if (!Number.isSafeInteger(ms) || ms < 0) throw new TypeError("epoch milliseconds must be a non-negative safe integer");
+  return String((BigInt(ms) + DOTNET_EPOCH_UNIX_MS) * 10_000n);
 }
 
 export function evaluateWindowsInput(target: WindowsObservedTarget, intent: InputIntent, now = Date.now()): InputDecision {

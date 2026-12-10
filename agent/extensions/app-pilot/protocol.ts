@@ -50,7 +50,8 @@ export class FrameDecoder {
   finish(): void { if (this.#buffer.length !== 0) throw new ProtocolError("truncated frame at EOF"); }
 }
 
-export interface HelperOptions { executable: string; sessionId: string; safeStatusOnly?: boolean; deadlineMs?: number; spawnProcess?: typeof spawn; platform?: NodeJS.Platform; arch?: string; signal?: AbortSignal; cleanupGuardian?: { isReady(): boolean; onLost?(handler: () => void): void; prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs: number): Promise<boolean>; armSequence?(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number, timeoutMs?: number): Promise<boolean>; injectionTag?: string; generation?: number; processId?: number; processStartUtcTicks?: string; owner?: string; session?: string }; onGuardianStop?: () => void }
+export type WorkerStartStage = "worker-spawn" | "handshake" | "guardian" | "grant-init";
+export interface HelperOptions { executable: string; sessionId: string; safeStatusOnly?: boolean; deadlineMs?: number; spawnProcess?: typeof spawn; platform?: NodeJS.Platform; arch?: string; signal?: AbortSignal; cleanupGuardian?: { isReady(): boolean; onLost?(handler: () => void): void; prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs: number): Promise<boolean>; armSequence?(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number, timeoutMs?: number): Promise<boolean>; injectionTag?: string; generation?: number; processId?: number; processStartUtcTicks?: string; owner?: string; session?: string }; onGuardianStop?: () => void; /** Bounded, content-free startup progress marker; never logs paths or payloads. */ onStage?: (stage: WorkerStartStage) => void }
 export class AppPilotClient {
   readonly #proc: ChildProcessWithoutNullStreams;
   readonly #sessionId: string;
@@ -72,23 +73,36 @@ export class AppPilotClient {
   #testTransport = false;
   #onGuardianStop: (() => void) | undefined;
   readonly #safeStatusOnly: boolean;
-  private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false) { this.#proc = proc; this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
+  readonly #stage: ((stage: WorkerStartStage) => void) | undefined;
+  private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false, onStage?: (stage: WorkerStartStage) => void) { this.#proc = proc; this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; this.#stage = onStage; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
   readonly #onParentExit = () => { this.close(); };
   static async start(options: HelperOptions): Promise<AppPilotClient> {
-    if (options.signal?.aborted) throw new ProtocolError("AppPilot helper startup cancelled");
+    const fail = (error: unknown, ownership: "no-spawn" | "closed" | "unproven"): Error => {
+      const value = error instanceof Error ? error : new ProtocolError(String(error));
+      Object.defineProperty(value, "startupOwnership", { value: ownership, enumerable: false, configurable: true });
+      return value;
+    };
+    if (options.signal?.aborted) throw fail(new ProtocolError("AppPilot helper startup cancelled"), "no-spawn");
     const selection = selectNativePlatform({ platform: options.platform, arch: options.arch });
-    if (!selection.available) throw new ProtocolError(selection.message);
-    const executable = options.spawnProcess ? path.resolve(options.executable) : (await validateNativeBundle(options.executable)).executable;
+    if (!selection.available) throw fail(new ProtocolError(selection.message), "no-spawn");
+    let executable: string;
+    try { executable = options.spawnProcess ? path.resolve(options.executable) : (await validateNativeBundle(options.executable)).executable; }
+    catch (error) { throw fail(error, "no-spawn"); }
     let signature: Buffer;
     try { const file = await open(executable, "r"); try { signature = Buffer.alloc(2); await file.read(signature, 0, 2, 0); } finally { await file.close(); } }
-    catch { throw new ProtocolError(`AppPilot helper is missing: ${executable}`); }
-    if (!hasDosMzHeader(signature!)) throw new ProtocolError(`AppPilot helper is corrupt or incompatible: ${executable}`);
+    catch { throw fail(new ProtocolError(`AppPilot helper is missing: ${executable}`), "no-spawn"); }
+    if (!hasDosMzHeader(signature!)) throw fail(new ProtocolError(`AppPilot helper is corrupt or incompatible: ${executable}`), "no-spawn");
     const deadline = options.deadlineMs ?? DEFAULT_DEADLINE_MS;
-    if (!Number.isInteger(deadline) || deadline < 1 || deadline > 60_000) throw new ProtocolError("deadline must be 1..60000ms");
+    if (!Number.isInteger(deadline) || deadline < 1 || deadline > 60_000) throw fail(new ProtocolError("deadline must be 1..60000ms"), "no-spawn");
     const spawnProcess = options.spawnProcess ?? spawn;
-    const proc = spawnProcess(executable, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams;
-    const client = new AppPilotClient(proc, options.sessionId, randomBytes(OWNER_NONCE_BYTES).toString("hex"), deadline, options.cleanupGuardian, !!options.spawnProcess || (options.platform ?? process.platform) !== "win32", options.onGuardianStop, options.safeStatusOnly ?? false);
+    const stage = (value: WorkerStartStage): void => { try { options.onStage?.(value); } catch { /* diagnostics never fail startup */ } };
+    stage("worker-spawn");
+    let proc: ChildProcessWithoutNullStreams;
+    try { proc = spawnProcess(executable, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams; }
+    catch (error) { throw fail(error, "no-spawn"); }
+    const client = new AppPilotClient(proc, options.sessionId, randomBytes(OWNER_NONCE_BYTES).toString("hex"), deadline, options.cleanupGuardian, !!options.spawnProcess || (options.platform ?? process.platform) !== "win32", options.onGuardianStop, options.safeStatusOnly ?? false, options.onStage);
     try {
+      stage("handshake");
       const hello = await Promise.race([client.request("handshake"), ...(options.signal ? [new Promise<never>((_, reject) => options.signal!.addEventListener("abort", () => reject(new ProtocolError("AppPilot helper startup cancelled")), { once: true }))] : [])]);
       if (hello.status !== "ok" || hello.owner !== client.#owner || hello.sessionId !== options.sessionId) throw new ProtocolError("AppPilot helper handshake owner/session mismatch");
       client.#workerStartUtcTicks = (hello.payload as { workerStartUtcTicks: string }).workerStartUtcTicks;
@@ -96,15 +110,22 @@ export class AppPilotClient {
       // disposable worker PID and this owner's nonce/session/generation. Injected test
       // transports remain isolated and cannot assert native readiness.
       if (!options.safeStatusOnly && !options.cleanupGuardian && !options.spawnProcess && (options.platform ?? process.platform) === "win32" && (options.arch ?? process.arch) === "x64") {
+        stage("guardian");
         const guardian = await NativeGuardianClient.start(executable, options.sessionId, client.#owner, proc.pid!, client.#workerStartUtcTicks, ++nextGuardianGeneration, Math.min(deadline, 3000));
         client.#cleanupGuardian = guardian;
       }
       client.#cleanupGuardian?.onLost?.(() => client.#onGuardianStop?.());
       return client;
-    } catch (e) { client.close(); throw e; }
+    } catch (error) {
+      // A spawned worker without a returned client must be closed and its exit/lease
+      // release proved before the lifecycle may report a clean partial startup.
+      const clean = await client.closeSafely().catch(() => false);
+      throw fail(error, clean ? "closed" : "unproven");
+    }
   }
   /** Provision a one-lifetime key through the bounded, owner/session-bound private worker control protocol. */
   async initializeGrantChannel(task: AppPilotTaskIdentity, generation: string): Promise<void> {
+    try { this.#stage?.("grant-init"); } catch { /* diagnostics only */ }
     const workerStartUtcTicks = this.#workerStartUtcTicks;
     if (this.#grantKey || this.#closed || !this.#proc.pid || !nativeTicksString(workerStartUtcTicks)) throw new ProtocolError("native grant channel cannot be initialized or rebound");
     const key = secureBytes(32);

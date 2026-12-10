@@ -38,6 +38,9 @@ import {
   windowsFrameId,
   windowsNativeHelperPath,
   windowsNativeTicks,
+  DOTNET_EPOCH_UNIX_MS,
+  epochMsToWindowsTicks,
+  windowsTicksToEpochMs,
 } from "../windows-backend.ts";
 import { AppPilotSessionRuntime } from "../runtime.ts";
 import { createHostedRuntime } from "../hosted-runtime.ts";
@@ -347,7 +350,7 @@ test("Windows HWND/tick/input specifics live behind the backend and stay bounded
   assert.throws(() => windowsNativeTicks(1.5), /lossless UTC ticks/);
   const identity = { pid: 42, processStartTime: 1234, hwnd: "18446744073709551615", identity: { kind: "win32" as const, canonicalId: "C:/APP.EXE" } };
   assert.notEqual(windowsFrameId(identity, { x: 0, y: 0, width: 10, height: 10 }, 1), windowsFrameId(identity, { x: 0, y: 0, width: 10, height: 10 }, 2));
-  const nowTicks = ((BigInt(Date.now()) + 11644473600000n) * 10_000n).toString();
+  const nowTicks = ((BigInt(Date.now()) + 62135596800000n) * 10_000n).toString();
   const target = { x: 0, y: 0, width: 100, height: 50, dpiX: 96, dpiY: 96, frameId: "a".repeat(64), windowHandle: "18446744073709551615", capturedAtUtcTicks: nowTicks };
   assert.deepEqual(evaluateWindowsInput(target, { action: "click", point: { x: 10, y: 10 } }), { allowed: true, code: "INPUT_APPROVED" });
   assert.equal(evaluateWindowsInput(target, { action: "click", point: { x: 1000, y: 10 } }).code, "INPUT_POINT_OUT_OF_BOUNDS");
@@ -358,6 +361,28 @@ test("Windows HWND/tick/input specifics live behind the backend and stay bounded
   assert.throws(() => canonicalWindowsInputPayload({ action: "type", text: "x".repeat(513) }), /bounded native input/);
   // 512 CJK characters pass the character bound but exceed the 900-byte wire bound.
   assert.throws(() => canonicalWindowsInputPayload({ action: "type", text: "\u5b57".repeat(512) }), /wire bound/);
+});
+
+test("one tick contract: native capture/process times use .NET UTC ticks and stay fresh", () => {
+  // One instant expressed in all three encodings the codebase has used.
+  const instantMs = Date.UTC(2026, 11, 10, 7, 5, 18, 767);
+  const dotnetTicks = String((BigInt(instantMs) + DOTNET_EPOCH_UNIX_MS) * 10_000n);
+  const filetimeTicks = String((BigInt(instantMs) + 11644473600000n) * 10_000n);
+  const unixTicks = String(BigInt(instantMs) * 10_000n);
+  assert.notEqual(dotnetTicks, filetimeTicks);
+  assert.notEqual(dotnetTicks, unixTicks);
+  assert.equal(windowsTicksToEpochMs(dotnetTicks), instantMs, "the .NET encoding decodes to the same Unix millisecond");
+  assert.equal(epochMsToWindowsTicks(instantMs), dotnetTicks);
+
+  // The native helper emits DateTime.UtcNow.Ticks. A frame captured at instantMs must
+  // pass the real input policy when evaluated shortly after; a stale or future frame
+  // is still refused (no re-timestamping).
+  const target = { x: 0, y: 0, width: 100, height: 50, dpiX: 96, dpiY: 96, frameId: "a".repeat(64), windowHandle: "77", capturedAtUtcTicks: dotnetTicks };
+  assert.deepEqual(evaluateWindowsInput(target, { action: "click", point: { x: 10, y: 10 } }, instantMs + 1000), { allowed: true, code: "INPUT_APPROVED" });
+  assert.equal(evaluateWindowsInput(target, { action: "click", point: { x: 10, y: 10 } }, instantMs + 6000).code, "STALE_INPUT_FRAME");
+  assert.equal(evaluateWindowsInput(target, { action: "click", point: { x: 10, y: 10 } }, instantMs - 2000).code, "STALE_INPUT_FRAME");
+  // A Unix-epoch value is not silently reinterpreted as a .NET timestamp.
+  assert.equal(windowsTicksToEpochMs(unixTicks), 0);
 });
 
 test("platform-neutral core modules contain no Windows specifics; the Windows backend holds them", async () => {

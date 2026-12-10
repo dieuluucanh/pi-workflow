@@ -154,3 +154,55 @@ test("repeated stop returns the same public promise and closes a client once", t
   await first;
   assert.equal(h.client.closeCalls, 1);
 });
+
+function startupError(ownership: "no-spawn" | "closed" | "unproven" | undefined): Error {
+  const error = new Error("fixture startup failed");
+  if (ownership) Object.defineProperty(error, "startupOwnership", { value: ownership, enumerable: false, configurable: true });
+  return error;
+}
+
+test("a proved no-spawn or closed startup failure drains cleanly", timeout, async () => {
+  for (const ownership of ["no-spawn", "closed"] as const) {
+    const stages: string[] = [];
+    const h = host({ start: async () => { throw startupError(ownership); }, onStage: (stage) => { stages.push(stage); } });
+    const owner = lifecycle(h);
+    await assert.rejects(owner.start(descriptor()));
+    assert.equal(owner.status().ownershipUncertain, false, `${ownership} ownership is proved`);
+    assert.equal(owner.status().failureStage, "worker-spawn");
+    await owner.stopAndDrain();
+    assert.ok(stages.includes("drain"), "the bounded drain still runs");
+    assert.equal(owner.status().phase, "clean");
+  }
+});
+
+test("an unproved spawned startup failure latches uncertainty and retains stage", timeout, async () => {
+  for (const ownership of ["unproven", undefined] as const) {
+    const h = host({ start: async () => { throw startupError(ownership); } });
+    const owner = lifecycle(h);
+    await assert.rejects(owner.start(descriptor()));
+    assert.equal(owner.status().ownershipUncertain, true);
+    assert.equal(owner.status().failureStage, "worker-spawn");
+    await assert.rejects(owner.stopAndDrain(), /unverifiable|uncertain/);
+    assert.equal(owner.status().phase, "blocked");
+  }
+});
+
+test("journal admission failure is named at its own stage and is not a spawn", timeout, async () => {
+  const h = host({
+    onStage: () => {},
+  });
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({
+    host: h,
+    deadlineMs: 500,
+    closeTimeoutMs: 100,
+    custody: {
+      admit: async () => { throw new Error("JOURNAL_CUSTODY_HELD"); },
+      terminal: async () => {},
+      drain: async () => {},
+      fence: () => {},
+    },
+  });
+  await assert.rejects(owner.start(descriptor()), /custody blocked/);
+  assert.equal(owner.status().failureStage, "journal-admission");
+  assert.equal(h.calls.includes("start"), false, "no spawn follows a refused admission");
+});

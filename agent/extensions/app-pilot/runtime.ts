@@ -15,7 +15,7 @@ import { APP_PILOT_ACTION_LIMIT_DEFAULT, AppPilotBackendError, type AppPilotBack
 import { canonicalWindowsInputPayload, canonicalWireApp, createWindowsAppPilotBackend, evaluateWindowsInput, windowsHelperTransportIdentity, windowsHumanInputAction, windowsNativeTicks, windowsTicksToEpochMs } from "./windows-backend.ts";
 import type { AppPilotConfigValues } from "./config.ts";
 import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
-import { AppPilotTaskLifecycle, type TaskCustodyOutcome } from "./task-lifecycle.ts";
+import { AppPilotTaskLifecycle, type LifecycleStage, type TaskCustodyOutcome } from "./task-lifecycle.ts";
 import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
 
 /** The runtime seam is the public contract itself, not a second adapter version axis. */
@@ -65,6 +65,14 @@ export class AppPilotSessionRuntime {
   readonly #privacyMaps = new Map<string, ApprovedPrivacyMap>();
   /** Construction-time beta policy; host handoff is refused while it is set. */
   readonly #betaEffects: boolean;
+  /** Bounded, content-free stage of the most recent startup/effect attempt. */
+  #startupStage: LifecycleStage = "preflight";
+  /** Finer protocol stage (handshake/guardian/grant-init) for the current attempt. */
+  #workerStage: LifecycleStage | undefined;
+  /** Stage of the last logged refusal; diagnostics only, never authority. */
+  #lastRefusalStage: LifecycleStage | null = null;
+  /** Bounded last refusal code kept independently of the evidence store lifetime. */
+  #lastRefusal: string | null = null;
 
   constructor(host: RuntimeHost, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling?: LiveRoleCeiling, trustedTask?: AppPilotTaskIdentity, config?: AppPilotConfigValues, backend?: AppPilotBackend) {
     this.#host = host;
@@ -114,6 +122,12 @@ export class AppPilotSessionRuntime {
       host: {
         isLive: () => this.#active && sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation)),
         fence: () => { this.#active = false; this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
+        onStage: (stage) => {
+          // Drain reports cleanup, not the failure boundary; keep the attempt stage.
+          if (stage === "drain") return;
+          this.#startupStage = stage;
+          if (stage === "preflight" || stage === "journal-admission" || stage === "operation") this.#workerStage = undefined;
+        },
         preflight: async (descriptor) => {
           if (!this.#helperBinding || descriptor.path !== this.#helperBinding.path) throw new Error("AppPilot helper binding changed");
           this.#helperBinding.executable = this.#helperBinding.spawnProcess ? descriptor.path : (await this.#backend.resolveAssets(descriptor.path)).executable;
@@ -122,7 +136,7 @@ export class AppPilotSessionRuntime {
           const binding = this.#helperBinding;
           if (!binding || descriptor.path !== binding.path) throw new Error("AppPilot helper binding changed");
           if (!binding.executable) throw new Error("AppPilot helper preflight did not resolve an executable");
-          return AppPilotClient.start({ executable: binding.executable, sessionId: this.identity.sessionId, ...(binding.spawnProcess ? { spawnProcess: binding.spawnProcess } : {}), ...(binding.platform ? { platform: binding.platform } : {}), ...(binding.arch ? { arch: binding.arch } : {}), ...(binding.cleanupGuardian ? { cleanupGuardian: binding.cleanupGuardian } : {}), onGuardianStop: () => this.invalidate() });
+          return AppPilotClient.start({ executable: binding.executable, sessionId: this.identity.sessionId, ...(binding.spawnProcess ? { spawnProcess: binding.spawnProcess } : {}), ...(binding.platform ? { platform: binding.platform } : {}), ...(binding.arch ? { arch: binding.arch } : {}), ...(binding.cleanupGuardian ? { cleanupGuardian: binding.cleanupGuardian } : {}), onGuardianStop: () => this.invalidate(), onStage: (stage) => { this.#workerStage = stage; this.#startupStage = stage; } });
         },
         initialize: async (client) => {
           await client.initializeGrantChannel(this.identity, this.generation);
@@ -224,18 +238,29 @@ export class AppPilotSessionRuntime {
     return Object.freeze(this.#evidence.logs.slice(0, 500).map((row) => Object.freeze({ actionId: row.actionId, frameId: row.frameId, action: row.action, outcome: row.outcome, createdAt: row.createdAt })));
   }
   async logAction(action: string, frameId: string, outcome: "captured" | "blocked" | "failed"): Promise<void> { await this.#lifecycle.runOwned(() => this.#evidence.logAction(action, frameId, outcome)); }
+  /** Bounded, content-free stage of the last startup/effect attempt for refusal details. */
+  startupStage(): LifecycleStage {
+    const failure = this.#lifecycle.status().failureStage;
+    // Custody/preflight refusals precede the worker and are the most specific fact.
+    if (failure === "preflight" || failure === "journal-admission") return failure;
+    if (this.#workerStage) return this.#workerStage;
+    return failure ?? this.#startupStage;
+  }
   /** Bounded refusal code in the existing action log; never content or secrets. */
-  logRefusal(code: string): void {
-    if (!this.#active) return;
+  logRefusal(code: string, stage?: LifecycleStage): void {
+    if (stage) this.#lastRefusalStage = stage;
     const bounded = String(code).replace(/[^A-Za-z0-9_:.-]/gu, "_").slice(0, 64);
     if (!bounded) return;
+    this.#lastRefusal = bounded;
+    if (!this.#active) return;
+    // Persist to the existing action log only while the runtime/store is live; the
+    // bounded field above keeps the refusal reportable after the store is closed.
     void this.#evidence.logAction(`refusal:${bounded}`, "none", "blocked").catch(() => {});
   }
-  /** Last bounded refusal code from the existing action log, or null. */
-  lastRefusalCode(): string | null {
-    const row = this.#evidence.logs.slice().reverse().find((entry) => entry.action.startsWith("refusal:"));
-    return row ? row.action.slice("refusal:".length) : null;
-  }
+  /** Last bounded refusal code, readable even after the runtime/store was fenced. */
+  lastRefusalCode(): string | null { return this.#lastRefusal; }
+  /** Last refusal stage even after the runtime was fenced, or null. */
+  lastRefusalStage(): LifecycleStage | null { return this.#lastRefusalStage; }
   /** Own the whole composite pipeline as one tracked lifecycle operation, registered before its first await.
    *  A refused registration (already fenced/stopped/not-live) performs no work at all and is reported as a
    *  fail-closed denial instead of a detached rejection; the pipeline body never runs in that case. The
@@ -428,7 +453,12 @@ export class AppPilotSessionRuntime {
       if (this.#helperBinding.path !== binding.path || this.#helperBinding.transportIdentity !== binding.transportIdentity) throw new Error("AppPilot helper cannot be rebound");
     } else this.#helperBinding = binding;
     try { await this.#lifecycle.start({ path: executable, transportIdentity: binding.transportIdentity }); }
-    catch (error) { void this.stopAndDrain().catch(() => {}); throw error; }
+    catch (error) {
+      // Await the bounded drain before surfacing the failure so a proved no-spawn/closed
+      // startup deterministically releases journal custody instead of racing a later attempt.
+      await this.stopAndDrain().catch(() => {});
+      throw error;
+    }
   }
   async admitNativeInput(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, frame: string, target: ExactObservedTarget, intent: InputIntent): Promise<NativeInputOutcome> {
     const capability = this.#capability("input");
@@ -565,6 +595,8 @@ export type AppPilotNativeInputExpectation = Readonly<{
 }>;
 export type AppPilotNodeCapabilityFactory = Readonly<{
   observeNative(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, deliver: (observation: unknown) => Promise<unknown>, signal?: AbortSignal): Promise<{ allowed: boolean; reason: string; delivered?: unknown }>;
+  /** Non-pixel authenticated discovery over the existing guardian-bound worker; no capture or disclosure. */
+  observeUi(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string): Promise<{ allowed: boolean; reason: string; discovery?: unknown }>;
   observe<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
   disclose<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
   act<T>(handle: object, operation: AppPilotLiveContext["operation"], target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, perform: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
@@ -660,6 +692,22 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
         runtime.invalidate();
         return { allowed: false, reason: "NATIVE_OBSERVATION_UNCERTAIN" };
       }
+    }, async () => ({ allowed: false, reason: await runtime.retiredReason(handle, target) })),
+    observeUi: (handle, target, frame) => runtime.runOwnedForLifecycle<{ allowed: boolean; reason: string; discovery?: unknown }>(async () => {
+      const context = { ...target, effect: "capture" as const, operation: "observe" as const };
+      const authorize = async () => runtime.isCurrent()
+        ? runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }))
+        : { allowed: false, reason: await runtime.retiredReason(handle, target) };
+      const decision = await authorize();
+      if (!decision.allowed) return { allowed: false, reason: decision.reason };
+      // Signed discovery only: no capture admission, evidence write or provider disclosure.
+      const admitted = await runtime.admitNativeGrant(handle, context, frame);
+      if (!admitted.allowed || !admitted.observation) return { allowed: false, reason: admitted.reason || "OBSERVATION_DENIED" };
+      const discovery = decodeDiscovery(admitted.observation, false);
+      if (!discovery) { runtime.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" }; }
+      const after = await authorize();
+      if (!after.allowed || !runtime.isCurrent()) return { allowed: false, reason: after.allowed ? "STALE_RUNTIME_IDENTITY" : after.reason };
+      return { allowed: true, reason: admitted.reason, discovery };
     }, async () => ({ allowed: false, reason: await runtime.retiredReason(handle, target) })),
     observe: (handle, target, prepare, deliver) => runtime.adapter.run({ ...target, effect: "capture", operation: "observe" }, handle, prepare, async (prepared) => deliver(prepared)),
     disclose: (handle, target, prepare, deliver) => runtime.adapter.run({ ...target, effect: "capture", operation: "capture" }, handle, prepare, async (prepared) => deliver(prepared)),

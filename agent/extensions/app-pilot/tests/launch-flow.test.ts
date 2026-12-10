@@ -108,6 +108,7 @@ function processPort(options: {
   inspectionMissing?: boolean;
   proveStopped?: boolean;
   createThrows?: boolean;
+  windowsError?: string;
 } = {}): { port: LaunchProcessPort; calls: RecordingProcess } {
   const created: Readonly<{ executable: string; args: readonly string[]; appId: string; shell?: unknown }>[] = [];
   const stops: (readonly [number, string])[] = [];
@@ -133,6 +134,7 @@ function processPort(options: {
       },
       async inspect() { return options.inspectionMissing ? undefined : inspection; },
       async windows(): Promise<readonly LaunchWindowRecord[]> {
+        if (options.windowsError) throw new Error(options.windowsError);
         return options.windows ?? [{ windowHandle: "123456", visible: true, processId: PID, processStartUtcTicks: TICKS }];
       },
       async stop(processId, ticks) { stops.push([processId, ticks] as const); },
@@ -277,7 +279,7 @@ test("the approval is consumed exactly once; a replay creates no second process"
   assert.equal(calls.created.length, 1);
 });
 
-test("a non-unique or invisible window stops only the created lifetime and reports cleanup", async () => {
+test("zero, multiple, invalid and unprobed windows are reported distinctly", async () => {
   const current = catalog();
   const two = [
     { windowHandle: "1", visible: true, processId: PID, processStartUtcTicks: TICKS },
@@ -286,21 +288,27 @@ test("a non-unique or invisible window stops only the created lifetime and repor
   const { ledger, receipt } = approval(current);
   const first = processPort({ windows: two });
   const duplicate = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: first.port });
-  assert.equal(duplicate.ok === false ? duplicate.code : "ok", "LAUNCH_WINDOW_NOT_UNIQUE");
+  assert.equal(duplicate.ok === false ? duplicate.code : "ok", "LAUNCH_WINDOW_AMBIGUOUS");
   assert.equal(duplicate.ok === false ? duplicate.delivery : "", "created-and-stopped");
   assert.deepEqual(first.calls.stops, [[PID, TICKS]]);
 
   const second = approval(current);
   const hidden = processPort({ windows: [{ windowHandle: "1", visible: false, processId: PID, processStartUtcTicks: TICKS }] });
   const invisible = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: second.receipt, ledger: second.ledger, identity: identityGuard(), process: hidden.port });
-  assert.equal(invisible.ok === false ? invisible.code : "ok", "LAUNCH_WINDOW_NOT_UNIQUE");
+  assert.equal(invisible.ok === false ? invisible.code : "ok", "LAUNCH_WINDOW_INVALID");
   assert.equal(invisible.ok === false ? invisible.delivery : "", "created-and-stopped");
 
   const third = approval(current);
   const uncertain = processPort({ windows: [], proveStopped: false });
   const unproved = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: third.receipt, ledger: third.ledger, identity: identityGuard(), process: uncertain.port });
-  assert.equal(unproved.ok === false ? unproved.code : "ok", "LAUNCH_WINDOW_NOT_UNIQUE");
+  assert.equal(unproved.ok === false ? unproved.code : "ok", "LAUNCH_WINDOW_NOT_FOUND");
   assert.equal(unproved.ok === false ? unproved.delivery : "", "created-cleanup-uncertain");
+
+  const fourth = approval(current);
+  const probeFailed = processPort({ windowsError: "LAUNCH_WINDOW_PROBE_FAILED: TARGET_PROBE_UNAVAILABLE" });
+  const unprobed = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: fourth.receipt, ledger: fourth.ledger, identity: identityGuard(), process: probeFailed.port });
+  assert.equal(unprobed.ok === false ? unprobed.code : "ok", "LAUNCH_WINDOW_PROBE_FAILED");
+  assert.equal(unprobed.ok === false ? unprobed.delivery : "", "created-and-stopped");
 });
 
 test("corroboration mismatch, missing inspection and a pid reused after creation are never a pass", async () => {

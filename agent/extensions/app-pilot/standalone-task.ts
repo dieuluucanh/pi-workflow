@@ -262,7 +262,7 @@ export class AppPilotStandaloneTaskService {
   #planApproved = false;
   #scopeApproved = false;
   /** One-use confirmations bind the human handle and the exact canonical action consumed later. */
-  readonly #sensitive = new Map<AppPilotApprovalKind, Readonly<{ handle: AppPilotApprovalHandle; exactAction: string }>>();
+  readonly #sensitive = new Map<AppPilotApprovalKind, Readonly<{ handle: AppPilotApprovalHandle; exactAction: string; operation: string }>>();
   /** Host-recorded postconditions bound to one exact receipt/step; a model claim is never accepted. */
   readonly #postconditions = new Map<string, Readonly<{ stepId: string; receiptId: string; state: "verified" | "failed" | "unverified" }>>();
   readonly #receipts: AppPilotEffectReceipt[] = [];
@@ -290,10 +290,11 @@ export class AppPilotStandaloneTaskService {
     if (!Number.isSafeInteger(maxActions) || maxActions < 1) { this.#session = undefined; return; }
     this.#session = { bindingDigest: this.#binding.digest, scopeDigest: this.#scopeDigest, planRevisionKey: this.#plan.revisionKey, stepId: this.#progress.activeStepId ?? "", destination: this.#destinationKey(), expiresAt: this.#now() + this.#host.beta.sessionMinutes * 60_000, maxActions, used: 0, consumed: new Set() };
   }
-  #sessionValid(stepId: string, canonical: string): boolean {
+  #sessionValid(stepId: string, canonical: string, operation: string): boolean {
     const session = this.#session;
     if (!session || !this.#plan || !this.#binding || !this.#scopeDigest) return false;
-    return session.bindingDigest === this.#binding.digest && session.scopeDigest === this.#scopeDigest && session.planRevisionKey === this.#plan.revisionKey && session.stepId === stepId && session.destination === this.#destinationKey() && this.#now() < session.expiresAt && session.used < session.maxActions && !session.consumed.has(canonical);
+    const key = `${operation}\u0000${canonical}`;
+    return session.bindingDigest === this.#binding.digest && session.scopeDigest === this.#scopeDigest && session.planRevisionKey === this.#plan.revisionKey && session.stepId === stepId && session.destination === this.#destinationKey() && this.#now() < session.expiresAt && session.used < session.maxActions && !session.consumed.has(key);
   }
   /** Passive session-approval counters; never mints authority. */
   sessionApprovalStatus(): Readonly<{ active: boolean; used: number; max: number; remaining: number; expiresInMs: number }> {
@@ -462,11 +463,12 @@ export class AppPilotStandaloneTaskService {
       const canonical = stepId ? canonicalEffectAction(this.#plan, input.effect, input.operation, stepId, input.input) : undefined;
       if (!canonical) return refusal("APPROVAL_ACTION_REQUIRED", `the concrete ${kind} arguments are required to match the approved one-use action`);
       if (canonical !== sensitive.exactAction) return refusal("APPROVAL_ACTION_MISMATCH", `the effect arguments do not match the canonical approved action "${sensitive.exactAction}"`);
+      if (sensitive.operation !== input.operation) return refusal("APPROVAL_ACTION_MISMATCH", `the approved one-use action is bound to operation ${sensitive.operation}, not ${input.operation}`);
       if (input.exactAction !== undefined && input.exactAction !== sensitive.exactAction) return refusal("APPROVAL_ACTION_MISMATCH", `the effect action must match the canonical approved action "${sensitive.exactAction}"`);
       if (sensitive.handle === SESSION_APPROVAL_HANDLE) {
         if (!stepId) return refusal("STEP_NOT_ACTIVE", "no active step exists for the session approval");
-        if (!this.#sessionValid(stepId, sensitive.exactAction)) return refusal("APPROVAL_REQUIRED", "the beta session approval is expired, consumed, or no longer bound to this exact plan/step/target/route");
-        this.#session!.consumed.add(sensitive.exactAction);
+        if (!this.#sessionValid(stepId, sensitive.exactAction, sensitive.operation)) return refusal("APPROVAL_REQUIRED", "the beta session approval is expired, consumed, or no longer bound to this exact plan/step/target/route/operation");
+        this.#session!.consumed.add(`${sensitive.operation}\u0000${sensitive.exactAction}`);
         this.#session!.used += 1;
         this.#sensitive.delete(kind);
       } else {
@@ -495,12 +497,13 @@ export class AppPilotStandaloneTaskService {
       if (!canonical) return refusal("APPROVAL_ACTION_REQUIRED", `the concrete ${kind} arguments are required to build the canonical one-use action`);
       if (input.exactAction !== canonical) return refusal("APPROVAL_ACTION_MISMATCH", `the model-supplied ${kind} action must equal the canonical form "${canonical}"`);
       if (this.#sensitive.has(kind)) return refusal("APPROVAL_PENDING", `a one-use ${kind} confirmation is already outstanding`);
-      if (this.#sessionValid(stepId, canonical)) {
-        this.#sensitive.set(kind, Object.freeze({ handle: SESSION_APPROVAL_HANDLE, exactAction: canonical }));
+      const operation = input.operation;
+      if (this.#sessionValid(stepId, canonical, operation)) {
+        this.#sensitive.set(kind, Object.freeze({ handle: SESSION_APPROVAL_HANDLE, exactAction: canonical, operation }));
       } else {
         const decision = await this.#approval.requestHumanApproval({ kind, binding: this.#binding, plan: this.#plan, scopeDigest: this.#scopeDigest!, exactAction: canonical });
         if (!decision.approved) return refusal(decision.reason, "the actual human did not approve this exact effect");
-        this.#sensitive.set(kind, Object.freeze({ handle: decision.handle, exactAction: canonical }));
+        this.#sensitive.set(kind, Object.freeze({ handle: decision.handle, exactAction: canonical, operation }));
       }
     }
     const receipt = this.#receipt("allowed", "EFFECT_PROPOSED", input);

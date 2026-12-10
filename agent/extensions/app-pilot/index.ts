@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_MODEL_GUIDANCE, createAppPilotProviderDescriptor } from "./contracts.ts";
 import { AppPilotSessionRuntime, parseConsentProposal, type AppPilotNativeInputExpectation, type RuntimeHost } from "./runtime.ts";
 import { AppPilotStandaloneTaskService, type AppPilotStandaloneDiagnosticsInput } from "./standalone-task.ts";
+import type { LifecycleStage } from "./task-lifecycle.ts";
 import { ScreenshotProvenanceLedger } from "./screenshot-provenance.ts";
 import { APP_PILOT_SCREENSHOT_PROVENANCE } from "./screenshot-provenance.ts";
 import { APP_PILOT_EVIDENCE_TERMS } from "./evidence-store.ts";
@@ -19,6 +20,7 @@ import { createWindowsLaunchIdentityGuard, createWindowsLaunchProcessPort } from
 import { readJournalQualification } from "./journal-qualification.ts";
 import type { JournalNativePort } from "./execution-journal.ts";
 import { createVisionBroker } from "./vision-broker.ts";
+import { projectUiObservation } from "./observation.ts";
 import { resolveHostLiveRoleCeiling } from "./host-role-ceiling.ts";
 import { windowsNativeHelperPath, canonicalWindowsInputPayload } from "./windows-backend.ts";
 import { APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS, APP_PILOT_WINDOWS_INPUT_POLICY, type AppPilotTargetView } from "./input-binding.ts";
@@ -322,6 +324,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       sessionActions: config?.beta?.sessionActions ?? 0,
       label: config?.mode === "beta" ? "beta — non-durable" : "off",
       lastRefusal: runtime?.lastRefusalCode() ?? null,
+      lastRefusalStage: runtime?.lastRefusalStage() ?? null,
     } as const;
     const snapshot = task?.diagnostics(input) ?? {
       version: 1 as const,
@@ -357,7 +360,6 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const config = currentConfig(ctx)?.value;
     if (!config?.enabled) return "enable AppPilot: node scripts/app-pilot-profile-setup.mjs --setup --apply";
     if (config.mode !== "beta") return 'set workflow.appPilot.mode to "beta" in the global settings';
-    if (!config.vision) return "configure workflow.appPilot.vision so the model can see a capture";
     // Configuration facts come first; only then the session surface. A disabled headless session must say "enable", not "interactive".
     if (!(testDependencies?.humanUI?.hasUI ?? ctx?.hasUI)) return "run AppPilot in an interactive terminal (scripts/app-pilot-launch.mjs) so it can show the target picker";
     const diagnostics = passiveDiagnostics(ctx);
@@ -376,13 +378,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   const statusTool = pi.registerTool({ name: "app_pilot_status", label: "AppPilot status", description: "Report trusted AppPilot capability availability and passive plan/approval diagnostics; performs no desktop access.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "If the human names an app, call app_pilot_launch with that app (or app_pilot_select_target if it is already open). Never ask the human to pre-open it; if it is not in the catalog, ask them to run /app-pilot apps add."], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { ensurePassiveRuntime(ctx); const descriptor = createAppPilotProviderDescriptor(); const diagnostics = passiveSnapshot(ctx); const nextAction = nextActionFor(ctx); const launchCatalog = (currentConfig(ctx)?.value.launchCatalog?.entries ?? []).map((entry) => ({ id: entry.id, appId: entry.descriptor.appId })); return textResult(JSON.stringify({ ...descriptor, task: task?.status() ?? null, grantSource, nextAction, launchCatalog, diagnostics }, null, 2), { descriptor, diagnostics, grantSource, nextAction, launchCatalog }); } });
   void statusTool;
   /** Human-owned target selection. The model can open the picker but never names a pid, path, title or region. */
-  pi.registerTool({ name: "app_pilot_select_target", label: "AppPilot select target", description: "Select one running app window by the app the human named (notepad, vscode, paint, or another exact app id), or ask the human to choose one. The model supplies no pid, path, title, coordinates or region. Requires an interactive session and a configured, credentialed vision broker.", parameters: Type.Object({ app: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Pass the app name from the human's request so AppPilot can resolve it without a PID picker."], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_select_target", label: "AppPilot select target", description: "Select one running app window by the app the human named (notepad, vscode, paint, or another exact app id), or ask the human to choose one. The model supplies no pid, path, title, coordinates or region. Attaching needs no vision broker; capture/describe keep their own separate broker requirement.", parameters: Type.Object({ app: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Pass the app name from the human's request so AppPilot can resolve it without a PID picker."], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
     const blocked = (message: string, code: string) => textResult(`AppPilot select target blocked [${code}]: ${message}`, { status: "blocked", code });
     if (!enabled(ctx)) return blocked("AppPilot is disabled or its configuration is invalid.", "APP_PILOT_DISABLED");
     if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) return blocked("interactive human target selection is unavailable.", "ATTACH_UI_UNAVAILABLE");
     if (params.app === undefined && typeof (ctx.ui as any)?.select !== "function") return blocked("interactive human target selection is unavailable.", "ATTACH_UI_UNAVAILABLE");
     if (!ctx.model) return blocked("the active model is unavailable.", "APP_PILOT_BACKEND_UNAVAILABLE");
-    if (!await visionBrokerReady(ctx)) return blocked("configure workflow.appPilot.vision with a provider credential. A model that advertises image input still never receives pixels.", "VISION_UNCONFIGURED");
     // Build the passive runtime before the inventory so status/assets/journal are real. This mints
     // no grant, starts no helper and performs no desktop access; a refusal is reported as-is.
     try { getRuntime(ctx); } catch (error) { return blocked(error instanceof Error ? error.message : "the AppPilot runtime preflight failed; run scripts/app-pilot-launch.mjs --check.", "APP_PILOT_BACKEND_UNAVAILABLE"); }
@@ -530,12 +531,18 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   pi.registerTool({ name: "app_pilot_propose", label: "AppPilot effect proposal", description: "Propose one effect inside the active approved step. A sensitive input/disclosure effect requires an exact one-use human confirmation; native input must include the concrete text/coordinates/chord arguments so the exactAction can bind them. This never dispatches a native effect.", parameters: Type.Object({ effect: Type.Union([Type.Literal("status"), Type.Literal("safe-control"), Type.Literal("capture"), Type.Literal("native-action")]), operation: Type.String({ minLength: 1, maxLength: 64 }), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), exactAction: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
     const pendingInput = params.effect === "native-action" || params.effect === "safe-control" ? nativeInputIntent(params) : undefined;
-    // The host derives the canonical one-use action from the concrete arguments; the model
-    // never has to compute the SHA-256. A model-supplied value is still checked for equality.
+    // The host derives the canonical one-use action from the concrete arguments and the
+    // approved plan destination; the model never has to compute it. Capture/disclosure
+    // yields "capture:provider/model" (standalone-task.ts). A model-supplied value is
+    // still strictly checked against the host value and can never change the destination.
     const stepId = params.stepId ?? obtained.task.progress?.activeStepId;
-    const hostExactAction = pendingInput && stepId ? obtained.task.canonicalAction({ effect: params.effect, operation: params.operation, stepId, input: pendingInput }) : undefined;
+    const hostExactAction = stepId ? obtained.task.canonicalAction({ effect: params.effect, operation: params.operation, stepId, ...(pendingInput ? { input: pendingInput } : {}) }) : undefined;
+    if (params.exactAction !== undefined && params.exactAction !== hostExactAction) {
+      const canonical = hostExactAction ? `; the canonical action is "${hostExactAction}"` : "";
+      return taskText(`AppPilot effect refused [APPROVAL_ACTION_MISMATCH]: the supplied action must equal the host-derived action${canonical}`, "APPROVAL_ACTION_MISMATCH");
+    }
     const exactAction = params.exactAction ?? hostExactAction;
-    if (pendingInput && !exactAction) return taskText("AppPilot effect refused [APPROVAL_ACTION_REQUIRED]: the concrete input arguments do not match an approved step", "APPROVAL_ACTION_REQUIRED");
+    if ((pendingInput || params.effect === "capture") && !exactAction) return taskText("AppPilot effect refused [APPROVAL_ACTION_REQUIRED]: the concrete effect arguments do not match an approved step", "APPROVAL_ACTION_REQUIRED");
     const proposed = await obtained.task.proposeEffect({ effect: params.effect, operation: params.operation, ...(params.stepId ? { stepId: params.stepId } : {}), ...(exactAction ? { exactAction } : {}), ...(pendingInput ? { input: pendingInput } : {}) });
     if (!proposed.ok) return taskText(`AppPilot effect refused [${proposed.code}]: ${proposed.message}`, proposed.code);
     return taskText({ status: "proposed", receipt: proposed.value.receipt }, "EFFECT_PROPOSED");
@@ -555,9 +562,58 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!grant || !runtime?.isCurrent()) return textResult("AppPilot apps unavailable: no current authorized target scope; no applications were scanned.", { status: "unavailable", code: "NO_ACTIVE_TARGET_GRANT" });
     return textResult(JSON.stringify({ source: "human-authorized-scope-not-os-observation", targets: [{ appId: grant.scope.appId, executable: grant.scope.executable, processId: grant.scope.processId, processStartTime: String(grant.scope.processStartTime), data: grant.scope.data, origins: grant.scope.origins, operations: grant.scope.operations, capturePolicy: grant.scope.capturePolicy ? { bounds: grant.scope.capturePolicy.bounds } : null }] }), { status: "ok" });
   } });
-  const captureTool = (name: "app_pilot_observe" | "app_pilot_capture") => pi.registerTool({ name, label: name === "app_pilot_observe" ? "AppPilot observe" : "AppPilot capture", description: "Capture the currently authorized target, mask helper-observed protected UIA rectangles before managed storage/provenance/disclosure, and send only sanitized bytes to the currently authorized vision model. Missing or uncertain required privacy metadata blocks capture.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true }, async execute(_id, _params, signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_observe", label: "AppPilot observe", description: "Observe the currently authorized target without a screenshot or provider disclosure. Uses the authenticated UIA discovery path and returns bounded non-text structure only (control type, depth, in-scope bounds, focus/password/offscreen). The approved step must authorize observe; capture and describe remain separate operations with their own gates.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, signal, _update, ctx) {
+    const current = runtime, approved = grant;
+    const block = (reason: string, status = "blocked", code = "OBSERVE_BLOCKED") => { const stage = current?.startupStage() ?? "preflight"; current?.logRefusal(code, stage); return textResult(`AppPilot observe: ${reason}`, { status, code, stage }); };
+    if (!enabled(ctx)) return block("AppPilot is disabled or configuration is invalid; no desktop access was attempted.");
+    if (attachSelection && !(await verifyAttached())) { retire(); return block("the attached target identity changed or became unverifiable; reattach explicitly.", "blocked", "REFRESH_REQUIRED"); }
+    if (!current || !approved || !current.isCurrent()) return block("no live human grant or runtime.");
+    if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI) || !ctx.model) return block("interactive UI or active model is unavailable.");
+    if (!current.isCurrentFor(ctx.model.provider, ctx.model.id)) return block("active provider/model differs from the human-authorized runtime context.");
+    if (signal?.aborted) return block("request was cancelled; no observation was dispatched.");
+    const scope: any = approved.scope;
+    if (!Array.isArray(scope.operations) || !scope.operations.includes("observe") || !scope.processStartTime || !Array.isArray(scope.data) || !scope.data.length) return block("grant does not contain a complete scoped observation target.");
+    let observeReceiptId: string | null = null;
+    if (task) {
+      const gate = task.gateEffect({ effect: "capture", operation: "observe" });
+      if (!gate.ok) {
+        const guidance = gate.code === "OPERATION_OUTSIDE_STEP"
+          ? "this step does not authorize observe; call app_pilot_capture for the already-authorized capture operation, or ask the human for a revised plan"
+          : gate.message;
+        return block(`plan/step authority refused [${gate.code}]: ${guidance}`, "blocked", gate.code);
+      }
+      observeReceiptId = gate.value.receipt?.receiptId ?? null;
+    }
+    try {
+      ctx.ui?.notify?.("AppPilot: bring the approved window to the front now; waiting up to 10 seconds for it.", "info");
+      await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
+      const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
+      const result = await currentCapabilities(current).observeUi(approved.handle, context, "app-pilot-observe");
+      if (signal?.aborted) return block("observation was cancelled; no replay.", "blocked", "OBSERVE_CANCELLED");
+      if (!result.allowed) { if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", result.reason); return block(humanReason(result.reason, result.reason), "blocked", result.reason?.startsWith("PRIVACY") ? "PRIVACY_COVERAGE_BLOCKED" : "OBSERVE_BLOCKED"); }
+      const observation = projectUiObservation(result.discovery);
+      if (!observation) { current.invalidate(); return block("the native observation reply was invalid or unverifiable.", "unavailable", "OBSERVE_UNCERTAIN"); }
+      if (observation.blockedReason) return { content: [{ type: "text" as const, text: `AppPilot observe: bounded UIA is unavailable (${observation.blockedReason}); ${observation.nodes.length} non-text nodes, truncated=${observation.truncated}. No screenshot or provider disclosure occurred.` }], details: { status: "unavailable", code: "OBSERVATION_BLOCKED", observation } };
+      // Read-only: no evidence write, no provenance, no broker request, no viewId.
+      return { content: [{ type: "text" as const, text: `AppPilot observe: ${observation.nodes.length} non-text UIA nodes in the approved window; foreground=${observation.window.foreground}, truncated=${observation.truncated}, coverage=non-text-uia. No screenshot or provider disclosure occurred.` }], details: { status: "ok", observation } };
+    } catch { const stage = current?.startupStage() ?? "operation"; current?.logRefusal("OBSERVE_UNCERTAIN", stage); return block("trusted native observation is unavailable or uncertain; no screenshot was taken.", "unavailable", "OBSERVE_UNCERTAIN"); }
+  } });
+  const captureTool = (name: "app_pilot_observe" | "app_pilot_capture") => pi.registerTool({ name, label: name === "app_pilot_observe" ? "AppPilot observe" : "AppPilot capture", description: name === "app_pilot_observe" ? "Observe the currently authorized target without a screenshot or provider disclosure. The approved step must authorize operation observe; use app_pilot_capture for the separate screenshot/disclosure operation." : "Capture the currently authorized target, mask helper-observed protected UIA rectangles before managed storage/provenance/disclosure, and send only sanitized bytes to the currently authorized vision model. Missing or uncertain required privacy metadata blocks capture. Use app_pilot_describe for the separate consented broker disclosure.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true }, async execute(_id, _params, signal, _update, ctx) {
       const current = runtime, approved = grant;
-      const block = (reason: string, status = "blocked", code = "CAPTURE_BLOCKED") => { current?.logRefusal(code); return textResult(`AppPilot ${name}: ${reason}`, { status, code }); };
+      // Bounded, content-free stage from the actual lifecycle boundary; never a path,
+      // payload, exception message, UIA text or pixel.
+      const refusalStage = (): LifecycleStage => current?.startupStage() ?? "preflight";
+      const block = (reason: string, status = "blocked", code = "CAPTURE_BLOCKED", stageOverride?: LifecycleStage) => { const stage = stageOverride ?? refusalStage(); if (!stageOverride) current?.logRefusal(code, stage); return textResult(`AppPilot ${name}: ${reason}`, { status, code, stage }); };
+      // Fence the exact runtime and grant after an uncertain native effect, but keep the
+      // task's immutable plan/step/receipt/refusal/cleanup snapshot readable through
+      // app_pilot_report. Retiring the runtime and dropping the task would erase the fault.
+      const fenceAfterFailure = (code: string, stage: LifecycleStage) => {
+        approvedViews.clear();
+        current?.logRefusal(code, stage);
+        if (current) current.invalidate();
+        grant = undefined;
+        task?.stop("capture failed; runtime and grant fenced");
+      };
       if (!enabled(ctx)) return block("AppPilot is disabled or configuration is invalid; no desktop access was attempted.");
       if (attachSelection && !(await verifyAttached())) { retire(); return block("the attached target identity changed or became unverifiable; reattach explicitly.", "blocked", "REFRESH_REQUIRED"); }
       if (!current || !approved || !current.isCurrent()) return block("no live human grant or runtime.");
@@ -572,7 +628,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       let captureReceiptId: string | null = null;
       if (task) {
         const gate = task.gateEffect({ effect: "capture", operation: name === "app_pilot_observe" ? "observe" : "capture" });
-        if (!gate.ok) return block(`plan/step authority refused [${gate.code}]: ${gate.message}`, "blocked", gate.code);
+        if (!gate.ok) {
+          const guidance = name === "app_pilot_observe" && gate.code === "OPERATION_OUTSIDE_STEP"
+            ? "this step does not authorize observe; call app_pilot_capture for the already-authorized capture operation, or ask the human for a revised plan"
+            : gate.message;
+          return block(`plan/step authority refused [${gate.code}]: ${guidance}`, "blocked", gate.code);
+        }
         captureReceiptId = gate.value.receipt?.receiptId ?? null;
       }
       try {
@@ -582,8 +643,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
         const result = await currentCapabilities(current).observeNative(approved.handle, context, "app-pilot-capture", async (image) => image, signal);
         if (signal?.aborted || !result.allowed || !result.delivered || !current.isCurrent() || runtime !== current || grant !== approved) {
-          if (signal?.aborted || !result.allowed) { retire(); }
-          return block(result.reason || (signal?.aborted ? "capture was cancelled; AppPilot evidence cleanup requested." : "capture was denied or became stale."), "blocked", result.reason?.startsWith("PRIVACY_COVERAGE_BLOCKED") ? "PRIVACY_COVERAGE_BLOCKED" : "CAPTURE_BLOCKED");
+          const failedStage = current.startupStage();
+          if (signal?.aborted || !result.allowed) { task?.noteOutcome(captureReceiptId, "blocked", result.reason || "CAPTURE_BLOCKED"); fenceAfterFailure(result.reason || "CAPTURE_BLOCKED", failedStage); }
+          return block(result.reason || (signal?.aborted ? "capture was cancelled; AppPilot evidence cleanup requested." : "capture was denied or became stale."), "blocked", result.reason?.startsWith("PRIVACY_COVERAGE_BLOCKED") ? "PRIVACY_COVERAGE_BLOCKED" : "CAPTURE_BLOCKED", failedStage);
         }
         const image = result.delivered as { mimeType: string; bytes: string; frameId: string; capturedAtUtcTicks: string; width: number; height: number; bounds: unknown };
         if (signal?.aborted || !ctx.model || !current.isCurrentFor(ctx.model.provider, ctx.model.id)) return block("request context changed before disclosure.");
@@ -611,9 +673,14 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         // vision route's permitted write). A tool result never carries them, so no provider
         // request can receive them through SDK history or a hook fallback.
         return { content: [{ type: "text" as const, text: `Authorized redacted screenshot ${record.captureId}; ${image.width}x${image.height}; ${image.mimeType}. Pixels are retained only in run-scoped redacted evidence and are not projected into tool output. View ${evidence.captureId} is bound to the active plan step; pass it as viewId for one click/type.` }], details: { status: "ok", captureId: record.captureId, viewId: evidence.captureId, sha256: record.sha256, frameId: image.frameId, observedFrameId: evidence.observedFrameId, actionId: evidence.actionId, termsRef: record.termsRef, bounds: image.bounds } };
-      } catch (error) { task?.noteOutcome(captureReceiptId, "uncertain", "CAPTURE_UNCERTAIN"); if (runtime === current) retire(); else current.invalidate(); grant = undefined; return block(error instanceof Error && /missing|corrupt|incompatible/.test(error.message) ? "trusted packaged native helper is unavailable." : "trusted native capture is unavailable or uncertain; managed evidence cleanup requested.", "unavailable"); }
+      } catch (error) {
+        const stage = current?.startupStage() ?? "operation";
+        task?.noteOutcome(captureReceiptId, "uncertain", "CAPTURE_UNCERTAIN");
+        fenceAfterFailure("CAPTURE_UNCERTAIN", stage);
+        return block(error instanceof Error && /missing|corrupt|incompatible/.test(error.message) ? "trusted packaged native helper is unavailable." : "trusted native capture is unavailable or uncertain; managed evidence cleanup requested.", "unavailable", "CAPTURE_BLOCKED", stage);
+      }
     } });
-  captureTool("app_pilot_observe"); captureTool("app_pilot_capture");
+  captureTool("app_pilot_capture");
   pi.registerTool({ name: "app_pilot_input", label: "AppPilot native input", description: "Perform one bounded human-path click or type action on the currently authorized exact target. With an active plan, the concrete arguments must match the approved canonical one-use action and a fresh model-seen viewId from app_pilot_capture/app_pilot_observe.", parameters: Type.Object({ action: Type.Union([Type.Literal("click"), Type.Literal("type")]), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, signal, _update, ctx) {
     const current = runtime, approved = grant, scope: any = approved?.scope;
     if (!enabled(ctx)) return textResult("AppPilot input blocked: AppPilot is disabled or configuration is invalid.", { status: "blocked" });
@@ -829,7 +896,6 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (masks.fallback === "title-strip" && !await confirmTitleStripDisclosure(ctx, masks.regions)) { ctx.ui.notify("AppPilot attach refused: the human did not confirm the content-surface disclosure; no grant was minted.", "warning"); return; }
         const scopeResult = buildAuthorizeScope(resolved.identity, { operations: ["observe", "capture", "click", "type"], regions: masks.regions });
         if (!scopeResult.ok) { ctx.ui.notify(`AppPilot attach refused [${scopeResult.code}]: ${scopeResult.message}`, "warning"); return; }
-        if (!await captureCapable(ctx)) { ctx.ui.notify("AppPilot attach denied: capture needs an image-capable active model or a configured vision broker with credentials.", "warning"); return; }
         attachSelection = selected.value;
         try {
           const owner = getRuntime(ctx);

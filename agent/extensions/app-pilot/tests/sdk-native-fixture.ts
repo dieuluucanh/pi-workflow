@@ -15,7 +15,7 @@ export function syntheticPng(width = 2, height = 2): string {
   return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64");
 }
 /** Current FILETIME ticks (100 ns since 1601) for fixtures that must look freshly captured. */
-export const currentNativeTicks = (): string => ((BigInt(Date.now()) + 11644473600000n) * 10_000n).toString();
+export const currentNativeTicks = (): string => ((BigInt(Date.now()) + 62135596800000n) * 10_000n).toString();
 
 export function fakeObservationPayload(wire: NativeGrantWire, target: ExactObservedTarget, badGeometry = false) {
   if (wire.purpose === "discovery") {

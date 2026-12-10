@@ -9,6 +9,8 @@ export type LifecycleStatus = Readonly<{
   pendingHooks: number;
   ownershipUncertain: boolean;
   failureCount: number;
+  /** Stage at which the most recent startup failed, if any. */
+  failureStage: LifecycleStage | null;
 }>;
 export type LifecycleHost<C extends TaskLifecycleClient> = Readonly<{
   preflight(descriptor: HelperDescriptor): void | Promise<void>;
@@ -16,7 +18,14 @@ export type LifecycleHost<C extends TaskLifecycleClient> = Readonly<{
   start(descriptor: HelperDescriptor): Promise<C>;
   initialize(client: C): Promise<void>;
   fence(): void;
+  /**
+   * Bounded, content-free progress marker for refusal diagnostics. It records only the
+   * stage name (never a path, payload, app text or exception) and has no authority.
+   */
+  onStage?(stage: LifecycleStage): void;
 }>;
+/** The ordered startup/effect boundaries a bounded refusal can name. */
+export type LifecycleStage = "preflight" | "journal-admission" | "worker-spawn" | "handshake" | "guardian" | "grant-init" | "operation" | "drain";
 export type TaskLifecycleScheduler = Readonly<{
   setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
   clearTimeout(timer: ReturnType<typeof setTimeout>): void;
@@ -69,6 +78,10 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   #mayHaveSpawned = false;
   #uncertain = false;
   #phase: LifecyclePhase = "starting";
+  #currentStage: LifecycleStage = "preflight";
+  #failureStage: LifecycleStage | undefined;
+  /** Startup ownership proved by the closing process port: no-spawn or closed. */
+  #spawnOwnershipProven: "no-spawn" | "closed" | undefined;
   #pendingHooks = 0;
   #custodyAdmission: TaskCustodyAdmission | undefined;
   #custodyTerminal = false;
@@ -95,13 +108,17 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
     }
     if (!this.#host.isLive()) return Promise.reject(new Error("AppPilot trusted preflight rejected stale runtime"));
     this.#descriptor = pinned;
+    this.#failureStage = undefined;
+    this.#spawnOwnershipProven = undefined;
     // Defer callbacks until the exact startup promise is published.
     const startup = Promise.resolve().then(async () => {
+      this.#stage("preflight");
       await this.#host.preflight(pinned);
       if (this.#fenced || this.#stop || !this.#host.isLive()) throw new Error("AppPilot lifecycle stopped during preflight");
       // Durable intent ACK precedes the first possibly effectful action (spawn).
       if (this.#custody) {
         try {
+          this.#stage("journal-admission");
           this.#custodyAdmission = await this.#custody.admit(pinned);
         } catch (error) {
           this.#phase = "blocked";
@@ -114,6 +131,7 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
         }
       }
       this.#mayHaveSpawned = true;
+      this.#stage("worker-spawn");
       const client = await this.#host.start(pinned);
       if (!client || typeof client.closeSafely !== "function") {
         this.#uncertain = true;
@@ -125,12 +143,18 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
         await this.#closeClient(client);
         throw new Error("AppPilot lifecycle stopped during helper start");
       }
+      this.#stage("grant-init");
       await this.#host.initialize(client);
       if (this.#fenced || this.#stop || !this.#host.isLive()) throw new Error("AppPilot lifecycle stopped during initialization");
       this.#phase = "running";
       return client;
     }).catch(async (error: unknown) => {
-      if (this.#mayHaveSpawned && !this.#client) this.#uncertain = true;
+      this.#failureStage = this.#currentStage;
+      // A typed startup ownership fact distinguishes a proved no-spawn / closed worker
+      // from an ambiguous spawn. Only the latter may latch lifecycle uncertainty.
+      const ownership = (error as { startupOwnership?: unknown } | undefined)?.startupOwnership;
+      if (ownership === "no-spawn" || ownership === "closed") this.#spawnOwnershipProven = ownership;
+      if (this.#mayHaveSpawned && !this.#client && !this.#spawnOwnershipProven) this.#uncertain = true;
       if (!this.#fenced && this.#phase !== "blocked") this.#phase = this.#uncertain ? "blocked" : "starting";
       // Retain custody when the terminal receipt cannot be published; never claim clean.
       if (this.#custodyAdmission && !this.#custodyTerminal) {
@@ -166,6 +190,7 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
         this.#phase = "blocked";
         throw new Error("AppPilot trusted runtime is no longer live");
       }
+      this.#stage("operation");
       return factory();
     }).then(settle, reject);
     return owned;
@@ -220,10 +245,11 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   status(): LifecycleStatus {
     let phase = this.#phase;
     if (this.#fenced && this.#phase !== "clean") phase = this.#uncertain || this.#failures.length ? "blocked" : "stopping";
-    return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length });
+    return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length, failureStage: this.#failureStage ?? null });
   }
 
   async #drainOwned(): Promise<void> {
+    this.#stage("drain");
     let failure: unknown;
     // Initiate a guardian cancellation immediately, without holding it in front of startup.
     const knownClient = this.#client;
@@ -242,7 +268,7 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
       let acknowledged = false;
       try { acknowledged = await close; } catch (error) { failure ??= error; }
       if (acknowledged !== true) { this.#uncertain = true; failure ??= new Error("guardian did not acknowledge AppPilot shutdown"); }
-    } else if (this.#mayHaveSpawned) {
+    } else if (this.#mayHaveSpawned && !this.#spawnOwnershipProven) {
       this.#uncertain = true;
       failure ??= new Error("helper may have spawned without an owned client; shutdown unverifiable");
     }
@@ -282,6 +308,11 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
     if (!this.#custody || !this.#custodyAdmission || !this.#custodyTerminal || this.#custodyDrained) return;
     await this.#custody.drain(this.#custodyAdmission, ack);
     if (ack === "drained") this.#custodyDrained = true;
+  }
+
+  #stage(stage: LifecycleStage): void {
+    this.#currentStage = stage;
+    try { this.#host.onStage?.(stage); } catch { /* diagnostics never fail the lifecycle */ }
   }
 
   #closeClient(client: C): Promise<boolean> {

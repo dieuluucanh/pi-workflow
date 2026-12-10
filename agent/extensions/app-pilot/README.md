@@ -9,7 +9,7 @@
 | Fact | State |
 | --- | --- |
 | npm publication | **Not published.** `@dieulc/app-pilot` has no registry release; no tag, publish or push was performed for it |
-| Desktop pin | **Pinned to the local tarball.** Pi Desktop's `resources/app-pilot.lock.json` is `pinned` for `0.2.0` with 251 native files and `sdk` `10.0.404`; `app-pilot:stage`, `app-pilot:verify` and `app-pilot:package:verify` pass against `dieulc-app-pilot-0.2.0.tgz` (`sha512-Xe1cqf1lsxoai7fmmz3pYVsLjgx9DtHujURrEZmqqU4uF8AESSeiWPWG01GtEWWYj3/54NxLtI2NGXl0t1U6Xg==`). Staged acceptance was not run |
+| Desktop pin | **Not refreshed for this beta.** The existing Desktop pin/tarball hash is for `0.2.0` (251 native files, `sdk` `10.0.404`, `sha512-Xe1cqf1lsxoai7fmmz3pYVsLjgx9DtHujURrEZmqqU4uF8AESSeiWPWG01GtEWWYj3/54NxLtI2NGXl0t1U6Xg==`); repacking `0.3.0-beta.1` and restaging Pi Desktop are **NOT RUN**. Regenerate with the existing AppPilot staging/verify scripts and record the new hash before installing. |
 | Native helper | **Built locally.** .NET SDK **10.0.404** at `C:\Program Files (x86)\dotnet` (not on `PATH`) produced the self-contained win-x64 helper and 251-asset runtime closure; `test:native` passed 15/15 with `APP_PILOT_HELPER_EXE`; the packed helper passed the isolated-`PATH` installed smoke with no .NET runtime. Local/unpublished; no signing or remote attestation |
 | Live desktop | **Not run.** No interactive desktop session, human consent receipt, consented browser profile or implicated app was used; no app scan, capture, real input or provider disclosure occurred |
 | Role-gate integration | Implemented as a versioned Workflow-independent surface (see below) and covered by portable/deterministic tests; it is not proof of live enforcement |
@@ -495,9 +495,19 @@ status label is “beta — non-durable”. **Do not treat a beta run as crash-s
   ACKNOWLEDGE UNKNOWN <run>/<attempt>` releases only store-level custody after a typed human
   acknowledgment. The old attempt stays held, is never authorized again, and any new action
   needs reattach plus a fresh plan/grant.
-- Capture requires an image-capable active model **or** a configured vision broker with
-  credentials. Pixels never enter tool output/history; broker disclosure is one-use per capture
-  even across tool calls.
+- Attaching a target and non-pixel `app_pilot_observe` need no vision broker.
+  `app_pilot_capture` still requires an image-capable active model **or** a configured vision
+  broker with credentials, and `app_pilot_describe` still requires the configured/credentialed
+  broker. Observe uses the signed discovery path and returns bounded non-text UIA structure
+  (never names, titles or values). Pixels never enter tool output/history; broker disclosure is
+  one-use per capture even across tool calls.
+- Recovery/takeover: `Ctrl+Alt+Pause` and real physical input pause control; a lost guardian
+  invalidates the runtime/grant and never auto-resumes. Before acknowledging unknown custody,
+  verify the exact worker/guardian process and lease state. Journal records are never deleted
+  and an uncertain attempt is never replayed.
+- Unsupported surfaces: elevated processes, unqualified packaged apps, locked/secure/disconnected
+  desktops and out-of-scope windows refuse rather than fall back. The Notepad smoke harness
+  bypass is test-only and is not release evidence.
 - Electron/Chromium capture is gated by a live client-area/UIA fidelity check. If it fails the
   app is blocked (`CAPTURE_FIDELITY_UNPROVEN`/`UIA_CONTENT_UNVERIFIED`) rather than silently
   capturing a black client. `scripts/app-pilot-capture-fidelity.mjs <pid>` is a human-only

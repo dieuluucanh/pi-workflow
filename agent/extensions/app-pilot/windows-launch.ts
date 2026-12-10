@@ -22,8 +22,18 @@ const POWERSHELL = process.env.SystemRoot
 const POLL_MS = 250;
 const WINDOW_WAIT_MS = 10_000;
 
-function sessionId(): string {
-  return process.env.SESSIONNAME ?? "console";
+let cachedSessionId: string | undefined;
+/**
+ * Real OS session id of the launcher process (not the terminal name). The catalog
+ * check compares this with the created process's own SessionId; a name fallback is
+ * never treated as a session proof.
+ */
+async function currentSessionId(): Promise<string> {
+  if (cachedSessionId) return cachedSessionId;
+  const stdout = await runPowerShell("[string](Get-Process -Id $PID).SessionId");
+  if (!/^[0-9]{1,10}$/u.test(stdout)) throw new Error("LAUNCH_SESSION_UNVERIFIABLE");
+  cachedSessionId = stdout;
+  return stdout;
 }
 
 function escapePowerShell(value: string): string {
@@ -37,7 +47,7 @@ async function runPowerShell(script: string): Promise<string> {
 
 async function processStartTicks(processId: number): Promise<string | undefined> {
   try {
-    const stdout = await runPowerShell(`$p = Get-Process -Id ${processId} -ErrorAction Stop; [string]$p.StartTime.ToFileTimeUtc()`);
+    const stdout = await runPowerShell(`$p = Get-Process -Id ${processId} -ErrorAction Stop; [string]$p.StartTime.ToUniversalTime().Ticks`);
     return /^[1-9][0-9]{0,19}$/u.test(stdout) ? stdout : undefined;
   } catch { return undefined; }
 }
@@ -50,7 +60,7 @@ async function inspectProcess(processId: number): Promise<LaunchProcessInspectio
     "$hash = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant()",
     "$sig = Get-AuthenticodeSignature -LiteralPath $image",
     "$cert = $sig.SignerCertificate",
-    "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToFileTimeUtc(); imagePath = $image; fileDigest = $hash; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } } | ConvertTo-Json -Compress",
+    "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $image; fileDigest = $hash; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } } | ConvertTo-Json -Compress",
   ].join("; ");
   let parsed: any;
   try { parsed = JSON.parse(await runPowerShell(script)); } catch { return undefined; }
@@ -61,7 +71,7 @@ async function inspectProcess(processId: number): Promise<LaunchProcessInspectio
     imagePath: parsed.imagePath,
     fileDigest: parsed.fileDigest,
     authenticode: typeof parsed.publisher === "string" && parsed.publisher && typeof parsed.signer === "string" && parsed.signer ? Object.freeze({ valid: parsed.status === "Valid", publisher: parsed.publisher, signer: parsed.signer }) : null,
-    sessionId: sessionId(),
+    sessionId: /^[0-9]{1,10}$/u.test(String(parsed.session)) ? String(parsed.session) : "",
     contained: true,
     elevated: false,
   });
@@ -90,7 +100,7 @@ export function createWindowsLaunchIdentityGuard(): LaunchIdentityGuard {
         fileDigest: identity.fileDigest,
         authenticode: Object.freeze({ valid: true, publisher: identity.publisher, signer: identity.signer }),
         elevated: false,
-        sessionId: sessionId(),
+        sessionId: await currentSessionId(),
       });
     },
     async holdExclusion(entry: AppPilotLaunchCatalogEntry) {
@@ -132,12 +142,19 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
     },
     async windows(processId: number): Promise<readonly LaunchWindowRecord[]> {
       const deadline = Date.now() + WINDOW_WAIT_MS;
+      let probeFailure: string | undefined;
       for (;;) {
-        const probed = await probeAttachCandidates({ processId }).catch(() => undefined);
-        if (probed?.ok && probed.value.length) {
+        const probed = await probeAttachCandidates({ processId }).catch((error: unknown) => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE", message: error instanceof Error ? error.message : "probe failed" }));
+        if (probed.ok && probed.value.length) {
           return Object.freeze(probed.value.map((candidate) => Object.freeze({ windowHandle: candidate.windowHandle, visible: true, processId: candidate.processId, processStartUtcTicks: candidate.processStartUtcTicks })));
         }
-        if (Date.now() >= deadline) return Object.freeze([]);
+        if (!probed.ok) probeFailure = probed.code;
+        if (Date.now() >= deadline) {
+          // A refused probe is not the same fact as an app that has no window; the
+          // launch flow must not report the latter as an exited/absent window.
+          if (probeFailure) throw new Error(`LAUNCH_WINDOW_PROBE_FAILED: ${probeFailure}`);
+          return Object.freeze([]);
+        }
         await new Promise<void>((resolve) => { setTimeout(resolve, POLL_MS); });
       }
     },

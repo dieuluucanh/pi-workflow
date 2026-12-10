@@ -819,6 +819,10 @@ class AppPilotTaskLifecycle {
     #mayHaveSpawned = false;
     #uncertain = false;
     #phase = "starting";
+    #currentStage = "preflight";
+    #failureStage;
+    /** Startup ownership proved by the closing process port: no-spawn or closed. */
+    #spawnOwnershipProven;
     #pendingHooks = 0;
     #custodyAdmission;
     #custodyTerminal = false;
@@ -848,14 +852,18 @@ class AppPilotTaskLifecycle {
         if (!this.#host.isLive())
             return Promise.reject(new Error("AppPilot trusted preflight rejected stale runtime"));
         this.#descriptor = pinned;
+        this.#failureStage = undefined;
+        this.#spawnOwnershipProven = undefined;
         // Defer callbacks until the exact startup promise is published.
         const startup = Promise.resolve().then(async () => {
+            this.#stage("preflight");
             await this.#host.preflight(pinned);
             if (this.#fenced || this.#stop || !this.#host.isLive())
                 throw new Error("AppPilot lifecycle stopped during preflight");
             // Durable intent ACK precedes the first possibly effectful action (spawn).
             if (this.#custody) {
                 try {
+                    this.#stage("journal-admission");
                     this.#custodyAdmission = await this.#custody.admit(pinned);
                 }
                 catch (error) {
@@ -869,6 +877,7 @@ class AppPilotTaskLifecycle {
                 }
             }
             this.#mayHaveSpawned = true;
+            this.#stage("worker-spawn");
             const client = await this.#host.start(pinned);
             if (!client || typeof client.closeSafely !== "function") {
                 this.#uncertain = true;
@@ -880,13 +889,20 @@ class AppPilotTaskLifecycle {
                 await this.#closeClient(client);
                 throw new Error("AppPilot lifecycle stopped during helper start");
             }
+            this.#stage("grant-init");
             await this.#host.initialize(client);
             if (this.#fenced || this.#stop || !this.#host.isLive())
                 throw new Error("AppPilot lifecycle stopped during initialization");
             this.#phase = "running";
             return client;
         }).catch(async (error) => {
-            if (this.#mayHaveSpawned && !this.#client)
+            this.#failureStage = this.#currentStage;
+            // A typed startup ownership fact distinguishes a proved no-spawn / closed worker
+            // from an ambiguous spawn. Only the latter may latch lifecycle uncertainty.
+            const ownership = error?.startupOwnership;
+            if (ownership === "no-spawn" || ownership === "closed")
+                this.#spawnOwnershipProven = ownership;
+            if (this.#mayHaveSpawned && !this.#client && !this.#spawnOwnershipProven)
                 this.#uncertain = true;
             if (!this.#fenced && this.#phase !== "blocked")
                 this.#phase = this.#uncertain ? "blocked" : "starting";
@@ -925,6 +941,7 @@ class AppPilotTaskLifecycle {
                 this.#phase = "blocked";
                 throw new Error("AppPilot trusted runtime is no longer live");
             }
+            this.#stage("operation");
             return factory();
         }).then(settle, reject);
         return owned;
@@ -988,9 +1005,10 @@ class AppPilotTaskLifecycle {
         let phase = this.#phase;
         if (this.#fenced && this.#phase !== "clean")
             phase = this.#uncertain || this.#failures.length ? "blocked" : "stopping";
-        return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length });
+        return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length, failureStage: this.#failureStage ?? null });
     }
     async #drainOwned() {
+        this.#stage("drain");
         let failure;
         // Initiate a guardian cancellation immediately, without holding it in front of startup.
         const knownClient = this.#client;
@@ -1021,7 +1039,7 @@ class AppPilotTaskLifecycle {
                 failure ??= new Error("guardian did not acknowledge AppPilot shutdown");
             }
         }
-        else if (this.#mayHaveSpawned) {
+        else if (this.#mayHaveSpawned && !this.#spawnOwnershipProven) {
             this.#uncertain = true;
             failure ??= new Error("helper may have spawned without an owned client; shutdown unverifiable");
         }
@@ -1070,6 +1088,13 @@ class AppPilotTaskLifecycle {
         await this.#custody.drain(this.#custodyAdmission, ack);
         if (ack === "drained")
             this.#custodyDrained = true;
+    }
+    #stage(stage) {
+        this.#currentStage = stage;
+        try {
+            this.#host.onStage?.(stage);
+        }
+        catch { /* diagnostics never fail the lifecycle */ }
     }
     #closeClient(client) {
         const existing = this.#clients.get(client);
