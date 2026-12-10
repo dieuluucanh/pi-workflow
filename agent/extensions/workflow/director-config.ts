@@ -7,8 +7,8 @@
  * and never throws (a broken setting must not block a session).
  *
  * The failure policy is fixed, not a setting: a reviewer failure/exhaustion
- * redispatches up to `maxPlannerAttempts` then stops; an incomplete run is
- * retried once then stops; the review entitlement is `workflow.reviewMode`.
+ * stops automatic repetition and the operator decides the next action; an
+ * incomplete run is terminal. The review entitlement is `workflow.reviewMode`.
  */
 
 import * as fs from "node:fs";
@@ -24,14 +24,6 @@ export interface DirectorConfig {
   /** `roadmap` = one human approval up front; `milestone` = per Plan N. */
   gate: DirectorGate;
   maxMilestones: number;
-  maxPlannerAttempts: number;
-  maxOrchestratorAttempts: number;
-  maxQuestionsPerMilestone: number;
-  maxPlanFeedbackRounds: number;
-  /** Completed content audits per bound artifact for a root re-review. */
-  maxReviewAttempts: number;
-  /** Infrastructure retries per bound artifact for a root re-review. */
-  maxReviewRetries: number;
   plannerTimeoutMs: number;
   orchestratorTimeoutMs: number;
 }
@@ -39,12 +31,6 @@ export interface DirectorConfig {
 export const DEFAULT_DIRECTOR_CONFIG: DirectorConfig = {
   gate: "roadmap",
   maxMilestones: 12,
-  maxPlannerAttempts: 3,
-  maxOrchestratorAttempts: 2,
-  maxQuestionsPerMilestone: 12,
-  maxPlanFeedbackRounds: 5,
-  maxReviewAttempts: 2,
-  maxReviewRetries: 3,
   plannerTimeoutMs: 1_800_000,
   orchestratorTimeoutMs: 5_400_000,
 };
@@ -156,54 +142,6 @@ export function readDirectorConfig(
         DEFAULT_DIRECTOR_CONFIG.maxMilestones,
         1,
         50,
-        diagnostics,
-      ),
-      maxPlannerAttempts: numberField(
-        merged,
-        "maxPlannerAttempts",
-        DEFAULT_DIRECTOR_CONFIG.maxPlannerAttempts,
-        1,
-        5,
-        diagnostics,
-      ),
-      maxOrchestratorAttempts: numberField(
-        merged,
-        "maxOrchestratorAttempts",
-        DEFAULT_DIRECTOR_CONFIG.maxOrchestratorAttempts,
-        1,
-        3,
-        diagnostics,
-      ),
-      maxQuestionsPerMilestone: numberField(
-        merged,
-        "maxQuestionsPerMilestone",
-        DEFAULT_DIRECTOR_CONFIG.maxQuestionsPerMilestone,
-        1,
-        40,
-        diagnostics,
-      ),
-      maxPlanFeedbackRounds: numberField(
-        merged,
-        "maxPlanFeedbackRounds",
-        DEFAULT_DIRECTOR_CONFIG.maxPlanFeedbackRounds,
-        1,
-        10,
-        diagnostics,
-      ),
-      maxReviewAttempts: numberField(
-        merged,
-        "maxReviewAttempts",
-        DEFAULT_DIRECTOR_CONFIG.maxReviewAttempts,
-        1,
-        5,
-        diagnostics,
-      ),
-      maxReviewRetries: numberField(
-        merged,
-        "maxReviewRetries",
-        DEFAULT_DIRECTOR_CONFIG.maxReviewRetries,
-        1,
-        10,
         diagnostics,
       ),
       plannerTimeoutMs: numberField(

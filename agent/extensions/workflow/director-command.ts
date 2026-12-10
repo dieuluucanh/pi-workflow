@@ -84,7 +84,7 @@ export const DIRECTOR_VERBS: readonly DirectorVerbSpec[] = [
   {
     name: "retry",
     usage: "/director retry",
-    summary: "Retry the current milestone under its existing role cap.",
+    summary: "Retry the current milestone under the normal recovery preflight.",
     group: "control",
   },
   {

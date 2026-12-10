@@ -8,7 +8,6 @@
  * legal next action.
  */
 
-import type { DirectorConfig } from "./director-config.ts";
 import type {
   DirectorMilestone,
   DirectorRun,
@@ -208,24 +207,26 @@ export function isInfrastructureReviewFailure(
   return kindValue !== undefined;
 }
 
+export type DirectorReviewOrigin = "host" | "model";
+
 export type DirectorReviewAdmissionCode =
   | "no_run"
   | "not_plan_ready"
   | "live_child"
   | "review_active"
   | "custody_release_pending"
-  | "review_attempt_cap"
-  | "review_retry_cap"
   | "artifact_missing"
   | "artifact_unreadable"
   | "artifact_changed"
-  | "already_approved";
+  | "already_approved"
+  | "model_review_requires_operator";
 
 export interface DirectorReviewAdmissionInput {
   liveChild: boolean;
   activeReview: boolean;
   custodyBlocker: boolean;
-  config: Pick<DirectorConfig, "maxReviewAttempts" | "maxReviewRetries">;
+  /** `host` = the operator's /director review; `model` = a tool/wake call. */
+  origin: DirectorReviewOrigin;
 }
 
 export type DirectorReviewAdmission =
@@ -289,19 +290,17 @@ export function directorReviewAdmission(
       reason: `Milestone ${ref} has no bound plan artifact.`,
     };
   }
-  const failed = row.reviewVerdict === "failed";
-  if (failed && (row.reviewRetries ?? 0) >= input.config.maxReviewRetries) {
+  // A model/wake call must not re-audit bytes that already produced a terminal
+  // failed/rejected verdict. Only the operator's /director review may retry the
+  // exact bound artifact.
+  if (
+    input.origin === "model" &&
+    (row.reviewVerdict === "failed" || row.reviewVerdict === "rejected")
+  ) {
     return {
       ok: false,
-      code: "review_retry_cap",
-      reason: `Milestone ${ref} used ${row.reviewRetries ?? 0}/${input.config.maxReviewRetries} infrastructure retries. Close it UNDONE with /director skip or start a new Director run.`,
-    };
-  }
-  if (!failed && (row.reviewAttempts ?? 0) >= input.config.maxReviewAttempts) {
-    return {
-      ok: false,
-      code: "review_attempt_cap",
-      reason: `Milestone ${ref} used ${row.reviewAttempts ?? 0}/${input.config.maxReviewAttempts} review audits. Close it UNDONE with /director skip or start a new Director run.`,
+      code: "model_review_requires_operator",
+      reason: `Milestone ${ref} already has a ${row.reviewVerdict} verdict for this exact artifact; run /director review to retry it, or act on the review changes.`,
     };
   }
   return { ok: true };
@@ -367,21 +366,16 @@ export function recordDirectorReview(
 /** One bounded next-action line for status and wakes. */
 export function directorReviewNextAction(
   row: DirectorMilestone | undefined,
-  config: Pick<DirectorConfig, "maxReviewAttempts" | "maxReviewRetries">,
 ): string {
   if (!row) return "director_retry (no open milestone)";
   if (row.reviewVerdict === "approved" || row.reviewVerdict === "off") {
     return "director_approve";
   }
   if (row.reviewVerdict === "failed") {
-    return (row.reviewRetries ?? 0) < config.maxReviewRetries
-      ? "director_review"
-      : "review_retry_cap: /director skip or a new Director run";
+    return "director_review (operator) or /director skip";
   }
   if (row.reviewVerdict === "rejected") {
-    return (row.reviewAttempts ?? 0) >= config.maxReviewAttempts
-      ? "planner_attempt_cap: /director skip or a new Director run"
-      : "director_feedback (retained Planner) or director_retry";
+    return "director_feedback (retained Planner) or director_retry";
   }
   return "director_retry (no review verdict)";
 }
@@ -397,7 +391,7 @@ export function directorPlanReadyWake(
   if (verdict === "failed") {
     return `Plan ready but the review failed${
       failure ? ` (${failure.kind}: ${failure.reason})` : ""
-    }. Call director_review to re-audit the exact plan.`;
+    }. The operator must run /director review to retry the exact plan, or /director skip to close it UNDONE.`;
   }
   return "Plan ready with review changes. Call director_feedback (retained Planner) or director_retry.";
 }
@@ -405,7 +399,6 @@ export function directorPlanReadyWake(
 /** Bounded status line: at most 3 findings / ~400 chars plus the counts. */
 export function directorReviewStatusLine(
   row: DirectorMilestone,
-  config: Pick<DirectorConfig, "maxReviewAttempts" | "maxReviewRetries">,
 ): string {
   const findings = row.review?.findings ?? [];
   const preview = findings
@@ -418,8 +411,8 @@ export function directorReviewStatusLine(
     ...(row.review?.failure === undefined
       ? []
       : [`failure ${row.review.failure.kind}: ${row.review.failure.reason}`]),
-    `attempts ${row.reviewAttempts ?? 0}/${config.maxReviewAttempts}`,
-    `retries ${row.reviewRetries ?? 0}/${config.maxReviewRetries}`,
+    `attempts ${row.reviewAttempts ?? 0}`,
+    `retries ${row.reviewRetries ?? 0}`,
     ...(row.review?.modelLabel
       ? [
           `model ${row.review.modelLabel}${
@@ -431,7 +424,7 @@ export function directorReviewStatusLine(
       ? []
       : [`findings ${row.review.findingCount}`]),
     ...(preview ? [preview] : []),
-    `next ${directorReviewNextAction(row, config)}`,
+    `next ${directorReviewNextAction(row)}`,
   ]
     .join(" · ")
     .slice(0, 600);

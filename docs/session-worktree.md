@@ -154,7 +154,10 @@ keeps the warm session; resume writes `running` on the same node.
   direct-child only; `s` is routed through the owning parent. Rows held by a
   pause name that scope and its resume route. `/worktree status` prints the
   compact form, `/worktree tree` the full tree (max 40 rows), and `/worktree
-  show <nodeId>` one node's detail (session file, progress, refs).
+  show <nodeId>` one node's detail (session file, progress, refs). A failed
+  Director child stops automatic repetition; coordinate recovery through the
+  Director owner with `/director retry` or `/director review`, not a worktree
+  key.
 - **Compact vs expanded.** Compact surfaces (pinned widget, `/worktree status`,
   the collapsed overlay) show the root, the direct children and their **live**
   nested sessions — `starting`, `running`, `pausing`, `paused` and `settling`,
@@ -173,8 +176,8 @@ keeps the warm session; resume writes `running` on the same node.
 Recursive `worktree_spawn` beyond depth 2, explorer or director worktree nodes
 (the Director is a root mode); a mailbox with messages/cursors; leases/
 heartbeats/frozen mode; crash recovery and orchestrator holds; pruning/archive;
-configurable caps (v2 uses constants); mapping `workflow-managed-session` to a
-worktree identity.
+configurable worktree caps (v2 uses constants; Director interaction caps are
+not worktree limits); mapping `workflow-managed-session` to a worktree identity.
 
 ## Testing
 

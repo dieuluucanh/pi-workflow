@@ -1,5 +1,5 @@
 /**
- * Workflow Extension — Planner child caps and failure reports.
+ * Workflow Extension — Planner child admission and failure reports.
  */
 
 import { test } from "node:test";
@@ -8,8 +8,15 @@ import assert from "node:assert/strict";
 import {
   dispatchPlannerChild,
   failedPlannerReport,
-  plannerFeedbackAllowed,
 } from "./director-child-controller.ts";
+import type { CreateOrchestratorChildResult } from "./orchestrator-child-session.ts";
+
+const created: CreateOrchestratorChildResult = {
+  ok: true,
+  child: { sessionFile: "/tmp/child.jsonl" } as never,
+  generation: "g",
+  composition: { generation: "g" } as never,
+};
 
 const base = {
   cwd: "/work",
@@ -23,29 +30,15 @@ const base = {
   milestoneText: "Plan milestone 2",
   roadmapPath: "/work/.pi/plans/roadmap.md",
   reviewRequired: true,
-  questionsAsked: 0,
-  maxQuestions: 4,
-  plannerAttempts: 3,
-  maxPlannerAttempts: 3,
-  create: async () => {
-    throw new Error("must not create");
-  },
+  questionsAsked: 40,
+  create: async () => created,
 };
 
-test("the planner attempt cap refuses before a child is created", async () => {
+test("a high observed question count never refuses a Planner dispatch", async () => {
   const result = await dispatchPlannerChild(base);
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.code, "planner_cap");
-});
-
-test("the feedback cap refuses a re-prompt", () => {
-  const result = plannerFeedbackAllowed({
-    milestoneRef: "2",
-    feedbackRounds: 5,
-    maxFeedbackRounds: 5,
-  });
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.code, "feedback_cap");
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.lineage.role, "planner");
 });
 
 test("a failed planner report is a failed record", () => {

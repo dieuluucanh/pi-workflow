@@ -386,7 +386,7 @@ test("run v2: attempt identity and outcome fields round-trip", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(bound.value, "1", {
     attemptId: "a1",
   });
   assert.equal(begun.ok, true);
@@ -415,7 +415,7 @@ test("run v2: a stale attempt cannot rewrite the current outcome", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(bound.value, "1", {
     attemptId: "a2",
   });
   assert.equal(begun.ok, true);
@@ -437,7 +437,7 @@ test("retry by role keeps a reviewed plan for an Orchestrator retry", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const planner = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const planner = beginPlanner(bound.value, "1", {
     attemptId: "a1",
   });
   assert.equal(planner.ok, true);
@@ -464,12 +464,9 @@ test("retry by role keeps a reviewed plan for an Orchestrator retry", () => {
   const approved = approveMilestone(delivered.value, "1");
   assert.equal(approved.ok, true);
   if (!approved.ok) return;
-  const orchestrator = beginOrchestrator(
-    approved.value,
-    "1",
-    { attemptId: "attempt-orch" },
-    { maxOrchestratorAttempts: 2 },
-  );
+  const orchestrator = beginOrchestrator(approved.value, "1", {
+    attemptId: "attempt-orch",
+  });
   assert.equal(orchestrator.ok, true);
   if (!orchestrator.ok) return;
   const failed = failMilestone(orchestrator.value, "1", "no report");
@@ -499,7 +496,7 @@ test("retry by role restarts the Planner when authority is missing", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(bound.value, "1", {
     attemptId: "a1",
   });
   assert.equal(begun.ok, true);
@@ -522,7 +519,7 @@ test("approval is non-executable without an approved verdict", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(bound.value, "1", {
     attemptId: "a1",
   });
   assert.equal(begun.ok, true);
@@ -583,7 +580,7 @@ test("approval rejects a missing verdict in roadmap-gate mode", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(bound.value, "1", {
     attemptId: "a1",
   });
   assert.equal(begun.ok, true);

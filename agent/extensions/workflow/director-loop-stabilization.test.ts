@@ -629,8 +629,6 @@ test("a retained print-mode orchestrator child is admitted; a root is not", () =
     milestoneText: "F0",
     planPath: ".pi/plans/f0.md",
     planHash: "abc",
-    orchestratorAttempts: 0,
-    maxOrchestratorAttempts: 2,
     runId: "run-1",
     rowRef: "1",
     attemptId: "1-orchestrator-1",

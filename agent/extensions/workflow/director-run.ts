@@ -2,9 +2,9 @@
  * Workflow Extension — Director run record.
  *
  * The approved roadmap is the source document; the model supplies the
- * milestones. This module owns the pure milestone state machine, the caps, the
- * TODO projection and the fail-closed restore codec. It never touches a
- * session, a child or the filesystem.
+ * milestones. This module owns the pure milestone state machine, the structural
+ * bounds, the TODO projection and the fail-closed restore codec. It never
+ * touches a session, a child or the filesystem.
  */
 
 import {
@@ -206,10 +206,6 @@ export function directorSamePlanProvenanceMissing(row: DirectorMilestone): boole
 
 export interface DirectorRunCaps {
   maxMilestones: number;
-  maxPlannerAttempts: number;
-  maxOrchestratorAttempts: number;
-  maxQuestionsPerMilestone: number;
-  maxPlanFeedbackRounds: number;
 }
 
 export type DirectorRunValidation<T> =
@@ -333,7 +329,8 @@ export function bindMilestones(
  * - A milestone with an approved/orchestrator phase retries the Orchestrator
  *   on the SAME unchanged plan when the review verdict still authorizes it.
  * - Anything else restarts the Planner.
- * The attempt counters are never reset: retry consumes the same budget.
+ * The attempt counters are observations only: they are never reset by a retry
+ * and never gate a new admission.
  */
 export function retryDirectorRow(
   run: DirectorRun,
@@ -395,14 +392,13 @@ export function retryDirectorRow(
 
 /**
  * Preflight a retry before any custody release or row mutation. A failed
- * verdict needs the exact-artifact re-review, and an exhausted role budget
- * must be reported without losing the bound artifact.
+ * verdict needs the exact-artifact re-review; the caller still owns the
+ * custody, plan and baseline checks.
  */
 export function retryDirectorPreflight(
   run: DirectorRun,
   ref: string,
   input: { role: "planner" | "orchestrator"; preservePlan?: boolean },
-  caps: Pick<DirectorRunCaps, "maxPlannerAttempts" | "maxOrchestratorAttempts">,
 ): DirectorRunValidation<{ role: "planner" | "orchestrator"; preservePlan: boolean }> {
   if (run.phase === "incomplete") {
     return {
@@ -420,18 +416,6 @@ export function retryDirectorPreflight(
     return {
       ok: false,
       reason: `review_retry_requires_review: milestone ${ref} needs director_review for the exact plan, not a new Planner attempt`,
-    };
-  }
-  const used =
-    input.role === "planner" ? row.plannerAttempts : row.orchestratorAttempts;
-  const cap =
-    input.role === "planner"
-      ? caps.maxPlannerAttempts
-      : caps.maxOrchestratorAttempts;
-  if (used >= cap) {
-    return {
-      ok: false,
-      reason: `${input.role}_attempt_cap: milestone ${ref} used ${used}/${cap}; close it UNDONE with /director skip or start a new Director run`,
     };
   }
   return {
@@ -475,19 +459,12 @@ export function isLiveTurnStatus(status: DirectorMilestoneStatus): boolean {
 export function beginPlanner(
   run: DirectorRun,
   ref: string,
-  caps: Pick<DirectorRunCaps, "maxPlannerAttempts">,
   input: { nodeId?: string; attemptId?: string; turnToken?: string } = {},
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
   if (terminal(row.status)) {
     return { ok: false, reason: `milestone ${ref} is already ${row.status}` };
-  }
-  if (row.plannerAttempts >= caps.maxPlannerAttempts) {
-    return {
-      ok: false,
-      reason: `milestone ${ref} reached its Planner attempt cap (${caps.maxPlannerAttempts})`,
-    };
   }
   const attemptId =
     input.attemptId ?? `${ref}-planner-${row.plannerAttempts + 1}`;
@@ -667,39 +644,43 @@ export function approveMilestone(
 }
 
 /**
- * Release a provisional attempt that never prompted (a typed admission
- * refusal). The reservation is rolled back so a refused admission does not
- * spend the row's attempt budget; attempt history keeps every ADMITTED turn.
+ * Restore the row after a CONFIRMED pre-prompt non-start (a typed admission
+ * refusal). This is a status restore, not a refund: the reservation and its
+ * counter stay in the ledger so a retry obtains a fresh attempt id instead of
+ * recycling this one. Nothing here is proof that a child was drained, and a
+ * refused launch is not a settlement or an acceptance receipt.
  */
 export function releaseProvisionalAttempt(
   run: DirectorRun,
   ref: string,
-  input: { attemptId: string; role: "planner" | "orchestrator" },
+  input: {
+    attemptId: string;
+    role: "planner" | "orchestrator";
+    /** The exact reserved turn; a mismatched token is never restored. */
+    turnToken?: string;
+  },
 ): DirectorRun {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return run;
   if (row.currentAttemptId !== input.attemptId) return run;
-  return update(run, ref, (current) => {
-    const attempts = current.attempts.filter(
-      (attempt) => attempt.attemptId !== input.attemptId,
-    );
-    return {
-      ...current,
-      status: input.role === "orchestrator" ? "approved" : "pending",
-      attempts,
-      plannerAttempts:
-        input.role === "planner"
-          ? Math.max(0, current.plannerAttempts - 1)
-          : current.plannerAttempts,
-      orchestratorAttempts:
-        input.role === "orchestrator"
-          ? Math.max(0, current.orchestratorAttempts - 1)
-          : current.orchestratorAttempts,
-      currentAttemptId: undefined,
-      currentTurnToken: undefined,
-      waitingFor: undefined,
-    };
-  });
+  if (
+    input.turnToken !== undefined &&
+    row.currentTurnToken !== input.turnToken
+  ) {
+    return run;
+  }
+  const reservation = row.attempts.find(
+    (attempt) => attempt.attemptId === input.attemptId,
+  );
+  // Only restore the status of the reservation this role actually made.
+  if (reservation !== undefined && reservation.role !== input.role) return run;
+  return update(run, ref, (current) => ({
+    ...current,
+    status: input.role === "orchestrator" ? "approved" : "pending",
+    currentAttemptId: undefined,
+    currentTurnToken: undefined,
+    waitingFor: undefined,
+  }));
 }
 
 export function beginOrchestrator(
@@ -713,7 +694,6 @@ export function beginOrchestrator(
     /** The joined native run id, when the host already observed it. */
     nativeRunId?: string;
   },
-  caps: Pick<DirectorRunCaps, "maxOrchestratorAttempts">,
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
@@ -721,12 +701,6 @@ export function beginOrchestrator(
     return {
       ok: false,
       reason: `milestone ${ref} is ${row.status}, not approved`,
-    };
-  }
-  if (row.orchestratorAttempts >= caps.maxOrchestratorAttempts) {
-    return {
-      ok: false,
-      reason: `milestone ${ref} reached its Orchestrator attempt cap (${caps.maxOrchestratorAttempts})`,
     };
   }
   const attemptId =

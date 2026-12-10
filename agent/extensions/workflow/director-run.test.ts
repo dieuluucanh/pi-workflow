@@ -20,6 +20,7 @@ import {
   failMilestone,
   interruptRun,
   planDelivered,
+  releaseProvisionalAttempt,
   restoreDirectorRun,
   retryDirectorPreflight,
   type DirectorRunCaps,
@@ -28,10 +29,6 @@ import { buildWorkflowReport } from "./director-protocol.ts";
 
 const caps: DirectorRunCaps = {
   maxMilestones: 3,
-  maxPlannerAttempts: 2,
-  maxOrchestratorAttempts: 2,
-  maxQuestionsPerMilestone: 4,
-  maxPlanFeedbackRounds: 2,
 };
 
 function run() {
@@ -51,7 +48,7 @@ test("a run binds, advances and accepts a milestone", () => {
   assert.equal(bound.value.phase, "running");
   assert.deepEqual(bound.value.rows.map((row) => row.ref), ["1", "2"]);
 
-  const planner = beginPlanner(bound.value, "1", caps);
+  const planner = beginPlanner(bound.value, "1");
   assert.equal(planner.ok, true);
   if (!planner.ok) return;
   assert.equal(planner.value.rows[0]?.status, "planner");
@@ -69,7 +66,7 @@ test("a run binds, advances and accepts a milestone", () => {
   assert.equal(approved.ok, true);
   if (!approved.ok) return;
 
-  const orchestrator = beginOrchestrator(approved.value, "1", {}, caps);
+  const orchestrator = beginOrchestrator(approved.value, "1", {});
   assert.equal(orchestrator.ok, true);
   if (!orchestrator.ok) return;
   assert.equal(orchestrator.value.rows[0]?.status, "orchestrator");
@@ -81,7 +78,7 @@ test("a run binds, advances and accepts a milestone", () => {
   assert.equal(accepted.value.currentRef, undefined);
 });
 
-test("the caps refuse before a transition", () => {
+test("the milestone bound refuses; attempt counters never do", () => {
   const tooMany = bindMilestones(
     run(),
     Array.from({ length: 4 }, (_, index) => ({ text: `m${index}` })),
@@ -92,18 +89,20 @@ test("the caps refuse before a transition", () => {
   const bound = bindMilestones(run(), [{ text: "One" }], caps);
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const first = beginPlanner(bound.value, "1", { maxPlannerAttempts: 1 });
+  const first = beginPlanner(bound.value, "1");
   assert.equal(first.ok, true);
   if (!first.ok) return;
-  const second = beginPlanner(first.value, "1", { maxPlannerAttempts: 1 });
-  assert.equal(second.ok, false);
+  const second = beginPlanner(first.value, "1");
+  assert.equal(second.ok, true);
+  if (!second.ok) return;
+  assert.equal(second.value.rows[0]?.plannerAttempts, 2);
 });
 
 test("interrupt marks the current milestone and restore fails closed", () => {
   const bound = bindMilestones(run(), [{ text: "One" }], caps);
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const planner = beginPlanner(bound.value, "1", caps);
+  const planner = beginPlanner(bound.value, "1");
   assert.equal(planner.ok, true);
   if (!planner.ok) return;
 
@@ -237,12 +236,9 @@ test("beginPlanner records the prepared node id", () => {
   );
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(
-    bound.value,
-    "1",
-    { maxPlannerAttempts: 2 },
-    { nodeId: "planner-abc123" },
-  );
+  const begun = beginPlanner(bound.value, "1", {
+    nodeId: "planner-abc123",
+  });
   assert.equal(begun.ok, true);
   if (!begun.ok) return;
   assert.equal(begun.value.rows[0]?.plannerNodeId, "planner-abc123");
@@ -262,12 +258,9 @@ test("failMilestone keeps the optional report on the row", () => {
   );
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(
-    bound.value,
-    "1",
-    { maxPlannerAttempts: 2 },
-    { nodeId: "planner-abc123" },
-  );
+  const begun = beginPlanner(bound.value, "1", {
+    nodeId: "planner-abc123",
+  });
   assert.equal(begun.ok, true);
   if (!begun.ok) return;
   const report = buildWorkflowReport({
@@ -287,16 +280,84 @@ test("failMilestone keeps the optional report on the row", () => {
   assert.equal(failed.value.rows[0]?.lastReport?.kind, "failed");
 });
 
-test("retry preflight refuses a failed review and an exhausted role cap", () => {
+test("releaseProvisionalAttempt restores status without refunding or erasing history", () => {
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const first = beginPlanner(bound.value, "1", { attemptId: "a1" });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  const released = releaseProvisionalAttempt(first.value, "1", {
+    attemptId: "a1",
+    role: "planner",
+    turnToken: "a1.1",
+  });
+  assert.equal(released.rows[0]?.status, "pending");
+  assert.equal(released.rows[0]?.plannerAttempts, 1);
+  assert.equal(released.rows[0]?.attempts.length, 1);
+  assert.equal(released.rows[0]?.currentAttemptId, undefined);
+
+  const successor = beginPlanner(released, "1", { attemptId: "a2" });
+  assert.equal(successor.ok, true);
+  if (!successor.ok) return;
+  const stale = releaseProvisionalAttempt(successor.value, "1", {
+    attemptId: "a1",
+    role: "planner",
+    turnToken: "a1.1",
+  });
+  assert.equal(stale.rows[0]?.currentAttemptId, "a2");
+  assert.equal(stale.rows[0]?.status, "planner");
+  const wrongTurn = releaseProvisionalAttempt(successor.value, "1", {
+    attemptId: "a2",
+    role: "planner",
+    turnToken: "a2.9",
+  });
+  assert.equal(wrongTurn.rows[0]?.currentAttemptId, "a2");
+});
+
+test("releaseProvisionalAttempt restores an Orchestrator reservation to approved", () => {
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const planner = beginPlanner(bound.value, "1", { attemptId: "p1" });
+  assert.equal(planner.ok, true);
+  if (!planner.ok) return;
+  const delivered = planDelivered(planner.value, "1", {
+    planPath: "/work/.pi/plans/plan-1.md",
+    planHash: "h1",
+    reviewVerdict: "approved",
+  });
+  assert.equal(delivered.ok, true);
+  if (!delivered.ok) return;
+  const approved = approveMilestone(delivered.value, "1");
+  assert.equal(approved.ok, true);
+  if (!approved.ok) return;
+  const begun = beginOrchestrator(approved.value, "1", { attemptId: "o1" });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const released = releaseProvisionalAttempt(begun.value, "1", {
+    attemptId: "o1",
+    role: "orchestrator",
+    turnToken: "o1.1",
+  });
+  assert.equal(released.rows[0]?.status, "approved");
+  assert.equal(released.rows[0]?.orchestratorAttempts, 1);
+  // The planner reservation and the orchestrator reservation both stay in the
+  // ledger; only the orchestrator status is restored.
+  assert.equal(released.rows[0]?.attempts.length, 2);
+  // A role mismatch on the same attempt id never restores the row.
+  const mismatch = releaseProvisionalAttempt(begun.value, "1", {
+    attemptId: "o1",
+    role: "planner",
+    turnToken: "o1.1",
+  });
+  assert.equal(mismatch.rows[0]?.status, "orchestrator");
+});
+test("retry preflight refuses a failed review but never an observed count", () => {
   const bound = bindMilestones(run(), [{ text: "F0" }], caps);
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(
-    bound.value,
-    "1",
-    { maxPlannerAttempts: caps.maxPlannerAttempts },
-    { attemptId: "a1" },
-  );
+  const begun = beginPlanner(bound.value, "1", { attemptId: "a1" });
   assert.equal(begun.ok, true);
   if (!begun.ok) return;
   const failedReport = buildWorkflowReport({
@@ -319,7 +380,7 @@ test("retry preflight refuses a failed review and an exhausted role cap", () => 
   });
   assert.equal(failed.ok, true);
   if (!failed.ok) return;
-  const refused = retryDirectorPreflight(failed.value, "1", { role: "planner" }, caps);
+  const refused = retryDirectorPreflight(failed.value, "1", { role: "planner" });
   assert.equal(refused.ok, false);
   assert.match(refused.reason, /review_retry_requires_review/);
 
@@ -343,19 +404,20 @@ test("retry preflight refuses a failed review and an exhausted role cap", () => 
   });
   assert.equal(rejected.ok, true);
   if (!rejected.ok) return;
-  const exhausted = {
+  const highCounts = {
     ...rejected.value,
     rows: rejected.value.rows.map((row) =>
       row.ref === "1"
-        ? { ...row, plannerAttempts: caps.maxPlannerAttempts }
+        ? { ...row, plannerAttempts: 40, orchestratorAttempts: 40 }
         : row,
     ),
   };
-  const capped = retryDirectorPreflight(exhausted, "1", { role: "planner" }, caps);
-  assert.equal(capped.ok, false);
-  assert.match(capped.reason, /planner_attempt_cap/);
   assert.equal(
-    retryDirectorPreflight(rejected.value, "1", { role: "planner" }, caps).ok,
+    retryDirectorPreflight(highCounts, "1", { role: "planner" }).ok,
+    true,
+  );
+  assert.equal(
+    retryDirectorPreflight(rejected.value, "1", { role: "planner" }).ok,
     true,
   );
 });

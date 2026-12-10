@@ -116,13 +116,42 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
    and recorded as a bounded `director_commit_requests_ignored` note.
    `director_skip` closes it **UNDONE**; it is never accepted.
 
-## Caps, failure and recovery
+## Bounds, failure and recovery
 
-`workflow.director` caps: `maxMilestones` 12, `maxPlannerAttempts` 3,
-`maxOrchestratorAttempts` 2, `maxQuestionsPerMilestone` 12,
-`maxPlanFeedbackRounds` 5, `maxReviewAttempts` 2, `maxReviewRetries` 3,
-`plannerTimeoutMs` 1,800,000, `orchestratorTimeoutMs` 5,400,000.
+`workflow.director` keeps structural/runtime bounds only: `maxMilestones` 12,
+`plannerTimeoutMs` 1,800,000 and `orchestratorTimeoutMs` 5,400,000. The former
+per-milestone interaction ceilings (`maxPlannerAttempts`,
+`maxOrchestratorAttempts`, `maxQuestionsPerMilestone`,
+`maxPlanFeedbackRounds`, `maxReviewAttempts`, `maxReviewRetries`) were removed.
+Counters are still recorded as observations and never gate a valid next step.
+An old settings file that still contains those keys is inert: the reader reads
+only known keys, emits no new diagnostic and writes nothing. The change is
+recorded in this document and the Workflow CHANGELOG.
 
+- **Successful interactions are unlimited.** A Planner may take as many question
+  batches and warm feedback rounds as the work needs; the root may launch
+  further Planners/Orchestrators and re-audit the exact artifact without a
+  lifetime ceiling. This is not permission to replay a failure: see the next
+  rule.
+- **Automatic repetition stops after a failure.** A typed launch or settlement
+  failure, or a feedback round that returns the same unresolved plan body, stops
+  automatic repetition for the current run/milestone/attempt/turn (or artifact).
+  No decision wake or new audit is scheduled; one notification and
+  `director_status` explain the blocker. Model `director_retry`/`director_review`
+  and equivalent launch/feedback paths are refused until the matching operator
+  verb is used: `/director retry` for coordinator recovery and `/director review`
+  for the exact artifact. The retry resets the row once but never launches,
+  approves or accepts. A later failure stops again; there is no lifetime retry
+  limit. The stop is memory-only (like the pause epoch); a reload keeps the
+  durable `failed`/`interrupted` status or review verdict but never resumes a
+  child or wakes a model.
+- **Attempt counters are observations.** `beginPlanner`/`beginOrchestrator`
+  record a reservation before the prompt; a confirmed non-start (factory
+  refusal, missing handle or a refused turn binding) restores the prior row
+  status without refunding the attempt id, so an id is not recycled and history
+  is not rewritten. A dispatched `failed`/`interrupted` row is never silently
+  reset: `director_dispatch` refuses with `retry_required` and points at
+  `director_retry`.
 - **Timeouts are enforced while the child runs.** The awaited turn races the
   configured `plannerTimeoutMs`/`orchestratorTimeoutMs`; a timeout aborts the
   child and settles the row `failed` with `code: "timeout"` (never
@@ -134,20 +163,15 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
 - **A failure carries evidence:** phase, attempts, node/last tool, the child's
   last assistant text and the absolute child session file (read from the
   persisted JSONL) appear in the tool text, `details` and `director_status`.
-- **Attempts and caps are real.** Dispatch increments through `beginPlanner` /
-  `beginOrchestrator`; the max-th attempt still runs and the (max+1)-th is
-  refused. Dispatching a `failed`/`interrupted` milestone first applies the
-  documented retry reset.
-- An over-cap dispatch refuses before creating a child.
 - A run closed with UNDONE work is terminal `incomplete`: `director_retry` and
   `/director retry` refuse with `director_run_incomplete` (never re-opened in
   place). Continue with a separately authorized new Director run and a fresh
-  reviewed admission. A failed attempt on an otherwise OPEN milestone recovers
-  under its existing role cap.
+  reviewed admission.
 - Older bound v2 records that lack the required exact handoff/proof are readable
-  history but not executable; when the role has no attempts left the tool
-  returns `proof_required_attempt_cap` with the owner actions instead of a
-  generic cap dead end.
+  history but not executable; a same-plan recovery refuses with the exact
+  provenance code (`legacy_provenance_missing`, `plan_changed`,
+  `baseline_drift`) and names the legal operator action instead of a generic
+  dead end.
 - **Custody release is one lifecycle.** Every terminal path (timeout, refused or
   failed settlement, accept, abort, retry/skip, mode/rebind/shutdown) stops the
   coordinator turn, awaits its settle, claims the child's cleanup on the lease
@@ -206,11 +230,17 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
   it is never executable. `director_approve` returns `review_failed`,
   `review_rejected` or `review_missing` (a review proof is never charged to the
   Orchestrator attempt budget). `director_review` re-audits the exact bound
-  artifact with separate `maxReviewAttempts`/`maxReviewRetries`; a stale fence,
-  custody blocker, live child, byte change or pre-abort records nothing.
-  `director_retry` preflights the role cap before mutating, refuses a failed
-  review with `review_retry_requires_review`, and keeps a rejected artifact as
-  `previousPlan`. `/director resume` without a paused child is refused.
+  artifact; a model/wake-origin call is admitted only while the row has no
+  terminal `failed`/`rejected` verdict for those bytes, while the operator's
+  `/director review` may retry them. A Director-owned `/review resume` continues
+  the retained operation only and cannot become a fresh audit. A stale fence,
+  custody blocker, live child, byte change or pre-abort records nothing; one
+  terminal counter is recorded for content or infrastructure failure only.
+  `director_retry` preflights custody, the ordered open row, the terminal phase,
+  the exact plan/review and the HEAD/index baseline before mutating, refuses a
+  failed review with `review_retry_requires_review`, and keeps a rejected
+  artifact as `previousPlan`. `/director resume` without a paused child is
+  refused.
 - `/director pause` is **recursive**: it suspends every active owned session at
   every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up, then
   keeps each warm session. It records one memory-only scope and the durable run
@@ -250,8 +280,14 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
 `directorIntent` and `directorRun` are persisted in the workflow state entry
 and restored fail-closed. An unreadable record is discarded rather than
 treated as a fresh run. The run record is versioned; the milestone status
-machine, caps, TODO projection and restore codec live in `director-run.ts`
-(no host/SDK dependency).
+machine, structural bounds, TODO projection and restore codec live in
+`director-run.ts` (no host/SDK dependency). Attempt history retains the newest
+32 records per milestone (an observation window, not an admission limit); the
+counters themselves are unbounded. Retained worktree node/session files can
+grow over a long run and need a separate retention policy, not a retry ceiling
+or an automatic deletion of evidence. Cold behavior is deliberate: a reload
+marks a live run `interrupted`, keeps `failed`/`interrupted` rows and verdicts,
+and never reattaches a child or wakes a model.
 
 ## Worktree
 
@@ -284,12 +320,6 @@ authorized follow-up; the root keeps `/commit` for recovery.
     "director": {
       "gate": "roadmap",
       "maxMilestones": 12,
-      "maxPlannerAttempts": 3,
-      "maxOrchestratorAttempts": 2,
-      "maxQuestionsPerMilestone": 12,
-      "maxPlanFeedbackRounds": 5,
-      "maxReviewAttempts": 2,
-      "maxReviewRetries": 3,
       "plannerTimeoutMs": 1800000,
       "orchestratorTimeoutMs": 5400000
     }
@@ -299,4 +329,32 @@ authorized follow-up; the root keeps `/commit` for recovery.
 
 Precedence is defaults < global `<agentDir>/settings.json` < project
 `<cwd>/.pi/settings.json`. Invalid values keep the default and emit a
-diagnostic.
+diagnostic. The six removed keys are accepted-but-inert in existing files: no
+hidden default, parse rejection, diagnostic or settings write is added.
+
+## Nested budgets and recovery scope
+
+- **Nested budgets are untouched.** Review Mode keeps
+  `workflow.reviewMode.maxRevisions` (Planner revisions in one negotiation, not
+  a total Reviewer call count) and the Orchestrator keeps
+  `workflow.orchestrator.maxAttemptsPerRow` (default 5; total started Build
+  work rounds per native row, including the first dispatch). Neither is a
+  Director interaction cap.
+- **Recovery action is not admission or acceptance.** A successful
+  `/director retry` only resets the row under preflight; `director_approve`
+  admits exactly one new Orchestrator, and `director_accept` still requires the
+  current `run_end` with every nested row accepted. No recovery step stages or
+  commits.
+- **Raising a removed setting is not the fix.** Those keys no longer gate
+  anything; the cap-free path is the supported recovery.
+- **The Pi-Mobile `director-mxh1kh70` incident remains a separate recovery.**
+  Removing the Director ceiling does not reattach the old child, import its
+  accepted native Build rows or prove the original HEAD/index/provenance. That
+  run needs a separately authorized, reviewed recovery; do not edit its session
+  records or replay accepted work.
+- **Manual matrix (NOT RUN).** The disposable-terminal checks — repeating an
+  operator recovery past the old cap, pausing/resuming nested work, reloading
+  with a cold child and reading the named reason, and confirming nested-cap
+  isolation — are recorded as NOT RUN in this change unless a separately
+  authorized live run is performed. No install into a live profile and no
+  package publication are part of this change.

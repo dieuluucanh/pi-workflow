@@ -22,7 +22,8 @@ import {
   type DirectorRun,
 } from "./director-run.ts";
 
-const config = { maxReviewAttempts: 2, maxReviewRetries: 3 };
+const config = undefined;
+void config;
 
 function runWith(
   overrides: Partial<DirectorMilestone> = {},
@@ -56,7 +57,7 @@ function admission(run: DirectorRun, over: Partial<Parameters<typeof directorRev
     liveChild: false,
     activeReview: false,
     custodyBlocker: false,
-    config,
+    origin: "model",
     ...over,
   });
 }
@@ -91,24 +92,38 @@ test("admission: only a plan_ready row with a bound artifact and budget is allow
   assert.equal(
     (
       admission(
-        runWith({ reviewVerdict: "failed", reviewRetries: config.maxReviewRetries }),
+        runWith({ reviewVerdict: "failed", reviewRetries: 40 }),
       ) as { code?: string }
     ).code,
-    "review_retry_cap",
+    "model_review_requires_operator",
   );
   assert.equal(
     (
       admission(
-        runWith({ reviewVerdict: "rejected", reviewAttempts: config.maxReviewAttempts }),
+        runWith({ reviewVerdict: "rejected", reviewAttempts: 40 }),
       ) as { code?: string }
     ).code,
-    "review_attempt_cap",
+    "model_review_requires_operator",
+  );
+  // The operator's host origin may retry the exact bound bytes at any
+  // observed count.
+  assert.equal(
+    admission(runWith({ reviewVerdict: "failed", reviewRetries: 40 }), {
+      origin: "host",
+    }).ok,
+    true,
+  );
+  assert.equal(
+    admission(runWith({ reviewVerdict: "rejected", reviewAttempts: 40 }), {
+      origin: "host",
+    }).ok,
+    true,
   );
   assert.equal(directorReviewAdmission(undefined, "1", {
     liveChild: false,
     activeReview: false,
     custodyBlocker: false,
-    config,
+    origin: "model",
   }).ok, false);
 });
 
@@ -157,24 +172,20 @@ test("renderers: wake/action/status are verdict-shaped and bounded", () => {
   assert.match(directorPlanReadyWake("approved"), /director_approve/);
   assert.match(
     directorPlanReadyWake("failed", { kind: "provider", reason: "429", at: 1 }),
-    /director_review/,
+    /\/director review/,
   );
   assert.match(directorPlanReadyWake("rejected"), /director_feedback/);
   assert.equal(
-    directorReviewNextAction(runWith().rows[0], config),
+    directorReviewNextAction(runWith().rows[0]),
     "director_retry (no review verdict)",
   );
   assert.equal(
-    directorReviewNextAction(
-      runWith({ reviewVerdict: "approved" }).rows[0],
-      config,
-    ),
+    directorReviewNextAction(runWith({ reviewVerdict: "approved" }).rows[0]),
     "director_approve",
   );
   assert.match(
     directorReviewNextAction(
       runWith({ reviewVerdict: "failed", reviewRetries: 1 }).rows[0],
-      config,
     ),
     /director_review/,
   );
@@ -198,10 +209,39 @@ test("renderers: wake/action/status are verdict-shaped and bounded", () => {
         findingCount: DIRECTOR_REVIEW_LIMITS.maxFindings,
       },
     }).rows[0]!,
-    config,
   );
   assert.ok(line.length <= 600, `status line is ${line.length}`);
   assert.ok(line.includes("findings 20"));
+  assert.doesNotMatch(line, /attempts \d+\/|retries \d+\//);
+  assert.match(line, /attempts \d+|retries \d+/);
+});
+
+test("record: observed counters above the former maxima still increment", () => {
+  const run = runWith({
+    reviewedPlanArtifact: {
+      path: "/work/.pi/plans/f0.md",
+      sha256: "a".repeat(64),
+      bodySha256: "b".repeat(64),
+    },
+    reviewAttempts: 40,
+    reviewRetries: 40,
+  });
+  const record: DirectorReviewRecord = {
+    verdict: "approved",
+    source: "director",
+    at: 10,
+    modelLabel: "m",
+    artifactSha256: "a".repeat(64),
+    bodySha256: "b".repeat(64),
+  };
+  const noted = recordDirectorReview(run, "1", { record, increment: "attempts" });
+  assert.equal(noted.ok, true);
+  if (!noted.ok) return;
+  assert.equal(noted.value.rows[0]?.reviewAttempts, 41);
+  const retried = recordDirectorReview(run, "1", { record, increment: "retries" });
+  assert.equal(retried.ok, true);
+  if (!retried.ok) return;
+  assert.equal(retried.value.rows[0]?.reviewRetries, 41);
 });
 
 test("restore: a malformed review record is dropped, not reinterpreted", () => {

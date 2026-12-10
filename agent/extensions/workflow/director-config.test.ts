@@ -71,14 +71,39 @@ test("an invalid value falls back with one diagnostic and never throws", () => {
     assert.equal(resolved.config.gate, "roadmap");
     assert.equal(resolved.config.maxMilestones, DEFAULT_DIRECTOR_CONFIG.maxMilestones);
     assert.equal(
-      resolved.config.maxPlannerAttempts,
-      DEFAULT_DIRECTOR_CONFIG.maxPlannerAttempts,
-    );
-    assert.equal(
       resolved.config.plannerTimeoutMs,
       DEFAULT_DIRECTOR_CONFIG.plannerTimeoutMs,
     );
-    assert.equal(resolved.diagnostics.length, 4);
+    // The removed cap keys are inert: they add no value and no diagnostic.
+    assert.equal(resolved.diagnostics.length, 3);
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("removed Director cap keys are ignored without diagnostics or writes", () => {
+  const tmp = layout();
+  try {
+    const paths = directorConfigPaths(tmp.cwd, tmp.agentDir);
+    const legacy = {
+      maxPlannerAttempts: 9,
+      maxOrchestratorAttempts: 4,
+      maxQuestionsPerMilestone: 1,
+      maxPlanFeedbackRounds: 99,
+      maxReviewAttempts: 8,
+      maxReviewRetries: 7,
+    };
+    writeSettings(paths.global, { gate: "milestone", maxMilestones: 4, ...legacy });
+    const before = fs.readFileSync(paths.global, "utf8");
+    const resolved = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(resolved.config.gate, "milestone");
+    assert.equal(resolved.config.maxMilestones, 4);
+    assert.equal(resolved.config.plannerTimeoutMs, DEFAULT_DIRECTOR_CONFIG.plannerTimeoutMs);
+    assert.deepEqual(resolved.diagnostics, []);
+    assert.equal(fs.readFileSync(paths.global, "utf8"), before);
+    for (const key of Object.keys(legacy)) {
+      assert.equal(key in resolved.config, false);
+    }
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });
   }

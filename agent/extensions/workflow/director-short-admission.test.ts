@@ -142,7 +142,7 @@ test("a second accept finds no awaiting milestone (no duplicate receipt)", () =>
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const approved = beginPlanner(bound.value, "1", { maxPlannerAttempts: 3 }, {
+  const approved = beginPlanner(bound.value, "1", {
     attemptId: "a1",
   });
   assert.equal(approved.ok, true);
@@ -167,12 +167,7 @@ test("a reload restores the decision but never starts a child", () => {
   const bound = bindMilestones(run, [{ text: "F0" }], { maxMilestones: 4 });
   assert.equal(bound.ok, true);
   if (!bound.ok) return;
-  const begun = beginPlanner(
-    bound.value,
-    "1",
-    { maxPlannerAttempts: 3 },
-    { attemptId: "orch-1" },
-  );
+  const begun = beginPlanner(bound.value, "1", { attemptId: "orch-1" });
   assert.equal(begun.ok, true);
   if (!begun.ok) return;
   const persisted = JSON.parse(

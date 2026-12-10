@@ -23,7 +23,8 @@ import * as path from "node:path";
 
 import workflowExtension from "./index.ts";
 import { createOrchestratorBuildChild } from "./orchestrator-child-session.ts";
-import { planHash } from "./utils.ts";
+import { exactArtifactHash, planHash, splitReviewerAppendix } from "./utils.ts";
+import { logicalIndexFingerprint } from "./git-preflight.ts";
 import {
   makeFakeCtx,
   makeFakePi,
@@ -535,6 +536,34 @@ function childPlanPath(child: HostedChild): string | undefined {
   return undefined;
 }
 
+/** Bind the exact plan bytes and the current HEAD/index to the seeded row. */
+function seedPlanProvenance(fixture: DirectorRoot): void {
+  const text = fs.readFileSync(fixture.planPath, "utf8");
+  const sha256 = exactArtifactHash(text);
+  const bodySha256 = exactArtifactHash(splitReviewerAppendix(text).body);
+  const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: fixture.cwd,
+    encoding: "utf8",
+  }).trim();
+  const listing = execFileSync("git", ["ls-files", "-s", "-z"], {
+    cwd: fixture.cwd,
+    encoding: "utf8",
+  });
+  const row = (fixture.run as { rows: Array<Record<string, unknown>> }).rows[0]!;
+  row.reviewedPlanArtifact = {
+    path: fixture.planPath,
+    sha256,
+    bodySha256,
+  };
+  row.repoBaselines = [
+    {
+      root: fixture.cwd,
+      head,
+      indexFingerprint: logicalIndexFingerprint(listing),
+    },
+  ];
+}
+
 /** Approve the bound plan and let the retained Orchestrator child run. */
 async function approveAndRun(fixture: DirectorRoot): Promise<void> {
   const approve = await callTool(fixture, "director_approve");
@@ -662,6 +691,258 @@ test("an abort drains the retained child and clears the custody blocker", async 
 
     const status = await callTool(fixture, "director_status");
     assert.doesNotMatch(status.text, /CUSTODY (RELEASING|UNCONFIRMED)/);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("director_dispatch no longer resets a failed row implicitly", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: { status: "failed", notes: "prior failure" },
+    script: async () => {},
+  });
+  try {
+    await bootRoot(fixture);
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.equal(dispatched.details.code, "retry_required");
+    assert.equal(fixture.hosted.children.length, 0, "nothing was created");
+    const state = rootWorkflowState(fixture);
+    const row = (state.directorRun as { rows?: Array<Record<string, unknown>> })
+      ?.rows?.[0];
+    assert.equal(row?.status, "failed", "the row was not implicitly reset");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a failed settlement stops automatic repetition until the operator retries", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: { status: "pending" },
+    script: async () => {},
+  });
+  try {
+    await bootRoot(fixture);
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.equal(
+      dispatched.details.code,
+      undefined,
+      `director_dispatch must admit: ${dispatched.text}`,
+    );
+    await fixture.hosted.waitUntilIdle();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const state = rootWorkflowState(fixture);
+    const row = (state.directorRun as { rows?: Array<Record<string, unknown>> })
+      ?.rows?.[0];
+    assert.equal(row?.status, "failed", "a typed settlement failure fails the row");
+    const wakes = fixture.pi.sent.filter(
+      (entry) =>
+        (entry.content as { customType?: string } | undefined)?.customType ===
+        "workflow-director-decision",
+    );
+    assert.equal(wakes.length, 0, "a typed failure never wakes the model");
+
+    const modelRetry = await callTool(fixture, "director_retry");
+    assert.equal(modelRetry.details.code, "operator_recovery_required");
+    assert.equal(
+      ((rootWorkflowState(fixture).directorRun as { rows?: Array<Record<string, unknown>> })
+        ?.rows?.[0]?.status),
+      "failed",
+      "a refused model retry mutates nothing",
+    );
+
+    await (fixture.pi.commands.director.handler("retry", fixture.ctx) as Promise<void>);
+    const afterHost = rootWorkflowState(fixture);
+    const hostRow = (afterHost.directorRun as { rows?: Array<Record<string, unknown>> })
+      ?.rows?.[0];
+    // The fixture row carries an approved plan, so the host retry preserves it
+    // and resets to `approved` (a pending row would be a Planner retry).
+    assert.ok(
+      hostRow?.status === "pending" || hostRow?.status === "approved",
+      `the host verb reset the row once (got ${String(hostRow?.status)})`,
+    );
+    const afterHostRetry = await callTool(fixture, "director_retry");
+    assert.notEqual(
+      afterHostRetry.details.code,
+      "operator_recovery_required",
+      "the host verb released the memory-only stop",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a restored old-2/2 row recovers through the host verb without a reset attempt", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "failed",
+      orchestratorAttempts: 2,
+      notes: "prior F0 failure",
+    },
+    script: async () => {},
+  });
+  try {
+    seedPlanProvenance(fixture);
+    await bootRoot(fixture);
+    assert.equal(fixture.hosted.children.length, 0, "restore starts no child");
+    assert.equal(
+      fixture.pi.sent.filter(
+        (entry) =>
+          (entry.content as { customType?: string } | undefined)?.customType ===
+          "workflow-director-decision",
+      ).length,
+      0,
+      "restore schedules no automatic wake",
+    );
+
+    await (fixture.pi.commands.director.handler(
+      "retry",
+      fixture.ctx,
+    ) as Promise<void>);
+    let state = rootWorkflowState(fixture);
+    let row = (state.directorRun as { rows?: Array<Record<string, unknown>> })
+      ?.rows?.[0];
+    assert.equal(row?.status, "approved");
+    assert.equal(
+      row?.orchestratorAttempts,
+      2,
+      "the host retry reserves no new attempt",
+    );
+    assert.equal(row?.planPath, fixture.planPath, "the artifact is preserved");
+    assert.equal(fixture.hosted.children.length, 0, "the host retry launches nothing");
+
+    const approve = await callTool(fixture, "director_approve");
+    assert.equal(
+      approve.details.code,
+      undefined,
+      `director_approve must admit above the old cap: ${approve.text}`,
+    );
+    await fixture.hosted.waitUntilIdle();
+    state = rootWorkflowState(fixture);
+    row = (state.directorRun as { rows?: Array<Record<string, unknown>> })
+      ?.rows?.[0];
+    assert.equal(
+      row?.orchestratorAttempts,
+      3,
+      "approve admits exactly one new Orchestrator above the old ceiling",
+    );
+    assert.equal(fixture.hosted.children.length, 1, "exactly one new child");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("unresolved custody wins over provenance for an old-2/2 row", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "failed",
+      orchestratorAttempts: 2,
+      custodyBlocker: {
+        attemptId: "1-orchestrator-2",
+        turnToken: "1-orchestrator-2.1",
+        childSessionId: "orchestrator-detached",
+        phase: "unconfirmed",
+        reason: "descendant release could not be verified",
+        since: Date.now(),
+      },
+    },
+    script: async () => {},
+  });
+  try {
+    await bootRoot(fixture);
+    const retried = await callTool(fixture, "director_retry");
+    assert.equal(retried.details.code, "custody_release_pending");
+    assert.match(retried.text, /\/director abort/);
+    const row = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(row?.status, "failed", "custody refusal mutates nothing");
+    assert.equal(row?.orchestratorAttempts, 2);
+    assert.equal(fixture.hosted.children.length, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a 2/2 row without exact provenance refuses in place and skips UNDONE", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: { status: "failed", orchestratorAttempts: 2 },
+    script: async () => {},
+  });
+  try {
+    await bootRoot(fixture);
+    const retried = await callTool(fixture, "director_retry");
+    assert.equal(retried.details.code, "legacy_provenance_missing");
+    let row = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(row?.status, "failed");
+    assert.equal(row?.orchestratorAttempts, 2);
+    assert.equal(fixture.hosted.children.length, 0);
+
+    const skipped = await callTool(fixture, "director_skip", {
+      reason: "operator closes F0 UNDONE",
+    });
+    assert.match(skipped.text, /skipped UNDONE/);
+    row = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(row?.status, "skipped");
+    assert.equal(fixture.hosted.children.length, 0, "no recovery child or receipt");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("changed exact bytes refuse a same-plan recovery", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: { status: "failed", orchestratorAttempts: 2 },
+    script: async () => {},
+  });
+  try {
+    seedPlanProvenance(fixture);
+    await bootRoot(fixture);
+    fs.appendFileSync(fixture.planPath, "\n<!-- changed after review -->\n");
+    const retried = await callTool(fixture, "director_retry");
+    assert.equal(retried.details.code, "plan_changed");
+    const row = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(row?.status, "failed");
+    assert.equal(row?.orchestratorAttempts, 2);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a moved Git baseline refuses a same-plan recovery", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: { status: "failed", orchestratorAttempts: 2 },
+    script: async () => {},
+  });
+  try {
+    seedPlanProvenance(fixture);
+    await bootRoot(fixture);
+    fs.writeFileSync(path.join(fixture.cwd, "NEXT.md"), "next\n", "utf8");
+    git(fixture.cwd, ["add", "NEXT.md"]);
+    git(fixture.cwd, ["commit", "-q", "-m", "baseline drift"]);
+    const retried = await callTool(fixture, "director_retry");
+    assert.equal(retried.details.code, "baseline_drift");
+    const row = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(row?.status, "failed");
+    assert.equal(row?.orchestratorAttempts, 2);
   } finally {
     fixture.cleanup();
   }

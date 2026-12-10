@@ -134,7 +134,7 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_status",
     description:
-      "Read-only Director status: phase, milestones, current child and caps. Mutates nothing.",
+      "Read-only Director status: phase, milestones, current child, observed counts and the next legal action. Mutates nothing.",
     parameters: {
       type: "object",
       properties: {},

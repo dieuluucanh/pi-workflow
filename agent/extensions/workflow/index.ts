@@ -479,6 +479,7 @@ import {
   directorReviewNextAction,
   directorReviewStatusLine,
   recordDirectorReview,
+  type DirectorReviewOrigin,
   type DirectorReviewRecord,
 } from "./director-review.ts";
 import {
@@ -531,7 +532,6 @@ import {
   directorChildExclusivePhase,
   dispatchOrchestratorChild,
   dispatchPlannerChild,
-  plannerFeedbackAllowed,
   type DirectorChildController,
 } from "./director-child-controller.ts";
 import {
@@ -1515,6 +1515,7 @@ export default function workflowExtension(
     if (!directorContinuity) {
       directorContinuity = createOrchestratorContinuity({
         send: (value) => {
+          if (directorAutoStop !== undefined) return;
           if (
             directorChild?.state().phase === "paused" ||
             directorRun?.phase === "paused"
@@ -1701,6 +1702,7 @@ export default function workflowExtension(
     ) {
       return;
     }
+    if (directorStopApplies({ ref })) return;
     const coordinator = directorContinuityFor(currentSessionCtx);
     if (!coordinator) return;
     const pauseEpoch = directorWakeEpoch;
@@ -1895,10 +1897,14 @@ export default function workflowExtension(
                   // generic text wake: record the timeout and fail the turn.
                   directorChild?.markTimeout();
                   const timedOut = settleDirectorChildRecord(input.ref);
-                  wakeDirectorWithDecision(
-                    input.ref,
-                    timedOut.ok ? result.text : timedOut.text,
-                  );
+                  stopDirectorAutomaticRepetition({
+                    ref: input.ref,
+                    action: "retry",
+                    reason: "the retained child missed its attempt deadline",
+                    attemptId: admission.attemptId,
+                    turnToken: admission.turnToken,
+                  });
+                  void timedOut;
                   return;
                 }
                 wakeDirectorWithDecision(input.ref, result.text);
@@ -1908,6 +1914,58 @@ export default function workflowExtension(
           }
           directorContinuation?.cancel();
           directorContinuation = undefined;
+          if (!settled.ok) {
+            // A typed settlement failure stops automatic repetition: no wake,
+            // no automatic retry/audit. The row status and the diagnostic are
+            // durable; only the operator's host verb releases the fence.
+            stopDirectorAutomaticRepetition({
+              ref: input.ref,
+              action: "retry",
+              reason: settled.text,
+              attemptId: admission.attemptId,
+              turnToken: admission.turnToken,
+            });
+            return;
+          }
+          const settledRow = directorRun?.rows.find(
+            (candidate) => candidate.ref === input.ref,
+          );
+          if (settledRow?.status === "plan_ready") {
+            if (settledRow.reviewVerdict === "failed") {
+              stopDirectorAutomaticRepetition({
+                ref: input.ref,
+                action: "review",
+                reason: "the handoff review failed for this exact plan",
+                attemptId: admission.attemptId,
+                turnToken: admission.turnToken,
+                ...(settledRow.reviewedPlanArtifact?.sha256 === undefined
+                  ? {}
+                  : { artifactSha256: settledRow.reviewedPlanArtifact.sha256 }),
+              });
+              return;
+            }
+            const baseline = directorFeedbackBaseline;
+            directorFeedbackBaseline = undefined;
+            if (
+              baseline !== undefined &&
+              baseline.ref === input.ref &&
+              (settledRow.planHash === baseline.planHash ||
+                (baseline.planHashBody !== undefined &&
+                  settledRow.planHashBody === baseline.planHashBody)) &&
+              settledRow.reviewVerdict !== "approved" &&
+              settledRow.reviewVerdict !== "off"
+            ) {
+              stopDirectorAutomaticRepetition({
+                ref: input.ref,
+                action: "feedback",
+                reason:
+                  "the Planner returned the same unresolved plan after feedback",
+                attemptId: admission.attemptId,
+                turnToken: admission.turnToken,
+              });
+              return;
+            }
+          }
           wakeDirectorWithDecision(input.ref, settled.text);
         },
       },
@@ -1987,6 +2045,107 @@ export default function workflowExtension(
   const directorTreeControl = createTreeControlState();
   /** A steer delivered while the child was paused; handed to the resume. */
   let directorChildQueuedNote: string | undefined;
+  /**
+   * Memory-only stop for automatic repetition after a typed failure or an
+   * unchanged plan. It is never persisted: a reload marks the run interrupted
+   * and no live child survives, so the row's own failed/interrupted status and
+   * review verdict remain the durable evidence. Only the matching operator
+   * verb (/director retry or /director review) releases it.
+   */
+  type DirectorAutoStopAction = "retry" | "review" | "feedback";
+  interface DirectorAutoStop {
+    runId: string;
+    ref: string;
+    action: DirectorAutoStopAction;
+    reason: string;
+    at: number;
+    attemptId?: string;
+    turnToken?: string;
+    artifactSha256?: string;
+  }
+  let directorAutoStop: DirectorAutoStop | undefined;
+  let directorAutoStopNotified: string | undefined;
+  /** The exact plan body a warm feedback turn started from. */
+  let directorFeedbackBaseline:
+    | { ref: string; planHash?: string; planHashBody?: string }
+    | undefined;
+
+  function directorStopApplies(input: {
+    ref?: string;
+    action?: DirectorAutoStopAction;
+    artifactSha256?: string;
+  }): boolean {
+    const stop = directorAutoStop;
+    if (!stop) return false;
+    if (directorRun !== undefined && stop.runId !== directorRun.runId) {
+      return false;
+    }
+    if (input.ref !== undefined && stop.ref !== input.ref) return false;
+    if (input.action !== undefined && stop.action !== input.action) {
+      return false;
+    }
+    if (
+      input.artifactSha256 !== undefined &&
+      stop.artifactSha256 !== undefined &&
+      stop.artifactSha256 !== input.artifactSha256
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function stopDirectorAutomaticRepetition(input: {
+    ref: string;
+    action: DirectorAutoStopAction;
+    reason: string;
+    attemptId?: string;
+    turnToken?: string;
+    artifactSha256?: string;
+  }): void {
+    const run = directorRun;
+    if (!run) return;
+    directorAutoStop = {
+      runId: run.runId,
+      ref: input.ref,
+      action: input.action,
+      reason: input.reason.slice(0, 500),
+      at: Date.now(),
+      ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
+      ...(input.turnToken === undefined
+        ? {}
+        : { turnToken: input.turnToken }),
+      ...(input.artifactSha256 === undefined
+        ? {}
+        : { artifactSha256: input.artifactSha256 }),
+    };
+    const key = JSON.stringify([
+      directorAutoStop.runId,
+      directorAutoStop.ref,
+      directorAutoStop.action,
+      directorAutoStop.reason,
+    ]);
+    if (directorAutoStopNotified === key) return;
+    directorAutoStopNotified = key;
+    const verb =
+      input.action === "review"
+        ? "/director review"
+        : "/director retry";
+    try {
+      currentSessionCtx?.ui?.notify?.(
+        `Director stopped automatic repetition for milestone ${input.ref}: ${directorAutoStop.reason}. Run ${verb} to authorize the next step; nothing was retried or accepted.`,
+        "warning",
+      );
+    } catch {
+      /* notification only */
+    }
+  }
+
+  function clearDirectorAutoStop(ref?: string): void {
+    if (!directorAutoStop) return;
+    if (ref !== undefined && directorAutoStop.ref !== ref) return;
+    directorAutoStop = undefined;
+    directorAutoStopNotified = undefined;
+  }
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
   /**
    * The launch that currently owns child TODO presentation. Runtime-only: a
@@ -8947,7 +9106,7 @@ export default function workflowExtension(
     // path). Resume it through the Director adapter instead.
     if (directorReviewOperation) {
       const ref = directorReviewOperation.ref;
-      const reviewed = await runDirectorReview(ref);
+      const reviewed = await runDirectorReview(ref, "host");
       ctx.ui.notify(reviewed.text, reviewed.ok ? "info" : "warning");
       return;
     }
@@ -13195,7 +13354,7 @@ export default function workflowExtension(
           return;
         }
         if (verb === "review") {
-          const reviewed = await runDirectorReview();
+          const reviewed = await runDirectorReview(undefined, "host");
           ctx.ui.notify(reviewed.text, reviewed.ok ? "info" : "warning");
           return;
         }
@@ -13251,8 +13410,8 @@ export default function workflowExtension(
           }
           // `/director retry` shares the SAME validated recovery path as the
           // tool: no unvalidated transition, no implicit Planner restart.
-          if (verb === "retry" && directorChild === undefined) {
-            const retried = await performDirectorRetry({});
+          if (verb === "retry") {
+            const retried = await performDirectorRetry({}, "host");
             ctx.ui.notify(
               retried.text,
               retried.ok ? "info" : "warning",
@@ -13261,6 +13420,7 @@ export default function workflowExtension(
           }
           // Validate BEFORE any cleanup: a refused transition must leave the
           // live child, its node and its record untouched.
+          if (verb === "abort" || verb === "skip") clearDirectorAutoStop();
           const transition = directorCommandTransition(
             run,
             verb as DirectorCommandVerb,
@@ -21408,16 +21568,6 @@ export default function workflowExtension(
       if (!marked.ok) {
         return { ok: false, code: "state", text: marked.error };
       }
-      const capCfg = readDirectorConfig(
-        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
-        getAgentDir(),
-      ).config;
-      if (row.questions >= capCfg.maxQuestionsPerMilestone) {
-        return refuseSettlement(
-          "question_cap",
-          `the Planner exceeded the per-milestone question cap (${capCfg.maxQuestionsPerMilestone})`,
-        );
-      }
       directorRun = {
         ...(directorRun as DirectorRun),
         rows: (directorRun as DirectorRun).rows.map((candidate) =>
@@ -21668,7 +21818,10 @@ export default function workflowExtension(
    * adopts its exact identity, runs the isolated reviewer in a no-write scope,
    * and records exactly one counter (content audit vs infrastructure retry).
    */
-  async function runDirectorReview(refArg?: string): Promise<{
+  async function runDirectorReview(
+    refArg?: string,
+    origin: DirectorReviewOrigin = "model",
+  ): Promise<{
     ok: boolean;
     code?: string;
     text: string;
@@ -21688,24 +21841,28 @@ export default function workflowExtension(
         text: "No open milestone can be re-reviewed.",
       };
     }
-    const cfg = readDirectorConfig(
-      lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
-      getAgentDir(),
-    ).config;
     const liveChild =
       directorChild !== undefined &&
       !["idle", "disposed", "failed", "timeout"].includes(
         directorChild.state().phase,
       );
+    if (origin === "model" && directorStopApplies({ ref: row.ref })) {
+      return {
+        ok: false,
+        code: "operator_recovery_required",
+        text: `Milestone ${row.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director review or /director retry.`,
+      };
+    }
     const admission = directorReviewAdmission(run, row.ref, {
       liveChild,
       activeReview: reviewRoundInFlight(),
       custodyBlocker: directorCustodyBlockerFor(row.ref) !== undefined,
-      config: cfg,
+      origin,
     });
     if (!admission.ok) {
       return { ok: false, code: admission.code, text: admission.reason };
     }
+    if (origin === "host") clearDirectorAutoStop(row.ref);
     if (!row.planPath || !row.planHash) {
       return {
         ok: false,
@@ -21943,12 +22100,20 @@ export default function workflowExtension(
         return { ok: false, code: "state", text: recorded.reason };
       }
       directorRun = recorded.value;
+      if (verdict === "failed") {
+        stopDirectorAutomaticRepetition({
+          ref: row.ref,
+          action: "review",
+          reason: "the exact-artifact review failed",
+          artifactSha256,
+        });
+      }
       persistState();
       updateStatusIfBound();
       const updated = recorded.value.rows.find(
         (candidate) => candidate.ref === row.ref,
       );
-      const next = directorReviewNextAction(updated, cfg);
+      const next = directorReviewNextAction(updated);
       const preview =
         record.findings
           ?.slice(0, 3)
@@ -21989,10 +22154,29 @@ export default function workflowExtension(
 
   async function performDirectorRetry(
     input: { instructions?: string },
+    origin: "host" | "model" = "model",
   ): Promise<DirectorToolResult> {
       const run = directorRun;
       if (!run) {
         return { ok: false, code: "no_run", text: "No Director run is bound." };
+      }
+      const live = directorChild?.state();
+      if (
+        live !== undefined &&
+        !["idle", "disposed", "failed", "timeout"].includes(live.phase)
+      ) {
+        return {
+          ok: false,
+          code: "child_live",
+          text: `The ${live.kind} is ${live.phase} for milestone ${live.milestoneRef}; settle, pause/abort or resume it before a retry. Nothing was reset.`,
+        };
+      }
+      if (reviewRoundInFlight()) {
+        return {
+          ok: false,
+          code: "review_active",
+          text: "A review round owns the session; finish or abort it before a retry. Nothing was reset.",
+        };
       }
       const retryCustody = directorCustodyBlockerFor();
       if (retryCustody) {
@@ -22023,23 +22207,22 @@ export default function workflowExtension(
         (retryTarget.reviewVerdict === "approved" ||
           retryTarget.reviewVerdict === "off");
       const retryRole = keepPlan ? "orchestrator" : "planner";
-      const cfg = readDirectorConfig(
-        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
-        getAgentDir(),
-      ).config;
-      const preflight = retryDirectorPreflight(
-        run,
-        retryTarget.ref,
-        { role: retryRole, preservePlan: keepPlan },
-        {
-          maxPlannerAttempts: cfg.maxPlannerAttempts,
-          maxOrchestratorAttempts: cfg.maxOrchestratorAttempts,
-        },
-      );
+      if (origin === "model" && directorStopApplies({ ref: retryTarget.ref })) {
+        return {
+          ok: false,
+          code: "operator_recovery_required",
+          text: `Milestone ${retryTarget.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry (or /director review).`,
+        };
+      }
+      const preflight = retryDirectorPreflight(run, retryTarget.ref, {
+        role: retryRole,
+        preservePlan: keepPlan,
+      });
       if (!preflight.ok) {
         const code = preflight.reason.split(":")[0] ?? "retry_refused";
         return { ok: false, code, text: preflight.reason };
       }
+      if (origin === "host") clearDirectorAutoStop(retryTarget.ref);
       if (
         keepPlan &&
         (retryTarget.status === "failed" ||
@@ -22272,17 +22455,13 @@ export default function workflowExtension(
           directorChildNodeId === undefined
             ? ""
             : ` · node ${directorChildNodeId}`
-        }${custodyLine}${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}${nextLine}${
-          next
-            ? `\n${directorReviewStatusLine(
-                next,
-                readDirectorConfig(
-                  (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ??
-                    process.cwd(),
-                  getAgentDir(),
-                ).config,
-              )}`
+        }${custodyLine}${
+          directorAutoStop !== undefined &&
+          (directorAutoStop.ref === (next?.ref ?? directorRun?.currentRef))
+            ? `\nAUTO-STOP for milestone ${directorAutoStop.ref} (${directorAutoStop.action}): ${directorAutoStop.reason} — the operator must run /director ${directorAutoStop.action === "review" ? "review" : "retry"}; nothing is retried automatically.`
             : ""
+        }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}${nextLine}${
+          next ? `\n${directorReviewStatusLine(next)}` : ""
         }`,
       };
     },
@@ -22329,6 +22508,13 @@ export default function workflowExtension(
       if (!row) {
         return { ok: false, code: "none", text: "Every milestone is settled." };
       }
+      if (directorStopApplies({ ref: row.ref })) {
+        return {
+          ok: false,
+          code: "operator_recovery_required",
+          text: `Milestone ${row.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry (or /director review).`,
+        };
+      }
       if (row.status === "plan_ready" || row.status === "approved") {
         return {
           ok: true,
@@ -22341,21 +22527,11 @@ export default function workflowExtension(
         // approved plan and spend a Planner attempt on evidence that is still
         // recoverable through director_retry.
         if (row.status === "failed" || row.status === "interrupted") {
-          const hadOrchestrator =
-            row.orchestratorAttempts > 0 ||
-            row.attempts.some((attempt) => attempt.role === "orchestrator");
-          if (hadOrchestrator) {
-            return {
-              ok: false,
-              code: "orchestrator_recovery_required",
-              text: `Milestone ${row.ref} is ${row.status} after an Orchestrator attempt; director_dispatch will not restart it as a Planner. Resolve any custody fence, then call director_retry to reuse the approved plan (or /director skip to close it UNDONE).`,
-            };
-          }
-          const reset = directorCommandTransition(run, "retry");
-          if (!reset.ok) {
-            return { ok: false, code: "state", text: reset.reason };
-          }
-          directorRun = reset.value;
+          return {
+            ok: false,
+            code: "retry_required",
+            text: `Milestone ${row.ref} is ${row.status}; director_dispatch no longer resets it implicitly. Use director_retry (or the operator's /director retry) to reset it under the normal preflight, or /director skip to close it UNDONE.`,
+          };
         } else {
           return {
             ok: false,
@@ -22444,18 +22620,13 @@ export default function workflowExtension(
         };
       }
       const dispatchAttemptId = `${row.ref}-planner-${preAttempts + 1}`;
-      const begun = beginPlanner(
-        directorRun as DirectorRun,
-        row.ref,
-        { maxPlannerAttempts: cfg.maxPlannerAttempts },
-        {
-          ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
-          attemptId: dispatchAttemptId,
-        },
-      );
+      const begun = beginPlanner(directorRun as DirectorRun, row.ref, {
+        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        attemptId: dispatchAttemptId,
+      });
       if (!begun.ok) {
         prepared.release("failed");
-        return { ok: false, code: "planner_cap", text: begun.reason };
+        return { ok: false, code: "state", text: begun.reason };
       }
       directorRun = {
         ...begun.value,
@@ -22494,17 +22665,40 @@ export default function workflowExtension(
         reviewRequired: run.reviewRequired ?? reviewEnabled(),
         profile: activeProfileName ?? undefined,
         questionsAsked: row.questions,
-        maxQuestions: cfg.maxQuestionsPerMilestone,
-        plannerAttempts: preAttempts,
-        maxPlannerAttempts: cfg.maxPlannerAttempts,
       });
       if (!dispatched.ok) {
         prepared.release("failed");
+        // The reservation never prompted: restore the row's pre-launch status
+        // without refunding the recorded attempt id.
+        if (directorRun) {
+          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+          });
+          directorChild = undefined;
+          directorChildSession = undefined;
+          directorChildNodeId = undefined;
+          persistState();
+          updateStatusIfBound();
+        }
         return { ok: false, code: dispatched.code, text: dispatched.error };
       }
       const childSession = dispatched.child.child;
       if (!childSession) {
         prepared.release("failed");
+        if (directorRun) {
+          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+          });
+          directorChild = undefined;
+          directorChildSession = undefined;
+          directorChildNodeId = undefined;
+          persistState();
+          updateStatusIfBound();
+        }
         return {
           ok: false,
           code: "no_child",
@@ -22535,13 +22729,24 @@ export default function workflowExtension(
         prepared.release("failed");
         directorChild.markFailed(admitted.text);
         // The binding could not be written: this was never a real turn, so
-        // return the provisional reservation to the operator's budget.
+        // restore the row without refunding the recorded reservation.
         if (directorRun) {
           directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
             attemptId: dispatchAttemptId,
             role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
           });
         }
+        directorChild = undefined;
+        directorChildSession = undefined;
+        directorChildNodeId = undefined;
+        stopDirectorAutomaticRepetition({
+          ref: row.ref,
+          action: "retry",
+          reason: admitted.text,
+          attemptId: dispatchAttemptId,
+          turnToken: `${dispatchAttemptId}.1`,
+        });
         persistState();
         updateStatusIfBound();
         return admitted;
@@ -22669,24 +22874,30 @@ export default function workflowExtension(
         };
       }
       const ref = controller.state().milestoneRef;
-      const cfg = readDirectorConfig(
-        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
-        getAgentDir(),
-      ).config;
-      const allowed = plannerFeedbackAllowed({
-        milestoneRef: ref,
-        feedbackRounds:
-          run.rows.find((row) => row.ref === ref)?.feedbackRounds ?? 0,
-        maxFeedbackRounds: cfg.maxPlanFeedbackRounds,
-      });
-      if (!allowed.ok) {
-        return { ok: false, code: allowed.code, text: allowed.error };
+      const row = run.rows.find((candidate) => candidate.ref === ref);
+      if (directorStopApplies({ ref })) {
+        return {
+          ok: false,
+          code: "operator_recovery_required",
+          text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry or /director review.`,
+        };
       }
       // The token that was just consumed is the OLD turn's; capture it BEFORE
       // `feedback()` mints the replacement, or the revised plan is classified
       // as a duplicate of the current turn.
       const consumedToken = controller.state().turnToken;
       const beforePlanHash = controller.state().planHash;
+      // Remember the exact plan this feedback started from: an identical plan
+      // body coming back unresolved stops automatic feedback.
+      if (row !== undefined) {
+        directorFeedbackBaseline = {
+          ref,
+          ...(row.planHash === undefined ? {} : { planHash: row.planHash }),
+          ...(row.planHashBody === undefined
+            ? {}
+            : { planHashBody: row.planHashBody }),
+        };
+      }
       controller.feedback();
       consumeDirectorDecision();
       // A feedback round invalidates the previously delivered plan authority:
@@ -22768,39 +22979,27 @@ export default function workflowExtension(
       // roadmap-gate mode. The next action is verdict-shaped; a review proof is
       // never charged to the Orchestrator attempt budget.
       if (row.reviewVerdict !== "approved" && row.reviewVerdict !== "off") {
-        const proofCfg = readDirectorConfig(
-          (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ?? process.cwd(),
-          getAgentDir(),
-        ).config;
         const failure = row.review?.failure;
         if (row.reviewVerdict === "failed") {
-          const retriesLeft =
-            (row.reviewRetries ?? 0) < proofCfg.maxReviewRetries;
           return {
             ok: false,
-            code: retriesLeft ? "review_failed" : "review_retry_cap",
-            text: retriesLeft
-              ? `Milestone ${row.ref} review failed${
-                  failure ? ` (${failure.kind}: ${failure.reason})` : ""
-                }; nothing was dispatched. Call director_review to re-audit the exact plan.`
-              : `Milestone ${row.ref} used its review retries (${row.reviewRetries ?? 0}/${proofCfg.maxReviewRetries}); nothing was dispatched. Close it UNDONE with /director skip or start a new Director run.`,
+            code: "review_failed",
+            text: `Milestone ${row.ref} review failed${
+              failure ? ` (${failure.kind}: ${failure.reason})` : ""
+            }; nothing was dispatched. The operator can run /director review to retry the exact plan, or /director skip to close it UNDONE.`,
           };
         }
         if (row.reviewVerdict === "rejected") {
-          const attemptsLeft =
-            (row.reviewAttempts ?? 0) < proofCfg.maxReviewAttempts;
           return {
             ok: false,
-            code: attemptsLeft ? "review_rejected" : "review_attempt_cap",
-            text: attemptsLeft
-              ? `Milestone ${row.ref} has review changes; nothing was dispatched. Call director_feedback (retained Planner) or director_retry.`
-              : `Milestone ${row.ref} used its review audits (${row.reviewAttempts ?? 0}/${proofCfg.maxReviewAttempts}); nothing was dispatched. Close it UNDONE with /director skip or start a new Director run.`,
+            code: "review_rejected",
+            text: `Milestone ${row.ref} has review changes; nothing was dispatched. Call director_feedback (retained Planner) or director_retry.`,
           };
         }
         return {
           ok: false,
           code: "review_missing",
-          text: `Milestone ${row.ref} has no review verdict; nothing was dispatched. Call director_review or director_retry.`,
+          text: `Milestone ${row.ref} has no review verdict; nothing was dispatched. Call director_retry.`,
         };
       }
       if (
@@ -23076,19 +23275,14 @@ export default function workflowExtension(
         };
       }
       const dispatchAttemptId = `${row.ref}-orchestrator-${preAttempts + 1}`;
-      const begun = beginOrchestrator(
-        directorRun as DirectorRun,
-        row.ref,
-        {
-          ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
-          runId: run.runId,
-          attemptId: dispatchAttemptId,
-        },
-        { maxOrchestratorAttempts: cfg.maxOrchestratorAttempts },
-      );
+      const begun = beginOrchestrator(directorRun as DirectorRun, row.ref, {
+        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        runId: run.runId,
+        attemptId: dispatchAttemptId,
+      });
       if (!begun.ok) {
         prepared.release("failed");
-        return { ok: false, code: "orchestrator_cap", text: begun.reason };
+        return { ok: false, code: "state", text: begun.reason };
       }
       directorRun = {
         ...begun.value,
@@ -23124,16 +23318,38 @@ export default function workflowExtension(
         planPath,
         planHash: expectedHash,
         profile: activeProfileName ?? undefined,
-        orchestratorAttempts: preAttempts,
-        maxOrchestratorAttempts: cfg.maxOrchestratorAttempts,
       });
       if (!dispatched.ok) {
         prepared.release("failed");
+        if (directorRun) {
+          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "orchestrator",
+            turnToken: `${dispatchAttemptId}.1`,
+          });
+          directorChild = undefined;
+          directorChildSession = undefined;
+          directorChildNodeId = undefined;
+          persistState();
+          updateStatusIfBound();
+        }
         return { ok: false, code: dispatched.code, text: dispatched.error };
       }
       const childSession = dispatched.child.child;
       if (!childSession) {
         prepared.release("failed");
+        if (directorRun) {
+          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "orchestrator",
+            turnToken: `${dispatchAttemptId}.1`,
+          });
+          directorChild = undefined;
+          directorChildSession = undefined;
+          directorChildNodeId = undefined;
+          persistState();
+          updateStatusIfBound();
+        }
         return {
           ok: false,
           code: "no_child",
@@ -23167,8 +23383,19 @@ export default function workflowExtension(
           directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
             attemptId: dispatchAttemptId,
             role: "orchestrator",
+            turnToken: `${dispatchAttemptId}.1`,
           });
         }
+        directorChild = undefined;
+        directorChildSession = undefined;
+        directorChildNodeId = undefined;
+        stopDirectorAutomaticRepetition({
+          ref: row.ref,
+          action: "retry",
+          reason: admitted.text,
+          attemptId: dispatchAttemptId,
+          turnToken: `${dispatchAttemptId}.1`,
+        });
         persistState();
         updateStatusIfBound();
         return admitted;
@@ -23371,6 +23598,7 @@ export default function workflowExtension(
         notes: input.reason,
       });
       directorRun = next;
+      clearDirectorAutoStop(row.ref);
       consumeDirectorDecision();
       syncDirectorTodos();
       persistState();
@@ -23398,6 +23626,7 @@ export default function workflowExtension(
         return { ok: false, code: "state", text: transition.reason };
       }
       directorRun = transition.value;
+      clearDirectorAutoStop();
       directorIntent = false;
       consumeDirectorDecision();
       syncDirectorTodos();

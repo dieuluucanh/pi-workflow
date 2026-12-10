@@ -24,10 +24,6 @@ import { buildWorkflowReport } from "./director-protocol.ts";
 
 const caps: DirectorRunCaps = {
   maxMilestones: 3,
-  maxPlannerAttempts: 2,
-  maxOrchestratorAttempts: 2,
-  maxQuestionsPerMilestone: 4,
-  maxPlanFeedbackRounds: 2,
 };
 
 function bound(two = true) {
@@ -105,7 +101,7 @@ test("exact artifact provenance round-trips and malformed-present proof grants n
 
 test("a live run is interrupted on restore and resumes to pending", () => {
   const run = bound();
-  const begun = beginPlanner(run, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(run, "1", {
     attemptId: "a1",
   });
   assert.equal(begun.ok, true);
@@ -137,7 +133,7 @@ test("abort closes open milestones but preserves accepted work", () => {
 
 test("planDelivered records one review record and clears it on a new artifact", () => {
   const run = bound(false);
-  const begun = beginPlanner(run, "1", { maxPlannerAttempts: 3 }, {
+  const begun = beginPlanner(run, "1", {
     attemptId: "a1",
   });
   assert.equal(begun.ok, true);
@@ -199,7 +195,7 @@ test("planDelivered records one review record and clears it on a new artifact", 
   const retried = retryDirectorRow(withState, "1", { role: "planner" });
   assert.equal(retried.ok, true);
   if (!retried.ok) return;
-  const begun2 = beginPlanner(retried.value, "1", { maxPlannerAttempts: 3 }, {
+  const begun2 = beginPlanner(retried.value, "1", {
     attemptId: "a2",
   });
   assert.equal(begun2.ok, true);

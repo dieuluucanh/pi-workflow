@@ -1,3 +1,41 @@
+## Unreleased — Director interaction caps removed (2026-12-10)
+
+- **Behavior:** Director no longer enforces per-milestone ceilings on Planner or
+  Orchestrator launches, Planner question batches, warm Planner feedback rounds,
+  or exact-artifact audits. `workflow.director.maxPlannerAttempts`,
+  `maxOrchestratorAttempts`, `maxQuestionsPerMilestone`,
+  `maxPlanFeedbackRounds`, `maxReviewAttempts` and `maxReviewRetries` are
+  removed; the keys are inert in existing settings files (no diagnostic, no
+  write). `maxMilestones`, the planner/orchestrator timeouts and the nested
+  Review/Orchestrator budgets are unchanged. Successful interactions can repeat
+  without a lifetime limit; counters remain observations.
+- **Stop on failure:** a typed launch/settlement failure or a feedback round
+  returning the same unresolved plan stops automatic repetition for the current
+  run/milestone/attempt/turn or artifact. No wake or new audit is scheduled; the
+  model retry/review and equivalent launch/feedback paths are refused until the
+  operator runs `/director retry` or `/director review`. The retry resets the row
+  once but does not launch, approve or accept. The stop is memory-only; a reload
+  keeps the durable failed/interrupted status or verdict without reattaching a
+  child.
+- **Recovery:** `director_dispatch` no longer resets a failed/interrupted row
+  implicitly; it refuses with `retry_required`. `director_retry` and
+  `/director retry` share the validated path (custody, terminal phase, ordered
+  row, exact plan/review, roadmap and HEAD/index) for both origins.
+- **Provisional reservations:** a confirmed pre-prompt non-start restores the
+  row status without refunding the attempt id or deleting history, so ids and
+  the bounded 32-entry history window cannot be recycled.
+- **Review:** root re-audits record one terminal counter and no longer cap it. A
+  model-origin audit is admitted only while the row has no terminal
+  failed/rejected verdict for the same artifact; the operator's `/director
+  review` may retry the exact bytes. A Director-owned `/review resume` continues
+  the retained operation only.
+- **Tests:** Director state-machine and controller suites updated for admission
+  without caps; integration coverage for an old-2/2 row (host retry, one new
+  Orchestrator on approve), custody-before-provenance refusal, missing
+  provenance/skip UNDONE, changed-plan and baseline-drift refusals, and the
+  memory-only stop. `orchestrator-attempt-cap-integration` and
+  `review-negotiation` run unchanged. Live terminal/provider checks are NOT RUN.
+
 ## Unreleased — Director nested custody across loader evaluations (2026-12-10)
 
 - **Fix (critical):** the Director's nested-run reader and child cleanup no

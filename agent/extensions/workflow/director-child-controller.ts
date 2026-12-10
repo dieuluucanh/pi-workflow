@@ -3,9 +3,9 @@
  *
  * The Director dispatches ONE child per milestone: a Planner (depth 1, Plan
  * mode) or an Orchestrator (depth 1, Orchestrator mode). This module owns the
- * pure lineage/kickoff assembly, the caps that refuse a dispatch before a child
- * exists, and the phase projection the custody gate reads. The stateful
- * retention/answer loop lives with the Director tools.
+ * pure lineage/kickoff assembly, the pre-dispatch structural checks, and the
+ * phase projection the custody gate reads. The stateful retention/answer loop
+ * lives with the Director tools.
  */
 
 import {
@@ -109,10 +109,8 @@ export interface PlannerDispatchInput
   /** Parent workflow profile to seed the child when it has no explicit choice. */
   profile?: string;
   planPathHint?: string;
+  /** Told to the Planner as context; not an admission limit. */
   questionsAsked: number;
-  maxQuestions: number;
-  plannerAttempts: number;
-  maxPlannerAttempts: number;
   /** Test seam; the real factory is used when omitted. */
   create?: (input: CreateWorkflowChildInput) => Promise<CreateOrchestratorChildResult>;
 }
@@ -192,38 +190,10 @@ function childInput(
   };
 }
 
-/** Dispatch the Planner child. Refuses before creating anything at the cap. */
+/** Dispatch the Planner child. */
 export async function dispatchPlannerChild(
   input: PlannerDispatchInput,
 ): Promise<DirectorDispatchResult> {
-  if (!Number.isFinite(input.maxQuestions) || input.maxQuestions < 1) {
-    return {
-      ok: false,
-      code: "invalid_cap",
-      error: "maxQuestions must be at least 1",
-    };
-  }
-  if (!Number.isFinite(input.maxPlannerAttempts) || input.maxPlannerAttempts < 1) {
-    return {
-      ok: false,
-      code: "invalid_cap",
-      error: "maxPlannerAttempts must be at least 1",
-    };
-  }
-  if (input.plannerAttempts >= input.maxPlannerAttempts) {
-    return {
-      ok: false,
-      code: "planner_cap",
-      error: `milestone ${input.milestoneRef} reached its Planner attempt cap (${input.maxPlannerAttempts})`,
-    };
-  }
-  if (input.questionsAsked >= input.maxQuestions) {
-    return {
-      ok: false,
-      code: "question_cap",
-      error: `milestone ${input.milestoneRef} reached its question cap (${input.maxQuestions})`,
-    };
-  }
   const lineage = plannerLineageFor(input);
   const kickoff = plannerKickoffFor(input);
   const create = input.create ?? createWorkflowChild;
@@ -247,8 +217,6 @@ export interface OrchestratorDispatchInput
   planHash: string;
   /** Parent workflow profile to seed the child when it has no explicit choice. */
   profile?: string;
-  orchestratorAttempts: number;
-  maxOrchestratorAttempts: number;
   create?: (input: CreateWorkflowChildInput) => Promise<CreateOrchestratorChildResult>;
 }
 
@@ -293,23 +261,6 @@ export function orchestratorKickoffFor(
 export async function dispatchOrchestratorChild(
   input: OrchestratorDispatchInput,
 ): Promise<DirectorDispatchResult> {
-  if (
-    !Number.isFinite(input.maxOrchestratorAttempts) ||
-    input.maxOrchestratorAttempts < 1
-  ) {
-    return {
-      ok: false,
-      code: "invalid_cap",
-      error: "maxOrchestratorAttempts must be at least 1",
-    };
-  }
-  if (input.orchestratorAttempts >= input.maxOrchestratorAttempts) {
-    return {
-      ok: false,
-      code: "orchestrator_cap",
-      error: `milestone ${input.milestoneRef} reached its Orchestrator attempt cap (${input.maxOrchestratorAttempts})`,
-    };
-  }
   const lineage = orchestratorLineageFor(input);
   const kickoff = orchestratorKickoffFor(input);
   const create = input.create ?? createWorkflowChild;
@@ -322,32 +273,6 @@ export async function dispatchOrchestratorChild(
     };
   }
   return { ok: true, kickoff, lineage, child };
-}
-
-/** Refuse a feedback round before the child is re-prompted. */
-export function plannerFeedbackAllowed(input: {
-  milestoneRef: string;
-  feedbackRounds: number;
-  maxFeedbackRounds: number;
-}): { ok: true } | { ok: false; code: string; error: string } {
-  if (
-    !Number.isFinite(input.maxFeedbackRounds) ||
-    input.maxFeedbackRounds < 1
-  ) {
-    return {
-      ok: false,
-      code: "invalid_cap",
-      error: "maxFeedbackRounds must be at least 1",
-    };
-  }
-  if (input.feedbackRounds >= input.maxFeedbackRounds) {
-    return {
-      ok: false,
-      code: "feedback_cap",
-      error: `milestone ${input.milestoneRef} reached its feedback cap (${input.maxFeedbackRounds})`,
-    };
-  }
-  return { ok: true };
 }
 
 /** The terminal record written when a Planner cannot deliver a plan. */

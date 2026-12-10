@@ -1,8 +1,8 @@
 /**
- * Workflow Extension — Director failure semantics and caps.
+ * Workflow Extension — Director failure semantics.
  *
- * Caps refuse before a child is created; a phase timeout settles the child and
- * is retryable. No SDK session, provider or terminal is touched.
+ * A dispatch no longer refuses on a per-row counter; a phase timeout settles
+ * the child and is retryable. No SDK session, provider or terminal is touched.
  */
 
 import { test } from "node:test";
@@ -12,7 +12,6 @@ import {
   createDirectorChildController,
   dispatchOrchestratorChild,
   dispatchPlannerChild,
-  plannerFeedbackAllowed,
 } from "./director-child-controller.ts";
 import type { CreateOrchestratorChildResult } from "./orchestrator-child-session.ts";
 
@@ -43,9 +42,6 @@ function planner(overrides: Record<string, unknown> = {}) {
     roadmapPath: "/work/.pi/plans/roadmap.md",
     reviewRequired: true,
     questionsAsked: 0,
-    maxQuestions: 4,
-    plannerAttempts: 0,
-    maxPlannerAttempts: 3,
     create: async () => created,
     ...overrides,
   } as Parameters<typeof dispatchPlannerChild>[0];
@@ -58,66 +54,26 @@ function orchestrator(overrides: Record<string, unknown> = {}) {
     milestoneText: "Plan milestone 2",
     planPath: "/p.md",
     planHash: "h",
-    orchestratorAttempts: 0,
-    maxOrchestratorAttempts: 2,
     create: async () => created,
     ...overrides,
   } as Parameters<typeof dispatchOrchestratorChild>[0];
 }
 
-test("planner question and attempt caps refuse before creating a child", async () => {
+test("large observed counts never refuse a dispatch", async () => {
   let calls = 0;
   const create = async () => {
     calls += 1;
     return created;
   };
-  const question = await dispatchPlannerChild(
-    planner({ questionsAsked: 4, maxQuestions: 4, create }),
+  const plannerResult = await dispatchPlannerChild(
+    planner({ questionsAsked: 40, create }),
   );
-  assert.equal(question.ok, false);
-  if (!question.ok) assert.equal(question.code, "question_cap");
-
-  const attempt = await dispatchPlannerChild(
-    planner({ plannerAttempts: 3, maxPlannerAttempts: 3, create }),
+  assert.equal(plannerResult.ok, true);
+  const orchestratorResult = await dispatchOrchestratorChild(
+    orchestrator({ create }),
   );
-  assert.equal(attempt.ok, false);
-  if (!attempt.ok) assert.equal(attempt.code, "planner_cap");
-  assert.equal(calls, 0);
-});
-
-test("the orchestrator attempt cap refuses before creating a child", async () => {
-  let calls = 0;
-  const result = await dispatchOrchestratorChild(
-    orchestrator({
-      orchestratorAttempts: 2,
-      maxOrchestratorAttempts: 2,
-      create: async () => {
-        calls += 1;
-        return created;
-      },
-    }),
-  );
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.code, "orchestrator_cap");
-  assert.equal(calls, 0);
-});
-
-test("the feedback cap refuses another round", () => {
-  assert.equal(
-    plannerFeedbackAllowed({
-      milestoneRef: "2",
-      feedbackRounds: 1,
-      maxFeedbackRounds: 5,
-    }).ok,
-    true,
-  );
-  const capped = plannerFeedbackAllowed({
-    milestoneRef: "2",
-    feedbackRounds: 5,
-    maxFeedbackRounds: 5,
-  });
-  assert.equal(capped.ok, false);
-  if (!capped.ok) assert.equal(capped.code, "feedback_cap");
+  assert.equal(orchestratorResult.ok, true);
+  assert.equal(calls, 2);
 });
 
 test("a phase timeout settles the child and retry is one more attempt", () => {

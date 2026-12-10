@@ -1,7 +1,7 @@
 /**
  * Workflow Extension — Director child dispatch tests.
  *
- * Pure lineage/kickoff/cap assembly with an injected child factory. No SDK
+ * Pure lineage/kickoff assembly with an injected child factory. No SDK
  * session, provider or terminal is created.
  */
 
@@ -13,7 +13,6 @@ import {
   directorChildExclusivePhase,
   dispatchOrchestratorChild,
   dispatchPlannerChild,
-  plannerFeedbackAllowed,
   type OrchestratorDispatchInput,
   type PlannerDispatchInput,
 } from "./director-child-controller.ts";
@@ -48,9 +47,6 @@ function planner(
     roadmapPath: "/work/.pi/plans/roadmap.md",
     reviewRequired: true,
     questionsAsked: 0,
-    maxQuestions: 4,
-    plannerAttempts: 0,
-    maxPlannerAttempts: 3,
     create: async () => created,
     ...overrides,
   };
@@ -65,8 +61,6 @@ function orchestrator(
     milestoneText: "Execute plan 2",
     planPath: "/work/.pi/plans/plan-2.md",
     planHash: "abc",
-    orchestratorAttempts: 0,
-    maxOrchestratorAttempts: 2,
     create: async () => created,
     ...overrides,
   };
@@ -106,22 +100,19 @@ test("planner dispatch builds a Plan lineage and the bounded kickoff", async () 
   assert.equal(result.child.ok, true);
 });
 
-test("the question cap refuses before a child is created", async () => {
+test("a large question count never refuses a dispatch", async () => {
   let calls = 0;
   const result = await dispatchPlannerChild(
     planner({
-      questionsAsked: 4,
-      maxQuestions: 4,
+      questionsAsked: 40,
       create: async () => {
         calls += 1;
         return created;
       },
     }),
   );
-  assert.equal(result.ok, false);
-  if (result.ok) return;
-  assert.equal(result.code, "question_cap");
-  assert.equal(calls, 0);
+  assert.equal(result.ok, true);
+  assert.equal(calls, 1);
 });
 
 test("orchestrator dispatch builds a full Orchestrator lineage and kickoff", async () => {
@@ -136,13 +127,9 @@ test("orchestrator dispatch builds a full Orchestrator lineage and kickoff", asy
   assert.match(result.kickoff, /run_end/);
 });
 
-test("the orchestrator attempt cap refuses before a child is created", async () => {
-  const result = await dispatchOrchestratorChild(
-    orchestrator({ orchestratorAttempts: 2, maxOrchestratorAttempts: 2 }),
-  );
-  assert.equal(result.ok, false);
-  if (result.ok) return;
-  assert.equal(result.code, "orchestrator_cap");
+test("orchestrator dispatch admits a reserved increment", async () => {
+  const result = await dispatchOrchestratorChild(orchestrator());
+  assert.equal(result.ok, true);
 });
 
 test("controller: the full planner → plan_ready → feedback → run_end lifecycle", () => {
@@ -228,20 +215,24 @@ test("controller: timeout and retry settle for retention", () => {
   assert.equal(c.state().settlement, "cancelled");
 });
 
-test("the feedback cap refuses another round", () => {
-  assert.equal(
-    plannerFeedbackAllowed({
-      milestoneRef: "2",
-      feedbackRounds: 1,
-      maxFeedbackRounds: 2,
-    }).ok,
-    true,
-  );
-  const capped = plannerFeedbackAllowed({
-    milestoneRef: "2",
-    feedbackRounds: 2,
-    maxFeedbackRounds: 2,
+test("question batches and feedback rounds are unbounded observations", () => {
+  let clock = 0;
+  const c = createDirectorChildController({
+    now: () => clock,
+    retentionMs: 1_000,
+    timeouts: { starting: 50, running: 100, question_pending: 200 },
   });
-  assert.equal(capped.ok, false);
-  if (!capped.ok) assert.equal(capped.code, "feedback_cap");
+  assert.equal(c.begin("planner", "m1").ok, true);
+  assert.equal(c.markStarted().ok, true);
+  for (let index = 0; index < 41; index += 1) {
+    clock += 1;
+    assert.equal(c.markQuestion(`q-${index}`).ok, true);
+    assert.equal(c.answer().ok, true);
+  }
+  assert.equal(c.state().questionsAsked, 41);
+  for (let index = 0; index < 11; index += 1) {
+    assert.equal(c.markPlanReady(`h-${index}`).ok, true);
+    assert.equal(c.feedback().ok, true);
+  }
+  assert.equal(c.state().feedbackRounds, 11);
 });
