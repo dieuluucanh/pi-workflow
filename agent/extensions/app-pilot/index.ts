@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_MODEL_GUIDANCE, createAppPilotProviderDescriptor } from "./contracts.ts";
+import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_MODEL_GUIDANCE, APP_PILOT_PLAN_ACTIONS, createAppPilotProviderDescriptor } from "./contracts.ts";
 import { AppPilotSessionRuntime, parseConsentProposal, type AppPilotNativeInputExpectation, type RuntimeHost } from "./runtime.ts";
 import { AppPilotStandaloneTaskService, type AppPilotStandaloneDiagnosticsInput } from "./standalone-task.ts";
 import type { LifecycleStage } from "./task-lifecycle.ts";
@@ -18,7 +18,7 @@ import type { AppPilotLaunchCatalog } from "./launch-catalog.ts";
 import { launchGrantPrompt, type ConfirmedGrantApproval, type ConsentScope } from "./consent.ts";
 import { createWindowsLaunchIdentityGuard, createWindowsLaunchProcessPort } from "./windows-launch.ts";
 import { readJournalQualification } from "./journal-qualification.ts";
-import type { JournalNativePort } from "./execution-journal.ts";
+import { openAppPilotExecutionJournal, type JournalNativePort } from "./execution-journal.ts";
 import { createVisionBroker } from "./vision-broker.ts";
 import { projectUiObservation } from "./observation.ts";
 import { resolveHostLiveRoleCeiling } from "./host-role-ceiling.ts";
@@ -74,6 +74,13 @@ const HUMAN_REFUSAL: Record<string, string> = Object.freeze({
   APPROVAL_ACTION_MISMATCH: "the proposed action does not match the approved one-use action",
 });
 const humanReason = (code: string | undefined, fallback: string): string => (code && HUMAN_REFUSAL[code]) || fallback;
+/** Bounded refusal code carried by a typed startup/custody error; never free-form prose. */
+const ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/u;
+const boundedErrorCode = (error: unknown): string | undefined => {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && ERROR_CODE_RE.test(code) ? code : undefined;
+};
 
 /** Registration-only factory. Native helper startup is lazy and requires explicit live authorization. */
 export type AppPilotTestDependencies = Readonly<{
@@ -261,13 +268,21 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   const getTask = async (ctx: any): Promise<{ task: AppPilotStandaloneTaskService } | { error: string; message: string }> => {
     if (!enabled(ctx)) return { error: "APP_PILOT_DISABLED", message: "AppPilot is disabled or its user-owned configuration is invalid" };
     if (!grant) await adoptHostChildGrant(ctx);
-    if (!grant) return { error: "TARGET_NOT_APPROVED", message: "no human-approved target/scope exists; confirm an exact target first with /app-pilot authorize" };
+    const approved = grant;
+    if (!approved) return { error: "TARGET_NOT_APPROVED", message: "no human-approved target/scope exists; confirm an exact target first with /app-pilot authorize" };
+    // Pin the human grant locally. getRuntime/currentConfig may retire a stale runtime and
+    // clear this extension's grant; after that the pinned object must never be dereferenced
+    // through shared mutable state (the observed `undefined.scope` crash).
+    const scope = approved.scope;
     const owner = getRuntime(ctx);
-    const executableDigest = await executableDigestFor(grant.scope.executable);
+    const stale = { error: "TARGET_APPROVAL_STALE", message: "the approved target/grant was retired while the runtime was revalidated; confirm the exact target again" };
+    if (runtime !== owner || grant !== approved || !owner.isCurrent()) return stale;
+    const executableDigest = await executableDigestFor(scope.executable);
     if (!executableDigest) return { error: "TARGET_DIGEST_UNVERIFIED", message: "the approved executable image digest could not be verified; no plan can bind this target" };
     const config = currentConfig(ctx);
     if (!config?.value.enabled || !ctx.model) return { error: "APP_PILOT_DISABLED", message: "AppPilot configuration or the active model is unavailable" };
-    const target = Object.freeze({ appId: grant.scope.appId, targetId: grant.scope.appId, executable: grant.scope.executable, processId: grant.scope.processId, processStartTime: String(grant.scope.processStartTime) });
+    if (runtime !== owner || grant !== approved || !owner.isCurrent()) return stale;
+    const target = Object.freeze({ appId: scope.appId, targetId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: String(scope.processStartTime) });
     const facts = {
       identity: owner.identity,
       branchId: (ctx.sessionManager?.getBranchId?.() as string | null | undefined) ?? null,
@@ -490,7 +505,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     planId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
     steps: Type.Array(Type.Object({
       description: Type.String({ minLength: 1, maxLength: 512 }),
-      actions: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 8 }),
+      // The advertised vocabulary is the sealed-plan vocabulary. A tool the plan cannot
+      // name (for example app_pilot_describe) must not be offered as a legal action.
+      actions: Type.Array(Type.Union(APP_PILOT_PLAN_ACTIONS.map((action) => Type.Literal(action))), { minItems: 1, maxItems: 8 }),
       postcondition: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     }, { additionalProperties: false }), { minItems: 1, maxItems: 32 }),
   }, { additionalProperties: false });
@@ -565,6 +582,14 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   pi.registerTool({ name: "app_pilot_observe", label: "AppPilot observe", description: "Observe the currently authorized target without a screenshot or provider disclosure. Uses the authenticated UIA discovery path and returns bounded non-text structure only (control type, depth, in-scope bounds, focus/password/offscreen). The approved step must authorize observe; capture and describe remain separate operations with their own gates.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, signal, _update, ctx) {
     const current = runtime, approved = grant;
     const block = (reason: string, status = "blocked", code = "OBSERVE_BLOCKED") => { const stage = current?.startupStage() ?? "preflight"; current?.logRefusal(code, stage); return textResult(`AppPilot observe: ${reason}`, { status, code, stage }); };
+    // One failure fence for the affected runtime/grant; a fresh runtime never inherits authority.
+    const fenceAfterFailure = (code: string, stage: LifecycleStage) => {
+      approvedViews.clear();
+      current?.logRefusal(code, stage);
+      if (current) current.invalidate();
+      grant = undefined;
+      task?.stop("observation failed; runtime and grant fenced");
+    };
     if (!enabled(ctx)) return block("AppPilot is disabled or configuration is invalid; no desktop access was attempted.");
     if (attachSelection && !(await verifyAttached())) { retire(); return block("the attached target identity changed or became unverifiable; reattach explicitly.", "blocked", "REFRESH_REQUIRED"); }
     if (!current || !approved || !current.isCurrent()) return block("no live human grant or runtime.");
@@ -585,18 +610,38 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       observeReceiptId = gate.value.receipt?.receiptId ?? null;
     }
     try {
-      ctx.ui?.notify?.("AppPilot: bring the approved window to the front now; waiting up to 10 seconds for it.", "info");
+      ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
       await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
       const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
       const result = await currentCapabilities(current).observeUi(approved.handle, context, "app-pilot-observe");
       if (signal?.aborted) return block("observation was cancelled; no replay.", "blocked", "OBSERVE_CANCELLED");
       if (!result.allowed) { if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", result.reason); return block(humanReason(result.reason, result.reason), "blocked", result.reason?.startsWith("PRIVACY") ? "PRIVACY_COVERAGE_BLOCKED" : "OBSERVE_BLOCKED"); }
       const observation = projectUiObservation(result.discovery);
-      if (!observation) { current.invalidate(); return block("the native observation reply was invalid or unverifiable.", "unavailable", "OBSERVE_UNCERTAIN"); }
-      if (observation.blockedReason) return { content: [{ type: "text" as const, text: `AppPilot observe: bounded UIA is unavailable (${observation.blockedReason}); ${observation.nodes.length} non-text nodes, truncated=${observation.truncated}. No screenshot or provider disclosure occurred.` }], details: { status: "unavailable", code: "OBSERVATION_BLOCKED", observation } };
+      if (!observation) { fenceAfterFailure("OBSERVE_UNCERTAIN", current.startupStage()); return block("the native observation reply was invalid or unverifiable.", "unavailable", "OBSERVE_UNCERTAIN"); }
+      if (observation.blockedReason) { if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", observation.blockedReason); return { content: [{ type: "text" as const, text: `AppPilot observe: bounded UIA is unavailable (${observation.blockedReason}); ${observation.nodes.length} non-text nodes, truncated=${observation.truncated}. No screenshot or provider disclosure occurred.` }], details: { status: "unavailable", code: "OBSERVATION_BLOCKED", observation } }; }
+      // Provider-facing bounded structure: allowlisted non-text fields only, no names, values,
+      // text, paths or element references. The same object stays in details for the host.
+      const structure = observation.nodes.slice(0, 40).map((node) => `${node.controlType}@d${node.depth}${node.bounds ? ` ${node.bounds.width}x${node.bounds.height}` : ""}${node.offscreen ? " offscreen" : ""}${node.password ? " password" : ""}`).join("; ");
+      if (observeReceiptId) task?.noteOutcome(observeReceiptId, "delivered", "OBSERVATION_DELIVERED");
       // Read-only: no evidence write, no provenance, no broker request, no viewId.
-      return { content: [{ type: "text" as const, text: `AppPilot observe: ${observation.nodes.length} non-text UIA nodes in the approved window; foreground=${observation.window.foreground}, truncated=${observation.truncated}, coverage=non-text-uia. No screenshot or provider disclosure occurred.` }], details: { status: "ok", observation } };
-    } catch { const stage = current?.startupStage() ?? "operation"; current?.logRefusal("OBSERVE_UNCERTAIN", stage); return block("trusted native observation is unavailable or uncertain; no screenshot was taken.", "unavailable", "OBSERVE_UNCERTAIN"); }
+      const text = `AppPilot observe: ${observation.nodes.length} non-text UIA nodes (untrusted presentation data) in the approved window; visible=${observation.window.visible}, foreground=${observation.window.foreground}, minimized=${observation.window.minimized}, cloaked=${observation.window.cloaked}, truncated=${observation.truncated}, coverage=non-text-uia.${structure ? ` Structure: ${structure}${observation.nodes.length > 40 ? "; …" : ""}.` : ""} No screenshot or provider disclosure occurred.`;
+      return { content: [{ type: "text" as const, text: text.slice(0, 4096) }], details: { status: "ok", observation } };
+    } catch (error) {
+      const stage = current?.startupStage() ?? "operation";
+      const code = boundedErrorCode(error);
+      const preDispatch = stage === "preflight" || stage === "journal-admission";
+      if (preDispatch) {
+        // No worker was spawned and no native effect was dispatched: this is a known
+        // refusal, not an uncertain delivery, and it must not start a replay cooldown.
+        const refusal = code ?? "OBSERVE_BLOCKED";
+        if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", refusal);
+        fenceAfterFailure(refusal, stage);
+        return block(`the observation was refused before any native effect (stage ${stage}, code ${refusal}).`, "blocked", refusal);
+      }
+      if (observeReceiptId) task?.noteOutcome(observeReceiptId, "uncertain", "OBSERVE_UNCERTAIN");
+      fenceAfterFailure("OBSERVE_UNCERTAIN", stage);
+      return block("trusted native observation is unavailable or uncertain; no screenshot was taken.", "unavailable", "OBSERVE_UNCERTAIN");
+    }
   } });
   const captureTool = (name: "app_pilot_observe" | "app_pilot_capture") => pi.registerTool({ name, label: name === "app_pilot_observe" ? "AppPilot observe" : "AppPilot capture", description: name === "app_pilot_observe" ? "Observe the currently authorized target without a screenshot or provider disclosure. The approved step must authorize operation observe; use app_pilot_capture for the separate screenshot/disclosure operation." : "Capture the currently authorized target, mask helper-observed protected UIA rectangles before managed storage/provenance/disclosure, and send only sanitized bytes to the currently authorized vision model. Missing or uncertain required privacy metadata blocks capture. Use app_pilot_describe for the separate consented broker disclosure.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true }, async execute(_id, _params, signal, _update, ctx) {
       const current = runtime, approved = grant;
@@ -638,7 +683,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
       try {
         if (signal?.aborted) { retire(); return block("request was cancelled; AppPilot evidence cleanup requested."); }
-        ctx.ui?.notify?.("AppPilot: bring the approved window to the front now; waiting up to 10 seconds for it.", "info");
+        ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
         await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
         const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
         const result = await currentCapabilities(current).observeNative(approved.handle, context, "app-pilot-capture", async (image) => image, signal);
@@ -675,6 +720,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         return { content: [{ type: "text" as const, text: `Authorized redacted screenshot ${record.captureId}; ${image.width}x${image.height}; ${image.mimeType}. Pixels are retained only in run-scoped redacted evidence and are not projected into tool output. View ${evidence.captureId} is bound to the active plan step; pass it as viewId for one click/type.` }], details: { status: "ok", captureId: record.captureId, viewId: evidence.captureId, sha256: record.sha256, frameId: image.frameId, observedFrameId: evidence.observedFrameId, actionId: evidence.actionId, termsRef: record.termsRef, bounds: image.bounds } };
       } catch (error) {
         const stage = current?.startupStage() ?? "operation";
+        const code = boundedErrorCode(error);
+        // Known pre-dispatch boundaries never reached a native effect: report a bounded
+        // refusal with the real journal/startup code instead of an uncertain delivery and
+        // a cooldown that hides the actual custody result.
+        if (stage === "preflight" || stage === "journal-admission") {
+          const refusal = code ?? "CAPTURE_BLOCKED";
+          task?.noteOutcome(captureReceiptId, "blocked", refusal);
+          fenceAfterFailure(refusal, stage);
+          return block(`${humanReason(refusal, "the capture was refused before any native effect")} (stage ${stage}, code ${refusal}).`, "blocked", refusal, stage);
+        }
         task?.noteOutcome(captureReceiptId, "uncertain", "CAPTURE_UNCERTAIN");
         fenceAfterFailure("CAPTURE_UNCERTAIN", stage);
         return block(error instanceof Error && /missing|corrupt|incompatible/.test(error.message) ? "trusted packaged native helper is unavailable." : "trusted native capture is unavailable or uncertain; managed evidence cleanup requested.", "unavailable", "CAPTURE_BLOCKED", stage);
@@ -784,6 +839,31 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     } catch { return textResult("AppPilot evidence lookup blocked: unknown, expired, tampered, out-of-scope, or unsafe evidence.", { status: "blocked" }); }
   } });
 
+  /**
+   * Operator-only journal admin handle. It resolves the same configured root, packaged host
+   * and beta policy as the task runtime but is independent of any task/grant/fenced runtime.
+   * Construction performs no I/O; the caller owns `close()` and no authority is granted.
+   */
+  const openJournalAdmin = (ctx: any) => {
+    const config = currentConfig(ctx)?.value;
+    if (!config?.enabled) return { ok: false as const, error: "APP_PILOT_DISABLED" };
+    if (testDependencies) {
+      const root = testDependencies.journalDirectory;
+      if (!root) return { ok: false as const, error: "JOURNAL_NOT_SUPPLIED" };
+      return { ok: true as const, beta: config.mode === "beta", journal: openAppPilotExecutionJournal({ root, ...(testDependencies.journalNativePort ? { nativePort: testDependencies.journalNativePort } : {}), betaUnqualifiedEffects: true }) };
+    }
+    const root = path.join(getAgentDir(), "runtime", "app-pilot", "journal");
+    return {
+      ok: true as const,
+      beta: config.mode === "beta",
+      journal: openAppPilotExecutionJournal({
+        root,
+        ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { hostPath: JOURNAL_HOST_PATH } : {}),
+        qualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }),
+        betaUnqualifiedEffects: true,
+      }),
+    };
+  };
   pi.registerCommand("app-pilot", {
     description: "AppPilot status, authorize, stop, revoke, or evidence controls.",
     handler: async (args, ctx) => {
@@ -848,9 +928,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         return;
       }
       if (command === "journal" || command === "journal status") {
-        let store: unknown = null;
-        try { store = (await runtime?.journalStoreStatus()) ?? null; } catch { store = null; }
-        ctx.ui.notify(JSON.stringify({ status: runtime?.journalStatus() ?? null, store }, null, 2), "info");
+        const admin = openJournalAdmin(ctx);
+        if (!admin.ok) { ctx.ui.notify(`AppPilot journal status unavailable (${admin.error}); no store was read.`, "warning"); return; }
+        try {
+          // Passive runtime classification first; the store scan is an explicit operator action.
+          const status = runtime?.journalStatus() ?? null;
+          const store = await admin.journal.inspect();
+          ctx.ui.notify(JSON.stringify({ status, store }, null, 2), "info");
+        } catch (error) {
+          ctx.ui.notify(`AppPilot journal status refused (${boundedErrorCode(error) ?? "JOURNAL_UNAVAILABLE"}); no store was modified.`, "warning");
+        } finally { await admin.journal.close().catch(() => {}); }
         return;
       }
       if (command.startsWith("journal acknowledge ")) {
@@ -858,11 +945,25 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const [run, attempt, ...phrase] = parts;
         const confirmation = phrase.join(" ");
         if (!run || !attempt || !confirmation) { ctx.ui.notify("Usage: /app-pilot journal acknowledge <run> <attempt> ACKNOWLEDGE UNKNOWN <run>/<attempt>", "warning"); return; }
-        if (!runtime) { ctx.ui.notify("AppPilot journal acknowledgment refused: no runtime.", "warning"); return; }
-        const result = await runtime.acknowledgeUnknownCustody({ run, attempt, confirmation });
-        if (!result.acknowledged) { ctx.ui.notify(`AppPilot journal acknowledgment refused (${result.reason}).`, "warning"); return; }
-        retire();
-        ctx.ui.notify("Custody acknowledged as an unknown outcome; the old attempt stays held and is never replayed. Reattach and obtain a fresh plan/grant before any new action.", "warning");
+        // A live/starting in-process owner must be drained before its store is reconciled; this
+        // is an ownership check on this host, never proof that no other process is live.
+        if (runtime) {
+          const lifecycle = runtime.lifecycleStatus();
+          if (lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) {
+            ctx.ui.notify("AppPilot journal acknowledgment refused: a live or starting in-process task still owns this runtime; stop it and verify drain first.", "warning");
+            return;
+          }
+        }
+        const admin = openJournalAdmin(ctx);
+        if (!admin.ok) { ctx.ui.notify(`AppPilot journal acknowledgment refused (${admin.error}).`, "warning"); return; }
+        try {
+          if (!admin.beta) { ctx.ui.notify("AppPilot journal acknowledgment refused (BETA_MODE_REQUIRED).", "warning"); return; }
+          const result = await admin.journal.acknowledgeUnknownAttempt({ run, attempt, confirmation });
+          retire();
+          ctx.ui.notify(`Custody acknowledged as an unknown outcome for ${result.run}/${result.attempt} (record ${result.recordDigest.slice(0, 16)}…). The attempt stays held, is never replayed, and a fresh plan/grant is required before any new action.`, "warning");
+        } catch (error) {
+          ctx.ui.notify(`AppPilot journal acknowledgment refused (${boundedErrorCode(error) ?? "ACKNOWLEDGEMENT_FAILED"}); nothing was cleared.`, "warning");
+        } finally { await admin.journal.close().catch(() => {}); }
         return;
       }
       if (command.startsWith("attach ")) {

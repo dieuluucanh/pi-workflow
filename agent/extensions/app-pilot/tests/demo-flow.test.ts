@@ -17,7 +17,7 @@ import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import os from "node:os";
 import path from "node:path";
-import { APP_PILOT_CONTRACT_VERSION } from "../contracts.ts";
+import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_PLAN_ACTIONS } from "../contracts.ts";
 import { createAppPilotExtensionForTest } from "../index.ts";
 import { createNodeJournalNativePort, type JournalNativePort } from "../execution-journal.ts";
 import { FakeNativeCaptureProcess } from "./sdk-native-fixture.ts";
@@ -224,14 +224,16 @@ test("a retained undrained journal refuses the next attempt at journal admission
     await authorizeAndPlan(second);
     const before = second.spawns.count;
     const secondCapture = await second.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, second.ctx);
-    assert.equal(secondCapture.details.status, "unavailable");
-    assert.equal(secondCapture.details.code, "CAPTURE_BLOCKED");
+    // A pre-spawn admission refusal is a known, bounded refusal: it names the journal code
+    // and stage instead of being flattened into an uncertain delivery/cooldown.
+    assert.equal(secondCapture.details.status, "blocked");
+    assert.equal(secondCapture.details.code, "JOURNAL_CUSTODY_HELD");
     assert.equal(secondCapture.details.stage, "journal-admission", "the unproved custody is reported before any spawn");
     assert.equal(second.spawns.count, before, "no worker is spawned while custody is held");
     const report = await second.tools.app_pilot_report.execute("report", {}, undefined, undefined, second.ctx);
     const payload = JSON.parse(report.content[0].text);
     assert.ok(payload.report, "the second attempt keeps its own plan snapshot");
-    assert.equal(payload.diagnostics.beta.lastRefusal, "CAPTURE_UNCERTAIN");
+    assert.equal(payload.diagnostics.beta.lastRefusal, "JOURNAL_CUSTODY_HELD", "the real admission result is what the operator sees");
   } finally { second.dispose(); rmSync(shared, { recursive: true, force: true }); }
 });
 
@@ -363,4 +365,38 @@ test("the non-text UIA projector never copies names, titles, values, paths or ex
   for (const secret of ["SECRET TITLE", "SECRET NAME", "SECRET VALUE", "SECRET BUTTON", "SECRET EXTRA", "SECRET OUTSIDE", "C:/SECRET", "DISPLAY-SECRET"]) {
     assert.equal(text.includes(secret), false, `the projection leaked ${secret}`);
   }
+});
+
+test("the registered simple plan schema advertises only the sealed-plan action vocabulary", async () => {
+  const host = setupExtension();
+  try {
+    const parameters = host.tools.app_pilot_plan.parameters as any;
+    const simple = parameters.properties.plan.anyOf[0];
+    const actionUnion = simple.properties.steps.items.properties.actions.items;
+    const literals: string[] = (actionUnion.anyOf ?? []).map((entry: any) => String(entry.const));
+    assert.deepEqual(literals, [...APP_PILOT_PLAN_ACTIONS], "the advertised vocabulary is derived from APP_PILOT_PLAN_ACTIONS");
+    assert.equal(JSON.stringify(literals).includes("describe"), false, "app_pilot_describe is a separate tool, never a plan action");
+    await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
+    // A full-plan ceiling outside the vocabulary is still refused by the sealed contract.
+    const plan = { ...capturePlanInput(), steps: [{ stepId: "s1", targetIntent: "x", expectedPostconditions: ["y"], actionCeiling: ["describe"], effectCeiling: ["capture"], timeCeilingMs: 1000 }] };
+    const sealed: any = await host.tools.app_pilot_plan.execute("seal", { plan }, undefined, undefined, host.ctx);
+    assert.equal(sealed.details.code, "PLAN_ACTION_INVALID");
+    assert.match(sealed.content[0].text, /outside the bounded plan vocabulary/);
+  } finally { host.dispose(); }
+});
+
+test("the operator journal command inspects the store without any live runtime", async () => {
+  const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-journal-admin-"));
+  const host = setupExtension({ journal: true, journalDir: shared });
+  try {
+    await host.commands["app-pilot"].handler("journal", host.ctx);
+    assert.equal(host.ctx.ui.notices.length, 1);
+    const payload = JSON.parse(host.ctx.ui.notices[0]);
+    assert.equal(payload.store.custody, "clear");
+    assert.equal(payload.status, null, "the operator command starts no runtime");
+
+    // A mistyped acknowledgement is refused before any marker is written.
+    await host.commands["app-pilot"].handler("journal acknowledge r-deadbeef a-cafebabe WRONG PHRASE", host.ctx);
+    assert.match(host.ctx.ui.notices[1], /refused \(JOURNAL_INVALID_RECORD\)/);
+  } finally { host.dispose(); rmSync(shared, { recursive: true, force: true }); }
 });

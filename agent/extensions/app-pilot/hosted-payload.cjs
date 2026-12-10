@@ -869,7 +869,13 @@ class AppPilotTaskLifecycle {
                 catch (error) {
                     this.#phase = "blocked";
                     const reason = error instanceof Error ? error.message : "unknown custody refusal";
-                    throw new Error(`AppPilot execution-journal custody blocked: ${reason}`);
+                    // Preserve the bounded journal code/stage so the tool reports the real admission
+                    // result instead of guessing from exception prose.
+                    const refusal = new Error(`AppPilot execution-journal custody blocked: ${reason}`);
+                    const source = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+                    refusal.code = /^[A-Z][A-Z0-9_]{0,63}$/u.test(source) ? source : "JOURNAL_ADMISSION_FAILED";
+                    refusal.stage = "journal-admission";
+                    throw refusal;
                 }
                 if (this.#fenced || this.#stop) {
                     await this.#settleCustody("cancelled", "LIFECYCLE_CANCELLED_DURING_ADMISSION").catch(() => { });
@@ -1071,9 +1077,19 @@ class AppPilotTaskLifecycle {
             await this.#settleCustody(this.#custodyOutcome === "shutdown" ? "uncertain" : this.#custodyOutcome, "LIFECYCLE_DRAIN_BLOCKED").catch(() => { });
             throw failure ?? new Error("AppPilot shutdown is uncertain");
         }
+        // A clean local shutdown is not a released admission block: terminal/drain publication
+        // is part of the custody proof. Keep the attempt held and report the failure instead of
+        // claiming a clean shutdown that never reached the protected store.
+        try {
+            await this.#settleCustody(this.#custodyOutcome, "LIFECYCLE_CLEAN");
+            await this.#drainCustody("drained");
+        }
+        catch (error) {
+            this.#phase = "blocked";
+            this.#failures.push(error);
+            throw error instanceof Error ? error : new Error("AppPilot custody publication failed");
+        }
         this.#phase = "clean";
-        await this.#settleCustody(this.#custodyOutcome, "LIFECYCLE_CLEAN").catch(() => { });
-        await this.#drainCustody("drained").catch(() => { });
     }
     /** Publish one terminal receipt; idempotent and never awaited from inside a cleanup hook. */
     async #settleCustody(outcome, terminalCode) {

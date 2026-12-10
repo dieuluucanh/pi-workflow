@@ -1,5 +1,29 @@
 # Changelog
 
+## Custody truthfulness, operator journal access and observe content (2026-12-10)
+
+- `openAppPilotExecutionJournal` is the shared trusted-host constructor for the task runtime and
+  the operator-only `/app-pilot journal` command. `journal`/`journal acknowledge` no longer need
+  a live or fenced runtime; they resolve the same root/host/beta policy, refuse a live/starting
+  in-process owner, and close the handle in `finally`.
+- Acknowledgements are schema-2 reconciliation markers bound to the exact acknowledged record
+  digest. Schema-1 markers and drifted digests remain evidence and never clear admission; a
+  failed read-back reports `JOURNAL_PUBLICATION_FAILED` instead of a false success.
+- Journal admission refusals keep their bounded code/stage across the lifecycle boundary. A
+  pre-dispatch refusal is reported `blocked` with that code (not `CAPTURE_UNCERTAIN`), and a
+  terminal/drain publication failure keeps custody `blocked` rather than claiming clean.
+- `stop()` no longer rewrites a recorded effect outcome/cleanup with `stopped`/`pending`.
+- `getTask` pins the approved grant/scope and rechecks it after `getRuntime`, the executable
+  digest and config reads; a retired grant returns `TARGET_APPROVAL_STALE` instead of the observed
+  `undefined.scope` crash. `app_pilot_observe` now uses the same failure fence as capture.
+- The simple plan schema advertises only the sealed-plan action vocabulary; describe guidance is
+  explicit. `app_pilot_observe` returns its bounded non-text structure in provider-facing content
+  and settles its receipt.
+- Inner `package-lock.json` root version aligned to `0.3.0-beta.1` (no dependency changes).
+- Tests: registered-tool held-admission code/stage, operator journal without a runtime, schema-2
+  digest binding/drift, lifecycle custody-publication failure. Live Notepad/VS Code/Paint and the
+  packaged four-app matrix remain **NOT RUN** (human-consented operator required).
+
 ## Desktop interaction repair and non-pixel observe (2026-12-10)
 
 - Refusals now carry one bounded, content-free `stage` (preflight, journal-admission,

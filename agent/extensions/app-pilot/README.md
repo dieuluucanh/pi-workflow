@@ -493,8 +493,20 @@ status label is “beta — non-durable”. **Do not treat a beta run as crash-s
   It never approves the target/scope grant, plan/revision approval, or broker disclosure.
 - `/app-pilot journal` shows custody; `/app-pilot journal acknowledge <run> <attempt>
   ACKNOWLEDGE UNKNOWN <run>/<attempt>` releases only store-level custody after a typed human
-  acknowledgment. The old attempt stays held, is never authorized again, and any new action
-  needs reattach plus a fresh plan/grant.
+  acknowledgment. Both work without a live runtime (same configured root/host/policy) and refuse
+  while a live or starting in-process task still owns the runtime. The acknowledgement is a
+  digest-bound schema-2 marker: a schema-1 marker or a drifted digest is kept as evidence and
+  never clears admission. The old attempt stays held, is never authorized again, and any new
+  action needs reattach plus a fresh plan/grant.
+- A pre-dispatch admission refusal (stage `preflight`/`journal-admission`, zero spawn) is reported
+  as a bounded `blocked` result with the real journal code in content and `lastRefusal`; it is not
+  an uncertain delivery and does not start a replay cooldown. Terminal/drain publication failures
+  keep custody and are reported `blocked`, never `clean`.
+- `app_pilot_observe` puts its bounded non-text structure in provider-facing content (control type,
+  depth, in-scope bounds, offscreen/password flags; capped, untrusted) as well as `details`, and
+  settles the observe receipt. No pixel, name, title or value is projected.
+- The simple `app_pilot_plan` schema advertises only `APP_PILOT_PLAN_ACTIONS`; `app_pilot_describe`
+  is a separately consented tool on an approved capture, never a plan action.
 - Attaching a target and non-pixel `app_pilot_observe` need no vision broker.
   `app_pilot_capture` still requires an image-capable active model **or** a configured vision
   broker with credentials, and `app_pilot_describe` still requires the configured/credentialed

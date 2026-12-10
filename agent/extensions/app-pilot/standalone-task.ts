@@ -93,7 +93,19 @@ export type AppPilotSimplePlan = Readonly<{ goal: string; planId?: string; steps
 const SIMPLE_PLAN_MAX_STEPS = 32;
 const SIMPLE_PLAN_STEP_MS = 30_000;
 function simpleText(value: unknown, max: number): value is string {
-  return typeof value === "string" && value.length >= 1 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
+  if (typeof value !== "string" || value.length < 1 || value.length > max) return false;
+  for (const character of value) {
+    const point = character.codePointAt(0) ?? 0;
+    if (point < 0x20 || point === 0x7f) return false;
+  }
+  return true;
+}
+
+/** One bounded human-readable cleanup sentence for a passive diagnostics snapshot. */
+function cleanupDetail(state: "clean" | "pending" | "uncertain"): string {
+  if (state === "uncertain") return "an uncertain outcome was recorded; do not replay and inspect cleanup before retrying";
+  if (state === "pending") return "cleanup is pending until the host drains the attempt";
+  return "no uncertain cleanup is recorded";
 }
 
 /**
@@ -590,16 +602,24 @@ export class AppPilotStandaloneTaskService {
     return ok(this.#progress ?? null);
   }
 
-  /** Emergency stop: immediate authority revocation, independent of the model. */
-  stop(reason = "emergency stop requested by the human or host"): Readonly<{ stopped: true; reason: string; cleanup: "pending" }> {
+  /** Emergency stop: immediate authority revocation, independent of the model. A recorded
+   *  effect outcome/cleanup stays the report's evidence; stopping never rewrites it into a
+   *  generic stopped/pending claim. */
+  stop(reason = "emergency stop requested by the human or host"): Readonly<{ stopped: true; reason: string; cleanup: "clean" | "pending" | "uncertain" }> {
     this.#invalidateSession();
     this.#approval.revoke();
     this.#sensitive.clear();
-    this.#cleanup = "pending";
-    this.#lastOutcome = "stopped";
+    if (this.#lastOutcome === "none" || this.#lastOutcome === "stopped") {
+      this.#lastOutcome = "stopped";
+      if (this.#cleanup !== "uncertain") this.#cleanup = "pending";
+    } else if (this.#lastOutcome.startsWith("blocked:") || this.#lastOutcome.startsWith("refused:")) {
+      if (this.#cleanup !== "uncertain") this.#cleanup = "clean";
+    } else if (this.#cleanup !== "uncertain") {
+      this.#cleanup = "pending";
+    }
     this.#phase = "stopped";
     this.#reason = reason;
-    return Object.freeze({ stopped: true as const, reason, cleanup: "pending" as const });
+    return Object.freeze({ stopped: true as const, reason, cleanup: this.#cleanup });
   }
 
   report(): AppPilotStandaloneReport {
@@ -630,7 +650,7 @@ export class AppPilotStandaloneTaskService {
     const assets = input.assets ?? { present: false, verified: false, helper: null, detail: "no verified native asset bundle was resolved" };
     const route = input.route ?? { provider: this.#host.destination.provider, model: this.#host.destination.model, origin: this.#host.destination.origin, verified: false, detail: "route has not been checked against an activated binding" };
     const journal = input.journal ?? { supplied: false, port: "none" as const, qualified: false, blocker: "JOURNAL_NOT_SUPPLIED", detail: "no execution journal was supplied to this runtime; capture/native input remain blocked" };
-    const cleanup = input.cleanup ?? { state: this.#cleanup, detail: this.#cleanup === "uncertain" ? "an uncertain outcome was recorded; do not replay and inspect cleanup before retrying" : this.#cleanup === "pending" ? "cleanup is pending until the host drains the attempt" : "no uncertain cleanup is recorded" };
+    const cleanup = input.cleanup ?? { state: this.#cleanup, detail: cleanupDetail(this.#cleanup) };
     const actionable: string[] = [];
     if (!platform.supported) actionable.push(`platform: ${platform.detail}`);
     if (!assets.verified) actionable.push(`assets: ${assets.detail}`);

@@ -206,3 +206,42 @@ test("journal admission failure is named at its own stage and is not a spawn", t
   assert.equal(owner.status().failureStage, "journal-admission");
   assert.equal(h.calls.includes("start"), false, "no spawn follows a refused admission");
 });
+
+test("a journal admission refusal carries its bounded code and stage to the caller", timeout, async () => {
+  const h = host();
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({
+    host: h,
+    deadlineMs: 500,
+    closeTimeoutMs: 100,
+    custody: {
+      admit: async () => { throw Object.assign(new Error("unresolved custody blocks admission"), { code: "JOURNAL_CUSTODY_HELD" }); },
+      terminal: async () => {},
+      drain: async () => {},
+      fence: () => {},
+    },
+  });
+  await assert.rejects(owner.start(descriptor()), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, "JOURNAL_CUSTODY_HELD");
+    assert.equal((error as { stage?: string }).stage, "journal-admission");
+    return true;
+  });
+});
+
+test("a terminal publication failure keeps custody and reports blocked, never clean", timeout, async () => {
+  let terminalCalls = 0;
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({
+    host: host(),
+    deadlineMs: 500,
+    closeTimeoutMs: 100,
+    custody: {
+      admit: async () => ({ id: "custody-1", durable: true, replayable: false }),
+      terminal: async () => { terminalCalls++; throw new Error("journal terminal publication failed"); },
+      drain: async () => {},
+      fence: () => {},
+    },
+  });
+  await owner.start(descriptor());
+  await assert.rejects(owner.stopAndDrain(), /terminal publication failed/);
+  assert.equal(terminalCalls, 1);
+  assert.equal(owner.status().phase, "blocked", "an unpublished terminal receipt is not a clean shutdown");
+});

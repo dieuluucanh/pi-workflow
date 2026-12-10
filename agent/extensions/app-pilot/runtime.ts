@@ -16,7 +16,7 @@ import { canonicalWindowsInputPayload, canonicalWireApp, createWindowsAppPilotBa
 import type { AppPilotConfigValues } from "./config.ts";
 import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 import { AppPilotTaskLifecycle, type LifecycleStage, type TaskCustodyOutcome } from "./task-lifecycle.ts";
-import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
+import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, openAppPilotExecutionJournal, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
 
 /** The runtime seam is the public contract itself, not a second adapter version axis. */
 export const APP_PILOT_RUNTIME_VERSION = APP_PILOT_CONTRACT_VERSION;
@@ -96,12 +96,12 @@ export class AppPilotSessionRuntime {
     // Passive until the first native attempt: opening the journal performs no I/O here.
     const journalDirectory = host.journalDirectory ? path.resolve(host.journalDirectory) : undefined;
     const nativePort = host.journalNativePort ?? (host.journalHostPath ? createWin32JournalNativePort({ executable: host.journalHostPath, root: journalDirectory }) : undefined);
-    const journalOptions = {
+    this.#journal = host.journalDirectory ? openAppPilotExecutionJournal({
+      root: host.journalDirectory,
       ...(nativePort ? { nativePort } : {}),
       ...(host.journalQualification === undefined ? {} : { qualification: host.journalQualification }),
       betaUnqualifiedEffects: this.#betaEffects,
-    };
-    this.#journal = host.journalDirectory ? new AppPilotExecutionJournal(host.journalDirectory, journalOptions) : undefined;
+    }) : undefined;
     this.#custody = this.#journal ? createJournalCustody(this.#journal, () => ({
       run: this.identity.rootId,
       attempt: this.identity.attemptId,

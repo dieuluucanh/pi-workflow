@@ -329,7 +329,9 @@ test("passive diagnostics expose platform/assets/route/approval/cooldown/uncerta
   advance(APP_PILOT_UNCERTAIN_COOLDOWN_MS);
   assert.equal(service.diagnostics().cooldown.active, false);
   service.stop("host stop");
-  assert.equal(service.diagnostics().cleanup.state, "pending");
+  // A stop must not downgrade a recorded uncertain cleanup (or overwrite the effect outcome).
+  assert.equal(service.diagnostics().cleanup.state, "uncertain");
+  assert.equal(service.report().outcome, "uncertain:NATIVE_INPUT_UNCERTAIN");
 });
 
 test("provider route boundary is exact before any live path and a mismatched plan destination is refused", async () => {

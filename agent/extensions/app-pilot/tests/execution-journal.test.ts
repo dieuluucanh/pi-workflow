@@ -534,15 +534,18 @@ test("lifecycle clean drain publishes terminal then drain and never blocks the s
   assert.deepEqual(custody.calls, ["admit", "fence:shutdown", "terminal:shutdown", "drain:drained"]);
 });
 
-test("a journal failure during drain keeps the stop available and retains custody", timeout, async () => {
+test("a journal failure during drain keeps the stop bounded and retains custody without reporting clean", timeout, async () => {
   const calls: string[] = [];
   const custody = new RecordingCustody();
   custody.drainFailure = true;
   const lifecycle = new AppPilotTaskLifecycle<Client>({ host: lifecycleHost(calls), deadlineMs: 500, closeTimeoutMs: 100, custody });
   await lifecycle.start({ path: "trusted-helper.exe", transportIdentity: "host-transport-v1" });
-  await lifecycle.stopAndDrain("takeover");
+  // The stop promise settles promptly instead of hanging, but it must not claim a clean
+  // shutdown whose drain never reached the protected store.
+  await assert.rejects(lifecycle.stopAndDrain("takeover"), /fixture drain failure/);
   assert.deepEqual(calls, ["preflight", "start", "initialize", "host-fence"]);
   assert.deepEqual(custody.calls, ["admit", "fence:takeover", "terminal:takeover", "drain:drained"]);
+  assert.equal(lifecycle.status().phase, "blocked");
 });
 
 test("task-lifecycle keeps the hosted closure Node-free", async () => {
@@ -642,5 +645,36 @@ test("beta custody acknowledgment keeps the old attempt held, allows only a fres
     const settledState = await restarted.inspect();
     assert.ok(settledState.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
     assert.ok(settledState.attempts.some((attempt) => attempt.run === held.run && attempt.status === "open"));
+  } finally { await restarted.close(); }
+});
+
+test("a schema-2 acknowledgement is record-digest-bound and a drifted marker never clears admission", async (t) => {
+  const root = await tempRoot(t);
+  const first = new AppPilotExecutionJournal(root, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  const receipt = await first.admitIntent({ run: "bound-run", attempt: "bound-attempt", binding: binding() });
+  const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
+  assert.match(ack.recordDigest, /^[a-f0-9]{64}$/u);
+  const state = await first.inspect();
+  assert.ok(state.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
+  await first.close();
+
+  // Rewrite the marker with a self-consistent digest but a recordDigest that no longer
+  // matches the attempt: this simulates drift and must never clear the hold.
+  const markerDir = path.join(root, ".reconciliation");
+  const [markerName] = await readdir(markerDir);
+  const markerPath = path.join(markerDir, markerName!);
+  const marker = JSON.parse(await readFile(markerPath, "utf8")) as Record<string, unknown>;
+  assert.equal(marker.schema, 2);
+  const content = { schema: 2 as const, run: marker.run, attempt: marker.attempt, code: marker.code, createdAt: marker.createdAt, reservationBytes: marker.reservationBytes, sequence: marker.sequence, recordDigest: "0".repeat(64) };
+  const digest = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+  await writeFile(markerPath, JSON.stringify({ ...content, digest }));
+
+  const restarted = new AppPilotExecutionJournal(root, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
+  try {
+    const drifted = await restarted.inspect();
+    assert.equal(drifted.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"), false, "a drifted digest is not an acknowledgement");
+    await rejectsCode(restarted.admitIntent({ run: "bound-run-2", attempt: "bound-attempt-2", binding: binding() }), "JOURNAL_CUSTODY_HELD");
+    // Re-acknowledging cannot silently overwrite the existing marker and report success.
+    await rejectsCode(restarted.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_PUBLICATION_FAILED");
   } finally { await restarted.close(); }
 });

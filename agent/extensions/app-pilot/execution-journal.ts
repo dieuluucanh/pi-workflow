@@ -881,10 +881,21 @@ function parseRecord(bytes: Buffer, expectedRun: string, expectedAttempt: string
   return sealed;
 }
 
-function markerDigest(content: Omit<Marker, "digest">): string {
+/**
+ * Acknowledgement markers are versioned independently of the attempt records.
+ * Schema 2 binds the human acknowledgement to the exact last record digest of
+ * the attempt it acknowledges; a schema-1 marker (or a schema-2 marker whose
+ * digest no longer matches) is retained as evidence but never clears admission.
+ */
+function markerDigest(content: Omit<MarkerV1, "digest">): string {
   return sha256(JSON.stringify({ schema: 1, run: content.run, attempt: content.attempt, code: content.code, createdAt: content.createdAt, reservationBytes: content.reservationBytes, sequence: content.sequence }));
 }
-type Marker = Readonly<{ schema: 1; run: string | null; attempt: string | null; code: string; createdAt: number; reservationBytes: number; sequence: number; digest: string }>;
+function markerDigestV2(content: Omit<MarkerV2, "digest">): string {
+  return sha256(JSON.stringify({ schema: 2, run: content.run, attempt: content.attempt, code: content.code, createdAt: content.createdAt, reservationBytes: content.reservationBytes, sequence: content.sequence, recordDigest: content.recordDigest }));
+}
+type MarkerV1 = Readonly<{ schema: 1; run: string | null; attempt: string | null; code: string; createdAt: number; reservationBytes: number; sequence: number; digest: string }>;
+type MarkerV2 = Readonly<{ schema: 2; run: string | null; attempt: string | null; code: string; createdAt: number; reservationBytes: number; sequence: number; recordDigest: string; digest: string }>;
+type Marker = MarkerV1 | MarkerV2;
 
 export class AppPilotExecutionJournal {
   readonly root: string;
@@ -1110,7 +1121,7 @@ export class AppPilotExecutionJournal {
 
   /** Explicit human acknowledgment that a held attempt's outcome is unknown. It never settles the
    * attempt, never removes its records, and never authorizes another effect on it. */
-  async acknowledgeUnknownAttempt(input: Readonly<{ run: string; attempt: string; confirmation: string }>): Promise<Readonly<{ acknowledged: true; run: string; attempt: string; held: true }>> {
+  async acknowledgeUnknownAttempt(input: Readonly<{ run: string; attempt: string; confirmation: string }>): Promise<Readonly<{ acknowledged: true; run: string; attempt: string; recordDigest: string; held: true }>> {
     this.#assertOpen();
     if (this.#fenced) throw new JournalError("JOURNAL_FENCED", "execution journal is fenced");
     const expected = `ACKNOWLEDGE UNKNOWN ${input.run}/${input.attempt}`;
@@ -1120,9 +1131,14 @@ export class AppPilotExecutionJournal {
       const attempt = scan.attempts.find((state) => state.run === input.run && state.attempt === input.attempt && (state.status === "open" || state.status === "undrained"));
       if (!attempt) throw new JournalError("JOURNAL_UNKNOWN_RECEIPT", "no held attempt matches this acknowledgment");
       if (scan.acknowledged.has(`${input.run}/${input.attempt}`)) throw new JournalError("JOURNAL_ACKNOWLEDGEMENT_REPLAY", "this attempt was already acknowledged");
-      await this.#writeMarker(input.run, input.attempt, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN", 0, 0);
-      await this.#scanLocked();
-      return Object.freeze({ acknowledged: true as const, run: input.run, attempt: input.attempt, held: true as const });
+      const recordDigest = attempt.records.at(-1)?.digest;
+      if (!recordDigest) throw new JournalError("JOURNAL_UNKNOWN_RECEIPT", "the held attempt has no verifiable record digest");
+      await this.#writeMarker(input.run, input.attempt, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN", 0, 0, recordDigest);
+      // Read the classification back under the same lock: a marker that did not become the
+      // exact digest-bound acknowledgement must not be reported as a released admission block.
+      const verified = await this.#scanLocked();
+      if (!verified.acknowledged.has(`${input.run}/${input.attempt}`)) throw new JournalError("JOURNAL_PUBLICATION_FAILED", "the acknowledgement marker was not classified for this attempt");
+      return Object.freeze({ acknowledged: true as const, run: input.run, attempt: input.attempt, recordDigest, held: true as const });
     });
   }
 
@@ -1248,7 +1264,14 @@ export class AppPilotExecutionJournal {
       if (!parsed) { holds.push({ code: "JOURNAL_UNCLASSIFIABLE_METADATA", run: null, attempt: null, ref: sha256(marker.name) }); continue; }
       const matching = attempts.find((state) => state.run === parsed.run && state.attempt === parsed.attempt);
       if (matching && matching.status === "settled" && matching.released) { await this.#port.remove(markerPath).catch(() => {}); continue; }
-      if (parsed.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN" && parsed.run && parsed.attempt && matching && (matching.status === "open" || matching.status === "undrained")) { acknowledged.add(`${parsed.run}/${parsed.attempt}`); continue; }
+      if (parsed.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN" && parsed.run && parsed.attempt && matching && (matching.status === "open" || matching.status === "undrained")) {
+        // Only a digest-bound acknowledgement of the exact last published record clears
+        // admission. A schema-1 marker or a schema-2 marker whose recordDigest no longer
+        // matches is retained as evidence; the attempt's own custody hold stays in force.
+        const lastRecordDigest = matching.records.at(-1)?.digest;
+        if (parsed.schema === 2 && lastRecordDigest !== undefined && parsed.recordDigest === lastRecordDigest) { acknowledged.add(`${parsed.run}/${parsed.attempt}`); continue; }
+        continue;
+      }
       holds.push({ code: "JOURNAL_CUSTODY_HELD", run: parsed.run, attempt: parsed.attempt, ref: parsed.digest });
     }
     this.#acknowledged = acknowledged;
@@ -1370,14 +1393,17 @@ export class AppPilotExecutionJournal {
     });
   }
 
-  async #writeMarker(run: string | null, attempt: string | null, reason: string, reservationBytes: number, sequence: number): Promise<void> {
+  async #writeMarker(run: string | null, attempt: string | null, reason: string, reservationBytes: number, sequence: number, recordDigest?: string): Promise<void> {
     const directory = path.join(this.root, RECONCILIATION_DIR);
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const info = await lstat(directory);
     if (!info.isDirectory() || info.isSymbolicLink()) throw new JournalError("JOURNAL_STORE_REDIRECTED", "reconciliation directory is redirected");
     const createdAt = this.#now();
-    const content = { schema: 1 as const, run, attempt, code: code(reason), createdAt, reservationBytes, sequence };
-    const marker: Marker = Object.freeze({ ...content, digest: markerDigest(content) });
+    // Publication-failure markers stay schema 1 (they carry no attempt identity proof).
+    // A human acknowledgement is schema 2 and binds the exact acknowledged record digest.
+    const marker: Marker = recordDigest === undefined
+      ? Object.freeze({ schema: 1 as const, run, attempt, code: code(reason), createdAt, reservationBytes, sequence, digest: markerDigest({ schema: 1, run, attempt, code: code(reason), createdAt, reservationBytes, sequence }) })
+      : Object.freeze({ schema: 2 as const, run, attempt, code: code(reason), createdAt, reservationBytes, sequence, recordDigest, digest: markerDigestV2({ schema: 2, run, attempt, code: code(reason), createdAt, reservationBytes, sequence, recordDigest }) });
     const name = `m-${sha256(`${String(run)}\u0000${String(attempt)}\u0000${reason}`).slice(0, 24)}.json`;
     const temp = path.join(directory, `.marker-${randomBytes(8).toString("hex")}.tmp`);
     const target = path.join(directory, name);
@@ -1393,9 +1419,17 @@ export class AppPilotExecutionJournal {
   async #readMarker(file: string): Promise<Marker> {
     const bytes = await this.#port.readBounded(file, JOURNAL_LIMITS.maxMarkerBytes);
     const parsed = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
-    const keys = ["schema", "run", "attempt", "code", "createdAt", "reservationBytes", "sequence", "digest"] as const;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length !== keys.length || keys.some((key) => !Object.hasOwn(parsed, key))) throw new Error("marker shape");
-    if (parsed.schema !== 1 || (parsed.run !== null && (typeof parsed.run !== "string" || !RUN_TAG_RE.test(parsed.run))) || (parsed.attempt !== null && (typeof parsed.attempt !== "string" || !ATTEMPT_TAG_RE.test(parsed.attempt))) || typeof parsed.code !== "string" || !CODE_RE.test(parsed.code) || !Number.isSafeInteger(parsed.createdAt) || !Number.isSafeInteger(parsed.reservationBytes) || !Number.isSafeInteger(parsed.sequence) || typeof parsed.digest !== "string") throw new Error("marker values");
+    const baseKeys = ["schema", "run", "attempt", "code", "createdAt", "reservationBytes", "sequence", "digest"] as const;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("marker shape");
+    const keys = parsed.schema === 2 ? [...baseKeys, "recordDigest"] : [...baseKeys];
+    if (Object.keys(parsed).length !== keys.length || keys.some((key) => !Object.hasOwn(parsed, key))) throw new Error("marker shape");
+    if ((parsed.schema !== 1 && parsed.schema !== 2) || (parsed.run !== null && (typeof parsed.run !== "string" || !RUN_TAG_RE.test(parsed.run))) || (parsed.attempt !== null && (typeof parsed.attempt !== "string" || !ATTEMPT_TAG_RE.test(parsed.attempt))) || typeof parsed.code !== "string" || !CODE_RE.test(parsed.code) || !Number.isSafeInteger(parsed.createdAt) || !Number.isSafeInteger(parsed.reservationBytes) || !Number.isSafeInteger(parsed.sequence) || typeof parsed.digest !== "string") throw new Error("marker values");
+    if (parsed.schema === 2) {
+      if (typeof parsed.recordDigest !== "string" || !/^[a-f0-9]{64}$/u.test(parsed.recordDigest)) throw new Error("marker values");
+      const content = { schema: 2 as const, run: parsed.run as string | null, attempt: parsed.attempt as string | null, code: parsed.code, createdAt: parsed.createdAt as number, reservationBytes: parsed.reservationBytes as number, sequence: parsed.sequence as number, recordDigest: parsed.recordDigest };
+      if (parsed.digest !== markerDigestV2(content)) throw new Error("marker digest");
+      return Object.freeze({ ...content, digest: parsed.digest });
+    }
     const content = { schema: 1 as const, run: parsed.run as string | null, attempt: parsed.attempt as string | null, code: parsed.code, createdAt: parsed.createdAt as number, reservationBytes: parsed.reservationBytes as number, sequence: parsed.sequence as number };
     if (parsed.digest !== markerDigest(content)) throw new Error("marker digest");
     return Object.freeze({ ...content, digest: parsed.digest });
@@ -1413,6 +1447,34 @@ export class AppPilotExecutionJournal {
 }
 
 function receivingExpiry(receipt: JournalIntentReceipt): number { return receipt.expiresAt; }
+
+/**
+ * Trusted-host construction for the protected journal, shared by the task runtime and the
+ * operator-only `/app-pilot journal` command so both resolve the same configured root,
+ * packaged host and beta policy. Construction performs no I/O and grants no authority.
+ */
+export type AppPilotJournalOptions = Readonly<{
+  root: string;
+  nativePort?: JournalNativePort;
+  /** Packaged JournalHost executable; used only when no explicit port is supplied. */
+  hostPath?: string;
+  qualification?: unknown;
+  betaUnqualifiedEffects?: boolean;
+  now?: () => number;
+  limits?: Partial<Pick<typeof JOURNAL_LIMITS, "sharedMaxBytes" | "attemptMaxBytes" | "attemptMaxRecords" | "retentionMs">>;
+}>;
+export function openAppPilotExecutionJournal(options: AppPilotJournalOptions): AppPilotExecutionJournal {
+  if (!options || typeof options.root !== "string") throw new TypeError("journal root is required");
+  const root = path.resolve(options.root);
+  const nativePort = options.nativePort ?? (options.hostPath ? createWin32JournalNativePort({ executable: options.hostPath, root }) : undefined);
+  return new AppPilotExecutionJournal(root, {
+    ...(nativePort ? { nativePort } : {}),
+    ...(options.qualification === undefined ? {} : { qualification: options.qualification }),
+    betaUnqualifiedEffects: options.betaUnqualifiedEffects === true,
+    ...(options.now ? { now: options.now } : {}),
+    ...(options.limits ? { limits: options.limits } : {}),
+  });
+}
 
 export type JournalCustodyBinding = Readonly<{
   run: string;
