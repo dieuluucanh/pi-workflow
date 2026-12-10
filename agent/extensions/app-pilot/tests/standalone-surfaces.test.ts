@@ -13,16 +13,18 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { APP_PILOT_CONTRACT_VERSION } from "../contracts.ts";
 import { createAppPilotExtensionForTest } from "../index.ts";
-import { AppPilotExecutionJournal } from "../execution-journal.ts";
+import { AppPilotExecutionJournal, createNodeJournalNativePort, type JournalNativePort } from "../execution-journal.ts";
 import { AppPilotSessionRuntime } from "../runtime.ts";
 import { AppPilotStandaloneTaskService, canonicalEffectAction, type AppPilotStandaloneHostFacts } from "../standalone-task.ts";
 import { canonicalWindowsInputPayload } from "../windows-backend.ts";
+import { resolveLaunchCandidates, type LaunchCandidate, type LaunchFileIdentity } from "../launch-candidates.ts";
+import { resolveAppPilotLaunchCatalog } from "../launch-catalog.ts";
 
 const DIGEST = "b".repeat(64);
 const VISUAL_SCOPE = Object.freeze({
@@ -37,6 +39,16 @@ const VISUAL_SCOPE = Object.freeze({
   lifetimeMs: 60_000,
 });
 const PLAN_ONLY_SCOPE = Object.freeze({ ...VISUAL_SCOPE, capturePolicy: undefined, operations: Object.freeze(["click"] as const) });
+
+function win32JournalPort(): JournalNativePort {
+  const base = createNodeJournalNativePort();
+  return {
+    ...base,
+    kind: "win32" as const,
+    description: Object.freeze({ ...base.description, writeThrough: true, noReplace: true, lockFilePersistent: true, ownerAclVerified: false }),
+    async verifyOwnerAcl() { return true; },
+  };
+}
 
 function planInput(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -56,36 +68,46 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
 
 type Model = { provider: string; id: string; input: string[] };
 
-function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string } }> = {}) {
+function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string }; enabled?: boolean; mode?: "beta" | "off"; hasUI?: boolean; journal?: boolean; journalNativePort?: JournalNativePort; launchCandidates?: readonly LaunchCandidate[]; launchProbe?: (executable: string) => Promise<LaunchFileIdentity>; launchCatalog?: any; launchIdentity?: any; launchProcess?: any }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-row3-fixture-"));
   const settingsPaths = { global: path.join(root, "agent", "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
   mkdirSync(path.dirname(settingsPaths.global), { recursive: true });
   mkdirSync(path.dirname(settingsPaths.project), { recursive: true });
-  writeFileSync(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { version: 4, enabled: true, ...(options.vision ? { vision: options.vision } : {}) } } }));
-  writeFileSync(settingsPaths.project, JSON.stringify({ workflow: { appPilot: { enabled: true } } }));
+  writeFileSync(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { version: 4, enabled: options.enabled ?? true, ...(options.mode ? { mode: options.mode } : {}), ...(options.vision ? { vision: options.vision } : {}) } } }));
+  writeFileSync(settingsPaths.project, JSON.stringify({ workflow: { appPilot: { enabled: options.enabled ?? true } } }));
   const tools: Record<string, any> = {};
   const commands: Record<string, any> = {};
   const model = options.model ?? { provider: "provider-a", id: "vision-a", input: ["text", "image"] };
+  let branch = "branch-a";
   const ctx: any = {
-    hasUI: true,
+    hasUI: options.hasUI ?? true,
     cwd: "C:/project",
     model,
     modelRegistry: { getApiKeyForProvider: options.apiKey ?? (async () => "test-auth") },
     signal: undefined,
-    sessionManager: { getSessionId: () => "session-row3", getCwd: () => "C:/project", getBranchId: () => "branch-a", getRuntimeEpoch: () => "1", getEntries: () => [] },
+    sessionManager: { getSessionId: () => "session-row3", getCwd: () => "C:/project", getBranchId: () => branch, getRuntimeEpoch: () => "1", getEntries: () => [] },
     ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, async select(question: string, labels: string[]) { return options.select ? options.select(question, labels) : labels[0]; }, notify(message: string) { this.notices.push(message); } },
   };
+  const journalDirectory = options.journal || options.journalNativePort ? path.join(root, "journal") : undefined;
+  const journalNativePort = options.journalNativePort ?? (options.journal ? createNodeJournalNativePort() : undefined);
   const extension = createAppPilotExtensionForTest({
     settingsPaths,
     helperPath: path.join(root, "helper.exe"),
     executableDigest: DIGEST,
     spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as never,
-    humanUI: { hasUI: true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
+    humanUI: { hasUI: options.hasUI ?? true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
     ...(options.attachProbe ? { attachProbe: options.attachProbe } : {}),
     ...(options.targetProbe ? { targetProbe: options.targetProbe } : {}),
+    ...(journalDirectory ? { journalDirectory } : {}),
+    ...(journalNativePort ? { journalNativePort } : {}),
+    ...(options.launchCandidates ? { launchCandidates: options.launchCandidates } : {}),
+    ...(options.launchProbe ? { launchProbe: options.launchProbe } : {}),
+    ...(options.launchCatalog ? { launchCatalog: options.launchCatalog } : {}),
+    ...(options.launchIdentity ? { launchIdentity: options.launchIdentity } : {}),
+    ...(options.launchProcess ? { launchProcess: options.launchProcess } : {}),
   });
   extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on() {}, appendEntry() {} } as never);
-  return { root, tools, commands, ctx, dispose() { rmSync(root, { recursive: true, force: true }); } };
+  return { root, tools, commands, ctx, setBranch(value: string) { branch = value; }, dispose() { rmSync(root, { recursive: true, force: true }); } };
 }
 
 const authorize = (scope: unknown) => `authorize ${JSON.stringify(scope)}`;
@@ -229,7 +251,7 @@ test("passive diagnostics report journal qualification without claiming an effec
 
 test("canonicalEffectAction is the one persisted action for capture and input", () => {
   const plan = {
-    revisionKey: "plan-fixture@r1#sha256:" + "c".repeat(64),
+    revisionKey: `plan-fixture@r1#sha256:${"c".repeat(64)}`,
     destination: { provider: "provider-a", model: "vision-a", origin: null },
   } as never;
   assert.equal(canonicalEffectAction(plan, "capture", "observe", "step-open"), "capture:provider-a/vision-a");
@@ -238,9 +260,9 @@ test("canonicalEffectAction is the one persisted action for capture and input", 
   assert.match(canonicalEffectAction(plan, "native-action", "click", "step-open", { action: "click", point: { x: 1, y: 2 } })!, /^native-input plan-fixture@r1#sha256:[a-f0-9]{64} step-open sha256:[a-f0-9]{64}$/);
 });
 
-function attachFixture() {
+function attachFixture(name = "fixture.exe") {
   const dir = mkdtempSync(path.join(os.tmpdir(), "app-pilot-attach-fixture-"));
-  const executable = path.join(dir, "fixture.exe");
+  const executable = path.join(dir, name);
   writeFileSync(executable, "MZ attach fixture");
   return { dir, record: { processId: 4242, processStartTime: "639323863735457172", processStartIso: new Date("2026-12-09T04:12:53.545Z").toISOString(), executable, elevated: false, windows: [{ windowHandle: "77", x: -10, y: 20, width: 100, height: 80, dpiX: 96, dpiY: 96 }] } };
 }
@@ -324,4 +346,318 @@ test("app_pilot_select_target preflight builds only the passive runtime and mint
     const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
     assert.equal(apps.details.code, "NO_ACTIVE_TARGET_GRANT");
   } finally { host.dispose(); }
+});
+
+test("status builds only the passive runtime and reports the real backend and the journal next action", async () => {
+  const host = setupExtension({ mode: "beta", vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" } });
+  try {
+    const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
+    assert.equal(status.details.diagnostics.platform.supported, true);
+    assert.equal(status.details.diagnostics.assets.present, true);
+    assert.equal(status.details.diagnostics.journal.supplied, false);
+    assert.equal(status.details.diagnostics.journal.blocker, "JOURNAL_NOT_SUPPLIED");
+    assert.match(status.details.nextAction, /the execution journal is not supplied/);
+    assert.equal(host.ctx.ui.prompts.length, 0, "a read-only status call must not open a consent dialog");
+    const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
+    assert.equal(apps.details.code, "NO_ACTIVE_TARGET_GRANT");
+  } finally { host.dispose(); }
+});
+
+test("status with a journal reports the beta journal and the next catalog step", async () => {
+  const portable = setupExtension({ mode: "beta", vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" }, journal: true });
+  try {
+    const status = await portable.tools.app_pilot_status.execute("status", {}, undefined, undefined, portable.ctx);
+    assert.equal(status.details.diagnostics.journal.supplied, true);
+    assert.equal(status.details.diagnostics.journal.port, "portable");
+    assert.equal(status.details.diagnostics.journal.blocker, "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY");
+    assert.match(status.details.nextAction, /the execution journal is not ready/);
+    assert.equal(portable.ctx.ui.prompts.length, 0);
+  } finally { portable.dispose(); }
+  const host = setupExtension({ mode: "beta", vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" }, journal: true, journalNativePort: win32JournalPort(), launchCatalog: { version: 1, revision: 1, entries: [{ id: "notepad", descriptor: { appId: "notepad" } }], digest: "a".repeat(64) } });
+  try {
+    const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
+    assert.equal(status.details.diagnostics.journal.supplied, true);
+    assert.equal(status.details.diagnostics.journal.port, "win32");
+    assert.equal(status.details.diagnostics.journal.blocker, null);
+    assert.match(status.details.nextAction, /no approved apps yet/);
+    assert.equal(host.ctx.ui.prompts.length, 0);
+  } finally { host.dispose(); }
+});
+
+test("a read-only status call with a drifted session does not retire the grant or the sealed plan", async () => {
+  const host = setupExtension({ mode: "beta", vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" }, journal: true });
+  try {
+    await host.commands["app-pilot"].handler(authorize(VISUAL_SCOPE), host.ctx);
+    const appsBefore = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
+    assert.equal(appsBefore.details.status, "ok", "the pre-drift grant must be visible");
+    const sealed = await host.tools.app_pilot_plan.execute("seal", { plan: planInput(), approve: false }, undefined, undefined, host.ctx);
+    assert.equal(sealed.details.code, "APPROVAL_REQUIRED");
+    host.setBranch("branch-b");
+    const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
+    assert.equal(status.details.diagnostics.platform.supported, true);
+    assert.equal(status.details.diagnostics.assets.present, true);
+    const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
+    const payload = JSON.parse(report.content[0].text);
+    assert.equal(payload.report.plan.planId, "plan-fixture", "the sealed plan survives a read-only status call");
+    assert.equal(payload.report.plan.status, "awaiting-approval");
+  } finally { host.dispose(); }
+});
+
+test("next action ordering distinguishes configuration, session surface and backend", async () => {
+  const headless = setupExtension({ mode: "beta", vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" }, hasUI: false });
+  try {
+    const status = await headless.tools.app_pilot_status.execute("status", {}, undefined, undefined, headless.ctx);
+    assert.match(status.details.nextAction, /run AppPilot in an interactive terminal/);
+  } finally { headless.dispose(); }
+  const disabled = setupExtension({ enabled: false, mode: "beta", vision: { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" }, hasUI: false });
+  try {
+    const status = await disabled.tools.app_pilot_status.execute("status", {}, undefined, undefined, disabled.ctx);
+    assert.match(status.details.nextAction, /enable AppPilot/);
+  } finally { disabled.dispose(); }
+  const noVision = setupExtension({ mode: "beta", hasUI: false });
+  try {
+    const status = await noVision.tools.app_pilot_status.execute("status", {}, undefined, undefined, noVision.ctx);
+    assert.match(status.details.nextAction, /configure workflow\.appPilot\.vision/);
+  } finally { noVision.dispose(); }
+});
+
+test("beta win32 journal status is truthful and admits an effect after the ACL proof", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-row3-beta-journal-"));
+  try {
+    const port = win32JournalPort();
+    const journal = new AppPilotExecutionJournal(root, { nativePort: port, betaUnqualifiedEffects: true });
+    const host = {
+      sessionManager: { getSessionId: () => "session-row3", getCwd: () => "C:/project", getBranchId: () => "branch-a", getRuntimeEpoch: () => "1", getEntries: () => [] },
+      cwd: "C:/project",
+      model: { provider: "provider-a", id: "vision-a" },
+      journalDirectory: root,
+      journalNativePort: port,
+    };
+    const runtime = new AppPilotSessionRuntime(host as never, async () => true, undefined, undefined, { enabled: true, maxActionsPerSession: 10, evidenceRetentionDays: 1, evidenceMaxMiB: 1, mode: "beta", approval: "session", beta: { sessionMinutes: 15, sessionActions: 10 } });
+    const status = runtime.journalStatus();
+    assert.equal(status.supplied, true);
+    assert.equal(status.port, "win32");
+    assert.equal(status.qualified, false);
+    assert.equal(status.betaEffects, true);
+    assert.equal(status.hostPrimitives, true);
+    assert.equal(status.blocker, null);
+    assert.match(status.detail, /beta non-durable/);
+
+    const receipt = await journal.admitIntent({ run: "run-beta", attempt: "attempt-beta", binding: { session: "session-row3", task: "task", generation: "generation-1", target: "C:/project", route: "provider-a/vision-a", branch: "branch-a", descriptor: "fixture" } });
+    assert.equal(receipt.qualified, false);
+    assert.deepEqual(journal.effectDecision(receipt), { allowed: true, reason: "JOURNAL_BETA_UNQUALIFIED_EFFECT" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("app_pilot_plan hydrates the simple goal/steps intent and still rejects a full contract's goal", async () => {
+  const host = setupExtension();
+  try {
+    await host.commands["app-pilot"].handler(authorize(VISUAL_SCOPE), host.ctx);
+    const simple = { goal: "Type a demo line", steps: [{ description: "Type the line", actions: ["observe", "capture", "type"], postcondition: "The line is visible" }] };
+    const sealed = await host.tools.app_pilot_plan.execute("simple", { plan: simple, approve: false }, undefined, undefined, host.ctx);
+    assert.equal(sealed.details.code, "APPROVAL_REQUIRED");
+    const payload = JSON.parse(sealed.content[0].text);
+    assert.equal(payload.plan.target.appId, "fixture");
+    assert.equal(payload.plan.target.targetId, "fixture");
+    assert.equal(payload.plan.target.executableDigest, DIGEST);
+    assert.equal(payload.plan.target.intent, "Type a demo line");
+    assert.equal(payload.plan.destination.provider, "provider-a");
+    assert.equal(payload.plan.destination.model, "vision-a");
+    assert.equal(payload.plan.steps[0].stepId, "step-1");
+    assert.deepEqual(payload.plan.steps[0].actionCeiling, ["observe", "capture", "type"]);
+    assert.deepEqual(payload.plan.steps[0].effectCeiling, ["capture", "native-action"]);
+    assert.equal(payload.plan.steps[0].timeCeilingMs, 30_000);
+    assert.equal(payload.plan.timeCeilingMs, 30_000);
+    assert.equal(payload.requiresApproval, true);
+
+    const badAction = await host.tools.app_pilot_plan.execute("bad", { plan: { goal: "x", steps: [{ description: "x", actions: ["shell"] }] }, approve: false }, undefined, undefined, host.ctx);
+    assert.equal(badAction.details.code, "PLAN_ACTION_INVALID");
+    const fullWithGoal = await host.tools.app_pilot_plan.execute("full", { plan: { ...planInput(), goal: "not a contract field" }, approve: false }, undefined, undefined, host.ctx);
+    assert.equal(fullWithGoal.details.code, "PLAN_FIELD_UNKNOWN");
+  } finally { host.dispose(); }
+});
+
+test("app_pilot_select_target({app}) resolves one running app without the picker", async () => {
+  const f = attachFixture("Code.exe");
+  const vision = { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" };
+  let selectCalls = 0;
+  const host = setupExtension({ vision, attachProbe: async () => [f.record], targetProbe: async () => [f.record], select: () => { selectCalls += 1; return undefined; } });
+  try {
+    const result = await host.tools.app_pilot_select_target.execute("select", { app: "vs code" }, undefined, undefined, host.ctx);
+    assert.equal(result.details.status, "ok");
+    assert.equal(result.details.appId, "code");
+    const payload = JSON.parse(result.content[0].text);
+    assert.equal(payload.planTemplate.target.appId, "code");
+    assert.equal(payload.planTemplate.target.targetId, "code");
+    assert.equal(payload.planTemplate.destination.provider, "provider-a");
+    assert.equal(payload.planTemplate.destination.model, "vision-a");
+    assert.equal(selectCalls, 0, "the PID picker must not open");
+    assert.equal(host.ctx.ui.prompts.length, 1, "one exact target confirmation");
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("app_pilot_select_target({app}) refuses unknown and ambiguous apps without a picker", async () => {
+  const f = attachFixture("notepad.exe");
+  const vision = { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" };
+  let selectCalls = 0;
+  const select = () => { selectCalls += 1; return undefined; };
+  const host = setupExtension({ vision, attachProbe: async () => [f.record], targetProbe: async () => [f.record], select });
+  try {
+    const missing = await host.tools.app_pilot_select_target.execute("missing", { app: "paint" }, undefined, undefined, host.ctx);
+    assert.equal(missing.details.code, "TARGET_NOT_RUNNING");
+    assert.equal(host.ctx.ui.prompts.length, 0);
+    const ambiguousHost = setupExtension({
+      vision,
+      attachProbe: async () => [f.record, { ...f.record, processId: 4243, windows: [{ ...f.record.windows[0], windowHandle: "78" }] }],
+      targetProbe: async () => [f.record],
+      select,
+    });
+    try {
+      const ambiguous = await ambiguousHost.tools.app_pilot_select_target.execute("ambiguous", { app: "notepad" }, undefined, undefined, ambiguousHost.ctx);
+      assert.equal(ambiguous.details.code, "TARGET_AMBIGUOUS");
+      assert.equal(ambiguousHost.ctx.ui.prompts.length, 0);
+    } finally { ambiguousHost.dispose(); }
+    assert.equal(selectCalls, 0, "neither refusal may open the picker");
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+function launchCandidateFixture(name = "notepad.exe") {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "app-pilot-launch-candidate-"));
+  const executable = path.join(dir, name);
+  writeFileSync(executable, "MZ launch fixture");
+  return { dir, candidate: { id: name.replace(/\.exe$/iu, "").toLowerCase(), displayName: "Notepad", executable } as LaunchCandidate };
+}
+
+test("named launch candidates resolve Notepad, Paint and VS Code only when present", () => {
+  const candidates = resolveLaunchCandidates({
+    env: { SystemRoot: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local", ProgramFiles: "C:\\Program Files" },
+    exists: (file) => file.endsWith("notepad.exe") || file.endsWith("Code.exe"),
+  });
+  assert.deepEqual(candidates.map((candidate) => candidate.id), ["notepad", "code"]);
+  assert.match(candidates[1]!.executable, /Microsoft VS Code[\\/]Code\.exe$/);
+});
+
+test("/app-pilot apps add writes the exact catalog entry and undo restores it", async () => {
+  const f = launchCandidateFixture();
+  const host = setupExtension({
+    launchCandidates: [f.candidate],
+    launchProbe: async () => ({ fileDigest: "a".repeat(64), publisher: "CN=Test", signer: "THUMB" }),
+    select: () => `Notepad — ${f.candidate.executable}`,
+  });
+  try {
+    await host.commands["app-pilot"].handler("apps add", host.ctx);
+    const file = path.join(host.root, "agent", "settings.json");
+    const settings = JSON.parse(readFileSync(file, "utf8"));
+    const catalog = settings.workflow.appPilot.launchCatalog;
+    assert.equal(catalog.version, 1);
+    assert.equal(catalog.revision, 1);
+    assert.equal(catalog.entries.length, 1);
+    assert.equal(catalog.entries[0].id, "notepad");
+    assert.equal(catalog.entries[0].fileDigest, "a".repeat(64));
+    assert.deepEqual(catalog.entries[0].signature, { mode: "authenticode", publisher: "CN=Test", signer: "THUMB" });
+    assert.deepEqual(catalog.entries[0].descriptor, { appId: "notepad", kind: "registered-app", executable: f.candidate.executable, args: [] });
+    await host.commands["app-pilot"].handler("apps undo", host.ctx);
+    const restored = JSON.parse(readFileSync(file, "utf8"));
+    assert.deepEqual(restored.workflow.appPilot.launchCatalog.entries, []);
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("/app-pilot apps add refuses duplicate, unverified and supervisor entries without writing", async () => {
+  const f = launchCandidateFixture();
+  const probe = async () => ({ fileDigest: "a".repeat(64), publisher: "CN=Test", signer: "THUMB" });
+  const duplicate = setupExtension({ launchCandidates: [f.candidate], launchProbe: probe, select: () => `Notepad — ${f.candidate.executable}` });
+  try {
+    await duplicate.commands["app-pilot"].handler("apps add", duplicate.ctx);
+    await duplicate.commands["app-pilot"].handler("apps add", duplicate.ctx);
+    const settings = JSON.parse(readFileSync(path.join(duplicate.root, "agent", "settings.json"), "utf8"));
+    assert.equal(settings.workflow.appPilot.launchCatalog.entries.length, 1);
+    assert.match(duplicate.ctx.ui.notices.at(-1), /LAUNCH_CATALOG_ENTRY_DUPLICATE/);
+  } finally { duplicate.dispose(); }
+
+  const unsigned = setupExtension({ launchCandidates: [f.candidate], launchProbe: async () => { throw new Error("LAUNCH_SIGNATURE_INVALID"); }, select: () => `Notepad — ${f.candidate.executable}` });
+  try {
+    await unsigned.commands["app-pilot"].handler("apps add", unsigned.ctx);
+    const settings = JSON.parse(readFileSync(path.join(unsigned.root, "agent", "settings.json"), "utf8"));
+    assert.equal(settings.workflow.appPilot.launchCatalog, undefined);
+    assert.match(unsigned.ctx.ui.notices.at(-1), /LAUNCH_SIGNATURE_INVALID/);
+  } finally { unsigned.dispose(); }
+
+  const supervisor = setupExtension({ launchCandidates: [{ ...f.candidate, id: "pi", displayName: "Pi" }], launchProbe: probe, select: () => `Pi — ${f.candidate.executable}` });
+  try {
+    await supervisor.commands["app-pilot"].handler("apps add", supervisor.ctx);
+    const settings = JSON.parse(readFileSync(path.join(supervisor.root, "agent", "settings.json"), "utf8"));
+    assert.equal(settings.workflow.appPilot.launchCatalog, undefined);
+    assert.match(supervisor.ctx.ui.notices.at(-1), /LAUNCH_CATALOG_SUPERVISOR_TARGET/);
+  } finally { supervisor.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("app_pilot_launch binds a catalog app with one post-binding confirmation and registers the handle", async () => {
+  const f = attachFixture("notepad.exe");
+  const entry = { id: "notepad", revision: 1, descriptor: { appId: "notepad", kind: "registered-app", executable: f.record.executable, args: [] }, executable: f.record.executable, fileDigest: "a".repeat(64), signature: { mode: "authenticode", publisher: "CN=Test", signer: "THUMB" } };
+  const resolvedCatalog = resolveAppPilotLaunchCatalog({ version: 1, revision: 1, entries: [entry] });
+  assert.equal(resolvedCatalog.ok, true);
+  const catalog = resolvedCatalog.value;
+  const launchIdentity = {
+    async openIdentity(e: any) { return { descriptor: e.descriptor, executable: e.executable, fileDigest: e.fileDigest, authenticode: { valid: true, publisher: "CN=Test", signer: "THUMB" }, elevated: false, sessionId: "console" }; },
+    async holdExclusion() { return { proof: "test-hold", async release() {} }; },
+  };
+  const launchProcess = {
+    async create() { return { processId: 4242, processStartUtcTicks: f.record.processStartTime }; },
+    async inspect(pid: number) { return { processId: pid, processStartUtcTicks: f.record.processStartTime, imagePath: f.record.executable, fileDigest: "a".repeat(64), authenticode: { valid: true, publisher: "CN=Test", signer: "THUMB" }, sessionId: "console", contained: true, elevated: false }; },
+    async windows() { return [{ windowHandle: f.record.windows[0].windowHandle, visible: true, processId: 4242, processStartUtcTicks: f.record.processStartTime }]; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  let selectCalls = 0;
+  const host = setupExtension({ attachProbe: async () => [f.record], targetProbe: async () => [f.record], launchCatalog: catalog, launchIdentity, launchProcess, select: () => { selectCalls += 1; return undefined; } });
+  try {
+    const result = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(result.details.status, "ok");
+    assert.equal(result.details.appId, "notepad");
+    assert.equal(selectCalls, 0);
+    assert.equal(host.ctx.ui.prompts.length, 1);
+    const prompt = host.ctx.ui.prompts[0];
+    assert.match(prompt.message, /Human-defined privacy policy: exact HWND 77/);
+    assert.match(prompt.message, /Launch catalog: notepad/);
+    assert.match(prompt.message, /Launch SHA-256: a{64}/);
+    assert.match(prompt.message, /Launch publisher\/signer: CN=Test \/ THUMB/);
+    const payload = JSON.parse(result.content[0].text);
+    assert.equal(payload.planTemplate.target.appId, "notepad");
+    const plan = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "Type a demo line", steps: [{ description: "Type the line", actions: ["type"] }] }, approve: false }, undefined, undefined, host.ctx);
+    assert.equal(plan.details.code, "APPROVAL_REQUIRED");
+    const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
+    assert.equal(capture.content[0].text.includes("UNKNOWN_RUNTIME_HANDLE"), false);
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("a failed single-instance launch refuses and app-directed selection attaches the existing window", async () => {
+  const f = attachFixture("notepad.exe");
+  const entry = { id: "notepad", revision: 1, descriptor: { appId: "notepad", kind: "registered-app", executable: f.record.executable, args: [] }, executable: f.record.executable, fileDigest: "a".repeat(64), signature: { mode: "authenticode", publisher: "CN=Test", signer: "THUMB" } };
+  const resolvedCatalog = resolveAppPilotLaunchCatalog({ version: 1, revision: 1, entries: [entry] });
+  assert.equal(resolvedCatalog.ok, true);
+  const launchIdentity = {
+    async openIdentity(e: any) { return { descriptor: e.descriptor, executable: e.executable, fileDigest: e.fileDigest, authenticode: { valid: true, publisher: "CN=Test", signer: "THUMB" }, elevated: false, sessionId: "console" }; },
+    async holdExclusion() { return { proof: "test-hold", async release() {} }; },
+  };
+  const launchProcess = {
+    async create() { return { processId: 4242, processStartUtcTicks: f.record.processStartTime }; },
+    async inspect(pid: number) { return { processId: pid, processStartUtcTicks: f.record.processStartTime, imagePath: f.record.executable, fileDigest: "a".repeat(64), authenticode: { valid: true, publisher: "CN=Test", signer: "THUMB" }, sessionId: "console", contained: true, elevated: false }; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  const vision = { endpoint: "https://broker.example.test/v1/chat/completions", model: "vision-1", provider: "provider-v" };
+  let selectCalls = 0;
+  const host = setupExtension({ vision, attachProbe: async () => [f.record], targetProbe: async () => [f.record], launchCatalog: resolvedCatalog.value, launchIdentity, launchProcess, select: () => { selectCalls += 1; return undefined; } });
+  try {
+    const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(launched.details.status, "blocked");
+    assert.match(launched.content[0].text, /LAUNCH_WINDOW_NOT_UNIQUE/);
+    assert.equal(host.ctx.ui.prompts.length, 0, "no post-binding confirmation is shown without a unique window");
+    const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(selected.details.status, "ok");
+    assert.equal(selected.details.appId, "notepad");
+    assert.equal(selectCalls, 0);
+    assert.equal(host.ctx.ui.prompts.length, 1, "the existing-window target confirmation is the only dialog");
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });

@@ -4,6 +4,8 @@ import type { AppPilotTaskIdentity, AppPilotEffect } from "./contracts.ts";
 import { APP_PILOT_EVIDENCE_TERMS, DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 
 export const APP_PILOT_ROLE_CEILING_VERSION = 1 as const;
+/** Opaque in-memory grant capability; no property is part of the contract. */
+type OpaqueGrantHandle = Record<never, never>;
 export type AppPilotOperation = "observe" | "capture" | "focus" | "move" | "click" | "doubleClick" | "rightClick" | "drag" | "scroll" | "type" | "chord" | "wait" | "close" | "detach" | "navigate" | "submit" | "delete" | "download" | "shell" | "configuration";
 export type HumanCapturePolicy = Readonly<{
   windowHandle: string;
@@ -154,14 +156,14 @@ export class AppPilotConsentAuthority {
     return { granted: true, handle, reason: "HOST_GRANT_ADOPTED" };
   }
 
-  approvedCapturePolicy(handle: object): HumanCapturePolicy | undefined {
+  approvedCapturePolicy(handle: OpaqueGrantHandle): HumanCapturePolicy | undefined {
     const binding = HANDLE_GRANTS.get(handle);
     const grant = binding?.authority === this ? this.#grants.get(binding.id) : undefined;
     if (!grant || grant.revoked || grant.generation !== this.#generation || this.#now() >= grant.expiresAt) return undefined;
     return grant.scope.capturePolicy;
   }
 
-  nativeLifetime(handle: object): number | undefined {
+  nativeLifetime(handle: OpaqueGrantHandle): number | undefined {
     const binding = HANDLE_GRANTS.get(handle);
     const grant = binding?.authority === this ? this.#grants.get(binding.id) : undefined;
     if (!grant || grant.revoked || grant.generation !== this.#generation || this.#now() >= grant.expiresAt) return undefined;
@@ -176,7 +178,7 @@ export class AppPilotConsentAuthority {
     return grant.scope;
   }
 
-  revoke(handle?: object): void {
+  revoke(handle?: OpaqueGrantHandle): void {
     this.#generation++;
     if (handle) {
       const binding = HANDLE_GRANTS.get(handle);
@@ -319,4 +321,24 @@ export function createAppPilotRoleCeiling(callback: LiveRoleCeiling): LiveRoleCe
     if (request.operation && (!OPERATIONS.has(request.operation) || request.operation === "shell" || request.operation === "configuration")) return false;
     return callback(request);
   };
+}
+
+/**
+ * The single post-binding launch confirmation: the full grant prompt plus the exact launch
+ * entry/image identity. The old pre-create launch text is intentionally not used.
+ */
+export function launchGrantPrompt(scope: ConsentScope, launch: Readonly<{ entryId: string; executable: string; fileDigest: string; publisher: string; signer: string; catalogRevision: number; generation: number }>): ConsentPrompt {
+  const base = promptFor(scope);
+  return Object.freeze({
+    ...base,
+    message: [
+      base.message,
+      "",
+      `Launch catalog: ${launch.entryId} (catalog revision ${launch.catalogRevision}, generation ${launch.generation})`,
+      `Launch executable: ${launch.executable}`,
+      `Launch SHA-256: ${launch.fileDigest}`,
+      `Launch publisher/signer: ${launch.publisher || "digest-only"} / ${launch.signer || "digest-only"}`,
+      "The model supplied no path, arguments, digest or signer. Cancel to stop only the exact process this attempt created.",
+    ].join("\n"),
+  });
 }

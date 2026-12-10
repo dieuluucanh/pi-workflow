@@ -11,12 +11,13 @@
  * proposal returns a receipt; native dispatch stays in the caller's already-guarded capability
  * path, so a refusal here always means no effect was attempted.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { inputExactAction, AppPilotInputBinding, APP_PILOT_WINDOWS_INPUT_POLICY, type AppPilotInputProposal, type AppPilotTargetView } from "./input-binding.ts";
 import type { InputIntent } from "./input.ts";
 import { canonicalWindowsInputPayload } from "./windows-backend.ts";
 import {
   APP_PILOT_CONTRACT_VERSION,
+  APP_PILOT_PLAN_ACTIONS,
   APP_PILOT_MODEL_GUIDANCE,
   AppPilotApprovalAuthority,
   completeAppPilotPlanStep,
@@ -37,6 +38,9 @@ import {
   type AppPilotEffect,
   type AppPilotEffectReceipt,
   type AppPilotLiveBinding,
+  type AppPilotPlanAction,
+  type AppPilotPlanProposal,
+  type AppPilotPlanStep,
   type AppPilotPlanProgress,
   type AppPilotPlanStatus,
   type AppPilotSealedPlan,
@@ -83,6 +87,69 @@ export type AppPilotStandaloneHostFacts = Readonly<{
   target(): AppPilotStandaloneTarget | undefined;
 }>;
 
+export type AppPilotSimplePlanStep = Readonly<{ description: string; actions: readonly string[]; postcondition?: string }>;
+export type AppPilotSimplePlan = Readonly<{ goal: string; planId?: string; steps: readonly AppPilotSimplePlanStep[] }>;
+
+const SIMPLE_PLAN_MAX_STEPS = 32;
+const SIMPLE_PLAN_STEP_MS = 30_000;
+function simpleText(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+
+/**
+ * Hydrate the bounded model-facing goal/steps shape into the existing sealed contract. The target,
+ * executable digest, destination and ceilings are host facts; a full contract is never accepted here.
+ */
+export function hydrateAppPilotSimplePlan(
+  input: unknown,
+  target: AppPilotStandaloneTarget | undefined,
+  destination: AppPilotStandaloneHostFacts["destination"],
+  previous?: AppPilotSealedPlan,
+): AppPilotStandaloneResult<AppPilotPlanProposal> {
+  if (!target) return refusal("TARGET_NOT_APPROVED", "no human-approved target/scope exists; select and confirm an exact target first");
+  if (!input || typeof input !== "object" || Array.isArray(input)) return refusal("PLAN_INVALID", "simple plan must be an object");
+  const value = input as Record<string, unknown>;
+  if (Object.keys(value).some((key) => !["goal", "planId", "steps"].includes(key))) return refusal("PLAN_FIELD_UNKNOWN", "simple plan supports only goal/planId/steps");
+  const goal = value.goal;
+  if (!simpleText(goal, 512)) return refusal("PLAN_INVALID", "goal must be 1..512 printable characters");
+  if (!Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > SIMPLE_PLAN_MAX_STEPS) return refusal("PLAN_STEP_INVALID", `simple plan requires 1..${SIMPLE_PLAN_MAX_STEPS} steps`);
+  const steps: AppPilotPlanStep[] = [];
+  for (let index = 0; index < value.steps.length; index += 1) {
+    const rawStep = value.steps[index];
+    if (!rawStep || typeof rawStep !== "object" || Array.isArray(rawStep)) return refusal("PLAN_STEP_INVALID", `step ${index + 1} must be an object`);
+    const step = rawStep as Record<string, unknown>;
+    if (Object.keys(step).some((key) => !["description", "actions", "postcondition"].includes(key))) return refusal("PLAN_FIELD_UNKNOWN", `step ${index + 1} supports only description/actions/postcondition`);
+    const description = step.description;
+    if (!simpleText(description, 512)) return refusal("PLAN_STEP_INVALID", `step ${index + 1} description must be 1..512 printable characters`);
+    if (!Array.isArray(step.actions) || step.actions.length < 1 || step.actions.length > 8) return refusal("PLAN_ACTION_INVALID", `step ${index + 1} requires 1..8 actions`);
+    const actions: AppPilotPlanAction[] = [];
+    for (const candidate of step.actions) {
+      if (typeof candidate !== "string" || !(APP_PILOT_PLAN_ACTIONS as readonly string[]).includes(candidate)) return refusal("PLAN_ACTION_INVALID", `step ${index + 1} names an action outside the bounded plan vocabulary`);
+      if (!actions.includes(candidate as AppPilotPlanAction)) actions.push(candidate as AppPilotPlanAction);
+    }
+    const postcondition = step.postcondition === undefined ? "the described effect is visible" : step.postcondition;
+    if (!simpleText(postcondition, 256)) return refusal("PLAN_STEP_INVALID", `step ${index + 1} postcondition must be 1..256 printable characters`);
+    const effects: AppPilotEffect[] = [];
+    if (actions.some((action) => action === "observe" || action === "capture")) effects.push("capture");
+    if (actions.some((action) => action !== "observe" && action !== "capture")) effects.push("native-action");
+    steps.push(Object.freeze({ stepId: `step-${index + 1}`, targetIntent: description, expectedPostconditions: Object.freeze([postcondition]), actionCeiling: Object.freeze(actions), effectCeiling: Object.freeze(effects), timeCeilingMs: SIMPLE_PLAN_STEP_MS }));
+  }
+  const planId = value.planId === undefined ? `plan-${randomBytes(4).toString("hex")}` : value.planId;
+  if (typeof planId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(planId)) return refusal("PLAN_INVALID", "planId is invalid");
+  return {
+    ok: true as const,
+    value: Object.freeze({
+      contractVersion: APP_PILOT_CONTRACT_VERSION,
+      planId,
+      revision: previous ? previous.revision + 1 : 1,
+      target: Object.freeze({ appId: target.target.appId, targetId: target.target.targetId, executableDigest: target.executableDigest, intent: goal }),
+      destination: Object.freeze({ provider: destination.provider, model: destination.model, origin: destination.origin }),
+      steps: Object.freeze(steps),
+      timeCeilingMs: steps.length * SIMPLE_PLAN_STEP_MS,
+    }),
+  };
+}
+
 export type AppPilotStandaloneApprovalInput = Readonly<{
   kind: "plan" | "scope" | "revision";
   lifetimeMs?: number;
@@ -102,7 +169,7 @@ export type AppPilotStandaloneDiagnosticsInput = Readonly<{
   assets?: Readonly<{ present: boolean; verified: boolean; helper: string | null; detail: string }>;
   route?: Readonly<{ provider: string; model: string; origin: string | null; verified: boolean; detail: string }>;
   /** Host-derived journal port/qualification state; never model-supplied and never an effect grant. */
-  journal?: Readonly<{ supplied: boolean; port: "win32" | "portable" | "none"; qualified: boolean; blocker: string | null; detail: string }>;
+  journal?: Readonly<{ supplied: boolean; port: "win32" | "portable" | "none"; qualified: boolean; betaEffects?: boolean; hostPrimitives?: boolean; blocker: string | null; detail: string }>;
   cleanup?: Readonly<{ state: "clean" | "pending" | "uncertain"; detail: string }>;
 }>;
 
@@ -112,7 +179,7 @@ export type AppPilotStandaloneDiagnostics = Readonly<{
   platform: Readonly<{ os: string; arch: string; supported: boolean; detail: string }>;
   assets: Readonly<{ present: boolean; verified: boolean; helper: string | null; detail: string }>;
   route: Readonly<{ provider: string; model: string; origin: string | null; verified: boolean; detail: string }>;
-  journal: Readonly<{ supplied: boolean; port: "win32" | "portable" | "none"; qualified: boolean; blocker: string | null; detail: string }>;
+  journal: Readonly<{ supplied: boolean; port: "win32" | "portable" | "none"; qualified: boolean; betaEffects?: boolean; hostPrimitives?: boolean; blocker: string | null; detail: string }>;
   approval: Readonly<{
     plan: boolean;
     scope: boolean;
@@ -262,6 +329,13 @@ export class AppPilotStandaloneTaskService {
     return ok(Object.freeze({ plan: sealed.plan, progress: this.#progress!, requiresApproval: true as const }));
   }
 
+  /** Hydrate a bounded goal/steps proposal into the sealed contract and seal it. */
+  proposeSimple(raw: unknown): AppPilotStandaloneResult<Readonly<{ plan: AppPilotSealedPlan; progress: AppPilotPlanProgress; requiresApproval: true }>> {
+    const built = hydrateAppPilotSimplePlan(raw, this.#host.target(), this.#host.destination);
+    if (!built.ok) return refusal(built.code, built.message);
+    return this.propose(built.value);
+  }
+
   /** Explicit ordered revision of the current plan. Old approvals are revoked; a new one is required. */
   revise(raw: unknown): AppPilotStandaloneResult<Readonly<{ plan: AppPilotSealedPlan; progress: AppPilotPlanProgress; change: unknown; requiresApproval: true }>> {
     this.#invalidateSession();
@@ -280,6 +354,14 @@ export class AppPilotStandaloneTaskService {
     this.#reason = "material revision sealed; previous approvals are revoked and a new human approval is required";
     if (this.#plan && this.#progress) { const awaiting = transitionAppPilotPlanStatus(this.#progress, this.#plan, "awaiting-approval", this.#now()); if (awaiting.ok) this.#progress = awaiting.progress; }
     return ok(Object.freeze({ plan: revised.plan, progress: this.#progress!, change: revised.change, requiresApproval: true as const }));
+  }
+
+  /** Hydrate a bounded goal/steps revision using the current plan id and the next revision. */
+  reviseSimple(raw: unknown): AppPilotStandaloneResult<Readonly<{ plan: AppPilotSealedPlan; progress: AppPilotPlanProgress; change: unknown; requiresApproval: true }>> {
+    if (!this.#plan) return refusal("PLAN_MISSING", "no sealed plan exists to revise");
+    const built = hydrateAppPilotSimplePlan(raw, this.#host.target(), this.#host.destination, this.#plan);
+    if (!built.ok) return refusal(built.code, built.message);
+    return this.revise(built.value);
   }
 
   /** Trusted-host activation plus the exact human plan/scope/revision decision(s). */
@@ -550,7 +632,7 @@ export class AppPilotStandaloneTaskService {
     if (!platform.supported) actionable.push(`platform: ${platform.detail}`);
     if (!assets.verified) actionable.push(`assets: ${assets.detail}`);
     if (!route.verified) actionable.push(`route: ${route.detail}`);
-    if (!journal.qualified) actionable.push(`journal: ${journal.detail}`);
+    if (!journal.qualified && journal.blocker !== null) actionable.push(`journal: ${journal.detail}`);
     if (!this.#planApproved || !this.#scopeApproved) actionable.push("approval: propose a plan, then obtain human plan and scope approval");
     if (this.#revisionPending) actionable.push("approval: a material revision is pending; a new human revision approval is required");
     if (cooldownActive) actionable.push(`cooldown: ${this.#cooldownReason}; retry in ${this.#cooldownUntil - now} ms`);

@@ -1,0 +1,154 @@
+/**
+ * Windows launch ports for the human-owned catalog.
+ *
+ * The model never supplies a path or arguments: the catalog entry is the whole
+ * descriptor. This module only performs bounded Win32 process creation and
+ * identity inspection; no shell is used for creation, and the stop path always
+ * re-checks the exact pid/start-ticks lifetime.
+ */
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
+import { probeLaunchFile } from "./launch-candidates.ts";
+import type { AppPilotLaunchCatalogEntry, LaunchObservedIdentity } from "./launch-catalog.ts";
+import type { LaunchIdentityGuard, LaunchProcessInspection, LaunchProcessPort, LaunchWindowRecord } from "./launch-flow.ts";
+import { probeAttachCandidates } from "./target-identity.ts";
+
+const execFileAsync = promisify(execFile);
+const POWERSHELL = process.env.SystemRoot
+  ? path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+  : "powershell.exe";
+const POLL_MS = 250;
+const WINDOW_WAIT_MS = 10_000;
+
+function sessionId(): string {
+  return process.env.SESSIONNAME ?? "console";
+}
+
+function escapePowerShell(value: string): string {
+  return value.replaceAll("'", "''");
+}
+
+async function runPowerShell(script: string): Promise<string> {
+  const { stdout } = await execFileAsync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], { encoding: "utf8", timeout: 15_000 });
+  return String(stdout).trim();
+}
+
+async function processStartTicks(processId: number): Promise<string | undefined> {
+  try {
+    const stdout = await runPowerShell(`$p = Get-Process -Id ${processId} -ErrorAction Stop; [string]$p.StartTime.ToFileTimeUtc()`);
+    return /^[1-9][0-9]{0,19}$/u.test(stdout) ? stdout : undefined;
+  } catch { return undefined; }
+}
+
+async function inspectProcess(processId: number): Promise<LaunchProcessInspection | undefined> {
+  const script = [
+    `$p = Get-Process -Id ${processId} -ErrorAction Stop`,
+    "$image = $p.Path",
+    "if ([string]::IsNullOrWhiteSpace($image)) { throw 'LAUNCH_IMAGE_UNREADABLE' }",
+    "$hash = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant()",
+    "$sig = Get-AuthenticodeSignature -LiteralPath $image",
+    "$cert = $sig.SignerCertificate",
+    "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToFileTimeUtc(); imagePath = $image; fileDigest = $hash; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } } | ConvertTo-Json -Compress",
+  ].join("; ");
+  let parsed: any;
+  try { parsed = JSON.parse(await runPowerShell(script)); } catch { return undefined; }
+  if (!parsed || parsed.processId !== processId || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks) || typeof parsed.imagePath !== "string" || typeof parsed.fileDigest !== "string" || !/^[a-f0-9]{64}$/u.test(parsed.fileDigest)) return undefined;
+  return Object.freeze({
+    processId,
+    processStartUtcTicks: parsed.ticks,
+    imagePath: parsed.imagePath,
+    fileDigest: parsed.fileDigest,
+    authenticode: typeof parsed.publisher === "string" && parsed.publisher && typeof parsed.signer === "string" && parsed.signer ? Object.freeze({ valid: parsed.status === "Valid", publisher: parsed.publisher, signer: parsed.signer }) : null,
+    sessionId: sessionId(),
+    contained: true,
+    elevated: false,
+  });
+}
+
+function waitForReady(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => { if (!settled) { settled = true; reject(new Error("LAUNCH_EXCLUSION_UNPROVABLE")); } }, timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (!settled && chunk.toString("utf8").includes("READY")) { settled = true; clearTimeout(timer); resolve(); }
+    });
+    child.once("error", (error) => { if (!settled) { settled = true; clearTimeout(timer); reject(error); } });
+    child.once("exit", () => { if (!settled) { settled = true; clearTimeout(timer); reject(new Error("LAUNCH_EXCLUSION_UNPROVABLE")); } });
+  });
+}
+
+/** Real Win32 identity guard: canonical image hash + Authenticode + a FileShare.Read hold. */
+export function createWindowsLaunchIdentityGuard(): LaunchIdentityGuard {
+  return Object.freeze({
+    async openIdentity(entry: AppPilotLaunchCatalogEntry): Promise<LaunchObservedIdentity> {
+      const identity = await probeLaunchFile(entry.executable);
+      return Object.freeze({
+        descriptor: entry.descriptor,
+        executable: entry.executable,
+        fileDigest: identity.fileDigest,
+        authenticode: Object.freeze({ valid: true, publisher: identity.publisher, signer: identity.signer }),
+        elevated: false,
+        sessionId: sessionId(),
+      });
+    },
+    async holdExclusion(entry: AppPilotLaunchCatalogEntry) {
+      const script = `$f = [System.IO.File]::Open('${escapePowerShell(entry.executable)}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('READY'); [Console]::In.ReadLine() | Out-Null; $f.Dispose()`;
+      const child = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;
+      try {
+        await waitForReady(child, 5_000);
+      } catch (error) {
+        child.kill();
+        throw error;
+      }
+      return Object.freeze({
+        proof: `file-hold:${entry.fileDigest}`,
+        release: async () => { child.stdin.end(); await new Promise<void>((resolve) => { child.once("exit", () => resolve()); child.kill(); }); },
+      });
+    },
+  });
+}
+
+/** Real Win32 process port: no-shell creation, exact lifetime inspection, bounded window wait. */
+export function createWindowsLaunchProcessPort(): LaunchProcessPort {
+  const created = new Map<number, string>();
+  return Object.freeze({
+    async create(request: Readonly<{ executable: string; args: readonly string[]; appId: string; packageFamily?: string }>) {
+      if (request.packageFamily !== undefined) throw new Error("LAUNCH_BACKEND_UNAVAILABLE: packaged launch is deferred");
+      const child = spawn(request.executable, [...request.args], { shell: false, windowsHide: false, detached: false, stdio: "ignore" });
+      const processId = child.pid;
+      if (!processId) { child.kill(); throw new Error("LAUNCH_CREATE_FAILED"); }
+      const ticks = await processStartTicks(processId);
+      if (!ticks) { try { child.kill(); } catch { /* best effort */ } throw new Error("LAUNCH_CREATE_UNCERTAIN"); }
+      created.set(processId, ticks);
+      return Object.freeze({ processId, processStartUtcTicks: ticks });
+    },
+    async inspect(processId: number) {
+      const inspection = await inspectProcess(processId);
+      if (!inspection) return undefined;
+      const expected = created.get(processId);
+      return Object.freeze({ ...inspection, contained: expected === inspection.processStartUtcTicks });
+    },
+    async windows(processId: number): Promise<readonly LaunchWindowRecord[]> {
+      const deadline = Date.now() + WINDOW_WAIT_MS;
+      for (;;) {
+        const probed = await probeAttachCandidates({ processId }).catch(() => undefined);
+        if (probed?.ok && probed.value.length) {
+          return Object.freeze(probed.value.map((candidate) => Object.freeze({ windowHandle: candidate.windowHandle, visible: true, processId: candidate.processId, processStartUtcTicks: candidate.processStartUtcTicks })));
+        }
+        if (Date.now() >= deadline) return Object.freeze([]);
+        await new Promise<void>((resolve) => { setTimeout(resolve, POLL_MS); });
+      }
+    },
+    async stop(processId: number, processStartUtcTicks: string) {
+      const current = await inspectProcess(processId);
+      if (current && current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
+      if (current) process.kill(processId);
+    },
+    async proveStopped(processId: number, processStartUtcTicks: string) {
+      const current = await inspectProcess(processId);
+      return !current || current.processStartUtcTicks !== processStartUtcTicks;
+    },
+  });
+}

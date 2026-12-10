@@ -283,9 +283,18 @@ export class AppPilotSessionRuntime {
    * host-supplied fact and the store clearance is re-checked at admission.
    */
   journalStatus() {
-    if (!this.#journal) return Object.freeze({ supplied: false as const, port: "none" as const, qualified: false, betaEffects: false, writeThrough: false, noReplace: false, lockFilePersistent: false, ownerAclVerified: false, blocker: "JOURNAL_NOT_SUPPLIED" as const });
+    if (!this.#journal) return Object.freeze({ supplied: false as const, port: "none" as const, qualified: false, betaEffects: false, hostPrimitives: false, writeThrough: false, noReplace: false, lockFilePersistent: false, ownerAclVerified: false, blocker: "JOURNAL_NOT_SUPPLIED" as const, detail: "no execution journal was supplied to this runtime; native capture/input remain blocked" });
     const described = this.#journal.describe();
-    return Object.freeze({ supplied: true as const, ...described, betaEffects: this.#journal.betaEffectsEnabled, blocker: described.qualified ? null : "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" as const });
+    const betaEffects = this.#journal.betaEffectsEnabled;
+    const hostPrimitives = described.port !== "portable" && described.writeThrough && described.noReplace && described.lockFilePersistent;
+    const betaReady = betaEffects && hostPrimitives;
+    const blocker = described.qualified || betaReady ? null : "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY" as const;
+    const detail = described.qualified
+      ? `journal port ${described.port} is qualified; the store is still re-checked at admission`
+      : betaReady
+        ? "beta non-durable; owner ACL is proved at the first native admission"
+        : `journal port ${described.port} is not qualified; native capture/input remain blocked (${blocker})`;
+    return Object.freeze({ supplied: true as const, ...described, betaEffects, hostPrimitives, blocker, detail });
   }
 
   /** Human-only custody inspection; never a model tool. */
@@ -374,6 +383,29 @@ export class AppPilotSessionRuntime {
     });
     if (!narrowed) return { granted: false, reason: "SCOPE_WIDENED" };
     const result = this.authority.adoptConfirmedGrant(narrowed, binding.approval);
+    if (!result.granted || !result.handle) return result;
+    this.#handles.add(result.handle);
+    return result;
+  }
+
+  /**
+   * Adopt a post-binding human launch confirmation. The receipt must match the exact resolved
+   * scope (entry, catalog digest, file digest, pid/start, HWND); the beta host-handoff guard is
+   * deliberately not used. The minted handle is registered before any effect can use it.
+   */
+  async adoptLaunchGrant(
+    proposal: Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model">,
+    approval: ConfirmedGrantApproval,
+    receipt: Readonly<{ entryId: string; catalogDigest: string; fileDigest: string; processId: number; processStartUtcTicks: string; windowHandle: string }>,
+    expected: Readonly<{ entryId: string; catalogDigest: string; fileDigest: string; executable: string }>,
+  ): Promise<{ granted: boolean; handle?: object; reason: string }> {
+    if (!this.isCurrent() || !this.#host.model) return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
+    if (!proposal.capturePolicy || receipt.entryId !== expected.entryId || receipt.catalogDigest !== expected.catalogDigest || receipt.fileDigest !== expected.fileDigest || receipt.processId !== proposal.processId || String(receipt.processStartUtcTicks) !== String(proposal.processStartTime) || receipt.windowHandle !== proposal.capturePolicy.windowHandle || proposal.executable !== expected.executable) {
+      return { granted: false, reason: "LAUNCH_RECEIPT_MISMATCH" };
+    }
+    const request: ConsentRequest = { ...proposal, task: { ...this.identity }, environmentId: this.identity.environmentId, provider: this.#host.model.provider, model: this.#host.model.id } as ConsentRequest;
+    if (approval.authority !== "human" || approval.destinationChange.to.provider !== request.provider || approval.destinationChange.to.model !== request.model) return { granted: false, reason: "DESTINATION_MISMATCH" };
+    const result = this.authority.adoptConfirmedGrant(request, approval);
     if (!result.granted || !result.handle) return result;
     this.#handles.add(result.handle);
     return result;

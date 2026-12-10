@@ -98,13 +98,13 @@ export interface AppPilotToolContract<TArgs = unknown, TResult = unknown> {
 }
 
 export const APP_PILOT_CAPABILITIES: readonly AppPilotCapabilityDescriptor[] = [
-  { id: "desktop.status", effect: "status", state: "available", reason: "Registration-only status is available; native backend is not implemented." },
-  { id: "desktop.enumerate", effect: "safe-control", state: "not-implemented", reason: "App/window discovery is not implemented." },
-  { id: "desktop.observe", effect: "safe-control", state: "not-implemented", reason: "Desktop observation is not implemented." },
-  { id: "desktop.capture", effect: "capture", state: "not-implemented", reason: "Capture and visual disclosure are not implemented or authorized." },
-  { id: "desktop.safe-control", effect: "safe-control", state: "not-implemented", reason: "Safe desktop controls are not implemented." },
-  { id: "desktop.native-action", effect: "native-action", state: "not-implemented", reason: "Native input actions are not implemented." },
-  { id: "desktop.grants", effect: "status", state: "not-implemented", reason: "No grant/consent system is implemented; initial authority is zero." },
+  { id: "desktop.status", effect: "status", state: "available", reason: "Status and passive plan/approval diagnostics are available; native effects require the human target/scope grant and the packaged helper." },
+  { id: "desktop.enumerate", effect: "safe-control", state: "available", reason: "Bounded window inventory is available through the human picker; no OS-wide list is exposed to the model." },
+  { id: "desktop.observe", effect: "safe-control", state: "available", reason: "Bounded UIA/text observation is available after a human-approved target grant and the packaged helper." },
+  { id: "desktop.capture", effect: "capture", state: "available", reason: "Redacted window capture is available after a human-approved target/surface grant and the packaged helper." },
+  { id: "desktop.safe-control", effect: "safe-control", state: "available", reason: "Pointer and keyboard control is available only through exact one-use human approvals." },
+  { id: "desktop.native-action", effect: "native-action", state: "available", reason: "Native input is available only after the human grant, packaged helper, foreground check and exact-frame checks." },
+  { id: "desktop.grants", effect: "status", state: "available", reason: "Human target/scope/plan/revision and one-use approvals are implemented; initial authority is zero." },
   { id: "desktop.evidence", effect: "status", state: "available", reason: "Run-local selectively sanitized evidence storage, scoped byte lookup, expiry, and best-effort owned-file cleanup; native required-mask metadata fails closed when unavailable." },
 ];
 

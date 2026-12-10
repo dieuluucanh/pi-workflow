@@ -105,19 +105,20 @@ test("factory is registration-only and registers exact AppPilot names", async ()
   }
   assert.deepEqual(calls, []);
   assert.deepEqual(eventRegistrations.map((e: any) => e[0]), ["session_start", "session_tree", "session_shutdown", "model_select", "context", "context_with_system", "before_provider_request"]);
-  assert.deepEqual(Object.keys(tools), ["app_pilot_status", "app_pilot_select_target", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop", "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_describe", "app_pilot_evidence"]);
+  assert.deepEqual(Object.keys(tools), ["app_pilot_status", "app_pilot_select_target", "app_pilot_launch", "app_pilot_plan", "app_pilot_propose", "app_pilot_step", "app_pilot_report", "app_pilot_stop", "app_pilot_apps", "app_pilot_observe", "app_pilot_capture", "app_pilot_input", "app_pilot_describe", "app_pilot_evidence"]);
   assert.ok(Object.values(tools).every((tool: any) => tool.executionMode === "sequential"));
   assert.deepEqual(Object.keys(commands), ["app-pilot"]);
   assert.equal(tools.app_pilot_status.parameters.additionalProperties, false);
   const status = await tools.app_pilot_status.execute();
   assert.equal(status.details.descriptor.name, "app-pilot");
-  assert.equal(status.details.descriptor.capabilities.find((c: any) => c.id === "desktop.capture")?.state, "not-implemented");
+  assert.equal(status.details.descriptor.capabilities.find((c: any) => c.id === "desktop.capture")?.state, "available");
   assert.equal(status.details.descriptor.capabilities.find((c: any) => c.id === "desktop.evidence")?.state, "available");
-  assert.match(status.content[0].text, /not-implemented/);
+  assert.doesNotMatch(status.content[0].text, /not[- ]implemented/i, "no implemented capability may claim not-implemented");
+  assert.doesNotMatch(status.details.descriptor.capabilities.find((c: any) => c.id === "desktop.status")?.reason ?? "", /not[- ]implemented/i, "desktop.status reason must not claim the backend is not implemented");
   assert.equal(status.details.diagnostics.approval.plan, false);
 });
 
-test("versioned contracts report scaffold status and never fabricate native success", () => {
+test("versioned contracts report implemented capability states and never fabricate native success", () => {
   const descriptor = createAppPilotProviderDescriptor();
   assert.equal(APP_PILOT_CONTRACT_VERSION, 2);
   assert.equal(APP_PILOT_PROVIDER_VERSION, "2.0.0");
@@ -126,7 +127,8 @@ test("versioned contracts report scaffold status and never fabricate native succ
   assert.equal(descriptor.capabilities, APP_PILOT_CAPABILITIES);
   assert.equal(descriptor.capabilities.find((c) => c.id === "desktop.status")?.state, "available");
   assert.equal(descriptor.capabilities.find((c) => c.id === "desktop.evidence")?.state, "available");
-  assert.ok(descriptor.capabilities.filter((c) => c.id !== "desktop.status" && c.id !== "desktop.evidence").every((c) => c.state === "not-implemented"));
+  assert.ok(descriptor.capabilities.filter((c) => c.id !== "desktop.status" && c.id !== "desktop.evidence").every((c) => c.state === "available"));
+  assert.doesNotMatch(descriptor.capabilities.find((c) => c.id === "desktop.status")?.reason ?? "", /not[- ]implemented/i);
   const result = unavailableResult({ rootId: "r", taskId: "t", attemptId: "a", sessionId: "s", environmentId: "e" });
   assert.equal(result.contractVersion, APP_PILOT_CONTRACT_VERSION);
   assert.equal(result.status, "not-implemented");

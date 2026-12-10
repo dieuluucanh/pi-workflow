@@ -1,5 +1,39 @@
 # Changelog
 
+## Launch, app-directed attach and truthful beta journal (2026-12-10)
+
+- Added `app_pilot_launch`: one saved catalog entry, no shell, unique window, one post-binding
+  confirmation carrying the full grant prompt plus the launch entry/path/SHA-256/signature. The
+  target grant is minted through `authority.adoptConfirmedGrant` with a receipt-bound human
+  envelope; the minted handle is registered on the runtime.
+- Added `app_pilot_select_target({app})` with bounded aliases and no picker for a unique match;
+  unknown/ambiguous apps refuse; the single-instance fallback is app-directed selection.
+- Added `/app-pilot apps [add|list|remove|undo]` for the human-owned global catalog: Notepad, Paint
+  and VS Code plus a bounded manual path; exact entry shape, SHA-256/Authenticode, atomic settings
+  write and catalog-only undo.
+- `app_pilot_plan` accepts the simple goal/steps shape and hydrates the host target/digest/
+  destination/ceilings; the full contract still validates.
+- Beta journal status reports non-durable instead of a hard blocker when the packaged Win32 host
+  and persistence primitives are present; the owner ACL is proved at first admission.
+- Deterministic tests cover the launch/post-binding confirmation, app-directed selection, the
+  simple plan, the catalog command and the truthful beta journal. Live Notepad/VS Code/Paint:
+  **NOT RUN** (human-consented).
+
+## Status preflight tells the truth (2026-12-10)
+
+- `app_pilot_status`/`app_pilot_report` build only a passive runtime when none exists (no grant,
+  helper or desktop access) and report the real backend/assets/journal; a read-only call never runs
+  the extension `retire()`, so an existing grant, sealed plan and attach selection survive a drifted
+  session snapshot.
+- `nextActionFor` orders configuration (enabled -> beta -> vision) -> session surface (interactive
+  terminal) -> backend -> target, and `app_pilot_status`/`app_pilot_select_target` carry the
+  attach-only guidance.
+- `APP_PILOT_CAPABILITIES` no longer claims `not-implemented` for implemented surfaces (including
+  `desktop.status`); contract version stays 2.
+- Tests: status with and without a journal, the picker next action, drifted grant/plan preservation,
+  `hasUI:false` ordering, no-ctx infallibility and the package capability assertions.
+- Live Notepad/VS Code re-check: **NOT RUN** (human-consented).
+
 ## Target identity and window selection (2026-12-10)
 
 - Inventory is eligible-window based and lenient: visible, titled, top-level, non-minimised,

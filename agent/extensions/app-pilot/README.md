@@ -384,6 +384,67 @@ refusal code (`CAPTURE_FIDELITY_UNPROVEN`, `UIA_CONTENT_UNVERIFIED`, `PRINTWINDO
 Native rebuilds are staged: back up `native/artifacts/win-x64`, build, run the hashed-closure
 verify, and restore the backup on failure (see the plan's Verification).
 
+### Status, capabilities and next action (2026-12-10)
+
+`app_pilot_status` and `app_pilot_report` now build only a **passive** runtime when none exists: no
+grant, no helper startup and no desktop access. They report the real packaged backend, asset bundle
+and journal (when supplied) instead of "no backend session resolved", and `nextAction` names one
+concrete step in this order:
+
+1. the configuration fact (enable AppPilot, set `mode: "beta"`, configure `vision`);
+2. the session surface (no interactive UI: run this in a terminal via `scripts/app-pilot-launch.mjs`);
+3. the backend (missing platform/helper/journal);
+4. the target (open the app yourself, then call `app_pilot_select_target`; AppPilot is attach-only
+   and cannot launch apps);
+5. the task (describe it in plain language).
+
+A status/report call never runs the extension-level `retire()`: an existing grant, sealed plan and
+attach selection survive even when the session snapshot has drifted (the runtime may still fence
+itself, pre-existing). The public capability table now reports `available` for the implemented
+surfaces with their human-approval/packaged-helper gating instead of stale `not-implemented` states;
+`APP_PILOT_CONTRACT_VERSION` remains 2 because the descriptor shape is unchanged.
+
+**Live matrix:** Notepad and VS Code remain **NOT RUN** for the human-consented proof; see the
+"Live matrix" above for the exact runbook and refusal codes to record.
+
+### Launch and app catalog (2026-12-10)
+
+`app_pilot_launch` opens one app from the human-owned global catalog and binds its unique visible
+window. The model supplies only the app name; it never supplies a path, arguments, digest, signer,
+PID or HWND. `/app-pilot apps add` offers Notepad, Paint and VS Code (the three named candidates),
+plus a bounded manual `.exe` path; the human confirms the exact executable, SHA-256 and
+Authenticode publisher/signer before the catalog is written. The full installed-app/Start Menu scan
+is a follow-up.
+
+The launch path has **one confirmation, after binding**: the host launches the exact catalog entry
+(no shell, visible, no capture/input), requires exactly one visible window owned by the created
+pid/start-ticks, then shows the complete grant prompt (exact HWND/surface, mask regions, operations,
+data, origins, provider/model, lifetime and `app-pilot-evidence-privacy-v3` terms) plus the launch
+entry/executable/SHA-256/publisher/signer. Cancel stops only the exact created lifetime and mints no
+grant. The sealed plan remains a separate approval.
+
+`app_pilot_select_target({app})` attaches an already-running app without the PID picker; aliases
+`vscode`/`vs code` resolve to `code`, `paint` to `mspaint`. A single-instance app that is already
+running is expected to refuse `LAUNCH_WINDOW_NOT_UNIQUE` (or
+`LAUNCH_SINGLE_INSTANCE_HANDOFF_UNPROVABLE`); use `app_pilot_select_target({app})`, never a launch
+retry.
+
+`app_pilot_plan` accepts the simple `{goal, steps:[{description, actions, postcondition?}]}` shape
+and the host fills the target, executable digest, destination and ceilings; the full contract is
+still accepted.
+
+The beta journal status now reports `qualified:false` as **non-durable**, not blocked, when the
+packaged Win32 journal host and its persistence primitives are present; the owner ACL is proved at
+the first native admission. A portable/missing-primitive/non-beta runtime still reports the blocker.
+
+Limits: Win32 classic executables only (packaged/AUMID deferred; a packaged-only Paint is reported
+unsupported); no job-object containment claim; no arbitrary model-supplied path; the full
+installed-app scan is a follow-up. **Live Notepad/VS Code/Paint matrix: NOT RUN** (human-consented;
+run `/app-pilot apps add`, then ask "Open Notepad and type: Hello from AppPilot!", confirm the
+post-binding target and the sealed plan, and record the launch/selection, capture view,
+delivered/uncertain input outcome, host postcondition and any refusal code; repeat for VS Code and
+Paint).
+
 ## Standalone terminal: minimal isolated setup (verification record, 2026-12-09)
 
 This is the smallest isolated install that was actually exercised. It does **not** use the

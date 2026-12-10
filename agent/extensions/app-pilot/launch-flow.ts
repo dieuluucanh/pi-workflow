@@ -348,8 +348,8 @@ async function cleanupCreatedLaunch(input: {
 export async function launchApprovedCatalogEntry(input: {
   readonly catalog: AppPilotLaunchCatalog;
   readonly entryId: string;
-  readonly approvalReceipt: unknown;
-  readonly ledger: LaunchApprovalLedger;
+  readonly approvalReceipt?: unknown;
+  readonly ledger?: LaunchApprovalLedger;
   readonly identity: LaunchIdentityGuard;
   readonly process: LaunchProcessPort;
   readonly interlock?: Pick<AppPilotLaunchRevisionInterlock, "requirePinnedEntry" | "pin">;
@@ -372,9 +372,12 @@ export async function launchApprovedCatalogEntry(input: {
     pinnedGeneration = gate.value.generation;
   }
 
-  const inspectedApproval = input.ledger.inspect(input.approvalReceipt);
-  if (!inspectedApproval.live) return notCreated(inspectedApproval.code, inspectedApproval.error);
-  if (pinnedGeneration !== undefined && inspectedApproval.generation !== pinnedGeneration) return notCreated("LAUNCH_APPROVAL_STALE_GENERATION", "the approval belongs to a prior generation; fresh admission and approval are required");
+  let inspectedApproval: ReturnType<LaunchApprovalLedger["inspect"]> | undefined;
+  if (input.ledger && input.approvalReceipt !== undefined) {
+    inspectedApproval = input.ledger.inspect(input.approvalReceipt);
+    if (!inspectedApproval.live) return notCreated(inspectedApproval.code, inspectedApproval.error);
+    if (pinnedGeneration !== undefined && inspectedApproval.generation !== pinnedGeneration) return notCreated("LAUNCH_APPROVAL_STALE_GENERATION", "the approval belongs to a prior generation; fresh admission and approval are required");
+  }
 
   // 1. Re-verify path/digest/signer immediately before creation.
   let observed: LaunchObservedIdentity;
@@ -399,10 +402,12 @@ export async function launchApprovedCatalogEntry(input: {
 
   // 3. Consume the exact one-use approval after re-verification, before creation.
   const binding = launchApprovalBinding(entry, input.catalog);
-  const consumed = input.ledger.consume(input.approvalReceipt, binding);
-  if (!consumed.ok) {
-    await hold.release().catch(() => {});
-    return notCreated(consumed.code, consumed.error);
+  if (input.ledger && input.approvalReceipt !== undefined) {
+    const consumed = input.ledger.consume(input.approvalReceipt, binding);
+    if (!consumed.ok) {
+      await hold.release().catch(() => {});
+      return notCreated(consumed.code, consumed.error);
+    }
   }
 
   // 4. Create without a shell. The port receives only the fixed descriptor.
@@ -468,6 +473,29 @@ export async function launchApprovedCatalogEntry(input: {
   } finally {
     await hold.release().catch(() => {});
   }
+}
+
+/**
+ * The post-binding launch path used by `app_pilot_launch`: the same identity, exclusion,
+ * no-shell creation, corroboration and unique-window checks, but no pre-create approval ledger
+ * or single-entry revision interlock. The human confirmation is the post-binding grant dialog.
+ */
+export async function launchForConfirmation(input: {
+  readonly catalog: AppPilotLaunchCatalog;
+  readonly entryId: string;
+  readonly identity: LaunchIdentityGuard;
+  readonly process: LaunchProcessPort;
+  readonly allowDigestOnlyFixture?: boolean;
+  readonly now?: () => number;
+}): Promise<LaunchOutcome> {
+  return launchApprovedCatalogEntry({
+    catalog: input.catalog,
+    entryId: input.entryId,
+    identity: input.identity,
+    process: input.process,
+    ...(input.allowDigestOnlyFixture === undefined ? {} : { allowDigestOnlyFixture: input.allowDigestOnlyFixture }),
+    ...(input.now === undefined ? {} : { now: input.now }),
+  });
 }
 
 /**

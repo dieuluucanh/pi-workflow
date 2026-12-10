@@ -12,13 +12,18 @@ import { ScreenshotProvenanceLedger } from "./screenshot-provenance.ts";
 import { APP_PILOT_SCREENSHOT_PROVENANCE } from "./screenshot-provenance.ts";
 import { APP_PILOT_EVIDENCE_TERMS } from "./evidence-store.ts";
 import { appPilotSettingsPaths, readAppPilotConfig, type AppPilotSettingsPaths } from "./config.ts";
+import { EMPTY_APP_PILOT_LAUNCH_CATALOG, buildLaunchCatalogEntry, probeLaunchFile, resolveLaunchCandidates, restoreLaunchCatalog, writeLaunchCatalog, type LaunchCandidate, type LaunchFileIdentity } from "./launch-candidates.ts";
+import type { AppPilotLaunchCatalog } from "./launch-catalog.ts";
+import { launchGrantPrompt, type ConfirmedGrantApproval, type ConsentScope } from "./consent.ts";
+import { createWindowsLaunchIdentityGuard, createWindowsLaunchProcessPort } from "./windows-launch.ts";
 import { readJournalQualification } from "./journal-qualification.ts";
+import type { JournalNativePort } from "./execution-journal.ts";
 import { createVisionBroker } from "./vision-broker.ts";
 import { resolveHostLiveRoleCeiling } from "./host-role-ceiling.ts";
 import { windowsNativeHelperPath, canonicalWindowsInputPayload } from "./windows-backend.ts";
 import { APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS, APP_PILOT_WINDOWS_INPUT_POLICY, type AppPilotTargetView } from "./input-binding.ts";
 import type { InputIntent } from "./input.ts";
-import { attachSelectionDigest, selectAttachedTarget, verifyAttachedTarget, type AttachSelection, type HumanTargetSelectionUI, type LocalTargetInventoryPort } from "./launch-flow.ts";
+import { attachSelectionDigest, launchForConfirmation, selectAttachedTarget, stopOwnedLaunch, verifyAttachedTarget, type AttachSelection, type HumanTargetSelectionUI, type LaunchIdentityGuard, type LaunchProcessPort, type LocalTargetInventoryPort } from "./launch-flow.ts";
 import { buildAuthorizeScope, complementRegions, probeAttachCandidates, probeClientRectOnWindows, probeLocalTargets, resolveClientRect, resolveTargetIdentity, type ClientRectProbe, type TargetIdentityProbe } from "./target-identity.ts";
 import {
   consumeHostChildGrant,
@@ -79,11 +84,21 @@ export type AppPilotTestDependencies = Readonly<{
   /** Passive diagnostics supplied by a trusted test host. */
   diagnostics?: AppPilotStandaloneDiagnosticsInput;
   spawnProcess: NonNullable<Parameters<AppPilotSessionRuntime["startNativeHelper"]>[1]>["spawnProcess"];
-  humanUI: Readonly<{ hasUI: true; confirm(prompt: Parameters<ConstructorParameters<typeof AppPilotSessionRuntime>[1]>[0]): Promise<boolean> }>;
+  humanUI: Readonly<{ hasUI: boolean; confirm(prompt: Parameters<ConstructorParameters<typeof AppPilotSessionRuntime>[1]>[0]): Promise<boolean> }>;
   /** Trusted test probes for the bounded attach inventory and re-probe. */
   attachProbe?: TargetIdentityProbe;
   targetProbe?: TargetIdentityProbe;
   clientRectProbe?: ClientRectProbe;
+  /** Test-only journal root/native port so a status call can report `supplied: true` without the production journal host. */
+  journalDirectory?: string;
+  journalNativePort?: JournalNativePort;
+  /** Test-only launch candidates and identity probe for the human catalog command. */
+  launchCandidates?: readonly LaunchCandidate[];
+  launchProbe?: (executable: string) => Promise<LaunchFileIdentity>;
+  /** Test-only launch catalog and ports for the model-facing launch tool. */
+  launchCatalog?: AppPilotLaunchCatalog;
+  launchIdentity?: LaunchIdentityGuard;
+  launchProcess?: LaunchProcessPort;
 }>;
 /** Narrow deterministic test seam; production entrypoint always uses the packaged Windows helper. */
 export function createAppPilotExtensionForTest(dependencies: AppPilotTestDependencies) {
@@ -173,7 +188,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   };
   const getRuntime = (ctx: any): AppPilotSessionRuntime => {
     if (!enabled(ctx)) throw new Error("AppPilot is disabled or its user-owned configuration is invalid");
-    const host = { sessionManager: ctx.sessionManager, cwd: ctx.cwd, ...(testDependencies?.evidenceDirectory ? { evidenceDirectory: testDependencies.evidenceDirectory } : {}), ...(testDependencies ? {} : { journalDirectory: path.join(getAgentDir(), "runtime", "app-pilot", "journal"), ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { journalHostPath: JOURNAL_HOST_PATH } : {}), journalQualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }) }), get model() { return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined; } } as RuntimeHost;
+    const host = { sessionManager: ctx.sessionManager, cwd: ctx.cwd, ...(testDependencies?.evidenceDirectory ? { evidenceDirectory: testDependencies.evidenceDirectory } : {}), ...(testDependencies ? {} : { journalDirectory: path.join(getAgentDir(), "runtime", "app-pilot", "journal"), ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { journalHostPath: JOURNAL_HOST_PATH } : {}), journalQualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }) }), ...(testDependencies?.journalDirectory ? { journalDirectory: testDependencies.journalDirectory, ...(testDependencies.journalNativePort ? { journalNativePort: testDependencies.journalNativePort } : {}) } : {}), get model() { return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined; } } as RuntimeHost;
     if (!runtime?.isCurrent()) {
       retire();
       if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) throw new Error("interactive AppPilot authorization UI is unavailable");
@@ -182,6 +197,18 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       runtime = new AppPilotSessionRuntime(host, async (prompt) => testDependencies?.humanUI ? testDependencies.humanUI.confirm(prompt) : !!ctx.hasUI && ctx.ui.confirm(prompt.title, prompt.message, { timeout: 60_000, signal: ctx.signal }), resolveHostLiveRoleCeiling(() => ctx.sessionManager?.getSessionId?.()), undefined, config.value);
     }
     return runtime;
+  };
+  /**
+   * Read-only diagnostics preflight. It only builds a runtime when none exists, and never
+   * re-enters getRuntime on an existing (possibly stale) runtime: that path calls retire(),
+   * which would drop the human grant, the sealed plan and the attach selection from a tool
+   * advertised as read-only. A throw is "no passive runtime"; status/report stay infallible
+   * and the diagnostics keep their current empty values.
+   */
+  const ensurePassiveRuntime = (ctx: any): void => {
+    if (runtime !== undefined) return;
+    if (!ctx || !enabled(ctx) || !(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) return;
+    try { getRuntime(ctx); } catch { /* no passive runtime; diagnostics stay empty */ }
   };
   const refreshProvenance = (ctx?: any, force = false) => {
     if (!ctx?.sessionManager) return;
@@ -265,14 +292,15 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const route = { provider: ctx?.model?.provider ?? "", model: ctx?.model?.id ?? "", origin: null as string | null, verified: !!runtime?.isCurrentFor(ctx?.model?.provider ?? "", ctx?.model?.id ?? "") && task?.routeBoundary(ctx?.model?.provider ?? "", ctx?.model?.id ?? "", null).ok === true, detail: "provider/model/origin must equal the approved plan destination" };
     const lifecycle = runtime?.lifecycleStatus();
     const journal = runtime?.journalStatus();
-    const journalDetail = (j: Readonly<{ supplied: boolean; port: string; qualified: boolean; blocker: string | null }>): string => {
+    const journalDetail = (j: Readonly<{ supplied: boolean; port: string; qualified: boolean; betaEffects?: boolean; hostPrimitives?: boolean; blocker: string | null; detail?: string }>): string => {
+      if (j.detail) return j.detail;
       if (j.qualified) return `journal port ${j.port} is qualified; the store is still re-checked at admission`;
       if (j.supplied) return `journal port ${j.port} is not qualified; native capture/input remain blocked (${j.blocker})`;
       return "no execution journal was supplied to this runtime; native capture/input remain blocked";
     };
     const journalInput = journal
-      ? { supplied: journal.supplied, port: journal.port, qualified: journal.qualified, blocker: journal.blocker, detail: journalDetail(journal) }
-      : { supplied: false, port: "none" as const, qualified: false, blocker: "JOURNAL_NOT_SUPPLIED", detail: "no AppPilot runtime/journal was resolved; native capture/input remain blocked" };
+      ? { supplied: journal.supplied, port: journal.port, qualified: journal.qualified, betaEffects: journal.betaEffects, hostPrimitives: journal.hostPrimitives, blocker: journal.blocker, detail: journalDetail(journal) }
+      : { supplied: false, port: "none" as const, qualified: false, betaEffects: false, hostPrimitives: false, blocker: "JOURNAL_NOT_SUPPLIED", detail: "no AppPilot runtime/journal was resolved; native capture/input remain blocked" };
     let cleanup: { state: "clean" | "pending" | "uncertain"; detail: string } | undefined;
     if (lifecycle) {
       let state: "clean" | "pending" | "uncertain" = "pending";
@@ -316,41 +344,69 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   (pi.on as any)("before_provider_request", (event: any, ctx: any) => { refreshProvenance(ctx); return provenance.guardPayload(event.payload, runtime?.identity.taskId ?? "standalone-app-pilot", ctx.sessionManager.getSessionId(), ctx.model?.provider ?? "", ctx.model?.id ?? "", () => !!runtime?.isCurrent()); });
 
   const textResult = (text: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text }], details });
+  const normalizeAppRequest = (value: unknown): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    const raw = value.trim().toLowerCase();
+    if (!raw || raw.length > 128) return undefined;
+    const app = raw.replace(/\.exe$/u, "").replace(/[\s_]+/gu, "-");
+    const aliases: Record<string, string> = { "vs-code": "code", "vscode": "code", "visual-studio-code": "code", "paint": "mspaint" };
+    return aliases[app] ?? app;
+  };
   /** One plain next action for the human, derived only from passive facts. */
   const nextActionFor = (ctx: any): string => {
     const config = currentConfig(ctx)?.value;
     if (!config?.enabled) return "enable AppPilot: node scripts/app-pilot-profile-setup.mjs --setup --apply";
     if (config.mode !== "beta") return 'set workflow.appPilot.mode to "beta" in the global settings';
     if (!config.vision) return "configure workflow.appPilot.vision so the model can see a capture";
+    // Configuration facts come first; only then the session surface. A disabled headless session must say "enable", not "interactive".
+    if (!(testDependencies?.humanUI?.hasUI ?? ctx?.hasUI)) return "run AppPilot in an interactive terminal (scripts/app-pilot-launch.mjs) so it can show the target picker";
     const diagnostics = passiveDiagnostics(ctx);
     if (diagnostics.platform?.supported !== true) return "the Windows x64 native backend is unavailable; run node scripts/app-pilot-launch.mjs --check";
     if (diagnostics.assets?.present !== true) return "the packaged native helper is missing; run node scripts/app-pilot-launch.mjs --check";
-    if (diagnostics.journal?.supplied !== true) return "the execution journal is not supplied; launch through scripts/app-pilot-launch.mjs";
-    if (!attachSelection) return "call app_pilot_select_target to choose the open app window";
+    const journal = diagnostics.journal;
+    if (journal?.supplied !== true) return "the execution journal is not supplied; launch through scripts/app-pilot-launch.mjs";
+    if (journal.blocker !== null && !(journal.betaEffects === true && journal.hostPrimitives === true)) return `the execution journal is not ready (${journal.blocker}); launch through scripts/app-pilot-launch.mjs`;
+    if (!attachSelection) {
+      const catalog = currentConfig(ctx)?.value.launchCatalog;
+      if (catalog?.entries.length) return "call app_pilot_launch with the app the human named (or app_pilot_select_target if it is already open)";
+      return "no approved apps yet; ask the human to run /app-pilot apps add (Notepad, Paint, VS Code, or a manual path)";
+    }
     return "describe the task in plain language; AppPilot asks before any action";
   };
-  const statusTool = pi.registerTool({ name: "app_pilot_status", label: "AppPilot status", description: "Report trusted AppPilot capability availability and passive plan/approval diagnostics; performs no desktop access.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { const descriptor = createAppPilotProviderDescriptor(); const diagnostics = passiveSnapshot(ctx); const nextAction = nextActionFor(ctx); return textResult(JSON.stringify({ ...descriptor, task: task?.status() ?? null, grantSource, nextAction, diagnostics }, null, 2), { descriptor, diagnostics, grantSource, nextAction }); } });
+  const statusTool = pi.registerTool({ name: "app_pilot_status", label: "AppPilot status", description: "Report trusted AppPilot capability availability and passive plan/approval diagnostics; performs no desktop access.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "If the human names an app, call app_pilot_launch with that app (or app_pilot_select_target if it is already open). Never ask the human to pre-open it; if it is not in the catalog, ask them to run /app-pilot apps add."], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { ensurePassiveRuntime(ctx); const descriptor = createAppPilotProviderDescriptor(); const diagnostics = passiveSnapshot(ctx); const nextAction = nextActionFor(ctx); const launchCatalog = (currentConfig(ctx)?.value.launchCatalog?.entries ?? []).map((entry) => ({ id: entry.id, appId: entry.descriptor.appId })); return textResult(JSON.stringify({ ...descriptor, task: task?.status() ?? null, grantSource, nextAction, launchCatalog, diagnostics }, null, 2), { descriptor, diagnostics, grantSource, nextAction, launchCatalog }); } });
   void statusTool;
   /** Human-owned target selection. The model can open the picker but never names a pid, path, title or region. */
-  pi.registerTool({ name: "app_pilot_select_target", label: "AppPilot select target", description: "Ask the human to choose one running app window and confirm the content area AppPilot may see. The model supplies no pid, path, title, coordinates or region. Requires an interactive session and a configured, credentialed vision broker.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, async execute(_id, _params, _signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_select_target", label: "AppPilot select target", description: "Select one running app window by the app the human named (notepad, vscode, paint, or another exact app id), or ask the human to choose one. The model supplies no pid, path, title, coordinates or region. Requires an interactive session and a configured, credentialed vision broker.", parameters: Type.Object({ app: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Pass the app name from the human's request so AppPilot can resolve it without a PID picker."], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
     const blocked = (message: string, code: string) => textResult(`AppPilot select target blocked [${code}]: ${message}`, { status: "blocked", code });
     if (!enabled(ctx)) return blocked("AppPilot is disabled or its configuration is invalid.", "APP_PILOT_DISABLED");
-    if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI) || typeof (ctx.ui as any)?.select !== "function") return blocked("interactive human target selection is unavailable.", "ATTACH_UI_UNAVAILABLE");
+    if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) return blocked("interactive human target selection is unavailable.", "ATTACH_UI_UNAVAILABLE");
+    if (params.app === undefined && typeof (ctx.ui as any)?.select !== "function") return blocked("interactive human target selection is unavailable.", "ATTACH_UI_UNAVAILABLE");
+    if (!ctx.model) return blocked("the active model is unavailable.", "APP_PILOT_BACKEND_UNAVAILABLE");
     if (!await visionBrokerReady(ctx)) return blocked("configure workflow.appPilot.vision with a provider credential. A model that advertises image input still never receives pixels.", "VISION_UNCONFIGURED");
     // Build the passive runtime before the inventory so status/assets/journal are real. This mints
     // no grant, starts no helper and performs no desktop access; a refusal is reported as-is.
     try { getRuntime(ctx); } catch (error) { return blocked(error instanceof Error ? error.message : "the AppPilot runtime preflight failed; run scripts/app-pilot-launch.mjs --check.", "APP_PILOT_BACKEND_UNAVAILABLE"); }
     const inventory = await probeLocalTargets(testDependencies?.attachProbe);
     if (!inventory.ok) return blocked(inventory.message, inventory.code);
-    const ui: HumanTargetSelectionUI = { async select(prompt, options) {
-      const labels = options.map((option) => option.label);
-      let choice: unknown;
-      try { choice = await (ctx.ui as any).select(`${prompt.title}\n${prompt.message}`, labels); } catch { return undefined; }
-      if (typeof choice !== "string") return undefined;
-      const index = labels.indexOf(choice);
-      return index >= 0 ? options[index]!.id : undefined;
-    } };
-    const selected = await selectAttachedTarget({ inventory: { list: async () => [...inventory.value] }, ui });
+    const requested = normalizeAppRequest(params.app);
+    if (params.app !== undefined && !requested) return blocked("the app name is not a bounded printable identifier.", "ATTACH_SELECTION_INVALID");
+    let selected: Awaited<ReturnType<typeof selectAttachedTarget>>;
+    if (requested) {
+      const matches = inventory.value.filter((candidate) => candidate.appId === requested || candidate.label.toLowerCase().startsWith(`${requested} `));
+      if (matches.length === 0) return blocked(`no visible window matches ${requested}; open it or call app_pilot_launch when it is in the approved catalog.`, "TARGET_NOT_RUNNING");
+      if (matches.length > 1) return blocked(`${matches.length} visible windows match ${requested}; close the extras or omit app to use the human picker.`, "TARGET_AMBIGUOUS");
+      selected = await selectAttachedTarget({ inventory: { list: async () => [matches[0]!] }, ui: { async select(_prompt, options) { return options[0]?.id; } } });
+    } else {
+      const ui: HumanTargetSelectionUI = { async select(prompt, options) {
+        const labels = options.map((option) => option.label);
+        let choice: unknown;
+        try { choice = await (ctx.ui as any).select(`${prompt.title}\n${prompt.message}`, labels); } catch { return undefined; }
+        if (typeof choice !== "string") return undefined;
+        const index = labels.indexOf(choice);
+        return index >= 0 ? options[index]!.id : undefined;
+      } };
+      selected = await selectAttachedTarget({ inventory: { list: async () => [...inventory.value] }, ui });
+    }
     if (!selected.ok) return blocked(selected.error, selected.code);
     const resolved = await resolveTargetIdentity({ processId: selected.value.target.processId, windowHandle: selected.value.target.windowHandle }, targetProbe() ? { probe: targetProbe() } : {});
     if (!resolved.ok) return blocked(resolved.message, resolved.code);
@@ -375,12 +431,69 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined;
       if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
       ctx.ui.notify(`AppPilot attached ${selected.value.target.appId}. Only the approved content area is visible to AppPilot; the rest of the window stays masked.`, "info");
-      return textResult(JSON.stringify({ status: "selected", appId: selected.value.target.appId, surface: "client-area", operations: ["observe", "capture", "click", "type"], lifetimeMinutes: 15, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId: selected.value.target.appId });
+      const planTemplate = { target: { appId: selected.value.target.appId, targetId: selected.value.target.appId }, destination: { provider: ctx.model.provider, model: ctx.model.id } };
+      return textResult(JSON.stringify({ status: "selected", appId: selected.value.target.appId, surface: "client-area", operations: ["observe", "capture", "click", "type"], lifetimeMinutes: 15, planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId: selected.value.target.appId, planTemplate });
     } catch { attachSelection = undefined; return blocked("trusted host identity or confirmation UI is unavailable.", "ATTACH_DENIED"); }
+  } });
+  pi.registerTool({ name: "app_pilot_launch", label: "AppPilot launch", description: "Launch one saved, human-approved app from the catalog, bind its unique visible window, and ask one post-binding confirmation for the exact capture/input scope. The model supplies only the app name.", parameters: Type.Object({ app: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Use the app name from the human's request; if it is already open, call app_pilot_select_target instead. Never ask the human to pre-open it."], annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
+    const blocked = (message: string, code: string) => textResult(`AppPilot launch blocked [${code}]: ${message}`, { status: "blocked", code });
+    if (!enabled(ctx)) return blocked("AppPilot is disabled or its configuration is invalid.", "APP_PILOT_DISABLED");
+    if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) return blocked("interactive human confirmation is unavailable.", "LAUNCH_BACKEND_UNAVAILABLE");
+    if (!ctx.model) return blocked("the active model is unavailable.", "APP_PILOT_BACKEND_UNAVAILABLE");
+    const catalog = testDependencies?.launchCatalog ?? currentConfig(ctx)?.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
+    if (!catalog.entries.length) return blocked("no approved launch catalog exists; ask the human to run /app-pilot apps add.", "LAUNCH_CATALOG_EMPTY");
+    const requested = normalizeAppRequest(params.app);
+    if (!requested) return blocked("the app name is not a bounded identifier.", "LAUNCH_ENTRY_UNKNOWN");
+    const entry = catalog.entries.find((candidate) => candidate.id === requested || candidate.descriptor.appId === requested);
+    if (!entry) return blocked(`no approved launch entry ${requested}; ask the human to run /app-pilot apps add.`, "LAUNCH_ENTRY_UNKNOWN");
+    const identity = testDependencies?.launchIdentity ?? createWindowsLaunchIdentityGuard();
+    const process = testDependencies?.launchProcess ?? createWindowsLaunchProcessPort();
+    const launched = await launchForConfirmation({ catalog, entryId: entry.id, identity, process });
+    if (!launched.ok) return blocked(launched.error, launched.code);
+    const receipt = launched.launch;
+    const stopExact = async () => { await stopOwnedLaunch({ process, processId: receipt.processId, processStartUtcTicks: receipt.processStartUtcTicks }).catch(() => undefined); };
+    const failAfterLaunch = async (message: string, code: string) => { await stopExact(); return blocked(message, code); };
+    const resolved = await resolveTargetIdentity({ processId: receipt.processId, windowHandle: receipt.windowHandle }, targetProbe() ? { probe: targetProbe() } : {});
+    if (!resolved.ok) return failAfterLaunch(resolved.message, resolved.code);
+    const client = await clientRectFor(resolved.identity);
+    if (!client.ok) return failAfterLaunch("the launched window client area could not be verified.", client.code);
+    const masks = complementRegions(resolved.identity.bounds, client.value);
+    if (!masks.ok) return failAfterLaunch(masks.message, masks.code);
+    const scopeResult = buildAuthorizeScope(resolved.identity, { operations: ["observe", "capture", "click", "type"], regions: masks.regions, lifetimeMs: 15 * 60_000 });
+    if (!scopeResult.ok) return failAfterLaunch(scopeResult.message, scopeResult.code);
+    const appId = String(scopeResult.scope.appId);
+    const owner = getRuntime(ctx);
+    const scope: ConsentScope = { ...scopeResult.scope, task: owner.identity, environmentId: owner.identity.environmentId, provider: ctx.model.provider, model: ctx.model.id, lifetimeMs: 15 * 60_000 } as ConsentScope;
+    const prompt = launchGrantPrompt(scope, { entryId: receipt.entryId, executable: entry.executable, fileDigest: entry.fileDigest, publisher: receipt.publisher ?? "", signer: receipt.signer ?? "", catalogRevision: receipt.catalogRevision, generation: receipt.generation ?? 0 });
+    const issuedAt = Date.now();
+    const confirmed = await ctx.ui.confirm(prompt.title, prompt.message, { timeout: 60_000, signal: ctx.signal });
+    if (!confirmed) return failAfterLaunch("the human did not confirm the post-binding target; the exact launched process was stopped.", "LAUNCH_APPROVAL_DENIED");
+    const approval: ConfirmedGrantApproval = { authority: "human", authorityId: `launch-${entry.id}-${receipt.processId}`, issuedAt, expiresAt: Date.now() + 60_000, reason: "post-binding launch target confirmation", destinationChange: { from: { provider: ctx.model.provider, model: ctx.model.id }, to: { provider: ctx.model.provider, model: ctx.model.id } } };
+    const adopted = await owner.adoptLaunchGrant(scope, approval, receipt, { entryId: entry.id, catalogDigest: catalog.digest, fileDigest: entry.fileDigest, executable: entry.executable });
+    if (!adopted.granted || !adopted.handle) return failAfterLaunch(`the exact target grant was not minted (${adopted.reason}).`, "LAUNCH_APPROVAL_DENIED");
+    grant = { handle: adopted.handle, scope: scope as Grant["scope"] };
+    grantSource = "standalone";
+    task?.stop("new launch target; previous plan revoked"); task = undefined; taskKey = undefined;
+    attachSelection = { target: { targetRef: `tg-${createHash("sha256").update(`${receipt.processId}|${receipt.processStartUtcTicks}|${receipt.windowHandle}`).digest("hex").slice(0, 24)}`, label: `${appId} pid ${receipt.processId} hwnd ${receipt.windowHandle}`.slice(0, 200), appId, kind: "win32" as const, processId: receipt.processId, processStartUtcTicks: receipt.processStartUtcTicks, windowHandle: receipt.windowHandle, elevated: false }, selectedAt: Date.now() };
+    const approved = owner.approvedScope(adopted.handle), expiresAt = owner.grantLifetime(adopted.handle);
+    const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined;
+    if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
+    const planTemplate = { target: { appId, targetId: appId }, destination: { provider: ctx.model.provider, model: ctx.model.id } };
+    ctx.ui.notify(`AppPilot launched ${appId} and bound its unique window; only the approved content area is visible.`, "info");
+    return textResult(JSON.stringify({ status: "launched", appId, surface: "client-area", operations: ["observe", "capture", "click", "type"], planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId, planTemplate });
   } });
   // Shared step-5 model guidance is applied on this model surface through the tool guidelines of
   // every plan/step tool; Workflow reads the same exact block from this module namespace.
-  pi.registerTool({ name: "app_pilot_plan", label: "AppPilot plan", description: "Seal a bounded AppPilot plan (or an ordered revision), then request the exact human target/scope and plan approval; omit plan with approve:true to approve and resume an already sealed plan without resealing it. A proposal alone grants nothing.", parameters: Type.Object({ plan: Type.Optional(Type.Any()), revision: Type.Optional(Type.Boolean()), approve: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
+  const simplePlanSchema = Type.Object({
+    goal: Type.String({ minLength: 1, maxLength: 512 }),
+    planId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+    steps: Type.Array(Type.Object({
+      description: Type.String({ minLength: 1, maxLength: 512 }),
+      actions: Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { minItems: 1, maxItems: 8 }),
+      postcondition: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+    }, { additionalProperties: false }), { minItems: 1, maxItems: 32 }),
+  }, { additionalProperties: false });
+  pi.registerTool({ name: "app_pilot_plan", label: "AppPilot plan", description: "Seal a bounded AppPilot plan from a simple goal/steps intent (or an ordered revision), then request the exact human target/scope and plan approval; omit plan with approve:true to approve and resume an already sealed plan without resealing it. A proposal alone grants nothing.", parameters: Type.Object({ plan: Type.Optional(Type.Union([simplePlanSchema, Type.Any()])), revision: Type.Optional(Type.Boolean()), approve: Type.Optional(Type.Boolean()) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
     // Approve/resume an already sealed plan. No plan is re-sealed, re-proposed or re-approval-replayed;
     // only the missing human decision(s) are requested and the approved plan is resumed.
@@ -404,7 +517,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
       return taskText({ status: obtained.task.status(), report: obtained.task.report(), resumed: obtained.task.status().phase === "running" }, obtained.task.status().phase);
     }
-    const sealed = params.revision === true ? obtained.task.revise(params.plan) : obtained.task.propose(params.plan);
+    const isFullPlan = !!params.plan && typeof params.plan === "object" && !Array.isArray(params.plan) && Object.hasOwn(params.plan, "contractVersion");
+    const sealed = params.revision === true
+      ? (isFullPlan ? obtained.task.revise(params.plan) : obtained.task.reviseSimple(params.plan))
+      : (isFullPlan ? obtained.task.propose(params.plan) : obtained.task.proposeSimple(params.plan));
     if (!sealed.ok) return taskText(`AppPilot plan refused [${sealed.code}]: ${sealed.message}`, sealed.code);
     if (params.approve === false) return taskText({ status: obtained.task.status(), plan: sealed.value.plan, progress: sealed.value.progress, requiresApproval: true }, "APPROVAL_REQUIRED");
     const kinds: Array<"plan" | "scope" | "revision"> = params.revision === true ? ["revision"] : ["scope", "plan"];
@@ -432,7 +548,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!result.ok) return taskText(`AppPilot step refused [${result.code}]: ${result.message}`, result.code);
     return taskText({ status: obtained.task.status(), progress: result.value }, obtained.task.status().phase);
   } });
-  pi.registerTool({ name: "app_pilot_report", label: "AppPilot report", description: "Report bounded plan progress, remaining steps, receipts, approval state and passive diagnostics. Never claims a refused or uncertain effect as completion.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { return taskText({ report: task?.report() ?? null, grantSource, diagnostics: passiveSnapshot(ctx) }, task?.status().phase ?? "idle"); } });
+  pi.registerTool({ name: "app_pilot_report", label: "AppPilot report", description: "Report bounded plan progress, remaining steps, receipts, approval state and passive diagnostics. Never claims a refused or uncertain effect as completion.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { ensurePassiveRuntime(ctx); return taskText({ report: task?.report() ?? null, grantSource, diagnostics: passiveSnapshot(ctx) }, task?.status().phase ?? "idle"); } });
   pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: "clean" as const }; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone"; runtime?.revoke(); grant = undefined; provenance.revoke(); ctx?.ui?.notify?.("AppPilot stopped: plan authority revoked and runtime cleanup requested; no replay.", "warning"); return taskText(stopped, "STOPPED"); } });
   pi.registerTool({ name: "app_pilot_apps", label: "AppPilot approved targets", description: "List only the currently human-authorized target scope. This is not OS-observed application discovery.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) {
     if (!enabled(ctx)) return textResult("AppPilot is disabled or configuration is invalid.", { status: "blocked", code: "APP_PILOT_DISABLED" });
@@ -607,6 +723,63 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const command = args.trim();
       if (command === "revoke" || command === "stop") { retire(); provenance.revoke(); ctx.ui.notify("AppPilot grants revoked and screenshot replay suppressed. Previously sent/persisted transcript or provider copies are not erased; no secure erasure is promised.", "info"); return; }
       if (command === "evidence") { ctx.ui.notify("Use app_pilot_evidence with an opaque capture ID for current-grant-gated redacted metadata only; never use paths or URLs. Owned files have a bounded best-effort lifetime; SDK/renderer session JSONL, host transcript/export/spill and provider copies remain separate and are not erased.", "info"); return; }
+      if (command === "apps" || command === "apps list") {
+        const catalog = currentConfig(ctx)?.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
+        ctx.ui.notify(catalog.entries.length ? `Approved apps: ${catalog.entries.map((entry) => `${entry.id} (${entry.executable})`).join(", ")}` : "No approved apps. Use /app-pilot apps add to offer Notepad, Paint, VS Code, or a manual executable.", "info");
+        return;
+      }
+      if (command === "apps undo") {
+        const settings = testDependencies?.settingsPaths ?? appPilotSettingsPaths(path.resolve(ctx.cwd), path.resolve(getAgentDir()));
+        const backupPath = path.join(path.dirname(settings.global), "runtime", "app-pilot", "launch-catalog-backup.json");
+        const restored = restoreLaunchCatalog(settings.global, backupPath);
+        if (!restored.ok) { ctx.ui.notify(`AppPilot apps undo refused [${restored.code}]: ${restored.message}`, "warning"); return; }
+        ctx.ui.notify("AppPilot launch catalog restored from the catalog-only preimage; other settings are unchanged.", "info");
+        return;
+      }
+      if (command.startsWith("apps remove ")) {
+        const id = command.slice("apps remove ".length).trim();
+        const current = currentConfig(ctx)?.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
+        if (!id || !current.entries.some((entry) => entry.id === id)) { ctx.ui.notify(`AppPilot apps remove refused: no catalog entry ${id || "(missing id)"}.`, "warning"); return; }
+        const entries = current.entries.filter((entry) => entry.id !== id);
+        const settings = testDependencies?.settingsPaths ?? appPilotSettingsPaths(path.resolve(ctx.cwd), path.resolve(getAgentDir()));
+        const backupPath = path.join(path.dirname(settings.global), "runtime", "app-pilot", "launch-catalog-backup.json");
+        const result = writeLaunchCatalog(settings.global, backupPath, current, { version: 1, revision: current.revision + 1, entries });
+        if (!result.ok) { ctx.ui.notify(`AppPilot apps remove refused [${result.code}]: ${result.message}`, "warning"); return; }
+        ctx.ui.notify(`AppPilot removed ${id} from the approved launch catalog.`, "info");
+        return;
+      }
+      if (command === "apps add") {
+        if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI) || typeof (ctx.ui as any)?.select !== "function") { ctx.ui.notify("AppPilot apps add refused: interactive human selection is unavailable.", "warning"); return; }
+        const settings = testDependencies?.settingsPaths ?? appPilotSettingsPaths(path.resolve(ctx.cwd), path.resolve(getAgentDir()));
+        try { const project: any = JSON.parse(await readFile(settings.project, "utf8")); if (project?.workflow?.appPilot?.launchCatalog !== undefined) { ctx.ui.notify("AppPilot apps add refused: a project settings override may not carry the launch catalog.", "warning"); return; } } catch { /* no project file */ }
+        const current = currentConfig(ctx)?.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
+        const candidates = testDependencies?.launchCandidates ?? resolveLaunchCandidates();
+        const manualLabel = "Manual .exe path…";
+        const canManual = typeof (ctx.ui as any)?.input === "function";
+        const labels = candidates.map((candidate) => `${candidate.displayName} — ${candidate.executable}`);
+        if (!labels.length && !canManual) { ctx.ui.notify("AppPilot apps add refused: none of Notepad, Paint or VS Code was found and a manual path is unavailable.", "warning"); return; }
+        const choice = await (ctx.ui as any).select("AppPilot apps add: choose an approved app", [...labels, ...(canManual ? [manualLabel] : [])]);
+        let candidate: LaunchCandidate | undefined;
+        const index = labels.indexOf(choice);
+        if (index >= 0) candidate = candidates[index];
+        else if (choice === manualLabel && canManual) {
+          const raw = await (ctx.ui as any).input("Absolute .exe path");
+          if (typeof raw !== "string" || !path.isAbsolute(raw) || !/^[A-Za-z]:\\/u.test(raw)) { ctx.ui.notify("AppPilot apps add refused: a canonical absolute Windows .exe path is required.", "warning"); return; }
+          const id = path.basename(raw).replace(/\.exe$/iu, "").toLowerCase().replace(/[^a-z0-9._-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 64) || "app";
+          candidate = { id, displayName: path.basename(raw), executable: raw };
+        }
+        if (!candidate) { ctx.ui.notify("AppPilot apps add cancelled; no catalog entry was written.", "info"); return; }
+        let identity: LaunchFileIdentity;
+        try { identity = await (testDependencies?.launchProbe ?? probeLaunchFile)(candidate.executable); } catch (error) { ctx.ui.notify(`AppPilot apps add refused: ${error instanceof Error ? error.message : "the image identity could not be verified"}.`, "warning"); return; }
+        const revision = current.revision + 1;
+        const entry = buildLaunchCatalogEntry(candidate, identity, revision);
+        const confirmed = await ctx.ui.confirm("AppPilot catalog edit", ["Confirm this exact approved application. The model may request only its opaque id and never receives a path.", `App: ${candidate.displayName} (${candidate.id})`, `Executable: ${candidate.executable}`, `SHA-256: ${identity.fileDigest}`, `Publisher: ${identity.publisher}`, `Signer: ${identity.signer}`].join("\n"));
+        if (!confirmed) { ctx.ui.notify("AppPilot apps add cancelled; no catalog entry was written.", "info"); return; }
+        const result = writeLaunchCatalog(settings.global, path.join(path.dirname(settings.global), "runtime", "app-pilot", "launch-catalog-backup.json"), current, { version: 1, revision, entries: [...current.entries, entry] });
+        if (!result.ok) { ctx.ui.notify(`AppPilot apps add refused [${result.code}]: ${result.message}`, "warning"); return; }
+        ctx.ui.notify(`AppPilot approved ${candidate.displayName} (${candidate.id}); the model can request the id only.`, "info");
+        return;
+      }
       if (command === "journal" || command === "journal status") {
         let store: unknown = null;
         try { store = (await runtime?.journalStoreStatus()) ?? null; } catch { store = null; }
@@ -689,7 +862,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         try { const owner = getRuntime(ctx); const result = await owner.requestHumanGrant(proposal); if (result.granted && result.handle) { grant = { handle: result.handle, scope: proposal }; grantSource = "standalone"; task?.stop("new human target grant; previous plan revoked"); task = undefined; taskKey = undefined; const approved = owner.approvedScope(result.handle); const expiresAt = owner.grantLifetime(result.handle); const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined; if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } } ctx.ui.notify("Human authorization recorded for target/scope in private in-memory state only. Native helper remains lazy. Legacy effect tools stay guarded by this grant; propose the bounded plan with app_pilot_plan for plan/step authority.", "info"); } else ctx.ui.notify(`AppPilot authorization denied (${result.reason}).`, "warning"); } catch { ctx.ui.notify("AppPilot authorization denied: trusted host identity or confirmation UI unavailable.", "warning"); }
         return;
       }
-      ctx.ui.notify("Usage: /app-pilot status|authorize {scope JSON}|stop|revoke|evidence.", "warning");
+      ctx.ui.notify("Usage: /app-pilot status|authorize {scope JSON}|attach <pid>|apps [add|list|remove <id>|undo]|stop|revoke|evidence.", "warning");
     },
   });
 }
