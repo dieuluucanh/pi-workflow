@@ -451,6 +451,12 @@ export async function createOrchestratorBuildChild(
   }
   const plan = composition.plan;
 
+  // The Build child also publishes its cleanup on a lease, so its owning
+  // Orchestrator can drain it across independent extension evaluations.
+  const buildSessionId =
+    input.sessionId ?? `orch-child-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+  const buildLease = reserveNestedRunPort(buildSessionId);
+
   const result = await createInProcessChildSession({
     cwd: input.cwd,
     agentDir: input.agentDir,
@@ -477,11 +483,15 @@ export async function createOrchestratorBuildChild(
       }).appendCustomEntry?.(ORCHESTRATOR_CHILD_ENTRY, input.context);
       return manager;
     },
-    sessionId: input.sessionId,
+    sessionId: buildSessionId,
+    nestedRunLease: buildLease,
     sessionIdPrefix: "orch-child",
     bindMode: "print",
     uiContext: input.uiContext,
-    onDispose: input.onDispose,
+    onDispose: () => {
+      revokeNestedRunPort(buildLease);
+      input.onDispose?.();
+    },
     missingModelError: (label) =>
       `Builder model ${label} is not in the model registry — set it with /role set builder <provider/model> or /profile.`,
     authCheck: async ({ modelRuntime, providerSeed }) => {
@@ -668,7 +678,7 @@ export async function createWorkflowChild(
     input.role === "orchestrator" ? reserveNestedRunPort(sessionId) : undefined;
   const releaseNestedRunLease = (): void => {
     if (!nestedRunLease) return;
-    revokeNestedRunPort(nestedRunLease.sessionId, nestedRunLease.token);
+    revokeNestedRunPort(nestedRunLease);
   };
   const onDisposeWithLease =
     nestedRunLease === undefined

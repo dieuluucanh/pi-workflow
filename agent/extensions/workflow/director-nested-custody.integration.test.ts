@@ -64,6 +64,8 @@ interface HostedSdk {
   script: (child: HostedChild, text: string) => Promise<void> | void;
   /** Resolve the test's created children by session id. */
   byId(sessionId: string): HostedChild | undefined;
+  /** Resolve once no hosted child prompt/script is in flight. */
+  waitUntilIdle(): Promise<void>;
 }
 
 function entryList(
@@ -108,6 +110,12 @@ function makeHostedSdk(input: {
 }): HostedSdk {
   const children: HostedChild[] = [];
   let counter = 0;
+  let inFlight = 0;
+  const idleWaiters: Array<() => void> = [];
+  const promoteIdle = (): void => {
+    if (inFlight !== 0) return;
+    for (const waiter of idleWaiters.splice(0)) waiter();
+  };
 
   const createRawSession = (
     child: HostedChild,
@@ -124,11 +132,13 @@ function makeHostedSdk(input: {
         if (disposed) return;
         streaming = true;
         raw.isStreaming = true;
+        inFlight += 1;
         try {
           await input.script(child, text);
         } finally {
           streaming = false;
           raw.isStreaming = false;
+          inFlight -= 1;
           for (const listener of [...child.listeners]) {
             try {
               listener({ type: "agent_settled" });
@@ -136,6 +146,7 @@ function makeHostedSdk(input: {
               /* listener failures are the host's concern */
             }
           }
+          promoteIdle();
         }
       },
       async followUp(text: string) {
@@ -265,6 +276,10 @@ function makeHostedSdk(input: {
     script: input.script,
     byId(sessionId) {
       return children.find((child) => child.sessionId === sessionId);
+    },
+    waitUntilIdle() {
+      if (inFlight === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => idleWaiters.push(resolve));
     },
   };
 }
@@ -435,6 +450,8 @@ async function bootRoot(fixture: DirectorRoot): Promise<void> {
     isTerminalHost: () => true,
     plannotatorRequestTimeoutMs: 20,
     plannotatorRecoveryTimeoutMs: 20,
+    // Exercise the deterministic Director continuity seam: no test waits 30 s.
+    directorContinuity: { delayMs: 10 },
     loadSdk: async () => fixture.hosted.sdk as never,
   });
   await fixture.pi.emit("session_start", { reason: "startup" }, fixture.ctx);
@@ -526,8 +543,10 @@ async function approveAndRun(fixture: DirectorRoot): Promise<void> {
     undefined,
     `director_approve must admit: ${approve.text}`,
   );
-  // Let the child's turn script and settle propagate.
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  // Wait for the hosted child's turn script to actually finish. This is
+  // deterministic (no fixed sleep) and survives a loaded full-suite run.
+  await fixture.hosted.waitUntilIdle();
+  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -567,6 +586,18 @@ test("a retained Orchestrator that dispatches Build work waits instead of failin
       directorRun.rows?.[0]?.waitingFor,
       "nested Build work",
       "the wait is recorded from the child's own live projection",
+    );
+    // The dispatcher's own turn must not be followed by a Director wake while
+    // the retained Orchestrator owns the nested Build work.
+    const directorWakes = fixture.pi.sent.filter(
+      (entry) =>
+        (entry.content as { customType?: string } | undefined)?.customType ===
+        "workflow-director-decision",
+    );
+    assert.equal(
+      directorWakes.length,
+      0,
+      "no Director decision wake while the Orchestrator/Build work is running",
     );
     const builder = fixture.hosted.children.find((child) =>
       child.entries.some(
@@ -621,10 +652,12 @@ test("an abort drains the retained child and clears the custody blocker", async 
       | { phase?: string; rows?: Array<Record<string, unknown>> }
       | undefined;
     assert.equal(directorRun?.phase, "interrupted");
-    assert.equal(
-      directorRun?.rows?.[0]?.custodyBlocker ?? null,
-      null,
-      "a verified drain clears the custody blocker",
+    const blocker = directorRun?.rows?.[0]?.custodyBlocker as
+      | { phase?: string }
+      | undefined;
+    assert.ok(
+      blocker === undefined || blocker.phase === "released",
+      "a verified drain resolves the blocker (released provenance, never active)",
     );
 
     const status = await callTool(fixture, "director_status");

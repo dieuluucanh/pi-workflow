@@ -1,3 +1,37 @@
+## Unreleased — Director nested custody across loader evaluations (2026-12-10)
+
+- **Fix (critical):** the Director's nested-run reader and child cleanup no
+  longer live in module-local maps. They live on the lease already stamped on
+  the child's live SDK session manager (versioned `Symbol.for` key), so the same
+  Workflow file evaluated twice — the installed loader's junction vs real path —
+  still attaches, reads, claims and revokes one registration. `stampNestedRunLease`
+  now refuses a manager that cannot carry the slot instead of silently producing
+  an unobservable child.
+- **Fix (wait):** a persisted `waitingFor` string is never liveness. A missing,
+  revoked or mismatched nested projection is a typed `tracking_lost` failure
+  with custody fenced, not `no_report`. Every admission consumes the decision
+  and replaces the previous observer; observer callbacks and queued wake sends
+  are re-fenced by attempt/turn so a warm answer/resume cannot be woken by a
+  stale watcher. The unused `terminal`/`activeChildren` port fields are removed.
+- **Fix (custody):** a missing cleanup claim for a nested owner is not a
+  successful release; a failed/throwing drain is retained and re-observed
+  (single-flight); Workflow-owned subprocesses are awaited via `close`/`exit`
+  with a bound. `clearDirectorCustodyBlocker` is identity-scoped, the
+  evidence-free abort clear is removed, and post-await handle clears check the
+  captured identity. `custodyBlocker` gains a non-blocking `released` phase with
+  operator provenance; `/director abort|skip` can bind and confirm an orphaned
+  (no-record or stale-`releasing`) scope after the operator verifies shutdown.
+- **Fix (recovery):** `director_retry` and `/director retry` share one validated
+  exact-plan path for `failed`/`interrupted` rows with a prior Orchestrator
+  admission; `director_dispatch` no longer silently restarts them as a Planner.
+  `director_approve` compares preserved `reviewedPlanArtifact`/`repoBaselines`
+  for a same-plan re-admission and refuses `legacy_provenance_missing`/drift;
+  a new plan in the same run keeps first-admission capture.
+- **Test:** real installed-loader junction/real-path regression, lease-carried
+  port tests, waiting-state no-wake assertion, and exact-plan recovery fixtures.
+  A Director continuity clock/scheduler seam (`WorkflowExtensionDeps`) keeps the
+  30 s nudge deterministically testable.
+
 ## Unreleased — Review recovery, exact re-review and shell deadlines (2026-12-10)
 
 - **Fix (review outcomes):** a review that cannot produce a verdict is typed

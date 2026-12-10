@@ -31,6 +31,7 @@ import {
   type ChildTokenTotals,
 } from "./child-stats.ts";
 import {
+  claimNestedRunCleanup,
   readNestedRunState as readNestedRunPortState,
   stampNestedRunLease,
   type DirectorNestedRunState,
@@ -108,6 +109,12 @@ export interface InProcessChildSession {
    */
   readNestedRunState?(): DirectorNestedRunState | undefined;
   /**
+   * The lease stamped on this child's live manager. The parent claims cleanup
+   * through it instead of a module-local registry, so independent extension
+   * evaluations cannot miss the handshake.
+   */
+  readonly nestedRunLease?: NestedRunPortLease;
+  /**
    * The live session's active branch. This is the ONLY authoritative settlement
    * cursor: callers capture the leaf before prompting and read the entries that
    * follow. Absent on a test double or a host that exposes no manager.
@@ -122,6 +129,11 @@ export interface InProcessChildSession {
   isStreaming(): boolean;
   /** Unsubscribe and release. Never throws, safe to call twice. */
   dispose(): void;
+  /**
+   * Awaitable release: resolves only after the host runtime (and any SDK
+   * shutdown handlers) has finished. Absent on a double/host without one.
+   */
+  disposeAsync?(): Promise<void>;
   /** The model/thinking the session is running right now. */
   currentModel?(): ChildModelRef | undefined;
   /** Current context usage and cumulative tokens, when the SDK reports them. */
@@ -786,10 +798,12 @@ export function wrapAgentSession(
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
+  let releasePromise: Promise<void> | undefined;
   const unsubscribers: Array<() => void> = [];
   return {
     sessionId,
     ...(sessionFile === undefined ? {} : { sessionFile }),
+    ...(nestedRunLease === undefined ? {} : { nestedRunLease }),
     // The model the session actually runs, not just what was requested.
     get modelLabel() {
       return childModelLabel(readRawChildModel(s), modelLabel);
@@ -867,10 +881,7 @@ export function wrapAgentSession(
     },
     readNestedRunState() {
       if (disposed || !nestedRunLease) return undefined;
-      return readNestedRunPortState(
-        nestedRunLease.sessionId,
-        nestedRunLease.token,
-      );
+      return readNestedRunPortState(nestedRunLease);
     },
     isStreaming() {
       return !disposed && Boolean(s.isStreaming);
@@ -903,13 +914,64 @@ export function wrapAgentSession(
       return switchRawChildModel(s, provider, id, thinking, preResolvedModel);
     },
     dispose() {
-      if (disposed) return;
-      disposed = true;
-      for (const un of unsubscribers.splice(0)) {
+      void releaseChild();
+    },
+    disposeAsync() {
+      return releaseChild();
+    },
+  };
+
+  /** Idempotent release; the first call owns the promise every caller awaits. */
+  function releaseChild(): Promise<void> {
+    if (disposed) return releasePromise ?? Promise.resolve();
+    disposed = true;
+    for (const un of unsubscribers.splice(0)) {
+      try {
+        un();
+      } catch {
+        /* ignore */
+      }
+    }
+    // Legacy contract: a plain child handle still disposes synchronously.
+    // A leased child must drain owned descendants BEFORE the host runtime
+    // tears the coordinator down, so its release stays awaitable.
+    if (!nestedRunLease) {
+      let started: void | Promise<void>;
+      try {
+        started = runtimeDispose ? runtimeDispose(raw) : s.dispose?.();
+      } catch {
+        started = undefined;
+      }
+      // The legacy contract runs the caller's teardown synchronously too.
+      try {
+        onDispose?.();
+      } catch {
+        /* teardown is best-effort */
+      }
+      releasePromise = (async () => {
         try {
-          un();
+          await started;
         } catch {
           /* ignore */
+        }
+      })();
+      return releasePromise;
+    }
+    releasePromise = (async () => {
+      // Drain owned descendants BEFORE the host runtime tears this session
+      // down. The claim is retained by the lease, so a failed/partial drain is
+      // still visible to the parent's retry instead of being reported as done.
+      if (nestedRunLease) {
+        const claim = claimNestedRunCleanup(nestedRunLease);
+        try {
+          await claim?.drain?.();
+        } catch {
+          /* the parent re-observes the same claim; never claim it succeeded */
+        }
+        try {
+          claim?.teardown?.();
+        } catch {
+          /* teardown is best-effort */
         }
       }
       // Release the SDK session through the host runtime when it supplies a
@@ -917,15 +979,9 @@ export function wrapAgentSession(
       // otherwise fall back to the SDK session's own disposer.
       try {
         if (runtimeDispose) {
-          const result = runtimeDispose(raw);
-          if (result && typeof (result as Promise<unknown>).catch === "function") {
-            void (result as Promise<unknown>).catch(() => undefined);
-          }
+          await runtimeDispose(raw);
         } else {
-          const result = s.dispose?.();
-          if (result && typeof (result as Promise<unknown>).catch === "function") {
-            void (result as Promise<unknown>).catch(() => undefined);
-          }
+          await s.dispose?.();
         }
       } catch {
         /* ignore */
@@ -935,8 +991,9 @@ export function wrapAgentSession(
       } catch {
         /* teardown is best-effort */
       }
-    },
-  };
+    })();
+    return releasePromise;
+  }
 }
 
 /**
@@ -1037,7 +1094,16 @@ export async function createInProcessChildSession(
 
     const sessionManager = options.sessionManager(sdk, sessionId);
     if (options.nestedRunLease) {
-      stampNestedRunLease(sessionManager, options.nestedRunLease);
+      // Refuse at mint/stamp time: a manager that cannot carry the lease would
+      // leave the parent unable to observe or release this child later.
+      if (!stampNestedRunLease(sessionManager, options.nestedRunLease)) {
+        return {
+          ok: false,
+          modelLabel,
+          error:
+            "the child session manager cannot carry the nested-run lease; refusing to create an unobservable child",
+        };
+      }
     }
     const createdSessionFile = readSessionFile(sessionManager);
     const settingsManager = createChildSettingsManager(

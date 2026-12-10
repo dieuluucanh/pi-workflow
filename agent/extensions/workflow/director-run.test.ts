@@ -14,6 +14,9 @@ import {
   closeDirectorMilestone,
   createDirectorRun,
   directorCommandTransition,
+  directorPlanReuse,
+  directorSamePlanProvenanceMissing,
+  retryDirectorRow,
   failMilestone,
   interruptRun,
   planDelivered,
@@ -355,4 +358,104 @@ test("retry preflight refuses a failed review and an exhausted role cap", () => 
     retryDirectorPreflight(rejected.value, "1", { role: "planner" }, caps).ok,
     true,
   );
+});
+
+// ── Exact-plan recovery provenance ─────────────────────────────────────
+
+function approvedRow(over: Record<string, unknown> = {}) {
+  const base = {
+    ref: "1",
+    text: "One",
+    status: "failed" as const,
+    planPath: "/work/.pi/plans/f0.md",
+    planHash: "h",
+    reviewVerdict: "approved" as const,
+    reviewedPlanArtifact: {
+      path: "/work/.pi/plans/f0.md",
+      sha256: "abc",
+      bodySha256: "def",
+    },
+    repoBaselines: [{ root: "/work", head: "head-1", indexFingerprint: "idx-1" }],
+    plannerAttempts: 3,
+    orchestratorAttempts: 1,
+    feedbackRounds: 0,
+    questions: 0,
+    attempts: [
+      {
+        attemptId: "1-orchestrator-1",
+        role: "orchestrator" as const,
+        turnToken: "1-orchestrator-1.1",
+        revision: 0,
+        outcome: "failed" as const,
+        at: 2,
+      },
+    ],
+    ...over,
+  };
+  return base;
+}
+
+function runWithRow(row: ReturnType<typeof approvedRow>) {
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) throw new Error("bind failed");
+  return {
+    ...bound.value,
+    rows: bound.value.rows.map((candidate) =>
+      candidate.ref === "1" ? { ...candidate, ...(row as object) } : candidate,
+    ),
+  } as never;
+}
+
+test("a failed Orchestrator row re-admits the SAME plan without a Planner", () => {
+  const base = runWithRow(approvedRow());
+  const reuse = directorPlanReuse((base as { rows: Array<{ ref: string }> }).rows[0] as never);
+  assert.equal(reuse.samePlan, true);
+  assert.equal(reuse.newPlan, false);
+  assert.equal(
+    directorSamePlanProvenanceMissing((base as { rows: Array<{ ref: string }> }).rows[0] as never),
+    false,
+  );
+  const retried = retryDirectorRow(base, "1", {
+    role: "orchestrator",
+    preservePlan: true,
+  });
+  assert.equal(retried.ok, true);
+  if (!retried.ok) return;
+  const row = retried.value.rows[0];
+  assert.equal(row?.status, "approved");
+  assert.equal(row?.planPath, "/work/.pi/plans/f0.md");
+  assert.equal(row?.reviewedPlanArtifact?.sha256, "abc");
+  assert.equal(row?.repoBaselines?.[0]?.head, "head-1");
+  assert.equal(row?.plannerAttempts, 3, "no Planner attempt is spent");
+  assert.equal(row?.orchestratorAttempts, 1, "the counters are preserved");
+});
+
+test("a genuinely legacy same-plan row refuses in place", () => {
+  const legacy = runWithRow(
+    approvedRow({
+      reviewedPlanArtifact: undefined,
+      repoBaselines: undefined,
+    }),
+  );
+  const row = (legacy as { rows: Array<{ ref: string }> }).rows[0] as never;
+  assert.equal(directorPlanReuse(row).samePlan, true);
+  assert.equal(directorSamePlanProvenanceMissing(row), true);
+});
+
+test("a Planner retry that produces a NEW plan is a first admission", () => {
+  const refreshed = runWithRow(
+    approvedRow({
+      planPath: "/work/.pi/plans/f0-v2.md",
+      planHash: "h2",
+      reviewedPlanArtifact: undefined,
+      repoBaselines: undefined,
+      previousPlan: { path: "/work/.pi/plans/f0.md", hash: "h" },
+    }),
+  );
+  const row = (refreshed as { rows: Array<{ ref: string }> }).rows[0] as never;
+  const reuse = directorPlanReuse(row);
+  assert.equal(reuse.newPlan, true);
+  assert.equal(reuse.samePlan, false);
+  assert.equal(directorSamePlanProvenanceMissing(row), false);
 });

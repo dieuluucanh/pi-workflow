@@ -150,18 +150,47 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
   generic cap dead end.
 - **Custody release is one lifecycle.** Every terminal path (timeout, refused or
   failed settlement, accept, abort, retry/skip, mode/rebind/shutdown) stops the
-  coordinator turn, waits for its settle, claims the child's registered drain
-  (the retained Orchestrator stops its own Build child first), then disposes
-  leaf→parent. The durable `custodyBlocker` (`releasing` → cleared, or
-  `unconfirmed`) fences dispatch, root mutation/Git custody and acceptance until
-  the drain is verified. `director_status` renders `CUSTODY …`; the exact clear
-  path is a verified drain or the operator's `/director abort` (with confirmation
-  when a reload left no live handle). An unconfirmed hold is never cleared by a
-  model tool, a retry or a node status.
+  coordinator turn, awaits its settle, claims the child's cleanup on the lease
+  stamped on its live session manager (so independent extension evaluations see
+  the same handshake), then disposes leaf→parent. A claim is retained: a failed,
+  throwing or timed-out drain stays reachable for a later recheck and is never
+  reported as success. Workflow-owned subprocesses are awaited through
+  `close`/`exit` (bounded), not a kill request. The durable `custodyBlocker` is
+  the only custody record: `releasing`/`unconfirmed` fence dispatch, root
+  mutation/Git custody and acceptance; a verified drain or an operator
+  confirmation resolves the SAME record to `released` (retained provenance, not
+  an active fence). `director_status` renders only active `CUSTODY …` states.
+  An unconfirmed hold is never cleared by a model tool, a retry, a node status
+  or elapsed time.
 - **Settlement follows the retained child's own run.** The parent never reads
-  its own `orchestratorRun` for a nested child; a host-owned leased port exposes
-  the child's native run id/phase/pending work. An intermediate turn that owns a
-  live Build child is a recorded wait, not `no_report`.
+  its own `orchestratorRun` for a nested child; the host-owned lease carries a
+  read-only projection (native run id/phase/pending work) plus the exact
+  attempt/turn identity. A stale, missing or mismatched projection is a typed
+  `tracking_lost` failure with custody fenced — never `no_report`. A persisted
+  `waitingFor` string is display only and never a liveness claim. An
+  intermediate turn that owns a live Build child is a recorded wait, and the
+  root stays idle (no automatic turn, nudge or retry) until a current
+  actionable result arrives.
+- **Orphaned custody recheck.** When a reload left no live handle, `/director
+  abort|skip` binds the exact source attempt/turn/child from the row's attempt
+  history, `orchestratorNodeId`, native run id and the child record, shows that
+  scope, and asks the operator to confirm the coordinator, its Build
+  descendants and their commands have stopped. A missing/ambiguous binding,
+  an active drain, a decline or a scope change leaves custody blocked and
+  applies no transition. Confirmation resolves custody only.
+- **Exact-plan recovery reuses `director_retry`.** A `failed`/`interrupted`
+  milestone that already reached an Orchestrator is never silently restarted as
+  a Planner. `director_retry` (and `/director retry`) reuse
+  `retryDirectorRow({ role: 'orchestrator', preservePlan: true })` after
+  rechecking resolved custody, the Orchestrator budget, the unchanged roadmap,
+  the canonical plan bytes and the original frozen HEAD/index baseline. A row
+  missing exact `reviewedPlanArtifact`/`repoBaselines` refuses with
+  `legacy_provenance_missing`; it needs a separately authorized new run with a
+  fresh reviewed admission. A same-run Planner retry that produces a NEW plan is
+  a first admission and captures fresh provenance; only a SAME-PLAN re-admission
+  compares the preserved proof. Recovery itself admits no child, wakes no
+  model, spends no attempt and creates no acceptance; a separate
+  `director_approve` charges exactly one Orchestrator attempt.
 - **Admission binds exact artifacts.** Containment is canonicalised (symlinks and
   junctions resolved) before reading, relative paths resolve against the owner
   cwd, and the reviewed plan's exact SHA-256/body digest is rechecked at

@@ -135,8 +135,15 @@ export interface DirectorMilestone {
     turnToken: string;
     childSessionId: string;
     nodeId?: string;
-    phase: "releasing" | "unconfirmed";
+    /**
+     * Active fences are `releasing`/`unconfirmed`. A verified drain or an
+     * explicit operator confirmation resolves the SAME record to `released`:
+     * it is retained as provenance, never re-read as an active blocker.
+     */
+    phase: "releasing" | "unconfirmed" | "released";
     reason: string;
+    /** Operator identity/provenance when a human confirmed the release. */
+    confirmedBy?: string;
     since: number;
   };
   commitOutcome?: DirectorCommitOutcome;
@@ -162,6 +169,39 @@ export interface DirectorRun {
   reviewRequired?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * Which provenance contract applies to a row's next admission.
+ *
+ * `samePlan` means the exact reviewed plan is being re-admitted after an
+ * Orchestrator attempt (retry preservePlan / restored interrupted attempt). A
+ * Planner retry that produced a NEW plan sets `previousPlan`, so it is a first
+ * admission for that plan and keeps the capture path.
+ */
+export function directorPlanReuse(row: DirectorMilestone): {
+  samePlan: boolean;
+  newPlan: boolean;
+} {
+  const hadOrchestrator =
+    row.orchestratorAttempts > 0 ||
+    row.attempts.some((attempt) => attempt.role === "orchestrator");
+  const newPlan =
+    row.previousPlan !== undefined && row.previousPlan.path !== row.planPath;
+  return {
+    samePlan: hadOrchestrator && !newPlan && row.planPath !== undefined,
+    newPlan,
+  };
+}
+
+/** A same-plan re-admission that lacks exact plan/baseline provenance. */
+export function directorSamePlanProvenanceMissing(row: DirectorMilestone): boolean {
+  return (
+    directorPlanReuse(row).samePlan &&
+    (row.reviewedPlanArtifact === undefined ||
+      row.repoBaselines === undefined ||
+      row.repoBaselines.length === 0)
+  );
 }
 
 export interface DirectorRunCaps {
@@ -1032,7 +1072,9 @@ function restoreCustodyBlocker(
   const childSessionId = text(value.childSessionId, 200);
   const reason = text(value.reason, 500);
   const phase =
-    value.phase === "releasing" || value.phase === "unconfirmed"
+    value.phase === "releasing" ||
+    value.phase === "unconfirmed" ||
+    value.phase === "released"
       ? value.phase
       : undefined;
   const since = finite(value.since);
@@ -1047,6 +1089,7 @@ function restoreCustodyBlocker(
     return {};
   }
   const nodeId = text(value.nodeId, 200);
+  const confirmedBy = text(value.confirmedBy, 200);
   return {
     custodyBlocker: {
       attemptId,
@@ -1055,6 +1098,7 @@ function restoreCustodyBlocker(
       ...(nodeId === undefined ? {} : { nodeId }),
       phase,
       reason,
+      ...(confirmedBy === undefined ? {} : { confirmedBy }),
       since,
     },
   };

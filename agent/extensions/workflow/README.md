@@ -153,15 +153,33 @@ child is still waiting: a host-owned leased port exposes the child's native run
 id/phase/pending work, and an intermediate turn that owns a live Build child is
 a recorded wait (never `no_report`).
 
+The lease carrying that projection also carries the child's cleanup, so a
+second module evaluation of the same file (for example a Windows junction plus
+its real path) cannot split the handshake into two registries. A missing or
+mismatched projection is a typed `tracking_lost` failure, never `no_report`, and
+a persisted `waitingFor` string is never treated as liveness.
+
 Every terminal path goes through one scoped `releaseDirectorCustody`: abort and
-await the coordinator settle, claim the child's registered drain (the retained
-Orchestrator stops its own Build child first), then dispose leaf→parent. A
-durable `custodyBlocker` (`releasing`/`unconfirmed`) fences dispatch, root
-mutation and Git preflight, and acceptance until verified; only a verified drain
-or the operator's confirmed `/director abort` clears it. A run closed with UNDONE
-work is terminal `incomplete`; `director_retry` refuses it rather than re-opening
-it in place. Admission binds exact plan/roadmap SHA-256 identities and a frozen
-HEAD + logical-index baseline, and acceptance refuses drift without touching Git.
+await the coordinator settle, claim the lease's cleanup (retained across a
+failed drain, never destructively taken), await owned subprocess `close`/`exit`
+(bounded), then dispose leaf→parent. The durable `custodyBlocker` is the only
+record: `releasing`/`unconfirmed` fence dispatch, root mutation and Git
+preflight, and acceptance until resolved; a verified drain or an operator
+confirmation resolves it to a non-blocking `released`. A missing claim for a
+coordinator that owns nested work is not a release, and the evidence-free abort
+clear is gone. A run closed with UNDONE work is terminal `incomplete`;
+`director_retry` refuses it rather than re-opening it in place.
+
+Exact-plan recovery reuses `director_retry` with
+`{ role: 'orchestrator', preservePlan: true }`: a `failed`/`interrupted`
+milestone that already reached an Orchestrator is never silently restarted as a
+Planner. It rechecks custody, the Orchestrator budget, the unchanged roadmap,
+the canonical plan bytes and the original frozen HEAD/index baseline. A row
+missing exact plan/baseline provenance refuses with `legacy_provenance_missing`;
+a same-run Planner retry that produces a NEW plan is a first admission and
+captures fresh provenance. Admission binds exact plan/roadmap SHA-256 identities
+and a frozen HEAD + logical-index baseline, and acceptance refuses drift without
+touching Git.
 
 ## Director (experimental)
 
