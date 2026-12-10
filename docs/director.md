@@ -77,10 +77,13 @@ modify stable profiles just to see Director.
 ## Tools
 
 The Director has the **full Build-equivalent** surface plus `/commit`, and
-**eleven** parent tools: `director_start`, `director_dispatch`,
+**twelve** parent tools: `director_start`, `director_dispatch`,
 `director_answer`, `director_feedback`, `director_approve`, `director_accept`,
-`director_status`, `director_retry`, `director_skip`, `director_abort`,
-`director_steer`. It has no `plan_revision_done` and no `orchestrator_*`;
+`director_status`, `director_review`, `director_retry`, `director_skip`,
+`director_abort`, `director_steer`. `director_review` re-audits the exact bound
+`.pi/plans/` bytes in a no-write reviewer scope; it never spends a
+Planner/Orchestrator attempt and never dispatches. It has no
+`plan_revision_done` and no `orchestrator_*`;
 accepted-row auto-commit remains Orchestrator-only. `director_steer` delivers
 one bounded instruction to the live child (queued while it is paused and
 rendered as a `workflow-director-transcript` entry); `/director pause`,
@@ -117,8 +120,8 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
 
 `workflow.director` caps: `maxMilestones` 12, `maxPlannerAttempts` 3,
 `maxOrchestratorAttempts` 2, `maxQuestionsPerMilestone` 12,
-`maxPlanFeedbackRounds` 5, `plannerTimeoutMs` 1,800,000,
-`orchestratorTimeoutMs` 5,400,000.
+`maxPlanFeedbackRounds` 5, `maxReviewAttempts` 2, `maxReviewRetries` 3,
+`plannerTimeoutMs` 1,800,000, `orchestratorTimeoutMs` 5,400,000.
 
 - **Timeouts are enforced while the child runs.** The awaited turn races the
   configured `plannerTimeoutMs`/`orchestratorTimeoutMs`; a timeout aborts the
@@ -169,6 +172,16 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
   hardcoded `complete`), and unique/count-complete row proof is required.
   Acceptance still performs **no** Git mutation; legacy commit requests are
   ignored with a typed note.
+- **Review verdicts are typed and re-auditable.** A review that cannot produce
+  a verdict is `failed` with a bounded failure/model, not a content `rejected`;
+  it is never executable. `director_approve` returns `review_failed`,
+  `review_rejected` or `review_missing` (a review proof is never charged to the
+  Orchestrator attempt budget). `director_review` re-audits the exact bound
+  artifact with separate `maxReviewAttempts`/`maxReviewRetries`; a stale fence,
+  custody blocker, live child, byte change or pre-abort records nothing.
+  `director_retry` preflights the role cap before mutating, refuses a failed
+  review with `review_retry_requires_review`, and keeps a rejected artifact as
+  `previousPlan`. `/director resume` without a paused child is refused.
 - `/director pause` aborts the in-flight turn and keeps the warm session;
   `/director resume` waits for that abort to settle, marks the phase running,
   and re-prompts with the queued steer (if any). `markResumed` runs before the
@@ -223,6 +236,8 @@ authorized follow-up; the root keeps `/commit` for recovery.
       "maxOrchestratorAttempts": 2,
       "maxQuestionsPerMilestone": 12,
       "maxPlanFeedbackRounds": 5,
+      "maxReviewAttempts": 2,
+      "maxReviewRetries": 3,
       "plannerTimeoutMs": 1800000,
       "orchestratorTimeoutMs": 5400000
     }

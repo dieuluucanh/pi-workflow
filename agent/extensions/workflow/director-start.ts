@@ -20,6 +20,8 @@ export interface DirectorStartInput {
   roadmapText: string;
   milestones: readonly { text: string; notes?: string }[];
   caps: Pick<DirectorRunCaps, "maxMilestones">;
+  /** Run-level review entitlement captured once at start. */
+  reviewRequired?: boolean;
 }
 
 /** Whitespace/line-ending normalization only: words and punctuation survive. */
@@ -122,7 +124,15 @@ export function startDirectorRun(
       reason: `at most ${input.caps.maxMilestones} milestones are allowed`,
     };
   }
-  return bound;
+  return {
+    ok: true,
+    value: {
+      ...bound.value,
+      ...(input.reviewRequired === undefined
+        ? {}
+        : { reviewRequired: input.reviewRequired }),
+    },
+  };
 }
 
 /** The `before_agent_start` Director mission. Bounded, prose-only. */

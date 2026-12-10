@@ -18,6 +18,7 @@ import {
   interruptRun,
   planDelivered,
   restoreDirectorRun,
+  retryDirectorPreflight,
   type DirectorRunCaps,
 } from "./director-run.ts";
 import { buildWorkflowReport } from "./director-protocol.ts";
@@ -281,4 +282,77 @@ test("failMilestone keeps the optional report on the row", () => {
   if (!failed.ok) return;
   assert.equal(failed.value.rows[0]?.status, "failed");
   assert.equal(failed.value.rows[0]?.lastReport?.kind, "failed");
+});
+
+test("retry preflight refuses a failed review and an exhausted role cap", () => {
+  const bound = bindMilestones(run(), [{ text: "F0" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(
+    bound.value,
+    "1",
+    { maxPlannerAttempts: caps.maxPlannerAttempts },
+    { attemptId: "a1" },
+  );
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const failedReport = buildWorkflowReport({
+    id: "failed-review",
+    rootSessionId: "root",
+    childKey: "planner-1",
+    role: "planner",
+    kind: "plan_ready",
+    planPath: "/p",
+    planHash: "h",
+    reviewVerdict: "failed",
+    summary: "ready",
+    createdAt: 2,
+  });
+  const failed = planDelivered(begun.value, "1", {
+    planPath: "/p",
+    planHash: "h",
+    reviewVerdict: "failed",
+    report: failedReport,
+  });
+  assert.equal(failed.ok, true);
+  if (!failed.ok) return;
+  const refused = retryDirectorPreflight(failed.value, "1", { role: "planner" }, caps);
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /review_retry_requires_review/);
+
+  const rejectedReport = buildWorkflowReport({
+    id: "rejected-review",
+    rootSessionId: "root",
+    childKey: "planner-1",
+    role: "planner",
+    kind: "plan_ready",
+    planPath: "/p",
+    planHash: "h",
+    reviewVerdict: "rejected",
+    summary: "ready",
+    createdAt: 3,
+  });
+  const rejected = planDelivered(begun.value, "1", {
+    planPath: "/p",
+    planHash: "h",
+    reviewVerdict: "rejected",
+    report: rejectedReport,
+  });
+  assert.equal(rejected.ok, true);
+  if (!rejected.ok) return;
+  const exhausted = {
+    ...rejected.value,
+    rows: rejected.value.rows.map((row) =>
+      row.ref === "1"
+        ? { ...row, plannerAttempts: caps.maxPlannerAttempts }
+        : row,
+    ),
+  };
+  const capped = retryDirectorPreflight(exhausted, "1", { role: "planner" }, caps);
+  assert.equal(capped.ok, false);
+  assert.match(capped.reason, /planner_attempt_cap/);
+  assert.equal(
+    retryDirectorPreflight(rejected.value, "1", { role: "planner" }, caps).ok,
+    true,
+  );
 });

@@ -27,7 +27,7 @@ import type { DirectorRunPhase } from "./director-run.ts";
 import type { WorkflowMode } from "./workflow-mode.ts";
 
 /** What is asking for a Reviewer round. */
-export type ReviewerTrigger = "auto" | "manual" | "resume";
+export type ReviewerTrigger = "auto" | "manual" | "resume" | "director";
 
 /**
  * Child phases in which the child owns the session.
@@ -105,6 +105,13 @@ export interface ReviewerAdmissionInput extends ExecutionOwnershipInput {
   hasCurrentPlanSubmission?: boolean;
   /** True when the round belongs to a superseded session or cycle. */
   staleOwner?: boolean;
+  /**
+   * Root-owned exact-artifact Director re-review. The caller has already
+   * validated the bound row/artifact/custody; this bypasses only the
+   * Plan-mode/execution-ownership checks. An Orchestrator child is still
+   * refused.
+   */
+  directorReview?: boolean;
 }
 
 /**
@@ -130,7 +137,7 @@ export function admitReviewer(
         "This review belongs to a superseded session or plan cycle — it will not start.",
     };
   }
-  if (executionOwnsSession(input)) {
+  if (input.directorReview !== true && executionOwnsSession(input)) {
     return {
       ok: false,
       code: "executing-run",
@@ -138,7 +145,7 @@ export function admitReviewer(
         "An Orchestrator run owns this session — finish, pause or abort it before reviewing a plan. Row verification is not a review round.",
     };
   }
-  if (input.mode !== "plan") {
+  if (input.directorReview !== true && input.mode !== "plan") {
     return {
       ok: false,
       code: "not-plan",

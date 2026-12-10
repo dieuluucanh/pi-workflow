@@ -705,10 +705,9 @@ The guard exists because of the 2026-11-20 `erp-atom` incident: two valid but **
 - **Every shell surface gets a finite deadline.** The model's omitted `timeout` becomes 120 s; an explicit value is capped at 900 s. Both are user-owned under `workflow.shellGuard` and deliberately finite: no `0`, `off` or `unlimited` escape. A model cannot widen them or edit the settings file.
 - **What it covers.** Main `bash` and `powershell`, explorer children (the parent's effective limits are carried in `PI_SHELL_GUARD_LIMITS` and can only narrow the child's own settings) and the isolated reviewer's `review_bash`. Role, folder, read, write and commit policies still run first and keep their own refusal reasons. Human questionnaire/permission waits are not shell execution and are never timed out.
 - **Empty probes are refused before launch.** Only a direct Python-family stdin script (`python - <<'EOF'`, including `python3`/`py` and a `.exe` path) with a provably empty body and a simple delimiter is blocked. Non-empty scripts, `-c`/`-m`, script files, quoted `<<`, `<<-`, multiple heredocs and missing terminators keep the finite deadline instead. The refusal says “empty interpreter probe”, never “malformed Bash”.
-- **Bounded recovery is nonfatal.** A first qualifying failure (native deadline, empty-probe refusal, invalid timeout value) returns the partial output/error with guidance and allows **one changed approach**. Repeating the same command, or any second qualifying failure in the same execution, **quarantines shell for that execution**; it does not abort the run. Further shell calls are refused, while non-shell tools (`read`, `grep`, `find`, `ls`, `edit`, `write`, LSP diagnostics) remain available. Nothing is replayed automatically, and a timeout never rolls back side effects.
-- **Quarantine survives boundaries.** It is not cleared by `agent_end`, compaction, an automatic continuation, a child replacement, a reload or a tree rewind. A required shell check that cannot run leaves its row/run **blocked/unverified**, never green. Only a genuine user prompt or an explicit `/shell-guard reset` starts a new shell budget; the model cannot reset it.
-- **Request scope.** The budget resets on a genuinely new idle user prompt, a new/resumed session, a rewind, or `/shell-guard reset` (including while a quarantined execution is active). A steer, follow-up, extension-authored message, native retry or compaction does not re-arm a tripped request.
-- **Honest output.** A native timeout keeps the partial output and names the deadline. `/shell-guard status` shows the effective limits, their source, inherited status and the current quarantine; audit entries record the reason, tool, call id, deadline and failure count — never raw command text or output.
+- **A timeout is a per-call result, not a global ban.** A native deadline returns the partial output with bounded guidance (narrow the command, remove an unterminated heredoc, or pass a larger `timeout`). A single timeout never blocks the next call.
+- **A small request-scoped budget bounds repeats.** After **3 native timeouts** in one user request, shell pauses for that request. Empty-probe and invalid-timeout refusals launch nothing and do not count. The budget is in-memory only — never persisted, never inherited, and reset by a new user prompt or `/shell-guard reset`; a steer or extension message does not reset it.
+- **Honest output.** A native timeout keeps the partial output and names the deadline. `/shell-guard status` shows the effective limits, their source and the request timeout count; audit entries record the tool, call id, deadline, duration and command hash — never raw command text or output. The row-level Orchestrator `shellQuarantine` contract is a separate, declared Build-row restriction.
 
 ## Build completion and reload
 
@@ -719,14 +718,13 @@ ordinary bash command the model runs; its real output is the evidence.
 
 - `/build` switches to Build mode. The pause/resume/stop execution verbs were
   removed with the execution engine; an Orchestrator child is paused or aborted
-  with its own controls, and a shell quarantine with `/shell-guard reset`.
+  with its own controls, and a timeouts-paused request with `/shell-guard reset`.
 - A reload never resumes a run. The stored `OrchestratorRun` restores; a
   `running` phase becomes `interrupted`, the footer says so, and
   `/orchestrator retry` starts a fresh child. Old frozen/journal entries are
   ignored, not migrated: restart from the approved plan.
-- A persisted shell quarantine is re-adopted on reload under the `workflow`
-  entry's `shellQuarantine` key, so the guard's guarantee survives the session
-  boundary without an execution state.
+- The shell timeout budget is in-memory only: a reload or a new user prompt
+  starts it clean. No shell state is persisted in the `workflow` entry.
 
 ## Model Profiles
 

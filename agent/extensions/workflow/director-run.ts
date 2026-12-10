@@ -14,6 +14,10 @@ import {
   type WorkflowQuestion,
   type WorkflowReport,
 } from "./director-protocol.ts";
+import {
+  restoreDirectorReviewRecord,
+  type DirectorReviewRecord,
+} from "./director-review.ts";
 
 /**
  * v2 adds per-attempt durable identity and turn tokens, and restores the
@@ -99,6 +103,14 @@ export interface DirectorMilestone {
    */
   nativeOrchestratorRunId?: string;
   reviewVerdict?: "approved" | "rejected" | "off" | "failed";
+  /** Single durable review provenance (handoff or root re-review). */
+  review?: DirectorReviewRecord;
+  /** Completed content audits on the current artifact. */
+  reviewAttempts?: number;
+  /** Infrastructure retries on the current artifact. */
+  reviewRetries?: number;
+  /** Advisory pointer to a rejected artifact replaced by a retry. */
+  previousPlan?: { path: string; hash: string };
   plannerAttempts: number;
   orchestratorAttempts: number;
   feedbackRounds: number;
@@ -146,6 +158,8 @@ export interface DirectorRun {
   phase: DirectorRunPhase;
   rows: DirectorMilestone[];
   currentRef?: string;
+  /** Run-level review entitlement captured at start; never live-flipped. */
+  reviewRequired?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -339,6 +353,53 @@ export function retryDirectorRow(
   };
 }
 
+/**
+ * Preflight a retry before any custody release or row mutation. A failed
+ * verdict needs the exact-artifact re-review, and an exhausted role budget
+ * must be reported without losing the bound artifact.
+ */
+export function retryDirectorPreflight(
+  run: DirectorRun,
+  ref: string,
+  input: { role: "planner" | "orchestrator"; preservePlan?: boolean },
+  caps: Pick<DirectorRunCaps, "maxPlannerAttempts" | "maxOrchestratorAttempts">,
+): DirectorRunValidation<{ role: "planner" | "orchestrator"; preservePlan: boolean }> {
+  if (run.phase === "incomplete") {
+    return {
+      ok: false,
+      reason:
+        "director_run_incomplete: this run closed with UNDONE work and is terminal. Start a separately authorized new Director run; the old proof is not reusable.",
+    };
+  }
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
+  if (row.status === "accepted" || row.status === "skipped") {
+    return { ok: false, reason: `milestone ${ref} is already ${row.status}` };
+  }
+  if (row.status === "plan_ready" && row.reviewVerdict === "failed") {
+    return {
+      ok: false,
+      reason: `review_retry_requires_review: milestone ${ref} needs director_review for the exact plan, not a new Planner attempt`,
+    };
+  }
+  const used =
+    input.role === "planner" ? row.plannerAttempts : row.orchestratorAttempts;
+  const cap =
+    input.role === "planner"
+      ? caps.maxPlannerAttempts
+      : caps.maxOrchestratorAttempts;
+  if (used >= cap) {
+    return {
+      ok: false,
+      reason: `${input.role}_attempt_cap: milestone ${ref} used ${used}/${cap}; close it UNDONE with /director skip or start a new Director run`,
+    };
+  }
+  return {
+    ok: true,
+    value: { role: input.role, preservePlan: input.preservePlan === true },
+  };
+}
+
 export function currentMilestone(
   run: DirectorRun,
 ): DirectorMilestone | undefined {
@@ -476,20 +537,63 @@ export function planDelivered(
   }
   return {
     ok: true,
-    value: update(run, ref, (current) => ({
-      ...current,
-      status: "plan_ready",
-      planPath: input.planPath,
-      planHash: input.planHash,
-      ...(input.planHashBody === undefined
-        ? {}
-        : { planHashBody: input.planHashBody }),
-      reviewVerdict: input.reviewVerdict,
-      ...(input.report?.reviewedPlanArtifact === undefined
-        ? {}
-        : { reviewedPlanArtifact: input.report.reviewedPlanArtifact }),
-      ...(input.report === undefined ? {} : { lastReport: input.report }),
-    })),
+    value: update(run, ref, (current) => {
+      const currentBody = current.planHashBody ?? current.planHash;
+      const nextBody = input.planHashBody ?? input.planHash;
+      const currentArtifactBody = current.reviewedPlanArtifact?.bodySha256;
+      const nextArtifactBody = input.report?.reviewedPlanArtifact?.bodySha256;
+      const identityChanged =
+        currentBody !== nextBody ||
+        (currentArtifactBody !== undefined &&
+          nextArtifactBody !== undefined &&
+          currentArtifactBody !== nextArtifactBody);
+      const artifact = input.report?.reviewedPlanArtifact ??
+        (identityChanged ? undefined : current.reviewedPlanArtifact);
+      const review: DirectorReviewRecord = {
+        verdict: input.reviewVerdict,
+        source: "handoff",
+        at: input.report?.createdAt ?? Date.now(),
+        modelLabel: input.report?.reviewModel?.label ?? "unknown",
+        ...(input.report?.reviewModel?.source === undefined
+          ? {}
+          : { modelSource: input.report.reviewModel.source }),
+        attempt: identityChanged ? 0 : (current.reviewAttempts ?? 0),
+        retry: identityChanged ? 0 : (current.reviewRetries ?? 0),
+        ...(artifact === undefined
+          ? {}
+          : {
+              artifactSha256: artifact.sha256,
+              ...(artifact.bodySha256 === undefined
+                ? {}
+                : { bodySha256: artifact.bodySha256 }),
+            }),
+        ...(input.report?.reviewFailure === undefined
+          ? {}
+          : { failure: { ...input.report.reviewFailure } }),
+      };
+      return {
+        ...current,
+        status: "plan_ready",
+        planPath: input.planPath,
+        planHash: input.planHash,
+        ...(input.planHashBody === undefined
+          ? identityChanged
+            ? { planHashBody: undefined }
+            : {}
+          : { planHashBody: input.planHashBody }),
+        reviewVerdict: input.reviewVerdict,
+        ...(identityChanged
+          ? {
+              reviewedPlanArtifact: undefined,
+              reviewAttempts: 0,
+              reviewRetries: 0,
+            }
+          : {}),
+        ...(artifact === undefined ? {} : { reviewedPlanArtifact: artifact }),
+        review,
+        ...(input.report === undefined ? {} : { lastReport: input.report }),
+      };
+    }),
   };
 }
 
@@ -1093,6 +1197,18 @@ function restoreRow(
       });
     }
   }
+  const restoredReview = !legacy
+    ? restoreDirectorReviewRecord(row.review)
+    : undefined;
+  const restoredPreviousPlan = (() => {
+    if (legacy || !row.previousPlan || typeof row.previousPlan !== "object") {
+      return undefined;
+    }
+    const value = row.previousPlan as Record<string, unknown>;
+    const path = text(value.path, 1_000);
+    const hash = text(value.hash, 200);
+    return path && hash ? { path, hash } : undefined;
+  })();
   return {
     ok: true,
     row: {
@@ -1120,6 +1236,12 @@ function restoreRow(
       ...(!legacy && isReviewVerdict(row.reviewVerdict)
         ? { reviewVerdict: row.reviewVerdict }
         : {}),
+      ...(restoredReview === undefined ? {} : { review: restoredReview }),
+      reviewAttempts: clampCount(row.reviewAttempts),
+      reviewRetries: clampCount(row.reviewRetries),
+      ...(restoredPreviousPlan === undefined
+        ? {}
+        : { previousPlan: restoredPreviousPlan }),
       plannerAttempts: clampCount(row.plannerAttempts),
       orchestratorAttempts: clampCount(row.orchestratorAttempts),
       feedbackRounds: clampCount(row.feedbackRounds),
@@ -1248,6 +1370,10 @@ export function restoreDirectorRunOutcome(
     }
     return undefined;
   })();
+  const reviewRequired =
+    typeof record.reviewRequired === "boolean"
+      ? record.reviewRequired
+      : undefined;
   return {
     kind: "restored",
     legacy,
@@ -1257,6 +1383,7 @@ export function restoreDirectorRunOutcome(
       roadmapPath,
       roadmapHash,
       ...(roadmapArtifact === undefined ? {} : { roadmapArtifact }),
+      ...(reviewRequired === undefined ? {} : { reviewRequired }),
       gate: record.gate,
       phase,
       rows,

@@ -82,9 +82,6 @@ export interface ShellGuardRuntime {
   /** End hook: finalize calls that skipped `tool_result`. */
   observeEnd(event: ShellGuardResultEvent): void;
   reset(reason: string): void;
-  /** Restore a persisted execution quarantine without counting a new failure. */
-  adoptQuarantine(input: { reason: string; commandHash?: string; at?: number }): void;
-  quarantineInfo(): { reason: string; commandHash?: string; at: number } | undefined;
   isStopped(): boolean;
   stoppedReason(): string | undefined;
   snapshot(): {
@@ -163,9 +160,6 @@ export function createShellGuardRuntime(
   const prepared = new Map<string, PreparedShellCall>();
   const observed = new Set<string>();
   let notifiedStop: string | undefined;
-  let lastQuarantine:
-    | { reason: string; commandHash?: string; at: number }
-    | undefined;
 
   const notify = (
     message: string,
@@ -215,15 +209,10 @@ export function createShellGuardRuntime(
       ...extra,
     });
     if (decision.action === "stop") {
-      lastQuarantine = {
-        reason: decision.reason,
-        commandHash: shellCommandHash(call.command),
-        at: deps.now?.() ?? Date.now(),
-      };
       if (notifiedStop !== decision.reason) {
         notifiedStop = decision.reason;
         notify(
-          `Shell guard quarantined shell for this execution: ${decision.reason}. Continue with non-shell tools; start a new prompt or use /shell-guard reset only when you intend a new shell budget.`,
+          `Shell guard paused shell for this request: ${decision.reason}. Use non-shell tools or start a new prompt.`,
           "warning",
         );
       }
@@ -242,9 +231,8 @@ export function createShellGuardRuntime(
         return {
           block: true,
           reason: [
-            `shell guard: shell is quarantined for this execution — ${recovery.stoppedReason() ?? "a repeated shell failure"}.`,
-            "Do not call shell tools. Continue with non-shell tools (read, grep, find, ls, edit, write, LSP diagnostics); do not mark a shell-dependent row complete.",
-            "If no permitted action can advance, report a structured blocker instead of waiting for the user.",
+            `shell guard: the request shell timeout budget is exhausted — ${recovery.stoppedReason() ?? "three native timeouts"}.`,
+            "Continue with non-shell tools (read, grep, find, ls, edit, write, LSP diagnostics). A new user prompt or /shell-guard reset starts a new budget.",
           ].join(" "),
         };
       }
@@ -322,10 +310,10 @@ export function createShellGuardRuntime(
         return undefined;
       }
       observed.add(id);
-      const decision = recordFailure(kind, call, {
+      recordFailure(kind, call, {
         durationMs: typeof event.durationMs === "number" ? event.durationMs : undefined,
       });
-      const guidance = shellFailureGuidance(kind, decision);
+      const guidance = shellFailureGuidance(kind);
       let baseContent: unknown[] = [];
       if (Array.isArray(event.content)) {
         baseContent = event.content;
@@ -375,25 +363,8 @@ export function createShellGuardRuntime(
       prepared.clear();
       observed.clear();
       notifiedStop = undefined;
-      lastQuarantine = undefined;
       audit({ kind: "reset", reason });
     },
-
-    adoptQuarantine({ reason, commandHash, at }) {
-      if (recovery.isStopped()) return;
-      recovery.quarantine({ reason, command: commandHash, at });
-      prepared.clear();
-      observed.clear();
-      notifiedStop = reason;
-      lastQuarantine = {
-        reason,
-        ...(commandHash === undefined ? {} : { commandHash }),
-        at: at ?? Date.now(),
-      };
-      audit({ kind: "adopt-quarantine", reason, at });
-    },
-
-    quarantineInfo: () => lastQuarantine,
 
     isStopped: () => recovery.isStopped(),
     stoppedReason: () => recovery.stoppedReason(),

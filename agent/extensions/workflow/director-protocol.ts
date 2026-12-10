@@ -78,6 +78,29 @@ export interface DirectorCommitRequest {
   acceptedAt: number;
 }
 
+export type WorkflowReviewFailureKind =
+  | "provider"
+  | "timeout"
+  | "stalled"
+  | "bootstrap"
+  | "aborted"
+  | "shell_guard"
+  | "unknown";
+
+export interface WorkflowReviewFailure {
+  kind: WorkflowReviewFailureKind;
+  reason: string;
+  providerError?: string;
+  elapsedMs?: number;
+  lastEvent?: string;
+  at: number;
+}
+
+export interface WorkflowReviewModel {
+  label: string;
+  source?: string;
+}
+
 export interface WorkflowReport {
   version: typeof DIRECTOR_PROTOCOL_VERSION;
   id: string;
@@ -90,6 +113,8 @@ export interface WorkflowReport {
   planHash?: string;
   planHashBody?: string;
   reviewVerdict?: "approved" | "rejected" | "off" | "failed";
+  reviewFailure?: WorkflowReviewFailure;
+  reviewModel?: WorkflowReviewModel;
   summary: string;
   rows?: Array<{ ref: string; status: string }>;
   commitRequests?: DirectorCommitRequest[];
@@ -393,6 +418,74 @@ export function parseWorkflowReport(
   ) {
     return { ok: false, reason: "invalid reviewVerdict" };
   }
+  let reviewFailure: WorkflowReviewFailure | undefined;
+  if (raw.reviewFailure !== undefined) {
+    if (!isRecord(raw.reviewFailure)) {
+      return { ok: false, reason: "invalid reviewFailure" };
+    }
+    const failure = raw.reviewFailure;
+    const kinds: readonly WorkflowReviewFailureKind[] = [
+      "provider",
+      "timeout",
+      "stalled",
+      "bootstrap",
+      "aborted",
+      "shell_guard",
+      "unknown",
+    ];
+    const kind =
+      typeof failure.kind === "string" &&
+      (kinds as readonly string[]).includes(failure.kind)
+        ? (failure.kind as WorkflowReviewFailureKind)
+        : undefined;
+    const reason = text(failure.reason, 2_000);
+    const at = finite(failure.at);
+    if (!kind || !reason || at === undefined) {
+      return { ok: false, reason: "invalid reviewFailure" };
+    }
+    const providerError =
+      failure.providerError === undefined
+        ? undefined
+        : text(failure.providerError, 2_000);
+    if (failure.providerError !== undefined && !providerError) {
+      return { ok: false, reason: "invalid reviewFailure.providerError" };
+    }
+    const elapsedMs =
+      failure.elapsedMs === undefined ? undefined : finite(failure.elapsedMs);
+    if (failure.elapsedMs !== undefined && elapsedMs === undefined) {
+      return { ok: false, reason: "invalid reviewFailure.elapsedMs" };
+    }
+    const lastEvent =
+      failure.lastEvent === undefined
+        ? undefined
+        : text(failure.lastEvent, 120);
+    if (failure.lastEvent !== undefined && !lastEvent) {
+      return { ok: false, reason: "invalid reviewFailure.lastEvent" };
+    }
+    reviewFailure = {
+      kind,
+      reason,
+      at,
+      ...(providerError === undefined ? {} : { providerError }),
+      ...(elapsedMs === undefined ? {} : { elapsedMs }),
+      ...(lastEvent === undefined ? {} : { lastEvent }),
+    };
+  }
+  let reviewModel: WorkflowReviewModel | undefined;
+  if (raw.reviewModel !== undefined) {
+    if (!isRecord(raw.reviewModel)) {
+      return { ok: false, reason: "invalid reviewModel" };
+    }
+    const label = text(raw.reviewModel.label, 200);
+    const source =
+      raw.reviewModel.source === undefined
+        ? undefined
+        : text(raw.reviewModel.source, 200);
+    if (!label || (raw.reviewModel.source !== undefined && !source)) {
+      return { ok: false, reason: "invalid reviewModel" };
+    }
+    reviewModel = { label, ...(source === undefined ? {} : { source }) };
+  }
   let rows: Array<{ ref: string; status: string }> | undefined;
   if (raw.rows !== undefined) {
     if (!Array.isArray(raw.rows)) return { ok: false, reason: "invalid rows" };
@@ -454,6 +547,8 @@ export function parseWorkflowReport(
       ...(planHash === undefined ? {} : { planHash }),
       ...(planHashBody === undefined ? {} : { planHashBody }),
       ...(reviewVerdict === undefined ? {} : { reviewVerdict }),
+      ...(reviewFailure === undefined ? {} : { reviewFailure }),
+      ...(reviewModel === undefined ? {} : { reviewModel }),
       summary,
       ...(rows === undefined ? {} : { rows }),
       ...(commitRequests === undefined ? {} : { commitRequests }),
@@ -572,6 +667,8 @@ export function buildWorkflowReport(input: {
   planHash?: string;
   planHashBody?: string;
   reviewVerdict?: "approved" | "rejected" | "off" | "failed";
+  reviewFailure?: WorkflowReviewFailure;
+  reviewModel?: WorkflowReviewModel;
   summary: string;
   rows?: Array<{ ref: string; status: string }>;
   commitRequests?: DirectorCommitRequest[];

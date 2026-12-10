@@ -15,9 +15,12 @@ import {
   createDirectorRun,
   directorCommandTransition,
   interruptRun,
+  planDelivered,
   restoreDirectorRun,
+  retryDirectorRow,
   type DirectorRunCaps,
 } from "./director-run.ts";
+import { buildWorkflowReport } from "./director-protocol.ts";
 
 const caps: DirectorRunCaps = {
   maxMilestones: 3,
@@ -130,4 +133,102 @@ test("abort closes open milestones but preserves accepted work", () => {
   assert.equal(aborted.value.phase, "interrupted");
   assert.equal(aborted.value.rows[0]?.status, "accepted");
   assert.equal(aborted.value.rows[1]?.status, "interrupted");
+});
+
+test("planDelivered records one review record and clears it on a new artifact", () => {
+  const run = bound(false);
+  const begun = beginPlanner(run, "1", { maxPlannerAttempts: 3 }, {
+    attemptId: "a1",
+  });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const report = buildWorkflowReport({
+    id: "r-1",
+    rootSessionId: "root",
+    childKey: "planner-1",
+    role: "planner",
+    kind: "plan_ready",
+    planPath: "/work/.pi/plans/f0.md",
+    planHash: "h1",
+    planHashBody: "b1",
+    reviewVerdict: "failed",
+    reviewFailure: {
+      kind: "provider",
+      reason: "429",
+      providerError: "GoUsageLimitError",
+      at: 5,
+    },
+    reviewModel: { label: "command-code/deepseek", source: "profile:openAI" },
+    summary: "ready",
+    createdAt: 5,
+  });
+  const delivered = planDelivered(begun.value, "1", {
+    planPath: "/work/.pi/plans/f0.md",
+    planHash: "h1",
+    planHashBody: "b1",
+    reviewVerdict: "failed",
+    report,
+  });
+  assert.equal(delivered.ok, true);
+  if (!delivered.ok) return;
+  const row = delivered.value.rows[0]!;
+  assert.equal(row.review?.verdict, "failed");
+  assert.equal(row.review?.failure?.kind, "provider");
+  assert.equal(row.review?.modelSource, "profile:openAI");
+  assert.equal(row.reviewAttempts, 0);
+  assert.equal(row.reviewRetries, 0);
+
+  // A new body identity gets a fresh review budget and an unbound artifact.
+  const withState = {
+    ...delivered.value,
+    rows: delivered.value.rows.map((candidate) =>
+      candidate.ref === "1"
+        ? {
+            ...candidate,
+            reviewedPlanArtifact: {
+              path: "/work/.pi/plans/f0.md",
+              sha256: "a".repeat(64),
+              bodySha256: "b".repeat(64),
+            },
+            reviewAttempts: 1,
+            reviewRetries: 1,
+          }
+        : candidate,
+    ),
+  };
+  const retried = retryDirectorRow(withState, "1", { role: "planner" });
+  assert.equal(retried.ok, true);
+  if (!retried.ok) return;
+  const begun2 = beginPlanner(retried.value, "1", { maxPlannerAttempts: 3 }, {
+    attemptId: "a2",
+  });
+  assert.equal(begun2.ok, true);
+  if (!begun2.ok) return;
+  const report2 = buildWorkflowReport({
+    id: "r-2",
+    rootSessionId: "root",
+    childKey: "planner-1",
+    role: "planner",
+    kind: "plan_ready",
+    planPath: "/work/.pi/plans/f0-2.md",
+    planHash: "h2",
+    planHashBody: "b2",
+    reviewVerdict: "approved",
+    summary: "ready",
+    createdAt: 6,
+  });
+  const delivered2 = planDelivered(begun2.value, "1", {
+    planPath: "/work/.pi/plans/f0-2.md",
+    planHash: "h2",
+    planHashBody: "b2",
+    reviewVerdict: "approved",
+    report: report2,
+  });
+  assert.equal(delivered2.ok, true);
+  if (!delivered2.ok) return;
+  const row2 = delivered2.value.rows[0]!;
+  assert.equal(row2.reviewedPlanArtifact, undefined);
+  assert.equal(row2.reviewAttempts, 0);
+  assert.equal(row2.reviewRetries, 0);
+  assert.equal(row2.review?.verdict, "approved");
 });

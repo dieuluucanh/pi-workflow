@@ -40,6 +40,7 @@ import {
   type CreateReviewSessionOptions,
   type CreateReviewSessionResult,
   type ReviewChildSession,
+  type ReviewFailure,
   type ReviewFallbackModel,
   type ReviewModeConfig,
   type ReviewPassResult,
@@ -55,7 +56,10 @@ import {
   ReviewTranscript as Transcript,
 } from "./review.ts";
 import { appendProviderAuthHint } from "./review-providers.ts";
-import { isRecoverableProviderFailure } from "./review-recovery.ts";
+import {
+  classifyReviewFailureKind,
+  isRecoverableProviderFailure,
+} from "./review-recovery.ts";
 import { createReviewTools } from "./review-tools.ts";
 import type { WorktreePrepared } from "./worktree-session.ts";
 import {
@@ -108,6 +112,8 @@ export interface ReviewRuntimeDeps {
   reviewerModel: () =>
     | { provider: string; id: string; thinking: string }
     | undefined;
+  /** Which layer resolved the reviewer (`profile:<name>`, `role:reviewer`, ...). */
+  reviewerModelSource?: () => string | undefined;
   /** Automatic fallback models for provider recovery (parent, base reviewer, base planner). */
   fallbackReviewerModels?: () => readonly ReviewFallbackModel[];
   /** Resolve a model from the parent's registry. */
@@ -741,6 +747,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * `review_pass_done` or the end of its run arrives — see `runPass()`.
    */
   let settleCount = 0;
+  /** Last child event, for the per-pass idle watchdog. */
+  let lastChildEventAt = 0;
+  let lastChildEventType = "";
   /**
    * Incremented for every pass. A deferred `agent_end` fallback scheduled in an
    * older pass must not settle a newer one (the previous pass's zero-delay
@@ -849,7 +858,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   }
 
   /** Why a pass stopped waiting. */
-  type PassStop = "passDone" | "settled" | "timeout" | "aborted" | "error";
+  type PassStop = "passDone" | "settled" | "timeout" | "stalled" | "aborted" | "error";
 
   interface PassOutcome {
     submitted: ReviewSubmitPayloadLike | undefined;
@@ -882,7 +891,6 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   ): Promise<PassOutcome> {
     const baseline = settleCount;
     settlePassGeneration += 1;
-    const generation = settlePassGeneration;
     // undefined ⇒ no cap (default): the pass ends on passDone/settle/abort/error.
     const remaining = (): number | undefined =>
       deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
@@ -891,6 +899,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     // settles. Otherwise their timers (up to `timeoutMs`, 5 minutes by
     // default) stay referenced and keep the process alive after the round.
     const waitAbort = new AbortController();
+    let idleTimer: ReturnType<typeof setInterval> | undefined;
 
     const stop = await new Promise<PassStop>((resolve) => {
       let done = false;
@@ -900,6 +909,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         if (done) return;
         done = true;
         if (timer !== undefined) clearTimeout(timer);
+        if (idleTimer !== undefined) clearInterval(idleTimer);
         rc.signal.removeEventListener("abort", onAbort);
         waitAbort.abort();
         resolve(s);
@@ -910,6 +920,15 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       }
       const cap = remaining();
       if (cap !== undefined) timer = setTimeout(() => finish("timeout"), cap);
+      const idleMs = config().idleTimeoutMs;
+      if (idleMs > 0) {
+        lastChildEventAt = Date.now();
+        const checkMs = Math.max(50, Math.min(1_000, Math.floor(idleMs / 4)));
+        idleTimer = setInterval(() => {
+          if (Date.now() - lastChildEventAt >= idleMs) finish("stalled");
+        }, checkMs);
+        idleTimer.unref?.();
+      }
       rc.signal.addEventListener("abort", onAbort, { once: true });
       void gate.waitForPassDone(remaining(), waitAbort.signal).then((result) => {
         if (result) finish("passDone");
@@ -931,6 +950,16 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         `pass ${pass} hit its ${Math.round(
           capMs / 1000,
         )}s limit — continuing with ${
+          submitted ? "the submitted plan" : "the author's plan"
+        }.`,
+        "warning",
+      );
+    }
+    if (stop === "stalled") {
+      deps.log(
+        `pass ${pass} produced no event for ${Math.round(
+          config().idleTimeoutMs / 1000,
+        )}s — continuing with ${
           submitted ? "the submitted plan" : "the author's plan"
         }.`,
         "warning",
@@ -1112,6 +1141,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
               });
               if (!written.ok) return { ok: false, error: written.error };
               if (state) {
+                if (state.modelSource === undefined) {
+                  state.modelSource = deps.reviewerModelSource?.();
+                }
                 state.rewrittenPlan = payload.planText;
                 state.findings = payload.findings;
                 state.verdict = payload.verdict;
@@ -1381,12 +1413,31 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         Math.round((Date.now() - started) / 1000),
       );
       const detail = `${reason} (after ${elapsedSeconds}s)`;
+      const now = Date.now();
       if (state) {
+        if (state.modelSource === undefined) {
+          state.modelSource = deps.reviewerModelSource?.();
+        }
         state.phase = "failed";
         state.error = detail;
-        state.finishedAt = Date.now();
+        state.finishedAt = now;
         state.recoveryAttempts = [...recoveryAttempts];
         if (lastProviderError) state.providerError = lastProviderError.message;
+        const failure: ReviewFailure = {
+          kind: classifyReviewFailureKind(
+            reason,
+            lastProviderError !== undefined,
+          ),
+          reason: truncateErrorText(reason),
+          at: now,
+          elapsedMs: Math.max(0, now - started),
+          ...(lastProviderError === undefined
+            ? {}
+            : {
+                providerError: truncateErrorText(lastProviderError.message),
+              }),
+        };
+        state.failure = failure;
       }
       try {
         deps.onState?.(state);
@@ -1711,6 +1762,16 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           Date.now() >= recoveryDeadline;
         const canFallback =
           nextExists && !rc.signal.aborted && !budgetExpired;
+        if (p1.stop === "stalled") {
+          lastFailure = `the reviewer produced no event for ${Math.round(
+            (cfg.idleTimeoutMs ?? 0) / 1000,
+          )}s on ${attemptLabel(attempt)} (last event: ${
+            lastChildEventType || "none"
+          })`;
+          if (budgetExpired) lastFailure += " — provider recovery budget expired";
+          if (canFallback) continue;
+          return fail(lastFailure, originalPlan);
+        }
         if (p1.stop === "timeout") {
           lastFailure = `the reviewer did not finish within ${Math.round(
             (limitMs ?? 0) / 1000,
@@ -1744,11 +1805,13 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         if (canFallback) continue;
         return fail(lastFailure, originalPlan);
       }
-      if (p1.stop === "timeout") {
+      if (p1.stop === "timeout" || p1.stop === "stalled") {
         // The protocol completed, the run did not: stop paying for it, but keep
         // the submission — never discard real work over a slow model.
         deps.log(
-          "pass 1 exceeded its time limit after submitting — using the submitted plan.",
+          p1.stop === "stalled"
+            ? "pass 1 stalled after submitting — using the submitted plan."
+            : "pass 1 exceeded its time limit after submitting — using the submitted plan.",
           "warning",
         );
         await abortChild();

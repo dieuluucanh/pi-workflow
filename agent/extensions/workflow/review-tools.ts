@@ -134,7 +134,7 @@ function guardReviewShellResult(
         ...result,
         content: [
             ...(result.content ?? []),
-            { type: "text", text: shellFailureGuidance(kind, decision) },
+            { type: "text", text: shellFailureGuidance(kind) },
         ],
         isError: true,
     };
@@ -274,7 +274,7 @@ export function createReviewBashTool(
                     content: [
                         {
                             type: "text",
-                            text: "review_bash: shell is quarantined for this execution. Do not spawn another shell; continue with read-only inspection or end the review with the evidence you have.",
+                            text: "review_bash: the request shell timeout budget is exhausted. Do not spawn another shell; continue with read-only inspection or end the review with the evidence you have.",
                         },
                     ],
                     isError: true,
@@ -300,7 +300,7 @@ export function createReviewBashTool(
                                 type: "text",
                                 text:
                                     emptyProbeReason(probe) +
-                                    shellFailureGuidance("empty-probe", decision),
+                                    shellFailureGuidance("empty-probe"),
                             },
                         ],
                         isError: true,
@@ -325,7 +325,7 @@ export function createReviewBashTool(
                                 type: "text",
                                 text:
                                     normalized.error +
-                                    shellFailureGuidance("invalid-timeout", decision),
+                                    shellFailureGuidance("invalid-timeout"),
                             },
                         ],
                         isError: true,

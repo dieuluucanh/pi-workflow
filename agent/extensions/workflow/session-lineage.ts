@@ -240,6 +240,8 @@ export interface WorkflowChildContext {
   mayReview: boolean;
   /** Planner-only: the review on/off entitlement resolved at the root. */
   reviewRequired?: boolean;
+  /** Workflow profile the parent selected; seeded when the child has no choice. */
+  profile?: string;
   /** Only an orchestrator may bind and advance a run. */
   mayOrchestrate: boolean;
   /** Roles this session may spawn (empty at depth 2). */

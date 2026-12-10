@@ -106,6 +106,8 @@ export interface PlannerDispatchInput
   workspace?: { id: string; root: string; primary: boolean };
   hardConstraints?: readonly string[];
   reviewRequired: boolean;
+  /** Parent workflow profile to seed the child when it has no explicit choice. */
+  profile?: string;
   planPathHint?: string;
   questionsAsked: number;
   maxQuestions: number;
@@ -126,6 +128,7 @@ export function plannerLineageFor(
     mode: caps.mode,
     mayReview: caps.mayReview,
     reviewRequired: input.reviewRequired,
+    ...(input.profile === undefined ? {} : { profile: input.profile }),
     mayOrchestrate: caps.mayOrchestrate,
     maySpawn: caps.maySpawn,
     rootSessionId: input.rootSessionId,
@@ -242,6 +245,8 @@ export interface OrchestratorDispatchInput
   milestoneText: string;
   planPath: string;
   planHash: string;
+  /** Parent workflow profile to seed the child when it has no explicit choice. */
+  profile?: string;
   orchestratorAttempts: number;
   maxOrchestratorAttempts: number;
   create?: (input: CreateWorkflowChildInput) => Promise<CreateOrchestratorChildResult>;
@@ -269,6 +274,7 @@ export function orchestratorLineageFor(
     milestoneRef: input.milestoneRef,
     planPath: input.planPath,
     planHash: input.planHash,
+    ...(input.profile === undefined ? {} : { profile: input.profile }),
     createdAt: Date.now(),
   };
 }

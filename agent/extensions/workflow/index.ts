@@ -462,6 +462,7 @@ import {
   recordAttemptOutcome,
   releaseProvisionalAttempt,
   restoreDirectorRunOutcome,
+  retryDirectorPreflight,
   retryDirectorRow,
   runEnded,
   type DirectorCommandVerb,
@@ -469,6 +470,15 @@ import {
   type DirectorRun,
 } from "./director-run.ts";
 import { readDirectorConfig } from "./director-config.ts";
+import {
+  boundDirectorReviewFindings,
+  directorPlanReadyWake,
+  directorReviewAdmission,
+  directorReviewNextAction,
+  directorReviewStatusLine,
+  recordDirectorReview,
+  type DirectorReviewRecord,
+} from "./director-review.ts";
 import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
 import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
 import {
@@ -852,7 +862,6 @@ import {
   effectiveShellLimits,
   encodeShellLimitsEnv,
   parseShellGuardArgs,
-  SHELL_GUARD_QUARANTINE_ENV,
   shellGuardArgumentCompletions,
   writeShellGuardConfig,
   SHELL_GUARD_LIMITS_ENV,
@@ -1069,7 +1078,6 @@ async function runSingleAgent(
   } catch (_e) {
     void _e;
   }
-  if (shellQuarantined) shellEnv[SHELL_GUARD_QUARANTINE_ENV] = "1";
 
   const childEnv = composeSubagentEnv({
     baseEnv: process.env,
@@ -1264,12 +1272,6 @@ export default function workflowExtension(
     | { reason: string; version?: number }
     | undefined;
   /** Durable control metadata for the current direct-Build execution. */
-  /** Shell quarantine restored from the workflow entry; re-adopted on reload. */
-  let restoredShellQuarantine:
-    | { reason: string; commandHash?: string; at: number }
-    | undefined;
-  /** Last quarantine reason persisted, to avoid one entry per tool result. */
-  let lastPersistedQuarantine: string | undefined;
   // overlay guard: depth of the ctx.ui.custom overlay stack (questionnaire/role
   // pickers/rewind/decision gate/refine editor). A counter — not a boolean —
   // so nested modals cannot clobber each other: each opener pushes, each
@@ -2107,11 +2109,6 @@ export default function workflowExtension(
           }
         },
       });
-      if (process.env[SHELL_GUARD_QUARANTINE_ENV] === "1") {
-        shellGuardRuntime.adoptQuarantine({
-          reason: "inherited from the parent execution's shell quarantine",
-        });
-      }
     }
     return shellGuardRuntime;
   }
@@ -4134,6 +4131,16 @@ export default function workflowExtension(
    */
   let reviewModelSnapshot: RoleModel | undefined;
 
+  /** Exact-artifact scope for a root-owned Director re-review. */
+  let directorReviewScope:
+    | {
+        planPath: string;
+        planText: string;
+        bodySha256: string;
+        artifactSha256: string;
+      }
+    | undefined;
+
   /**
    * Resolve the reviewer role's model (planner fallback when unset).
    * Pure read of the effective roles — follows a `/role` or `/profile`
@@ -4151,6 +4158,50 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
       return undefined;
+    }
+  }
+
+  let reviewerShadowNotified = false;
+
+  /** Which layer supplies the reviewer model (profile / role / fallback). */
+  function resolveReviewerModelSource(): string | undefined {
+    try {
+      ensureRoleConfig(reviewCwd());
+      ensureProfilesConfig(reviewCwd());
+      const profile = resolveActiveProfile();
+      if (profile?.roles?.[REVIEW_ROLE_NAME]) {
+        return `profile:${profile.name}`;
+      }
+      if (getRole(roleConfig, REVIEW_ROLE_NAME)?.model) return "role:reviewer";
+      if (getRole(roleConfig, "planner")?.model) return "fallback:planner";
+    } catch (_e) {
+      void _e;
+    }
+    return undefined;
+  }
+
+  /** One bounded notice when the active profile shadows the role reviewer. */
+  function notifyReviewerProfileShadow(): void {
+    if (reviewerShadowNotified) return;
+    try {
+      ensureRoleConfig(reviewCwd());
+      ensureProfilesConfig(reviewCwd());
+      const profile = resolveActiveProfile();
+      const override = profile?.roles?.[REVIEW_ROLE_NAME];
+      const base = getRole(roleConfig, REVIEW_ROLE_NAME)?.model;
+      if (!override || !base) return;
+      if (override.provider === base.provider && override.id === base.id) {
+        return;
+      }
+      reviewerShadowNotified = true;
+      notifyWorkflow(
+        `Reviewer: profile ⚡ ${profile?.name} overrides role reviewer ${formatModelRef(
+          base,
+        )} → ${formatModelRef(override)}. Change the profile to move the live reviewer.`,
+        "info",
+      );
+    } catch (_e) {
+      void _e;
     }
   }
 
@@ -4201,11 +4252,17 @@ export default function workflowExtension(
     // While a round runs, the band names the snapshotted model — the one
     // actually auditing. A live switch updates that snapshot to the applied
     // model; the in-flight request still finishes on the old one.
-    if (reviewModelSnapshot) return formatModelRef(reviewModelSnapshot);
-    ensureRoleConfig(reviewCwd());
-    ensureProfilesConfig(reviewCwd());
-    const r = getEffectiveRole(REVIEW_ROLE_NAME);
-    return r?.model ? formatModelRef(r.model) : "unconfigured";
+    const source = resolveReviewerModelSource();
+    let label = "unconfigured";
+    if (reviewModelSnapshot) {
+      label = formatModelRef(reviewModelSnapshot);
+    } else {
+      ensureRoleConfig(reviewCwd());
+      ensureProfilesConfig(reviewCwd());
+      const r = getEffectiveRole(REVIEW_ROLE_NAME);
+      label = r?.model ? formatModelRef(r.model) : "unconfigured";
+    }
+    return source ? `${label} · ${source}` : label;
   }
 
   /** Append a colored Plan/Review/Review-done band to the main transcript. */
@@ -4904,6 +4961,7 @@ export default function workflowExtension(
       ...(input.staleOwner === undefined
         ? {}
         : { staleOwner: input.staleOwner }),
+      ...(input.trigger === "director" ? { directorReview: true } : {}),
       ...reviewOwnershipFacts(),
     });
   }
@@ -5190,9 +5248,11 @@ export default function workflowExtension(
         // the applied model after a live switch, so the in-flight request keeps
         // its old model while the next provider request uses the new one.
         // Outside a round (e.g. prefetch) resolve live.
+        notifyReviewerProfileShadow();
         if (reviewModelSnapshot) return reviewModelSnapshot;
         return resolveReviewerModel();
       },
+      reviewerModelSource: () => resolveReviewerModelSource(),
       fallbackReviewerModels: () => reviewFallbackModels(),
       findModel: (provider: string, id: string) =>
         (currentSessionCtx as any)?.modelRegistry?.find?.(provider, id),
@@ -5203,8 +5263,9 @@ export default function workflowExtension(
       // no surface, nothing is seeded and the preflight reports the escape
       // hatch. No-op for providers every runtime composes by construction.
       parentProviders: () => findParentProviderSurface(currentSessionCtx),
-      planPath: () => currentPlanFile,
+      planPath: () => directorReviewScope?.planPath ?? currentPlanFile,
       readPlan: () => {
+        if (directorReviewScope) return directorReviewScope.planText;
         const p = currentPlanFile;
         if (!p) return undefined;
         try {
@@ -5251,14 +5312,28 @@ export default function workflowExtension(
       },
       runExplore: (task: string, signal?: AbortSignal) =>
         runReviewExplore(task, signal),
-      writePlan: (input: any) =>
-        applySubmittedPlan({
+      writePlan: (input: any) => {
+        if (directorReviewScope) {
+          if (
+            exactArtifactHash(input.planBody) !==
+            directorReviewScope.bodySha256
+          ) {
+            return {
+              ok: false,
+              error:
+                "the Director re-review may not rewrite the plan body; submit findings only",
+            };
+          }
+          return { ok: true, path: directorReviewScope.planPath };
+        }
+        return applySubmittedPlan({
           ...input,
           cwd,
           pi: pi as any,
           notify: (m: string, l?: "info" | "warning" | "error") =>
             notifyReview(m, l ?? "info"),
-        }),
+        });
+      },
       log: (m: string, l?: "info" | "warning" | "error") =>
         notifyReview(m, l ?? "info"),
       notify: (m: string, l?: "info" | "warning" | "error") =>
@@ -5583,6 +5658,8 @@ export default function workflowExtension(
     resumed?: boolean;
     /** Which gate admitted this round; defaults to an explicit manual start. */
     trigger?: ReviewTrigger;
+    /** Exact bound artifact for a root-owned Director re-review. */
+    planPathOverride?: string;
   }): Promise<ReviewExecutionResult> {
     const { planText, round, previousFindings, ctx, signal, resumed } = opts;
     const trigger: ReviewTrigger = opts.trigger ?? "manual";
@@ -5677,7 +5754,7 @@ export default function workflowExtension(
           : undefined;
       const res = await rt.runRound({
         planText,
-        planPath: currentPlanFile ?? "",
+        planPath: opts.planPathOverride ?? currentPlanFile ?? "",
         round,
         previousFindings,
         ...(priorRound === undefined ? {} : { priorRound }),
@@ -5946,6 +6023,7 @@ export default function workflowExtension(
       };
     }
 
+    const roundBeforeBudget = reviewRound;
     const budget = nextReviewRound({
       round: reviewRound,
       maxRounds: cfg.rounds,
@@ -5998,7 +6076,7 @@ export default function workflowExtension(
     }
 
     try {
-      return await executeReviewRound({
+      const result = await executeReviewRound({
         planText,
         round: reviewRound,
         previousFindings: reviewPreviousFindings,
@@ -6006,7 +6084,15 @@ export default function workflowExtension(
         signal,
         trigger,
       });
+      // An infrastructure failure (provider/timeout/stall/bootstrap/abort) does
+      // not consume the content-revision budget; a content review (revise/
+      // block/approve) does. Paused/skipped outcomes keep their own semantics.
+      if (result.outcome === "fallback" || result.outcome === "aborted") {
+        reviewRound = roundBeforeBudget;
+      }
+      return result;
     } catch (e: any) {
+      reviewRound = roundBeforeBudget;
       // executeReviewRound never throws; belt-and-braces so the handoff
       // cannot break.
       const reason = `failed: ${String(e?.message ?? e)}`;
@@ -9883,31 +9969,6 @@ export default function workflowExtension(
     }
   }
 
-  function reapplyInheritedShellQuarantine(ctx: ExtensionContext): void {
-    if (process.env[SHELL_GUARD_QUARANTINE_ENV] !== "1") return;
-    try {
-      ensureShellGuard(ctx).adoptQuarantine({
-        reason: "inherited from the parent execution's shell quarantine",
-      });
-    } catch (_e) {
-      void _e;
-    }
-  }
-
-  function reapplyPersistedShellQuarantine(ctx: ExtensionContext): void {
-    const quarantine = restoredShellQuarantine;
-    if (!quarantine) return;
-    try {
-      ensureShellGuard(ctx).adoptQuarantine({
-        reason: quarantine.reason,
-        ...(quarantine.commandHash ? { commandHash: quarantine.commandHash } : {}),
-        at: quarantine.at,
-      });
-    } catch (_e) {
-      void _e;
-    }
-  }
-
   /**
    * Restore the parent and delegated lists from one session entry.
    *
@@ -10043,9 +10104,6 @@ export default function workflowExtension(
       orchestratorRun: orchestratorRun ?? null,
       directorIntent,
       directorRun: directorRun ?? null,
-      // The shell quarantine survives a reload through this entry, not through
-      // the removed execution state.
-      shellQuarantine: shellGuardRuntime?.quarantineInfo() ?? null,
       // Planner↔Reviewer negotiation: round counter, pending/settled flags and
       // the response set. A pending turn cannot survive a reload (its follow-up
       // and appendix snapshot are gone), so restore clears it and says so.
@@ -11452,13 +11510,16 @@ export default function workflowExtension(
       const planPath = input.planPath || currentPlanFile || "";
       const wholeHash = planHash(input.planText);
       const bodyHash = planHash(splitReviewerAppendix(input.planText).body);
-      const verdict: "approved" | "rejected" | "off" | "failed" = !reviewEnabled()
-        ? "off"
-        : input.verdict?.startsWith("approve")
-          ? "approved"
-          : input.verdict?.startsWith("fail")
+      const reviewRequired =
+        sessionLineage?.reviewRequired ?? reviewEnabled();
+      const verdict: "approved" | "rejected" | "off" | "failed" =
+        !reviewRequired
+          ? "off"
+          : reviewState?.failure
             ? "failed"
-            : "rejected";
+            : input.verdict?.startsWith("approve")
+              ? "approved"
+              : "rejected";
       const childKey =
         sessionLineage.nodeId ??
         String((ctx.sessionManager as any)?.getSessionId?.() ?? "planner-child");
@@ -11476,6 +11537,19 @@ export default function workflowExtension(
         planHash: wholeHash,
         planHashBody: bodyHash,
         reviewVerdict: verdict,
+        ...(reviewState?.failure === undefined
+          ? {}
+          : { reviewFailure: reviewState.failure }),
+        ...(reviewState?.modelLabel
+          ? {
+              reviewModel: {
+                label: reviewState.modelLabel,
+                ...(reviewState.modelSource === undefined
+                  ? {}
+                  : { source: reviewState.modelSource }),
+              },
+            }
+          : {}),
         summary: `Plan ready (${verdict}).`,
         createdAt: Date.now(),
         ...(turnBinding.attemptId === undefined
@@ -12852,6 +12926,11 @@ export default function workflowExtension(
           ctx.ui.notify(paused.text, paused.ok ? "info" : "warning");
           return;
         }
+        if (verb === "review") {
+          const reviewed = await runDirectorReview();
+          ctx.ui.notify(reviewed.text, reviewed.ok ? "info" : "warning");
+          return;
+        }
         if (verb === "steer") {
           const text = String(args ?? "")
             .trim()
@@ -12872,6 +12951,13 @@ export default function workflowExtension(
           if (verb === "resume" && directorChild !== undefined) {
             ctx.ui.notify(
               `/director resume refused: the child is ${directorChild?.state().phase}; only a paused child can resume.`,
+              "warning",
+            );
+            return;
+          }
+          if (verb === "resume" && directorChild === undefined) {
+            ctx.ui.notify(
+              "/director resume refused: no paused child. Use /director retry, /director review or start a new run.",
               "warning",
             );
             return;
@@ -20379,7 +20465,10 @@ export default function workflowExtension(
           ? {}
           : { planHashBody: record.report.planHashBody }),
         reviewVerdict:
-          record.report.reviewVerdict ?? (reviewEnabled() ? "rejected" : "off"),
+          record.report.reviewVerdict ??
+          ((directorRun?.reviewRequired ?? reviewEnabled())
+            ? "rejected"
+            : "off"),
         report: record.report,
       });
       if (!delivered.ok) {
@@ -20413,7 +20502,13 @@ export default function workflowExtension(
       updateStatusIfBound();
       return {
         ok: true,
-        text: `Plan ready for milestone ${ref}. Call director_approve.`,
+        text: `Plan ready for milestone ${ref}. ${directorPlanReadyWake(
+          record.report.reviewVerdict ??
+            ((directorRun?.reviewRequired ?? reviewEnabled())
+              ? "rejected"
+              : "off"),
+          record.report.reviewFailure,
+        )}`,
       };
     }
 
@@ -20564,6 +20659,285 @@ export default function workflowExtension(
     return settleDirectorChildRecord(ref);
   }
 
+  /**
+   * Root-owned exact-artifact re-review. Reads the bound `.pi/plans/` file,
+   * adopts its exact identity, runs the isolated reviewer in a no-write scope,
+   * and records exactly one counter (content audit vs infrastructure retry).
+   */
+  async function runDirectorReview(refArg?: string): Promise<{
+    ok: boolean;
+    code?: string;
+    text: string;
+    details?: Record<string, unknown>;
+  }> {
+    const run = directorRun;
+    if (!run) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const row = refArg
+      ? run.rows.find((candidate) => candidate.ref === refArg)
+      : firstUnresolvedRow(run);
+    if (!row) {
+      return {
+        ok: false,
+        code: "not_plan_ready",
+        text: "No open milestone can be re-reviewed.",
+      };
+    }
+    const cfg = readDirectorConfig(
+      lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
+      getAgentDir(),
+    ).config;
+    const liveChild =
+      directorChild !== undefined &&
+      !["idle", "disposed", "failed", "timeout"].includes(
+        directorChild.state().phase,
+      );
+    const admission = directorReviewAdmission(run, row.ref, {
+      liveChild,
+      activeReview: reviewRoundInFlight(),
+      custodyBlocker: directorCustodyBlockerFor(row.ref) !== undefined,
+      config: cfg,
+    });
+    if (!admission.ok) {
+      return { ok: false, code: admission.code, text: admission.reason };
+    }
+    if (!row.planPath || !row.planHash) {
+      return {
+        ok: false,
+        code: "artifact_missing",
+        text: `Milestone ${row.ref} has no bound plan artifact.`,
+      };
+    }
+    const owner = (lastDirectorToolCtx ?? currentSessionCtx) as
+      | ExtensionContext
+      | undefined;
+    if (!owner) {
+      return { ok: false, code: "unavailable", text: "No live session context." };
+    }
+    const ownerCwd = (owner as any).cwd ?? process.cwd();
+    const plansRoot = path.resolve(ownerCwd, ".pi", "plans");
+    const canonical = canonicalArtifactWithin(plansRoot, row.planPath, ownerCwd);
+    if (!canonical.ok) {
+      return {
+        ok: false,
+        code: "artifact_missing",
+        text: `The plan at ${row.planPath} is not a readable artifact inside .pi/plans (${canonical.reason}); nothing was reviewed.`,
+      };
+    }
+    let planText = "";
+    try {
+      planText = fs.readFileSync(canonical.path, "utf8");
+    } catch (_e) {
+      void _e;
+    }
+    if (!planText) {
+      return {
+        ok: false,
+        code: "artifact_unreadable",
+        text: `The plan at ${canonical.path} is unreadable; nothing was reviewed.`,
+      };
+    }
+    if (planHash(planText) !== row.planHash) {
+      return {
+        ok: false,
+        code: "artifact_changed",
+        text: `The plan at ${canonical.path} changed after the Planner reported it; nothing was reviewed.`,
+      };
+    }
+    const bodyText = splitReviewerAppendix(planText).body;
+    if (
+      row.planHashBody !== undefined &&
+      planHash(bodyText) !== row.planHashBody
+    ) {
+      return {
+        ok: false,
+        code: "artifact_changed",
+        text: `The reviewed body of ${canonical.path} changed after the Planner reported it; nothing was reviewed.`,
+      };
+    }
+    const artifactSha256 = exactArtifactHash(planText);
+    const bodySha256 = exactArtifactHash(bodyText);
+    if (
+      row.reviewedPlanArtifact !== undefined &&
+      row.reviewedPlanArtifact.sha256 !== artifactSha256
+    ) {
+      return {
+        ok: false,
+        code: "artifact_changed",
+        text: `The exact bytes of ${canonical.path} changed after the bound handoff; nothing was reviewed.`,
+      };
+    }
+
+    // One-time adoption (before the round), no counters yet.
+    if (row.reviewedPlanArtifact === undefined) {
+      directorRun = {
+        ...run,
+        rows: run.rows.map((candidate) =>
+          candidate.ref === row.ref
+            ? {
+                ...candidate,
+                reviewedPlanArtifact: {
+                  path: canonical.path,
+                  sha256: artifactSha256,
+                  bodySha256,
+                },
+              }
+            : candidate,
+        ),
+        updatedAt: Date.now(),
+      };
+      persistState();
+    }
+
+    directorReviewScope = {
+      planPath: canonical.path,
+      planText,
+      bodySha256,
+      artifactSha256,
+    };
+    const saved = {
+      reviewState,
+      lastReviewedPlanHash,
+      pausedReview,
+      reviewGatePhase,
+      reviewTurn,
+      reviewOwnerSession,
+    };
+    try {
+      const result = await executeReviewRound({
+        planText,
+        round: 1,
+        previousFindings: undefined,
+        ctx: owner,
+        trigger: "director",
+        planPathOverride: canonical.path,
+      });
+      if (
+        result.outcome === "skipped" ||
+        result.outcome === "aborted" ||
+        result.outcome === "paused"
+      ) {
+        return {
+          ok: false,
+          code: result.outcome === "paused" ? "review_active" : result.outcome,
+          text: result.reason ?? `The Director review ${result.outcome}.`,
+        };
+      }
+
+      const latest = directorRun;
+      const latestRow = latest?.rows.find((candidate) => candidate.ref === row.ref);
+      if (
+        !latest ||
+        latest.runId !== run.runId ||
+        !latestRow ||
+        latestRow.status !== "plan_ready" ||
+        latestRow.planHash !== row.planHash
+      ) {
+        return {
+          ok: false,
+          code: "stale_director_review",
+          text: "The Director row changed during the review; nothing was recorded.",
+        };
+      }
+      let after = "";
+      try {
+        after = fs.readFileSync(canonical.path, "utf8");
+      } catch (_e) {
+        void _e;
+      }
+      if (!after || exactArtifactHash(after) !== artifactSha256) {
+        return {
+          ok: false,
+          code: "artifact_changed",
+          text: "The plan bytes changed during the review; nothing was recorded.",
+        };
+      }
+
+      const state = result.state ?? reviewState;
+      const failure =
+        state?.failure ??
+        (result.outcome === "fallback"
+          ? {
+              kind: "unknown" as const,
+              reason: result.reason ?? "the review failed without a verdict",
+              at: Date.now(),
+            }
+          : undefined);
+      const verdict: "approved" | "rejected" | "failed" =
+        failure !== undefined
+          ? "failed"
+          : state?.verdict === "approve"
+            ? "approved"
+            : state?.verdict
+              ? "rejected"
+              : "failed";
+      const record: DirectorReviewRecord = {
+        verdict,
+        source: "director",
+        at: Date.now(),
+        modelLabel: state?.modelLabel ?? "reviewer",
+        ...(state?.modelSource === undefined
+          ? {}
+          : { modelSource: state.modelSource }),
+        artifactSha256,
+        bodySha256,
+        ...(failure === undefined ? {} : { failure }),
+        findings: boundDirectorReviewFindings(
+          (state?.findings ?? []).map((finding) => ({
+            id: finding.id,
+            severity: String(finding.severity),
+            summary: finding.summary,
+          })),
+        ),
+        findingCount: state?.findings.length ?? 0,
+      };
+      const recorded = recordDirectorReview(latest, row.ref, {
+        record,
+        increment: verdict === "failed" ? "retries" : "attempts",
+      });
+      if (!recorded.ok) {
+        return { ok: false, code: "state", text: recorded.reason };
+      }
+      directorRun = recorded.value;
+      persistState();
+      updateStatusIfBound();
+      const updated = recorded.value.rows.find(
+        (candidate) => candidate.ref === row.ref,
+      );
+      const next = directorReviewNextAction(updated, cfg);
+      const preview =
+        record.findings
+          ?.slice(0, 3)
+          .map((finding) => `${finding.id} ${finding.severity}: ${finding.summary}`)
+          .join("; ") ?? "";
+      return {
+        ok: true,
+        text: `Milestone ${row.ref} review: ${verdict}${
+          failure ? ` (${failure.kind}: ${failure.reason})` : ""
+        }. Next: ${next}${preview ? `\nFindings: ${preview}` : ""}`,
+        details: {
+          review: record,
+          findings: record.findings ?? [],
+          next,
+        },
+      };
+    } finally {
+      directorReviewScope = undefined;
+      reviewState = saved.reviewState;
+      lastReviewedPlanHash = saved.lastReviewedPlanHash;
+      pausedReview = saved.pausedReview;
+      reviewGatePhase = saved.reviewGatePhase;
+      reviewTurn = saved.reviewTurn;
+      reviewOwnerSession = saved.reviewOwnerSession;
+      try {
+        updateStatusIfBound();
+      } catch (_e) {
+        void _e;
+      }
+    }
+  }
+
   const directorToolRuntime = createDirectorToolRuntime({
     eligibility: (name) => {
       if (workflowMode !== "director") {
@@ -20615,6 +20989,7 @@ export default function workflowExtension(
         roadmapText,
         milestones,
         caps: { maxMilestones: cfg.maxMilestones },
+        reviewRequired: reviewEnabled(),
       });
       if (!started.ok) {
         return { ok: false, code: "start_refused", text: started.reason };
@@ -20711,7 +21086,18 @@ export default function workflowExtension(
           directorChildNodeId === undefined
             ? ""
             : ` · node ${directorChildNodeId}`
-        }${custodyLine}${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}${nextLine}`,
+        }${custodyLine}${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}${nextLine}${
+          next
+            ? `\n${directorReviewStatusLine(
+                next,
+                readDirectorConfig(
+                  (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ??
+                    process.cwd(),
+                  getAgentDir(),
+                ).config,
+              )}`
+            : ""
+        }`,
       };
     },
     dispatch: async () => {
@@ -20906,7 +21292,8 @@ export default function workflowExtension(
         milestoneRef: row.ref,
         milestoneText: row.text,
         roadmapPath: run.roadmapPath,
-        reviewRequired: reviewEnabled(),
+        reviewRequired: run.reviewRequired ?? reviewEnabled(),
+        profile: activeProfileName ?? undefined,
         questionsAsked: row.questions,
         maxQuestions: cfg.maxQuestionsPerMilestone,
         plannerAttempts: preAttempts,
@@ -21119,6 +21506,8 @@ export default function workflowExtension(
                 planHash: undefined,
                 planHashBody: undefined,
                 reviewVerdict: undefined,
+                reviewedPlanArtifact: undefined,
+                review: undefined,
                 lastReport: undefined,
                 waitingFor: undefined,
                 ...(consumedToken === undefined
@@ -21177,26 +21566,48 @@ export default function workflowExtension(
       }
       // Execution authority is the Reviewer's decision for THIS plan. A
       // missing/rejected/failed verdict is never executable, even in
-      // roadmap-gate mode.
+      // roadmap-gate mode. The next action is verdict-shaped; a review proof is
+      // never charged to the Orchestrator attempt budget.
       if (row.reviewVerdict !== "approved" && row.reviewVerdict !== "off") {
         const proofCfg = readDirectorConfig(
           (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ?? process.cwd(),
           getAgentDir(),
         ).config;
-        if (row.orchestratorAttempts >= proofCfg.maxOrchestratorAttempts) {
+        const failure = row.review?.failure;
+        if (row.reviewVerdict === "failed") {
+          const retriesLeft =
+            (row.reviewRetries ?? 0) < proofCfg.maxReviewRetries;
           return {
             ok: false,
-            code: "proof_required_attempt_cap",
-            text: `Milestone ${row.ref} needs a fresh reviewed handoff for THIS plan (role orchestrator, used ${row.orchestratorAttempts}/${proofCfg.maxOrchestratorAttempts}); no attempt remains. Close it UNDONE with /director skip, or start a separately authorized new Director run with normal reviewed admission.`,
+            code: retriesLeft ? "review_failed" : "review_retry_cap",
+            text: retriesLeft
+              ? `Milestone ${row.ref} review failed${
+                  failure ? ` (${failure.kind}: ${failure.reason})` : ""
+                }; nothing was dispatched. Call director_review to re-audit the exact plan.`
+              : `Milestone ${row.ref} used its review retries (${row.reviewRetries ?? 0}/${proofCfg.maxReviewRetries}); nothing was dispatched. Close it UNDONE with /director skip or start a new Director run.`,
+          };
+        }
+        if (row.reviewVerdict === "rejected") {
+          const attemptsLeft =
+            (row.reviewAttempts ?? 0) < proofCfg.maxReviewAttempts;
+          return {
+            ok: false,
+            code: attemptsLeft ? "review_rejected" : "review_attempt_cap",
+            text: attemptsLeft
+              ? `Milestone ${row.ref} has review changes; nothing was dispatched. Call director_feedback (retained Planner) or director_retry.`
+              : `Milestone ${row.ref} used its review audits (${row.reviewAttempts ?? 0}/${proofCfg.maxReviewAttempts}); nothing was dispatched. Close it UNDONE with /director skip or start a new Director run.`,
           };
         }
         return {
           ok: false,
-          code: "review_not_approved",
-          text: `Milestone ${row.ref} has review verdict ${row.reviewVerdict ?? "missing"}; nothing was dispatched. The Reviewer must approve this exact plan (or review must be explicitly off).`,
+          code: "review_missing",
+          text: `Milestone ${row.ref} has no review verdict; nothing was dispatched. Call director_review or director_retry.`,
         };
       }
-      if (row.reviewVerdict === "off" && reviewEnabled()) {
+      if (
+        row.reviewVerdict === "off" &&
+        (directorRun?.reviewRequired ?? reviewEnabled())
+      ) {
         return {
           ok: false,
           code: "review_mismatch",
@@ -21485,6 +21896,7 @@ export default function workflowExtension(
         milestoneText: row.text,
         planPath,
         planHash: expectedHash,
+        profile: activeProfileName ?? undefined,
         orchestratorAttempts: preAttempts,
         maxOrchestratorAttempts: cfg.maxOrchestratorAttempts,
       });
@@ -21743,18 +22155,56 @@ export default function workflowExtension(
         typeof retryTarget.planHash === "string" &&
         (retryTarget.reviewVerdict === "approved" ||
           retryTarget.reviewVerdict === "off");
+      const retryRole = keepPlan ? "orchestrator" : "planner";
+      const cfg = readDirectorConfig(
+        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
+        getAgentDir(),
+      ).config;
+      const preflight = retryDirectorPreflight(
+        run,
+        retryTarget.ref,
+        { role: retryRole, preservePlan: keepPlan },
+        {
+          maxPlannerAttempts: cfg.maxPlannerAttempts,
+          maxOrchestratorAttempts: cfg.maxOrchestratorAttempts,
+        },
+      );
+      if (!preflight.ok) {
+        const code = preflight.reason.split(":")[0] ?? "retry_refused";
+        return { ok: false, code, text: preflight.reason };
+      }
       await releaseDirectorCustody(retryTarget.ref, {
         reason: "director retry",
         outcome: "failed",
       });
       const retried = retryDirectorRow((directorRun ?? run) as DirectorRun, retryTarget.ref, {
-        role: keepPlan ? "orchestrator" : "planner",
+        role: retryRole,
         preservePlan: keepPlan,
       });
       if (!retried.ok) {
         return { ok: false, code: "state", text: retried.reason };
       }
       directorRun = retried.value;
+      if (
+        !keepPlan &&
+        typeof retryTarget.planPath === "string" &&
+        typeof retryTarget.planHash === "string"
+      ) {
+        directorRun = {
+          ...directorRun,
+          rows: directorRun.rows.map((candidate) =>
+            candidate.ref === retryTarget.ref
+              ? {
+                  ...candidate,
+                  previousPlan: {
+                    path: retryTarget.planPath as string,
+                    hash: retryTarget.planHash as string,
+                  },
+                }
+              : candidate,
+          ),
+        };
+      }
       syncDirectorTodos();
       if (input.instructions !== undefined && directorRun.currentRef) {
         const ref = directorRun.currentRef;
@@ -21838,6 +22288,7 @@ export default function workflowExtension(
         text: `Director aborted: ${interrupted} open milestone(s) interrupted.${input.reason ? ` Reason: ${input.reason}` : ""}`,
       };
     },
+    review: async () => runDirectorReview(),
     steer: async (input) => steerDirectorChild(input.text),
   });
   for (const spec of DIRECTOR_TOOLS) {
@@ -23147,7 +23598,6 @@ export default function workflowExtension(
     // Recovery is request-scoped; a new/resumed/reloaded session starts clean.
     try {
       ensureShellGuard(ctx as ExtensionContext).reset("session-start");
-      reapplyInheritedShellQuarantine(ctx as ExtensionContext);
     } catch (_e) {
       void _e;
     }
@@ -23327,22 +23777,6 @@ export default function workflowExtension(
               (d.execution !== undefined && d.execution !== null)
             ) {
               legacyRunEntrySeen = true;
-            }
-            if (d.shellQuarantine && typeof d.shellQuarantine === "object") {
-              const q = d.shellQuarantine as {
-                reason?: unknown;
-                commandHash?: unknown;
-                at?: unknown;
-              };
-              if (typeof q.reason === "string" && q.reason) {
-                restoredShellQuarantine = {
-                  reason: q.reason,
-                  ...(typeof q.commandHash === "string"
-                    ? { commandHash: q.commandHash }
-                    : {}),
-                  at: typeof q.at === "number" ? q.at : Date.now(),
-                };
-              }
             }
             // Entries written before this feature have no `todoPanel`; they
             // must not erase a value restored from an earlier entry.
@@ -23548,9 +23982,6 @@ export default function workflowExtension(
         void _e;
       }
     }
-    // The shell guard's own session reset must not clear the persisted
-    // quarantine. Re-adopt it after the restore loop.
-    reapplyPersistedShellQuarantine(ctx as ExtensionContext);
     // A reload cannot keep an in-process child. The stored run record is the
     // only restore source; a `running` phase becomes `interrupted` so the
     // footer is honest and /orchestrator retry can dispatch a fresh child.
@@ -23618,10 +24049,12 @@ export default function workflowExtension(
     // none) never see the default.
     if (!profileExplicit) {
       try {
-        const def = readDefaultProfileSetting(
-          (ctx as any).cwd ?? process.cwd(),
-          getAgentDir(),
-        ).value;
+        const def =
+          sessionLineage?.profile ??
+          readDefaultProfileSetting(
+            (ctx as any).cwd ?? process.cwd(),
+            getAgentDir(),
+          ).value;
         if (def) {
           ensureProfilesConfig((ctx as any)?.cwd);
           const p = getProfile(profilesConfig, def);
@@ -24020,7 +24453,6 @@ export default function workflowExtension(
     // must not follow it.
     try {
       ensureShellGuard(ctx as ExtensionContext).reset("session-tree");
-      reapplyInheritedShellQuarantine(ctx as ExtensionContext);
     } catch (_e) {
       void _e;
     }
@@ -24103,22 +24535,6 @@ export default function workflowExtension(
             ) {
               legacyRunEntrySeen = true;
             }
-            if (e.data.shellQuarantine && typeof e.data.shellQuarantine === "object") {
-              const q = e.data.shellQuarantine as {
-                reason?: unknown;
-                commandHash?: unknown;
-                at?: unknown;
-              };
-              if (typeof q.reason === "string" && q.reason) {
-                restoredShellQuarantine = {
-                  reason: q.reason,
-                  ...(typeof q.commandHash === "string"
-                    ? { commandHash: q.commandHash }
-                    : {}),
-                  at: typeof q.at === "number" ? q.at : Date.now(),
-                };
-              }
-            }
             if (e.data.planFile) todos.planPath = e.data.planFile;
           }
           if (e.data?.todoPanel && typeof e.data.todoPanel === "object") {
@@ -24150,7 +24566,6 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
-    reapplyPersistedShellQuarantine(ctx as ExtensionContext);
     if (orchestratorRun?.phase === "running") {
       orchestratorRun = markRunInterrupted(orchestratorRun);
       // Same normalization as the reload path: a fully settled restored run is
@@ -26915,17 +27330,11 @@ export default function workflowExtension(
   });
 
   // Shell hang guard: a native deadline is surfaced in the result text. The
-  // guard appends guidance and trips the request after a repeat.
+  // guard appends per-call guidance; the request budget resets on a new prompt.
   pi.on("tool_result", async (event, ctx) => {
     try {
       const guard = ensureShellGuard(ctx as ExtensionContext);
-      const patch = guard.observeResult(event as any) as any;
-      const quarantine = guard.quarantineInfo?.();
-      if (quarantine && quarantine.reason !== lastPersistedQuarantine) {
-        lastPersistedQuarantine = quarantine.reason;
-        persistState();
-      }
-      return patch;
+      return guard.observeResult(event as any) as any;
     } catch (_e) {
       void _e;
       return undefined;

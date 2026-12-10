@@ -21,6 +21,7 @@ export type DirectorToolName =
   | "director_approve"
   | "director_accept"
   | "director_status"
+  | "director_review"
   | "director_retry"
   | "director_skip"
   | "director_abort"
@@ -134,6 +135,16 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
     name: "director_status",
     description:
       "Read-only Director status: phase, milestones, current child and caps. Mutates nothing.",
+    parameters: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "director_review",
+    description:
+      "Re-audit the exact bound plan with the Reviewer. Exact bytes, no Planner/Orchestrator attempt and no execution; the verdict is recorded on the row. Use after a review infrastructure failure or to verify an unchanged artifact.",
     parameters: {
       type: "object",
       properties: {},

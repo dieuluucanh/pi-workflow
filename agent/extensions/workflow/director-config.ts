@@ -28,6 +28,10 @@ export interface DirectorConfig {
   maxOrchestratorAttempts: number;
   maxQuestionsPerMilestone: number;
   maxPlanFeedbackRounds: number;
+  /** Completed content audits per bound artifact for a root re-review. */
+  maxReviewAttempts: number;
+  /** Infrastructure retries per bound artifact for a root re-review. */
+  maxReviewRetries: number;
   plannerTimeoutMs: number;
   orchestratorTimeoutMs: number;
 }
@@ -39,6 +43,8 @@ export const DEFAULT_DIRECTOR_CONFIG: DirectorConfig = {
   maxOrchestratorAttempts: 2,
   maxQuestionsPerMilestone: 12,
   maxPlanFeedbackRounds: 5,
+  maxReviewAttempts: 2,
+  maxReviewRetries: 3,
   plannerTimeoutMs: 1_800_000,
   orchestratorTimeoutMs: 5_400_000,
 };
@@ -180,6 +186,22 @@ export function readDirectorConfig(
         merged,
         "maxPlanFeedbackRounds",
         DEFAULT_DIRECTOR_CONFIG.maxPlanFeedbackRounds,
+        1,
+        10,
+        diagnostics,
+      ),
+      maxReviewAttempts: numberField(
+        merged,
+        "maxReviewAttempts",
+        DEFAULT_DIRECTOR_CONFIG.maxReviewAttempts,
+        1,
+        5,
+        diagnostics,
+      ),
+      maxReviewRetries: numberField(
+        merged,
+        "maxReviewRetries",
+        DEFAULT_DIRECTOR_CONFIG.maxReviewRetries,
         1,
         10,
         diagnostics,

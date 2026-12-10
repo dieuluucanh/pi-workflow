@@ -17,6 +17,7 @@ import {
   type AssistantMessage,
 } from "@earendil-works/pi-ai";
 import { isAbortStopText } from "./review.ts";
+import type { ReviewFailureKind } from "./review.ts";
 
 const NON_RECOVERABLE_PATTERNS: readonly RegExp[] = [
   /\bno api key\b/i,
@@ -64,4 +65,28 @@ export function isRecoverableProviderFailure(message: string | undefined): boole
   } catch {
     return false;
   }
+}
+
+/**
+ * Classify a failed review round for durable provenance. A missing verdict is
+ * an infrastructure failure; this never invents a content judgement.
+ */
+export function classifyReviewFailureKind(
+  reason: string,
+  hasProviderError: boolean,
+): ReviewFailureKind {
+  if (/^the reviewer did not finish within/i.test(reason)) return "timeout";
+  if (/^the reviewer produced no event/i.test(reason)) return "stalled";
+  if (/^aborted/i.test(reason)) return "aborted";
+  if (
+    /^(no reviewer model|reviewer session unavailable|no plan path|failed to start|no usable auth)/i.test(
+      reason,
+    )
+  ) {
+    return "bootstrap";
+  }
+  if (hasProviderError || /provider failed|could not prompt/i.test(reason)) {
+    return "provider";
+  }
+  return "unknown";
 }

@@ -169,6 +169,41 @@ test("commit requests are bounded and validated", () => {
   );
 });
 
+test("report: optional review failure/model round-trip and fail closed", () => {
+  const withReview = report({
+    reviewVerdict: "failed",
+    reviewFailure: {
+      kind: "provider",
+      reason: "429 quota",
+      providerError: "GoUsageLimitError",
+      elapsedMs: 1200,
+      at: 4,
+    },
+    reviewModel: { label: "command-code/deepseek", source: "profile:openAI" },
+  });
+  const parsed = parseWorkflowReport(withReview);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.value.reviewFailure?.kind, "provider");
+    assert.equal(parsed.value.reviewFailure?.providerError, "GoUsageLimitError");
+    assert.equal(parsed.value.reviewModel?.source, "profile:openAI");
+  }
+  assert.equal(
+    parseWorkflowReport(
+      report({
+        reviewVerdict: "failed",
+        reviewFailure: { kind: "bogus" as never, reason: "x", at: 1 },
+      }),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    parseWorkflowReport(report({ reviewModel: { label: "" } as never })).ok,
+    false,
+  );
+  assert.equal(parseWorkflowReport(report({ reviewVerdict: "failed" })).ok, true);
+});
+
 test("readChildLastAssistant returns the newest assistant text", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dp-tail-"));
   const file = path.join(dir, "child.jsonl");

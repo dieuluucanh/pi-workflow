@@ -943,6 +943,11 @@ function parseWorkflowChildContext(raw: unknown): WorkflowChildParse {
   if (reviewRequired !== undefined && raw.role !== "planner") {
     return { ok: false, reason: "reviewRequired is planner-only" };
   }
+  const profile =
+    raw.profile === undefined ? undefined : lineageText(raw.profile, 200);
+  if (raw.profile !== undefined && !profile) {
+    return { ok: false, reason: "invalid profile" };
+  }
   if (typeof raw.createdAt !== "number" || !Number.isFinite(raw.createdAt)) {
     return { ok: false, reason: "invalid createdAt" };
   }
@@ -957,6 +962,7 @@ function parseWorkflowChildContext(raw: unknown): WorkflowChildParse {
       mayOrchestrate: caps.mayOrchestrate,
       maySpawn: caps.maySpawn,
       ...(reviewRequired === undefined ? {} : { reviewRequired }),
+      ...(profile === undefined ? {} : { profile }),
       rootSessionId,
       parentSessionId,
       ...(rootId === undefined ? {} : { rootId }),

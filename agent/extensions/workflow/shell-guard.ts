@@ -433,8 +433,6 @@ export type ShellGuardDecision =
 export interface ShellGuardRecovery {
   isStopped(): boolean;
   stoppedReason(): string | undefined;
-  /** Restore a durable execution quarantine after a session reset. */
-  quarantine(input: { reason: string; command?: string; at?: number }): void;
   recordFailure(input: {
     kind: ShellGuardFailureKind;
     command: unknown;
@@ -449,118 +447,81 @@ export interface ShellGuardRecovery {
   };
 }
 
+/** Native timeouts allowed in one user request before shell pauses. */
+export const MAX_SHELL_TIMEOUTS_PER_REQUEST = 3;
+
 /** Stable, bounded fingerprint of a command (for duplicate detection only). */
 export function shellFingerprint(command: unknown): string {
   if (typeof command !== "string") return "";
   return command.replace(/\s+/g, " ").trim().slice(0, 2_000);
 }
 
-
 /**
- * First qualifying failure → one changed approach. Repeating the same command,
- * or any second qualifying failure in the same logical request → stop.
+ * Request-scoped native-timeout budget. Empty-probe and invalid-timeout
+ * refusals launch nothing and do not consume it. The budget is in-memory only:
+ * never persisted, never inherited, reset by a new user prompt or
+ * `/shell-guard reset`. A single timeout never blocks the next call.
  */
 export function createShellGuardRecovery(): ShellGuardRecovery {
-  const failures: ShellGuardFailure[] = [];
-  let stopped: string | undefined;
+  let timeouts = 0;
+  const kinds: ShellGuardFailureKind[] = [];
+  const stoppedReason = (): string | undefined =>
+    timeouts >= MAX_SHELL_TIMEOUTS_PER_REQUEST
+      ? `this request reached ${MAX_SHELL_TIMEOUTS_PER_REQUEST} shell timeouts; start a new user prompt or /shell-guard reset to start a new budget`
+      : undefined;
 
   return {
-    isStopped: () => stopped !== undefined,
-    stoppedReason: () => stopped,
-    recordFailure({ kind, command, at }) {
-      const fingerprint = shellFingerprint(command);
-      if (stopped !== undefined) {
-        return {
-          action: "stop",
-          failures: failures.length,
-          reason: stopped,
-        };
+    isStopped: () => stoppedReason() !== undefined,
+    stoppedReason,
+    recordFailure({ kind }) {
+      if (kind === "timeout") {
+        timeouts += 1;
+        kinds.push(kind);
       }
-      const duplicate = failures.some((f) => f.fingerprint === fingerprint);
-      if (duplicate || failures.length >= 1) {
-        stopped = duplicate
-          ? "the same shell command failed again after the one allowed changed approach"
-          : "a second shell-guard failure occurred in the same execution";
-        failures.push({
-          kind,
-          fingerprint,
-          at: typeof at === "number" ? at : Date.now(),
-        });
-        return {
-          action: "stop",
-          failures: failures.length,
-          reason: stopped,
-        };
+      const reason = stoppedReason();
+      if (reason) {
+        return { action: "stop", failures: timeouts, reason };
       }
-      failures.push({
-        kind,
-        fingerprint,
-        at: typeof at === "number" ? at : Date.now(),
-      });
       return {
         action: "continue",
-        failures: failures.length,
+        failures: timeouts,
         duplicate: false,
         reason:
-          "one changed approach is allowed; do not repeat the failed command, and inspect any partial effects before mutating",
+          kind === "timeout"
+            ? `shell timeout ${timeouts}/${MAX_SHELL_TIMEOUTS_PER_REQUEST}; narrow the command or pass a larger timeout`
+            : "pre-launch refusal; no shell time was spent",
       };
-    },
-    quarantine({ reason, command, at }) {
-      if (stopped !== undefined) return;
-      failures.push({
-        kind: "timeout",
-        fingerprint: shellFingerprint(command ?? reason),
-        at: typeof at === "number" ? at : Date.now(),
-      });
-      stopped = reason;
     },
     reset() {
-      failures.length = 0;
-      stopped = undefined;
+      timeouts = 0;
+      kinds.length = 0;
     },
     snapshot() {
-      const snapshot: {
-        failures: number;
-        stopped: boolean;
-        stoppedReason?: string;
-        kinds: ShellGuardFailureKind[];
-      } = {
-        failures: failures.length,
-        stopped: stopped !== undefined,
-        kinds: failures.map((f) => f.kind),
+      const reason = stoppedReason();
+      return {
+        failures: timeouts,
+        stopped: reason !== undefined,
+        ...(reason === undefined ? {} : { stoppedReason: reason }),
+        kinds: [...kinds],
       };
-      if (stopped !== undefined) snapshot.stoppedReason = stopped;
-      return snapshot;
     },
   };
 }
 
-/** Guidance appended to a shell result after a guard failure. */
-export function shellFailureGuidance(
-  kind: ShellGuardFailureKind,
-  decision: ShellGuardDecision,
-): string {
-  if (decision.action === "stop") {
-    return [
-      "",
-      "",
-      `[shell guard quarantined this execution: ${decision.reason}.]`,
-      "Do not call shell tools again in this execution. Continue with non-shell tools (read, grep, find, ls, edit, write, LSP diagnostics).",
-      "Do not mark a shell-dependent step complete; continue independent non-shell work. If no permitted action can advance, report a structured blocker instead of waiting for the user.",
-    ].join("\n");
-  }
+/** Guidance appended to a shell result after a guard refusal. */
+export function shellFailureGuidance(kind: ShellGuardFailureKind): string {
   let what = "The shell timeout value was invalid, so nothing ran.";
   if (kind === "timeout") {
     what =
-      "The command hit the enforced deadline and was cancelled; it may have produced partial effects and partial output.";
+      "The command hit the enforced deadline; the host killed its process tree and kept the partial output.";
   } else if (kind === "empty-probe") {
     what = "The empty interpreter probe was refused before launch.";
   }
   return [
     "",
     "",
-    `[shell guard: ${what} ${decision.reason}.]`,
-    "Do not replay it. Use a different, bounded approach; if it may have mutated files or state, inspect first.",
+    `[shell guard: ${what}]`,
+    "The next shell call is allowed. Narrow the command (rg --glob/--max-count, specific paths), remove an unterminated heredoc, or pass a larger timeout up to the effective maximum. Do not replay an identical broad command.",
   ].join("\n");
 }
 

@@ -1,3 +1,40 @@
+## Unreleased — Review recovery, exact re-review and shell deadlines (2026-12-10)
+
+- **Fix (review outcomes):** a review that cannot produce a verdict is typed
+  `failed` with a bounded `ReviewFailure` (provider/timeout/stalled/bootstrap/
+  aborted/unknown) and the actual model/source; it is no longer recorded as a
+  content `rejected`. The report and the single row `review` record carry the
+  failure, model and bounded findings. `DirectorRun.reviewRequired` is the one
+  run entitlement for the Planner dispatch, the parent fallback and approval.
+- **Fix (progress bound):** `ReviewModeConfig.idleTimeoutMs` (default 180 s)
+  arms a per-pass no-event watchdog; a silent provider fails as `stalled` with
+  the last event/model/elapsed. Infrastructure failures no longer consume the
+  content-revision budget.
+- **Feat:** `director_review` / `/director review` re-audits the exact bound
+  `.pi/plans/` bytes in a no-write reviewer scope. It uses separate
+  `maxReviewAttempts`/`maxReviewRetries` budgets and records exactly one
+  counter after the round; a stale fence, custody blocker, live child, byte
+  change or pre-abort records nothing. `planDelivered`/`director_feedback`
+  clear stale exact-artifact bindings.
+- **Fix (transitions):** `director_approve` returns verdict-shaped refusals
+  (`review_failed`/`review_rejected`/`review_missing`) and never charges a
+  review to the Orchestrator attempt budget. `director_retry` preflights the
+  role cap before mutating, refuses a failed review with
+  `review_retry_requires_review`, and keeps a rejected artifact as
+  `previousPlan`. `/director resume` without a paused child is non-destructive.
+- **Fix (diagnostics):** `director_status` and the plan_ready wake name the
+  verdict, failure, review attempts/retries, artifact identity, reviewer
+  model/source and the bounded findings preview.
+- **Fix (reviewer provenance):** the band/status name the effective reviewer
+  source (`profile:`, `role:`, `fallback:`), a profile shadow is announced
+  once, and Director children inherit the parent profile when they have no
+  explicit choice.
+- **Removed — persistent shell quarantine:** no shell state is persisted,
+  adopted on reload or inherited by children. Every shell call still gets a
+  finite deadline; a request-scoped, in-memory budget pauses shell only after
+  3 native timeouts and resets on a new user prompt or `/shell-guard reset`.
+  The row-level Orchestrator `shellQuarantine` contract is unchanged.
+
 ## Unreleased — Director nested custody and session-worktree ownership (2026-12-09)
 
 - **Fix (critical):** a retracted Orchestrator turn was failed from the ROOT

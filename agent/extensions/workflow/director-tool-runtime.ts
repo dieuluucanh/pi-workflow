@@ -121,6 +121,7 @@ export function validateDirectorToolInput(
     case "director_dispatch":
     case "director_approve":
     case "director_status":
+    case "director_review":
       return { ok: true, value: {} };
     default:
       return { ok: false, error: `unknown Director tool: ${String(name)}` };
@@ -155,6 +156,7 @@ export interface DirectorToolPorts {
   approve(): Promise<DirectorToolResult>;
   accept(input: { notes?: string }): Promise<DirectorToolResult>;
   status(): DirectorToolResult | Promise<DirectorToolResult>;
+  review(): Promise<DirectorToolResult>;
   retry(input: { instructions?: string }): Promise<DirectorToolResult>;
   skip(input: { reason: string }): Promise<DirectorToolResult>;
   abort(input: { reason: string }): Promise<DirectorToolResult>;
@@ -208,6 +210,8 @@ export function createDirectorToolRuntime(
           });
         case "director_status":
           return ports.status();
+        case "director_review":
+          return ports.review();
         case "director_retry":
           return ports.retry({
             ...(validated.value.instructions === undefined

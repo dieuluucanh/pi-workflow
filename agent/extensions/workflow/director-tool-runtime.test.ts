@@ -61,6 +61,7 @@ test("read-only/approval tools accept an empty object", () => {
     "director_dispatch",
     "director_approve",
     "director_status",
+    "director_review",
   ] as const) {
     assert.equal(validateDirectorToolInput(name, {}).ok, true, name);
   }
