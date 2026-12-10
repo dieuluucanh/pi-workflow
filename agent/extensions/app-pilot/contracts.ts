@@ -568,7 +568,7 @@ export function requiredAppPilotApproval(effect: unknown, operation: unknown): A
   if (operation === "launch") return "launch";
   if (typeof operation !== "string") return undefined;
   if (effect === "native-action") return has(APP_PILOT_PLAN_ACTIONS, operation) && !CAPTURE_ACTIONS.has(operation) ? "input" : undefined;
-  if (effect === "capture") return CAPTURE_ACTIONS.has(operation) ? "disclosure" : undefined;
+  if (effect === "capture") return operation === "capture" ? "disclosure" : undefined;
   return operation === "observe" || operation === "capture" ? undefined : "plan";
 }
 

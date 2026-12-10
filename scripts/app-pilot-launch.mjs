@@ -101,6 +101,12 @@ export function buildLaunchArgs({ model, isolatedExtensions = false, sessionDir 
   return args;
 }
 
+/** One effective Pi profile, forwarded to the child; the explicit flag wins. */
+export function childEnvironment({ agentDir, env = process.env } = {}) {
+  if (typeof agentDir !== "string" || !agentDir.trim()) throw new Error("agentDir is required");
+  return { ...env, PI_CODING_AGENT_DIR: path.resolve(agentDir) };
+}
+
 function sha256File(file) {
   return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
@@ -108,7 +114,8 @@ function sha256File(file) {
 /** Operator-side build identity: native manifest + helper + extension entry. */
 export function computeBuildId({ helperPath = NATIVE_HELPER, indexPath = APP_PILOT_INDEX } = {}) {
   const manifestPath = path.join(path.dirname(helperPath), "app-pilot-native-assets.json");
-  const parts = [sha256File(manifestPath), sha256File(helperPath), sha256File(indexPath)];
+  const journalHost = path.join(path.dirname(helperPath), "AppPilot.JournalHost.exe");
+  const parts = [sha256File(manifestPath), sha256File(helperPath), sha256File(indexPath), sha256File(journalHost)];
   return createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 16);
 }
 
@@ -175,7 +182,7 @@ export async function checkReadiness({
       if (providerCredentialPresent(auth, vision.provider)) {
         notes.push(`Vision broker credential present for '${vision.provider}'.`);
       } else {
-        errors.push(`The vision broker provider '${vision.provider}' has no stored credential in this profile. Capture can work, but the model cannot see pixels.`);
+        errors.push(`The vision broker provider '${vision.provider}' has no stored credential in this profile. Capture requires a credentialed broker; without one it refuses with VISION_UNCONFIGURED.`);
       }
     } else {
       notes.push("No vision broker configured; capture/describe will refuse with VISION_UNCONFIGURED.");
@@ -235,6 +242,7 @@ async function main(argv = process.argv.slice(2)) {
     console.log(usage());
     return 0;
   }
+  const inheritedProfile = process.env.PI_CODING_AGENT_DIR ? path.resolve(process.env.PI_CODING_AGENT_DIR) : undefined;
   const agentDir = options.agentDir ? path.resolve(options.agentDir) : resolveAgentDir();
   const cwd = neutralWorkingDirectory(agentDir);
   fs.mkdirSync(cwd, { recursive: true });
@@ -245,6 +253,9 @@ async function main(argv = process.argv.slice(2)) {
     validateNativeBundle = undefined;
   }
   const readiness = await checkReadiness({ agentDir, cwd, validateNativeBundle });
+  if (options.agentDir && inheritedProfile && inheritedProfile !== agentDir) {
+    readiness.notes.push(`--agent-dir overrides PI_CODING_AGENT_DIR (${inheritedProfile}) for this run`);
+  }
 
   if (options.check) {
     const payload = { ok: readiness.ok, buildId: readiness.buildId ?? null, pi: readiness.pi, settingsPath: readiness.settingsPath, errors: readiness.errors, notes: readiness.notes };
@@ -262,7 +273,7 @@ async function main(argv = process.argv.slice(2)) {
   const args = [...(pi.prefix ?? []), ...buildLaunchArgs({ model: options.model, isolatedExtensions: options.isolatedExtensions, sessionDir: options.sessionDir })];
   const printable = [pi.command, ...args].map((part) => (part.includes(" ") ? JSON.stringify(part) : part)).join(" ");
   if (options.dryRun) {
-    console.log(JSON.stringify({ cwd, command: printable, buildId: readiness.buildId, notes: readiness.notes }, null, 2));
+    console.log(JSON.stringify({ cwd, agentDir, command: printable, buildId: readiness.buildId, notes: readiness.notes }, null, 2));
     return 0;
   }
   console.log(`AppPilot build ${readiness.buildId ?? "unverified"}; loading ${path.relative(ROOT, APP_PILOT_INDEX)} with tools pinned to ${APP_PILOT_TOOL_ALLOWLIST}.`);
@@ -272,7 +283,7 @@ async function main(argv = process.argv.slice(2)) {
   const useShell = Boolean(pi.shell) && !(pi.prefix && pi.prefix.length);
   const command = useShell ? (process.env.ComSpec || "cmd.exe") : pi.command;
   const commandArgs = useShell ? ["/d", "/s", "/c", pi.command, ...args] : args;
-  const child = spawn(command, commandArgs, { cwd, stdio: "inherit", shell: false, env: process.env });
+  const child = spawn(command, commandArgs, { cwd, stdio: "inherit", shell: false, env: childEnvironment({ agentDir, env: process.env }) });
   return await new Promise((resolve) => {
     child.on("error", (error) => {
       console.error(`Could not start Pi: ${error.message}`);

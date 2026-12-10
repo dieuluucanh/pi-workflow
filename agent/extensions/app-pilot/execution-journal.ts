@@ -123,6 +123,9 @@ export type JournalBlockedCode =
   | "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY"
   | "JOURNAL_QUALIFICATION_MISSING"
   | "JOURNAL_QUALIFICATION_MISMATCH"
+  | "JOURNAL_DIGEST_MISMATCH"
+  | "JOURNAL_ACKNOWLEDGEMENT_CONFLICT"
+  | "JOURNAL_ACKNOWLEDGEMENT_REPLAY"
   | "JOURNAL_INTENT_EXPIRED"
   | "JOURNAL_NO_DURABLE_INTENT"
   | "JOURNAL_STALE_RECEIPT"
@@ -207,7 +210,7 @@ export type JournalNativePort = Readonly<{
   /** Win32 host only: attested primitives and storage facts for diagnostics/qualification evidence. */
   probe?(storePath: string): Promise<JournalNativeProbe>;
   /** Win32 host only: live owner/DACL proof for the store root; false when unverified. */
-  verifyOwnerAcl?(storePath: string): Promise<boolean>;
+  verifyOwnerAcl?(storePath: string): Promise<Readonly<{ verified: boolean; code: string }>>;
   /** Release the host process/handles. The fixed lock file itself is never deleted. */
   close?(): Promise<void>;
 }>;
@@ -392,6 +395,7 @@ export function createNodeJournalNativePort(options: { now?: () => number; stale
       try { const info = await lstat(filePath); return { kind: fileKind(info), size: info.size, mtimeMs: info.mtimeMs }; }
       catch { return undefined; }
     },
+    async verifyOwnerAcl(): Promise<Readonly<{ verified: boolean; code: string }>> { return Object.freeze({ verified: false, code: "PORTABLE_PORT" }); },
   });
 }
 
@@ -608,10 +612,10 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
         return probed;
       } catch (error) { failure(error, "JOURNAL_NATIVE_PORT_UNAVAILABLE"); }
     },
-    async verifyOwnerAcl(storePath: string): Promise<boolean> {
+    async verifyOwnerAcl(storePath: string): Promise<Readonly<{ verified: boolean; code: string }>> {
       try {
         const response = await call("acl", { path: storePath });
-        return response.ownerAclVerified === true;
+        return Object.freeze({ verified: response.ownerAclVerified === true, code: typeof response.reason === "string" ? response.reason : "ACL_UNVERIFIABLE" });
       } catch (error) { return failure(error, "JOURNAL_STORE_OWNER_ACL_UNVERIFIED") as never; }
     },
     async close(): Promise<void> {
@@ -692,6 +696,8 @@ export type JournalStoreState = Readonly<{
   schema: 1;
   scannedAt: number;
   rootDigest: string;
+  /** False only for a read-only inspection of a root that does not exist yet. */
+  storePresent: boolean;
   attempts: readonly JournalAttemptState[];
   holds: readonly { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[];
   usedBytes: number;
@@ -953,9 +959,11 @@ export class AppPilotExecutionJournal {
    */
   async #proveStore(): Promise<void> {
     if (this.#port.kind !== "win32") return;
-    // The production Win32 port proves owner/DACL live. A fixture/alternate port without that
-    // capability can only report its own descriptor, which is exactly why it is not production.
-    this.#aclVerified = this.#port.verifyOwnerAcl ? await this.#port.verifyOwnerAcl(this.root).catch(() => false) : this.#port.description.ownerAclVerified === true;
+    const proof = this.#port.verifyOwnerAcl
+      ? await this.#port.verifyOwnerAcl(this.root).catch(() => Object.freeze({ verified: false, code: "ACL_UNVERIFIABLE" }))
+      : Object.freeze({ verified: this.#port.description.ownerAclVerified === true, code: this.#port.description.ownerAclVerified ? "OWNER_ONLY_DACL" : "ACL_UNPROVED" });
+    this.#aclVerified = proof.verified;
+    if (!proof.verified) throw new JournalError("JOURNAL_STORE_OWNER_ACL_UNVERIFIED", `owner ACL proof failed (${proof.code})`);
     if (this.#qualification && this.#port.probe) {
       const probe = await this.#port.probe(this.root).catch(() => undefined);
       if (!probe) throw new JournalError("JOURNAL_QUALIFICATION_MISMATCH", "the live journal host tuple could not be probed");
@@ -965,13 +973,18 @@ export class AppPilotExecutionJournal {
   }
 
   /** Read-only classification of the protected store; serialized under the writer lock. */
-  async inspect(): Promise<JournalStoreState> {
+  async inspect(options: Readonly<{ readOnly?: boolean }> = {}): Promise<JournalStoreState> {
     this.#assertOpen();
-    await this.#ensureRoot();
+    const readOnly = options.readOnly === true;
+    if (readOnly) {
+      const info = await this.#port.stat(this.root).catch(() => undefined);
+      if (!info || info.kind !== "directory") return this.#missingState();
+    }
+    if (!readOnly) await this.#ensureRoot();
     await this.#proveStore();
     return this.#withWriter(async () => {
-      await this.#ensureRoot();
-      const scan = await this.#scanLocked();
+      if (!readOnly) await this.#ensureRoot();
+      const scan = await this.#scanLocked(readOnly);
       return this.#state(scan);
     });
   }
@@ -1121,21 +1134,30 @@ export class AppPilotExecutionJournal {
 
   /** Explicit human acknowledgment that a held attempt's outcome is unknown. It never settles the
    * attempt, never removes its records, and never authorizes another effect on it. */
-  async acknowledgeUnknownAttempt(input: Readonly<{ run: string; attempt: string; confirmation: string }>): Promise<Readonly<{ acknowledged: true; run: string; attempt: string; recordDigest: string; held: true }>> {
+  async acknowledgeUnknownAttempt(input: Readonly<{ run: string; attempt: string; expectedRecordDigest: string; confirmation: string }>): Promise<Readonly<{ acknowledged: true; run: string; attempt: string; recordDigest: string; held: true }>> {
     this.#assertOpen();
     if (this.#fenced) throw new JournalError("JOURNAL_FENCED", "execution journal is fenced");
+    if (!/^[a-f0-9]{64}$/u.test(input.expectedRecordDigest)) throw new JournalError("JOURNAL_INVALID_RECORD", "custody acknowledgment requires the exact record digest");
     const expected = `ACKNOWLEDGE UNKNOWN ${input.run}/${input.attempt}`;
     if (typeof input.confirmation !== "string" || input.confirmation !== expected) throw new JournalError("JOURNAL_INVALID_RECORD", "custody acknowledgment requires the exact typed phrase");
+    await this.#proveStore();
     return this.#withWriter(async () => {
       const scan = await this.#scanLocked();
       const attempt = scan.attempts.find((state) => state.run === input.run && state.attempt === input.attempt && (state.status === "open" || state.status === "undrained"));
       if (!attempt) throw new JournalError("JOURNAL_UNKNOWN_RECEIPT", "no held attempt matches this acknowledgment");
-      if (scan.acknowledged.has(`${input.run}/${input.attempt}`)) throw new JournalError("JOURNAL_ACKNOWLEDGEMENT_REPLAY", "this attempt was already acknowledged");
       const recordDigest = attempt.records.at(-1)?.digest;
       if (!recordDigest) throw new JournalError("JOURNAL_UNKNOWN_RECEIPT", "the held attempt has no verifiable record digest");
+      if (recordDigest !== input.expectedRecordDigest) throw new JournalError("JOURNAL_DIGEST_MISMATCH", "the held attempt last record digest changed; refresh the operator view");
+      if (scan.holds.some((hold) => hold.run === input.run && hold.attempt === input.attempt && hold.code !== "JOURNAL_CUSTODY_HELD")) throw new JournalError("JOURNAL_CUSTODY_HELD", "torn, corrupt or unclassifiable metadata for this attempt cannot be acknowledged");
+      const markers = await this.#port.list(path.join(this.root, RECONCILIATION_DIR)).catch(() => []);
+      for (const marker of markers) {
+        if (marker.kind !== "file" || !MARKER_NAME_RE.test(marker.name)) continue;
+        const parsed = await this.#readMarker(path.join(this.root, RECONCILIATION_DIR, marker.name)).catch(() => undefined);
+        if (!parsed || parsed.run !== input.run || parsed.attempt !== input.attempt || parsed.code !== "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN") continue;
+        if (parsed.schema === 2 && parsed.recordDigest === recordDigest) throw new JournalError("JOURNAL_ACKNOWLEDGEMENT_REPLAY", "this attempt was already acknowledged");
+        if (parsed.schema === 2) throw new JournalError("JOURNAL_ACKNOWLEDGEMENT_CONFLICT", "a different digest-bound acknowledgement already exists for this attempt");
+      }
       await this.#writeMarker(input.run, input.attempt, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN", 0, 0, recordDigest);
-      // Read the classification back under the same lock: a marker that did not become the
-      // exact digest-bound acknowledgement must not be reported as a released admission block.
       const verified = await this.#scanLocked();
       if (!verified.acknowledged.has(`${input.run}/${input.attempt}`)) throw new JournalError("JOURNAL_PUBLICATION_FAILED", "the acknowledgement marker was not classified for this attempt");
       return Object.freeze({ acknowledged: true as const, run: input.run, attempt: input.attempt, recordDigest, held: true as const });
@@ -1224,7 +1246,7 @@ export class AppPilotExecutionJournal {
     return parseRecord(bytes, run, attempt, sequence, type);
   }
 
-  async #scanLocked(): Promise<Scan> {
+  async #scanLocked(readOnly = false): Promise<Scan> {
     const holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[] = [];
     const attempts: JournalAttemptState[] = [];
     const acknowledged = new Set<string>();
@@ -1246,7 +1268,7 @@ export class AppPilotExecutionJournal {
         if (attemptEntry.kind !== "directory" || !ATTEMPT_TAG_RE.test(attemptEntry.name)) { holds.push({ code: "JOURNAL_UNCLASSIFIABLE_METADATA", run: entry.name, attempt: null, ref: sha256(attemptEntry.name) }); continue; }
         const attemptEntries = await this.#port.list(attemptPath).catch(() => undefined);
         if (!attemptEntries) { holds.push({ code: "JOURNAL_STORE_UNCLASSIFIABLE", run: entry.name, attempt: attemptEntry.name, ref: sha256(attemptEntry.name) }); continue; }
-        const state = await this.#classifyAttempt(entry.name, attemptEntry.name, attemptPath, attemptEntries, holds);
+        const state = await this.#classifyAttempt(entry.name, attemptEntry.name, attemptPath, attemptEntries, holds, readOnly);
         attempts.push(state.state);
         usedBytes += state.bytes;
         reservedBytes += state.reservationBytes;
@@ -1263,7 +1285,7 @@ export class AppPilotExecutionJournal {
       const parsed = await this.#readMarker(markerPath).catch(() => undefined);
       if (!parsed) { holds.push({ code: "JOURNAL_UNCLASSIFIABLE_METADATA", run: null, attempt: null, ref: sha256(marker.name) }); continue; }
       const matching = attempts.find((state) => state.run === parsed.run && state.attempt === parsed.attempt);
-      if (matching && matching.status === "settled" && matching.released) { await this.#port.remove(markerPath).catch(() => {}); continue; }
+      if (matching && matching.status === "settled" && matching.released) { if (!readOnly) await this.#port.remove(markerPath).catch(() => {}); continue; }
       if (parsed.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN" && parsed.run && parsed.attempt && matching && (matching.status === "open" || matching.status === "undrained")) {
         // Only a digest-bound acknowledgement of the exact last published record clears
         // admission. A schema-1 marker or a schema-2 marker whose recordDigest no longer
@@ -1275,11 +1297,11 @@ export class AppPilotExecutionJournal {
       holds.push({ code: "JOURNAL_CUSTODY_HELD", run: parsed.run, attempt: parsed.attempt, ref: parsed.digest });
     }
     this.#acknowledged = acknowledged;
-    const visibleHolds = holds.filter((hold) => !(hold.run && hold.attempt && acknowledged.has(`${hold.run}/${hold.attempt}`)));
+    const visibleHolds = holds.filter((hold) => !(hold.code === "JOURNAL_CUSTODY_HELD" && hold.run && hold.attempt && acknowledged.has(`${hold.run}/${hold.attempt}`)));
     return Object.freeze({ attempts: Object.freeze(attempts), holds: Object.freeze(visibleHolds), acknowledged: Object.freeze(acknowledged), usedBytes, reservedBytes, reservedOwnBytes, tempBytes, markerBytes });
   }
 
-  async #classifyAttempt(run: string, attempt: string, directory: string, entries: readonly { name: string; kind: string; size: number }[], holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[]): Promise<{ state: JournalAttemptState; bytes: number; reservationBytes: number; tempBytes: number }> {
+  async #classifyAttempt(run: string, attempt: string, directory: string, entries: readonly { name: string; kind: string; size: number }[], holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[], readOnly = false): Promise<{ state: JournalAttemptState; bytes: number; reservationBytes: number; tempBytes: number }> {
     const records = new Map<number, JournalRecord>();
     const temps: { name: string; size: number }[] = [];
     let bytes = 0, tempBytes = 0, other = false;
@@ -1326,7 +1348,7 @@ export class AppPilotExecutionJournal {
       const published = new Set([...records.values()].map((record) => record.digest));
       for (const temp of temps) {
         const digest = await this.#tempDigest(path.join(directory, temp.name));
-        if (digest && published.has(digest.digest)) { await this.#port.remove(path.join(directory, temp.name)).catch(() => {}); bytes -= temp.size; tempBytes -= temp.size; continue; }
+        if (digest && published.has(digest.digest)) { if (!readOnly) await this.#port.remove(path.join(directory, temp.name)).catch(() => {}); bytes -= temp.size; tempBytes -= temp.size; continue; }
         status = status === "settled" ? "torn" : status === "empty" ? "torn" : status;
         codes.push("JOURNAL_TORN_WRITE");
         holds.push({ code: "JOURNAL_TORN_WRITE", run, attempt, ref: sha256(temp.name) });
@@ -1390,6 +1412,25 @@ export class AppPilotExecutionJournal {
       custody: holds.length ? "held" : "clear",
       effectsAllowed,
       blockers: Object.freeze(blockers),
+      storePresent: true,
+    });
+  }
+
+  #missingState(): JournalStoreState {
+    return Object.freeze({
+      schema: 1 as const,
+      scannedAt: this.#now(),
+      rootDigest: sha256(this.root),
+      attempts: Object.freeze([]),
+      holds: Object.freeze([]),
+      usedBytes: 0,
+      reservedBytes: 0,
+      tempBytes: 0,
+      markerBytes: 0,
+      custody: "clear" as const,
+      effectsAllowed: false,
+      blockers: Object.freeze([]),
+      storePresent: false,
     });
   }
 
@@ -1404,7 +1445,7 @@ export class AppPilotExecutionJournal {
     const marker: Marker = recordDigest === undefined
       ? Object.freeze({ schema: 1 as const, run, attempt, code: code(reason), createdAt, reservationBytes, sequence, digest: markerDigest({ schema: 1, run, attempt, code: code(reason), createdAt, reservationBytes, sequence }) })
       : Object.freeze({ schema: 2 as const, run, attempt, code: code(reason), createdAt, reservationBytes, sequence, recordDigest, digest: markerDigestV2({ schema: 2, run, attempt, code: code(reason), createdAt, reservationBytes, sequence, recordDigest }) });
-    const name = `m-${sha256(`${String(run)}\u0000${String(attempt)}\u0000${reason}`).slice(0, 24)}.json`;
+    const name = `m-${sha256(`${String(run)}\u0000${String(attempt)}\u0000${reason}\u0000${recordDigest === undefined ? "v1" : `v2:${recordDigest}`}`).slice(0, 24)}.json`;
     const temp = path.join(directory, `.marker-${randomBytes(8).toString("hex")}.tmp`);
     const target = path.join(directory, name);
     const bytes = Buffer.from(JSON.stringify(marker), "utf8");

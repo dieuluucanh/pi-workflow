@@ -86,9 +86,12 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   #custodyAdmission: TaskCustodyAdmission | undefined;
   #custodyTerminal = false;
   #custodyDrained = false;
+  #custodySettled: Promise<void>;
+  #custodySettledResolve!: () => void;
   #custodyOutcome: TaskCustodyOutcome = "shutdown";
 
   constructor(options: TaskLifecycleOptions<C>) {
+    this.#custodySettled = new Promise<void>((resolve) => { this.#custodySettledResolve = resolve; });
     if (!Number.isSafeInteger(options.deadlineMs) || options.deadlineMs < 1 || options.deadlineMs > 60_000) throw new TypeError("lifecycle deadline must be 1..60000ms");
     const closeTimeoutMs = options.closeTimeoutMs ?? Math.min(1000, options.deadlineMs);
     if (!Number.isSafeInteger(closeTimeoutMs) || closeTimeoutMs < 1 || closeTimeoutMs > options.deadlineMs) throw new TypeError("close timeout must be finite and no greater than lifecycle deadline");
@@ -237,7 +240,7 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
         reject(new Error("AppPilot lifecycle drain deadline exceeded"));
       };
     });
-    const lifecycle = Promise.resolve().then(() => this.#drainOwned());
+    const lifecycle = Promise.resolve().then(() => this.#drainOwned()).finally(() => this.#custodySettledResolve());
     const stop = Promise.race([lifecycle, bounded]);
     // Publish before invoking host code: a reentrant fence callback must share this promise.
     this.#stop = stop;
@@ -247,6 +250,9 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
     void stop.catch(() => {});
     return stop;
   }
+
+  /** Resolves when owned drain/publication has actually finished (or the bounded stop made a terminal decision). */
+  custodySettled(): Promise<void> { return this.#custodySettled; }
 
   status(): LifecycleStatus {
     let phase = this.#phase;

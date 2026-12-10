@@ -42,16 +42,16 @@ function win32JournalPort(): JournalNativePort {
     ...base,
     kind: "win32" as const,
     description: Object.freeze({ ...base.description, writeThrough: true, noReplace: true, lockFilePersistent: true, ownerAclVerified: false }),
-    async verifyOwnerAcl() { return true; },
+    async verifyOwnerAcl() { return Object.freeze({ verified: true, code: "OWNER_ONLY_DACL" }); },
   };
 }
 
-function capturePlanInput(): Record<string, unknown> {
+function capturePlanInput(appId = "fixture"): Record<string, unknown> {
   return {
     contractVersion: APP_PILOT_CONTRACT_VERSION,
     planId: "plan-fixture",
     revision: 1,
-    target: { appId: "fixture", targetId: "fixture", executableDigest: DIGEST, intent: "Observe the approved fixture window." },
+    target: { appId, targetId: appId, executableDigest: DIGEST, intent: "Observe the approved fixture window." },
     destination: { provider: "provider-a", model: "vision-a", origin: null },
     steps: [
       { stepId: "step-observe", targetIntent: "Read the fixture window.", expectedPostconditions: ["The approved fixture is observed"], actionCeiling: ["observe", "capture"], effectCeiling: ["capture"], timeCeilingMs: 30_000 },
@@ -121,12 +121,14 @@ function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: stri
   return { root, tools, commands, ctx, spawns, dispose() { rmSync(root, { recursive: true, force: true }); } };
 }
 
-async function authorizeAndPlan(host: ReturnType<typeof setupExtension>) {
-  await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
-  const sealed = await host.tools.app_pilot_plan.execute("seal", { plan: capturePlanInput() }, undefined, undefined, host.ctx);
+async function authorizeAndPlan(host: ReturnType<typeof setupExtension>, appId = "fixture", proposeCapture = true) {
+  const scope = { ...SCOPE, appId, executable: `C:/Apps/${appId}.exe` };
+  await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(scope)}`, host.ctx);
+  const sealed = await host.tools.app_pilot_plan.execute("seal", { plan: capturePlanInput(appId) }, undefined, undefined, host.ctx);
   assert.equal(sealed.details.code, "approved", "the plan is approved without a native effect");
   const started = await host.tools.app_pilot_step.execute("start", { action: "start", stepId: "step-observe" }, undefined, undefined, host.ctx);
   assert.equal(started.details.code, "running", "the approved step starts without a native effect");
+  if (!proposeCapture) return;
   const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "capture", stepId: "step-observe", exactAction: "capture:provider-a/vision-a" }, undefined, undefined, host.ctx);
   assert.equal(proposed.details.code, "EFFECT_PROPOSED", "the exact disclosure action is proposed before capture");
 }
@@ -206,6 +208,44 @@ test("a proved no-spawn startup failure drains custody so the next attempt may s
   } finally { second.dispose(); rmSync(shared, { recursive: true, force: true }); }
 });
 
+test("a held journal blocks both app-shaped observe paths before any worker", async () => {
+  const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-observe-held-"));
+  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: unprovenChild });
+  try {
+    await authorizeAndPlan(first);
+    const firstCapture = await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
+    assert.equal(firstCapture.details.code, "CAPTURE_BLOCKED");
+    assert.equal(firstCapture.details.stage, "handshake");
+  } finally { first.dispose(); }
+
+  // The 2026-12-10 incident shape: both apps opened/attached, the plan was approved,
+  // and the first non-pixel observe was refused before the worker. This test uses only
+  // synthetic targets and never copies window text or pixels.
+  const assertHeld = async (appId: string) => {
+    const host = setupExtension({ journal: true, journalDir: shared });
+    try {
+      await authorizeAndPlan(host, appId, false);
+      const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "observe", stepId: "step-observe" }, undefined, undefined, host.ctx);
+      assert.equal(proposed.details.code, "EFFECT_PROPOSED");
+      const before = host.spawns.count;
+      const observed = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+      assert.equal(observed.details.status, "blocked");
+      assert.equal(observed.details.code, "JOURNAL_CUSTODY_HELD");
+      assert.equal(observed.details.stage, "journal-admission");
+      assert.equal(host.spawns.count, before, "no worker is spawned while custody is held");
+      const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
+      const payload = JSON.parse(report.content[0].text);
+      assert.equal(payload.report.plan.planId, "plan-fixture");
+      assert.equal(payload.report.outcome, "blocked:JOURNAL_CUSTODY_HELD", "the report keeps the real refusal, not a generic stopped outcome");
+      assert.equal(payload.diagnostics.cooldown.active, false, "a pre-dispatch refusal starts no replay cooldown");
+      assert.equal(payload.diagnostics.beta.lastRefusal, "JOURNAL_CUSTODY_HELD");
+    } finally { host.dispose(); }
+  };
+  try {
+    await assertHeld("fixture");
+    await assertHeld("fixture-b");
+  } finally { rmSync(shared, { recursive: true, force: true }); }
+});
 test("a retained undrained journal refuses the next attempt at journal admission", async () => {
   const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-journal-"));
   const first = setupExtension({ journal: true, journalDir: shared, spawnChild: unprovenChild });
@@ -315,11 +355,11 @@ test("app_pilot_observe uses the signed non-pixel discovery path on a broker-off
 
     // Capture and describe keep their separate gates in the same broker-off profile.
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
-    assert.match(capture.content[0].text, /capture needs an image-capable/);
+    assert.match(capture.content[0].text, /capture requires a configured, credentialed vision broker/);
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test("a pending observe disclosure cannot authorize the capture operation", async () => {
+test("observe is approval-only and cannot authorize the capture operation", async () => {
   const host = setupExtension();
   try {
     await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
@@ -329,8 +369,8 @@ test("a pending observe disclosure cannot authorize the capture operation", asyn
     assert.equal(proposed.details.code, "EFFECT_PROPOSED");
     const before = host.spawns.count;
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
-    assert.equal(capture.details.code, "APPROVAL_ACTION_MISMATCH");
-    assert.match(capture.content[0].text, /operation observe, not capture/);
+    assert.equal(capture.details.code, "APPROVAL_REQUIRED");
+    assert.match(capture.content[0].text, /one-use disclosure approval is required/);
     assert.equal(host.spawns.count, before, "no dispatch occurs on an operation mismatch");
   } finally { host.dispose(); }
 });

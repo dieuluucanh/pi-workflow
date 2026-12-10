@@ -23,7 +23,7 @@ const binding: JournalBinding = {
 const journal = new AppPilotExecutionJournal(root, { nativePort: createPort() });
 function createPort(): JournalNativePort {
   const host = process.env.APP_PILOT_JOURNAL_HOST_EXE;
-  return host ? createWin32JournalNativePort({ executable: host }) : createNodeJournalNativePort({ staleLockMs: 50 });
+  return host ? createWin32JournalNativePort({ executable: host, root }) : createNodeJournalNativePort({ staleLockMs: 50 });
 }
 try {
   if (mode === "admit") {

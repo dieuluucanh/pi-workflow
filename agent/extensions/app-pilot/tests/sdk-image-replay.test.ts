@@ -25,6 +25,8 @@ test("SDK registered AppPilot capture stays in owned evidence: tool output/histo
   const evidenceDirectory = path.join(dir, "evidence");
   await mkdir(path.dirname(settingsPaths.project), { recursive: true });
   await writeFile(settingsPaths.project, JSON.stringify({ workflow: { appPilot: { enabled: true } } }));
+  await mkdir(path.dirname(settingsPaths.global), { recursive: true });
+  await writeFile(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { enabled: true, vision: { endpoint: "https://recording.invalid/v1/chat/completions", provider: "recording", model: "vision" } } } }));
   const sent: any[] = [], native = new FakeNativeCaptureProcess(); let providerCall = 0;
   try {
     const runtime = await ModelRuntime.create({ authPath: path.join(dir, "isolated-auth.json"), modelsPath: null, refreshOnCreate: false, allowModelNetwork: false });

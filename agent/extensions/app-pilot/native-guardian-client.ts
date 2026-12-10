@@ -19,7 +19,8 @@ export class NativeGuardianClient {
   #lostHandler: (() => void) | undefined;
   #heartbeatTimer: NodeJS.Timeout | undefined;
   #controlBusy = false;
-  private constructor(proc: ChildProcessWithoutNullStreams, identity: GuardianIdentity) { this.#proc = proc; this.#identity = identity; proc.once("exit", () => { this.#ready = false; this.#closed = true; this.#lostHandler?.(); }); }
+  #exitPromise: Promise<void>;
+  private constructor(proc: ChildProcessWithoutNullStreams, identity: GuardianIdentity) { this.#proc = proc; this.#identity = identity; this.#exitPromise = new Promise<void>((resolve) => proc.once("exit", () => resolve())); proc.once("exit", () => { this.#ready = false; this.#closed = true; this.#lostHandler?.(); }); }
 
   static async start(executable: string, session: string, owner: string, workerPid: number, workerStartUtcTicks: string, generation: number, deadlineMs = 3000, spawnProcess: typeof spawn = spawn, platform: NodeJS.Platform = process.platform, arch = process.arch): Promise<NativeGuardianClient> {
     if (!selectNativePlatform({ platform, arch }).available) throw new ProtocolError("native input guardian requires Windows x64");
@@ -82,7 +83,8 @@ export class NativeGuardianClient {
         const reply = await replyPromise;
         const ok = reply.status === "stopped" && reply.code === "CLEANUP_COMPLETE" && reply.held === 0;
         this.#dispose();
-        return ok;
+        const exited = await Promise.race([this.#exitPromise.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs))]);
+        return ok && exited;
       } catch { this.#dispose(); return false; }
       finally { this.#controlBusy = false; }
     })();

@@ -20,6 +20,7 @@ import {
   APP_PILOT_TOOL_ALLOWLIST,
   buildLaunchArgs,
   checkReadiness,
+  childEnvironment,
   computeBuildId,
   neutralWorkingDirectory,
   resolvePiCommand,
@@ -100,6 +101,12 @@ test("checkReadiness refuses a project appPilot override and a non-beta mode", a
   });
   assert.equal(off.ok, false);
   assert.match(off.errors.join("\n"), /beta/);
+});
+
+test("childEnvironment forwards one effective profile to the child", () => {
+  const env = childEnvironment({ agentDir: "C:/profile", env: { PI_CODING_AGENT_DIR: "C:/other", KEEP: "1" } });
+  assert.equal(env.PI_CODING_AGENT_DIR, path.resolve("C:/profile"));
+  assert.equal(env.KEEP, "1");
 });
 
 test("computeBuildId is a stable 16-hex operator build identity", () => {

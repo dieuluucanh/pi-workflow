@@ -15,35 +15,55 @@ internal interface IInputAuthorization
 internal sealed record InputFrame(WindowIdentity Target, PhysicalRect Bounds, uint DpiX, uint DpiY, string FrameId, long CapturedAtUtcTicks);
 internal sealed record InputRequest(string Operation, InputFrame Frame, int X = 0, int Y = 0, int EndX = 0, int EndY = 0, int Amount = 0, string? Text = null, string[]? Chord = null, int WaitMs = 0);
 
-internal interface IPostconditionProbe { PostconditionState Verify(InputRequest request); }
+internal sealed record PostconditionPreparation(bool FocusAllowed, string? BeforeText = null)
+{
+    public static readonly PostconditionPreparation Allow = new(true);
+}
+
+internal interface IPostconditionProbe
+{
+    PostconditionPreparation Prepare(InputRequest request);
+    PostconditionState Verify(InputRequest request, PostconditionPreparation prepared);
+}
 
 internal sealed class WindowsPostconditionProbe : IPostconditionProbe
 {
-    public PostconditionState Verify(InputRequest request)
+    public PostconditionPreparation Prepare(InputRequest request)
     {
         try
         {
+            if (request.Operation != "type") return PostconditionPreparation.Allow;
             var focused = System.Windows.Automation.AutomationElement.FocusedElement;
-            if (focused is null) return PostconditionState.Failed;
+            if (focused is null || focused.Current.ProcessId != request.Frame.Target.ProcessId || focused.Current.IsPassword || focused.Current.IsOffscreen) return new(false);
+            string? before = null;
+            if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern)) before = ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
+            else if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern)) before = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(8192) ?? "";
+            return new(true, before);
+        }
+        catch { return new(false); }
+    }
+
+    public PostconditionState Verify(InputRequest request, PostconditionPreparation prepared)
+    {
+        try
+        {
             if (request.Operation == "click")
             {
-                var rect = focused.Current.BoundingRectangle;
-                if (rect.IsEmpty) return PostconditionState.Unverified;
-                return request.X >= rect.Left && request.X < rect.Right && request.Y >= rect.Top && request.Y < rect.Bottom ? PostconditionState.Verified : PostconditionState.Failed;
+                var hit = System.Windows.Automation.AutomationElement.FromPoint(new System.Windows.Point(request.X, request.Y));
+                if (hit is null || hit.Current.ProcessId != request.Frame.Target.ProcessId || hit.Current.IsPassword || hit.Current.IsOffscreen) return PostconditionState.Failed;
+                return PostconditionState.Verified;
             }
+            if (request.Operation == "type" && prepared.BeforeText is null) return PostconditionState.Unverified;
+            var focused = System.Windows.Automation.AutomationElement.FocusedElement;
+            if (focused is null) return PostconditionState.Failed;
             if (request.Operation == "type")
             {
-                if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern))
-                {
-                    var value = ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
-                    return value.Contains(request.Text ?? "", StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
-                }
-                if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern))
-                {
-                    var text = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(4096) ?? "";
-                    return text.Contains(request.Text ?? "", StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
-                }
-                return PostconditionState.Unverified;
+                string? after = null;
+                if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern)) after = ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
+                else if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern)) after = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(8192) ?? "";
+                if (after is null) return PostconditionState.Unverified;
+                var expected = (prepared.BeforeText ?? "") + (request.Text ?? "");
+                return string.Equals(after, expected, StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
             }
             return PostconditionState.Unverified;
         }
@@ -120,6 +140,8 @@ internal sealed class NativeInput
             Demand(request);
             ValidateObservedTarget(request.Frame);
             Demand(request);
+            var prepared = _postcondition.Prepare(request);
+            if (!prepared.FocusAllowed) return new(InputDelivery.NotDelivered, "FOCUS_OUTSIDE_TARGET");
             if (!_guardian.Arm(request) || !_guardian.IsReady) return new(InputDelivery.NotDelivered, "GUARDIAN_ARM_FAILED");
             ulong tag = _guardian.VerifiedTag;
             if (tag == 0) { _guardian.Disarm(); return new(InputDelivery.NotDelivered, "GUARDIAN_TAG_INVALID"); }
@@ -135,7 +157,7 @@ internal sealed class NativeInput
             }
             else
             {
-                try { ValidateObservedTarget(request.Frame); Demand(request); var state = _postcondition.Verify(request); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
+                try { ValidateObservedTarget(request.Frame); Demand(request); var state = _postcondition.Verify(request, prepared); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
                 catch { delivery = new(InputDelivery.Uncertain, "POST_INPUT_STATE_UNCERTAIN"); }
             }
             return Finish(delivery);

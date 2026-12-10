@@ -35,7 +35,7 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
     target: { appId: "erp", targetId: "erp-main", executableDigest: DIGEST, intent: "Open the approved order and confirm the total." },
     destination: { provider: "provider-a", model: "vision-a", origin: null },
     steps: [
-      { stepId: "step-open", targetIntent: "Open the order form.", expectedPostconditions: ["Order form is visible"], actionCeiling: ["observe", "click", "type"], effectCeiling: ["capture", "native-action"], timeCeilingMs: 30_000 },
+      { stepId: "step-open", targetIntent: "Open the order form.", expectedPostconditions: ["Order form is visible"], actionCeiling: ["observe", "capture", "click", "type"], effectCeiling: ["capture", "native-action"], timeCeilingMs: 30_000 },
       { stepId: "step-confirm", targetIntent: "Read the displayed total.", expectedPostconditions: ["Total is visible"], actionCeiling: ["observe"], effectCeiling: ["capture"], timeCeilingMs: 20_000 },
     ],
     timeCeilingMs: 60_000,
@@ -258,17 +258,19 @@ test("canonical one-use action: capture and input gates match their approval rec
   const { service, prompts } = await approved();
   assert.equal(service.startStep("step-open").ok, true);
 
-  // Capture/disclosure is pinned to the approved provider/model.
-  const captureCanonical = canonicalEffectAction(service.plan!, "capture", "observe", "step-open");
+  // Non-pixel observe is approval-only; capture/disclosure is pinned to the approved provider/model.
+  assert.equal(canonicalEffectAction(service.plan!, "capture", "observe", "step-open"), undefined);
+  assert.equal(service.gateEffect({ effect: "capture", operation: "observe" }).ok, true);
+  const captureCanonical = canonicalEffectAction(service.plan!, "capture", "capture", "step-open");
   assert.equal(captureCanonical, "capture:provider-a/vision-a");
-  const wrongCapture = await service.proposeEffect({ effect: "capture", operation: "observe", exactAction: "capture:other/vision-b" });
+  const wrongCapture = await service.proposeEffect({ effect: "capture", operation: "capture", exactAction: "capture:other/vision-b" });
   assert.equal(wrongCapture.ok, false);
   if (!wrongCapture.ok) assert.equal(wrongCapture.code, "APPROVAL_ACTION_MISMATCH");
   assert.equal(prompts.length, 2, "a mismatched proposal never prompts the human");
-  const captureProposal = await service.proposeEffect({ effect: "capture", operation: "observe", exactAction: captureCanonical });
+  const captureProposal = await service.proposeEffect({ effect: "capture", operation: "capture", exactAction: captureCanonical });
   assert.equal(captureProposal.ok, true, captureProposal.ok ? "" : captureProposal.code);
   assert.match(prompts.at(-1)!.message, /Exact action: capture:provider-a\/vision-a/);
-  const captureGate = service.gateEffect({ effect: "capture", operation: "observe" });
+  const captureGate = service.gateEffect({ effect: "capture", operation: "capture" });
   assert.equal(captureGate.ok, true, captureGate.ok ? "" : captureGate.code);
   if (captureGate.ok) assert.equal(captureGate.value.receipt?.code, "EFFECT_AUTHORIZED");
 

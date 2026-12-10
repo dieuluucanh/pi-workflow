@@ -248,7 +248,7 @@ const CAPTURE_ACTIONS = new Set(["observe", "capture"]);
  * in `contracts.ts`).
  */
 export function canonicalEffectAction(plan: AppPilotSealedPlan, effect: AppPilotEffect, operation: string, stepId: string, input?: InputIntent): string | undefined {
-  if (effect === "capture" || CAPTURE_ACTIONS.has(operation)) return `capture:${plan.destination.provider}/${plan.destination.model}`;
+  if (effect === "capture" && operation === "capture") return `capture:${plan.destination.provider}/${plan.destination.model}`;
   if (!input || input.action !== operation) return undefined;
   try {
     const payloadDigest = sha256(canonicalWindowsInputPayload(input));

@@ -59,6 +59,7 @@ export class AppPilotClient {
   readonly #deadline: number;
   #nextId = 0;
   #closed = false;
+  #exitPromise: Promise<void>;
   #stderr = "";
   #requestActive = false;
   #activeCleanup: (() => void) | undefined;
@@ -74,7 +75,7 @@ export class AppPilotClient {
   #onGuardianStop: (() => void) | undefined;
   readonly #safeStatusOnly: boolean;
   readonly #stage: ((stage: WorkerStartStage) => void) | undefined;
-  private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false, onStage?: (stage: WorkerStartStage) => void) { this.#proc = proc; this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; this.#stage = onStage; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
+  private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false, onStage?: (stage: WorkerStartStage) => void) { this.#proc = proc; this.#exitPromise = new Promise<void>((resolve) => proc.once("exit", () => resolve())); this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; this.#stage = onStage; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
   readonly #onParentExit = () => { this.close(); };
   static async start(options: HelperOptions): Promise<AppPilotClient> {
     const fail = (error: unknown, ownership: "no-spawn" | "closed" | "unproven"): Error => {
@@ -219,7 +220,11 @@ export class AppPilotClient {
   async closeSafely(timeoutMs = 1000): Promise<boolean> {
     const clean = await this.#prepareStop("owner-close", timeoutMs);
     this.#terminateWorker();
-    return clean;
+    const exited = await Promise.race([
+      this.#exitPromise.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+    ]);
+    return clean && exited;
   }
   async #prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs = 1000): Promise<boolean> {
     if (!this.#cleanupGuardian) return false;

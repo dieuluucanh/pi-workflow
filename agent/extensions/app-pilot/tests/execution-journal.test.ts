@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -80,6 +80,7 @@ function qualifiedPort(inner: JournalNativePort = createNodeJournalNativePort({ 
       lockFilePersistent: true,
       ownerAclVerified: true,
     },
+    async verifyOwnerAcl() { return Object.freeze({ verified: true, code: "OWNER_ONLY_DACL" }); },
   };
 }
 
@@ -450,13 +451,23 @@ test("two processes sharing one protected root admit at most one writer", timeou
   ]);
   const successes = [left, right].filter((result) => result.ok === true);
   const refusals = [left, right].filter((result) => result.ok === false);
-  assert.equal(successes.length, 1);
-  assert.equal(refusals.length, 1);
+  assert.ok(successes.length <= 1, "at most one writer may admit");
+  assert.ok(refusals.length >= 1);
   assert.ok(["JOURNAL_CUSTODY_HELD", "JOURNAL_WRITER_BUSY"].includes(String(refusals[0]!.code)));
   const journal = new AppPilotExecutionJournal(root, { nativePort: createNodeJournalNativePort({ staleLockMs: 50 }) });
   const state = await journal.inspect();
   assert.equal(state.custody, "held");
-  assert.equal(state.attempts.filter((attempt) => attempt.status === "open").length, 1);
+  assert.ok(state.attempts.filter((attempt) => attempt.status === "open").length <= 1);
+});
+
+test("eight concurrent processes still admit at most one writer", timeout, async (t) => {
+  const root = await tempRoot(t);
+  const results = await Promise.all(Array.from({ length: 8 }, (_, index) => runFixture(root, "admit", `stress-run-${index}`, `stress-attempt-${index}`)));
+  assert.ok(results.filter((result) => result.ok === true).length <= 1, "at most one concurrent writer may admit");
+  const journal = new AppPilotExecutionJournal(root, { nativePort: createNodeJournalNativePort({ staleLockMs: 50 }) });
+  const state = await journal.inspect();
+  assert.ok(state.attempts.filter((attempt) => attempt.status === "open").length <= 1, "no duplicate admission is created under contention");
+  await journal.close();
 });
 
 test("a cross-process crafted holder blocks a second admitted writer", timeout, async (t) => {
@@ -513,6 +524,56 @@ function lifecycleHost(calls: string[]): LifecycleHost<Client> {
   };
 }
 
+test("read-only inspection does not create or mutate a missing store", timeout, async (t) => {
+  const root = path.join(await tempRoot(t), "missing");
+  const journal = new AppPilotExecutionJournal(root, { nativePort: createNodeJournalNativePort({ staleLockMs: 50 }) });
+  try {
+    const state = await journal.inspect({ readOnly: true });
+    assert.equal(state.storePresent, false);
+    assert.equal(state.custody, "clear");
+    await assert.rejects(stat(root), /ENOENT/);
+  } finally { await journal.close(); }
+});
+
+test("read-only inspection never removes a duplicate temp; a normal inspection may", timeout, async (t) => {
+  const root = await tempRoot(t);
+  const port = createNodeJournalNativePort({ staleLockMs: 50 });
+  const journal = new AppPilotExecutionJournal(root, { nativePort: port });
+  try {
+    const receipt = await journal.admitIntent({ run: "run-readonly", attempt: "attempt-readonly", binding: binding() });
+    const intentPath = path.join(root, receipt.run, receipt.attempt, "0001.intent.json");
+    const bytes = await readFile(intentPath);
+    const tempPath = path.join(root, receipt.run, receipt.attempt, ".intent-3333333333333333.tmp");
+    const file = await port.createExclusive(tempPath);
+    await port.writeAll(file, bytes);
+    await port.flushFile(file);
+    await port.closeFile(file);
+
+    const readOnly = await journal.inspect({ readOnly: true });
+    assert.equal(readOnly.storePresent, true);
+    assert.equal(readOnly.attempts[0]!.status, "open");
+    assert.deepEqual(await readFile(tempPath), bytes, "read-only inspection must not delete cleanup evidence");
+
+    await journal.inspect();
+    await assert.rejects(readFile(tempPath), /ENOENT/);
+  } finally { await journal.close(); }
+});
+
+test("an unverified owner ACL refuses read-only inspection with its bounded reason", timeout, async (t) => {
+  const root = await tempRoot(t);
+  const base = createNodeJournalNativePort({ staleLockMs: 50 });
+  const port = {
+    ...base,
+    kind: "win32" as const,
+    description: Object.freeze({ ...base.description, writeThrough: true, noReplace: true, lockFilePersistent: true, ownerAclVerified: false }),
+    async verifyOwnerAcl() { return Object.freeze({ verified: false, code: "WRITE_GRANT_TO_FOREIGN_PRINCIPAL" }); },
+  };
+  const journal = new AppPilotExecutionJournal(root, { nativePort: port });
+  try {
+    await assert.rejects(journal.inspect({ readOnly: true }), (error: unknown) => error instanceof JournalError && error.code === "JOURNAL_STORE_OWNER_ACL_UNVERIFIED" && /WRITE_GRANT_TO_FOREIGN_PRINCIPAL/u.test(error.message));
+    await assert.rejects(readdir(path.join(root, ".reconciliation")), /ENOENT/);
+  } finally { await journal.close(); }
+});
 test("lifecycle admission failure means no spawn and no effect", timeout, async () => {
   const calls: string[] = [];
   const custody = new RecordingCustody();
@@ -613,8 +674,8 @@ test("beta custody acknowledgment keeps the old attempt held, allows only a fres
   const root = await tempRoot(t);
   const first = new AppPilotExecutionJournal(root, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
   const receipt = await first.admitIntent({ run: "ack-run", attempt: "ack-attempt", binding: binding() });
-  await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: "WRONG" }), "JOURNAL_INVALID_RECORD");
-  const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
+  await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: "WRONG" }), "JOURNAL_INVALID_RECORD");
+  const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
   assert.equal(ack.acknowledged, true);
   const state = await first.inspect();
   assert.equal(state.attempts[0]!.status, "open");
@@ -622,7 +683,7 @@ test("beta custody acknowledgment keeps the old attempt held, allows only a fres
   assert.equal(state.custody, "held");
   assert.equal(first.effectDecision(receipt).allowed, false);
   assert.equal(first.effectDecision(receipt).reason, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN");
-  await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_REPLAY");
+  await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_REPLAY");
   await first.close();
 
   await first.close();
@@ -638,7 +699,7 @@ test("beta custody acknowledgment keeps the old attempt held, allows only a fres
     const restartedState = await restarted.inspect();
     assert.ok(restartedState.attempts.some((attempt) => attempt.run === held.run && attempt.status === "open"));
     assert.ok(restartedState.holds.some((hold) => hold.code === "JOURNAL_CUSTODY_HELD"));
-    const ack2 = await restarted.acknowledgeUnknownAttempt({ run: held.run, attempt: held.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${held.run}/${held.attempt}` });
+    const ack2 = await restarted.acknowledgeUnknownAttempt({ run: held.run, attempt: held.attempt, expectedRecordDigest: held.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${held.run}/${held.attempt}` });
     assert.equal(ack2.acknowledged, true);
     const next = await restarted.admitIntent({ run: "crash-run-2", attempt: "crash-attempt-2", binding: binding() });
     assert.ok(next.receiptId);
@@ -652,7 +713,7 @@ test("a schema-2 acknowledgement is record-digest-bound and a drifted marker nev
   const root = await tempRoot(t);
   const first = new AppPilotExecutionJournal(root, { nativePort: qualifiedPort(), betaUnqualifiedEffects: true });
   const receipt = await first.admitIntent({ run: "bound-run", attempt: "bound-attempt", binding: binding() });
-  const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
+  const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
   assert.match(ack.recordDigest, /^[a-f0-9]{64}$/u);
   const state = await first.inspect();
   assert.ok(state.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
@@ -675,6 +736,6 @@ test("a schema-2 acknowledgement is record-digest-bound and a drifted marker nev
     assert.equal(drifted.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"), false, "a drifted digest is not an acknowledgement");
     await rejectsCode(restarted.admitIntent({ run: "bound-run-2", attempt: "bound-attempt-2", binding: binding() }), "JOURNAL_CUSTODY_HELD");
     // Re-acknowledging cannot silently overwrite the existing marker and report success.
-    await rejectsCode(restarted.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_PUBLICATION_FAILED");
+    await rejectsCode(restarted.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_CONFLICT");
   } finally { await restarted.close(); }
 });

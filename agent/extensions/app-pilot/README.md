@@ -508,11 +508,10 @@ status label is “beta — non-durable”. **Do not treat a beta run as crash-s
 - The simple `app_pilot_plan` schema advertises only `APP_PILOT_PLAN_ACTIONS`; `app_pilot_describe`
   is a separately consented tool on an approved capture, never a plan action.
 - Attaching a target and non-pixel `app_pilot_observe` need no vision broker.
-  `app_pilot_capture` still requires an image-capable active model **or** a configured vision
-  broker with credentials, and `app_pilot_describe` still requires the configured/credentialed
-  broker. Observe uses the signed discovery path and returns bounded non-text UIA structure
-  (never names, titles or values). Pixels never enter tool output/history; broker disclosure is
-  one-use per capture even across tool calls.
+  `app_pilot_capture` requires a configured, credentialed vision broker; without one it refuses
+  with `VISION_UNCONFIGURED`. `app_pilot_describe` still requires that configured broker and
+  remains text-only. Capture evidence never becomes an input view; click/type require a fresh
+  UIA observe view and a node id.
 - Recovery/takeover: `Ctrl+Alt+Pause` and real physical input pause control; a lost guardian
   invalidates the runtime/grant and never auto-resumes. Before acknowledging unknown custody,
   verify the exact worker/guardian process and lease state. Journal records are never deleted

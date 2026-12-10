@@ -1,5 +1,30 @@
 # Changelog
 
+## Computer-use reliability, read-only custody and verified native input (2026-12-10)
+
+- Journal inspection is read-only (`inspect({readOnly:true})`): a missing root is reported without
+  creating it, and read-only scans never delete settled markers or duplicate temp files. Win32
+  admin access requires the packaged JournalHost and a live owner/DACL proof with its bounded
+  `ACL_*` reason; the host now requires an explicit canonical `--root`.
+- Acknowledgements are digest-bound schema-2 markers with a distinct filename; v1 markers remain
+  evidence, and only the ordinary `JOURNAL_CUSTODY_HELD` entry is suppressed. `journal acknowledge`
+  requires the exact record digest and routes through the existing runtime live-owner gate when a
+  runtime exists, otherwise the read-only admin journal.
+- Worker/guardian close requires an actual exit acknowledgement; custody publication is observed
+  through a bounded settle with a JournalHost reaping deadline, rather than closing the journal on
+  the bounded stop rejection.
+- `--agent-dir`/`PI_CODING_AGENT_DIR` now resolve one effective profile forwarded to the Pi child;
+  `computeBuildId` includes the JournalHost. Launch creation distinguishes a proved no-create
+  failure and reports `EXITED_BEFORE_IDENTITY` for a created process that disappears.
+- Non-pixel `observe` is approval-only, returns a surface-scoped `uia` view with opaque node ids
+  and physical bounds, and UIA clicks require `nodeId` (`NODE_REQUIRED` for coordinate-only clicks).
+  Capture/describe never mint an input view; capture requires a credentialed broker, and capture-only
+  apps report `BLOCKED` rather than a claimed pass.
+- Native input reports `verified`/`delivered-unverified`/`blocked`/`uncertain` truthfully, checks
+  focus before SendInput, verifies exact text append, and verifies click points against the target.
+- Tests cover read-only custody, v1/v2 acknowledgement, process exit, launch distinctions and input
+  truthfulness; the disposable live matrix remains human-gated and NOT RUN without consent.
+
 ## Custody truthfulness, operator journal access and observe content (2026-12-10)
 
 - `openAppPilotExecutionJournal` is the shared trusted-host constructor for the task runtime and

@@ -37,7 +37,7 @@ function requireHost(): string {
   assert.ok(HOST && path.isAbsolute(HOST), "APP_PILOT_JOURNAL_HOST_EXE must point at the built AppPilot.JournalHost.exe (build:journal-host)");
   return HOST;
 }
-function port(): JournalNativePort { return createWin32JournalNativePort({ executable: requireHost() }); }
+function port(root = os.tmpdir()): JournalNativePort { return createWin32JournalNativePort({ executable: requireHost(), root }); }
 
 function binding(overrides: Partial<JournalBinding> = {}): JournalBinding {
   return {
@@ -67,6 +67,15 @@ async function rejectsCode(promise: Promise<unknown>, code: string): Promise<voi
 
 test("journal host prerequisite is a built Windows image", () => {
   requireHost();
+});
+
+test("journal host requires a valid canonical root", timeout, async () => {
+  const child = spawn(requireHost(), ["--root", path.join(os.tmpdir(), `app-pilot-missing-root-${process.pid}`)], { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  let stderr = "";
+  child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-256); });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 2);
+  assert.match(stderr, /INVALID_ROOT/);
 });
 
 test("host probe reports the local NTFS tuple and all four primitives", timeout, async () => {
@@ -291,7 +300,9 @@ test("a host bound to a canonical root refuses every path outside it", timeout, 
     const outside = path.join(os.tmpdir(), `app-pilot-outside-${process.pid}.json`);
     await assert.rejects(native.readBounded(outside, 1024), (error: unknown) => error instanceof JournalError && error.code === "JOURNAL_STORE_UNCLASSIFIABLE");
     await assert.rejects(native.stat("C:/Windows/win.ini"), (error: unknown) => error instanceof JournalError);
-    assert.equal(typeof (await native.verifyOwnerAcl?.(root)), "boolean");
+    const aclProof = await native.verifyOwnerAcl?.(root);
+    assert.equal(typeof aclProof?.verified, "boolean");
+    assert.equal(typeof aclProof?.code, "string");
   } finally { await native.close?.(); }
 });
 
@@ -302,7 +313,7 @@ test("a qualified store requires the live owner/DACL proof and the exact probed 
     const probe = await native.probe?.(root);
     assert.ok(probe && probe.filesystem === "NTFS" && probe.driveType === "Fixed");
     const acl = await native.verifyOwnerAcl?.(root);
-    assert.equal(typeof acl, "boolean");
+    assert.equal(typeof acl?.verified, "boolean");
     const qualification = {
       contract: "app-pilot-journal-publication-v1", os: "win32", osBuild: probe.osBuild, filesystem: "NTFS", storage: "local-fixed",
       elevation: "non-elevated", volume: probe.volume, noReplace: "proved", atomicPublish: "proved", writeThrough: "proved",
@@ -312,7 +323,7 @@ test("a qualified store requires the live owner/DACL proof and the exact probed 
     try {
       const receipt = await journal.admitIntent({ run: "run-qualified", attempt: "attempt-qualified", binding: binding() });
       // Owner/DACL is a live host result, never taken from the record itself.
-      assert.equal(receipt.qualified, acl === true);
+      assert.equal(receipt.qualified, acl?.verified === true);
       if (receipt.qualified) assert.deepEqual(journal.effectDecision(receipt), { allowed: true, reason: "JOURNAL_INTENT_DURABLE" });
       else assert.equal(journal.effectDecision(receipt).reason, "JOURNAL_NATIVE_EFFECT_BLOCKED_UNQUALIFIED_DURABILITY");
       await journal.appendTerminal(receipt, { outcome: "completed", delivery: "delivered", code: "TERMINAL_OK" });

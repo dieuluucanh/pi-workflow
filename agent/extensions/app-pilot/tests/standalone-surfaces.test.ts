@@ -46,7 +46,7 @@ function win32JournalPort(): JournalNativePort {
     ...base,
     kind: "win32" as const,
     description: Object.freeze({ ...base.description, writeThrough: true, noReplace: true, lockFilePersistent: true, ownerAclVerified: false }),
-    async verifyOwnerAcl() { return true; },
+    async verifyOwnerAcl() { return Object.freeze({ verified: true, code: "OWNER_ONLY_DACL" }); },
   };
 }
 
@@ -254,7 +254,7 @@ test("canonicalEffectAction is the one persisted action for capture and input", 
     revisionKey: `plan-fixture@r1#sha256:${"c".repeat(64)}`,
     destination: { provider: "provider-a", model: "vision-a", origin: null },
   } as never;
-  assert.equal(canonicalEffectAction(plan, "capture", "observe", "step-open"), "capture:provider-a/vision-a");
+  assert.equal(canonicalEffectAction(plan, "capture", "observe", "step-open"), undefined, "non-pixel observe is approval-only");
   assert.equal(canonicalEffectAction(plan, "capture", "capture", "step-open"), "capture:provider-a/vision-a");
   assert.equal(canonicalEffectAction(plan, "native-action", "click", "step-open"), undefined, "no generic operation-only input approval");
   assert.match(canonicalEffectAction(plan, "native-action", "click", "step-open", { action: "click", point: { x: 1, y: 2 } })!, /^native-input plan-fixture@r1#sha256:[a-f0-9]{64} step-open sha256:[a-f0-9]{64}$/);
@@ -317,7 +317,7 @@ test("text-only attach without a broker attaches the window; capture keeps its o
     assert.equal(host.ctx.ui.prompts.length, 1, "the exact human target grant is still requested");
     // Pixel capture remains separately gated: a text-only profile has no capture route.
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
-    assert.match(capture.content[0].text, /capture needs an image-capable/);
+    assert.match(capture.content[0].text, /capture requires a configured, credentialed vision broker/);
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 

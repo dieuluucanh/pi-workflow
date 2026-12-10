@@ -60,6 +60,7 @@ export type AppPilotUiObservation = Readonly<{
   version: 1;
   window: Readonly<{ bounds: Rect; dpiX: number; dpiY: number; visible: boolean; minimized: boolean; foreground: boolean; cloaked: boolean }>;
   nodes: readonly AppPilotUiNode[];
+  coordinateSpace: "physical-desktop";
   truncated: boolean;
   blockedReason: string | null;
   coverage: "non-text-uia";
@@ -116,6 +117,7 @@ export function projectUiObservation(discovery: unknown): AppPilotUiObservation 
     version: 1 as const,
     window: Object.freeze({ bounds: Object.freeze(bounds), dpiX, dpiY, visible: window.visible as boolean, minimized: window.minimized as boolean, foreground: window.foreground as boolean, cloaked: window.cloaked as boolean }),
     nodes: Object.freeze(nodes),
+    coordinateSpace: "physical-desktop" as const,
     truncated,
     blockedReason,
     coverage: "non-text-uia" as const,

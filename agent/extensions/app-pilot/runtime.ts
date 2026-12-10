@@ -326,7 +326,7 @@ export class AppPilotSessionRuntime {
   async journalStoreStatus() { return this.#journal ? this.#journal.inspect() : undefined; }
 
   /** Human-only acknowledgment that a held attempt's outcome is unknown. It never settles it or authorizes it. */
-  async acknowledgeUnknownCustody(input: Readonly<{ run: string; attempt: string; confirmation: string }>): Promise<{ acknowledged: boolean; reason?: string; run?: string; attempt?: string }> {
+  async acknowledgeUnknownCustody(input: Readonly<{ run: string; attempt: string; expectedRecordDigest: string; confirmation: string }>): Promise<{ acknowledged: boolean; reason?: string; run?: string; attempt?: string }> {
     if (!this.#journal) return { acknowledged: false, reason: "JOURNAL_NOT_SUPPLIED" };
     if (!this.#betaEffects) return { acknowledged: false, reason: "BETA_MODE_REQUIRED" };
     if (this.#nativeClient) return { acknowledged: false, reason: "HELPER_LIVE" };
@@ -554,8 +554,11 @@ export class AppPilotSessionRuntime {
   /** Strict, memoized shutdown owned by the task lifecycle. */
   stopAndDrain(reason: TaskCustodyOutcome = "shutdown"): Promise<void> {
     const stop = this.#lifecycle.stopAndDrain(reason);
-    // Publish every terminal/drain receipt first, then release the native host.
-    if (this.#journal) void stop.then(() => this.#journal?.close().catch(() => {}), () => this.#journal?.close().catch(() => {}));
+    const journal = this.#journal;
+    if (journal) {
+      const timer = setTimeout(() => { void journal.close().catch(() => {}); }, 5_000);
+      void this.#lifecycle.custodySettled().then(() => { clearTimeout(timer); return journal.close(); }).catch(() => { clearTimeout(timer); return journal.close(); });
+    }
     return stop;
   }
   revoke(handle?: NonNullable<AppPilotLiveContext["handle"]>, reason: TaskCustodyOutcome = "shutdown"): void {
@@ -736,15 +739,16 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
       // Existing modules enforce the model-seen scene; v1 compares the fresh capture to the
       // approved scene digest exactly (no volatile carve-out) and refuses rather than retargeting.
       if (expected) {
+        const uiaView = expected.view.grounding === "uia";
         const freshScene = canonicalSceneDigest(Buffer.from(image.bytes, "base64"), image.width, image.height);
-        if (freshScene !== expected.view.frameId) return { allowed: false, reason: "REFRESH_REQUIRED", delivery: "not-delivered" };
+        if (!uiaView && freshScene !== expected.view.frameId) return { allowed: false, reason: "REFRESH_REQUIRED", delivery: "not-delivered" };
         const capturedAtMs = windowsTicksToEpochMs(image.capturedAtUtcTicks);
         // The discovery snapshot is the host-owned observation; an absent or non-boolean
         // foreground fact fails closed rather than being assumed.
         const observedForeground = (found.observation as { window?: { foreground?: unknown } } | undefined)?.window?.foreground === true;
         const probe = Object.freeze({
           observedAt: Date.now(), surface: expected.view.surface, surfaceId: expected.view.surfaceId, surfaceGeneration: expected.view.surfaceGeneration,
-          tabId: null, frameId: freshScene, frameCapturedAt: capturedAtMs, targetId: expected.view.targetId, processId: expected.view.processId,
+          tabId: null, frameId: uiaView ? image.frameId : freshScene, frameCapturedAt: capturedAtMs, targetId: expected.view.targetId, processId: expected.view.processId,
           processStartTime: expected.view.processStartTime, origin: expected.view.origin, contentRect: image.bounds, dpiX: image.bounds.dpiX, dpiY: image.bounds.dpiY,
           foreground: observedForeground, modal: "approved-target" as const, backend: expected.policy.backend, guardian: expected.policy.guardian,
           containment: "unproven" as const, payloadDigest: expected.payloadDigest,

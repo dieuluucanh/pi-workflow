@@ -426,6 +426,9 @@ export async function launchApprovedCatalogEntry(input: {
   } catch (error) {
     await hold.release().catch(() => {});
     const message = error instanceof Error ? error.message : "launch creation failed";
+    if (message === "LAUNCH_CREATE_FAILED" || message.startsWith("LAUNCH_CREATE_FAILED:")) {
+      return { ok: false, code: "LAUNCH_CREATE_FAILED", error: message, delivery: "not-created" };
+    }
     return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery: "created-cleanup-uncertain" };
   }
   if (!created || !Number.isSafeInteger(created.processId) || created.processId < 1 || typeof created.processStartUtcTicks !== "string" || !TICKS.test(created.processStartUtcTicks) || created.processStartUtcTicks === "0") {
@@ -446,7 +449,8 @@ export async function launchApprovedCatalogEntry(input: {
       || !inspection.contained
       || inspection.sessionId !== observed.sessionId) {
       const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
-      return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: "the created image/lifetime/session/containment is not the approved one", delivery };
+      const detail = inspection === undefined ? "EXITED_BEFORE_IDENTITY" : "the created image/lifetime/session/containment is not the approved one";
+      return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: detail, delivery };
     }
 
     // 6. Require exactly one visible window for the created lifetime. A probe refusal,

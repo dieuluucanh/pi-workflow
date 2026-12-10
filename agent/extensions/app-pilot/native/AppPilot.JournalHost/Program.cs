@@ -98,7 +98,18 @@ internal static class Program
     private static int Main(string[] args)
     {
         var rootIndex = Array.IndexOf(args, "--root");
-        if (rootIndex >= 0 && rootIndex + 1 < args.Length) _root = NormalizeRoot(args[rootIndex + 1]);
+        if (rootIndex < 0 || rootIndex + 1 >= args.Length)
+        {
+            Console.Error.WriteLine("ROOT_REQUIRED");
+            return 2;
+        }
+        var normalizedRoot = NormalizeRoot(args[rootIndex + 1]);
+        if (normalizedRoot is null)
+        {
+            Console.Error.WriteLine("INVALID_ROOT");
+            return 2;
+        }
+        _root = normalizedRoot;
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         try

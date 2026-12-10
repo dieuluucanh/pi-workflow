@@ -133,6 +133,8 @@ export interface AppPilotTargetView {
   readonly contentRect: Rect;
   readonly dpiX: number;
   readonly dpiY: number;
+  /** `uia` only for a win32 window view minted from non-pixel observation. */
+  readonly grounding?: "uia";
   /** `proven` only from the pinned Edge probe over a verified window lifetime. */
   readonly containment: "proven" | "unproven";
 }
@@ -187,7 +189,7 @@ export interface AppPilotInputBindRequest {
 }
 
 const PROPOSAL_REQUEST_KEYS = new Set(["plan", "binding", "scopeDigest", "activeStepId", "view", "intent", "payload", "policy", "now", "proposalId"]);
-const VIEW_KEYS = new Set(["viewId", "surface", "surfaceId", "surfaceGeneration", "stepId", "frameId", "capturedAt", "appId", "targetId", "processId", "processStartTime", "origin", "contentRect", "dpiX", "dpiY", "containment"]);
+const VIEW_KEYS = new Set(["viewId", "surface", "surfaceId", "surfaceGeneration", "stepId", "frameId", "capturedAt", "appId", "targetId", "processId", "processStartTime", "origin", "contentRect", "dpiX", "dpiY", "containment", "grounding"]);
 const POLICY_KEYS = new Set(["allowedSurfaces", "browserOrigin", "backend", "guardian", "maxViewAgeMs", "maxViewAuthorizationAgeMs"]);
 
 const digestOf = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
@@ -219,6 +221,7 @@ function validateView(view: unknown): AppPilotInputBindingRefusal | undefined {
   if (typeof view.dpiX !== "number" || typeof view.dpiY !== "number" || !Number.isFinite(view.dpiX) || !Number.isFinite(view.dpiY) || view.dpiX < 48 || view.dpiX > 960 || view.dpiY < 48 || view.dpiY > 960) return refusal("VIEW_OUTSIDE_SCOPE", "target view requires bounded DPI");
   if (view.origin !== null && typeof view.origin !== "string") return refusal("ORIGIN_OUTSIDE_SCOPE", "target view origin must be an exact origin or null");
   if (view.containment !== "proven" && view.containment !== "unproven") return refusal("VIEW_OUTSIDE_SCOPE", "target view must declare its containment proof state");
+  if (view.grounding !== undefined && (view.grounding !== "uia" || view.surface !== "win32-window")) return refusal("VIEW_OUTSIDE_SCOPE", "uia grounding is valid only for a win32-window view");
   return undefined;
 }
 
@@ -359,7 +362,7 @@ export function recheckInputDelivery(probe: unknown, expected: AppPilotInputRech
   if (p.backend !== expected.policy.backend) return refusal("BACKEND_MISMATCH", "the delivery backend is not the approved backend");
   if (p.guardian !== expected.policy.guardian) return refusal("GUARDIAN_MISMATCH", "the cleanup guardian binding changed before delivery");
   if (p.payloadDigest !== expected.payloadDigest) return refusal("PAYLOAD_RECHECK_MISMATCH", "the payload read back at the delivery boundary differs from the approved payload");
-  if (p.frameId !== expected.view.frameId) return refusal("FRAME_CHANGED", "the target frame changed after the proposal", true);
+  if (!(expected.view.surface === "win32-window" && expected.view.grounding === "uia") && p.frameId !== expected.view.frameId) return refusal("FRAME_CHANGED", "the target frame changed after the proposal", true);
   const age = expected.now - p.frameCapturedAt;
   const maxAge = expected.policy.maxViewAgeMs ?? APP_PILOT_INPUT_VIEW_MAX_AGE_MS;
   if (!Number.isFinite(age) || age < 0 || age > maxAge || p.frameCapturedAt > p.observedAt) return refusal("STALE_TARGET_VIEW", "the delivery frame is stale; take a fresh observation", true);
