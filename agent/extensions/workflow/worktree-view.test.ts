@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import {
   ACTIVE_FRESHNESS_MS,
   READ_ONLY_NOTE,
+  buildCompactWorktreeRows,
   buildWorktreeView,
   formatWorktreeProgress,
   renderWorktreeNodeDetail,
@@ -427,4 +428,103 @@ test("the overlay key table refuses controls on unowned nodes", () => {
   assert.equal(worktreeOverlayAction("r", { selectedOwned: true }), "resume");
   assert.equal(worktreeOverlayAction("a", { selectedOwned: true }), "abort");
   assert.equal(worktreeOverlayAction("s", { selectedOwned: true }), "steer");
+});
+
+test("compact rows keep root + direct + live nested and drop history", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    node({ nodeId: "orch-aaaaaa", role: "orchestrator", parentNodeId: "root", status: "running" }),
+    node({ nodeId: "build-cccccc", role: "builder", parentNodeId: "orch-aaaaaa", status: "running" }),
+    node({ nodeId: "reviewer-bbbbbb", role: "reviewer", parentNodeId: "orch-aaaaaa", status: "reported" }),
+  ];
+  const view = buildWorktreeView(nodes as never, { now: 1 });
+  const compact = buildCompactWorktreeRows({
+    view,
+    runtime: [
+      { key: "root", role: "root", phase: "running", active: true, depth: 0 },
+      {
+        key: "orch-aaaaaa",
+        role: "orchestrator",
+        phase: "running",
+        active: true,
+        depth: 1,
+      },
+      {
+        key: "build-cccccc",
+        role: "builder",
+        phase: "paused",
+        active: false,
+        paused: true,
+        depth: 2,
+      },
+    ],
+  });
+  const ids = compact.rows.map((row) => row.node.nodeId);
+  assert.ok(ids.includes("root"));
+  assert.ok(ids.includes("orch-aaaaaa"));
+  assert.ok(ids.includes("build-cccccc"), "a paused nested row stays visible");
+  assert.ok(!ids.includes("reviewer-bbbbbb"), "history is excluded");
+  assert.ok(compact.hidden >= 1);
+});
+
+test("a paused nested row can never be pushed out by history", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    ...Array.from({ length: 12 }, (_, index) =>
+      node({
+        nodeId: `old-${index}`,
+        role: "builder",
+        parentNodeId: "root",
+        status: "reported",
+      }),
+    ),
+    node({ nodeId: "build-live", role: "builder", parentNodeId: "root", status: "paused" }),
+  ];
+  const view = buildWorktreeView(nodes as never, { now: 1 });
+  const compact = buildCompactWorktreeRows({
+    view,
+    runtime: [
+      { key: "root", role: "root", phase: "running", active: true, depth: 0 },
+      {
+        key: "build-live",
+        role: "builder",
+        phase: "paused",
+        active: false,
+        paused: true,
+        depth: 2,
+      },
+    ],
+    maxRows: 6,
+  });
+  assert.ok(
+    compact.rows.some((row) => row.node.nodeId === "build-live"),
+    "the live nested row survives the cap",
+  );
+});
+
+test("the widget renders the compact projection and reports hidden rows", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    node({ nodeId: "orch-aaaaaa", role: "orchestrator", parentNodeId: "root", status: "running" }),
+    node({ nodeId: "build-live", role: "builder", parentNodeId: "orch-aaaaaa", status: "paused" }),
+    node({ nodeId: "old-1", role: "builder", parentNodeId: "orch-aaaaaa", status: "reported" }),
+  ];
+  const view = buildWorktreeView(nodes as never, { now: 1 });
+  const compact = buildCompactWorktreeRows({
+    view,
+    runtime: [
+      { key: "root", role: "root", phase: "running", active: true, depth: 0 },
+      {
+        key: "build-live",
+        role: "builder",
+        phase: "paused",
+        active: false,
+        paused: true,
+        depth: 2,
+      },
+    ],
+  });
+  const lines = renderWorktreeWidget(view, compact);
+  assert.ok(lines.some((line) => line.includes("build-live")));
+  assert.ok(!lines.some((line) => line.includes("old-1")));
 });

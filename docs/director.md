@@ -211,11 +211,34 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
   `director_retry` preflights the role cap before mutating, refuses a failed
   review with `review_retry_requires_review`, and keeps a rejected artifact as
   `previousPlan`. `/director resume` without a paused child is refused.
-- `/director pause` aborts the in-flight turn and keeps the warm session;
-  `/director resume` waits for that abort to settle, marks the phase running,
-  and re-prompts with the queued steer (if any). `markResumed` runs before the
-  awaited re-prompt so the timeout clock applies again. Resume from
-  `question_pending` is refused — answer it with `director_answer`.
+- `/director pause` is **recursive**: it suspends every active owned session at
+  every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up, then
+  keeps each warm session. It records one memory-only scope and the durable run
+  phase `paused`; a `question_pending` pause keeps the open question without
+  prompting it. A cooperative stop is bounded: an unacknowledged stop is
+  `pausing` (with the blocking tools) and resume is refused until it settles.
+  `/director resume` releases the Director-wide scope first, then a single
+  independent pause; several independent pauses require `/director resume
+  <node-id>` or the overlay's `r` on that anchor. Resume only restarts work the
+  scope suspended and now free of every enclosing hold; a warm continuation is
+  role-correct (an Orchestrator finishes its row report, a Planner finishes with
+  `plan_ready`). Resume from `question_pending` restores the question and does
+  not prompt — answer it with `director_answer`.
+- **No automatic wake while paused.** The guarantee starts at the synchronous
+  pause fence: a queued Workflow callback that reaches its send boundary after
+  it sends nothing, and both the Director nudge coordinator and the retained
+  settlement observer are cancelled. A wake already handed to Pi *before* the
+  fence cannot be recalled (there is no supported selective dequeue); the
+  mutation fence (tool eligibility, Git, acceptance, mode exit) still prevents
+  that already-started turn from advancing held work. Real reports produced at
+  the boundary stay in the validated record path; resume settles/delivers the
+  one current result before considering a fresh prompt.
+- **Overlay parity.** The `/worktree` overlay consumes the same capability
+  matrix as the slash verbs: `p` pauses the selected coordinator and its
+  subtree (or a leaf); `r` releases only that anchor and cannot bypass an
+  enclosing hold; `a` aborts the whole Director run and is direct-child only;
+  `s` routes through the owning parent (Review `say`, Orchestrator `say`, or
+  Director steer) and never starts an idle turn. Refusals name their reason.
 - A reload marks a `running`/`paused` run `interrupted` (a live child cannot
   survive the reload), releases its child nodes `cancelled`, and refuses to
   silently resume a child.

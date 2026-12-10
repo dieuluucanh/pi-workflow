@@ -34,6 +34,7 @@ import {
   type InProcessChildSession,
   type InProcessChildSdkLoader,
 } from "./in-process-child.ts";
+import type { NestedRunPortLease } from "./director-nested-run-port.ts";
 import { checkProviderAuth, type ProviderAuthCheck } from "./provider-auth.ts";
 import {
   describeSeedResult,
@@ -211,6 +212,12 @@ export interface CreateIsolatedSessionOptions {
   ) => string;
   /** Injectable for tests; defaults to a real dynamic import. */
   loadSdk?: InProcessChildSdkLoader;
+  /**
+   * Memory-only nested-run lease. The shared factory stamps it on the live
+   * manager so the owning parent can observe and control this child across
+   * independent extension evaluations. A child without a lease is unchanged.
+   */
+  nestedRunLease?: NestedRunPortLease;
 }
 
 export interface CreateIsolatedSessionResult {
@@ -327,6 +334,9 @@ export async function createIsolatedSession(
       ...(options.sessionId === undefined
         ? {}
         : { sessionId: options.sessionId }),
+      ...(options.nestedRunLease === undefined
+        ? {}
+        : { nestedRunLease: options.nestedRunLease }),
       sessionIdPrefix: options.sessionIdPrefix ?? "isolated",
       ...(options.markerEnv === undefined
         ? {}

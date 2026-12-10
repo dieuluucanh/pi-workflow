@@ -668,14 +668,16 @@ export async function createWorkflowChild(
   }
   const plan = composition.plan;
   const roleLabel = input.role === "planner" ? "Planner" : "Orchestrator";
-  // A retained Orchestrator may own a native run in its OWN closure. Reserve a
-  // memory-only lease BEFORE bind and stamp it on the live manager, so the
-  // child extension attaches its reader and the parent handle can read it.
+  // A retained Planner/Orchestrator may own a native run or a Reviewer in its
+  // OWN closure. Reserve a memory-only lease BEFORE bind and stamp it on the
+  // live manager, so the child extension attaches its reader and the parent
+  // handle can read/control it. Recursive pause traverses these leases.
   const sessionId =
     input.sessionId ??
     `${input.role === "planner" ? "planner-child" : "orch-child"}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
-  const nestedRunLease: NestedRunPortLease | undefined =
-    input.role === "orchestrator" ? reserveNestedRunPort(sessionId) : undefined;
+  const nestedRunLease: NestedRunPortLease | undefined = reserveNestedRunPort(
+    sessionId,
+  );
   const releaseNestedRunLease = (): void => {
     if (!nestedRunLease) return;
     revokeNestedRunPort(nestedRunLease);

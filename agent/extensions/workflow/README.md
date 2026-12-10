@@ -228,6 +228,8 @@ decision; do not work around it by editing settings or adding exemptions. A
 runtime `no_report` / `unsupported_protocol_version` / `stale_settlement` is a
 Workflow defect state and is reported with a typed code and a diagnostic.
 
+**Recursive pause/resume.** `/director pause` suspends every active owned session at every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up and keeps each warm; `/director resume` releases the Director-wide scope first, then one independent pause (`/director resume <node-id>` for an ambiguous set). A cooperative stop is bounded: `pausing` names the blocking tools and resume is refused until the stop is proved. `/worktree` exercises the same capability matrix (`p` subtree/leaf, `r` anchored, `a` whole-run and direct-child only, `s` owner-routed), and compact views keep root + direct + live nested rows (paused included) while excluding history. **No automatic wake after the pause fence**; a send already handed to Pi before it cannot be recalled, but the mutation fence stops that turn from advancing held work.
+
 See [Director mode](../../docs/director.md).
 
 ## Orchestrator (experimental)

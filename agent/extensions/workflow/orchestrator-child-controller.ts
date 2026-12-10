@@ -34,6 +34,8 @@ import {
 } from "./orchestrator-evidence.ts";
 import type { TodoItem } from "./utils.ts";
 import type { OrchestratorFailureKind } from "./orchestrator-run.ts";
+import type { NestedRunPortLease } from "./director-nested-run-port.ts";
+import { requestChildStop } from "./child-session-control.ts";
 
 export type OrchestratorChildPhase =
   | "idle"
@@ -323,6 +325,12 @@ export interface OrchestratorChildPorts {
 
 export interface OrchestratorChildController {
   state(): OrchestratorChildState;
+  /**
+   * The live/prepared Build session's nested-run lease, when it has one. The
+   * owning Orchestrator instance uses it to publish this Build child in its
+   * own topology and to route a scoped pause/resume hop by hop.
+   */
+  nestedRunLease?(): NestedRunPortLease | undefined;
   /**
    * Read-only evidence for a stop recheck. It describes what this controller
    * still owns for the exact persisted intent; it never mutates the run,
@@ -1384,6 +1392,10 @@ export function createOrchestratorChildController(
       return { ...state, todos: [...state.todos] };
     },
 
+    nestedRunLease() {
+      return (child ?? prepared?.child)?.nestedRunLease;
+    },
+
     collectStopEvidence(intent) {
       if (
         intent.childSessionId &&
@@ -1718,15 +1730,44 @@ export function createOrchestratorChildController(
       });
       const target = child;
       if (target) {
-        try {
-          await target.abort();
-        } catch {
-          /* ignore */
+        // Cooperative, bounded: subscribe BEFORE the request, never await the
+        // raw abort unbounded, and report typed evidence instead of assuming
+        // the stop landed. A timeout keeps `requested`; the existing
+        // `agent_settled` handler upgrades it, and resume stays refused.
+        const stop = requestChildStop(target, {
+          timeoutMs: PAUSE_SETTLE_TIMEOUT_MS,
+          pendingToolCalls: () => target.pendingToolCalls?.() ?? [],
+          isCurrent: () => gen === generation,
+        });
+        const evidence = await stop.evidence;
+        if (gen !== generation) return true;
+        if (evidence.status === "settled") {
+          pauseState = "settled";
+          publish({ pausePending: false });
+          resolvePause();
+        } else {
+          // Still `requested`: keep the warm session, report the blocking
+          // tools, and let the settle upgrade (or a later recheck) finish it.
+          publish({
+            pausePending: true,
+            ...(evidence.status === "pausing" && evidence.blocking.length > 0
+              ? { lastError: undefined }
+              : {}),
+          });
+          void stop.settledLater.then((settled) => {
+            if (!settled || gen !== generation) return;
+            if (pauseState === "requested") {
+              pauseState = "settled";
+              publish({ pausePending: false });
+              resolvePause();
+            }
+          });
         }
+        return true;
       }
       if (gen !== generation) return true;
-      // `agent_settled` may already have completed the pause; this is the
-      // fallback for a host that resolves abort without that event.
+      // A starting child with no handle yet: the pause is recorded and the
+      // `agent_start` re-abort in the event handler applies it.
       pauseState = "settled";
       publish({ pausePending: false });
       resolvePause();

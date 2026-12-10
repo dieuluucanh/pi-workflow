@@ -188,6 +188,12 @@ export interface ReviewRuntimeDeps {
     scope: "reviewer" | "builder";
     message: string;
   }) => void;
+  /**
+   * Memory-only nested-run lease for a Director-owned reviewer. The owning
+   * instance publishes topology/control on it so the Director can pause and
+   * resume this reviewer without seeing its raw session.
+   */
+  nestedRunLease?: import("./director-nested-run-port.ts").NestedRunPortLease;
 }
 
 /**
@@ -1225,6 +1231,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           providerRetries: cfg.providerRetries,
           // Reuse the already-resolved module instead of importing twice.
           loadSdk: async () => sdk,
+          ...(deps.nestedRunLease === undefined
+            ? {}
+            : { nestedRunLease: deps.nestedRunLease }),
         };
         // Probed lazily, at creation time: the parent context is live here.
         const parentSurface = deps.parentProviders?.();

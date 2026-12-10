@@ -14,12 +14,16 @@ import {
   followUpChildSession,
   promptChildSession,
   waitForChildPauseSettlement,
+  requestChildStop,
   type ChildSessionControl,
 } from "./child-session-control.ts";
 
 function fakeChild(over: Partial<ChildSessionControl> = {}) {
   const calls: Array<{ name: string; text?: string }> = [];
-  let listener: ((event: unknown) => void) | undefined;
+  // A real child supports several subscribers (the evidence listener and the
+  // late-acknowledgement listener coexist); a single-slot fake would starve
+  // the first one.
+  const listeners = new Set<(event: unknown) => void>();
   let unsubscribed = 0;
   let streaming = false;
   const child: ChildSessionControl = {
@@ -34,10 +38,10 @@ function fakeChild(over: Partial<ChildSessionControl> = {}) {
     },
     isStreaming: () => streaming,
     subscribe: (next) => {
-      listener = next;
+      listeners.add(next);
       return () => {
         unsubscribed += 1;
-        listener = undefined;
+        listeners.delete(next);
       };
     },
     ...over,
@@ -46,7 +50,7 @@ function fakeChild(over: Partial<ChildSessionControl> = {}) {
     child,
     calls,
     emit(event: unknown) {
-      listener?.(event);
+      for (const listener of [...listeners]) listener(event);
     },
     setStreaming(value: boolean) {
       streaming = value;
@@ -101,4 +105,63 @@ test("the pause wait returns false on its bounded timeout and unsubscribes", asy
   assert.equal(await waitForChildPauseSettlement(fake.child, 250), false);
   assert.equal(Date.now() - started >= 200, true);
   assert.equal(fake.unsubscribed(), 1);
+});
+
+test("requestChildStop subscribes before the request and reports settled", async () => {
+  const fake = fakeChild();
+  fake.setStreaming(true);
+  const request = requestChildStop(fake.child, { timeoutMs: 5_000 });
+  assert.deepEqual(fake.calls, [{ name: "abort" }]);
+  fake.emit({ type: "agent_settled", aborted: true });
+  assert.deepEqual(await request.evidence, { status: "settled" });
+});
+
+test("a bounded timeout reports pausing with the blocking tools, not success", async () => {
+  // A host whose abort never acknowledges (a tool ignoring the signal) is the
+  // honest "still working" case; the bound reports pausing, never success.
+  const fake = fakeChild({
+    abort: () => new Promise<void>(() => {}),
+  });
+  fake.setStreaming(true);
+  const request = requestChildStop(fake.child, {
+    timeoutMs: 250,
+    pendingToolCalls: () => ["bash: npm test"],
+  });
+  const evidence = await request.evidence;
+  assert.equal(evidence.status, "pausing");
+  if (evidence.status === "pausing") {
+    assert.deepEqual(evidence.blocking, ["bash: npm test"]);
+  }
+});
+
+test("a late acknowledgement upgrades a pausing evidence exactly once", async () => {
+  const fake = fakeChild({
+    abort: () => new Promise<void>(() => {}),
+  });
+  fake.setStreaming(true);
+  const request = requestChildStop(fake.child, { timeoutMs: 250 });
+  assert.equal((await request.evidence).status, "pausing");
+  fake.emit({ type: "agent_settled", aborted: true });
+  assert.equal(await request.settledLater, true);
+});
+
+test("a superseded turn reports unconfirmed, never settled", async () => {
+  const fake = fakeChild();
+  fake.setStreaming(true);
+  let current = true;
+  const request = requestChildStop(fake.child, {
+    timeoutMs: 5_000,
+    isCurrent: () => current,
+  });
+  current = false;
+  fake.emit({ type: "agent_settled", aborted: true });
+  assert.deepEqual(await request.evidence, { status: "unconfirmed" });
+});
+
+test("a non-streaming child is settled without waiting", async () => {
+  const fake = fakeChild();
+  const started = Date.now();
+  const request = requestChildStop(fake.child, { timeoutMs: 5_000 });
+  assert.deepEqual(await request.evidence, { status: "settled" });
+  assert.equal(Date.now() - started < 500, true);
 });

@@ -126,6 +126,12 @@ export interface InProcessChildSession {
   followUp(text: string): Promise<void>;
   /** Cancel the in-flight run. Never throws. */
   abort(): Promise<void>;
+  /**
+   * Tool calls currently executing, when the SDK reports them or the event
+   * stream exposes start/end pairs. Used for truthful `pausing` evidence; an
+   * empty list is not proof that no tool is running.
+   */
+  pendingToolCalls?(): readonly string[];
   isStreaming(): boolean;
   /** Unsubscribe and release. Never throws, safe to call twice. */
   dispose(): void;
@@ -800,6 +806,9 @@ export function wrapAgentSession(
   let disposed = false;
   let releasePromise: Promise<void> | undefined;
   const unsubscribers: Array<() => void> = [];
+  /** Tool calls observed as started but not yet finished (bounded). */
+  const pendingTools = new Map<string, string>();
+  let toolSequence = 0;
   return {
     sessionId,
     ...(sessionFile === undefined ? {} : { sessionFile }),
@@ -836,7 +845,43 @@ export function wrapAgentSession(
       }
     },
     subscribe(listener) {
-      const un = s.subscribe(listener);
+      const un = s.subscribe((event: unknown) => {
+        // Track start/end pairs for truthful pause evidence. The upstream
+        // listener still receives every event unchanged.
+        const record =
+          event && typeof event === "object"
+            ? (event as Record<string, unknown>)
+            : undefined;
+        const type = typeof record?.type === "string" ? record.type : "";
+        if (type === "tool_execution_start") {
+          const name =
+            typeof record?.toolName === "string" ? record.toolName : "tool";
+          const id =
+            typeof record?.toolCallId === "string" && record.toolCallId
+              ? record.toolCallId
+              : `${name}@${(toolSequence += 1)}`;
+          pendingTools.set(id, name);
+        } else if (type === "tool_execution_end") {
+          const name =
+            typeof record?.toolName === "string" ? record.toolName : "";
+          const id =
+            typeof record?.toolCallId === "string" ? record.toolCallId : "";
+          if (id && pendingTools.has(id)) pendingTools.delete(id);
+          else {
+            for (const [key, value] of pendingTools) {
+              if (!name || value === name) {
+                pendingTools.delete(key);
+                break;
+              }
+            }
+          }
+        }
+        try {
+          listener(event);
+        } catch {
+          /* a listener failure must not break the child stream */
+        }
+      });
       if (disposed) {
         try {
           un();
@@ -885,6 +930,10 @@ export function wrapAgentSession(
     },
     isStreaming() {
       return !disposed && Boolean(s.isStreaming);
+    },
+    pendingToolCalls() {
+      if (disposed) return [];
+      return [...pendingTools.values()];
     },
     currentModel() {
       return disposed ? undefined : readRawChildModel(s);

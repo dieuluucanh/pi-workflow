@@ -1,96 +1,102 @@
 /**
- * Workflow Extension — Director control verbs.
- *
- * `/director pause|resume|steer` are thin wrappers over the controller
- * transitions and the tool validator; these tests pin the refusals and the
- * documented milestone-reset fallback without booting a host.
+ * `/director` grammar — verb table, parser, help, typo hints and prefix
+ * completions. Pure: no Pi/TUI/SDK.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  createDirectorChildController,
-} from "./director-child-controller.ts";
-import {
-  bindMilestones,
-  createDirectorRun,
-  directorCommandTransition,
-} from "./director-run.ts";
-import { validateDirectorToolInput } from "./director-tool-runtime.ts";
+  DIRECTOR_DESCRIPTION,
+  DIRECTOR_VERBS,
+  directorCompletionItems,
+  directorHelpLines,
+  directorUnknownVerb,
+  parseDirectorCommand,
+  suggestDirectorVerb,
+} from "./director-command.ts";
 
-function run() {
-  const created = createDirectorRun({
-    runId: "director-test",
-    roadmapPath: "/plans/roadmap.md",
-    roadmapHash: "hash",
-    gate: "roadmap",
-    createdAt: 1_000,
+test("the registered description names every verb and the pause/resume contract", () => {
+  for (const spec of DIRECTOR_VERBS) {
+    assert.match(DIRECTOR_DESCRIPTION, new RegExp(`\\b${spec.name}\\b`));
+  }
+  assert.match(DIRECTOR_DESCRIPTION, /pause\|resume/);
+});
+
+test("the parser resolves every declared verb and rejects unknown tokens", () => {
+  for (const spec of DIRECTOR_VERBS) {
+    assert.deepEqual(parseDirectorCommand(spec.name), {
+      kind: "verb",
+      verb: spec.name,
+    });
+  }
+  assert.deepEqual(parseDirectorCommand("  STATUS  "), {
+    kind: "verb",
+    verb: "status",
   });
-  const bound = bindMilestones(
-    created,
-    [{ text: "One" }, { text: "Two" }],
-    { maxMilestones: 12 },
+  assert.deepEqual(parseDirectorCommand("resume node-7"), {
+    kind: "verb",
+    verb: "resume",
+    arg: "node-7",
+  });
+  assert.deepEqual(parseDirectorCommand(""), { kind: "default" });
+  assert.deepEqual(parseDirectorCommand("typo"), { kind: "default" });
+});
+
+test("an unknown verb is reported, never treated as the default action", () => {
+  assert.equal(directorUnknownVerb("statsu"), "statsu");
+  assert.equal(directorUnknownVerb("status"), undefined);
+  assert.equal(suggestDirectorVerb("statsu"), "status");
+  assert.equal(suggestDirectorVerb("paus"), "pause");
+  assert.equal(suggestDirectorVerb("zzz"), undefined);
+});
+
+test("help lists every verb with a usage line", () => {
+  const lines = directorHelpLines();
+  for (const spec of DIRECTOR_VERBS) {
+    assert.ok(lines.includes(`  ${spec.usage}`), `${spec.usage} in help`);
+  }
+  const one = directorHelpLines("pause");
+  assert.ok(one.some((line) => line.includes("/director pause")));
+  assert.ok(!one.some((line) => line.includes("/director abort")));
+});
+
+test("completions filter by prefix after the command name", () => {
+  const items = directorCompletionItems("pa");
+  assert.deepEqual(
+    items.map((item) => item.value),
+    ["pause"],
   );
-  if (!bound.ok) throw new Error(bound.reason);
-  return bound.value;
-}
-
-test("pause is legal only from an active phase and resume only from paused", () => {
-  const controller = createDirectorChildController();
-  assert.equal(controller.markPaused().ok, false);
-  controller.begin("planner", "1");
-  assert.equal(controller.markPaused().ok, true);
-  assert.equal(controller.state().phase, "paused");
-  assert.equal(controller.markPaused().ok, false);
-  assert.equal(controller.markTimeout().ok, false);
-  assert.equal(controller.markResumed().ok, true);
-  assert.equal(controller.state().phase, "running");
-  assert.equal(controller.markResumed().ok, false);
+  const all = directorCompletionItems("");
+  assert.ok(all.some((item) => item.value === "resume"));
+  assert.ok(all.some((item) => item.description?.includes("/director resume")));
 });
 
-test("resume from question_pending is refused: answer it instead", () => {
-  const controller = createDirectorChildController();
-  controller.begin("planner", "1");
-  controller.markStarted();
-  assert.equal(controller.markQuestion("q-1").ok, true);
-  const paused = controller.markPaused();
-  assert.equal(paused.ok, true);
-  assert.equal(controller.markResumed().ok, true);
-  // The phase is running again, but the open question is the caller's job:
-  // answer() requires question_pending, so a resume cannot bypass it.
-  assert.equal(controller.answer().ok, false);
+test("an exact verb is not offered again, and steer stays free text", () => {
+  assert.deepEqual(directorCompletionItems("pause"), []);
+  assert.deepEqual(directorCompletionItems("steer hello"), []);
 });
 
-test("the resume verb keeps the milestone-reset fallback", () => {
-  const started = run();
-  const failed = {
-    ...started,
-    rows: started.rows.map((row, index) =>
-      index === 0 ? { ...row, status: "failed" as const } : row,
+test("resume and review complete owned anchors only", () => {
+  const items = directorCompletionItems("resume node", {
+    anchors: ["node-1", "other-2"],
+  });
+  assert.deepEqual(
+    items.map((item) => item.value),
+    ["resume node-1"],
+  );
+  assert.deepEqual(
+    directorCompletionItems("review ", { anchors: ["node-1"] }).map(
+      (item) => item.value,
     ),
-    currentRef: "1",
-  };
-  const resumed = directorCommandTransition(failed, "resume");
-  assert.equal(resumed.ok, true);
-  if (!resumed.ok) return;
-  assert.equal(resumed.value.rows[0]?.status, "pending");
-  assert.equal(resumed.value.phase, "running");
+    ["review node-1"],
+  );
 });
 
-test("steer validates a bounded non-empty instruction", () => {
-  assert.equal(validateDirectorToolInput("director_steer", {}).ok, false);
-  assert.equal(
-    validateDirectorToolInput("director_steer", { text: "   " }).ok,
-    false,
+test("help completes verb names", () => {
+  const items = directorCompletionItems("help re");
+  assert.deepEqual(
+    items.map((item) => item.value),
+    ["help resume", "help review", "help retry"],
   );
-  assert.equal(
-    validateDirectorToolInput("director_steer", { text: "x".repeat(2_001) }).ok,
-    false,
-  );
-  const ok = validateDirectorToolInput("director_steer", {
-    text: "re-read F2 acceptance",
-  });
-  assert.equal(ok.ok, true);
-  if (ok.ok) assert.equal(ok.value.text, "re-read F2 acceptance");
 });

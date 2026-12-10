@@ -63,6 +63,92 @@ export type DirectorNestedRunReader = () =>
   | DirectorNestedRunState
   | undefined;
 
+/** Managed Workflow roles the Director tree may own. */
+export type NestedRunRole = "planner" | "orchestrator" | "builder" | "reviewer";
+
+/**
+ * One node's owner-published phase. Disk status is history; this is the only
+ * liveness claim, and it belongs to the instance that actually owns the
+ * session. `phase` is the owner's own vocabulary (`running`, `paused`,
+ * `settling`, `pausing`, `reported`, `idle`, ...).
+ */
+export interface NestedRunNodeSnapshot {
+  sessionId: string;
+  /** Stable node identity when the parent minted one (`nodeId ?? sessionId`). */
+  nodeId?: string;
+  role: NestedRunRole;
+  /** 0 = direct Director child, 1 = its child, ... */
+  depth: number;
+  parentSessionId?: string;
+  phase: string;
+  /** True while the node owes active work (starting/running/pausing/settling). */
+  active: boolean;
+  /** True while this node's own pause owned by the control layer is in force. */
+  paused?: boolean;
+  /** Owning pause scope id, when this node is suspended by one. */
+  pauseScope?: string;
+  sampledAt: number;
+}
+
+/**
+ * A typed owner-side control result. Never a phase: the caller decides how to
+ * present `pausing`/`unconfirmed` and whether resuming is legal.
+ */
+export type NestedRunControlResult =
+  | { ok: true; status: "settled" }
+  | { ok: true; status: "pausing"; blocking?: readonly string[] }
+  | { ok: true; status: "resumed" }
+  | { ok: true; status: "delivered"; queued?: boolean }
+  | { ok: true; status: "noop"; reason: string }
+  | { ok: false; code: NestedRunControlCode; reason: string; blocking?: string };
+
+export type NestedRunControlCode =
+  | "ineligible"
+  | "stale"
+  | "unconfirmed"
+  | "busy"
+  | "not_owner";
+
+/**
+ * Owner-published control. Every method revalidates the owner's own lease and
+ * admission identity before touching a session, so a stale closure can never
+ * act on a successor child.
+ */
+export interface NestedRunOwnerControl {
+  /** Pause this node (and, for a coordinator, its owned subtree). */
+  pause?(scopeId: string): Promise<NestedRunControlResult>;
+  /** Resume only work this exact scope suspended. */
+  resume?(scopeId: string): Promise<NestedRunControlResult>;
+  /** Deliver a bounded note through the owning parent's normal rules. */
+  deliver?(text: string): Promise<NestedRunControlResult>;
+}
+
+/** One direct child as its owner sees it, with a revalidating control handle. */
+export interface NestedRunChildHandle {
+  /** `nodeId ?? sessionId` of the child. */
+  key: string;
+  sessionId: string;
+  role: NestedRunRole;
+  phase: string;
+  active: boolean;
+  paused?: boolean;
+  pauseScope?: string;
+  control?: NestedRunOwnerControl;
+  /** The child's own sampled descendants, when it owns any. */
+  children?: NestedRunChildHandle[];
+}
+
+/**
+ * The owner's read-only view of itself plus its direct children. A child
+ * handle carries a control closure owned by the parent that minted it, so the
+ * Director never receives another instance's raw session.
+ */
+export interface NestedRunTopology {
+  sampledAt: number;
+  self: NestedRunNodeSnapshot;
+  children: NestedRunChildHandle[];
+}
+
 /** Opaque cleanup a child publishes for its parent to claim. */
 export interface NestedRunCleanup {
   /** Awaitable descendant drain, run BEFORE the parent disposes the child. */
@@ -78,11 +164,16 @@ export interface ClaimedNestedRunCleanup extends NestedRunCleanup {}
 interface NestedRunLeaseState {
   reader?: DirectorNestedRunReader;
   cleanup?: NestedRunCleanup;
+  control?: NestedRunOwnerControl;
+  topology?: NestedRunTopologyReader;
   /** Single-flight drain: a retry re-observes the same promise. */
   drainPromise?: Promise<void>;
   at: number;
   revoked?: boolean;
 }
+
+/** A sampled, read-only topology projection published by the owning instance. */
+export type NestedRunTopologyReader = () => NestedRunTopology | undefined;
 
 export interface NestedRunPortLease {
   readonly sessionId: string;
@@ -183,6 +274,71 @@ export function hasNestedRunCleanup(
 }
 
 /**
+ * Publish this child's owner-side control. Refuses a revoked/mismatched lease
+ * so a late teardown can never install control on a successor.
+ */
+export function publishNestedRunControl(
+  lease: NestedRunPortLease | undefined,
+  control: NestedRunOwnerControl,
+): boolean {
+  if (!usable(lease)) return false;
+  if (
+    typeof control.pause !== "function" &&
+    typeof control.resume !== "function" &&
+    typeof control.deliver !== "function"
+  ) {
+    return false;
+  }
+  lease.state.control = control;
+  lease.state.at = Date.now();
+  return true;
+}
+
+/** Read this child's published control, if it still holds a usable lease. */
+export function claimNestedRunControl(
+  lease: NestedRunPortLease | undefined,
+): NestedRunOwnerControl | undefined {
+  if (!usable(lease)) return undefined;
+  return lease.state.control;
+}
+
+/** True when this exact lease still holds published control. */
+export function hasNestedRunControl(
+  lease: NestedRunPortLease | undefined,
+): boolean {
+  return usable(lease) && lease.state.control !== undefined;
+}
+
+/**
+ * Publish this child's owner-published topology (itself + direct children).
+ * A late teardown cannot install topology on a successor lease.
+ */
+export function publishNestedRunTopology(
+  lease: NestedRunPortLease | undefined,
+  reader: NestedRunTopologyReader,
+): boolean {
+  if (!usable(lease) || typeof reader !== "function") return false;
+  lease.state.topology = reader;
+  lease.state.at = Date.now();
+  return true;
+}
+
+/** Read the sampled topology. A revoked/mismatched lease is a miss. */
+export function readNestedRunTopology(
+  lease: NestedRunPortLease | undefined,
+): NestedRunTopology | undefined {
+  if (!usable(lease) || !lease.state.topology) return undefined;
+  try {
+    const topology = lease.state.topology();
+    if (!topology || typeof topology !== "object") return undefined;
+    if (!topology.self || !Array.isArray(topology.children)) return undefined;
+    return topology;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Claim this child's cleanup WITHOUT destroying it. The claim is retained so a
  * failed or timed-out drain stays reachable for a later recheck; the drain
  * itself is single-flight, so a retry never double-stops or double-tears-down.
@@ -242,6 +398,8 @@ export function revokeNestedRunPort(
   lease.state.revoked = true;
   lease.state.reader = undefined;
   lease.state.cleanup = undefined;
+  lease.state.control = undefined;
+  lease.state.topology = undefined;
   return true;
 }
 
@@ -250,6 +408,135 @@ export function hasNestedRunPort(
   lease: NestedRunPortLease | undefined,
 ): boolean {
   return usable(lease) && lease.state.reader !== undefined;
+}
+
+/**
+ * One recursive walk over the published owner graph. Depth is bounded so a
+ * corrupt/cyclic registration can never hang the UI. `path` is the chain of
+ * child keys from the direct child down to this node.
+ */
+export interface NestedRunTopologyNode {
+  key: string;
+  sessionId: string;
+  role: NestedRunRole;
+  depth: number;
+  phase: string;
+  active: boolean;
+  paused?: boolean;
+  pauseScope?: string;
+  parentSessionId?: string;
+  path: readonly string[];
+  nodeId?: string;
+  control?: NestedRunOwnerControl;
+}
+
+/**
+ * Flatten an owner graph top-down. The caller passes the top lease it already
+ * owns; each child handle carries the control minted by its parent, so an
+ * action can be routed hop by hop through the current owner.
+ */
+export function readNestedRunTopologyTree(
+  lease: NestedRunPortLease | undefined,
+  maxDepth = 4,
+): NestedRunTopologyNode[] {
+  const visited = new Set<string>();
+  const out: NestedRunTopologyNode[] = [];
+  const topology = readNestedRunTopology(lease);
+  if (!topology) return out;
+
+  const push = (
+    node: {
+      sessionId: string;
+      nodeId?: string;
+      role: NestedRunRole;
+      phase: string;
+      active: boolean;
+      paused?: boolean;
+      pauseScope?: string;
+      parentSessionId?: string;
+    },
+    depth: number,
+    path: readonly string[],
+    control: NestedRunOwnerControl | undefined,
+    parentSessionId: string | undefined,
+  ): void => {
+    if (visited.has(node.sessionId)) return;
+    visited.add(node.sessionId);
+    const parent = node.parentSessionId ?? parentSessionId;
+    out.push({
+      key: node.nodeId ?? node.sessionId,
+      sessionId: node.sessionId,
+      role: node.role,
+      depth,
+      phase: node.phase,
+      active: node.active,
+      ...(node.paused === true ? { paused: true } : {}),
+      ...(node.pauseScope === undefined ? {} : { pauseScope: node.pauseScope }),
+      ...(parent === undefined ? {} : { parentSessionId: parent }),
+      ...(node.nodeId === undefined ? {} : { nodeId: node.nodeId }),
+      path: [...path],
+      ...(control === undefined ? {} : { control }),
+    });
+  };
+
+  // Iterative breadth-first walk: bounded depth, no recursion.
+  let level: Array<{
+    self: NestedRunNodeSnapshot;
+    children: readonly NestedRunChildHandle[];
+    depth: number;
+    path: readonly string[];
+    control: NestedRunOwnerControl | undefined;
+  }> = [
+    { self: topology.self, children: topology.children, depth: 0, path: [], control: undefined },
+  ];
+  while (level.length > 0) {
+    const next: typeof level = [];
+    for (const entry of level) {
+      push(entry.self, entry.depth, entry.path, entry.control, undefined);
+      if (entry.depth >= maxDepth) continue;
+      for (const child of entry.children) {
+        if (visited.has(child.sessionId)) continue;
+        push(
+          {
+            sessionId: child.sessionId,
+            role: child.role,
+            phase: child.phase,
+            active: child.active,
+            ...(child.paused === true ? { paused: true } : {}),
+            ...(child.pauseScope === undefined
+              ? {}
+              : { pauseScope: child.pauseScope }),
+          },
+          entry.depth + 1,
+          [...entry.path, child.key],
+          child.control,
+          entry.self.sessionId,
+        );
+        if (child.children && child.children.length > 0) {
+          next.push({
+            self: {
+              sessionId: child.sessionId,
+              role: child.role,
+              depth: entry.depth + 1,
+              phase: child.phase,
+              active: child.active,
+              ...(child.paused === true ? { paused: true } : {}),
+              ...(child.pauseScope === undefined
+                ? {}
+                : { pauseScope: child.pauseScope }),
+              sampledAt: topology.sampledAt,
+            },
+            children: child.children,
+            depth: entry.depth + 1,
+            path: [...entry.path, child.key],
+            control: child.control,
+          });
+        }
+      }
+    }
+    level = next;
+  }
+  return out;
 }
 
 /**

@@ -30,7 +30,7 @@ export interface WorktreeCompletionItem {
 }
 
 const VERB_DESCRIPTIONS: Record<WorktreeVerb, string> = {
-  open: "live read-only tree + pause/resume/abort/steer controls",
+  open: "live tree + owner-routed pause/resume/steer; abort is the whole Director run (direct child only)",
   status: "compact status of this session's worktree",
   tree: "full indented tree (max 40 rows)",
   show: "detail for one node (read-only)",

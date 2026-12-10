@@ -21,6 +21,11 @@ import {
   reserveNestedRunPort,
   revokeNestedRunPort,
   stampNestedRunLease,
+  publishNestedRunTopology,
+  readNestedRunTopologyTree,
+  publishNestedRunControl,
+  claimNestedRunControl,
+  hasNestedRunControl,
 } from "./director-nested-run-port.ts";
 
 function manager(): Record<string, unknown> {
@@ -106,4 +111,113 @@ test("a replacement lease is isolated from the revoked one", () => {
   }));
   assert.equal(revokeNestedRunPort(oldLease), false);
   assert.equal(readNestedRunState(next)?.sampledAt, 2);
+});
+
+test("owner topology round-trips and flattens hop by hop", () => {
+  const top = reserveNestedRunPort("orch-1");
+  const build = reserveNestedRunPort("build-1");
+  const reviewer = reserveNestedRunPort("rev-1");
+
+  publishNestedRunTopology(top, () => ({
+    sampledAt: 1,
+    self: {
+      sessionId: "orch-1",
+      nodeId: "node-orch",
+      role: "orchestrator",
+      depth: 0,
+      phase: "running",
+      active: true,
+      sampledAt: 1,
+    },
+    children: [
+      {
+        key: "build-1",
+        sessionId: "build-1",
+        role: "builder",
+        phase: "running",
+        active: true,
+      },
+    ],
+  }));
+  // Build is a leaf, but it may still publish its own (empty) topology.
+  publishNestedRunTopology(build, () => ({
+    sampledAt: 1,
+    self: {
+      sessionId: "build-1",
+      role: "builder",
+      depth: 0,
+      phase: "running",
+      active: true,
+      sampledAt: 1,
+    },
+    children: [],
+  }));
+  publishNestedRunTopology(reviewer, () => undefined);
+
+  const tree = readNestedRunTopologyTree(top);
+  assert.deepEqual(
+    tree.map((node) => [node.sessionId, node.role, node.depth]),
+    [
+      ["orch-1", "orchestrator", 0],
+      ["build-1", "builder", 1],
+    ],
+  );
+  assert.equal(tree[1]?.parentSessionId, "orch-1");
+  // A revoked lease is a miss, never another child's state.
+  assert.equal(revokeNestedRunPort(top), true);
+  assert.deepEqual(readNestedRunTopologyTree(top), []);
+});
+
+test("topology is bounded by depth and never cycles", () => {
+  const a = reserveNestedRunPort("a");
+  const b = reserveNestedRunPort("b");
+  const topologyOf = (id: string, child?: string) => () => ({
+    sampledAt: 1,
+    self: {
+      sessionId: id,
+      role: "orchestrator" as const,
+      depth: 0,
+      phase: "running",
+      active: true,
+      sampledAt: 1,
+    },
+    children: child
+      ? [
+          {
+            key: child,
+            sessionId: child,
+            role: "builder" as const,
+            phase: "running",
+            active: true,
+            children: [
+              {
+                key: id,
+                sessionId: id,
+                role: "orchestrator" as const,
+                phase: "running",
+                active: true,
+              },
+            ],
+          },
+        ]
+      : [],
+  });
+  publishNestedRunTopology(a, topologyOf("a", "b"));
+  publishNestedRunTopology(b, topologyOf("b", "a"));
+  const tree = readNestedRunTopologyTree(a, 3);
+  assert.equal(new Set(tree.map((node) => node.sessionId)).size, tree.length);
+  assert.ok(tree.length <= 4);
+});
+
+test("control is claimed only while the exact lease is usable", () => {
+  const lease = reserveNestedRunPort("child-1");
+  const control = {
+    pause: async () => ({ ok: true as const, status: "settled" as const }),
+  };
+  assert.equal(publishNestedRunControl(lease, control), true);
+  assert.equal(claimNestedRunControl(lease), control);
+  assert.equal(hasNestedRunControl(lease), true);
+  revokeNestedRunPort(lease);
+  assert.equal(claimNestedRunControl(lease), undefined);
+  assert.equal(publishNestedRunControl(lease, control), false);
 });

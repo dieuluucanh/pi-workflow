@@ -929,7 +929,15 @@ export function closeDirectorMilestone(
   };
 }
 
-export type DirectorCommandVerb = "resume" | "retry" | "abort" | "skip";
+export type DirectorCommandVerb =
+  | "resume"
+  | "retry"
+  | "abort"
+  | "skip"
+  /** Phase-only warm pause: preserve every milestone row. */
+  | "pause"
+  /** Phase-only warm resume: restore the prior legal phase, keep rows. */
+  | "resume-phase";
 
 /** Pure `/director <verb>` transition. The caller owns child disposal. */
 export function directorCommandTransition(
@@ -937,6 +945,37 @@ export function directorCommandTransition(
   verb: DirectorCommandVerb,
   now = Date.now(),
 ): DirectorRunValidation<DirectorRun> {
+  // Warm pause/resume are PHASE-ONLY: they never reset an open row (the legacy
+  // `resume` case does) and never discard attempt/report history. They are the
+  // durable projection of the in-memory tree-control scope.
+  if (verb === "pause") {
+    if (run.phase === "complete" || run.phase === "incomplete") {
+      return { ok: false, reason: `the run is ${run.phase}` };
+    }
+    if (run.phase === "paused") return { ok: true, value: run };
+    return {
+      ok: true,
+      value: { ...run, phase: "paused", updatedAt: now },
+    };
+  }
+  if (verb === "resume-phase") {
+    if (run.phase !== "paused") return { ok: true, value: run };
+    const hasOpenRow = run.rows.some(
+      (row) =>
+        row.status !== "accepted" &&
+        row.status !== "skipped" &&
+        row.status !== "failed" &&
+        row.status !== "interrupted",
+    );
+    return {
+      ok: true,
+      value: {
+        ...run,
+        phase: hasOpenRow ? "running" : "ready",
+        updatedAt: now,
+      },
+    };
+  }
   if (verb === "skip") {
     const target = firstUnresolvedRow(run);
     if (!target) return { ok: false, reason: "no open milestone to skip" };

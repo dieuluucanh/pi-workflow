@@ -40,6 +40,7 @@ import {
 } from "./review-providers.ts";
 import type { InProcessChildSession } from "./in-process-child.ts";
 import { createIsolatedSession } from "./isolated-session.ts";
+import type { NestedRunPortLease } from "./director-nested-run-port.ts";
 
 /** Type-only handle on the Pi SDK. Erased at compile time. */
 export type PiCodingAgentSdk = typeof import("@earendil-works/pi-coding-agent");
@@ -2912,6 +2913,8 @@ export interface CreateReviewSessionOptions {
   sessionManager?: (sdk: unknown, sessionId: string) => unknown;
   /** Injectable for tests; defaults to a real dynamic import. */
   loadSdk?: ReviewSdkLoader;
+  /** Memory-only nested-run lease for a Director-owned reviewer. */
+  nestedRunLease?: NestedRunPortLease;
 }
 
 export interface CreateReviewSessionResult {
@@ -2987,6 +2990,9 @@ export async function createReviewSession(
     ...(options.sessionManager === undefined
       ? {}
       : { sessionManager: options.sessionManager }),
+    ...(options.nestedRunLease === undefined
+      ? {}
+      : { nestedRunLease: options.nestedRunLease }),
     loadSdk: options.loadSdk,
   });
 

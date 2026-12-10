@@ -227,14 +227,107 @@ function rowLine(row: WorktreeViewRow): string {
   );
 }
 
+/** A live node the owner published (see the nested-run port). */
+export interface CompactRuntimeNode {
+  key: string;
+  role: string;
+  phase: string;
+  active: boolean;
+  paused?: boolean;
+  depth: number;
+  parentKey?: string;
+}
+
+/** Phases that belong in the compact view (can still act or be resumed). */
+const COMPACT_LIVE_PHASES = new Set([
+  "starting",
+  "running",
+  "pausing",
+  "paused",
+  "settling",
+]);
+
+export interface CompactWorktreeInput {
+  view: WorktreeView;
+  /** Owner-published runtime nodes; absent means "store only". */
+  runtime?: readonly CompactRuntimeNode[];
+  maxRows?: number;
+}
+
+export interface CompactWorktreeResult {
+  rows: WorktreeViewRow[];
+  /** Rows omitted by the budget or because they are historical. */
+  hidden: number;
+  /** Live rows in the compact selection. */
+  live: number;
+}
+
+/**
+ * The compact projection every surface shares: root + direct children, plus
+ * their live nested sessions (including a long-idle paused one). Historical
+ * nested rows are excluded here and remain in the full tree/expanded overlay.
+ *
+ * Composition happens BEFORE the display cap, so a fresh live row can never be
+ * pushed out by history filling the budget.
+ */
+export function buildCompactWorktreeRows(
+  input: CompactWorktreeInput,
+): CompactWorktreeResult {
+  const runtime = new Map(
+    (input.runtime ?? []).map((node) => [node.key, node]),
+  );
+  const kept: WorktreeViewRow[] = [];
+  let hidden = 0;
+  let live = 0;
+  for (const row of input.view.rows) {
+    const node = runtime.get(row.node.nodeId);
+    const livePhase =
+      node !== undefined && COMPACT_LIVE_PHASES.has(node.phase);
+    if (row.depth <= 1 || livePhase) {
+      kept.push(row);
+      if (node?.active === true || node?.phase === "paused") live += 1;
+    } else {
+      hidden += 1;
+    }
+  }
+  const budget = Math.max(
+    2,
+    Math.trunc(input.maxRows ?? WORKTREE_LIMITS.maxWidgetLines),
+  );
+  if (kept.length <= budget) {
+    return { rows: kept, hidden: hidden + input.view.hidden, live };
+  }
+  return {
+    rows: kept.slice(0, budget),
+    hidden: hidden + input.view.hidden + (kept.length - budget),
+    live,
+  };
+}
+
 /**
  * The pinned widget: one header line plus either the full indented tree (idle)
  * or the active node's ancestor path (compact, while a child is live).
  */
-export function renderWorktreeWidget(view: WorktreeView): string[] {
+export function renderWorktreeWidget(
+  view: WorktreeView,
+  compact?: CompactWorktreeResult,
+): string[] {
   const header = renderWorktreeHeader(view);
   if (header === undefined) return [];
   const budget = WORKTREE_LIMITS.maxWidgetLines;
+  // A runtime-aware compact projection wins: root + direct + live nested,
+  // with history excluded before the cap. It never hides its own resume target.
+  if (compact !== undefined) {
+    const lines = [header, ...compact.rows.map(rowLine)];
+    if (compact.hidden > 0) lines.push(`… ${compact.hidden} more`);
+    if (lines.length <= budget) return lines;
+    const shown = Math.max(0, budget - 2);
+    return [
+      header,
+      ...compact.rows.slice(0, shown).map(rowLine),
+      `… ${compact.hidden + (compact.rows.length - shown)} more`,
+    ];
+  }
   const active = view.rows.find((row) => row.active);
   const live = view.rows.some((row) => isLiveStatus(row.node.status));
   if (live && active !== undefined) {

@@ -481,6 +481,39 @@ import {
   recordDirectorReview,
   type DirectorReviewRecord,
 } from "./director-review.ts";
+import {
+  directorReviewResumeAdmission,
+  reviewPauseAdmission,
+  type DirectorReviewOperation,
+} from "./review-owner-control.ts";
+import {
+  buildCompactWorktreeRows,
+} from "./worktree-view.ts";
+import {
+  buildOverlayRows,
+  createWorktreeOverlayController,
+  hintFor,
+  overlayKeyAction,
+  paintOverlayLine,
+  visibleSlice,
+} from "./worktree-overlay.ts";
+import {
+  DIRECTOR_DESCRIPTION,
+  directorCompletionItems,
+  directorHelpLines,
+  directorUnknownVerb,
+  parseDirectorCommand,
+  suggestDirectorVerb,
+} from "./director-command.ts";
+import {
+  acquireTreeScope,
+  createTreeControlState,
+  planTreeResume,
+  releaseTreeScopes,
+  settleTreeScope,
+  shouldDeliverAutomaticWake,
+  type TreePauseScope,
+} from "./director-tree-control.ts";
 import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
 import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
 import {
@@ -550,8 +583,16 @@ import {
   attachNestedRunReader,
   publishNestedRunCleanup,
   claimNestedRunCleanup,
+  publishNestedRunTopology,
+  readNestedRunTopologyTree,
+  reserveNestedRunPort,
   type DirectorNestedRunState,
   type NestedRunPortLease,
+  type NestedRunChildHandle,
+  type NestedRunNodeSnapshot,
+  type NestedRunRole,
+  type NestedRunTopology,
+  type NestedRunControlResult,
 } from "./director-nested-run-port.ts";
 import {
   buildModeTools,
@@ -782,6 +823,7 @@ import { createReviewRuntime, type ReviewRuntime } from "./review-runtime.ts";
 import {
   abortChildSession,
   promptChildSession,
+  requestChildStop,
   waitForChildPauseSettlement,
 } from "./child-session-control.ts";
 import { readWorktreeEnabled } from "./worktree-config.ts";
@@ -809,7 +851,6 @@ import {
   renderWorktreeStatus,
   renderWorktreeTree,
   renderWorktreeWidget,
-  worktreeOverlayAction,
 } from "./worktree-view.ts";
 import {
   disabledWorktreeNotice,
@@ -1398,6 +1439,23 @@ export default function workflowExtension(
     if (!orchestratorContinuity) {
       orchestratorContinuity = createOrchestratorContinuity({
         send: (value) => {
+          // A paused/handed-off run never delivers an automatic wake. The
+          // report itself is already recorded in the run; this gate only
+          // stops the root turn it would start.
+          if (
+            !shouldDeliverAutomaticWake({
+              ...(orchestratorRun?.phase === undefined
+                ? {}
+                : { runPhase: String(orchestratorRun.phase) }),
+              ...(orchestratorChild?.state().phase === undefined
+                ? {}
+                : { childPhase: orchestratorChild.state().phase }),
+              scheduledEpoch: directorWakeEpoch,
+              currentEpoch: directorWakeEpoch,
+            })
+          ) {
+            return;
+          }
           try {
             void (pi as any).sendMessage?.(
               {
@@ -1457,6 +1515,12 @@ export default function workflowExtension(
     if (!directorContinuity) {
       directorContinuity = createOrchestratorContinuity({
         send: (value) => {
+          if (
+            directorChild?.state().phase === "paused" ||
+            directorRun?.phase === "paused"
+          ) {
+            return;
+          }
           try {
             void (pi as any).sendMessage?.(
               {
@@ -1628,8 +1692,18 @@ export default function workflowExtension(
     text: string,
     nextAction?: string,
   ): void {
+    // A paused run never receives an automatic wake. This is the first half of
+    // the fence; the send closure below re-checks the epoch and phase so an
+    // already-queued callback cannot start a root turn after the pause.
+    if (
+      directorChild?.state().phase === "paused" ||
+      directorRun?.phase === "paused"
+    ) {
+      return;
+    }
     const coordinator = directorContinuityFor(currentSessionCtx);
     if (!coordinator) return;
+    const pauseEpoch = directorWakeEpoch;
     const run = directorRun;
     const row = run?.rows.find((candidate) => candidate.ref === ref);
     const state = directorChild?.state();
@@ -1659,6 +1733,9 @@ export default function workflowExtension(
         const expectedTurn = state?.turnToken ?? row?.currentTurnToken;
         if (
           !currentRow ||
+          pauseEpoch !== directorWakeEpoch ||
+          current?.phase === "paused" ||
+          directorRun?.phase === "paused" ||
           (expectedAttempt !== undefined && current?.attemptId !== expectedAttempt) ||
           (expectedTurn !== undefined && current?.turnToken !== expectedTurn)
         ) {
@@ -1887,6 +1964,7 @@ export default function workflowExtension(
         readNestedRunState?(): DirectorNestedRunState | undefined;
         readonly nestedRunLease?: NestedRunPortLease;
         sessionFile?: string;
+        pendingToolCalls?(): readonly string[];
       }
     | undefined;
   /** Persistent re-check of a retained nested child across its own turns. */
@@ -1895,6 +1973,18 @@ export default function workflowExtension(
   let nestedRunLease: NestedRunPortLease | undefined;
   /** This child's live manager, used to read the admitted turn binding. */
   let nestedRunManager: unknown;
+  /** Memory-only lease owned by THIS instance for its Reviewer child. */
+  let reviewerNestedLease: NestedRunPortLease | undefined;
+  /**
+   * Memory-only pause bookkeeping. `directorPauseSettled` is the verified
+   * acknowledgement of the last pause; `directorWakeEpoch` invalidates every
+   * automatic wake scheduled before the fence was acquired. Neither is
+   * persisted: a reload marks the run interrupted, not warm-resumable.
+   */
+  let directorPauseSettled = true;
+  let directorWakeEpoch = 0;
+  /** Memory-only scope ledger shared by the slash verbs and the overlay. */
+  const directorTreeControl = createTreeControlState();
   /** A steer delivered while the child was paused; handed to the resume. */
   let directorChildQueuedNote: string | undefined;
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
@@ -4244,6 +4334,13 @@ export default function workflowExtension(
         artifactSha256: string;
       }
     | undefined;
+  /**
+   * A paused Director-owned exact-artifact audit. Retained across pause so the
+   * SAME warm round/scope is re-audited; a changed artifact or row invalidates
+   * it (the caller then takes a fresh, separately admitted audit). Memory-only:
+   * a reload drops it, so a stale audit can never be resumed after restart.
+   */
+  let directorReviewOperation: DirectorReviewOperation | undefined;
 
   /**
    * Resolve the reviewer role's model (planner fallback when unset).
@@ -4676,7 +4773,24 @@ export default function workflowExtension(
         activeNodeId: activeWorktreeNodeId(),
         now: Date.now(),
       });
-      lines = renderWorktreeWidget(view);
+      // Compact form: root + direct children + their LIVE nested sessions
+      // (paused included), history excluded. Owner-published liveness wins
+      // over the store's last known status.
+      const runtime = directorOwnedTree().map((node) => ({
+        key: node.key,
+        role: node.role,
+        phase: node.phase,
+        active: node.active,
+        ...(node.paused === true ? { paused: true } : {}),
+        depth: node.depth,
+        ...(node.parentSessionId === undefined
+          ? {}
+          : { parentKey: node.parentSessionId }),
+      }));
+      lines = renderWorktreeWidget(
+        view,
+        buildCompactWorktreeRows({ view, runtime }),
+      );
     } else if (directorRun !== undefined) {
       // No node store (the opt-in is explicitly off, or nothing prepared yet):
       // one truthful run line instead of an empty panel.
@@ -5326,9 +5440,17 @@ export default function workflowExtension(
     const agentDir = reviewAgentDir();
     const worktree = readWorktreeEnabled(cwd, agentDir);
     ensureRoleConfig(cwd);
+    // A Planner child owns its Reviewer. Mint the reviewer's lease here so the
+    // reviewer appears in this instance's owner topology and a Director pause
+    // can traverse Planner → Reviewer hop by hop.
+    const reviewerLease =
+      sessionLineage?.role === "planner"
+        ? acquireReviewerNestedLease("reviewer")
+        : undefined;
     reviewRuntime = createReviewRuntime({
       cwd,
       agentDir,
+      ...(reviewerLease === undefined ? {} : { nestedRunLease: reviewerLease }),
       // The reviewer is an isolated session: hand it the parent's deny layer
       // (sensitive extras + excludePaths) and read grants so its guarded
       // read/grep/find/ls and review_bash cannot see an excluded tree.
@@ -8779,6 +8901,17 @@ export default function workflowExtension(
   ): Promise<void> {
     // Manual control: pause works whether or not Review Mode is on.
     // Gate only on round ownership below — no `enabled` check here.
+    const pauseAdmission = reviewPauseAdmission({
+      activeRound: activeReview !== undefined,
+      paused: currentPausedReview() !== undefined,
+    });
+    if (pauseAdmission.ok && pauseAdmission.alreadyPaused) {
+      ctx.ui.notify(
+        "Review is already paused — /review resume to continue, /review abort to stop.",
+        "info",
+      );
+      return;
+    }
     if (!activeReview) {
       let notice = "No review round running.";
       if (currentPausedReview()) {
@@ -8808,6 +8941,16 @@ export default function workflowExtension(
     parsed: Extract<ReviewInvocation, { kind: "verb" }>,
     ctx: ExtensionContext,
   ): Promise<void> {
+    // A retained Director exact-artifact audit keeps its own scope and round
+    // identity. Manual resume must never re-run it as an ordinary manual round
+    // (that would lose the no-write scope and the sole recordDirectorReview
+    // path). Resume it through the Director adapter instead.
+    if (directorReviewOperation) {
+      const ref = directorReviewOperation.ref;
+      const reviewed = await runDirectorReview(ref);
+      ctx.ui.notify(reviewed.text, reviewed.ok ? "info" : "warning");
+      return;
+    }
     // Manual control: resume works whether or not Review Mode is on.
     // Gate only on paused-session state below — no `enabled` check here.
     const paused = currentPausedReview();
@@ -12994,10 +13137,31 @@ export default function workflowExtension(
 
   try {
     pi.registerCommand("director", {
-      description:
-        "Director mode: author a roadmap, then dispatch Planner/Orchestrator children",
+      description: DIRECTOR_DESCRIPTION,
+      getArgumentCompletions: (prefix: string) =>
+        directorCompletionItems(prefix, {
+          anchors: [
+            ...(directorChildNodeId ? [directorChildNodeId] : []),
+            ...directorOwnedTree().map((node) => node.key),
+          ],
+        }),
       handler: async (args: string, ctx: any) => {
-        const verb = String(args ?? "").trim().split(/\s+/)[0] ?? "";
+        const raw = String(args ?? "");
+        const parsed = parseDirectorCommand(raw);
+        const unknown = directorUnknownVerb(raw);
+        if (unknown !== undefined) {
+          const hint = suggestDirectorVerb(unknown);
+          ctx.ui.notify(
+            `Unknown Director verb "${unknown}"${hint ? ` — did you mean /director ${hint}?` : ""}\n${directorHelpLines().join("\n")}`,
+            "warning",
+          );
+          return;
+        }
+        if (parsed.kind === "verb" && parsed.verb === "help") {
+          ctx.ui.notify(directorHelpLines(parsed.arg).join("\n"), "info");
+          return;
+        }
+        const verb = parsed.kind === "verb" ? parsed.verb : "";
         if (!directorRun) {
           if (verb === "" || verb === "start") {
             // Visible Director authoring: reuse Plan's entry effects through
@@ -13047,6 +13211,25 @@ export default function workflowExtension(
         if (["retry", "resume", "abort", "skip"].includes(verb)) {
           const run = directorRun;
           if (!run) return;
+          // `resume <node-id>` targets one anchor; a bare resume keeps the
+          // fixed order (Director-wide first, then a single independent pause).
+          if (verb === "resume" && parsed.kind === "verb" && parsed.arg) {
+            const plan = planTreeResume(directorTreeControl, parsed.arg);
+            if (!plan.ok) {
+              const resumed = await resumeDirectorChild();
+              ctx.ui.notify(
+                plan.anchors?.length
+                  ? `${plan.reason} Anchors: ${plan.anchors.join(", ")}.`
+                  : plan.reason,
+                "warning",
+              );
+              void resumed;
+              return;
+            }
+            const resumed = await resumeDirectorChild(parsed.arg);
+            ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
+            return;
+          }
           if (verb === "resume" && directorChild?.state().phase === "paused") {
             const resumed = await resumeDirectorChild();
             ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
@@ -20087,6 +20270,13 @@ export default function workflowExtension(
         text: `The Planner is ${phase}, not paused.`,
       };
     }
+    if (!directorPauseSettled) {
+      return {
+        ok: false,
+        code: "settling",
+        text: "The pause has not been acknowledged yet (its turn is still settling); resume is refused until the stop is proved.",
+      };
+    }
     const settled = await waitForChildPauseSettlement(
       child,
       DIRECTOR_PAUSE_SETTLE_MS,
@@ -20098,17 +20288,68 @@ export default function workflowExtension(
         text: "The pause is still settling; retry the resume.",
       };
     }
+    // A question_pending pause owns no turn: restore the question instead of
+    // prompting. Only director_answer may advance it.
+    if (controller.state().phase === "question_pending") {
+      const restored = controller.markResumed();
+      if (!restored.ok) return { ok: false, code: "state", text: restored.error };
+      directorPauseSettled = true;
+      persistState();
+      updateStatusIfBound();
+      return {
+        ok: true,
+        text: "Resumed; the open question is still waiting for director_answer.",
+      };
+    }
+    // Resume only what these controls suspended, in the fixed order: the
+    // Director-wide scope first, then a single independent pause. Anything
+    // else is ambiguous and names its anchors instead of guessing.
+    const resumePlan = planTreeResume(directorTreeControl);
+    if (!resumePlan.ok) {
+      return {
+        ok: false,
+        code: "ambiguous_resume",
+        text: resumePlan.anchors?.length
+          ? `${resumePlan.reason} Anchors: ${resumePlan.anchors.join(", ")}.`
+          : resumePlan.reason,
+      };
+    }
+    const resumeScopes: TreePauseScope[] = resumePlan.scopes;
+    for (const scope of resumeScopes) {
+      for (const node of [...directorOwnedTree()].reverse()) {
+        if (!node.control?.resume) continue;
+        try {
+          await node.control.resume(scope.scopeId);
+        } catch {
+          /* the direct child's own resume below is the authoritative path */
+        }
+      }
+    }
     const resumed = controller.markResumed();
     if (!resumed.ok) {
       return { ok: false, code: "state", text: resumed.error };
     }
+    if (resumeScopes.length > 0) {
+      releaseTreeScopes(directorTreeControl, resumeScopes);
+    }
+    if (directorRun) {
+      const running = directorCommandTransition(directorRun, "resume-phase");
+      if (running.ok && running.value.phase !== directorRun.phase) {
+        directorRun = running.value;
+      }
+    }
+    directorPauseSettled = true;
     consumeDirectorDecision();
     persistState();
     updateStatusIfBound();
-    const text =
-      note?.trim() ||
-      directorChildQueuedNote ||
-      "Continue the assigned milestone from where you stopped. Finish with plan_ready or a question.";
+    // Role-correct continuation: an Orchestrator must not be told to finish
+    // with plan_ready, and a Planner must not be told to finish a row.
+    const role = controller.state().kind;
+    const fallbackText =
+      role === "orchestrator"
+        ? "Continue the assigned row from where you stopped. Keep your task-local TODO list current, then finish with the row report."
+        : "Continue the assigned milestone from where you stopped. Finish with plan_ready or a question.";
+    const text = note?.trim() || directorChildQueuedNote || fallbackText;
     directorChildQueuedNote = undefined;
     return launchDirectorChildTurn({
       ref: controller.state().milestoneRef,
@@ -20191,7 +20432,7 @@ export default function workflowExtension(
     return { ok: true, text: "Instruction delivered to the live child." };
   }
 
-  /** Pause a running Director child: mark paused, then abort the turn. */
+  /** Pause a running Director child: mark paused, then cooperatively stop it. */
   async function pauseDirectorChild(): Promise<{
     ok: boolean;
     text: string;
@@ -20203,18 +20444,104 @@ export default function workflowExtension(
       return { ok: false, text: "No Director child is bound." };
     }
     const phase = controller.state().phase;
-    if (phase !== "starting" && phase !== "running") {
+    if (
+      phase !== "starting" &&
+      phase !== "running" &&
+      phase !== "question_pending"
+    ) {
       return {
         ok: false,
-        text: `The child is ${phase}; only a running turn can be paused.`,
+        text: `The child is ${phase}; only an active turn or a pending question can be paused.`,
       };
     }
     const marked = controller.markPaused();
     if (!marked.ok) return { ok: false, text: marked.error };
+    // Both automatic-wake owners must stop: the nudge coordinator AND the
+    // retained-settlement observer with its own deadline.
     consumeDirectorDecision();
-    await abortChildSession(child);
-    const settled = settlePlannerRecord(controller.state().milestoneRef);
-    return { ok: true, text: settled.text, details: settled.details };
+    directorContinuation?.cancel();
+    directorContinuation = undefined;
+    directorWakeEpoch += 1;
+    // One global scope covers the direct child and every live descendant the
+    // owner graph reports. The durable run phase records the pause; the scope
+    // ledger records WHO suspended what (memory-only, reload = interrupted).
+    const ownedTree = directorOwnedTree();
+    const childKey =
+      directorChildNodeId ??
+      (child as { sessionId?: string }).sessionId ??
+      "director-child";
+    const acq = acquireTreeScope(directorTreeControl, {
+      kind: "global",
+      anchor: "root",
+      nodeKeys: [childKey, ...ownedTree.map((node) => node.key)],
+    });
+    const scopeId = acq.ok ? acq.scope.scopeId : "global";
+    if (directorRun) {
+      const paused = directorCommandTransition(directorRun, "pause");
+      if (paused.ok) {
+        directorRun = paused.value;
+        persistState();
+      }
+    }
+    // Bottom-up: suspend the nested sessions through the control their OWNER
+    // published, never by reaching into another instance's session.
+    for (const node of [...ownedTree].reverse()) {
+      if (!node.control?.pause) continue;
+      try {
+        await node.control.pause(scopeId);
+      } catch {
+        /* the direct child's own stop below is the authoritative path */
+      }
+    }
+    // A pending question owns no turn: freezing it needs no abort, and resume
+    // must restore the question without prompting.
+    if (phase === "question_pending") {
+      const settled = settlePlannerRecord(controller.state().milestoneRef);
+      return {
+        ok: true,
+        text: `${settled.text} The open question is preserved; answer it with director_answer.`,
+        details: settled.details,
+      };
+    }
+    // Cooperative and bounded: a timeout is `pausing`, never success. The
+    // paused phase stays recorded; resume refuses until settlement is proved.
+    const stop = requestChildStop(child, {
+      timeoutMs: DIRECTOR_PAUSE_SETTLE_MS,
+      pendingToolCalls: () => child.pendingToolCalls?.() ?? [],
+      isCurrent: () =>
+        directorChild === controller &&
+        controller.state().turnToken === turnAtPause,
+    });
+    const turnAtPause = controller.state().turnToken;
+    const evidence = await stop.evidence;
+    if (evidence.status === "settled") {
+      directorPauseSettled = true;
+      settleTreeScope(directorTreeControl, scopeId, true);
+      const settled = settlePlannerRecord(controller.state().milestoneRef);
+      return {
+        ok: true,
+        text: `${settled.text} Paused ${1 + ownedTree.filter((node) => node.active).length} active session(s).`,
+        details: settled.details,
+      };
+    }
+    directorPauseSettled = false;
+    settleTreeScope(directorTreeControl, scopeId, false);
+    if (evidence.status === "unconfirmed") {
+      return {
+        ok: false,
+        text: "The child turn changed while pausing; no pause transition was recorded.",
+      };
+    }
+    void stop.settledLater.then((settledLate) => {
+      if (settledLate) directorPauseSettled = true;
+    });
+    const blocking =
+      evidence.blocking.length > 0 ? ` (blocking: ${evidence.blocking.join(", ")})` : "";
+    return {
+      ok: true,
+      text: `Director child paused; its turn is still settling${blocking}. Resume is refused until the stop is proved.`,
+      details: { pausePending: true, blocking: evidence.blocking },
+    };
   }
 
   /** Abort the Director run (overlay/verb path). */
@@ -20258,25 +20585,93 @@ export default function workflowExtension(
   async function openWorktreeOverlay(ctx: any): Promise<void> {
     overlayDepth += 1;
     let timer: ReturnType<typeof setInterval> | undefined;
+    const readSnapshot = () => {
+      const rootId = worktreeRootIdNow();
+      let nodes: WorktreeNodeRecord[] = [];
+      try {
+        nodes = rootId ? listNodes(reviewAgentDir(), rootId) : [];
+      } catch {
+        nodes = [];
+      }
+      return {
+        view: buildWorktreeView(nodes, {
+          activeNodeId: activeWorktreeNodeId(),
+          now: Date.now(),
+        }),
+        runtime: directorOwnedTree(),
+        control: directorTreeControl,
+      };
+    };
     try {
       await ctx.ui.custom(
         (tui: any, theme: any, _kb: any, done: (value?: unknown) => void) => {
-          let selected = 0;
-          let expanded = true;
           let closed = false;
-          const readView = () => {
-            const rootId = worktreeRootIdNow();
-            let nodes: WorktreeNodeRecord[] = [];
-            try {
-              nodes = rootId ? listNodes(reviewAgentDir(), rootId) : [];
-            } catch {
-              nodes = [];
-            }
-            return buildWorktreeView(nodes, {
-              activeNodeId: activeWorktreeNodeId(),
-              now: Date.now(),
+          let snapshot = readSnapshot();
+          const rowsNow = () =>
+            buildOverlayRows({
+              ...snapshot,
+              ...(directorChildNodeId
+                ? { ownedNodeIds: [directorChildNodeId] }
+                : {}),
+              ownedRoles: ["planner", "orchestrator"],
             });
-          };
+          const controller = createWorktreeOverlayController({
+            actions: {
+              pause: async (id, scope) => {
+                if (scope === "global" || id === directorChildNodeId) {
+                  const result = await pauseDirectorChild();
+                  return result.text;
+                }
+                const node = directorOwnedTree().find((entry) => entry.key === id);
+                const control = node?.control;
+                if (!control?.pause) return `Nothing to pause at ${id}.`;
+                const result = await control.pause(directorTreeControl.generation.toString());
+                return result.ok
+                  ? result.status === "settled"
+                    ? `Paused ${id}.`
+                    : `Pausing ${id}${result.status === "pausing" && result.blocking?.length ? ` (${result.blocking.join(", ")})` : ""}.`
+                  : result.reason;
+              },
+              resume: async (id) => {
+                if (id === "root" || id === directorChildNodeId) {
+                  const result = await resumeDirectorChild();
+                  return result.text;
+                }
+                const node = directorOwnedTree().find((entry) => entry.key === id);
+                const control = node?.control;
+                if (!control?.resume) return `Nothing to resume at ${id}.`;
+                const result = await control.resume(directorTreeControl.generation.toString());
+                return result.ok ? `Resumed ${id}.` : result.reason;
+              },
+              abort: async () => {
+                const result = await abortDirectorChild("overlay abort");
+                return result.text;
+              },
+              steer: async (id, text) => {
+                if (id === directorChildNodeId) {
+                  const result = await steerDirectorChild(text);
+                  return result.text;
+                }
+                const node = directorOwnedTree().find((entry) => entry.key === id);
+                const control = node?.control;
+                if (!control?.deliver) return `Nothing to steer at ${id}.`;
+                const result = await control.deliver(text);
+                return result.ok ? `Delivered to ${id}.` : result.reason;
+              },
+            },
+            ui: {
+              confirm: async (title, message) =>
+                typeof ctx.ui.confirm === "function"
+                  ? await ctx.ui.confirm(title, message)
+                  : false,
+              editor: async (title, initial) =>
+                typeof ctx.ui.editor === "function"
+                  ? await ctx.ui.editor(title, initial)
+                  : undefined,
+              notify: (text, level) =>
+                ctx.ui.notify?.(text, level === "warning" ? "warning" : "info"),
+            },
+          });
           const close = (): void => {
             if (closed) return;
             closed = true;
@@ -20284,6 +20679,8 @@ export default function workflowExtension(
             done(undefined);
           };
           timer = setInterval(() => {
+            snapshot = readSnapshot();
+            controller.refresh({ rows: rowsNow(), control: snapshot.control });
             try {
               tui.requestRender?.();
             } catch {
@@ -20292,71 +20689,60 @@ export default function workflowExtension(
           }, 1_000);
           // SAFETY: Node's Timeout exposes `unref()`; other hosts may not.
           (timer as unknown as { unref?: () => void }).unref?.();
+          controller.refresh({ rows: rowsNow(), control: snapshot.control });
           const render = (width: number): string[] => {
-            const view = readView();
-            const header = renderWorktreeHeader(view) ?? "worktree";
-            const rows = renderWorktreeRows(view);
-            if (rows.length === 0) return [header, "No session worktree yet."];
-            const shown = expanded ? rows : rows.slice(0, 4);
-            const lines = [header];
-            const selectedRow = Math.min(selected, shown.length - 1);
-            shown.forEach((line, index) => {
+            const header = renderWorktreeHeader(snapshot.view) ?? "worktree";
+            const rows = controller.rows();
+            if (rows.length === 0) {
+              return [
+                paintOverlayLine(theme, header, width),
+                paintOverlayLine(theme, "No session worktree yet.", width, {
+                  muted: true,
+                }),
+              ];
+            }
+            const selectedIndex = Math.max(
+              0,
+              rows.findIndex((row) => row.id === controller.selected()?.id),
+            );
+            const collapsedRows = controller.isCollapsed()
+              ? rows.slice(0, 4)
+              : rows;
+            const window = visibleSlice(
+              collapsedRows,
+              Math.min(selectedIndex, Math.max(0, collapsedRows.length - 1)),
+              Math.max(4, 24),
+            );
+            const lines = [paintOverlayLine(theme, header, width, { muted: true })];
+            window.rows.forEach((row, index) => {
+              const absolute = window.start + index;
+              const selected = absolute === selectedIndex;
+              const label =
+                `${"  ".repeat(row.depth)}${row.status} ${row.label}` +
+                (row.heldBy.length > 0 ? ` · ${row.heldBy.join(", ")}` : "");
               lines.push(
-                index === selectedRow ? theme.fg("accent", `▶ ${line}`) : `  ${line}`,
+                paintOverlayLine(theme, label, width, {
+                  selected,
+                  muted: row.kind === "historical" || row.kind === "foreign",
+                }),
               );
             });
-            if (!expanded && rows.length > shown.length) {
-              lines.push(theme.fg("muted", `… ${rows.length - shown.length} more`));
-            }
             lines.push(
-              theme.fg(
-                "muted",
-                "↑/↓ select · e expand · p pause · r resume · a abort · s steer · Esc close",
+              paintOverlayLine(
+                theme,
+                `${hintFor(controller.selected() ?? rows[0]!, snapshot.control)} · e expand · Esc close`,
+                width,
+                { muted: true },
               ),
             );
-            return lines.slice(0, Math.max(6, width > 0 ? 30 : 12));
+            return lines;
           };
-          const handleInput = async (data: string): Promise<void> => {
-            const view = readView();
-            const node = view.rows[Math.min(selected, view.rows.length - 1)]?.node;
-            const owned = node !== undefined && node.nodeId === directorChildNodeId;
-            const action = worktreeOverlayAction(data, { selectedOwned: owned });
-            if (action === "close") {
+          const handleInput = (data: string): void => {
+            if (overlayKeyAction(data) === "close") {
               close();
               return;
             }
-            if (action === "up") {
-              selected = Math.max(0, selected - 1);
-            } else if (action === "down") {
-              selected = Math.min(Math.max(0, view.rows.length - 1), selected + 1);
-            } else if (action === "toggle") {
-              expanded = !expanded;
-            } else if (action === "pause") {
-              const result = await pauseDirectorChild();
-              ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
-            } else if (action === "resume") {
-              const result = await resumeDirectorChild();
-              ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
-            } else if (action === "abort") {
-              // Destructive: confirm before releasing the child/run.
-              const confirmed =
-                typeof ctx.ui.confirm === "function"
-                  ? await ctx.ui.confirm(
-                      "Abort the Director run?",
-                      "The live child is drained and the run is marked interrupted. This never accepts a milestone.",
-                    )
-                  : false;
-              if (confirmed) {
-                const result = await abortDirectorChild("overlay abort");
-                ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
-              }
-            } else if (action === "steer") {
-              const text = await ctx.ui.editor?.("Steer the Director child", "");
-              if (typeof text === "string" && text.trim()) {
-                const result = await steerDirectorChild(text);
-                ctx.ui.notify?.(result.text, result.ok ? "info" : "warning");
-              }
-            }
+            controller.handleInput(data);
             try {
               tui.requestRender?.();
             } catch {
@@ -20627,14 +21013,227 @@ export default function workflowExtension(
 
   /** Attach this child's reader to its stamped lease, if it has one. */
   function attachNestedRunPortForSession(ctx: unknown): void {
-    if (!sessionLineage || sessionLineage.role !== "orchestrator") return;
+    const role = nestedRoleForThisInstance();
+    if (!role) return;
     const manager = (ctx as { sessionManager?: unknown } | undefined)
       ?.sessionManager;
     const lease = readNestedRunLease(manager);
     if (!lease) return;
     nestedRunManager = manager;
-    attachNestedRunReader(lease, () => nestedRunStateSnapshot());
+    if (role === "orchestrator") {
+      attachNestedRunReader(lease, () => nestedRunStateSnapshot());
+    }
     nestedRunLease = lease;
+    // Publish THIS instance's own topology (itself + owned direct children).
+    // The reader samples live state, so no phase change needs to republish.
+    publishNestedRunTopology(lease, () => nestedTopologySnapshot(role, lease));
+  }
+
+  /** This instance's managed role, when it is a Director child. */
+  function nestedRoleForThisInstance(): NestedRunRole | undefined {
+    const role = sessionLineage?.role;
+    return role === "planner" || role === "orchestrator" ? role : undefined;
+  }
+
+  /**
+   * This instance's own phase. It is derived from the authorities that already
+   * own it (Review turn/snapshot, Build controller, run phase); the topology is
+   * a projection, never a second phase authority.
+   */
+  function nestedSelfPhase(): {
+    phase: string;
+    active: boolean;
+    paused: boolean;
+  } {
+    if (nestedRoleForThisInstance() === "planner") {
+      const paused = pausedReview !== undefined || reviewTurn === "paused";
+      const active =
+        !paused &&
+        (activeReview !== undefined ||
+          reviewRuntime?.isRoundActive() === true ||
+          reviewTurn === "running");
+      return {
+        phase: paused ? "paused" : active ? "running" : "idle",
+        active,
+        paused,
+      };
+    }
+    const childPhase = orchestratorChild?.state().phase;
+    const paused =
+      childPhase === "paused" || orchestratorRun?.phase === "paused";
+    const active =
+      !paused &&
+      (childPhase === "starting" ||
+        childPhase === "running" ||
+        childPhase === "settling");
+    return {
+      phase: paused
+        ? "paused"
+        : (childPhase ?? (orchestratorRun?.phase as string | undefined) ?? "idle"),
+      active,
+      paused,
+    };
+  }
+
+  /** Direct children this instance owns, as read-only handles. */
+  function nestedOwnedChildren(): NestedRunChildHandle[] {
+    const role = nestedRoleForThisInstance();
+    const out: NestedRunChildHandle[] = [];
+    if (role === "orchestrator") {
+      const state = orchestratorChild?.state();
+      const lease = orchestratorChild?.nestedRunLease?.();
+      if (state && state.sessionId) {
+        const phase = state.phase;
+        const paused = phase === "paused";
+        const active =
+          phase === "starting" || phase === "running" || phase === "settling";
+        out.push({
+          key: state.sessionId,
+          sessionId: state.sessionId,
+          role: "builder",
+          phase: phase === "settling" ? "settling" : paused ? "paused" : phase,
+          active,
+          ...(paused ? { paused: true } : {}),
+          ...(lease === undefined ? {} : { children: [] }),
+          // The Build controller owns pause/resume/deliver for this child.
+          // The Director never prompts a grandchild directly.
+          control: {
+            pause: async (): Promise<NestedRunControlResult> => {
+              const pausedChild = await orchestratorChild?.pause();
+              return pausedChild === true
+                ? { ok: true, status: "settled" }
+                : { ok: true, status: "noop", reason: "the Build child is not active" };
+            },
+            resume: async (): Promise<NestedRunControlResult> => {
+              const resumedChild = await orchestratorChild?.resume();
+              return resumedChild === true
+                ? { ok: true, status: "resumed" }
+                : {
+                    ok: false,
+                    code: "ineligible",
+                    reason: "the Build child is not paused",
+                  };
+            },
+            deliver: async (text: string): Promise<NestedRunControlResult> => {
+              const delivered = await orchestratorChild?.deliver(text);
+              return delivered?.ok
+                ? {
+                    ok: true,
+                    status: "delivered",
+                    ...(delivered.queued ? { queued: true } : {}),
+                  }
+                : {
+                    ok: false,
+                    code: "ineligible",
+                    reason: delivered?.error ?? "the Build child refused the note",
+                  };
+            },
+          },
+        });
+      }
+    }
+    if (role === "planner" && reviewerNestedLease) {
+      const paused = pausedReview !== undefined;
+      const active =
+        !paused &&
+        (activeReview !== undefined || reviewRuntime?.isRoundActive() === true);
+      out.push({
+        key: reviewerNestedLease.sessionId,
+        sessionId: reviewerNestedLease.sessionId,
+        role: "reviewer",
+        phase: paused ? "paused" : active ? "running" : "idle",
+        active,
+        ...(paused ? { paused: true } : {}),
+        // The Planner instance owns its Reviewer's round snapshot. Resume is
+        // reached by resuming the Planner's own parked gate, so it is a no-op
+        // here rather than a second reviewer prompt.
+        control: {
+          pause: async (): Promise<NestedRunControlResult> => {
+            if (pausedReview !== undefined) {
+              return { ok: true, status: "noop", reason: "the review is already paused" };
+            }
+            if (activeReview === undefined && reviewRuntime?.isRoundActive() !== true) {
+              return { ok: true, status: "noop", reason: "no review round is running" };
+            }
+            await pauseReviewRound("command");
+            return { ok: true, status: "settled" };
+          },
+          resume: async (): Promise<NestedRunControlResult> => ({
+            ok: true,
+            status: "noop",
+            reason: "the Planner's own resume continues the parked review round",
+          }),
+          deliver: async (text: string): Promise<NestedRunControlResult> => {
+            const runtime = reviewRuntime;
+            if (!runtime || !runtime.isRoundActive()) {
+              return {
+                ok: false,
+                code: "ineligible",
+                reason: "the reviewer is not running a round",
+              };
+            }
+            const sent = await runtime.sendUserMessage(text);
+            return sent
+              ? { ok: true, status: "delivered" }
+              : {
+                  ok: false,
+                  code: "ineligible",
+                  reason: "the reviewer refused the message",
+                };
+          },
+        },
+      });
+    }
+    return out;
+  }
+
+  /** One sampled projection of this instance and its owned children. */
+  function nestedTopologySnapshot(
+    role: NestedRunRole,
+    lease: NestedRunPortLease,
+  ): NestedRunTopology | undefined {
+    const phase = nestedSelfPhase();
+    const self: NestedRunNodeSnapshot = {
+      sessionId: lease.sessionId,
+      ...(sessionLineage?.nodeId === undefined
+        ? {}
+        : { nodeId: sessionLineage.nodeId }),
+      role,
+      depth: 0,
+      phase: phase.phase,
+      active: phase.active,
+      ...(phase.paused ? { paused: true } : {}),
+      sampledAt: Date.now(),
+    };
+    return {
+      sampledAt: Date.now(),
+      self,
+      children: nestedOwnedChildren(),
+    };
+  }
+
+  /**
+   * The Director root's recursive view of its owned tree. Reads only the
+   * manager-stamped leases; a missing/revoked lease is a miss, never a guess.
+   */
+  function directorOwnedTree() {
+    const lease = directorChildSession?.nestedRunLease;
+    if (!lease) return [];
+    return readNestedRunTopologyTree(lease);
+  }
+
+  /**
+   * Create and stamp the Reviewer's own lease. Called lazily, only by the
+   * instance that will own the reviewer session, so the Director can traverse
+   * Planner → Reviewer without seeing a raw session.
+   */
+  function acquireReviewerNestedLease(sessionIdPrefix: string): NestedRunPortLease {
+    if (reviewerNestedLease) return reviewerNestedLease;
+    const lease = reserveNestedRunPort(
+      `${sessionIdPrefix}-${Date.now().toString(36)}`,
+    );
+    reviewerNestedLease = lease;
+    return lease;
   }
 
   /** Drop this child's registration without deleting a successor's lease. */
@@ -21201,6 +21800,31 @@ export default function workflowExtension(
       bodySha256,
       artifactSha256,
     };
+    // A retained pause resumes the SAME warm round and exact scope. A stale
+    // operation (changed bytes/row/run) is dropped and this is a fresh audit.
+    const retained = directorReviewOperation;
+    const resumeAdmission = retained
+      ? directorReviewResumeAdmission(retained, {
+          runId: run.runId,
+          ref: row.ref,
+          usedPlanPath: canonical.path,
+          planHash: row.planHash,
+          artifactSha256,
+          bodySha256,
+        })
+      : ({ ok: false, code: "not_director_audit", reason: "no retained audit" } as const);
+    const resumedOp = resumeAdmission.ok ? retained : undefined;
+    if (retained && !resumeAdmission.ok) directorReviewOperation = undefined;
+    directorReviewOperation = {
+      operationId: `${run.runId}:${row.ref}:${directorWakeEpoch}`,
+      runId: run.runId,
+      ref: row.ref,
+      planPath: canonical.path,
+      planHash: row.planHash,
+      artifactSha256,
+      bodySha256,
+      round: resumedOp?.round ?? 1,
+    };
     const saved = {
       reviewState,
       lastReviewedPlanHash,
@@ -21212,23 +21836,37 @@ export default function workflowExtension(
     try {
       const result = await executeReviewRound({
         planText,
-        round: 1,
+        round: resumedOp?.round ?? 1,
         previousFindings: undefined,
         ctx: owner,
         trigger: "director",
         planPathOverride: canonical.path,
+        ...(resumedOp === undefined ? {} : { resumed: true }),
       });
       if (
         result.outcome === "skipped" ||
         result.outcome === "aborted" ||
         result.outcome === "paused"
       ) {
+        if (result.outcome === "paused") {
+          // Keep the snapshot, the exact scope and the operation so a resume
+          // re-audits these bytes. No counter is incremented.
+          return {
+            ok: false,
+            code: "paused",
+            text:
+              result.reason ??
+              "The Director review paused; run /review resume or /director review to continue the same audit.",
+          };
+        }
+        directorReviewOperation = undefined;
         return {
           ok: false,
-          code: result.outcome === "paused" ? "review_active" : result.outcome,
+          code: result.outcome,
           text: result.reason ?? `The Director review ${result.outcome}.`,
         };
       }
+      directorReviewOperation = undefined;
 
       const latest = directorRun;
       const latestRow = latest?.rows.find((candidate) => candidate.ref === row.ref);
@@ -21328,10 +21966,16 @@ export default function workflowExtension(
         },
       };
     } finally {
-      directorReviewScope = undefined;
+      // A paused Director audit keeps its exact scope and snapshot: the round
+      // must be resumable on the same bytes. Every terminal path clears both.
+      if (directorReviewOperation === undefined) {
+        directorReviewScope = undefined;
+      }
       reviewState = saved.reviewState;
       lastReviewedPlanHash = saved.lastReviewedPlanHash;
-      pausedReview = saved.pausedReview;
+      if (directorReviewOperation === undefined) {
+        pausedReview = saved.pausedReview;
+      }
       reviewGatePhase = saved.reviewGatePhase;
       reviewTurn = saved.reviewTurn;
       reviewOwnerSession = saved.reviewOwnerSession;
@@ -21491,6 +22135,16 @@ export default function workflowExtension(
         !directorRun
       ) {
         return "No Director roadmap is bound. Call director_start after the human approves it.";
+      }
+      // The pause fence: no advancement, acceptance, retry or re-review while
+      // the run is held. Read-only inspection, scoped controls and the
+      // verified abort/recovery path stay available (they are not tools).
+      if (directorRun?.phase === "paused") {
+        const readOnly =
+          name === "director_status" || name === "director_steer";
+        if (!readOnly) {
+          return `The Director run is paused; ${name} is fenced until /director resume (read-only status and steer remain available).`;
+        }
       }
       return undefined;
     },
@@ -30592,6 +31246,14 @@ export default function workflowExtension(
     report: string,
     outcome: "settled" | "failed" | "aborted" = "settled",
   ): void {
+    // The report is already recorded by the caller; a paused owner must not
+    // start a root turn. This is the producer-side half of the fence.
+    if (
+      orchestratorChild?.state().phase === "paused" ||
+      orchestratorRun?.phase === "paused"
+    ) {
+      return;
+    }
     // Only a SUCCESSFULLY recorded settle is followed by the warm `reported`
     // phase. A failure/abort report releases the child, so its wake must not
     // advertise orchestrator_continue.
