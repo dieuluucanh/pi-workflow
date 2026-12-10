@@ -30,8 +30,8 @@ export interface WorktreeCompletionItem {
 }
 
 const VERB_DESCRIPTIONS: Record<WorktreeVerb, string> = {
-  open: "live tree + owner-routed pause/resume/steer; abort is the whole Director run (direct child only)",
-  status: "compact status of this session's worktree",
+  open: "live tree + owner-routed pause/resume/steer; abort is whole-run on the direct child or child-scoped on a nested row",
+  status: "full/active-path status of this session's worktree (not the compact projection)",
   tree: "full indented tree (max 40 rows)",
   show: "detail for one node (read-only)",
   help: "show this help",
@@ -74,8 +74,10 @@ export function parseWorktreeInvocation(args: string): WorktreeParseResult {
 export function formatWorktreeHelp(): string {
   return [
     "/worktree — session worktree (read-only)",
-    "  /worktree                 live tree + pause/resume/abort/steer overlay (Esc closes)",
-    "  /worktree status          compact status of this session's tree",
+    "  /worktree                 live tree + pause/resume/abort/steer overlay",
+    "                             p pause  r resume  a abort  s steer  e details  Esc close",
+    "                             a is whole-run on the direct child; on a nested row it stops only that session/round through its parent.",
+    "  /worktree status          full/active-path status of this session's tree",
     "  /worktree tree            full indented tree (max 40 rows)",
     "  /worktree show <nodeId>   detail for one node (read-only)",
     "  /worktree help            this help",

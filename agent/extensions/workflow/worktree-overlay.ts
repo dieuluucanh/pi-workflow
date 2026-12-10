@@ -16,12 +16,17 @@
  * overlay is visibly distinct without recoloring the terminal.
  */
 
-import type { WorktreeView, WorktreeViewRow } from "./worktree-view.ts";
+import {
+  READ_ONLY_NOTE,
+  renderWorktreeNodeDetail,
+  type WorktreeView,
+  type WorktreeViewRow,
+} from "./worktree-view.ts";
 import {
   availableTreeActions,
-  nodeHeldBy,
+  nodeHeldByAny,
   resolveTreeAction,
-  scopeLabelsFor,
+  scopeLabelsForAny,
   type TreeControlAction,
   type TreeControlState,
   type TreeRowKind,
@@ -47,6 +52,12 @@ export interface OverlayRow {
   coordinator: boolean;
   /** True when the session is still settling a pause. */
   settling: boolean;
+  /** The real store node id, when the row has one. */
+  nodeId?: string;
+  /** The session id, used for identity-aware pause/hold lookup. */
+  sessionId?: string;
+  /** The matched store row, used by the detail pane. */
+  stored?: WorktreeViewRow;
 }
 
 export interface OverlayRuntimeNode {
@@ -56,6 +67,9 @@ export interface OverlayRuntimeNode {
   active: boolean;
   paused?: boolean;
   depth: number;
+  sessionId?: string;
+  nodeId?: string;
+  parentSessionId?: string;
 }
 
 export interface OverlayInput {
@@ -70,29 +84,72 @@ export interface OverlayInput {
   ownedRoles?: readonly NestedRunRole[];
 }
 
-function runtimeKind(
-  node: OverlayRuntimeNode | undefined,
-  stored: WorktreeViewRow | undefined,
-  owned: ReadonlySet<string>,
-): TreeRowKind {
-  if (!node) {
-    return stored ? "historical" : "foreign";
-  }
-  if (owned.has(node.key)) {
-    return node.depth === 0 ? "direct" : "nested";
-  }
-  return "foreign";
-}
-
 /**
  * Compose the rows. Runtime nodes that are live and missing from the store are
- * appended under their parent so a nested pause/resume target is always
- * reachable; historical store rows stay visible but are historical.
+ * appended so a nested pause/resume target is always reachable; historical
+ * store rows stay visible but are historical. Ownership is identity-aware: a
+ * depth-0 node matching an owned id/session id/role is direct, and every
+ * runtime descendant of that node is nested. Rows are deduplicated across the
+ * store node id, runtime key, session id and node id.
  */
 export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
-  const owned = new Set(input.ownedNodeIds ?? []);
-  const ownedRoles = new Set(input.ownedRoles ?? []);
-  const runtimeByKey = new Map(input.runtime.map((node) => [node.key, node]));
+  const ownedIds = new Set(input.ownedNodeIds ?? []);
+  const ownedRoles = new Set<NestedRunRole>(input.ownedRoles ?? []);
+  const runtimeByIdentity = new Map<string, OverlayRuntimeNode>();
+  const runtimeBySession = new Map<string, OverlayRuntimeNode>();
+  for (const node of input.runtime) {
+    runtimeByIdentity.set(node.key, node);
+    if (node.sessionId !== undefined) {
+      runtimeByIdentity.set(node.sessionId, node);
+      runtimeBySession.set(node.sessionId, node);
+    }
+    if (node.nodeId !== undefined) runtimeByIdentity.set(node.nodeId, node);
+  }
+
+  const isOwned = (node: OverlayRuntimeNode): boolean =>
+    ownedIds.has(node.key) ||
+    (node.sessionId !== undefined && ownedIds.has(node.sessionId)) ||
+    (node.nodeId !== undefined && ownedIds.has(node.nodeId)) ||
+    ownedRoles.has(node.role);
+
+  const directKeys = new Set<string>();
+  for (const node of input.runtime) {
+    if (node.depth !== 0 || !isOwned(node)) continue;
+    directKeys.add(node.key);
+    if (node.sessionId !== undefined) directKeys.add(node.sessionId);
+    if (node.nodeId !== undefined) directKeys.add(node.nodeId);
+  }
+  const hasOwnedDirect = directKeys.size > 0;
+
+  const isUnderDirect = (node: OverlayRuntimeNode): boolean => {
+    let cursor: OverlayRuntimeNode | undefined = node;
+    const seen = new Set<string>();
+    while (cursor !== undefined) {
+      if (
+        directKeys.has(cursor.key) ||
+        (cursor.sessionId !== undefined && directKeys.has(cursor.sessionId)) ||
+        (cursor.nodeId !== undefined && directKeys.has(cursor.nodeId))
+      ) {
+        return true;
+      }
+      const parentId = cursor.parentSessionId;
+      if (parentId === undefined || seen.has(parentId)) return false;
+      seen.add(parentId);
+      cursor = runtimeBySession.get(parentId);
+    }
+    return false;
+  };
+
+  const kindFor = (
+    node: OverlayRuntimeNode | undefined,
+    stored: WorktreeViewRow | undefined,
+  ): TreeRowKind => {
+    if (!node) return stored ? "historical" : "foreign";
+    if (node.depth === 0) return isOwned(node) ? "direct" : "foreign";
+    if (isUnderDirect(node)) return "nested";
+    return hasOwnedDirect ? "nested" : "foreign";
+  };
+
   const rows: OverlayRow[] = [];
   const seen = new Set<string>();
 
@@ -103,11 +160,21 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
     node: OverlayRuntimeNode | undefined,
     depth: number,
   ): void => {
-    if (seen.has(id)) return;
-    seen.add(id);
+    const identities = [
+      id,
+      stored?.node.nodeId,
+      stored?.node.sessionId,
+      node?.key,
+      node?.sessionId,
+      node?.nodeId,
+    ].filter((value): value is string => value !== undefined && value !== "");
+    if (identities.some((value) => seen.has(value))) return;
+    for (const value of identities) seen.add(value);
     const phase = node?.phase ?? stored?.node.status;
     const paused =
       node?.paused === true || phase === "paused" || phase === "pausing";
+    const nodeId = node?.nodeId ?? stored?.node.nodeId;
+    const sessionId = node?.sessionId ?? stored?.node.sessionId;
     rows.push({
       id,
       label: stored?.label ?? id,
@@ -119,31 +186,26 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
       ...(phase ? { phase } : {}),
       active: node?.active === true,
       paused,
-      heldBy: scopeLabelsFor(input.control, id),
+      heldBy: scopeLabelsForAny(input.control, [id, sessionId]),
       coordinator:
         node !== undefined &&
         (node.role === "planner" || node.role === "orchestrator"),
       settling: phase === "pausing" || phase === "settling",
+      ...(nodeId === undefined ? {} : { nodeId }),
+      ...(sessionId === undefined ? {} : { sessionId }),
+      ...(stored === undefined ? {} : { stored }),
     });
   };
 
   for (const row of input.view.rows) {
-    const id = row.node.nodeId;
-    const node = runtimeByKey.get(id);
-    const kind = runtimeKind(node, row, owned);
-    push(id, kind, row, node, row.depth);
+    const node =
+      runtimeByIdentity.get(row.node.nodeId) ??
+      runtimeByIdentity.get(row.node.sessionId);
+    push(row.node.nodeId, kindFor(node, row), row, node, row.depth);
   }
   // Live runtime nodes with no store row (Worktree recording off/unavailable).
   for (const node of input.runtime) {
-    if (seen.has(node.key)) continue;
-    const owner = owned.has(node.key) || ownedRoles.has(node.role);
-    push(
-      node.key,
-      owner ? (node.depth === 0 ? "direct" : "nested") : "foreign",
-      undefined,
-      node,
-      node.depth,
-    );
+    push(node.key, kindFor(node, undefined), undefined, node, node.depth);
   }
   return rows;
 }
@@ -151,7 +213,7 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
 export type OverlayKeyAction =
   | "up"
   | "down"
-  | "toggle"
+  | "details"
   | "pause"
   | "resume"
   | "abort"
@@ -166,7 +228,7 @@ export function overlayKeyAction(
   if (data === "\u001b" || data === "\u001b[27~") return "close";
   if (data === "\u001b[A" || data === "k") return "up";
   if (data === "\u001b[B" || data === "j") return "down";
-  if (data === "e") return "toggle";
+  if (data === "e") return "details";
   if (data === "p") return "pause";
   if (data === "r") return "resume";
   if (data === "a") return "abort";
@@ -186,11 +248,14 @@ export interface OverlayDecision {
 
 /** Resolve a key against the selected row through the shared matrix. */
 export function resolveOverlayAction(
-  action: Exclude<OverlayKeyAction, "up" | "down" | "toggle" | "close">,
+  action: Exclude<
+    OverlayKeyAction,
+    "up" | "down" | "details" | "close"
+  >,
   row: OverlayRow,
   control: TreeControlState,
 ): OverlayDecision {
-  const enclosing = nodeHeldBy(control, row.id);
+  const enclosing = nodeHeldByAny(control, [row.id, row.sessionId]);
   // A global pause always encloses a nested row. A subtree pause encloses its
   // descendants, but its own anchor is the exact scope that may resume.
   const enclosingHold =
@@ -217,7 +282,7 @@ export function resolveOverlayAction(
 
 /** Keys the selected row currently accepts, for the hint line. */
 export function hintFor(row: OverlayRow, control: TreeControlState): string {
-  const enclosing = nodeHeldBy(control, row.id);
+  const enclosing = nodeHeldByAny(control, [row.id, row.sessionId]);
   const actions = availableTreeActions({
     rowKind: row.kind,
     ...(row.phase === undefined ? {} : { phase: row.phase }),
@@ -256,21 +321,23 @@ export function paintOverlayLine(
   },
   text: string,
   width: number,
-  opts: { muted?: boolean; selected?: boolean } = {},
+  opts: { muted?: boolean; selected?: boolean; preservePrefix?: boolean } = {},
 ): string {
   const budget = Math.max(1, Math.trunc(width));
   const clipped =
     text.length <= budget ? text : `${text.slice(0, Math.max(0, budget - 1))}…`;
   const padded = clipped.padEnd(budget, " ");
-  const base = opts.selected
-    ? `▶ ${padded.slice(2)}`
-    : `  ${padded.slice(2)}`;
+  const base = opts.preservePrefix
+    ? padded
+    : opts.selected
+      ? `▶ ${padded.slice(2)}`
+      : `  ${padded.slice(2)}`;
   const fit = base.length <= budget ? base : base.slice(0, budget);
   const final = fit.padEnd(budget, " ");
   try {
     if (typeof theme.style === "function") {
       return theme.style(final, {
-        fg: opts.muted ? "muted" : "text",
+        fg: opts.selected ? "warning" : opts.muted ? "muted" : "text",
         bg: "userMessageBg",
         ...(opts.selected ? { bold: true } : {}),
       });
@@ -300,11 +367,143 @@ export function visibleSlice<T>(
   return { rows: rows.slice(start, start + visible), start };
 }
 
+export interface OverlayTarget {
+  id: string;
+  sessionId?: string;
+  nodeId?: string;
+  kind: TreeRowKind;
+  role?: NestedRunRole;
+  depth: number;
+}
+
+export interface OverlayRenderTheme {
+  style?: (text: string, opts: Record<string, unknown>) => string;
+  fg?: (token: string, text: string) => string;
+  bg?: (token: string, text: string) => string;
+}
+
+export interface OverlayRenderInput {
+  header: string;
+  rows: OverlayRow[];
+  selectedId?: string;
+  control: TreeControlState;
+  detailVisible?: boolean;
+  width: number;
+  maxListRows?: number;
+  theme: OverlayRenderTheme;
+}
+
+function overlayDetailLines(row: OverlayRow | undefined): string[] {
+  if (!row) return [];
+  const base = row.stored
+    ? renderWorktreeNodeDetail(row.stored.node).filter(
+        (line) => line !== READ_ONLY_NOTE,
+      )
+    : [`node ${row.id}${row.sessionId ? ` · ${row.sessionId}` : ""}`];
+  const overlay = [
+    `kind ${row.kind}${row.role ? ` · ${row.role}` : ""}`,
+    `phase ${row.phase ?? "unknown"}${row.active ? " · active" : ""}${row.paused ? " · paused" : ""}${row.settling ? " · settling" : ""}`,
+    ...(row.heldBy.length > 0 ? [`held by ${row.heldBy.join(", ")}`] : []),
+  ];
+  return [...base, ...overlay].slice(0, 10);
+}
+
+function packHintSegments(segments: string[], width: number): string[] {
+  const lines: string[] = [];
+  let current = "";
+  for (const segment of segments) {
+    const next = current === "" ? segment : `${current} · ${segment}`;
+    if (next.length <= width) {
+      current = next;
+      continue;
+    }
+    if (current !== "") lines.push(current);
+    current = segment.length <= width ? segment : segment.slice(0, width);
+  }
+  if (current !== "") lines.push(current);
+  return lines.length > 0 ? lines : [""];
+}
+
+/** Pure overlay renderer: header, selected-following rows, detail and hints. */
+export function renderOverlayLines(input: OverlayRenderInput): string[] {
+  const width = Math.max(1, Math.trunc(input.width));
+  const { theme } = input;
+  const lines = [
+    paintOverlayLine(theme, input.header, width, {
+      muted: true,
+      preservePrefix: true,
+    }),
+  ];
+  if (input.rows.length === 0) {
+    lines.push(
+      paintOverlayLine(theme, "No session worktree yet.", width, {
+        muted: true,
+        preservePrefix: true,
+      }),
+    );
+    return lines;
+  }
+  const selectedIndex = Math.max(
+    0,
+    input.rows.findIndex((row) => row.id === input.selectedId),
+  );
+  const selected = input.rows[selectedIndex];
+  const detail = input.detailVisible === true ? overlayDetailLines(selected) : [];
+  const listRows = Math.max(
+    3,
+    Math.trunc(input.maxListRows ?? 24) - (detail.length > 0 ? detail.length + 1 : 0),
+  );
+  const window = visibleSlice(input.rows, selectedIndex, listRows);
+  window.rows.forEach((row, index) => {
+    const absolute = window.start + index;
+    const label =
+      `${"  ".repeat(row.depth)}${row.status} ${row.label}` +
+      (row.heldBy.length > 0 ? ` · ${row.heldBy.join(", ")}` : "");
+    lines.push(
+      paintOverlayLine(theme, label, width, {
+        selected: absolute === selectedIndex,
+        muted: row.kind === "historical" || row.kind === "foreign",
+      }),
+    );
+  });
+  if (detail.length > 0) {
+    lines.push(
+      paintOverlayLine(theme, "─ detail ─", width, {
+        muted: true,
+        preservePrefix: true,
+      }),
+    );
+    for (const line of detail) {
+      lines.push(
+        paintOverlayLine(theme, line, width, {
+          muted: true,
+          preservePrefix: true,
+        }),
+      );
+    }
+  }
+  const hint = hintFor(selected ?? input.rows[0]!, input.control)
+    .split(" · ")
+    .concat(["e details", "Esc close"]);
+  for (const line of packHintSegments(hint, width)) {
+    lines.push(
+      paintOverlayLine(theme, line, width, {
+        muted: true,
+        preservePrefix: true,
+      }),
+    );
+  }
+  return lines;
+}
+
 export interface OverlayActions {
-  pause(id: string, scope: "global" | "subtree" | "leaf"): Promise<string>;
-  resume(id: string): Promise<string>;
-  abort(): Promise<string>;
-  steer(id: string, text: string): Promise<string>;
+  pause(
+    target: OverlayTarget,
+    scope: "global" | "subtree" | "leaf",
+  ): Promise<string>;
+  resume(target: OverlayTarget): Promise<string>;
+  abort(target: OverlayTarget): Promise<string>;
+  steer(target: OverlayTarget, text: string): Promise<string>;
 }
 
 export interface OverlayUi {
@@ -324,7 +523,7 @@ export function createWorktreeOverlayController(input: {
   let rows: OverlayRow[] = [];
   let control: TreeControlState = { scopes: [], generation: 0 };
   let selectedId: string | undefined;
-  let collapsed = false;
+  let detailVisible = false;
   let scrollStart = 0;
   let queue: Promise<void> = Promise.resolve();
   let closed = false;
@@ -344,10 +543,10 @@ export function createWorktreeOverlayController(input: {
     rows: (): OverlayRow[] => rows,
     selected: (): OverlayRow | undefined =>
       rows.find((row) => row.id === selectedId),
-    setCollapsed: (value: boolean): void => {
-      collapsed = value;
+    setDetailVisible: (value: boolean): void => {
+      detailVisible = value;
     },
-    isCollapsed: (): boolean => collapsed,
+    isDetailVisible: (): boolean => detailVisible,
     scrollStart: (): number => scrollStart,
     /** Synchronous key boundary: the effect is queued, never overlapped. */
     handleInput(data: string): void {
@@ -372,8 +571,8 @@ export function createWorktreeOverlayController(input: {
         selectedId = rows[next]?.id;
         return;
       }
-      if (action === "toggle") {
-        collapsed = !collapsed;
+      if (action === "details") {
+        detailVisible = !detailVisible;
         return;
       }
       const row = rows.find((candidate) => candidate.id === selectedId);
@@ -391,20 +590,45 @@ export function createWorktreeOverlayController(input: {
       }
       if (action === "pause") {
         const text = await input.actions.pause(
-          row.id,
+          {
+            id: row.id,
+            ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
+            ...(row.nodeId === undefined ? {} : { nodeId: row.nodeId }),
+            kind: row.kind,
+            ...(row.role === undefined ? {} : { role: row.role }),
+            depth: row.depth,
+          },
           decision.scope ?? "leaf",
         );
         input.ui.notify(text, "info");
       } else if (action === "resume") {
-        const text = await input.actions.resume(row.id);
+        const text = await input.actions.resume({
+          id: row.id,
+          ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
+          ...(row.nodeId === undefined ? {} : { nodeId: row.nodeId }),
+          kind: row.kind,
+          ...(row.role === undefined ? {} : { role: row.role }),
+          depth: row.depth,
+        });
         input.ui.notify(text, "info");
       } else if (action === "abort") {
         const confirmed = await input.ui.confirm(
-          "Abort the Director run?",
-          "This aborts the WHOLE Director run, not the nested session. The live child is drained and the run is marked interrupted. It never accepts a milestone.",
+          row.kind === "nested"
+            ? `Abort ${row.label}?`
+            : "Abort the Director run?",
+          row.kind === "nested"
+            ? "This stops only the selected nested session/round through its parent. The Director run stays bound."
+            : "This aborts the WHOLE Director run, not the nested session. The live child is drained and the run is marked interrupted. It never accepts a milestone.",
         );
         if (!confirmed) return;
-        const text = await input.actions.abort();
+        const text = await input.actions.abort({
+          id: row.id,
+          ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
+          ...(row.nodeId === undefined ? {} : { nodeId: row.nodeId }),
+          kind: row.kind,
+          ...(row.role === undefined ? {} : { role: row.role }),
+          depth: row.depth,
+        });
         input.ui.notify(text, "info");
       } else if (action === "steer") {
         const text = await input.ui.editor(
@@ -412,7 +636,17 @@ export function createWorktreeOverlayController(input: {
           "",
         );
         if (typeof text === "string" && text.trim()) {
-          const delivered = await input.actions.steer(row.id, text.trim());
+          const delivered = await input.actions.steer(
+            {
+              id: row.id,
+              ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
+              ...(row.nodeId === undefined ? {} : { nodeId: row.nodeId }),
+              kind: row.kind,
+              ...(row.role === undefined ? {} : { role: row.role }),
+              depth: row.depth,
+            },
+            text.trim(),
+          );
           input.ui.notify(delivered, "info");
         }
       }

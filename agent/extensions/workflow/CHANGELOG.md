@@ -1,3 +1,24 @@
+## Unreleased — Director worktree overlay and compact-view corrections (2026-12-10)
+
+- **Pinned compact view:** the root, this instance's current direct child, the
+  non-root view row when the runtime tree is empty, and only live nested rows
+  (`starting`, `running`, `pausing`, `paused`, `settling`) are kept. Terminal,
+  reported and stale store-only nested rows are excluded; the live-phase list
+  is one shared `COMPACT_LIVE_PHASES` definition.
+- **Identity and controls:** runtime nodes are matched by key, session id and
+  node id; Reviewer handles publish the prepared worktree identity from the
+  Planner instance. Nested rows support pause, abort and steer through their
+  owner-published controls; a Reviewer resume is typed and non-blocking, and a
+  gate settles exactly once. The overlay pause scope is a real leaf scope.
+- **Overlay rendering:** the hint is left-aligned and wrapped, the selected row
+  is yellow, and `e` opens a bounded detail pane instead of collapsing the
+  list. The legacy `worktreeOverlayAction` key table is removed.
+- **Tests/docs:** compact root/child-instance, ownership/dedupe, hold identity,
+  action-target, rendering and port tests were added; `/worktree help`,
+  README, `docs/session-worktree.md` and `docs/director.md` now describe the
+  shipped keys and the truthful `/worktree status` surface. Live
+  terminal/provider checks are NOT RUN.
+
 ## Unreleased — Director interaction caps removed (2026-12-10)
 
 - **Behavior:** Director no longer enforces per-milestone ceilings on Planner or

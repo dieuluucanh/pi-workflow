@@ -91,13 +91,62 @@ export interface NestedRunNodeSnapshot {
 }
 
 /**
- * A typed owner-side control result. Never a phase: the caller decides how to
- * present `pausing`/`unconfirmed` and whether resuming is legal.
+ * The sampled owner graph's phase vocabulary. Pure so the projection is
+ * testable outside `index.ts`'s closure and never becomes a second authority.
  */
+export interface NestedSelfPhaseInput {
+  role: "planner" | "orchestrator";
+  /** The Orchestrator's current Build child phase, when it owns one. */
+  childPhase?: string;
+  /** The Orchestrator's native run phase. */
+  runPhase?: string;
+  /** True while the child/run/owner is paused. */
+  paused: boolean;
+  /** Planner: a Review round is active. */
+  activeReview?: boolean;
+  /** Planner: the Review runtime reports an active round. */
+  roundActive?: boolean;
+  /** Planner: the Review turn phase. */
+  reviewTurn?: string;
+  /** Planner: the session itself reports idle. */
+  idle: boolean;
+}
+
+/** Project the owner's own phase without inventing a second authority. */
+export function projectNestedSelfPhase(
+  input: NestedSelfPhaseInput,
+): { phase: string; active: boolean; paused: boolean } {
+  if (input.paused) return { phase: "paused", active: false, paused: true };
+  if (input.role === "planner") {
+    const active =
+      input.activeReview === true ||
+      input.roundActive === true ||
+      input.reviewTurn === "running" ||
+      input.idle === false;
+    return {
+      phase: active ? "running" : "idle",
+      active,
+      paused: false,
+    };
+  }
+  const childPhase = input.childPhase;
+  // Preserve the existing `childPhase ?? runPhase ?? "idle"` fallback. A
+  // running native run with no bound child is active between rows.
+  const phase = childPhase ?? input.runPhase ?? "idle";
+  const childActive =
+    phase === "starting" || phase === "running" || phase === "settling";
+  return {
+    phase,
+    active: phase === "running" ? true : childActive,
+    paused: false,
+  };
+}
+
 export type NestedRunControlResult =
   | { ok: true; status: "settled" }
   | { ok: true; status: "pausing"; blocking?: readonly string[] }
   | { ok: true; status: "resumed" }
+  | { ok: true; status: "aborted" }
   | { ok: true; status: "delivered"; queued?: boolean }
   | { ok: true; status: "noop"; reason: string }
   | { ok: false; code: NestedRunControlCode; reason: string; blocking?: string };
@@ -119,6 +168,8 @@ export interface NestedRunOwnerControl {
   pause?(scopeId: string): Promise<NestedRunControlResult>;
   /** Resume only work this exact scope suspended. */
   resume?(scopeId: string): Promise<NestedRunControlResult>;
+  /** Stop this node (and, for a coordinator, its owned subtree). */
+  abort?(): Promise<NestedRunControlResult>;
   /** Deliver a bounded note through the owning parent's normal rules. */
   deliver?(text: string): Promise<NestedRunControlResult>;
 }
@@ -128,6 +179,8 @@ export interface NestedRunChildHandle {
   /** `nodeId ?? sessionId` of the child. */
   key: string;
   sessionId: string;
+  /** The child's real store node id, when the owner knows it. */
+  nodeId?: string;
   role: NestedRunRole;
   phase: string;
   active: boolean;
@@ -285,6 +338,7 @@ export function publishNestedRunControl(
   if (
     typeof control.pause !== "function" &&
     typeof control.resume !== "function" &&
+    typeof control.abort !== "function" &&
     typeof control.deliver !== "function"
   ) {
     return false;
@@ -499,6 +553,7 @@ export function readNestedRunTopologyTree(
         push(
           {
             sessionId: child.sessionId,
+            ...(child.nodeId === undefined ? {} : { nodeId: child.nodeId }),
             role: child.role,
             phase: child.phase,
             active: child.active,
@@ -516,6 +571,7 @@ export function readNestedRunTopologyTree(
           next.push({
             self: {
               sessionId: child.sessionId,
+              ...(child.nodeId === undefined ? {} : { nodeId: child.nodeId }),
               role: child.role,
               depth: entry.depth + 1,
               phase: child.phase,

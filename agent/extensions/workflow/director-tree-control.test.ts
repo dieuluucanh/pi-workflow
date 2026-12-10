@@ -6,17 +6,37 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  COMPACT_LIVE_PHASES,
   acquireTreeScope,
   availableTreeActions,
   createTreeControlState,
+  isCompactLivePhase,
   nodeHeldBy,
+  nodeHeldByAny,
   planTreeResume,
   releaseTreeScopes,
   resolveTreeAction,
   scopeLabelsFor,
+  scopeLabelsForAny,
   settleTreeScope,
   shouldDeliverAutomaticWake,
 } from "./director-tree-control.ts";
+
+test("the compact live-phase list is the one shared definition", () => {
+  assert.deepEqual([...COMPACT_LIVE_PHASES], [
+    "starting",
+    "running",
+    "pausing",
+    "paused",
+    "settling",
+  ]);
+  for (const phase of COMPACT_LIVE_PHASES) {
+    assert.equal(isCompactLivePhase(phase), true, phase);
+  }
+  assert.equal(isCompactLivePhase("reported"), false);
+  assert.equal(isCompactLivePhase("accepted"), false);
+  assert.equal(isCompactLivePhase(undefined), false);
+});
 
 test("the matrix pauses a coordinator subtree and a leaf", () => {
   const subtree = resolveTreeAction({
@@ -51,12 +71,14 @@ test("pause refuses a non-active phase and a historical row", () => {
   if (!history.ok) assert.equal(history.code, "historical");
 });
 
-test("abort is direct-child only and never a nested run abort", () => {
+test("abort is whole-run on the direct child and child-scoped on a nested row", () => {
   const direct = resolveTreeAction({ action: "abort", rowKind: "direct" });
   assert.equal(direct.ok, true);
   const nested = resolveTreeAction({ action: "abort", rowKind: "nested" });
-  assert.equal(nested.ok, false);
-  if (!nested.ok) assert.equal(nested.code, "not_owned");
+  assert.equal(nested.ok, true);
+  if (nested.ok) assert.match(nested.reason, /nested session/i);
+  const root = resolveTreeAction({ action: "abort", rowKind: "root" });
+  assert.equal(root.ok, false);
 });
 
 test("resume refuses a settling pause and an enclosing hold", () => {
@@ -101,7 +123,7 @@ test("available actions are derived from the same matrix", () => {
     rowKind: "nested",
     phase: "running",
   });
-  assert.deepEqual(actions, ["pause", "steer"]);
+  assert.deepEqual(actions, ["pause", "abort", "steer"]);
 });
 
 test("a duplicate pause joins the same scope instead of double-aborting", () => {
@@ -187,6 +209,31 @@ test("a targeted resume cannot bypass an enclosing global pause", () => {
   const plan = planTreeResume(state, "orch-1");
   assert.equal(plan.ok, false);
   assert.deepEqual(plan.anchors, ["root"]);
+});
+
+test("a hold is found by any identity and prefers the enclosing scope", () => {
+  const state = createTreeControlState();
+  const global = acquireTreeScope(state, {
+    kind: "global",
+    anchor: "root",
+    nodeKeys: ["s-build"],
+  });
+  const leaf = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "build-node",
+    nodeKeys: ["build-node"],
+  });
+  if (global.ok) settleTreeScope(state, global.scope.scopeId, true);
+  if (leaf.ok) settleTreeScope(state, leaf.scope.scopeId, true);
+  assert.equal(nodeHeldBy(state, "build-node"), leaf.ok ? leaf.scope : undefined);
+  assert.equal(
+    nodeHeldByAny(state, ["build-node", "s-build"])?.kind,
+    "global",
+  );
+  assert.deepEqual(scopeLabelsForAny(state, ["build-node", "s-build"]), [
+    "pause leaf:build-node",
+    "Director-wide pause",
+  ]);
 });
 
 test("released scopes disappear and ownership labels are display-only", () => {

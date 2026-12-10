@@ -266,9 +266,11 @@ recorded in this document and the Workflow CHANGELOG.
 - **Overlay parity.** The `/worktree` overlay consumes the same capability
   matrix as the slash verbs: `p` pauses the selected coordinator and its
   subtree (or a leaf); `r` releases only that anchor and cannot bypass an
-  enclosing hold; `a` aborts the whole Director run and is direct-child only;
-  `s` routes through the owning parent (Review `say`, Orchestrator `say`, or
-  Director steer) and never starts an idle turn. Refusals name their reason.
+  enclosing hold; `a` aborts the whole Director run on the direct child and
+  stops only the selected nested session/round on a nested row; `s` routes
+  through the owning parent's published `control.deliver` and never starts an
+  idle turn. `e` opens the selected row's detail pane; `Esc` closes. Refusals
+  name their reason.
 - A reload marks a `running`/`paused` run `interrupted` (a live child cannot
   survive the reload), releases its child nodes `cancelled`, and refuses to
   silently resume a child.

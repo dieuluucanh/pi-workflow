@@ -18,7 +18,6 @@ import {
   renderWorktreeTree,
   renderWorktreeWidget,
   resolveActiveNodeId,
-  worktreeOverlayAction,
 } from "./worktree-view.ts";
 import {
   WORKTREE_SCHEMA_VERSION,
@@ -418,16 +417,133 @@ test("the Director widget/tree name the root and role refs render in detail", ()
   assert.match(builderDetail, /milestoneRef=1/);
 });
 
-test("the overlay key table refuses controls on unowned nodes", () => {
-  assert.equal(worktreeOverlayAction("\x1b", { selectedOwned: true }), "close");
-  assert.equal(worktreeOverlayAction("\x1b[A", { selectedOwned: false }), "up");
-  assert.equal(worktreeOverlayAction("j", { selectedOwned: false }), "down");
-  assert.equal(worktreeOverlayAction("e", { selectedOwned: false }), "toggle");
-  assert.equal(worktreeOverlayAction("p", { selectedOwned: false }), "none");
-  assert.equal(worktreeOverlayAction("p", { selectedOwned: true }), "pause");
-  assert.equal(worktreeOverlayAction("r", { selectedOwned: true }), "resume");
-  assert.equal(worktreeOverlayAction("a", { selectedOwned: true }), "abort");
-  assert.equal(worktreeOverlayAction("s", { selectedOwned: true }), "steer");
+test("compact rows keep the root + this instance's idle current direct child and drop finished siblings", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    node({
+      nodeId: "orch-current",
+      role: "orchestrator",
+      parentNodeId: "root",
+      status: "reported",
+    }),
+    node({
+      nodeId: "orch-finished",
+      role: "orchestrator",
+      parentNodeId: "root",
+      status: "accepted",
+    }),
+  ];
+  const view = buildWorktreeView(nodes as never, { now: 1 });
+  const compact = buildCompactWorktreeRows({
+    view,
+    runtime: [],
+    keepNodeId: "orch-current",
+  });
+  assert.deepEqual(
+    compact.rows.map((row) => row.node.nodeId),
+    ["root", "orch-current"],
+  );
+});
+
+test("a child instance with an empty runtime tree keeps its view row and active child", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    node({
+      nodeId: "planner-view",
+      role: "planner",
+      parentNodeId: "root",
+      sessionId: "s-planner",
+      status: "running",
+    }),
+    node({
+      nodeId: "reviewer-active",
+      role: "reviewer",
+      parentNodeId: "planner-view",
+      sessionId: "s-reviewer",
+      status: "reported",
+    }),
+  ];
+  const view = buildWorktreeView(nodes as never, {
+    now: 1,
+    viewNodeId: "planner-view",
+  });
+  const compact = buildCompactWorktreeRows({
+    view,
+    runtime: [],
+    keepNodeId: "reviewer-active",
+  });
+  assert.deepEqual(
+    compact.rows.map((row) => row.node.nodeId),
+    ["root", "planner-view", "reviewer-active"],
+  );
+});
+
+test("a stale store-only nested row cannot survive without a runtime entry", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    node({
+      nodeId: "orch-aaaaaa",
+      role: "orchestrator",
+      parentNodeId: "root",
+      status: "running",
+    }),
+    node({
+      nodeId: "build-stale",
+      role: "builder",
+      parentNodeId: "orch-aaaaaa",
+      status: "running",
+    }),
+    node({
+      nodeId: "reviewer-stale",
+      role: "reviewer",
+      parentNodeId: "orch-aaaaaa",
+      status: "paused",
+    }),
+  ];
+  const view = buildWorktreeView(nodes as never, { now: 1 });
+  const compact = buildCompactWorktreeRows({ view, runtime: [] });
+  assert.deepEqual(
+    compact.rows.map((row) => row.node.nodeId),
+    ["root"],
+  );
+});
+
+test("compact runtime matches a store row by session id, not only by node id", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "running" }),
+    node({
+      nodeId: "orch-aaaaaa",
+      role: "orchestrator",
+      parentNodeId: "root",
+      status: "running",
+    }),
+    node({
+      nodeId: "build-live",
+      role: "builder",
+      parentNodeId: "orch-aaaaaa",
+      sessionId: "s-build",
+      status: "reported",
+    }),
+  ];
+  const view = buildWorktreeView(nodes as never, { now: 1 });
+  const compact = buildCompactWorktreeRows({
+    view,
+    runtime: [
+      {
+        key: "runtime-key",
+        role: "builder",
+        phase: "paused",
+        active: false,
+        paused: true,
+        depth: 2,
+        sessionId: "s-build",
+      },
+    ],
+  });
+  assert.ok(
+    compact.rows.some((row) => row.node.nodeId === "build-live"),
+    "the session-id join keeps the live builder",
+  );
 });
 
 test("compact rows keep root + direct + live nested and drop history", () => {

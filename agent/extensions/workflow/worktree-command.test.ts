@@ -55,6 +55,9 @@ test("help names the verbs, the on-by-default rollback and the read-only rule", 
   assert.match(help, /workflow\.worktree\.enabled=false/);
   assert.match(help, /On by default/);
   assert.match(help, /read-only/);
+  assert.match(help, /e details/);
+  assert.match(help, /Esc close/);
+  assert.match(help, /nested row/);
 });
 
 test("the disabled notice names the exact rollback setting", () => {

@@ -126,11 +126,12 @@ their exact semantics; only the session substrate, lineage and visibility
 change.
 
 - `/worktree` opens a live read-only overlay (pause/resume/abort/steer for the
-  direct child); `/worktree status` prints the compact form, `/worktree tree`
-  the full tree and `/worktree show <nodeId>` one node. The pinned
-  `workflow-worktree` widget renders the full indented tree with a per-node
-  progress bar and an active-node marker. Ancestors are read-only; accept/close
-  stays with the direct parent's existing domain tools.
+  direct child and nested rows; `e` opens the selected row's detail pane);
+  `/worktree status` prints the full/active-path status, `/worktree tree` the
+  full tree and `/worktree show <nodeId>` one node. The pinned
+  `workflow-worktree` widget is the compact surface with a per-node progress
+  bar and an active-node marker. Ancestors are read-only; accept/close stays
+  with the direct parent's existing domain tools.
 - Child sessions are **not** listed by `/resume` (dedicated store dir), which is
   what prevents a second writer. After a run, open the printed file with
   `pi --session <path>` if needed.
@@ -242,7 +243,7 @@ reload keeps the failed/interrupted status or verdict but never resumes a child.
 The six removed settings keys are inert in existing files. See
 [Director mode](../../docs/director.md).
 
-**Recursive pause/resume.** `/director pause` suspends every active owned session at every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up and keeps each warm; `/director resume` releases the Director-wide scope first, then one independent pause (`/director resume <node-id>` for an ambiguous set). A cooperative stop is bounded: `pausing` names the blocking tools and resume is refused until the stop is proved. `/worktree` exercises the same capability matrix (`p` subtree/leaf, `r` anchored, `a` whole-run and direct-child only, `s` owner-routed), and compact views keep root + direct + live nested rows (paused included) while excluding history. **No automatic wake after the pause fence**; a send already handed to Pi before it cannot be recalled, but the mutation fence stops that turn from advancing held work.
+**Recursive pause/resume.** `/director pause` suspends every active owned session at every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up and keeps each warm; `/director resume` releases the Director-wide scope first, then one independent pause (`/director resume <node-id>` for an ambiguous set). A cooperative stop is bounded: `pausing` names the blocking tools and resume is refused until the stop is proved. `/worktree` exercises the same capability matrix (`p` subtree/leaf, `r` anchored, `a` whole-run on the direct child or child-scoped on a nested row, `s` owner-routed via `control.deliver`), and the pinned compact view keeps the root, this instance's current direct child, the non-root view row when the runtime tree is empty, and only live nested rows while excluding history. **No automatic wake after the pause fence**; a send already handed to Pi before it cannot be recalled, but the mutation fence stops that turn from advancing held work.
 
 See [Director mode](../../docs/director.md).
 

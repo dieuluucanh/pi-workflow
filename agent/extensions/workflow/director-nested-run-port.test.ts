@@ -26,7 +26,86 @@ import {
   publishNestedRunControl,
   claimNestedRunControl,
   hasNestedRunControl,
+  projectNestedSelfPhase,
 } from "./director-nested-run-port.ts";
+
+test("the projector publishes a busy Planner and hides a genuinely idle one", () => {
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "planner",
+      paused: false,
+      idle: false,
+    }),
+    { phase: "running", active: true, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "planner",
+      paused: false,
+      activeReview: true,
+      idle: true,
+    }),
+    { phase: "running", active: true, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "planner",
+      paused: false,
+      idle: true,
+    }),
+    { phase: "idle", active: false, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "planner",
+      paused: true,
+      idle: false,
+    }),
+    { phase: "paused", active: false, paused: true },
+  );
+});
+
+test("the projector keeps the Orchestrator native run phase between rows", () => {
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "orchestrator",
+      paused: false,
+      idle: false,
+      childPhase: "running",
+      runPhase: "running",
+    }),
+    { phase: "running", active: true, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "orchestrator",
+      paused: false,
+      idle: false,
+      runPhase: "running",
+    }),
+    { phase: "running", active: true, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "orchestrator",
+      paused: false,
+      idle: false,
+      childPhase: "reported",
+      runPhase: "running",
+    }),
+    { phase: "reported", active: false, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "orchestrator",
+      paused: true,
+      idle: false,
+      childPhase: "running",
+      runPhase: "running",
+    }),
+    { phase: "paused", active: false, paused: true },
+  );
+});
 
 function manager(): Record<string, unknown> {
   return {};
@@ -133,6 +212,7 @@ test("owner topology round-trips and flattens hop by hop", () => {
       {
         key: "build-1",
         sessionId: "build-1",
+        nodeId: "builder-node",
         role: "builder",
         phase: "running",
         active: true,
@@ -163,6 +243,8 @@ test("owner topology round-trips and flattens hop by hop", () => {
     ],
   );
   assert.equal(tree[1]?.parentSessionId, "orch-1");
+  assert.equal(tree[1]?.nodeId, "builder-node");
+  assert.equal(tree[1]?.key, "builder-node");
   // A revoked lease is a miss, never another child's state.
   assert.equal(revokeNestedRunPort(top), true);
   assert.deepEqual(readNestedRunTopologyTree(top), []);
@@ -213,6 +295,7 @@ test("control is claimed only while the exact lease is usable", () => {
   const lease = reserveNestedRunPort("child-1");
   const control = {
     pause: async () => ({ ok: true as const, status: "settled" as const }),
+    abort: async () => ({ ok: true as const, status: "aborted" as const }),
   };
   assert.equal(publishNestedRunControl(lease, control), true);
   assert.equal(claimNestedRunControl(lease), control);

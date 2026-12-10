@@ -12,19 +12,27 @@ import {
   createWorktreeOverlayController,
   overlayKeyAction,
   paintOverlayLine,
+  renderOverlayLines,
   resolveOverlayAction,
   visibleSlice,
 } from "./worktree-overlay.ts";
 
-function view(rows: Array<{ id: string; status: string; depth?: number }>): WorktreeView {
+function view(rows: Array<{
+  id: string;
+  status: string;
+  depth?: number;
+  sessionId?: string;
+  role?: "root" | "planner" | "orchestrator" | "reviewer" | "builder";
+}>): WorktreeView {
   return {
     rows: rows.map((row) => ({
       node: {
         nodeId: row.id,
         rootId: "root",
-        role: row.depth === 0 ? "orchestrator" : "builder",
+        role: row.role ?? (row.depth === 0 ? "orchestrator" : "builder"),
         status: row.status,
         title: row.id,
+        sessionId: row.sessionId ?? `s-${row.id}`,
         createdAt: 1,
         updatedAt: 1,
       },
@@ -50,6 +58,138 @@ const baseInput = () => ({
   ],
   control: createTreeControlState(),
   ownedNodeIds: ["orch-1", "build-1"],
+});
+
+test("owning only the direct child still makes its builder child nested", () => {
+  const rows = buildOverlayRows({
+    ...baseInput(),
+    ownedNodeIds: ["orch-1"],
+    runtime: [
+      {
+        key: "orch-1",
+        sessionId: "s-orch",
+        role: "orchestrator" as const,
+        phase: "running",
+        active: true,
+        depth: 0,
+      },
+      {
+        key: "s-build",
+        sessionId: "s-build",
+        role: "builder" as const,
+        phase: "running",
+        active: true,
+        depth: 1,
+        parentSessionId: "s-orch",
+      },
+    ],
+    view: view([
+      { id: "orch-1", status: "running", sessionId: "s-orch" },
+      { id: "build-1", status: "running", depth: 1, sessionId: "s-build" },
+    ]),
+  });
+  const build = rows.find((row) => row.id === "build-1");
+  assert.ok(build);
+  assert.equal(build.kind, "nested");
+  assert.equal(build.sessionId, "s-build");
+  assert.equal(resolveOverlayAction("pause", build, createTreeControlState()).ok, true);
+});
+
+test("a reviewer is matched by its store node id even when the runtime key is a session id", () => {
+  const rows = buildOverlayRows({
+    view: view([
+      { id: "root", status: "running", role: "root" },
+      { id: "planner-1", status: "running", depth: 1, role: "planner", sessionId: "s-planner" },
+      { id: "reviewer-1", status: "running", depth: 2, role: "reviewer", sessionId: "s-reviewer" },
+    ]),
+    runtime: [
+      {
+        key: "planner-1",
+        sessionId: "s-planner",
+        role: "planner" as const,
+        phase: "running",
+        active: true,
+        depth: 0,
+      },
+      {
+        key: "s-reviewer",
+        sessionId: "s-reviewer",
+        nodeId: "reviewer-1",
+        role: "reviewer" as const,
+        phase: "running",
+        active: true,
+        depth: 1,
+        parentSessionId: "s-planner",
+      },
+    ],
+    control: createTreeControlState(),
+    ownedNodeIds: ["planner-1"],
+    ownedRoles: ["planner"],
+  });
+  const reviewer = rows.find((row) => row.id === "reviewer-1");
+  assert.ok(reviewer);
+  assert.equal(reviewer.kind, "nested");
+  assert.equal(rows.filter((row) => row.id === "reviewer-1").length, 1);
+});
+
+test("a runtime keyed by session id does not duplicate its store row", () => {
+  const rows = buildOverlayRows({
+    ...baseInput(),
+    ownedNodeIds: ["orch-1"],
+    runtime: [
+      {
+        key: "orch-1",
+        sessionId: "s-orch",
+        role: "orchestrator" as const,
+        phase: "running",
+        active: true,
+        depth: 0,
+      },
+      {
+        key: "s-build",
+        sessionId: "s-build",
+        nodeId: "build-1",
+        role: "builder" as const,
+        phase: "running",
+        active: true,
+        depth: 1,
+        parentSessionId: "s-orch",
+      },
+    ],
+    view: view([
+      { id: "orch-1", status: "running", sessionId: "s-orch" },
+      { id: "build-1", status: "running", depth: 1, sessionId: "s-build" },
+    ]),
+  });
+  assert.deepEqual(rows.map((row) => row.id), ["orch-1", "build-1"]);
+});
+
+test("an unowned runtime tree stays foreign and a store-only row historical", () => {
+  const runtimeOnly = buildOverlayRows({
+    view: { rows: [], total: 0, hidden: 0 } as WorktreeView,
+    runtime: [
+      { key: "other", role: "orchestrator" as const, phase: "running", active: true, depth: 0 },
+      { key: "other-child", role: "builder" as const, phase: "running", active: true, depth: 1, parentSessionId: "other" },
+    ],
+    control: createTreeControlState(),
+  });
+  assert.deepEqual(runtimeOnly.map((row) => row.kind), ["foreign", "foreign"]);
+
+  const stored = buildOverlayRows({
+    view: view([
+      { id: "root", status: "running", role: "root" },
+      { id: "planner-1", status: "running", depth: 1, role: "planner" },
+    ]),
+    runtime: [],
+    control: createTreeControlState(),
+  });
+  const planner = stored.find((row) => row.id === "planner-1");
+  assert.ok(planner);
+  assert.equal(planner.kind, "historical");
+  assert.equal(
+    resolveOverlayAction("pause", planner, createTreeControlState()).ok,
+    false,
+  );
 });
 
 test("runtime liveness, not the stored status, decides the row kind", () => {
@@ -82,13 +222,13 @@ test("a live runtime node missing from the store is still reachable", () => {
   assert.ok(rows.some((row) => row.id === "rev-9" && row.kind === "nested"));
 });
 
-test("pausing a nested row uses the shared matrix; abort is direct-only", () => {
+test("pausing a nested row uses the shared matrix; nested abort is child-scoped", () => {
   const control = createTreeControlState();
   const rows = buildOverlayRows(baseInput());
   const build = rows.find((row) => row.id === "build-1");
   assert.ok(build);
   assert.equal(resolveOverlayAction("pause", build, control).ok, true);
-  assert.equal(resolveOverlayAction("abort", build, control).ok, false);
+  assert.equal(resolveOverlayAction("abort", build, control).ok, true);
   const direct = rows.find((row) => row.id === "orch-1");
   assert.ok(direct);
   assert.equal(resolveOverlayAction("abort", direct, control).ok, true);
@@ -111,10 +251,27 @@ test("a nested row held by the Director-wide pause cannot resume alone", () => {
   assert.deepEqual(build.heldBy, ["Director-wide pause"]);
 });
 
+test("a hold recorded on the session id is found on the store row", () => {
+  const control = createTreeControlState();
+  const scope = acquireTreeScope(control, {
+    kind: "global",
+    anchor: "root",
+    nodeKeys: ["s-build-1"],
+  });
+  if (scope.ok) settleTreeScope(control, scope.scope.scopeId, true);
+  const rows = buildOverlayRows({ ...baseInput(), control });
+  const build = rows.find((row) => row.id === "build-1");
+  assert.ok(build);
+  assert.deepEqual(build.heldBy, ["Director-wide pause"]);
+  const decision = resolveOverlayAction("resume", build, control);
+  assert.equal(decision.ok, false);
+  assert.equal(decision.reason.includes("enclosing"), true);
+});
+
 test("the key table maps navigation, controls and Esc", () => {
   assert.equal(overlayKeyAction("j"), "down");
   assert.equal(overlayKeyAction("k"), "up");
-  assert.equal(overlayKeyAction("e"), "toggle");
+  assert.equal(overlayKeyAction("e"), "details");
   assert.equal(overlayKeyAction("p"), "pause");
   assert.equal(overlayKeyAction("r"), "resume");
   assert.equal(overlayKeyAction("a"), "abort");
@@ -127,17 +284,20 @@ test("effects are serialized and revalidate the selected id", async () => {
   const order: string[] = [];
   const controller = createWorktreeOverlayController({
     actions: {
-      pause: async (id) => {
-        order.push(`pause:${id}`);
+      pause: async (target) => {
+        order.push(`pause:${target.id}`);
         return "paused";
       },
-      resume: async (id) => {
-        order.push(`resume:${id}`);
+      resume: async (target) => {
+        order.push(`resume:${target.id}`);
         return "resumed";
       },
-      abort: async () => "aborted",
-      steer: async (id) => {
-        order.push(`steer:${id}`);
+      abort: async (target) => {
+        order.push(`abort:${target.id}`);
+        return "aborted";
+      },
+      steer: async (target) => {
+        order.push(`steer:${target.id}`);
         return "steered";
       },
     },
@@ -153,6 +313,70 @@ test("effects are serialized and revalidate the selected id", async () => {
   controller.handleInput("s");
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(order, ["pause:build-1", "steer:build-1"]);
+});
+
+test("nested abort and steer pass the selected target", async () => {
+  const calls: string[] = [];
+  const controller = createWorktreeOverlayController({
+    actions: {
+      pause: async () => "paused",
+      resume: async () => "resumed",
+      abort: async (target) => {
+        calls.push(`abort:${target.id}:${target.kind}`);
+        return `Aborted ${target.id}.`;
+      },
+      steer: async (target, text) => {
+        calls.push(`steer:${target.id}:${text}`);
+        return "delivered";
+      },
+    },
+    ui: {
+      confirm: async (_title, message) => {
+        calls.push(`confirm:${message.includes("only the selected")}`);
+        return true;
+      },
+      editor: async () => "go",
+      notify: () => undefined,
+    },
+  });
+  controller.refresh({
+    rows: buildOverlayRows(baseInput()),
+    control: createTreeControlState(),
+  });
+  controller.handleInput("j");
+  controller.handleInput("a");
+  controller.handleInput("s");
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.deepEqual(calls, [
+    "confirm:true",
+    "abort:build-1:nested",
+    "steer:build-1:go",
+  ]);
+});
+
+test("renderOverlayLines keeps the left-aligned hint, yellow selection and detail", () => {
+  const styles: Array<Record<string, unknown>> = [];
+  const theme = {
+    style: (text: string, opts: Record<string, unknown>) => {
+      styles.push(opts);
+      return text;
+    },
+  };
+  const rows = buildOverlayRows(baseInput());
+  const lines = renderOverlayLines({
+    header: "◐ root",
+    rows,
+    selectedId: "build-1",
+    control: createTreeControlState(),
+    detailVisible: true,
+    width: 80,
+    theme,
+  });
+  const hint = lines.at(-1) ?? "";
+  assert.match(hint, /p pause · a abort · s steer · e details · Esc close/);
+  assert.ok(styles.some((opts) => opts.fg === "warning"));
+  assert.ok(lines.some((line) => line.includes("─ detail ─")));
+  assert.ok(lines.some((line) => line.includes("build-1")));
 });
 
 test("selection survives a refresh by node id", async () => {

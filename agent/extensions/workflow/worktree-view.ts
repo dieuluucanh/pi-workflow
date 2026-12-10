@@ -9,6 +9,7 @@
  */
 
 import { formatElapsed } from "./child-stats.ts";
+import { isCompactLivePhase } from "./director-tree-control.ts";
 import {
   WORKTREE_LIMITS,
   isLiveStatus,
@@ -236,21 +237,16 @@ export interface CompactRuntimeNode {
   paused?: boolean;
   depth: number;
   parentKey?: string;
+  sessionId?: string;
+  nodeId?: string;
 }
-
-/** Phases that belong in the compact view (can still act or be resumed). */
-const COMPACT_LIVE_PHASES = new Set([
-  "starting",
-  "running",
-  "pausing",
-  "paused",
-  "settling",
-]);
 
 export interface CompactWorktreeInput {
   view: WorktreeView;
   /** Owner-published runtime nodes; absent means "store only". */
   runtime?: readonly CompactRuntimeNode[];
+  /** This instance's current direct child: kept even at an idle boundary. */
+  keepNodeId?: string;
   maxRows?: number;
 }
 
@@ -263,31 +259,51 @@ export interface CompactWorktreeResult {
 }
 
 /**
- * The compact projection every surface shares: root + direct children, plus
- * their live nested sessions (including a long-idle paused one). Historical
- * nested rows are excluded here and remain in the full tree/expanded overlay.
+ * The compact projection every surface shares: the root, this instance's
+ * current direct child, and only live nested sessions. Historical/terminal
+ * nested rows are excluded and remain in the full tree/expanded overlay.
  *
- * Composition happens BEFORE the display cap, so a fresh live row can never be
- * pushed out by history filling the budget.
+ * Composition happens BEFORE the display cap, so a live row can never be
+ * pushed out by history filling the budget. A child instance whose runtime
+ * tree is empty also keeps its non-root view row, so its panel never collapses
+ * to the root alone.
  */
 export function buildCompactWorktreeRows(
   input: CompactWorktreeInput,
 ): CompactWorktreeResult {
-  const runtime = new Map(
-    (input.runtime ?? []).map((node) => [node.key, node]),
-  );
+  const runtimeNodes = input.runtime ?? [];
+  const runtime = new Map<string, CompactRuntimeNode>();
+  for (const node of runtimeNodes) {
+    runtime.set(node.key, node);
+    if (node.sessionId !== undefined) runtime.set(node.sessionId, node);
+    if (node.nodeId !== undefined) runtime.set(node.nodeId, node);
+  }
+  const runtimeEmpty = runtimeNodes.length === 0;
+  const rootId = input.view.root?.nodeId;
+  const viewNodeId = input.view.viewNode?.nodeId;
+  const keepViewNode =
+    runtimeEmpty &&
+    viewNodeId !== undefined &&
+    viewNodeId !== rootId;
   const kept: WorktreeViewRow[] = [];
   let hidden = 0;
   let live = 0;
   for (const row of input.view.rows) {
-    const node = runtime.get(row.node.nodeId);
-    const livePhase =
-      node !== undefined && COMPACT_LIVE_PHASES.has(node.phase);
-    if (row.depth <= 1 || livePhase) {
-      kept.push(row);
-      if (node?.active === true || node?.phase === "paused") live += 1;
-    } else {
+    const node =
+      runtime.get(row.node.nodeId) ?? runtime.get(row.node.sessionId);
+    const isRoot = row.node.role === "root" || row.depth === 0;
+    const keep =
+      isRoot ||
+      row.node.nodeId === input.keepNodeId ||
+      (keepViewNode && row.node.nodeId === viewNodeId) ||
+      (node !== undefined && isCompactLivePhase(node.phase));
+    if (!keep) {
       hidden += 1;
+      continue;
+    }
+    kept.push(row);
+    if (!isRoot && (node?.active === true || node?.phase === "paused")) {
+      live += 1;
     }
   }
   const budget = Math.max(
@@ -408,40 +424,6 @@ export function renderWorktreeRunSummary(
     `phase ${input.phase}`,
   ];
   return parts.join(" · ");
-}
-
-/** Overlay keys, resolved by a pure function so they are testable. */
-export type WorktreeOverlayAction =
-  | "none"
-  | "up"
-  | "down"
-  | "toggle"
-  | "pause"
-  | "resume"
-  | "abort"
-  | "steer"
-  | "close";
-
-/**
- * Resolve one raw terminal key for the `/worktree` overlay. Control keys are
- * refused for a node this session does not own (`selectedOwned === false`).
- */
-export function worktreeOverlayAction(
-  data: string,
-  options: { selectedOwned: boolean },
-): WorktreeOverlayAction {
-  if (data === "\x1b") return "close";
-  if (data === "\x1b[A" || data === "k") return "up";
-  if (data === "\x1b[B" || data === "j") return "down";
-  if (data === "e") return "toggle";
-  if (data === "p" || data === "r" || data === "a" || data === "s") {
-    if (!options.selectedOwned) return "none";
-    if (data === "p") return "pause";
-    if (data === "r") return "resume";
-    if (data === "a") return "abort";
-    return "steer";
-  }
-  return "none";
 }
 
 /** Rendered tree rows without the note (shared by the overlay). */

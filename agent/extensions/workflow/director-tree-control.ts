@@ -156,18 +156,25 @@ export function resolveTreeAction(input: TreeActionInput): TreeActionDecision {
   }
 
   if (input.action === "abort") {
-    if (input.rowKind !== "direct") {
+    if (input.rowKind === "direct") {
       return {
-        ok: false,
-        code: "not_owned",
-        reason:
-          "Abort is the whole Director run and is available only on the direct child.",
+        ok: true,
+        action: "abort",
+        reason: "Abort the whole Director run (confirmation required).",
+      };
+    }
+    if (input.rowKind === "nested") {
+      return {
+        ok: true,
+        action: "abort",
+        reason: "Abort this nested session/round through its parent.",
       };
     }
     return {
-      ok: true,
-      action: "abort",
-      reason: "Abort the whole Director run (confirmation required).",
+      ok: false,
+      code: "not_owned",
+      reason:
+        "Abort is the whole Director run on the direct child, or that nested session on a nested row.",
     };
   }
 
@@ -391,17 +398,61 @@ export function scopeLabelsFor(
     );
 }
 
+/**
+ * Find a live hold by any of a row's identities. An enclosing global/subtree
+ * scope wins over a leaf scope anchored at the row, so the hint and
+ * `resolveOverlayAction` agree with `planTreeResume`'s enclosing-hold refusal.
+ */
+export function nodeHeldByAny(
+  state: TreeControlState,
+  keys: readonly (string | undefined)[],
+): TreePauseScope | undefined {
+  const present = keys.filter((key): key is string => key !== undefined && key !== "");
+  let fallback: TreePauseScope | undefined;
+  for (const key of present) {
+    const scope = nodeHeldBy(state, key);
+    if (!scope) continue;
+    if (
+      scope.kind === "global" ||
+      (scope.kind === "subtree" && !present.includes(scope.anchor))
+    ) {
+      return scope;
+    }
+    fallback = fallback ?? scope;
+  }
+  return fallback;
+}
+
+/** Deduplicated labels for a row whose id and session id differ. */
+export function scopeLabelsForAny(
+  state: TreeControlState,
+  keys: readonly (string | undefined)[],
+): string[] {
+  const labels = new Set<string>();
+  for (const key of keys) {
+    if (key === undefined || key === "") continue;
+    for (const label of scopeLabelsFor(state, key)) labels.add(label);
+  }
+  return [...labels];
+}
+
 /** Roles a coordinator may own; used for the compact view's nested rows. */
 export const TREE_CHILD_ROLES: readonly NestedRunRole[] = ["reviewer", "builder"];
+
+/** The one live-phase list shared by the compact filter and tree control. */
+export const COMPACT_LIVE_PHASES = [
+  "starting",
+  "running",
+  "pausing",
+  "paused",
+  "settling",
+] as const;
 
 /** A node counts as live in compact mode only while it can still act. */
 export function isCompactLivePhase(phase: string | undefined): boolean {
   return (
-    phase === "starting" ||
-    phase === "running" ||
-    phase === "pausing" ||
-    phase === "paused" ||
-    phase === "settling"
+    phase !== undefined &&
+    (COMPACT_LIVE_PHASES as readonly string[]).includes(phase)
   );
 }
 

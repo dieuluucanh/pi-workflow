@@ -146,25 +146,27 @@ keeps the warm session; resume writes `running` on the same node.
 - The disabled gate applies to every verb, including the bare overlay, and the
   overlay's `a` abort confirms before releasing the child/run.
 - `Ctrl`-free commands: `/worktree` opens the live **overlay** (↑/↓ or `j`/`k`
-  select, `e` expand/collapse, `p` pause, `r` resume, `a` abort, `s` steer,
+  select, `p` pause, `r` resume, `a` abort, `s` steer, `e` details,
   `Esc` close). The overlay panel paints a distinct background; selection is
   tracked by node id and survives refresh, and effects are serialized so a
   repeated key cannot retarget an action. `p`/`r` address the selected
-  coordinator (and its subtree) or a leaf; `a` is the whole Director run and is
-  direct-child only; `s` is routed through the owning parent. Rows held by a
-  pause name that scope and its resume route. `/worktree status` prints the
-  compact form, `/worktree tree` the full tree (max 40 rows), and `/worktree
-  show <nodeId>` one node's detail (session file, progress, refs). A failed
-  Director child stops automatic repetition; coordinate recovery through the
-  Director owner with `/director retry` or `/director review`, not a worktree
-  key.
-- **Compact vs expanded.** Compact surfaces (pinned widget, `/worktree status`,
-  the collapsed overlay) show the root, the direct children and their **live**
-  nested sessions — `starting`, `running`, `pausing`, `paused` and `settling`,
-  including a long-idle paused one. Historical/reported nested rows are
-  excluded there and remain in `/worktree tree` and the expanded overlay.
-  Liveness comes from the owner-published runtime topology, never from a stale
-  store status.
+  coordinator (and its subtree) or a leaf; `a` is the whole Director run on the
+  direct child and stops only that nested session/round on a nested row; `s` is
+  routed through the owning parent's published `control.deliver`. Rows held by
+  a pause name that scope and its resume route. `/worktree status` prints the
+  full/active-path status (it is not the compact projection), `/worktree tree`
+  the full tree (max 40 rows), and `/worktree show <nodeId>` one node's detail
+  (session file, progress, refs). A failed Director child stops automatic
+  repetition; coordinate recovery through the Director owner with
+  `/director retry` or `/director review`, not a worktree key.
+- **Compact pinned widget.** The pinned `workflow-worktree` widget keeps the
+  root, this instance's current direct child and — when its runtime tree is
+  empty — the non-root view row, plus only **live** nested sessions
+  (`starting`, `running`, `pausing`, `paused`, `settling`; a long-idle paused
+  one stays). Historical/reported/terminal nested rows are excluded and remain
+  in `/worktree tree` and the overlay. Liveness comes from the owner-published
+  runtime topology, never from a stale store status. `/worktree status` is not
+  this compact projection.
 - The store is root-scoped and the renderer is depth-agnostic, so an ancestor
   reads every descendant directly; there is no propagation chain. v1 ships
   two-level topologies; a synthetic deeper store is tested view-only.
