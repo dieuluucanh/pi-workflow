@@ -5,11 +5,11 @@ import { PassThrough } from "node:stream";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AppPilotClient, encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
+import { AppPilotClient, encodeFrame, FrameDecoder, GUARDIAN_START_DEADLINE_MS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
 import { buildNative } from "../native-build.ts";
 import { NativeGuardianClient } from "../native-guardian-client.ts";
 import { NativeGrantWireVerifier, type NativeGrantWire } from "../native-grant-wire.ts";
-import { NATIVE_PROTOCOL_VERSION, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
+import { decodeInputFrameProbe, NATIVE_PROTOCOL_VERSION, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
 
 const req = (overrides: Record<string, unknown> = {}) => ({ version: NATIVE_PROTOCOL_VERSION, id: "id_1", operation: "status", sessionId: "session", owner: "a".repeat(64), ...overrides });
 const requestBytes = (value: unknown) => { const frame = encodeFrame(value); return frame.subarray(4); };
@@ -300,6 +300,59 @@ test("production guardian client validates native READY identity/casing and boun
   const lost = await startGuardian("session-5", "c".repeat(64), 84, lostChild);
   let lostNotices = 0; lost.onLost(() => lostNotices++); lostChild.kill();
   assert.equal(lost.isReady(), false); assert.equal(lostNotices, 1, "idle guardian/helper crash reaches runtime loss observer exactly once");
+});
+
+test("input-frame probe payload carries only the exact target and foreground fact", () => {
+  const target = { frameId: "b".repeat(64), windowHandle: "42", x: -1, y: 2, width: 100, height: 80, dpiX: 144, dpiY: 120, capturedAtUtcTicks: "638000000000000000" };
+  const probe = decodeInputFrameProbe({ target, foreground: true });
+  assert.equal(probe?.target.windowHandle, "42");
+  assert.equal(probe?.foreground, true);
+  assert.equal(decodeInputFrameProbe({ target, foreground: true, extra: 1 }), undefined);
+  assert.equal(decodeInputFrameProbe({ target }), undefined);
+  assert.equal(decodeInputFrameProbe({ target: { ...target, frameId: "bad" }, foreground: true }), undefined);
+  assert.equal(decodeInputFrameProbe({ target: { ...target, dpiX: 0 }, foreground: true }), undefined);
+});
+
+test("guardian startup reports bounded timeout/refusal diagnostics", async () => {
+  class SilentGuardian extends EventEmitter {
+    stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough(); pid = 9876; killed = false;
+    constructor() { super(); this.stdin.resume(); }
+    kill() { this.killed = true; this.emit("exit", 0); return true; }
+  }
+  const silent = new SilentGuardian();
+  await assert.rejects(
+    NativeGuardianClient.start("helper.exe", "session-a", "a".repeat(64), 4321, "9223372036854775807", 90, 25, (() => silent) as any, "win32", "x64"),
+    (error: any) => error.startupCode === "GUARDIAN_ACK_TIMEOUT" && error.startupOwnership === "unproven" && error.retryable === true,
+  );
+  assert.equal(silent.killed, true, "timed-out guardian process is discarded");
+  const refusal = new FakeGuardianChild(false, false, false, false, false, false, "registration");
+  await assert.rejects(
+    startGuardian("session-a", "b".repeat(64), 91, refusal),
+    (error: any) => error.startupCode === "EMERGENCY_HOTKEY_REGISTRATION_FAILED" && error.startupOwnership === "unproven" && typeof error.retryable === "boolean",
+  );
+  assert.equal(refusal.killed, true, "refused guardian process is discarded");
+});
+
+test("guardian startup budget is independent and a proved worker exit closes cleanly without a guardian", async () => {
+  assert.equal(GUARDIAN_START_DEADLINE_MS, 15_000, "the guardian gets its own budget instead of the 5s request deadline");
+  const dir = await mkdtemp(path.join(os.tmpdir(), "app-pilot-close-")); const helper = path.join(dir, "helper.exe");
+  try {
+    const { writeFile } = await import("node:fs/promises"); await writeFile(helper, "MZ fake");
+    const child = new FakeChild();
+    const client = await AppPilotClient.start({ executable: helper, sessionId: "s", platform: "win32", arch: "x64", spawnProcess: fakeSpawn(child) });
+    assert.equal(await client.closeSafely(50), true, "a proved worker exit is clean when no guardian was created");
+    assert.equal(child.killed, true);
+    class ExitGuardian extends EventEmitter {
+      stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough(); pid = 9877; killed = false;
+      constructor() { super(); setTimeout(() => this.emit("close"), 5); }
+      kill() { this.killed = true; this.emit("exit", 0); return true; }
+    }
+    const exiting = new ExitGuardian();
+    await assert.rejects(
+      NativeGuardianClient.start("helper.exe", "s", "a".repeat(64), 4321, "9223372036854775807", 92, 100, (() => exiting) as any, "win32", "x64"),
+      (error: any) => error.startupCode === "GUARDIAN_EXITED" && error.startupOwnership === "unproven" && error.retryable === true,
+    );
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
 test("development native build reports unsupported host, missing SDK, and publish failure", () => {

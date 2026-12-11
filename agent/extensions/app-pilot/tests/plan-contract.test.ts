@@ -199,7 +199,7 @@ test("sealing freezes an exact canonical revision/digest and re-verifies it", ()
   assert.throws(() => { (plan as unknown as { revision: number }).revision = 2; }, TypeError);
   assert.equal(isSealedAppPilotPlan({ ...plan, canonical: plan.canonical.replace("Open", "Close") }), false);
   assert.equal(isSealedAppPilotPlan({ ...plan, digest: "c".repeat(64) }), false);
-  assert.equal(isSealedAppPilotPlan({ ...plan, revisionKey: "plan-erp@r2#sha256:" + plan.digest }), false);
+  assert.equal(isSealedAppPilotPlan({ ...plan, revisionKey: `plan-erp@r2#sha256:${plan.digest}` }), false);
 });
 
 test("plan input refuses incompatible, ambiguous or unbounded proposals instead of repairing them", () => {
@@ -217,6 +217,13 @@ test("plan input refuses incompatible, ambiguous or unbounded proposals instead 
   assertRefused(sealAppPilotPlan({ ...planInput(), destination: { provider: "provider-a", model: "vision-a", origin: "https://user:pass@fixture.test" } }), "PLAN_DESTINATION_INVALID");
   assertRefused(sealAppPilotPlan({ ...planInput(), target: { appId: "erp", targetId: "erp-main", executableDigest: "not-a-digest", intent: "open" } }), "PLAN_TARGET_INVALID");
   assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...(planInput().steps as Array<Record<string, unknown>>)[0], unknownStepField: 1 }] }), "PLAN_FIELD_UNKNOWN");
+  assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...(planInput().steps as Array<Record<string, unknown>>)[0], actionCeiling: ["observe", "navigate"], effectCeiling: ["capture", "native-action"] }] }), "PLAN_ACTION_UNSUPPORTED");
+});
+
+test("a step with native input but no observe, and a step with no host-verifiable effect, are refused", () => {
+  const baseStep = (planInput().steps as Array<Record<string, unknown>>)[0]!;
+  assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["click"], effectCeiling: ["native-action"] }] }), "PLAN_STEP_VIEW_SOURCE_MISSING");
+  assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["chord"], effectCeiling: ["native-action"] }] }), "PLAN_STEP_NOT_VERIFIABLE");
 });
 
 test("revisions must be the same plan ID, exactly next, and materially different", () => {

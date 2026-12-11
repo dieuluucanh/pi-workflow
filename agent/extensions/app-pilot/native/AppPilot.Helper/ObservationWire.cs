@@ -49,6 +49,7 @@ internal sealed record WireObservedTarget([property: JsonPropertyName("frameId")
     [property: JsonPropertyName("height")] int Height, [property: JsonPropertyName("dpiX")] uint DpiX, [property: JsonPropertyName("dpiY")] uint DpiY,
     [property: JsonPropertyName("capturedAtUtcTicks")] string CapturedAtUtcTicks);
 internal sealed record WireDiscovery([property: JsonPropertyName("observation")] WireSnapshot Observation, [property: JsonPropertyName("target")] WireObservedTarget? Target);
+internal sealed record WireProbe([property: JsonPropertyName("target")] WireObservedTarget Target, [property: JsonPropertyName("foreground")] bool Foreground);
 internal sealed record WireCapture([property: JsonPropertyName("frameId")] string FrameId, [property: JsonPropertyName("capturedAtUtcTicks")] string CapturedAtUtcTicks,
     [property: JsonPropertyName("bounds")] WireRect Bounds, [property: JsonPropertyName("monitor")] WireMonitor? Monitor,
     [property: JsonPropertyName("width")] int Width, [property: JsonPropertyName("height")] int Height, [property: JsonPropertyName("mimeType")] string MimeType,

@@ -15,7 +15,7 @@ internal interface IInputAuthorization
 internal sealed record InputFrame(WindowIdentity Target, PhysicalRect Bounds, uint DpiX, uint DpiY, string FrameId, long CapturedAtUtcTicks);
 internal sealed record InputRequest(string Operation, InputFrame Frame, int X = 0, int Y = 0, int EndX = 0, int EndY = 0, int Amount = 0, string? Text = null, string[]? Chord = null, int WaitMs = 0);
 
-internal sealed record PostconditionPreparation(bool FocusAllowed, string? BeforeText = null)
+internal sealed record PostconditionPreparation(bool FocusAllowed, string? BeforeText = null, string? Failure = null)
 {
     public static readonly PostconditionPreparation Allow = new(true);
 }
@@ -28,20 +28,53 @@ internal interface IPostconditionProbe
 
 internal sealed class WindowsPostconditionProbe : IPostconditionProbe
 {
+    internal sealed record FocusedElementSnapshot(int ProcessId, long Handle, long TopLevelWindowHandle, bool IsPassword, bool IsOffscreen);
+
     public PostconditionPreparation Prepare(InputRequest request)
+    {
+        if (request.Operation != "type") return PostconditionPreparation.Allow;
+        try
+        {
+            var focused = System.Windows.Automation.AutomationElement.FocusedElement;
+            if (focused is null) return new(false, Failure: "FOCUS_UNVERIFIED");
+            var snapshot = new FocusedElementSnapshot(focused.Current.ProcessId, focused.Current.NativeWindowHandle, TopLevelHandle(focused), focused.Current.IsPassword, focused.Current.IsOffscreen);
+            return EvaluateFocus(request.Frame.Target.Handle, snapshot, () => ReadText(focused));
+        }
+        catch { return new(false, Failure: "FOCUS_UNVERIFIED"); }
+    }
+
+    internal static PostconditionPreparation EvaluateFocus(long targetHandle, FocusedElementSnapshot focused, Func<string?> readText)
+    {
+        if (focused.IsPassword || focused.IsOffscreen) return new(false, Failure: "FOCUS_OUTSIDE_TARGET");
+        if (focused.TopLevelWindowHandle == 0) return new(false, Failure: "FOCUS_UNVERIFIED");
+        if (focused.TopLevelWindowHandle != targetHandle) return new(false, Failure: "FOCUS_OUTSIDE_TARGET");
+        try { return new(true, readText()); } catch { return new(false, Failure: "FOCUS_UNVERIFIED"); }
+    }
+
+    private static long TopLevelHandle(System.Windows.Automation.AutomationElement element)
     {
         try
         {
-            if (request.Operation != "type") return PostconditionPreparation.Allow;
-            var focused = System.Windows.Automation.AutomationElement.FocusedElement;
-            if (focused is null || focused.Current.ProcessId != request.Frame.Target.ProcessId || focused.Current.IsPassword || focused.Current.IsOffscreen) return new(false);
-            string? before = null;
-            if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern)) before = ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
-            else if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern)) before = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(8192) ?? "";
-            return new(true, before);
+            var node = element;
+            for (var depth = 0; depth < 64; depth++)
+            {
+                var parent = System.Windows.Automation.TreeWalker.RawViewWalker.GetParent(node);
+                if (parent is null || Equals(parent, System.Windows.Automation.AutomationElement.RootElement)) return node.Current.NativeWindowHandle;
+                node = parent;
+            }
         }
-        catch { return new(false); }
+        catch { }
+        return 0;
     }
+
+    private static string? ReadText(System.Windows.Automation.AutomationElement focused)
+    {
+        if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern)) return ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
+        if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern)) return ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(8192) ?? "";
+        return null;
+    }
+
+    private static string NormalizeNewlines(string value) => value.Replace("\r\n", "\n").Replace('\r', '\n');
 
     public PostconditionState Verify(InputRequest request, PostconditionPreparation prepared)
     {
@@ -55,15 +88,16 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
             }
             if (request.Operation == "type" && prepared.BeforeText is null) return PostconditionState.Unverified;
             var focused = System.Windows.Automation.AutomationElement.FocusedElement;
-            if (focused is null) return PostconditionState.Failed;
+            if (focused is null || focused.Current.IsPassword || focused.Current.IsOffscreen) return PostconditionState.Failed;
             if (request.Operation == "type")
             {
-                string? after = null;
-                if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern)) after = ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
-                else if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern)) after = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(8192) ?? "";
+                var topLevel = TopLevelHandle(focused);
+                if (topLevel == 0) return PostconditionState.Unverified;
+                if (topLevel != request.Frame.Target.Handle) return PostconditionState.Failed;
+                var after = ReadText(focused);
                 if (after is null) return PostconditionState.Unverified;
-                var expected = (prepared.BeforeText ?? "") + (request.Text ?? "");
-                return string.Equals(after, expected, StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
+                var expected = NormalizeNewlines((prepared.BeforeText ?? "") + (request.Text ?? ""));
+                return string.Equals(NormalizeNewlines(after), expected, StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
             }
             return PostconditionState.Unverified;
         }
@@ -101,7 +135,7 @@ internal sealed class NativeInput
     private readonly object _gate = new();
     private const int MaxText = 512, MaxWaitMs = 5000;
     private static readonly HashSet<string> AllowedKeys = new(StringComparer.OrdinalIgnoreCase)
-        { "ENTER", "TAB", "ESC", "BACKSPACE", "DELETE", "HOME", "END", "LEFT", "RIGHT", "UP", "DOWN", "CTRL", "SHIFT", "ALT", "A", "C", "V", "X", "Z", "Y", "F2" };
+        { "ENTER", "TAB", "ESC", "BACKSPACE", "DELETE", "HOME", "END", "LEFT", "RIGHT", "UP", "DOWN", "CTRL", "SHIFT", "ALT", "A", "C", "V", "X", "Z", "Y", "N", "F2" };
     internal NativeInput(IInputAuthorization authorization, IInputPlatform? platform = null, IGuardianInputBinding? guardian = null, IPostconditionProbe? postcondition = null) { _authorization = authorization; _platform = platform ?? new WindowsInputPlatform(); _guardian = guardian; _postcondition = postcondition ?? new WindowsPostconditionProbe(); }
     internal static NativeInput ComposeProduction(IInputAuthorization authorization, IGuardianInputBinding? binding) => new(authorization, guardian: binding);
     internal static NativeInput ComposeProduction(IInputAuthorization authorization) => new(authorization, guardian: null);
@@ -141,7 +175,7 @@ internal sealed class NativeInput
             ValidateObservedTarget(request.Frame);
             Demand(request);
             var prepared = _postcondition.Prepare(request);
-            if (!prepared.FocusAllowed) return new(InputDelivery.NotDelivered, "FOCUS_OUTSIDE_TARGET");
+            if (!prepared.FocusAllowed) return new(InputDelivery.NotDelivered, prepared.Failure ?? "FOCUS_OUTSIDE_TARGET");
             if (!_guardian.Arm(request) || !_guardian.IsReady) return new(InputDelivery.NotDelivered, "GUARDIAN_ARM_FAILED");
             ulong tag = _guardian.VerifiedTag;
             if (tag == 0) { _guardian.Disarm(); return new(InputDelivery.NotDelivered, "GUARDIAN_TAG_INVALID"); }
@@ -192,16 +226,16 @@ internal sealed class NativeInput
             if (!Inside(r.Frame.Bounds, r.X, r.Y) || (r.Operation == "drag" && !Inside(r.Frame.Bounds, r.EndX, r.EndY))) throw new InvalidOperationException("INPUT_POINT_OUT_OF_BOUNDS");
         }
         if (r.Operation == "scroll" && (r.Amount == 0 || Math.Abs((long)r.Amount) > 1200)) throw new InvalidOperationException("SCROLL_LIMIT");
-        if (r.Operation == "type" && (r.Text is null || r.Text.Length is < 1 or > MaxText || r.Text.Any(char.IsControl))) throw new InvalidOperationException("TEXT_LIMIT_OR_CONTROL_CHARACTER");
+        if (r.Operation == "type" && (r.Text is null || r.Text.Length is < 1 or > MaxText || r.Text.Any(c => char.IsControl(c) && c != '\n' && c != '\t'))) throw new InvalidOperationException("TEXT_LIMIT_OR_CONTROL_CHARACTER");
         if (r.Operation == "chord" && !ApprovedChord(r.Chord)) throw new InvalidOperationException("CHORD_NOT_APPROVED");
         if (r.Operation == "wait" && r.WaitMs is < 0 or > MaxWaitMs) throw new InvalidOperationException("WAIT_LIMIT");
     }
     private static bool ApprovedChord(string[]? chord)
     {
         if (chord is null || chord.Length is < 1 or > 2 || chord.Any(k => !AllowedKeys.Contains(k))) return false;
-        if (chord.Length == 1) return chord[0].ToUpperInvariant() is not "CTRL" and not "ALT" and not "SHIFT";
+        if (chord.Length == 1) return chord[0].ToUpperInvariant() is not "CTRL" and not "ALT" and not "SHIFT" and not "N";
         string a = chord[0].ToUpperInvariant(), b = chord[1].ToUpperInvariant();
-        return (a == "CTRL" && b is "A" or "C" or "V" or "X" or "Z" or "Y") || (a == "SHIFT" && b == "TAB");
+        return (a == "CTRL" && b is "A" or "C" or "V" or "X" or "Z" or "Y" or "N") || (a == "SHIFT" && b == "TAB");
     }
     private static bool Inside(PhysicalRect r, int x, int y) => x >= r.X && y >= r.Y && (long)x < (long)r.X + r.Width && (long)y < (long)r.Y + r.Height;
 
@@ -223,7 +257,14 @@ internal sealed class NativeInput
                 list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0x0004));
                 break;
             case "scroll": list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0x0800, unchecked((uint)r.Amount))); break;
-            case "type": foreach (char unit in r.Text!) { list.Add(new(1, 0, unit, 0x0004)); list.Add(new(1, 0, unit, 0x0006)); } break;
+            case "type":
+                foreach (char unit in r.Text!)
+                {
+                    if (unit == '\n') { list.Add(Key("ENTER", false)); list.Add(Key("ENTER", true)); }
+                    else if (unit == '\t') { list.Add(Key("TAB", false)); list.Add(Key("TAB", true)); }
+                    else { list.Add(new(1, 0, unit, 0x0004)); list.Add(new(1, 0, unit, 0x0006)); }
+                }
+                break;
             case "chord": foreach (var key in r.Chord!) list.Add(Key(key, false)); foreach (var key in r.Chord!.Reverse()) list.Add(Key(key, true)); break;
         }
         if (list.Count > 4096) throw new InvalidOperationException("INPUT_SEQUENCE_LIMIT");

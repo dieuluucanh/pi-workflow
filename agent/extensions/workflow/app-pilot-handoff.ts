@@ -4,8 +4,9 @@
  * The host seams are owned by AppPilot and mirrored structurally here; this
  * module never imports AppPilot. On this base the only approver is the human UI.
  * The `approve` port exists so a future Director policy approver can replace the
- * human dialog without changing AppPilot's side — but AppPilot v1 still refuses a
- * `host-policy` envelope, so that port cannot quietly widen authority.
+ * human dialog without changing AppPilot's side — but AppPilot v2 still refuses a
+ * `host-policy` envelope, and accepts `connected-session` only through the
+ * versioned host seam with a connected parent scope.
  *
  * Flow (called from the Orchestrator create callback):
  *   1. read the parent's live scope (the human-approved target);
@@ -17,12 +18,12 @@
  */
 
 export const HOST_APP_PILOT_LIVE_SCOPE_KEY = Symbol.for(
-  "@dieulc/pi/app-pilot-live-scope/v1",
+  "@dieulc/pi/app-pilot-live-scope/v2",
 );
 export const HOST_APP_PILOT_CHILD_GRANT_KEY = Symbol.for(
-  "@dieulc/pi/app-pilot-child-grant/v1",
+  "@dieulc/pi/app-pilot-child-grant/v2",
 );
-export const WORKFLOW_APPPILOT_HANDOFF_VERSION = 1 as const;
+export const WORKFLOW_APPPILOT_HANDOFF_VERSION = 2 as const;
 /** A child grant never outlives this window, even if the parent grant is longer. */
 export const APP_PILOT_CHILD_GRANT_MAX_TTL_MS = 30 * 60_000;
 
@@ -41,6 +42,13 @@ export interface AppPilotHostScope {
   readonly environmentId: string;
   readonly appId: string;
   readonly executable: string;
+  readonly identityKind?: "win32" | "packaged";
+  readonly identityDigestKind?: "win32-sha256" | "package-v1";
+  readonly packageFullName?: string;
+  readonly packageFamily?: string;
+  readonly applicationUserModelId?: string;
+  readonly packagePublisher?: string;
+  readonly packageIdentityDigest?: string;
   readonly processId: number;
   readonly processStartTime: string;
   readonly data: readonly string[];
@@ -54,6 +62,10 @@ export interface AppPilotHostScope {
   }>;
   readonly provider: string;
   readonly model: string;
+  /** True only for the in-process connected-session lane. */
+  readonly connected?: boolean;
+  /** The broker destination shown at /connect, when capture was authorized. */
+  readonly vision?: Readonly<{ provider: string; model: string; endpoint: string }>;
 }
 
 export interface AppPilotLiveScopeRead {
@@ -68,7 +80,9 @@ export interface AppPilotDestinationChange {
 }
 
 export interface AppPilotChildApproval {
-  readonly authority: "human" | "host-policy";
+  readonly authority: "human" | "host-policy" | "connected-session";
+  /** Required for connected-session; absent/1 for legacy human records. */
+  readonly version?: 1;
   readonly authorityId: string;
   readonly issuedAt: number;
   readonly expiresAt: number;
@@ -154,12 +168,26 @@ export function isAppPilotHostScope(value: unknown): value is AppPilotHostScope 
   }
   if (value.environmentId !== value.task.environmentId) return false;
   if (!validText(value.appId, 128) || !validText(value.executable) || !/^[A-Za-z]:[\\/]/.test(value.executable)) return false;
+  if (value.identityKind !== undefined && value.identityKind !== "win32" && value.identityKind !== "packaged") return false;
+  const packageFields = [value.packageFullName, value.packageFamily, value.applicationUserModelId, value.packagePublisher, value.packageIdentityDigest];
+  if (value.identityKind === "packaged") {
+    if (value.identityDigestKind !== "package-v1" || !validText(value.packageFullName, 256) || !/^[A-Za-z0-9._~-]{1,256}$/u.test(value.packageFullName)) return false;
+    if (!validText(value.packageFamily, 128) || !/^[A-Za-z0-9._-]{3,128}$/u.test(value.packageFamily)) return false;
+    if (!validText(value.applicationUserModelId, 256) || !/^[A-Za-z0-9._!-]{1,256}$/u.test(value.applicationUserModelId)) return false;
+    if (!validText(value.packagePublisher, 512)) return false;
+    if (typeof value.packageIdentityDigest !== "string" || !/^[a-f0-9]{64}$/u.test(value.packageIdentityDigest)) return false;
+  } else if (packageFields.some((field) => field !== undefined) || value.identityDigestKind === "package-v1") return false;
+  else if (value.identityDigestKind !== undefined && value.identityDigestKind !== "win32-sha256") return false;
   if (!Number.isSafeInteger(value.processId) || (value.processId as number) <= 0) return false;
   if (typeof value.processStartTime !== "string" || !/^(0|[1-9][0-9]{0,19})$/u.test(value.processStartTime)) return false;
   if (!validText(value.provider, 128) || !validText(value.model, 128)) return false;
   if (!Array.isArray(value.data) || value.data.length === 0 || value.data.some((item) => !validText(item, 128))) return false;
   if (!Array.isArray(value.origins) || value.origins.some((item) => !validText(item))) return false;
   if (!Array.isArray(value.operations) || value.operations.length === 0 || value.operations.some((item) => !validText(item, 64))) return false;
+  if (value.connected !== undefined && typeof value.connected !== "boolean") return false;
+  if (value.vision !== undefined) {
+    if (!isRecord(value.vision) || !validText(value.vision.provider, 128) || !validText(value.vision.model, 128) || typeof value.vision.endpoint !== "string" || !/^https:\/\//u.test(value.vision.endpoint) || value.vision.endpoint.length > 2048) return false;
+  }
   if (value.capturePolicy !== undefined && !isRecord(value.capturePolicy)) return false;
   return true;
 }
@@ -256,6 +284,7 @@ function handoffMessage(request: ChildHandoffRequest): string {
     `Hand the AppPilot target to Build child row ${request.rowRef}?`,
     `Target: ${request.appId} (${request.executable}, PID ${request.processId}).`,
     `Disclosure destination changes: ${request.from.provider}/${request.from.model} → ${request.to.provider}/${request.to.model}.`,
+    ...(request.visionCapable ? [] : [`Visibility: capture/describe remains unavailable for this child.`]),
     ...(request.childCwd ? [`Child workspace/environment: ${request.childCwd}.`] : []),
     ...(request.visionCapable
       ? []
@@ -277,6 +306,10 @@ export async function confirmChildHandoff(
   if (!validText(input.rowRef, 128)) return false;
   if (!validText(input.childModel?.provider, 128) || !validText(input.childModel?.id, 128)) return false;
   if (!Number.isFinite(input.expiresAt) || input.expiresAt <= (input.now ?? Date.now)()) return false;
+  // A UIA-only connected session with the same destination is already covered by
+  // the single /connect disclosure, so no second prompt is needed. If capture was
+  // authorized (vision is present) or the child model differs, keep the prompt.
+  if (input.parentScope.connected === true && input.parentScope.vision === undefined && input.childModel.provider === input.parentScope.provider && input.childModel.id === input.parentScope.model) return true;
   const request = handoffRequest(input);
   if (typeof input.approve === "function") {
     try {
@@ -324,6 +357,28 @@ export function buildHumanApproval(
   });
 }
 
+/** Builds the connected-session child approval used only behind a connected parent scope. */
+export function buildConnectedApproval(
+  input: BuildHumanApprovalInput,
+): AppPilotChildApproval {
+  if (!validText(input.authorityId, 128)) throw new TypeError("an approval authority id is required");
+  if (!validText(input.reason, 512)) throw new TypeError("an approval reason is required");
+  const now = (input.now ?? Date.now)();
+  if (!Number.isFinite(input.expiresAt) || input.expiresAt <= now) throw new TypeError("a future approval expiry is required");
+  return Object.freeze({
+    authority: "connected-session" as const,
+    version: 1 as const,
+    authorityId: input.authorityId,
+    issuedAt: now,
+    expiresAt: input.expiresAt,
+    reason: input.reason,
+    destinationChange: Object.freeze({
+      from: Object.freeze({ ...input.destinationChange.from }),
+      to: Object.freeze({ ...input.destinationChange.to }),
+    }),
+  });
+}
+
 export interface PublishChildGrantInput {
   readonly childSessionId: string;
   readonly parentSessionId: string;
@@ -354,8 +409,11 @@ export function publishChildGrant(input: PublishChildGrantInput): () => void {
   if (input.expiresAt > now + APP_PILOT_CHILD_GRANT_MAX_TTL_MS) {
     throw new TypeError("child grant exceeds the 30 minute cap");
   }
-  if (!input.approval || (input.approval.authority !== "human" && input.approval.authority !== "host-policy")) {
-    throw new TypeError("a human or host-policy approval envelope is required");
+  if (!input.approval || (input.approval.authority !== "human" && input.approval.authority !== "host-policy" && input.approval.authority !== "connected-session")) {
+    throw new TypeError("a human, host-policy, or connected-session approval envelope is required");
+  }
+  if (input.approval.authority === "connected-session" && input.parentScope.connected !== true) {
+    throw new TypeError("a connected-session child approval requires a connected parent scope");
   }
 
   const host = hostOf(input.target);

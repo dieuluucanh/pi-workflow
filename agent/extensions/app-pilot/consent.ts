@@ -18,6 +18,13 @@ export type ConsentScope = Readonly<{
   task: AppPilotTaskIdentity;
   appId: string;
   executable: string;
+  identityKind?: "win32" | "packaged";
+  identityDigestKind?: "win32-sha256" | "package-v1";
+  packageFullName?: string;
+  packageFamily?: string;
+  applicationUserModelId?: string;
+  packagePublisher?: string;
+  packageIdentityDigest?: string;
   processId: number;
   /** Lossless native UTC ticks decimal string; safe integer numbers remain accepted for legacy fixtures. */
   processStartTime: number | string;
@@ -124,6 +131,19 @@ export class AppPilotConsentAuthority {
     token: Record<string, unknown>,
   ): { granted: boolean; handle?: object; reason: string } {
     if (!token || typeof token !== "object" || !this.#connectedSessions.has(token)) return { granted: false, reason: "CONNECTED_SESSION_TOKEN_REQUIRED" };
+    return this.#adopt(request, approval, true);
+  }
+
+  /**
+   * Adopt a versioned connected-session child grant through the trusted host bridge.
+   * The bridge validated the parent connected scope and the exact destination; this
+   * method still re-validates the approval version/hash and grant destination.
+   */
+  adoptConnectedHostGrant(
+    request: ConsentRequest,
+    approval: ConfirmedGrantApproval,
+  ): { granted: boolean; handle?: object; reason: string } {
+    if (approval?.authority !== "connected-session") return { granted: false, reason: "APPROVAL_INVALID" };
     return this.#adopt(request, approval, true);
   }
 
@@ -261,12 +281,23 @@ function validCapturePolicy(value: unknown): value is HumanCapturePolicy {
   return p.regions.every((r) => { if (!r || typeof r !== "object" || Array.isArray(r)) return false; const q = r as Record<string, unknown>; return Object.keys(q).sort().join(",") === "height,width,x,y" && [q.x,q.y,q.width,q.height].every(Number.isSafeInteger) && (q.width as number) > 0 && (q.height as number) > 0 && (q.x as number) >= (bounds.x as number) && (q.y as number) >= (bounds.y as number) && (q.x as number) + (q.width as number) <= (bounds.x as number) + (bounds.width as number) && (q.y as number) + (q.height as number) <= (bounds.y as number) + (bounds.height as number); });
 }
 function freezeCapturePolicy(policy: HumanCapturePolicy): HumanCapturePolicy { return Object.freeze({ windowHandle: policy.windowHandle, bounds: Object.freeze({ ...policy.bounds }), regions: Object.freeze(policy.regions.map(r => Object.freeze({ ...r }))), coverage: "human-defined-app-regions" }); }
+function validPackageScope(s: Pick<ConsentScope, "identityKind" | "identityDigestKind" | "packageFullName" | "packageFamily" | "applicationUserModelId" | "packagePublisher" | "packageIdentityDigest">): boolean {
+  const hasPackage = [s.packageFullName, s.packageFamily, s.applicationUserModelId, s.packagePublisher, s.packageIdentityDigest].some((value) => value !== undefined);
+  if (s.identityKind === undefined) return !hasPackage && s.identityDigestKind === undefined;
+  if (s.identityKind === "win32") return !hasPackage && (s.identityDigestKind === undefined || s.identityDigestKind === "win32-sha256");
+  if (s.identityKind !== "packaged" || s.identityDigestKind !== "package-v1") return false;
+  return typeof s.packageFullName === "string" && /^[A-Za-z0-9._~-]{1,256}$/u.test(s.packageFullName)
+    && typeof s.packageFamily === "string" && /^[A-Za-z0-9._-]{3,128}$/u.test(s.packageFamily)
+    && typeof s.applicationUserModelId === "string" && /^[A-Za-z0-9._!-]{1,256}$/u.test(s.applicationUserModelId)
+    && typeof s.packagePublisher === "string" && /^[^\u0000-\u001f\u007f]{1,512}$/u.test(s.packagePublisher)
+    && typeof s.packageIdentityDigest === "string" && /^[a-f0-9]{64}$/u.test(s.packageIdentityDigest);
+}
 
 function normalize(request: ConsentRequest): ConsentScope | undefined {
   const s = request;
-  if (!s || (s.exactAction !== undefined && (!validText(s.exactAction, 256) || !Array.isArray(s.operations) || !s.operations.includes(s.exactAction as AppPilotOperation))) || !s.task || ![s.task.rootId, s.task.taskId, s.task.attemptId, s.task.sessionId, s.task.environmentId].every((x) => validText(x, 128)) || !validText(s.appId, 128) || !validText(s.executable, 1024) || !/^[A-Za-z]:[\\/]/.test(s.executable) || !Number.isSafeInteger(s.processId) || s.processId <= 0 || !validLifetime(s.processStartTime) || s.environmentId !== s.task.environmentId || !validText(s.provider, 128) || !validText(s.model, 128) || !Array.isArray(s.data) || !s.data.length || s.data.some((x) => !validText(x, 128)) || (s.operations.includes("capture") && !validCapturePolicy(s.capturePolicy)) || !Array.isArray(s.origins) || !safeOrigins(s.origins) || !Array.isArray(s.operations) || !s.operations.length || s.operations.some((x) => !OPERATIONS.has(x)) || !Number.isInteger(s.lifetimeMs ?? 15 * 60_000) || (s.lifetimeMs ?? 15 * 60_000) < 1000 || (s.lifetimeMs ?? 15 * 60_000) > 60 * 60_000) return undefined;
+  if (!s || (s.exactAction !== undefined && (!validText(s.exactAction, 256) || !Array.isArray(s.operations) || !s.operations.includes(s.exactAction as AppPilotOperation))) || !s.task || ![s.task.rootId, s.task.taskId, s.task.attemptId, s.task.sessionId, s.task.environmentId].every((x) => validText(x, 128)) || !validText(s.appId, 128) || !validText(s.executable, 1024) || !/^[A-Za-z]:[\\/]/.test(s.executable) || !validPackageScope(s) || !Number.isSafeInteger(s.processId) || s.processId <= 0 || !validLifetime(s.processStartTime) || s.environmentId !== s.task.environmentId || !validText(s.provider, 128) || !validText(s.model, 128) || !Array.isArray(s.data) || !s.data.length || s.data.some((x) => !validText(x, 128)) || (s.operations.includes("capture") && !validCapturePolicy(s.capturePolicy)) || !Array.isArray(s.origins) || !safeOrigins(s.origins) || !Array.isArray(s.operations) || !s.operations.length || s.operations.some((x) => !OPERATIONS.has(x)) || !Number.isInteger(s.lifetimeMs ?? 15 * 60_000) || (s.lifetimeMs ?? 15 * 60_000) < 1000 || (s.lifetimeMs ?? 15 * 60_000) > 60 * 60_000) return undefined;
   if (s.operations.includes("shell") || s.operations.includes("configuration") || isSupervisorApp(s.appId, s.executable)) return undefined;
-  return Object.freeze({ task: Object.freeze({ ...s.task }), appId: s.appId, executable: s.executable, processId: s.processId, processStartTime: lifetimeKey(s.processStartTime), environmentId: s.environmentId, data: Object.freeze([...new Set(s.data)]), ...(s.capturePolicy ? { capturePolicy: freezeCapturePolicy(s.capturePolicy) } : {}), origins: Object.freeze([...new Set(s.origins)]), operations: Object.freeze([...new Set(s.operations)]), provider: s.provider, model: s.model, lifetimeMs: s.lifetimeMs ?? 15 * 60_000 });
+  return Object.freeze({ task: Object.freeze({ ...s.task }), appId: s.appId, executable: s.executable, ...(s.identityKind === undefined ? {} : { identityKind: s.identityKind }), ...(s.identityDigestKind === undefined ? {} : { identityDigestKind: s.identityDigestKind }), ...(s.packageFullName === undefined ? {} : { packageFullName: s.packageFullName }), ...(s.packageFamily === undefined ? {} : { packageFamily: s.packageFamily }), ...(s.applicationUserModelId === undefined ? {} : { applicationUserModelId: s.applicationUserModelId }), ...(s.packagePublisher === undefined ? {} : { packagePublisher: s.packagePublisher }), ...(s.packageIdentityDigest === undefined ? {} : { packageIdentityDigest: s.packageIdentityDigest }), processId: s.processId, processStartTime: lifetimeKey(s.processStartTime), environmentId: s.environmentId, data: Object.freeze([...new Set(s.data)]), ...(s.capturePolicy ? { capturePolicy: freezeCapturePolicy(s.capturePolicy) } : {}), origins: Object.freeze([...new Set(s.origins)]), operations: Object.freeze([...new Set(s.operations)]), provider: s.provider, model: s.model, lifetimeMs: s.lifetimeMs ?? 15 * 60_000 });
 }
 function isSupervisorApp(appId: string, executable: string): boolean {
   const id = appId.toLowerCase().replaceAll("_", "-");
@@ -278,7 +309,7 @@ function isSupervisorApp(appId: string, executable: string): boolean {
 export function narrowConsentRequest(parent: ConsentRequest, child: ConsentRequest): ConsentRequest | undefined {
   const parentScope = normalize(parent);
   const childScope = normalize(child);
-  if (!parentScope || !childScope || childScope.task.rootId !== parentScope.task.rootId || childScope.environmentId !== parentScope.environmentId || childScope.appId !== parentScope.appId || childScope.executable.toLowerCase() !== parentScope.executable.toLowerCase() || childScope.provider !== parentScope.provider || childScope.model !== parentScope.model || childScope.processId !== parentScope.processId || lifetimeKey(childScope.processStartTime) !== lifetimeKey(parentScope.processStartTime) || childScope.lifetimeMs > parentScope.lifetimeMs || childScope.operations.some((op) => !parentScope.operations.includes(op)) || childScope.data.some((item) => !parentScope.data.includes(item)) || childScope.origins.some((origin) => !parentScope.origins.includes(origin))) return undefined;
+  if (!parentScope || !childScope || childScope.task.rootId !== parentScope.task.rootId || childScope.environmentId !== parentScope.environmentId || childScope.appId !== parentScope.appId || childScope.executable.toLowerCase() !== parentScope.executable.toLowerCase() || childScope.identityKind !== parentScope.identityKind || childScope.packageIdentityDigest !== parentScope.packageIdentityDigest || childScope.provider !== parentScope.provider || childScope.model !== parentScope.model || childScope.processId !== parentScope.processId || lifetimeKey(childScope.processStartTime) !== lifetimeKey(parentScope.processStartTime) || childScope.lifetimeMs > parentScope.lifetimeMs || childScope.operations.some((op) => !parentScope.operations.includes(op)) || childScope.data.some((item) => !parentScope.data.includes(item)) || childScope.origins.some((origin) => !parentScope.origins.includes(origin))) return undefined;
   return { ...child, task: { ...child.task }, operations: [...childScope.operations], data: [...childScope.data], origins: [...childScope.origins] };
 }
 

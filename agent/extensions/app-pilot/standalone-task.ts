@@ -18,6 +18,7 @@ import { canonicalWindowsInputPayload } from "./windows-backend.ts";
 import {
   APP_PILOT_CONTRACT_VERSION,
   APP_PILOT_PLAN_ACTIONS,
+  APP_PILOT_UNSUPPORTED_PLAN_ACTIONS,
   APP_PILOT_MODEL_GUIDANCE,
   AppPilotApprovalAuthority,
   completeAppPilotPlanStep,
@@ -139,11 +140,16 @@ export function hydrateAppPilotSimplePlan(
       if (typeof candidate !== "string" || !(APP_PILOT_PLAN_ACTIONS as readonly string[]).includes(candidate)) return refusal("PLAN_ACTION_INVALID", `step ${index + 1} names an action outside the bounded plan vocabulary`);
       if (!actions.includes(candidate as AppPilotPlanAction)) actions.push(candidate as AppPilotPlanAction);
     }
+    const unsupported = actions.find((action) => (APP_PILOT_UNSUPPORTED_PLAN_ACTIONS as readonly string[]).includes(action));
+    if (unsupported) return refusal("PLAN_ACTION_UNSUPPORTED", `step ${index + 1} names ${unsupported}, which the native helper does not implement`);
     const postcondition = step.postcondition === undefined ? "the described effect is visible" : step.postcondition;
     if (!simpleText(postcondition, 256)) return refusal("PLAN_STEP_INVALID", `step ${index + 1} postcondition must be 1..256 printable characters`);
     const effects: AppPilotEffect[] = [];
     if (actions.some((action) => action === "observe" || action === "capture")) effects.push("capture");
     if (actions.some((action) => action !== "observe" && action !== "capture")) effects.push("native-action");
+    const inputActions = actions.some((action) => action !== "observe" && action !== "capture");
+    if (!actions.some((action) => action === "observe" || action === "capture" || action === "click" || action === "type")) return refusal("PLAN_STEP_NOT_VERIFIABLE", `step ${index + 1} has no host-verifiable effect; combine wait/chord/close/detach with observe/capture/click/type`);
+    if (inputActions && !actions.includes("observe")) return refusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${index + 1} has a native input action without observe; add observe to the same step`);
     steps.push(Object.freeze({ stepId: `step-${index + 1}`, targetIntent: description, expectedPostconditions: Object.freeze([postcondition]), actionCeiling: Object.freeze(actions), effectCeiling: Object.freeze(effects), timeCeilingMs: SIMPLE_PLAN_STEP_MS }));
   }
   const planId = value.planId === undefined ? `plan-${randomBytes(4).toString("hex")}` : value.planId;
@@ -205,6 +211,8 @@ export type AppPilotStandaloneDiagnostics = Readonly<{
   actionable: readonly string[];
 }>;
 
+export type AppPilotStandalonePostcondition = Readonly<{ stepId: string; receiptId: string; state: "verified" | "failed" | "unverified" | "delivered" }>;
+
 export type AppPilotStandaloneReport = Readonly<{
   version: typeof APP_PILOT_STANDALONE_SERVICE_VERSION;
   status: string;
@@ -220,6 +228,8 @@ export type AppPilotStandaloneReport = Readonly<{
   }> | null;
   approvals: readonly AppPilotApprovalKind[];
   receipts: readonly AppPilotEffectReceipt[];
+  postconditions: readonly AppPilotStandalonePostcondition[];
+  postcondition: AppPilotStandalonePostcondition | null;
   outcome: string;
   remainingSteps: readonly string[];
 }>;
@@ -276,7 +286,8 @@ export class AppPilotStandaloneTaskService {
   /** One-use confirmations bind the human handle and the exact canonical action consumed later. */
   readonly #sensitive = new Map<AppPilotApprovalKind, Readonly<{ handle: AppPilotApprovalHandle; exactAction: string; operation: string }>>();
   /** Host-recorded postconditions bound to one exact receipt/step; a model claim is never accepted. */
-  readonly #postconditions = new Map<string, Readonly<{ stepId: string; receiptId: string; state: "verified" | "failed" | "unverified" }>>();
+  readonly #postconditions = new Map<string, AppPilotStandalonePostcondition>();
+  #lastPostcondition: AppPilotStandalonePostcondition | null = null;
   readonly #receipts: AppPilotEffectReceipt[] = [];
   #cooldownUntil = 0;
   #cooldownReason = "";
@@ -424,17 +435,22 @@ export class AppPilotStandaloneTaskService {
   }
 
   /** Host read-back records the only postcondition a step may complete on. */
-  notePostcondition(receiptId: string, stepId: string, state: "verified" | "failed" | "unverified"): void {
+  notePostcondition(receiptId: string, stepId: string, state: "verified" | "failed" | "unverified" | "delivered"): void {
     if (typeof receiptId !== "string" || !receiptId || typeof stepId !== "string" || !stepId) return;
     if (!this.#receipts.some((receipt) => receipt.receiptId === receiptId)) return;
-    this.#postconditions.set(stepId, Object.freeze({ stepId, receiptId, state }));
+    const recorded = Object.freeze({ stepId, receiptId, state });
+    this.#postconditions.set(stepId, recorded);
+    this.#lastPostcondition = recorded;
   }
 
-  /** Complete the active step only with a host-recorded verified postcondition. */
+  /** Complete only on verified, or delivered for a capture-only observe/capture step. */
   completeStep(stepId: string): AppPilotStandaloneResult<AppPilotPlanProgress> {
     if (!this.#plan || !this.#progress) return refusal("PLAN_MISSING", "no sealed plan exists");
     const recorded = this.#postconditions.get(stepId);
-    if (!recorded || recorded.state !== "verified" || recorded.stepId !== stepId || !this.#receipts.some((receipt) => receipt.receiptId === recorded.receiptId)) return refusal("POSTCONDITION_UNVERIFIED", "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
+    const step = this.#plan.steps.find((candidate) => candidate.stepId === stepId);
+    const captureOnly = !!step && step.effectCeiling.length === 1 && step.effectCeiling[0] === "capture" && step.actionCeiling.every((action) => action === "observe" || action === "capture");
+    const accepted = !!recorded && recorded.stepId === stepId && this.#receipts.some((receipt) => receipt.receiptId === recorded.receiptId) && (recorded.state === "verified" || (recorded.state === "delivered" && captureOnly));
+    if (!accepted) return refusal("POSTCONDITION_UNVERIFIED", captureOnly ? "this capture-only step needs a host-recorded delivered observation/capture or verified postcondition; receipt and postcondition stay separate" : "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
     this.#postconditions.delete(stepId);
     this.#invalidateSession();
     const completed = completeAppPilotPlanStep(this.#progress, this.#plan, stepId, this.#now());
@@ -445,7 +461,7 @@ export class AppPilotStandaloneTaskService {
       if (!done.ok) return refusal(done.code, done.message);
       this.#progress = done.progress;
       this.#phase = "completed";
-      this.#reason = "all approved steps completed with verified postconditions";
+      this.#reason = "all approved steps completed with verified or delivered host postconditions";
     }
     return ok(this.#progress);
   }
@@ -638,6 +654,8 @@ export class AppPilotStandaloneTaskService {
         ...this.#sensitive.keys(),
       ]),
       receipts: Object.freeze([...this.#receipts]),
+      postconditions: Object.freeze([...this.#postconditions.values()]),
+      postcondition: this.#lastPostcondition,
       outcome: this.#lastOutcome,
       remainingSteps: Object.freeze(this.#progress?.remainingStepIds ?? []),
     });

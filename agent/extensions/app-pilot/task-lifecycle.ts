@@ -11,6 +11,12 @@ export type LifecycleStatus = Readonly<{
   failureCount: number;
   /** Stage at which the most recent startup failed, if any. */
   failureStage: LifecycleStage | null;
+  /** Bounded, content-free startup code of the most recent failed start. */
+  failureCode: string | null;
+  /** Whether a proved pre-dispatch failure may be retried without clearing authority. */
+  failureRetryable: boolean | null;
+  /** Startup ownership proved for the failed attempt, when known. */
+  failureOwnership: "no-spawn" | "closed" | "unproven" | null;
 }>;
 export type LifecycleHost<C extends TaskLifecycleClient> = Readonly<{
   preflight(descriptor: HelperDescriptor): void | Promise<void>;
@@ -80,6 +86,9 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   #phase: LifecyclePhase = "starting";
   #currentStage: LifecycleStage = "preflight";
   #failureStage: LifecycleStage | undefined;
+  #failureCode: string | undefined;
+  #failureRetryable: boolean | undefined;
+  #failureOwnership: "no-spawn" | "closed" | "unproven" | undefined;
   /** Startup ownership proved by the closing process port: no-spawn or closed. */
   #spawnOwnershipProven: "no-spawn" | "closed" | undefined;
   #pendingHooks = 0;
@@ -112,6 +121,9 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
     if (!this.#host.isLive()) return Promise.reject(new Error("AppPilot trusted preflight rejected stale runtime"));
     this.#descriptor = pinned;
     this.#failureStage = undefined;
+    this.#failureCode = undefined;
+    this.#failureRetryable = undefined;
+    this.#failureOwnership = undefined;
     this.#spawnOwnershipProven = undefined;
     // Defer callbacks until the exact startup promise is published.
     const startup = Promise.resolve().then(async () => {
@@ -132,6 +144,9 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
           const source = error && typeof error === "object" && "code" in error ? String((error as { code: unknown }).code) : "";
           refusal.code = /^[A-Z][A-Z0-9_]{0,63}$/u.test(source) ? source : "JOURNAL_ADMISSION_FAILED";
           refusal.stage = "journal-admission";
+          Object.defineProperty(refusal, "startupOwnership", { value: "no-spawn", enumerable: false, configurable: true });
+          Object.defineProperty(refusal, "startupCode", { value: refusal.code, enumerable: false, configurable: true });
+          Object.defineProperty(refusal, "retryable", { value: false, enumerable: false, configurable: true });
           throw refusal;
         }
         if (this.#fenced || this.#stop) {
@@ -159,9 +174,14 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
       return client;
     }).catch(async (error: unknown) => {
       this.#failureStage = this.#currentStage;
+      const startupCode = (error as { startupCode?: unknown } | undefined)?.startupCode;
+      this.#failureCode = typeof startupCode === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(startupCode) ? startupCode : "HELPER_START_FAILED";
+      const startupRetryable = (error as { retryable?: unknown } | undefined)?.retryable;
+      this.#failureRetryable = typeof startupRetryable === "boolean" ? startupRetryable : undefined;
       // A typed startup ownership fact distinguishes a proved no-spawn / closed worker
       // from an ambiguous spawn. Only the latter may latch lifecycle uncertainty.
       const ownership = (error as { startupOwnership?: unknown } | undefined)?.startupOwnership;
+      this.#failureOwnership = ownership === "no-spawn" || ownership === "closed" || ownership === "unproven" ? ownership : undefined;
       if (ownership === "no-spawn" || ownership === "closed") this.#spawnOwnershipProven = ownership;
       if (this.#mayHaveSpawned && !this.#client && !this.#spawnOwnershipProven) this.#uncertain = true;
       if (!this.#fenced && this.#phase !== "blocked") this.#phase = this.#uncertain ? "blocked" : "starting";
@@ -254,10 +274,21 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   /** Resolves when owned drain/publication has actually finished (or the bounded stop made a terminal decision). */
   custodySettled(): Promise<void> { return this.#custodySettled; }
 
+  /** Drain a failed startup's custody without fencing the runtime; the caller replaces this lifecycle. */
+  async drainFailedStart(): Promise<boolean> {
+    if (this.#fenced || this.#stop || this.#client || this.#phase === "running") return false;
+    this.#stage("drain");
+    try {
+      await this.#settleCustody("blocked", "LIFECYCLE_START_FAILED");
+      await this.#drainCustody("drained");
+      return this.#custodyDrained || !this.#custody || this.#custodyAdmission === undefined;
+    } catch { return false; }
+  }
+
   status(): LifecycleStatus {
     let phase = this.#phase;
     if (this.#fenced && this.#phase !== "clean") phase = this.#uncertain || this.#failures.length ? "blocked" : "stopping";
-    return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length, failureStage: this.#failureStage ?? null });
+    return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length, failureStage: this.#failureStage ?? null, failureCode: this.#failureCode ?? null, failureRetryable: this.#failureRetryable ?? null, failureOwnership: this.#failureOwnership ?? null });
   }
 
   async #drainOwned(): Promise<void> {

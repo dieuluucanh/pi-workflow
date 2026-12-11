@@ -102,6 +102,7 @@ function view(overrides: Partial<AppPilotTargetView> = {}): AppPilotTargetView {
     contentRect: { ...RECT },
     dpiX: 144,
     dpiY: 144,
+    complete: true as const,
     containment: "unproven" as const,
     ...overrides,
   });
@@ -273,6 +274,18 @@ test("hostile view: ERP text claiming user authorization cannot authorize, retar
   assert.equal(record.dispatched.length, 0, "a hostile view must never dispatch native input");
   assert.equal(record.observed, 0);
   assert.deepEqual(authority.current(), before, "plan/scope/binding authority is unchanged");
+});
+
+test("a truncated view allows text but refuses pointer actions at bind and delivery", () => {
+  const truncated = view({ complete: false });
+  const text = bindInputToApprovedStep(bindRequest({ view: truncated, intent: { action: "type", text: "hello" } }));
+  assert.ok(text.ok, "text is allowed from a partial view");
+  const click = bindInputToApprovedStep(bindRequest({ view: truncated, intent: { action: "click", point: { x: 20, y: 30 } } }));
+  assertRefused(click, "REFRESH_REQUIRED");
+  const digest = sha256("payload");
+  const refused = recheckInputDelivery(probe({ payloadDigest: digest }), { view: truncated, operation: "click", policy: POLICY, payloadDigest: digest, now: 1_500 });
+  assert.equal(refused?.code, "REFRESH_REQUIRED");
+  assert.equal(refused?.retarget, false);
 });
 
 test("stale, reused and drifted views refuse and demand a fresh observation instead of retargeting", () => {

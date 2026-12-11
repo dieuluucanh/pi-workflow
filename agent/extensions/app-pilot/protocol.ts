@@ -14,9 +14,33 @@ export type { Operation, Request, Response } from "./native-wire.ts";
 export const MAX_REQUEST_BYTES = 64 * 1024;
 export const MAX_RESPONSE_BYTES = 12 * 1024 * 1024;
 export const DEFAULT_DEADLINE_MS = 5_000;
+/** Independent guardian startup budget; the helper's own lease/UI/hook waits are 3s each. */
+export const GUARDIAN_START_DEADLINE_MS = 15_000;
 export const OWNER_NONCE_BYTES = 32;
 let nextGuardianGeneration = 0;
 export class NativeInputNotDispatched extends ProtocolError {}
+
+export type StartupOwnership = "no-spawn" | "closed" | "unproven";
+export const STARTUP_CODE_RE = /^[A-Z][A-Z0-9_]{0,63}$/u;
+const KNOWN_STARTUP_CODE_RE = /\b(?:GUARDIAN|DESKTOP_LEASE|EMERGENCY_HOTKEY|BASELINE|PROCESS_IDENTITY|INPUT_DESKTOP|SESSION|SECURE_DESKTOP|NATIVE|APP_PILOT|WIN32|PACKAGED|LAUNCH)_[A-Z0-9_]{1,56}\b/u;
+
+/** Bounded, content-free startup code derived from a typed error, never from a path or payload. */
+export function startupCodeOf(error: unknown, fallback = "HELPER_START_FAILED"): string {
+  const text = error instanceof Error ? error.message : String(error ?? "");
+  const known = text.match(KNOWN_STARTUP_CODE_RE)?.[0];
+  return known && STARTUP_CODE_RE.test(known) ? known : fallback;
+}
+
+/** Attach the bounded startup facts the tool layer reports; the error itself stays unchanged. */
+export function markStartupFailure(error: unknown, ownership: StartupOwnership, code?: string, retryable?: boolean): Error {
+  const value = error instanceof Error ? error : new ProtocolError(String(error));
+  const existing = (value as { startupCode?: unknown }).startupCode;
+  const existingRetryable = (value as { retryable?: unknown }).retryable;
+  Object.defineProperty(value, "startupOwnership", { value: ownership, enumerable: false, configurable: true });
+  Object.defineProperty(value, "startupCode", { value: typeof existing === "string" && STARTUP_CODE_RE.test(existing) ? existing : code && STARTUP_CODE_RE.test(code) ? code : startupCodeOf(value), enumerable: false, configurable: true });
+  Object.defineProperty(value, "retryable", { value: typeof retryable === "boolean" ? retryable : typeof existingRetryable === "boolean" ? existingRetryable : ownership !== "unproven", enumerable: false, configurable: true });
+  return value;
+}
 
 export function encodeFrame(value: unknown, maximum = MAX_REQUEST_BYTES): Buffer {
   let body: Buffer;
@@ -78,11 +102,7 @@ export class AppPilotClient {
   private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false, onStage?: (stage: WorkerStartStage) => void) { this.#proc = proc; this.#exitPromise = new Promise<void>((resolve) => proc.once("exit", () => resolve())); this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; this.#stage = onStage; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
   readonly #onParentExit = () => { this.close(); };
   static async start(options: HelperOptions): Promise<AppPilotClient> {
-    const fail = (error: unknown, ownership: "no-spawn" | "closed" | "unproven"): Error => {
-      const value = error instanceof Error ? error : new ProtocolError(String(error));
-      Object.defineProperty(value, "startupOwnership", { value: ownership, enumerable: false, configurable: true });
-      return value;
-    };
+    const fail = (error: unknown, ownership: "no-spawn" | "closed" | "unproven"): Error => markStartupFailure(error, ownership);
     if (options.signal?.aborted) throw fail(new ProtocolError("AppPilot helper startup cancelled"), "no-spawn");
     const selection = selectNativePlatform({ platform: options.platform, arch: options.arch });
     if (!selection.available) throw fail(new ProtocolError(selection.message), "no-spawn");
@@ -112,7 +132,7 @@ export class AppPilotClient {
       // transports remain isolated and cannot assert native readiness.
       if (!options.safeStatusOnly && !options.cleanupGuardian && !options.spawnProcess && (options.platform ?? process.platform) === "win32" && (options.arch ?? process.arch) === "x64") {
         stage("guardian");
-        const guardian = await NativeGuardianClient.start(executable, options.sessionId, client.#owner, proc.pid!, client.#workerStartUtcTicks, ++nextGuardianGeneration, Math.min(deadline, 3000));
+        const guardian = await NativeGuardianClient.start(executable, options.sessionId, client.#owner, proc.pid!, client.#workerStartUtcTicks, ++nextGuardianGeneration, GUARDIAN_START_DEADLINE_MS);
         client.#cleanupGuardian = guardian;
       }
       client.#cleanupGuardian?.onLost?.(() => client.#onGuardianStop?.());
@@ -235,7 +255,10 @@ export class AppPilotClient {
       this.#exitPromise.then(() => true),
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
     ]);
-    return clean && exited;
+    // A proved worker exit is clean even when no guardian was created (for example a
+    // failed guardian start or an injected test transport). A created guardian still
+    // has to acknowledge its own stop.
+    return (this.#cleanupGuardian === undefined || clean) && exited;
   }
   async #prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs = 1000): Promise<boolean> {
     if (!this.#cleanupGuardian) return false;

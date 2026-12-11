@@ -2,10 +2,18 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
 import { validateNativeBundle } from "./native-assets.ts";
 import { selectNativePlatform } from "./native-platforms.ts";
-import { encodeFrame, FrameDecoder } from "./protocol.ts";
+import { encodeFrame, FrameDecoder, markStartupFailure, startupCodeOf } from "./protocol.ts";
 import { decodeGuardianReply, NATIVE_PROTOCOL_VERSION, nativeTicksString, ProtocolError, safePositive, type GuardianIdentity, type GuardianReply } from "./native-wire.ts";
 
 type StopReason = "cancel" | "deadline" | "worker-error" | "owner-close";
+
+/** Map a guardian startup failure to one bounded code and a retryable pre-effect fact. */
+function guardianStartupFailure(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  const explicit = message.match(/native guardian startup failed: ([A-Z][A-Z0-9_]{0,63})/u)?.[1];
+  const code = explicit ?? (/deadline|timeout/u.test(message) ? "GUARDIAN_ACK_TIMEOUT" : /identity|mismatch/u.test(message) ? "GUARDIAN_IDENTITY_MISMATCH" : /exited|EOF|closed/u.test(message) ? "GUARDIAN_EXITED" : startupCodeOf(error, "GUARDIAN_START_FAILED"));
+  return markStartupFailure(error, "unproven", code, /deadline|timeout|exited|EOF|lease|hotkey|hook/iu.test(message));
+}
 
 /** Private stdio controller for the known helper's closed --input-guardian mode. */
 export class NativeGuardianClient {
@@ -23,8 +31,8 @@ export class NativeGuardianClient {
   private constructor(proc: ChildProcessWithoutNullStreams, identity: GuardianIdentity) { this.#proc = proc; this.#identity = identity; this.#exitPromise = new Promise<void>((resolve) => proc.once("exit", () => resolve())); proc.once("exit", () => { this.#ready = false; this.#closed = true; this.#lostHandler?.(); }); }
 
   static async start(executable: string, session: string, owner: string, workerPid: number, workerStartUtcTicks: string, generation: number, deadlineMs = 3000, spawnProcess: typeof spawn = spawn, platform: NodeJS.Platform = process.platform, arch = process.arch): Promise<NativeGuardianClient> {
-    if (!selectNativePlatform({ platform, arch }).available) throw new ProtocolError("native input guardian requires Windows x64");
-    if (!/^[a-f0-9]{64}$/.test(owner) || !session || session.length > 128 || !safePositive(workerPid, 0x7fffffff) || !nativeTicksString(workerStartUtcTicks) || !safePositive(generation)) throw new ProtocolError("invalid private guardian identity");
+    if (!selectNativePlatform({ platform, arch }).available) throw markStartupFailure(new ProtocolError("native input guardian requires Windows x64"), "no-spawn", "GUARDIAN_PLATFORM_UNSUPPORTED");
+    if (!/^[a-f0-9]{64}$/.test(owner) || !session || session.length > 128 || !safePositive(workerPid, 0x7fffffff) || !nativeTicksString(workerStartUtcTicks) || !safePositive(generation)) throw markStartupFailure(new ProtocolError("invalid private guardian identity"), "no-spawn", "GUARDIAN_IDENTITY_INVALID");
     const identity: GuardianIdentity = { version: NATIVE_PROTOCOL_VERSION, owner, session, generation, ownerPid: process.pid, ownerStartUtcTicks: "0", workerPid, workerStartUtcTicks };
     const trustedExecutable = spawnProcess === spawn ? (await validateNativeBundle(executable)).executable : path.resolve(executable);
     const proc = spawnProcess(trustedExecutable, ["--input-guardian"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams;
@@ -39,7 +47,7 @@ export class NativeGuardianClient {
       client.#tag = reply.tag; client.#guardianStartUtcTicks = reply.guardianStartUtcTicks!; client.#ready = true;
       client.#startHeartbeat();
       return client;
-    } catch (error) { client.#dispose(); throw error; }
+    } catch (error) { client.#dispose(); throw guardianStartupFailure(error); }
   }
 
   isReady(): boolean { return this.#ready && !this.#closed; }

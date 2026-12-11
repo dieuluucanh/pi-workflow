@@ -406,6 +406,7 @@ export function edgeSnapshotToInputView(snapshot: EdgeTargetSnapshot, input: Rea
       contentRect: Object.freeze({ ...snapshot.contentRect }),
       dpiX: snapshot.dpiX,
       dpiY: snapshot.dpiY,
+      complete: true as const,
       containment: "proven" as const,
     }),
   });

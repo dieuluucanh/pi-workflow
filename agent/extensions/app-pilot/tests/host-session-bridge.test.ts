@@ -296,5 +296,18 @@ test("the published scope validates identity, target and destination fields", ()
   assert.equal(isAppPilotHostScope(scope({ executable: "notepad.exe" })), false);
   assert.equal(isAppPilotHostScope(scope({ data: [] })), false);
   assert.equal(isAppPilotHostScope(scope({ operations: [] })), false);
+  const packaged = scope({
+    identityKind: "packaged",
+    identityDigestKind: "package-v1",
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    packagePublisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    packageIdentityDigest: "a".repeat(64),
+  });
+  assert.equal(isAppPilotHostScope(packaged), true);
+  assert.equal(isAppPilotHostScope({ ...packaged, packageIdentityDigest: undefined }), false);
+  assert.equal(isAppPilotHostScope({ ...scope(), packageFullName: packaged.packageFullName, packageIdentityDigest: packaged.packageIdentityDigest }), false);
+  assert.equal(isAppPilotHostScope({ ...packaged, identityKind: "win32", identityDigestKind: "win32-sha256" }), false);
   assert.equal(isAppPilotHostScope({ ...scope(), task: undefined }), false);
 });

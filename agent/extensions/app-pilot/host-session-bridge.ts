@@ -4,14 +4,14 @@
  * keeps working standalone when neither registry exists.
  *
  *   1. LIVE SCOPE (AppPilot publishes, Workflow reads)
- *      Symbol.for("@dieulc/pi/app-pilot-live-scope/v1")
+ *      Symbol.for("@dieulc/pi/app-pilot-live-scope/v2")
  *      One entry per live session, carrying the human-approved target scope and
  *      the destination AppPilot's own authorize prompt showed. The opaque grant
  *      handle is never published. `release()` is async and awaits the native
  *      helper drain, so a handoff can prove the desktop lease is actually free.
  *
  *   2. CHILD GRANT (Workflow publishes, AppPilot child reads)
- *      Symbol.for("@dieulc/pi/app-pilot-child-grant/v1")
+ *      Symbol.for("@dieulc/pi/app-pilot-child-grant/v2")
  *      One-use, keyed by the CHILD session id. It carries the human-approved
  *      parent scope and the child destination; the child re-derives its own task
  *      identity and narrows the parent scope with `narrowChildConsentRequest`
@@ -19,9 +19,9 @@
  *      confirmed the handoff; the approval envelope records that authority and
  *      the destination change.
  *
- * AppPilot v1 accepts only `authority: "human"`. A `host-policy` approval is
- * refused with `HOST_POLICY_APPROVAL_UNSUPPORTED`, so a future Director cannot
- * silently widen authority without an explicit version/config gate.
+ * AppPilot v2 accepts `human` and, only through the versioned connected host seam,
+ * `connected-session`; `host-policy` remains refused with
+ * `HOST_POLICY_APPROVAL_UNSUPPORTED`.
  */
 
 import type {
@@ -30,12 +30,12 @@ import type {
 } from "./consent.ts";
 
 export const HOST_APP_PILOT_LIVE_SCOPE_KEY = Symbol.for(
-  "@dieulc/pi/app-pilot-live-scope/v1",
+  "@dieulc/pi/app-pilot-live-scope/v2",
 );
 export const HOST_APP_PILOT_CHILD_GRANT_KEY = Symbol.for(
-  "@dieulc/pi/app-pilot-child-grant/v1",
+  "@dieulc/pi/app-pilot-child-grant/v2",
 );
-export const HOST_APP_PILOT_BRIDGE_VERSION = 1 as const;
+export const HOST_APP_PILOT_BRIDGE_VERSION = 2 as const;
 /** A child grant never outlives this window, even if the parent grant is longer. */
 export const APP_PILOT_CHILD_GRANT_MAX_TTL_MS = 30 * 60_000;
 
@@ -52,6 +52,13 @@ export interface AppPilotHostScope {
   readonly environmentId: string;
   readonly appId: string;
   readonly executable: string;
+  readonly identityKind?: "win32" | "packaged";
+  readonly identityDigestKind?: "win32-sha256" | "package-v1";
+  readonly packageFullName?: string;
+  readonly packageFamily?: string;
+  readonly applicationUserModelId?: string;
+  readonly packagePublisher?: string;
+  readonly packageIdentityDigest?: string;
   readonly processId: number;
   readonly processStartTime: string;
   readonly data: readonly string[];
@@ -60,6 +67,10 @@ export interface AppPilotHostScope {
   readonly capturePolicy?: HumanCapturePolicy;
   readonly provider: string;
   readonly model: string;
+  /** True only for the in-process connected-session lane. */
+  readonly connected?: boolean;
+  /** The broker destination shown at /connect, when capture was authorized. */
+  readonly vision?: Readonly<{ provider: string; model: string; endpoint: string }>;
 }
 
 export interface AppPilotLiveScopeEntry {
@@ -75,7 +86,7 @@ export interface AppPilotLiveScopeRegistry {
   entries: AppPilotLiveScopeEntry[];
 }
 
-export type AppPilotApprovalAuthority = "human" | "host-policy";
+export type AppPilotApprovalAuthority = "human" | "host-policy" | "connected-session";
 
 export interface AppPilotDestinationChange {
   readonly from: Readonly<{ provider: string; model: string }>;
@@ -143,12 +154,26 @@ export function isAppPilotHostScope(value: unknown): value is AppPilotHostScope 
   if (![value.task.rootId, value.task.taskId, value.task.attemptId, value.task.sessionId, value.task.environmentId].every((item) => validText(item, 128))) return false;
   if (value.environmentId !== value.task.environmentId) return false;
   if (!validText(value.appId, 128) || !validText(value.executable) || !/^[A-Za-z]:[\\/]/.test(value.executable)) return false;
+  if (value.identityKind !== undefined && value.identityKind !== "win32" && value.identityKind !== "packaged") return false;
+  const packageFields = [value.packageFullName, value.packageFamily, value.applicationUserModelId, value.packagePublisher, value.packageIdentityDigest];
+  if (value.identityKind === "packaged") {
+    if (value.identityDigestKind !== "package-v1" || !validText(value.packageFullName, 256) || !/^[A-Za-z0-9._~-]{1,256}$/u.test(value.packageFullName)) return false;
+    if (!validText(value.packageFamily, 128) || !/^[A-Za-z0-9._-]{3,128}$/u.test(value.packageFamily)) return false;
+    if (!validText(value.applicationUserModelId, 256) || !/^[A-Za-z0-9._!-]{1,256}$/u.test(value.applicationUserModelId)) return false;
+    if (!validText(value.packagePublisher, 512)) return false;
+    if (typeof value.packageIdentityDigest !== "string" || !/^[a-f0-9]{64}$/u.test(value.packageIdentityDigest)) return false;
+  } else if (packageFields.some((field) => field !== undefined) || value.identityDigestKind === "package-v1") return false;
+  else if (value.identityDigestKind !== undefined && value.identityDigestKind !== "win32-sha256") return false;
   if (!Number.isSafeInteger(value.processId) || (value.processId as number) <= 0) return false;
   if (typeof value.processStartTime !== "string" || !/^(0|[1-9][0-9]{0,19})$/u.test(value.processStartTime)) return false;
   if (!validText(value.provider, 128) || !validText(value.model, 128)) return false;
   if (!Array.isArray(value.data) || value.data.length === 0 || value.data.some((item) => !validText(item, 128))) return false;
   if (!Array.isArray(value.origins) || value.origins.some((item) => !validText(item))) return false;
   if (!Array.isArray(value.operations) || value.operations.length === 0 || value.operations.some((item) => !validText(item, 64))) return false;
+  if (value.connected !== undefined && typeof value.connected !== "boolean") return false;
+  if (value.vision !== undefined) {
+    if (!isRecord(value.vision) || !validText(value.vision.provider, 128) || !validText(value.vision.model, 128) || typeof value.vision.endpoint !== "string" || !/^https:\/\//u.test(value.vision.endpoint) || value.vision.endpoint.length > 2048) return false;
+  }
   if (value.capturePolicy !== undefined) {
     if (!isRecord(value.capturePolicy)) return false;
     const policy = value.capturePolicy;
@@ -165,6 +190,13 @@ export function freezeAppPilotHostScope(scope: AppPilotHostScope): AppPilotHostS
     environmentId: scope.environmentId,
     appId: scope.appId,
     executable: scope.executable,
+    ...(scope.identityKind === undefined ? {} : { identityKind: scope.identityKind }),
+    ...(scope.identityDigestKind === undefined ? {} : { identityDigestKind: scope.identityDigestKind }),
+    ...(scope.packageFullName === undefined ? {} : { packageFullName: scope.packageFullName }),
+    ...(scope.packageFamily === undefined ? {} : { packageFamily: scope.packageFamily }),
+    ...(scope.applicationUserModelId === undefined ? {} : { applicationUserModelId: scope.applicationUserModelId }),
+    ...(scope.packagePublisher === undefined ? {} : { packagePublisher: scope.packagePublisher }),
+    ...(scope.packageIdentityDigest === undefined ? {} : { packageIdentityDigest: scope.packageIdentityDigest }),
     processId: scope.processId,
     processStartTime: scope.processStartTime,
     data: Object.freeze([...scope.data]),
@@ -184,16 +216,25 @@ export function freezeAppPilotHostScope(scope: AppPilotHostScope): AppPilotHostS
       : {}),
     provider: scope.provider,
     model: scope.model,
+    ...(scope.connected === undefined ? {} : { connected: scope.connected }),
+    ...(scope.vision ? { vision: Object.freeze({ ...scope.vision }) } : {}),
   });
 }
 
 /** Build the publishable scope from an approved ConsentScope (drops task/lifetime). */
-export function hostScopeFromConsent(scope: ConsentScope): AppPilotHostScope {
+export function hostScopeFromConsent(scope: ConsentScope, options: Readonly<{ connected?: boolean; vision?: Readonly<{ provider: string; model: string; endpoint: string }> }> = {}): AppPilotHostScope {
   return freezeAppPilotHostScope({
     task: { ...scope.task },
     environmentId: scope.environmentId,
     appId: scope.appId,
     executable: scope.executable,
+    ...(scope.identityKind === undefined ? {} : { identityKind: scope.identityKind }),
+    ...(scope.identityDigestKind === undefined ? {} : { identityDigestKind: scope.identityDigestKind }),
+    ...(scope.packageFullName === undefined ? {} : { packageFullName: scope.packageFullName }),
+    ...(scope.packageFamily === undefined ? {} : { packageFamily: scope.packageFamily }),
+    ...(scope.applicationUserModelId === undefined ? {} : { applicationUserModelId: scope.applicationUserModelId }),
+    ...(scope.packagePublisher === undefined ? {} : { packagePublisher: scope.packagePublisher }),
+    ...(scope.packageIdentityDigest === undefined ? {} : { packageIdentityDigest: scope.packageIdentityDigest }),
     processId: scope.processId,
     processStartTime: String(scope.processStartTime),
     data: scope.data,
@@ -202,6 +243,8 @@ export function hostScopeFromConsent(scope: ConsentScope): AppPilotHostScope {
     ...(scope.capturePolicy ? { capturePolicy: scope.capturePolicy } : {}),
     provider: scope.provider,
     model: scope.model,
+    ...(options.connected === undefined ? {} : { connected: options.connected }),
+    ...(options.vision ? { vision: options.vision } : {}),
   });
 }
 
@@ -345,9 +388,14 @@ export function validateChildGrantEntry(
   const approval = entry.approval;
   if (!isRecord(approval)) return { ok: false, code: "APPROVAL_INVALID", message: "approval envelope is missing" };
   if (approval.authority === "host-policy") {
-    return { ok: false, code: "HOST_POLICY_APPROVAL_UNSUPPORTED", message: "host-policy approvals are not enabled in AppPilot v1" };
+    return { ok: false, code: "HOST_POLICY_APPROVAL_UNSUPPORTED", message: "host-policy approvals are not enabled in AppPilot v2" };
   }
-  if (approval.authority !== "human") return { ok: false, code: "APPROVAL_INVALID", message: "unknown approval authority" };
+  if (approval.authority === "connected-session") {
+    if (entry.parentScope.connected !== true) return { ok: false, code: "APPROVAL_INVALID", message: "connected-session approval requires a connected parent scope" };
+    if (approval.version !== 1) return { ok: false, code: "APPROVAL_INVALID", message: "connected-session approval version is unsupported" };
+  } else if (approval.authority !== "human") {
+    return { ok: false, code: "APPROVAL_INVALID", message: "unknown approval authority" };
+  }
   if (!validText(approval.authorityId, 128) || !validText(approval.reason, 512)) {
     return { ok: false, code: "APPROVAL_INVALID", message: "approval identity/reason is invalid" };
   }
@@ -433,9 +481,10 @@ export function publishChildGrant(input: PublishChildGrantInput): () => void {
   // port publishes that envelope and flips the gate explicitly, never silently.
   if (
     !input.approval ||
-    (input.approval.authority !== "human" && input.approval.authority !== "host-policy")
+    (input.approval.authority !== "human" && input.approval.authority !== "host-policy" && input.approval.authority !== "connected-session") ||
+    (input.approval.authority === "connected-session" && input.parentScope.connected !== true)
   ) {
-    throw new TypeError("a human or host-policy approval envelope is required");
+    throw new TypeError("a human, host-policy, or connected-session approval envelope is required");
   }
 
   const host = hostOf(input.target);

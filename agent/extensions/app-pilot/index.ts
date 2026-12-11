@@ -5,7 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Type } from "typebox";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_MODEL_GUIDANCE, APP_PILOT_PLAN_ACTIONS, createAppPilotProviderDescriptor } from "./contracts.ts";
+import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_ADVERTISED_PLAN_ACTIONS, APP_PILOT_MODEL_GUIDANCE, createAppPilotProviderDescriptor } from "./contracts.ts";
 import { AppPilotSessionRuntime, parseConsentProposal, type AppPilotNativeInputExpectation, type RuntimeHost } from "./runtime.ts";
 import { AppPilotStandaloneTaskService, type AppPilotStandaloneDiagnosticsInput } from "./standalone-task.ts";
 import type { LifecycleStage } from "./task-lifecycle.ts";
@@ -27,7 +27,7 @@ import { projectUiObservation } from "./observation.ts";
 import { resolveHostLiveRoleCeiling } from "./host-role-ceiling.ts";
 import { windowsNativeHelperPath, canonicalWindowsInputPayload } from "./windows-backend.ts";
 import { APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS, APP_PILOT_WINDOWS_INPUT_POLICY, type AppPilotTargetView } from "./input-binding.ts";
-import type { InputIntent } from "./input.ts";
+import { HUMAN_INPUT_ACTIONS, type InputIntent } from "./input.ts";
 import { attachSelectionDigest, launchForConfirmation, selectAttachedTarget, stopOwnedLaunch, verifyAttachedTarget, type AttachSelection, type HumanTargetSelectionUI, type LaunchIdentityGuard, type LaunchProcessPort, type LocalTargetInventoryPort } from "./launch-flow.ts";
 import { buildAuthorizeScope, complementRegions, probeAttachCandidates, probeClientRectOnWindows, probeLocalTargets, resolveClientRect, resolveTargetIdentity, type ClientRectProbe, type TargetIdentityProbe } from "./target-identity.ts";
 import {
@@ -43,6 +43,15 @@ const JOURNAL_HOST_PATH = path.join(path.dirname(fileURLToPath(import.meta.url))
 type Grant = { handle: object; scope: ReturnType<typeof parseConsentProposal> & {}; };
 /** Bounded executable-image read for the plan target digest; never executed. */
 const MAX_EXECUTABLE_DIGEST_BYTES = 256 * 1024 * 1024;
+const APP_PILOT_INPUT_ACTIONS = HUMAN_INPUT_ACTIONS;
+const APP_PILOT_DEFAULT_OPERATIONS = Object.freeze(["observe", "capture", ...HUMAN_INPUT_ACTIONS] as const);
+const identityContext = (scope: any) => ({
+  ...(scope.identityKind ? { identityKind: scope.identityKind } : {}),
+  ...(scope.packageFullName ? { packageFullName: scope.packageFullName } : {}),
+  ...(scope.packageFamily ? { packageFamily: scope.packageFamily } : {}),
+  ...(scope.applicationUserModelId ? { applicationUserModelId: scope.applicationUserModelId } : {}),
+  ...(scope.packagePublisher ? { packagePublisher: scope.packagePublisher } : {}),
+});
 /**
  * Concrete native-input arguments shared by propose/input. The canonical one-use action is
  * built from this exact object, so a proposal for text/coordinates A cannot deliver B.
@@ -92,6 +101,25 @@ const boundedErrorCode = (error: unknown): string | undefined => {
   if (!error || typeof error !== "object") return undefined;
   const code = (error as { code?: unknown }).code;
   return typeof code === "string" && ERROR_CODE_RE.test(code) ? code : undefined;
+};
+/** Bounded startup facts carried by the helper/lifecycle error; never a path or payload. */
+const startupDetails = (error: unknown): Record<string, unknown> => {
+  if (!error || typeof error !== "object") return {};
+  const value = error as { startupCode?: unknown; startupOwnership?: unknown; retryable?: unknown };
+  return {
+    ...(typeof value.startupCode === "string" && ERROR_CODE_RE.test(value.startupCode) ? { startupCode: value.startupCode } : {}),
+    ...(value.startupOwnership === "no-spawn" || value.startupOwnership === "closed" || value.startupOwnership === "unproven" ? { startupOwnership: value.startupOwnership } : {}),
+    ...(typeof value.retryable === "boolean" ? { retryable: value.retryable } : {}),
+  };
+};
+const PRE_OPERATION_STAGES: ReadonlySet<string> = new Set(["preflight", "journal-admission", "worker-spawn", "handshake", "guardian", "grant-init"]);
+const isPreOperationStage = (stage: string): boolean => PRE_OPERATION_STAGES.has(stage);
+/** A proved pre-dispatch failure keeps the grant/plan; only operation/unproven keeps the fence. */
+const nonFencingStartup = (error: unknown, stage: string, current: any): boolean => {
+  const details = startupDetails(error);
+  const status = current?.lifecycleStatus?.();
+  const ownership = (details.startupOwnership as string | undefined) ?? status?.failureOwnership;
+  return isPreOperationStage(stage) && (ownership === "no-spawn" || ownership === "closed") && status?.ownershipUncertain !== true;
 };
 
 /** Registration-only factory. Native helper startup is lazy and requires explicit live authorization. */
@@ -175,6 +203,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       destinationChange: { from: { provider: ctx.model.provider, model: ctx.model.id }, to: { provider: ctx.model.provider, model: ctx.model.id } },
     });
   };
+  /** Publish the approved scope with the exact connected destination shown at /connect. */
+  const hostScopeFor = (scope: any, ctx: any) => hostScopeFromConsent(scope, {
+    connected: connectedValid(ctx),
+    ...(connected?.session.vision ? { vision: connected.session.vision } : {}),
+  });
   const retire = () => {
     approvedViews.clear();
     brokerConsumed.clear();
@@ -377,6 +410,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       label: config?.mode === "beta" ? "beta — non-durable" : "off",
       lastRefusal: runtime?.lastRefusalCode() ?? null,
       lastRefusalStage: runtime?.lastRefusalStage() ?? null,
+      helperStage: runtime?.startupStage() ?? null,
+      lastStartupCode: runtime?.lastStartupCode() ?? null,
+      lastStartupOwnership: runtime?.lastStartupOwnership() ?? null,
+      lastStartupRetryable: runtime?.lastStartupRetryable() ?? null,
+      startupOwnershipUncertain: runtime?.lifecycleStatus().ownershipUncertain ?? false,
     } as const;
     const snapshot = task?.diagnostics(input) ?? {
       version: 1 as const,
@@ -470,7 +508,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const masks = complementRegions(resolved.identity.bounds, client.value);
     if (!masks.ok) return blocked(masks.message, masks.code);
     if (masks.fallback === "title-strip" && !connectedValid(ctx) && !await confirmTitleStripDisclosure(ctx, masks.regions)) return blocked("the human did not confirm the content-surface disclosure; no grant was minted.", "ATTACH_DENIED");
-    const scopeResult = buildAuthorizeScope(resolved.identity, { operations: ["observe", "capture", "click", "type"], regions: masks.regions, lifetimeMs: 15 * 60_000 });
+    const scopeResult = buildAuthorizeScope(resolved.identity, { operations: [...APP_PILOT_DEFAULT_OPERATIONS], regions: masks.regions, lifetimeMs: 15 * 60_000 });
     if (!scopeResult.ok) return blocked(scopeResult.message, scopeResult.code);
     const enabledApp = connectedValid(ctx) ? connectedApp(connected!.session, selected.value.target.appId, resolved.identity.executableSha256) : undefined;
     if (connectedValid(ctx) && !enabledApp) return blocked("the selected app is not in the connected allowlist; disconnect and add it first.", "APP_NOT_ENABLED");
@@ -487,10 +525,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       task?.stop("new target selection; previous plan revoked"); task = undefined; taskKey = undefined;
       const approved = owner.approvedScope(result.handle), expiresAt = owner.grantLifetime(result.handle);
       const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined;
-      if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
+      if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFor(approved, ctx), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
       ctx.ui.notify(`AppPilot attached ${selected.value.target.appId}. Only the approved content area is visible to AppPilot; the rest of the window stays masked.`, "info");
       const planTemplate = { target: { appId: selected.value.target.appId, targetId: selected.value.target.appId }, destination: { provider: ctx.model.provider, model: ctx.model.id } };
-      return textResult(JSON.stringify({ status: "selected", appId: selected.value.target.appId, surface: "client-area", operations: ["observe", "capture", "click", "type"], lifetimeMinutes: 15, planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId: selected.value.target.appId, planTemplate });
+      return textResult(JSON.stringify({ status: "selected", appId: selected.value.target.appId, surface: "client-area", operations: APP_PILOT_DEFAULT_OPERATIONS, lifetimeMinutes: 15, planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId: selected.value.target.appId, planTemplate });
     } catch { attachSelection = undefined; return blocked("trusted host identity or confirmation UI is unavailable.", "ATTACH_DENIED"); }
   } });
   pi.registerTool({ name: "app_pilot_launch", label: "AppPilot launch", description: "Launch one saved, human-approved app from the catalog, bind its unique visible window, and ask one post-binding confirmation for the exact capture/input scope. The model supplies only the app name.", parameters: Type.Object({ app: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Use the app name from the human's request; if it is already open, call app_pilot_select_target instead. Never ask the human to pre-open it."], annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
@@ -517,7 +555,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!client.ok) return failAfterLaunch("the launched window client area could not be verified.", client.code);
     const masks = complementRegions(resolved.identity.bounds, client.value);
     if (!masks.ok) return failAfterLaunch(masks.message, masks.code);
-    const scopeResult = buildAuthorizeScope(resolved.identity, { operations: ["observe", "capture", "click", "type"], regions: masks.regions, lifetimeMs: 15 * 60_000 });
+    const scopeResult = buildAuthorizeScope(resolved.identity, { operations: [...APP_PILOT_DEFAULT_OPERATIONS], regions: masks.regions, lifetimeMs: 15 * 60_000 });
     if (!scopeResult.ok) return failAfterLaunch(scopeResult.message, scopeResult.code);
     const appId = String(scopeResult.scope.appId);
     const owner = getRuntime(ctx);
@@ -545,10 +583,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     attachSelection = { target: { targetRef: `tg-${createHash("sha256").update(`${receipt.processId}|${receipt.processStartUtcTicks}|${receipt.windowHandle}`).digest("hex").slice(0, 24)}`, label: `${appId} pid ${receipt.processId} hwnd ${receipt.windowHandle}`.slice(0, 200), appId, kind: "win32" as const, processId: receipt.processId, processStartUtcTicks: receipt.processStartUtcTicks, windowHandle: receipt.windowHandle, elevated: false }, selectedAt: Date.now() };
     const approved = owner.approvedScope(adopted.handle), expiresAt = owner.grantLifetime(adopted.handle);
     const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined;
-    if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
+    if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFor(approved, ctx), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
     const planTemplate = { target: { appId, targetId: appId }, destination: { provider: ctx.model.provider, model: ctx.model.id } };
     ctx.ui.notify(`AppPilot launched ${appId} and bound its unique window; only the approved content area is visible.`, "info");
-    return textResult(JSON.stringify({ status: "launched", appId, surface: "client-area", operations: ["observe", "capture", "click", "type"], planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId, planTemplate });
+    return textResult(JSON.stringify({ status: "launched", appId, surface: "client-area", operations: APP_PILOT_DEFAULT_OPERATIONS, planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId, planTemplate });
   } });
   // Shared step-5 model guidance is applied on this model surface through the tool guidelines of
   // every plan/step tool; Workflow reads the same exact block from this module namespace.
@@ -559,7 +597,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       description: Type.String({ minLength: 1, maxLength: 512 }),
       // The advertised vocabulary is the sealed-plan vocabulary. A tool the plan cannot
       // name (for example app_pilot_describe) must not be offered as a legal action.
-      actions: Type.Array(Type.Union(APP_PILOT_PLAN_ACTIONS.map((action) => Type.Literal(action))), { minItems: 1, maxItems: 8 }),
+      actions: Type.Array(Type.Union(APP_PILOT_ADVERTISED_PLAN_ACTIONS.map((action) => Type.Literal(action))), { minItems: 1, maxItems: 8 }),
       postcondition: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
     }, { additionalProperties: false }), { minItems: 1, maxItems: 32 }),
   }, { additionalProperties: false });
@@ -599,6 +637,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   } });
   pi.registerTool({ name: "app_pilot_propose", label: "AppPilot effect proposal", description: "Propose one effect inside the active approved step. A sensitive input/disclosure effect requires an exact one-use human confirmation; native input must include the concrete text/coordinates/chord arguments so the exactAction can bind them. This never dispatches a native effect.", parameters: Type.Object({ effect: Type.Union([Type.Literal("status"), Type.Literal("safe-control"), Type.Literal("capture"), Type.Literal("native-action")]), operation: Type.String({ minLength: 1, maxLength: 64 }), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), exactAction: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
+    if (!obtained.task.plan) return taskText("AppPilot effect: a sealed plan is not required for the planless flow; call app_pilot_observe then app_pilot_input directly.", "PLAN_NOT_REQUIRED");
     let pendingInput = params.effect === "native-action" || params.effect === "safe-control" ? nativeInputIntent(params) : undefined;
     if (pendingInput && params.action !== "type" && params.operation === "click") {
       const view = typeof params.viewId === "string" ? approvedViews.get(params.viewId) : undefined;
@@ -625,7 +664,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!proposed.ok) return taskText(`AppPilot effect refused [${proposed.code}]: ${proposed.message}`, proposed.code);
     return taskText({ status: "proposed", receipt: proposed.value.receipt }, "EFFECT_PROPOSED");
   } });
-  pi.registerTool({ name: "app_pilot_step", label: "AppPilot step", description: "Begin the approved next step or complete the active step only with a verified postcondition. The host owns advancement; a refusal or unknown postcondition is not completion.", parameters: Type.Object({ action: Type.Union([Type.Literal("start"), Type.Literal("complete")]), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_step", label: "AppPilot step", description: "Begin the approved next step or complete the active step only with a host-recorded verified postcondition, or delivered for a capture-only observe/capture step. The host owns advancement; a refusal or unknown postcondition is not completion.", parameters: Type.Object({ action: Type.Union([Type.Literal("start"), Type.Literal("complete")]), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
     if (params.action === "start" && connectedValid(ctx) && runtime?.hasNativeClient()) {
       if (!await armConnectedShield(ctx)) return taskText("AppPilot step refused [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no step started.", "TARGET_SHIELD_UNAVAILABLE");
@@ -650,7 +689,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   } });
   pi.registerTool({ name: "app_pilot_observe", label: "AppPilot observe", description: "Observe the currently authorized target without a screenshot or provider disclosure. Uses the authenticated UIA discovery path and returns bounded non-text structure only (control type, depth, in-scope bounds, focus/password/offscreen). The approved step must authorize observe; capture and describe remain separate operations with their own gates.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, signal, _update, ctx) {
     const current = runtime, approved = grant;
-    const block = (reason: string, status = "blocked", code = "OBSERVE_BLOCKED") => { const stage = current?.startupStage() ?? "preflight"; current?.logRefusal(code, stage); return textResult(`AppPilot observe: ${reason}`, { status, code, stage }); };
+    const block = (reason: string, status = "blocked", code = "OBSERVE_BLOCKED", extra: Record<string, unknown> = {}) => { const stage = current?.startupStage() ?? "preflight"; current?.logRefusal(code, stage); return textResult(`AppPilot observe: ${reason}`, { status, code, stage, ...extra }); };
     // One failure fence for the affected runtime/grant; a fresh runtime never inherits authority.
     const fenceAfterFailure = (code: string, stage: LifecycleStage) => {
       approvedViews.clear();
@@ -681,13 +720,13 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     try {
       ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
       await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
-      const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
+      const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
       const result = await currentCapabilities(current).observeUi(approved.handle, context, "app-pilot-observe");
       if (signal?.aborted) return block("observation was cancelled; no replay.", "blocked", "OBSERVE_CANCELLED");
       if (!result.allowed) { if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", result.reason); return block(humanReason(result.reason, result.reason), "blocked", result.reason?.startsWith("PRIVACY") ? "PRIVACY_COVERAGE_BLOCKED" : "OBSERVE_BLOCKED"); }
       const observation = projectUiObservation(result.discovery);
       if (!observation) { fenceAfterFailure("OBSERVE_UNCERTAIN", current.startupStage()); return block("the native observation reply was invalid or unverifiable.", "unavailable", "OBSERVE_UNCERTAIN"); }
-      if (observation.blockedReason) { if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", observation.blockedReason); return { content: [{ type: "text" as const, text: `AppPilot observe: bounded UIA is unavailable (${observation.blockedReason}); ${observation.nodes.length} non-text nodes, truncated=${observation.truncated}. No screenshot or provider disclosure occurred.` }], details: { status: "unavailable", code: "OBSERVATION_BLOCKED", observation } }; }
+      if (observation.blockedReason && observation.truncated !== true) { if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", observation.blockedReason); return { content: [{ type: "text" as const, text: `AppPilot observe: bounded UIA is unavailable (${observation.blockedReason}); ${observation.nodes.length} non-text nodes, truncated=${observation.truncated}. No screenshot or provider disclosure occurred.` }], details: { status: "unavailable", code: "OBSERVATION_BLOCKED", observation } }; }
       const viewId = `uia_${randomBytes(16).toString("hex")}`;
       const nodeMap = new Map<string, UiaNode>();
       const nodeLines = observation.nodes.slice(0, 40).map((node) => {
@@ -702,28 +741,36 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         stepId, frameId: createHash("sha256").update(JSON.stringify({ viewId, target: scope.processStartTime, window: observation.window, nodes: observation.nodes })).digest("hex"),
         capturedAt, appId: scope.appId, targetId: scope.appId, processId: scope.processId, processStartTime: String(scope.processStartTime),
         origin: scope.origins?.[0] ?? null, contentRect: Object.freeze({ ...observation.window.bounds }), dpiX: observation.window.dpiX, dpiY: observation.window.dpiY,
+        complete: observation.truncated !== true && observation.blockedReason === null,
         grounding: "uia" as const, containment: "unproven" as const,
       });
       approvedViews.set(viewId, Object.freeze({ view, runtime: current, grant: approved, createdAt: capturedAt, nodes: nodeMap }));
-      if (observeReceiptId) task?.noteOutcome(observeReceiptId, "delivered", "OBSERVATION_DELIVERED");
+      if (observeReceiptId) { task?.noteOutcome(observeReceiptId, "delivered", "OBSERVATION_DELIVERED"); if (stepId) task?.notePostcondition(observeReceiptId, stepId, "delivered"); }
       const structure = nodeLines.join("; ");
       const text = `AppPilot observe: ${observation.nodes.length} non-text UIA nodes (untrusted presentation data) in the approved window; viewId=${viewId}; coordinateSpace=${observation.coordinateSpace}; visible=${observation.window.visible}, foreground=${observation.window.foreground}, minimized=${observation.window.minimized}, cloaked=${observation.window.cloaked}, truncated=${observation.truncated}, coverage=non-text-uia.${structure ? ` Nodes: ${structure}${observation.nodes.length > 40 ? "; …" : ""}.` : ""} No screenshot or provider disclosure occurred.`;
-      return { content: [{ type: "text" as const, text: text.slice(0, 4096) }], details: { status: "ok", viewId, observation } };
+      return { content: [{ type: "text" as const, text: text.slice(0, 4096) }], details: { status: "ok", viewId, observation, complete: view.complete } };
     } catch (error) {
       const stage = current?.startupStage() ?? "operation";
       const code = boundedErrorCode(error);
       const preDispatch = stage === "preflight" || stage === "journal-admission";
+      const details = startupDetails(error);
+      if (nonFencingStartup(error, stage, current)) {
+        const refusal = code ?? (typeof details.startupCode === "string" ? details.startupCode : "HELPER_START_FAILED");
+        if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", refusal);
+        current?.logRefusal(refusal, stage);
+        return block(`the helper failed to start before any native effect (stage ${stage}, code ${refusal}); the target grant and approved plan are unchanged; retry the observation after fixing the startup cause.`, "blocked", refusal, details);
+      }
       if (preDispatch) {
         // No worker was spawned and no native effect was dispatched: this is a known
         // refusal, not an uncertain delivery, and it must not start a replay cooldown.
         const refusal = code ?? "OBSERVE_BLOCKED";
         if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", refusal);
         fenceAfterFailure(refusal, stage);
-        return block(`the observation was refused before any native effect (stage ${stage}, code ${refusal}).`, "blocked", refusal);
+        return block(`the observation was refused before any native effect (stage ${stage}, code ${refusal}).`, "blocked", refusal, startupDetails(error));
       }
       if (observeReceiptId) task?.noteOutcome(observeReceiptId, "uncertain", "OBSERVE_UNCERTAIN");
       fenceAfterFailure("OBSERVE_UNCERTAIN", stage);
-      return block("trusted native observation is unavailable or uncertain; no screenshot was taken.", "unavailable", "OBSERVE_UNCERTAIN");
+      return block("trusted native observation is unavailable or uncertain; no screenshot was taken.", "unavailable", "OBSERVE_UNCERTAIN", startupDetails(error));
     }
   } });
   const captureTool = (name: "app_pilot_observe" | "app_pilot_capture") => pi.registerTool({ name, label: name === "app_pilot_observe" ? "AppPilot observe" : "AppPilot capture", description: name === "app_pilot_observe" ? "Observe the currently authorized target without a screenshot or provider disclosure. The approved step must authorize operation observe; use app_pilot_capture for the separate screenshot/disclosure operation." : "Capture the currently authorized target, mask helper-observed protected UIA rectangles before managed storage/provenance/disclosure, and send only sanitized bytes to the currently authorized vision model. Missing or uncertain required privacy metadata blocks capture. Use app_pilot_describe for the separate consented broker disclosure.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true }, async execute(_id, _params, signal, _update, ctx) {
@@ -731,7 +778,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       // Bounded, content-free stage from the actual lifecycle boundary; never a path,
       // payload, exception message, UIA text or pixel.
       const refusalStage = (): LifecycleStage => current?.startupStage() ?? "preflight";
-      const block = (reason: string, status = "blocked", code = "CAPTURE_BLOCKED", stageOverride?: LifecycleStage) => { const stage = stageOverride ?? refusalStage(); if (!stageOverride) current?.logRefusal(code, stage); return textResult(`AppPilot ${name}: ${reason}`, { status, code, stage }); };
+      const block = (reason: string, status = "blocked", code = "CAPTURE_BLOCKED", stageOverride?: LifecycleStage, extra: Record<string, unknown> = {}) => { const stage = stageOverride ?? refusalStage(); if (!stageOverride) current?.logRefusal(code, stage); return textResult(`AppPilot ${name}: ${reason}`, { status, code, stage, ...extra }); };
       // Fence the exact runtime and grant after an uncertain native effect, but keep the
       // task's immutable plan/step/receipt/refusal/cleanup snapshot readable through
       // app_pilot_report. Retiring the runtime and dropping the task would erase the fault.
@@ -768,7 +815,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (signal?.aborted) { retire(); return block("request was cancelled; AppPilot evidence cleanup requested."); }
         ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
         await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
-        const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
+        const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
         const result = await currentCapabilities(current).observeNative(approved.handle, context, "app-pilot-capture", async (image) => image, signal);
         if (signal?.aborted || !result.allowed || !result.delivered || !current.isCurrent() || runtime !== current || grant !== approved) {
           const failedStage = current.startupStage();
@@ -788,6 +835,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const record = provenance.record(image.bytes, current.identity.taskId, current.identity.sessionId, ctx.model.provider, ctx.model.id, APP_PILOT_EVIDENCE_TERMS, (type, data) => pi.appendEntry(type, data), evidence.captureId);
         if (!current.isCurrent() || runtime !== current || grant !== approved) { provenance.revoke(current.identity.taskId); return block("grant or runtime changed before disclosure."); }
         task?.noteOutcome(captureReceiptId, "delivered", "CAPTURE_DELIVERED");
+        if (captureReceiptId) { const activeStepId = task?.report().plan?.activeStepId; if (activeStepId) task?.notePostcondition(captureReceiptId, activeStepId, "delivered"); }
         // Deliberate removal of the legacy owned-image tool-output path: the redacted pixels live
         // only in the run-scoped evidence store (and, for an enabled lane, the verified guarded
         // vision route's permitted write). A tool result never carries them, so no provider
@@ -796,6 +844,13 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       } catch (error) {
         const stage = current?.startupStage() ?? "operation";
         const code = boundedErrorCode(error);
+        const details = startupDetails(error);
+        if (nonFencingStartup(error, stage, current)) {
+          const refusal = code ?? (typeof details.startupCode === "string" ? details.startupCode : "HELPER_START_FAILED");
+          task?.noteOutcome(captureReceiptId, "blocked", refusal);
+          current?.logRefusal(refusal, stage);
+          return block(`the helper failed to start before any native effect (stage ${stage}, code ${refusal}); the target grant and approved plan are unchanged; retry after fixing the startup cause.`, "blocked", refusal, stage, details);
+        }
         // Known pre-dispatch boundaries never reached a native effect: report a bounded
         // refusal with the real journal/startup code instead of an uncertain delivery and
         // a cooldown that hides the actual custody result.
@@ -811,22 +866,26 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
     } });
   captureTool("app_pilot_capture");
-  pi.registerTool({ name: "app_pilot_input", label: "AppPilot native input", description: "Perform one bounded human-path click or type action on the currently authorized exact target. With an active plan, the concrete arguments must match the approved canonical one-use action and a fresh model-seen viewId from app_pilot_capture/app_pilot_observe.", parameters: Type.Object({ action: Type.Union([Type.Literal("click"), Type.Literal("type")]), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_input", label: "AppPilot native input", description: "Perform one bounded human-path native action on the currently authorized exact target. With an active plan, the concrete arguments must match the approved canonical one-use action and a fresh model-seen viewId from app_pilot_capture/app_pilot_observe.", parameters: Type.Object({ action: Type.Union(APP_PILOT_INPUT_ACTIONS.map((action) => Type.Literal(action))), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, signal, _update, ctx) {
     const current = runtime, approved = grant, scope: any = approved?.scope;
     if (!enabled(ctx)) return textResult("AppPilot input blocked: AppPilot is disabled or configuration is invalid.", { status: "blocked" });
     if (attachSelection && !(await verifyAttached())) { retire(); return textResult("AppPilot input blocked: the attached target identity changed; reattach explicitly.", { status: "blocked", code: "REFRESH_REQUIRED" }); }
     if (!current || !approved || !ctx.hasUI || !ctx.model || !current.isCurrentFor(ctx.model.provider, ctx.model.id)) return textResult("AppPilot input blocked: no current interactive grant.", { status: "blocked" });
     if (signal?.aborted || !scope?.processStartTime || !scope.operations?.includes(params.action)) return textResult("AppPilot input blocked: action is not explicitly authorized or request was cancelled.", { status: "blocked" });
-    if (!task) return textResult("AppPilot input blocked: a sealed approved plan is required before native input.", { status: "blocked", code: "PLAN_REQUIRED" });
+    const obtained = task ? { task } : await getTask(ctx);
+    if ("error" in obtained) return textResult(`AppPilot input blocked [${obtained.error}]: ${obtained.message}`, { status: "blocked", code: obtained.error });
+    const activeTask = obtained.task;
+    const hasPlan = !!activeTask.plan;
     let intent = nativeInputIntent(params);
     let inputReceiptId: string | null = null;
     let expected: AppPilotNativeInputExpectation | undefined;
-    if (task) {
+    {
       // Production native input must bind the exact model-seen view to the active approved
-      // step; without a fresh view it refuses instead of retargeting whatever is current.
+      // step; the planless flow binds it to the live grant and uses an empty step id.
       const entry = typeof params.viewId === "string" ? approvedViews.get(params.viewId) : undefined;
       const now = Date.now();
-      if (!entry || entry.runtime !== current || entry.grant !== approved || now - entry.createdAt > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS || entry.view.stepId !== (task.report().plan?.activeStepId ?? "")) {
+      const activeStepId = hasPlan ? (activeTask.report().plan?.activeStepId ?? "") : "";
+      if (!entry || entry.runtime !== current || entry.grant !== approved || now - entry.createdAt > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS || entry.view.stepId !== activeStepId) {
         return textResult("AppPilot input blocked: no fresh model-seen view for this target; observe/capture again and pass its viewId.", { status: "blocked", code: "REFRESH_REQUIRED" });
       }
       if (params.action === "click" && entry.view.surface === "win32-window" && entry.view.grounding === "uia") {
@@ -837,21 +896,29 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
       let payload: string;
       try { payload = canonicalWindowsInputPayload(intent); } catch { return textResult("AppPilot input blocked: invalid bounded input proposal.", { status: "blocked", code: "INPUT_PROPOSAL_INVALID" }); }
-      const bound = task.bindNativeInput({ view: entry.view, intent, payload, now });
-      if (!bound.ok) return textResult(`AppPilot input blocked [${bound.code}]: ${bound.message}`, { status: "blocked", code: bound.code });
-      expected = { view: entry.view, policy: APP_PILOT_WINDOWS_INPUT_POLICY, payloadDigest: bound.value.proposal.payloadDigest };
-      // The service recomputes the canonical action from these exact arguments and refuses drift.
-      const gate = task.gateEffect({ effect: "native-action", operation: params.action, input: intent, exactAction: bound.value.proposal.exactAction });
-      if (!gate.ok) return textResult(`AppPilot input blocked by plan/step authority [${gate.code}]: ${gate.message}`, { status: "blocked", code: gate.code });
-      inputReceiptId = gate.value.receipt?.receiptId ?? null;
+      if (hasPlan) {
+        const bound = activeTask.bindNativeInput({ view: entry.view, intent, payload, now });
+        if (!bound.ok) return textResult(`AppPilot input blocked [${bound.code}]: ${bound.message}`, { status: "blocked", code: bound.code });
+        expected = { view: entry.view, policy: APP_PILOT_WINDOWS_INPUT_POLICY, payloadDigest: bound.value.proposal.payloadDigest };
+        // The service recomputes the canonical action from these exact arguments and refuses drift.
+        const gate = activeTask.gateEffect({ effect: "native-action", operation: params.action, input: intent, exactAction: bound.value.proposal.exactAction });
+        if (!gate.ok) return textResult(`AppPilot input blocked by plan/step authority [${gate.code}]: ${gate.message}`, { status: "blocked", code: gate.code });
+        inputReceiptId = gate.value.receipt?.receiptId ?? null;
+      } else {
+        const payloadDigest = createHash("sha256").update(payload, "utf8").digest("hex");
+        const gate = activeTask.gateEffect({ effect: "native-action", operation: params.action, input: intent });
+        if (!gate.ok) return textResult(`AppPilot input blocked by live grant authority [${gate.code}]: ${gate.message}`, { status: "blocked", code: gate.code });
+        expected = { view: entry.view, policy: APP_PILOT_WINDOWS_INPUT_POLICY, payloadDigest };
+      }
     }
     try {
       ctx.ui?.notify?.("AppPilot: bring the approved window to the front now; waiting up to 10 seconds for it.", "info");
       await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
       if (connectedValid(ctx) && !await armConnectedShield(ctx)) return textResult("AppPilot input blocked [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no input was sent.", { status: "blocked", code: "TARGET_SHIELD_UNAVAILABLE" });
-      const target = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data };
+      const target = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
       const result = await currentCapabilities(current).actNative(approved.handle, target, "app-pilot-input", intent, expected);
-      if (inputReceiptId && task && result.allowed && result.delivery === "delivered") { const stepId = task.progress?.activeStepId; if (stepId) task.notePostcondition(inputReceiptId, stepId, result.postcondition ?? "unverified"); }
+      if (inputReceiptId && result.allowed && result.delivery === "delivered") { const stepId = activeTask.progress?.activeStepId; if (stepId) activeTask.notePostcondition(inputReceiptId, stepId, result.postcondition ?? "unverified"); }
+      if (result.allowed) approvedViews.delete(params.viewId);
       if (!result.allowed && result.reason) current.logRefusal(result.reason);
       let inputStatus = "blocked";
       if (result.allowed) inputStatus = result.postcondition === "verified" ? "verified" : "delivered-unverified";
@@ -866,7 +933,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         let outcome: "delivered" | "uncertain" | "blocked" = "blocked";
         if (result.allowed) outcome = "delivered";
         else if (result.delivery === "uncertain") outcome = "uncertain";
-        task?.noteOutcome(inputReceiptId, outcome, result.reason);
+        activeTask.noteOutcome(inputReceiptId, outcome, result.reason);
       }
       let verifiedText = "";
       if (result.allowed && result.postcondition === "verified") verifiedText = " — the host read-back verified the edit.";
@@ -875,11 +942,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     } catch (error) {
       const stage = current?.startupStage() ?? "operation";
       const code = boundedErrorCode(error);
-      if (stage === "preflight" || stage === "journal-admission") {
-        task?.noteOutcome(inputReceiptId, "blocked", code ?? "INPUT_BLOCKED");
-        return textResult("AppPilot input blocked before any native dispatch.", { status: "blocked", code: code ?? "INPUT_BLOCKED", stage });
+      if (isPreOperationStage(stage)) {
+        activeTask.noteOutcome(inputReceiptId, "blocked", code ?? "INPUT_BLOCKED");
+        return textResult("AppPilot input blocked before any native dispatch; the target grant and plan are unchanged where startup was proved pre-effect.", { status: "blocked", code: code ?? "INPUT_BLOCKED", stage, ...startupDetails(error) });
       }
-      task?.noteOutcome(inputReceiptId, "uncertain", "NATIVE_INPUT_UNCERTAIN");
+      activeTask.noteOutcome(inputReceiptId, "uncertain", "NATIVE_INPUT_UNCERTAIN");
       approvedViews.clear();
       current?.invalidate();
       grant = undefined;
@@ -984,7 +1051,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (connected) updateConnectedSession(connected.token, { shield: armed ? "armed" : "lost" });
     return armed;
   };
-  const disarmConnectedShield = async (ctx: any): Promise<void> => {
+  const disarmConnectedShield = async (_ctx: any): Promise<void> => {
     if (!runtime) return;
     await runtime.disarmTargetShield().catch(() => false);
     if (connected) updateConnectedSession(connected.token, { shield: "idle" });
@@ -1099,7 +1166,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (!catalog.entries.length) { ctx.ui.notify("No enabled apps. Use /app-pilot apps add to offer a running app, Notepad, Paint, VS Code, or a manual executable.", "info"); return; }
         const inventory = await probeLocalTargets(testDependencies?.attachProbe).catch(() => ({ ok: false as const, code: "INVENTORY_UNAVAILABLE" }));
         const runningIds = inventory.ok ? new Set(inventory.value.map((target) => target.appId)) : new Set<string>();
-        const rows = catalog.entries.map((entry) => `${entry.id} (${entry.descriptor.appId})${runningIds.has(entry.id) || runningIds.has(entry.descriptor.appId) ? " � running" : ""}`);
+        const rows = catalog.entries.map((entry) => `${entry.id} (${entry.descriptor.appId})${runningIds.has(entry.id) || runningIds.has(entry.descriptor.appId) ? " � running" : ""}`);
         ctx.ui.notify(`Enabled apps: ${rows.join(", ")}${connectedValid(ctx) ? "; connected" : ""}. Use /app-pilot apps add or /app-pilot apps remove <id|name>.`, "info");
         return;
       }
@@ -1247,7 +1314,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const masks = complementRegions(resolved.identity.bounds, client.value);
         if (!masks.ok) { ctx.ui.notify(`AppPilot attach refused [${masks.code}]: ${masks.message}`, "warning"); return; }
         if (masks.fallback === "title-strip" && !await confirmTitleStripDisclosure(ctx, masks.regions)) { ctx.ui.notify("AppPilot attach refused: the human did not confirm the content-surface disclosure; no grant was minted.", "warning"); return; }
-        const scopeResult = buildAuthorizeScope(resolved.identity, { operations: ["observe", "capture", "click", "type"], regions: masks.regions });
+        const scopeResult = buildAuthorizeScope(resolved.identity, { operations: [...APP_PILOT_DEFAULT_OPERATIONS], regions: masks.regions });
         if (!scopeResult.ok) { ctx.ui.notify(`AppPilot attach refused [${scopeResult.code}]: ${scopeResult.message}`, "warning"); return; }
         attachSelection = selected.value;
         try {
@@ -1258,7 +1325,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           task?.stop("new attach grant; previous plan revoked"); task = undefined; taskKey = undefined;
           const approved = owner.approvedScope(result.handle), expiresAt = owner.grantLifetime(result.handle);
           const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined;
-          if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
+          if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFor(approved, ctx), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
           ctx.ui.notify(`Attached ${selected.value.target.appId} pid ${selected.value.target.processId} (${attachSelectionDigest(selected.value).slice(0, 16)}). The helper remains lazy.`, "info");
         } catch { attachSelection = undefined; ctx.ui.notify("AppPilot attach denied: trusted host identity or confirmation UI unavailable.", "warning"); }
         return;
@@ -1278,7 +1345,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           if (!current || !Array.isArray(current.input) || !current.input.includes("image")) { ctx.ui.notify("AppPilot authorization denied: the active configured model does not advertise image input; no model/profile fallback is attempted.", "warning"); return; }
           try { if (!await ctx.modelRegistry.getApiKeyForProvider(current.provider)) { ctx.ui.notify("AppPilot authorization denied: active provider authentication is unavailable.", "warning"); return; } } catch { ctx.ui.notify("AppPilot authorization denied: active provider authentication could not be verified.", "warning"); return; }
         }
-        try { const owner = getRuntime(ctx); const result = await owner.requestHumanGrant(proposal); if (result.granted && result.handle) { grant = { handle: result.handle, scope: proposal }; grantSource = "standalone"; task?.stop("new human target grant; previous plan revoked"); task = undefined; taskKey = undefined; const approved = owner.approvedScope(result.handle); const expiresAt = owner.grantLifetime(result.handle); const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined; if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFromConsent(approved), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } } ctx.ui.notify("Human authorization recorded for target/scope in private in-memory state only. Native helper remains lazy. Legacy effect tools stay guarded by this grant; propose the bounded plan with app_pilot_plan for plan/step authority.", "info"); } else ctx.ui.notify(`AppPilot authorization denied (${result.reason}).`, "warning"); } catch { ctx.ui.notify("AppPilot authorization denied: trusted host identity or confirmation UI unavailable.", "warning"); }
+        try { const owner = getRuntime(ctx); const result = await owner.requestHumanGrant(proposal); if (result.granted && result.handle) { grant = { handle: result.handle, scope: proposal }; grantSource = "standalone"; task?.stop("new human target grant; previous plan revoked"); task = undefined; taskKey = undefined; const approved = owner.approvedScope(result.handle); const expiresAt = owner.grantLifetime(result.handle); const hostSessionId = typeof ctx.sessionManager?.getSessionId === "function" ? String(ctx.sessionManager.getSessionId()) : undefined; if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFor(approved, ctx), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } } ctx.ui.notify("Human authorization recorded for target/scope in private in-memory state only. Native helper remains lazy. Legacy effect tools stay guarded by this grant; propose the bounded plan with app_pilot_plan for plan/step authority.", "info"); } else ctx.ui.notify(`AppPilot authorization denied (${result.reason}).`, "warning"); } catch { ctx.ui.notify("AppPilot authorization denied: trusted host identity or confirmation UI unavailable.", "warning"); }
         return;
       }
       ctx.ui.notify(APP_PILOT_COMMAND_USAGE, "warning");

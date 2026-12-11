@@ -52,9 +52,38 @@ internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservati
 
     internal object Dispatch(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
     {
+        if (wire.Purpose == "discovery" && wire.Operation == "probe") return Probe(verifier, wire);
         if (wire.Purpose == "discovery") return Discover(verifier, wire);
         if (wire.Purpose == "observed-target") return CaptureObserved(verifier, wire);
         throw new InvalidOperationException("OBSERVATION_PURPOSE_NOT_SUPPORTED");
+    }
+
+    /// <summary>UIA-free input frame probe: exact window identity/geometry and a one-use InputFrames entry.</summary>
+    private object Probe(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
+    {
+        if (wire.FrameId.Length != 0) throw new InvalidOperationException("PROBE_CANNOT_AUTHORIZE_CAPTURE");
+        WindowIdentity target = ResolveExactProcess(wire);
+        backend.EnsureTargetSet(target);
+        var before = backend.ValidateCurrent(target);
+        DemandLive(verifier, wire);
+        var after = backend.ValidateCurrent(target);
+        EnsureSameContext(before, after);
+        backend.EnsureTargetSet(target);
+        if (after.Monitor is null || after.Bounds.Width <= 0 || after.Bounds.Height <= 0 || after.Monitor.DpiX == 0 || after.Monitor.DpiY == 0)
+            throw new InvalidOperationException("OBSERVED_FRAME_CONTEXT_UNVERIFIABLE");
+        string captured = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+        string handle = unchecked((ulong)target.Handle).ToString(CultureInfo.InvariantCulture);
+        string material = $"{handle}|{captured}|{after.Bounds.X}|{after.Bounds.Y}|{after.Bounds.Width}|{after.Bounds.Height}|{after.Monitor.DpiX}|{after.Monitor.DpiY}";
+        string frameId = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
+        var ledger = LedgerFor(verifier);
+        lock (ledger.Gate)
+        {
+            long now = _clock();
+            foreach (var expired in ledger.InputFrames.Where(pair => pair.Value.ExpiresAtMs <= now).Select(pair => pair.Key).ToArray()) ledger.InputFrames.Remove(expired);
+            if (ledger.InputFrames.Count >= 32) throw new InvalidOperationException("INPUT_FRAME_STATE_LIMIT");
+            ledger.InputFrames[frameId] = new FrameState(target, frameId, handle, after.Bounds, after.Monitor.DpiX, after.Monitor.DpiY, captured, Math.Min(wire.ExpiresAtMs, now + 5000));
+        }
+        return new WireProbe(new WireObservedTarget(frameId, handle, after.Bounds.X, after.Bounds.Y, after.Bounds.Width, after.Bounds.Height, after.Monitor.DpiX, after.Monitor.DpiY, captured), after.Foreground);
     }
 
     private object Discover(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire)
@@ -128,7 +157,7 @@ internal sealed class AuthenticatedObservationDispatcher(IAuthenticatedObservati
 
     private WindowIdentity ResolveExactProcess(AuthenticatedGrantVerifier.GrantWire wire)
     {
-        if (wire.Operation != "observe" || !long.TryParse(wire.ProcessStartUtcTicks, NumberStyles.None, CultureInfo.InvariantCulture, out long processStart))
+        if (wire.Operation != "observe" && wire.Operation != "probe" || !long.TryParse(wire.ProcessStartUtcTicks, NumberStyles.None, CultureInfo.InvariantCulture, out long processStart))
             throw new InvalidOperationException("APPROVED_PROCESS_LIFETIME_INVALID");
         var candidates = backend.EnumerateProcess(wire.App, wire.ProcessId, processStart);
         WindowEntry? match = null;

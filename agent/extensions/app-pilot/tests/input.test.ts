@@ -27,8 +27,11 @@ test("pointer bounds, scroll, Unicode text, chords, waits and target state are b
   assert.equal(allowed({ action: "scroll", point: { x: 0, y: 30 }, amount: 1200 }).allowed, true);
   assert.equal(allowed({ action: "scroll", point: { x: 0, y: 30 }, amount: 1201 }).code, "SCROLL_LIMIT");
   assert.equal(allowed({ action: "type", text: "héllo 漢字 😀" }).allowed, true);
+  assert.equal(allowed({ action: "type", text: "line 1\n\tline 2" }).allowed, true);
+  assert.equal(allowed({ action: "type", text: "line 1\rline 2" }).code, "TEXT_LIMIT_OR_CONTROL_CHARACTER");
   assert.equal(allowed({ action: "type", text: "x".repeat(2049) }).code, "TEXT_LIMIT_OR_CONTROL_CHARACTER");
   assert.equal(allowed({ action: "chord", chord: ["CTRL", "V"] }).allowed, true);
+  assert.equal(allowed({ action: "chord", chord: ["CTRL", "N"] }).allowed, true);
   assert.equal(allowed({ action: "chord", chord: ["ENTER"] }).allowed, true);
   assert.equal(allowed({ action: "chord", chord: ["ALT"] }).code, "CHORD_NOT_APPROVED");
   assert.equal(allowed({ action: "chord", chord: ["CTRL", "ALT", "DELETE"] }).code, "CHORD_NOT_APPROVED");

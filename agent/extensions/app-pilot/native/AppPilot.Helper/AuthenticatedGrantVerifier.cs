@@ -88,7 +88,7 @@ internal sealed class AuthenticatedGrantVerifier : IDisposable
         m.WorkerStartUtcTicks == _binding.WorkerStartUtcTicks;
     private static bool Valid(GrantWire m) => m.Version == 2 && Text(m.Session, 128) && Text(m.Task, 128) && Text(m.Attempt, 128) &&
         Text(m.Environment, 128) && Text(m.Generation, 128) && m.WorkerPid > 0 && NativeWire.Tick(m.WorkerStartUtcTicks, out _) && Text(m.App, 256) &&
-        m.ProcessId > 0 && NativeWire.Tick(m.ProcessStartUtcTicks, out _) && Text(m.Provider, 128) && Text(m.Model, 128) && ((m.Purpose, m.Operation) is ("discovery", "observe") or ("observed-target", "capture") or ("input", "input")) && HandleString(m.WindowHandle) &&
+        m.ProcessId > 0 && NativeWire.Tick(m.ProcessStartUtcTicks, out _) && Text(m.Provider, 128) && Text(m.Model, 128) && ((m.Purpose, m.Operation) is ("discovery", "observe") or ("discovery", "probe") or ("observed-target", "capture") or ("input", "input")) && HandleString(m.WindowHandle) &&
         Text(m.Frame, 256) && (m.Purpose == "discovery"
             ? m.FrameId == "" && m.X == 0 && m.Y == 0 && m.Width == 0 && m.Height == 0 && m.DpiX == 0 && m.DpiY == 0 && m.CapturedAtUtcTicks == "0"
             : m.WindowHandle != "0" && Text(m.FrameId, 256) && m.Width > 0 && m.Height > 0 && m.DpiX > 0 && m.DpiY > 0 && NativeWire.Tick(m.CapturedAtUtcTicks, out _)) &&

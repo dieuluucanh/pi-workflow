@@ -738,6 +738,7 @@ import {
 } from "./app-pilot-live-ceiling.ts";
 import { appPilotPlanToolRefusal } from "./app-pilot-plan-gate.ts";
 import {
+  buildConnectedApproval,
   buildHumanApproval,
   prepareChildHandoff,
   publishChildGrant,
@@ -24361,9 +24362,9 @@ export default function workflowExtension(
               parentScope: handoff.parent.scope,
               destination: destinationChange.to,
               expiresAt: handoff.parent.expiresAt,
-              approval: buildHumanApproval({
+              approval: (handoff.parent.scope.connected === true ? buildConnectedApproval : buildHumanApproval)({
                 authorityId: "workflow-orchestrator",
-                reason: `row ${input.ref} human handoff`,
+                reason: `row ${input.ref} ${handoff.parent.scope.connected === true ? "connected" : "human"} handoff`,
                 destinationChange,
                 expiresAt: handoff.parent.expiresAt,
               }),

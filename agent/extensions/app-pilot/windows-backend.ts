@@ -95,10 +95,10 @@ export const verifyWindowsHelperImage = (bytes: Uint8Array): boolean => isPe32Pl
 /** Cheap DOS/MZ transport sanity check; the verified bundle still requires the PE check above. */
 export const hasWindowsExecutableSignature = (bytes: Uint8Array): boolean => hasDosMzHeader(bytes);
 
-export interface WindowsAppIdentity { kind: "win32" | "packaged"; canonicalId: string; executable?: string; packageFamily?: string }
+export interface WindowsAppIdentity { kind: "win32" | "packaged"; canonicalId: string; executable?: string; packageFamily?: string; packageFullName?: string; applicationUserModelId?: string; packagePublisher?: string }
 export interface WindowsProcessWindowIdentity { pid: number; processStartTime: number; hwnd: string; identity: WindowsAppIdentity }
 export interface WindowsWindowGeometry { bounds: Rect; monitorId: string; dpiX: number; dpiY: number; frameId: string; capturedAt: number }
-export type WindowsIdentityLookup = { kind: "win32"; executable: string } | { kind: "packaged"; packageFamily?: string; applicationUserModelId?: string; lookupAvailable: boolean };
+export type WindowsIdentityLookup = { kind: "win32"; executable: string } | { kind: "packaged"; packageFullName?: string; packageFamily?: string; applicationUserModelId?: string; packagePublisher?: string; lookupAvailable: boolean };
 export interface WindowsLaunchDescriptor { appId: string; kind: "registered-app"; executable?: string; packageFamily?: string; args: readonly string[] }
 
 /** Win32/packaged identity resolution. Deliberately never executes or probes an app. */
@@ -109,8 +109,17 @@ export function resolveWindowsObservedIdentity(lookup: WindowsIdentityLookup): {
     return { identity: { kind: "win32", canonicalId: executable.toUpperCase(), executable } };
   }
   if (!lookup.lookupAvailable || !lookup.packageFamily || !lookup.applicationUserModelId) return { blocked: "PACKAGED_IDENTITY_UNAVAILABLE" };
-  if (!/^[A-Za-z0-9._-]{3,128}$/.test(lookup.packageFamily) || lookup.applicationUserModelId.length > 256 || !/^[A-Za-z0-9.!-]+$/.test(lookup.applicationUserModelId)) return { blocked: "PACKAGED_IDENTITY_UNVERIFIABLE" };
-  return { identity: { kind: "packaged", canonicalId: `PACKAGE:${lookup.applicationUserModelId}`, packageFamily: lookup.packageFamily } };
+  if (!/^[A-Za-z0-9._-]{3,128}$/.test(lookup.packageFamily) || lookup.applicationUserModelId.length > 256 || !/^[A-Za-z0-9._!-]+$/.test(lookup.applicationUserModelId)) return { blocked: "PACKAGED_IDENTITY_UNVERIFIABLE" };
+  if (lookup.packageFullName !== undefined && (lookup.packageFullName.length > 256 || !/^[A-Za-z0-9._~-]+$/u.test(lookup.packageFullName))) return { blocked: "PACKAGED_IDENTITY_UNVERIFIABLE" };
+  if (lookup.packagePublisher !== undefined && (lookup.packagePublisher.length > 512 || [...lookup.packagePublisher].some((char) => { const code = char.codePointAt(0)!; return code < 0x20 || code === 0x7f; }))) return { blocked: "PACKAGED_IDENTITY_UNVERIFIABLE" };
+  return { identity: { kind: "packaged", canonicalId: `PACKAGE:${lookup.applicationUserModelId}`, packageFamily: lookup.packageFamily, ...(lookup.packageFullName ? { packageFullName: lookup.packageFullName } : {}), applicationUserModelId: lookup.applicationUserModelId, ...(lookup.packagePublisher ? { packagePublisher: lookup.packagePublisher } : {}) } };
+}
+
+/** Canonical signed-wire app for the host-observed identity (packaged or classic). */
+export function canonicalWireIdentity(lookup: WindowsIdentityLookup): { ok: true; app: string } | { ok: false; reason: string } {
+  const resolved = resolveWindowsObservedIdentity(lookup);
+  if (!resolved.identity) return { ok: false, reason: resolved.blocked ?? "OBSERVED_IDENTITY_UNVERIFIABLE" };
+  return { ok: true, app: resolved.identity.canonicalId };
 }
 
 /**
@@ -141,6 +150,7 @@ export interface WindowsObservationProbe {
   stale?: boolean; minimized?: boolean; visible?: boolean; foreground?: boolean; cloaked?: boolean;
   protectedContent?: boolean; captureAvailable?: boolean; securityContext?: "safe" | "locked" | "disconnected" | "secure-desktop" | "integrity-mismatch" | "unknown";
   overlap?: "clear" | "covered" | "unknown"; packagedIdentity?: "verified" | "unavailable" | "unknown";
+  identityKind?: "win32" | "packaged"; packageFullName?: string; packageFamily?: string; applicationUserModelId?: string; packagePublisher?: string; identityDigestKind?: "win32-sha256" | "package-v1"; packageIdentityDigest?: string;
   before?: { pid: number; processStartTime: number; hwnd: string; bounds: Rect; dpiX: number; dpiY: number };
   after?: { pid: number; processStartTime: number; hwnd: string; bounds: Rect; dpiX: number; dpiY: number };
 }

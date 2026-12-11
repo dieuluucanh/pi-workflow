@@ -86,7 +86,7 @@ export function decodeWorkerResponse(bytes: Buffer, request: Pick<Request, "id" 
     const outcome = v.admission.outcome;
     const expectedStatus = outcome === "uncertain" ? "error" : outcome === "refused" || outcome === "truncated" ? "denied" : "ok";
     if (v.status !== expectedStatus || ((outcome === "observed" || outcome === "truncated") ? !object(v.payload) : Object.hasOwn(v, "payload"))) return fail();
-    if (outcome === "observed" && v.code !== "NATIVE_OBSERVATION_COMPLETED" || outcome === "truncated" && v.code !== "NATIVE_SNAPSHOT_TRUNCATED") return fail();
+    if (outcome === "observed" && v.code !== "NATIVE_OBSERVATION_COMPLETED" && v.code !== "NATIVE_INPUT_FRAME_READY" || outcome === "truncated" && v.code !== "NATIVE_SNAPSHOT_TRUNCATED") return fail();
   } else {
     if (Object.hasOwn(v, "admission")) return fail();
     if (v.status === "ok") {
@@ -130,6 +130,11 @@ export function decodeDiscovery(value: unknown, truncated: boolean, approved?: {
   const t = value.target;
   if (!targetShape(t) || id.windowHandle !== t.windowHandle || !sameRect(w.bounds, t) || !monitor(w.monitor) || w.monitor.dpiX !== t.dpiX || w.monitor.dpiY !== t.dpiY) return undefined;
   return { observation: s, target: Object.freeze(t) };
+}
+
+export function decodeInputFrameProbe(value: unknown): { target: ExactObservedTarget; foreground: boolean } | undefined {
+  if (!fields(value, ["target", "foreground"]) || typeof value.foreground !== "boolean" || !targetShape(value.target)) return undefined;
+  return Object.freeze({ target: Object.freeze(value.target), foreground: value.foreground });
 }
 
 export function decodeCapture(value: unknown, target: Pick<ExactObservedTarget, keyof Rect | "dpiX" | "dpiY">) {

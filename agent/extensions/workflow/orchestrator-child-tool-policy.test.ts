@@ -104,6 +104,15 @@ test("a no-shell contract narrows the allowlist and the required set together", 
   assert.equal(orchestratorChildTools([], NO_SHELL).includes("explore"), false);
 });
 
+test("AppPilot action tools remain in a child allowlist when the parent surface provides them", () => {
+  const policy = resolveOrchestratorChildToolPolicy({ extraTools: ["app_pilot_observe", "app_pilot_input", "app_pilot_report"] });
+  assert.equal(policy.ok, true);
+  if (!policy.ok) return;
+  for (const tool of ["app_pilot_observe", "app_pilot_input", "app_pilot_report"]) {
+    assert.ok((policy.selection.tools ?? []).includes(tool), `${tool} is callable by the child`);
+  }
+});
+
 test("a contract that excludes workflow_todo is refused, never widened", () => {
   const rejected = resolveOrchestratorChildToolPolicy({
     contract: {

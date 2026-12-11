@@ -17,6 +17,7 @@ import {
   capturePolicyFromIdentity,
   readExecutableDigest,
   probeLocalTargets,
+  packageIdentityDigest,
   resolveTargetIdentity,
   targetAppId,
   validateTargetIdentityRecord,
@@ -75,6 +76,28 @@ test("resolves one exact supplied target and derives the digest from the executa
   assert.equal(targetAppId(byPid.identity), "fixture-target");
 });
 
+test("packaged target identity uses domain-separated host facts and v1 records are refused", async () => {
+  const facts = {
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    packagePublisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+  };
+  const result = await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ identityKind: "packaged", ...facts })) });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const expectedDigest = "38cba93df6644e6bc63d2de6faf2c9bcfc342c114cb1be92a6dcd4faaaa2125a";
+  assert.equal(result.identity.identityKind, "packaged");
+  assert.equal(result.identity.identityDigestKind, "package-v1");
+  assert.equal(result.identity.executableSha256, undefined);
+  assert.equal(result.identity.packageIdentityDigest, expectedDigest);
+  assert.equal(packageIdentityDigest(facts.packageFullName, facts.packageFamily, facts.applicationUserModelId, facts.packagePublisher), expectedDigest);
+  assert.equal(validateTargetIdentityRecord(result.identity).ok, true);
+  assert.equal(codes(validateTargetIdentityRecord({ ...result.identity, version: 1 })), "TARGET_RECORD_VERSION_UNSUPPORTED");
+  assert.equal(codes(validateTargetIdentityRecord({ ...result.identity, packageIdentityDigest: "b".repeat(64) })), "TARGET_RECORD_INVALID");
+  assert.equal(codes(validateTargetIdentityRecord({ ...(await resolvedIdentity()), packageFullName: facts.packageFullName })), "TARGET_RECORD_INVALID");
+});
+
 test("refuses missing, ambiguous, not-found and mismatched targets", async () => {
   assert.equal(codes(await resolveTargetIdentity({}, { probe: probeOf(rawProcess()) })), "TARGET_REQUIRED");
   assert.equal(codes(await resolveTargetIdentity({ processId: 0 }, { probe: probeOf(rawProcess()) })), "TARGET_PROCESS_ID_INVALID");
@@ -130,7 +153,7 @@ test("capture-policy bounds are exact, bounded and accepted by the real consent 
   assert.equal(scope.ok, true);
   if (!scope.ok) return;
   assert.deepEqual(scope.scope.capturePolicy, whole.policy);
-  assert.equal(JSON.stringify(scope.scope).includes(identity.executableSha256), false, "the digest is host-derived and absent from the authorize JSON");
+  assert.equal(JSON.stringify(scope.scope).includes(identity.executableSha256!), false, "the digest is host-derived and absent from the authorize JSON");
 });
 
 test("authorize scope has the exact shape and refuses forbidden fields/operations", async () => {

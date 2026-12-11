@@ -64,15 +64,15 @@ function capturePlanInput(appId = "fixture"): Record<string, unknown> {
 
 type SpawnCalls = { count: number };
 
-/** A spawned worker that closes before handshake: startup ownership stays unproved. */
-function unprovenChild() {
+/** A spawned worker that closes without an exit proof: ownership stays unproven and custody is held. */
+function ambiguousChild() {
   const proc: any = new EventEmitter();
-  proc.pid = 4848;
+  proc.pid = 4849;
   proc.stdin = new PassThrough();
   proc.stdout = new PassThrough();
   proc.stderr = new PassThrough();
   proc.kill = () => true;
-  setTimeout(() => { proc.stdout.emit("close"); proc.emit("exit", 1, null); }, 5);
+  setTimeout(() => { proc.stdout.emit("close"); }, 5);
   return proc;
 }
 
@@ -189,9 +189,11 @@ test("a failed native capture reports the bounded stage and preserves the sealed
     await authorizeAndPlan(host);
     const before = host.spawns.count;
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
-    assert.equal(capture.details.status, "unavailable");
-    assert.equal(capture.details.code, "CAPTURE_BLOCKED");
+    assert.equal(capture.details.status, "blocked");
+    assert.equal(capture.details.code, "HELPER_START_FAILED");
     assert.equal(capture.details.stage, "worker-spawn", "the bounded stage names the startup boundary that failed");
+    assert.equal(capture.details.startupOwnership, "no-spawn");
+    assert.equal(capture.details.retryable, true);
     assert.equal(host.spawns.count, before + 1, "exactly one owned spawn attempt");
 
     const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
@@ -199,10 +201,40 @@ test("a failed native capture reports the bounded stage and preserves the sealed
     assert.ok(payload.report, "the plan snapshot survives the failed capture");
     assert.equal(payload.report.plan.planId, "plan-fixture");
     assert.equal(payload.report.plan.activeStepId, "step-observe");
-    assert.equal(payload.diagnostics.beta.lastRefusal, "CAPTURE_UNCERTAIN");
+    assert.equal(payload.diagnostics.beta.lastRefusal, "HELPER_START_FAILED");
     assert.equal(payload.diagnostics.beta.lastRefusalStage, "worker-spawn");
-    assert.equal(payload.diagnostics.cleanup.state, "clean", "a proved no-spawn failure has no orphan to clean up");
-    assert.match(report.content[0].text, /CAPTURE_UNCERTAIN/);
+    assert.equal(payload.diagnostics.beta.lastStartupOwnership, "no-spawn");
+    assert.equal(payload.diagnostics.beta.startupOwnershipUncertain, false, "a proved no-spawn failure has no orphan to clean up");
+    assert.equal(payload.diagnostics.cleanup.state, "pending", "the fresh retry lifecycle has no running attempt yet");
+    assert.match(report.content[0].text, /HELPER_START_FAILED/);
+  } finally { host.dispose(); }
+});
+
+function closedStartChild() {
+  const proc: any = new EventEmitter();
+  proc.pid = 5001; proc.stdin = new PassThrough(); proc.stdout = new PassThrough(); proc.stderr = new PassThrough();
+  proc.kill = () => { proc.emit("exit", 0); return true; };
+  setTimeout(() => proc.stdout.end(), 5);
+  return proc;
+}
+
+test("a proved closed helper-start failure keeps the grant/plan and retries", async () => {
+  let spawns = 0;
+  const host = setupExtension({ spawnChild: () => { spawns += 1; return spawns === 1 ? closedStartChild() : new FakeNativeCaptureProcess(); } });
+  try {
+    await authorizeAndPlan(host, "fixture", false);
+    const first = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+    assert.equal(first.details.status, "blocked", first.content[0].text);
+    assert.equal(first.details.startupOwnership, "closed");
+    assert.equal(first.details.retryable, true);
+    assert.match(first.content[0].text, /unchanged|retry/i);
+    const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
+    const payload = JSON.parse(report.content[0].text);
+    assert.ok(payload.report?.plan, "the approved plan survives a proved pre-dispatch startup failure");
+    assert.equal(payload.report.plan.activeStepId, "step-observe");
+    const second = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+    assert.equal(second.details.status, "ok", second.content[0].text);
+    assert.equal(spawns, 2, "the retry uses a fresh lifecycle/worker");
   } finally { host.dispose(); }
 });
 
@@ -225,7 +257,8 @@ test("a proved no-spawn startup failure drains custody so the next attempt may s
     await authorizeAndPlan(first);
     const firstCapture = await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
     assert.equal(firstCapture.details.stage, "worker-spawn");
-    assert.equal(firstCapture.details.status, "unavailable");
+    assert.equal(firstCapture.details.status, "blocked");
+    assert.equal(firstCapture.details.code, "HELPER_START_FAILED");
   } finally { first.dispose(); }
 
   const second = setupExtension({ journal: true, journalDir: shared });
@@ -234,13 +267,15 @@ test("a proved no-spawn startup failure drains custody so the next attempt may s
     const before = second.spawns.count;
     const secondCapture = await second.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, second.ctx);
     assert.equal(secondCapture.details.stage, "worker-spawn", "a proved no-spawn failure does not retain custody");
+    assert.equal(secondCapture.details.status, "blocked");
+    assert.equal(secondCapture.details.code, "HELPER_START_FAILED");
     assert.equal(second.spawns.count, before + 1, "the next admitted attempt reaches the spawn boundary");
   } finally { second.dispose(); rmSync(shared, { recursive: true, force: true }); }
 });
 
 test("a held journal blocks both app-shaped observe paths before any worker", async () => {
   const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-observe-held-"));
-  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: unprovenChild });
+  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: ambiguousChild });
   try {
     await authorizeAndPlan(first);
     const firstCapture = await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
@@ -278,7 +313,7 @@ test("a held journal blocks both app-shaped observe paths before any worker", as
 });
 test("a retained undrained journal refuses the next attempt at journal admission", async () => {
   const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-journal-"));
-  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: unprovenChild });
+  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: ambiguousChild });
   try {
     await authorizeAndPlan(first);
     const firstCapture = await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
@@ -420,6 +455,35 @@ test("app_pilot_observe uses the signed non-pixel discovery path on a broker-off
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
     assert.match(capture.content[0].text, /capture requires a configured, credentialed vision broker/);
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("planless input is not blocked by PLAN_REQUIRED and a planless proposal is refused", async () => {
+  const host = setupExtension();
+  try {
+    await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "observe" }, undefined, undefined, host.ctx);
+    assert.equal(proposed.details.code, "PLAN_NOT_REQUIRED");
+    const input = await host.tools.app_pilot_input.execute("input", { action: "click", x: 1, y: 1 }, undefined, undefined, host.ctx);
+    assert.equal(input.details.status, "blocked");
+    assert.equal(input.details.code, "REFRESH_REQUIRED");
+    assert.notEqual(input.details.code, "PLAN_REQUIRED", "a live grant no longer demands an AppPilot sealed plan");
+  } finally { host.dispose(); }
+});
+
+test("a truncated UIA snapshot yields a partial view and keeps capture strict", async () => {
+  const fake = new FakeNativeCaptureProcess();
+  fake.truncatedDiscovery = true;
+  const host = setupExtension({ spawnChild: () => fake });
+  try {
+    await authorizeAndPlan(host, "fixture", false);
+    const observed = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    assert.equal(observed.details.complete, false);
+    assert.equal(observed.details.observation.truncated, true);
+    assert.equal(typeof observed.details.viewId, "string");
+    assert.match(observed.content[0].text, /truncated=true/);
+    assert.equal(fake.admissions[0].purpose, "discovery");
+  } finally { host.dispose(); }
 });
 
 test("observe is approval-only and cannot authorize the capture operation", async () => {

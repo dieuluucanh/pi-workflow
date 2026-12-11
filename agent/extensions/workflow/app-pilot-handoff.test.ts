@@ -19,6 +19,7 @@ import {
   APP_PILOT_CHILD_GRANT_MAX_TTL_MS,
   HOST_APP_PILOT_CHILD_GRANT_KEY,
   HOST_APP_PILOT_LIVE_SCOPE_KEY,
+  buildConnectedApproval,
   buildHumanApproval,
   confirmChildHandoff,
   prepareChildHandoff,
@@ -66,7 +67,7 @@ function publishLiveScope(
   const sessionId = overrides.sessionId ?? "parent-session";
   const releases = overrides.releases ?? { count: 0 };
   host[HOST_APP_PILOT_LIVE_SCOPE_KEY] = {
-    version: 1,
+    version: 2,
     entries: [
       {
         sessionId: () => sessionId,
@@ -343,6 +344,24 @@ test("prepareChildHandoff reports none when there is no parent scope", async () 
   }), { status: "none" });
 });
 
+test("a connected UIA-only handoff skips the prompt; a different child destination refuses", async () => {
+  const parentScope = scope({ connected: true });
+  const common = {
+    parentScope,
+    rowRef: "1",
+    expiresAt: NOW + 10 * 60_000,
+    visionCapable: false,
+    now: () => NOW,
+  } as const;
+  assert.equal(await confirmChildHandoff({ ...common, childModel: { provider: "provider-a", id: "parent-model" } }), true, "same destination + UIA-only is covered by /connect");
+  assert.equal(await confirmChildHandoff({ ...common, childModel: { provider: "provider-b", id: "other-model" } }), false, "a different child model still needs the disclosure confirmation");
+  const visionScope = scope({ connected: true, vision: { provider: "provider-v", model: "vision-v", endpoint: "https://broker.test/v1/chat/completions" } });
+  assert.equal(await confirmChildHandoff({ ...common, parentScope: visionScope, childModel: { provider: "provider-a", id: "parent-model" } }), false, "a vision broker destination is never silently inherited");
+  const approval = buildConnectedApproval({ authorityId: "workflow-orchestrator", reason: "connected handoff", destinationChange: { from: { provider: "provider-a", model: "parent-model" }, to: { provider: "provider-a", model: "parent-model" } }, expiresAt: NOW + 10 * 60_000, now: () => NOW });
+  assert.equal(approval.authority, "connected-session");
+  assert.throws(() => publishChildGrant({ childSessionId: "child", parentSessionId: "parent-session", parentScope: scope(), destination: { provider: "provider-a", model: "parent-model" }, expiresAt: NOW + 10 * 60_000, approval, now: () => NOW }), /connected-session child approval requires a connected parent scope/);
+});
+
 test("prepareChildHandoff declines without releasing, and releases on approval", async () => {
   const declinedHost = scratchHost();
   const declinedReleases = { count: 0 };
@@ -380,7 +399,7 @@ test("prepareChildHandoff declines without releasing, and releases on approval",
 test("prepareChildHandoff refuses when the parent helper cannot be released", async () => {
   const host = scratchHost();
   host[HOST_APP_PILOT_LIVE_SCOPE_KEY] = {
-    version: 1,
+    version: 2,
     entries: [
       {
         sessionId: () => "parent-session",

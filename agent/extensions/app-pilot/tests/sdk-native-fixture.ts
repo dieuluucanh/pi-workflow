@@ -33,6 +33,7 @@ export function fakeObservationPayload(wire: NativeGrantWire, target: ExactObser
 /** Protocol-speaking mock OS process: authenticates the issuer's real admission messages and returns a bounded synthetic frame. */
 export class FakeNativeCaptureProcess extends EventEmitter {
   stdin = new PassThrough(); stdout = new PassThrough(); stderr = new PassThrough(); pid = 7654; killed = false;
+  truncatedDiscovery = false;
   readonly requests: any[] = []; readonly admissions: any[] = []; private verifier?: NativeGrantWireVerifier;
   constructor() {
     super(); this.stdin.on("data", (chunk: Buffer) => {
@@ -48,6 +49,11 @@ export class FakeNativeCaptureProcess extends EventEmitter {
         const accepted = this.verifier?.accept(envelope.message, envelope.signature) ?? false;
         const target = { windowHandle: "42", frameId: createHash("sha256").update("42|ticks|-1|2|20|20|96|96").digest("hex"), x: -1, y: 2, width: 2, height: 2, dpiX: 96, dpiY: 96, capturedAtUtcTicks: currentNativeTicks() };
         const payload = accepted ? fakeObservationPayload(envelope.message, target) : undefined;
+        if (accepted && this.truncatedDiscovery && envelope.message.purpose === "discovery") {
+          const base = fakeObservationPayload(envelope.message, target).observation;
+          reply("denied", "NATIVE_SNAPSHOT_TRUNCATED", { observation: { ...base, truncated: true, blockedReason: "UIA_SNAPSHOT_INCOMPLETE" } },
+            { kind: "observation", outcome: "truncated", consumedSequence: envelope.message.sequence, stagedGuardianSequence: null }); return;
+        }
         reply(accepted ? "ok" : "denied", accepted ? "NATIVE_OBSERVATION_COMPLETED" : "AUTHENTICATED_GRANT_REJECTED", payload,
           { kind: "observation", outcome: accepted ? "observed" : "refused", consumedSequence: accepted ? envelope.message.sequence : null, stagedGuardianSequence: null }); return;
       }

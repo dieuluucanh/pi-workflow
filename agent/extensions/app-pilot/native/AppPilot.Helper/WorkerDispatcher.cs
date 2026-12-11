@@ -140,6 +140,7 @@ internal sealed class WorkerDispatcher(int workerPid, string workerStartUtcTicks
         try
         {
             var result = new AuthenticatedObservationDispatcher(createObservation(new AuthenticatedObservationAuthorization(_verifier))).Dispatch(_verifier, wire);
+            if (result is WireProbe probe) return Reply("ok", "NATIVE_INPUT_FRAME_READY", "observed", probe);
             if (result is WireDiscovery discovery)
             {
                 if (discovery.Observation.Truncated) return Reply("denied", "NATIVE_SNAPSHOT_TRUNCATED", "truncated", discovery);

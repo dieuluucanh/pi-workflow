@@ -164,6 +164,41 @@ test("standalone plan/propose/step/status/report flow keeps effects one-use and 
   ics(report.approvals.includes("plan") && report.approvals.includes("scope"));
 });
 
+test("capture-only steps complete on delivered, while a mixed step with a delivered observe cannot", async () => {
+  const captureOnly = setup();
+  const step = { stepId: "step-capture", targetIntent: "Observe the target.", expectedPostconditions: ["Target is visible"], actionCeiling: ["observe", "capture"], effectCeiling: ["capture"], timeCeilingMs: 30_000 };
+  const proposed = captureOnly.service.propose(planInput({ steps: [step], timeCeilingMs: 30_000 }));
+  assert.equal(proposed.ok, true);
+  assert.equal((await captureOnly.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await captureOnly.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(captureOnly.service.startStep("step-capture").ok, true);
+  const gate = captureOnly.service.gateEffect({ effect: "capture", operation: "observe" });
+  assert.equal(gate.ok, true);
+  const receiptId = gate.ok ? gate.value.receipt?.receiptId : undefined;
+  assert.ok(receiptId);
+  captureOnly.service.notePostcondition(receiptId!, "step-capture", "delivered");
+  assert.equal(captureOnly.service.report().postcondition?.state, "delivered");
+  const completed = captureOnly.service.completeStep("step-capture");
+  assert.equal(completed.ok, true);
+  assert.equal(captureOnly.service.report().status, "completed");
+  assert.equal(captureOnly.service.report().postcondition?.state, "delivered");
+
+  const mixed = setup();
+  const mixedStep = { stepId: "step-mixed", targetIntent: "Observe and click.", expectedPostconditions: ["Result is visible"], actionCeiling: ["observe", "click"], effectCeiling: ["capture", "native-action"], timeCeilingMs: 30_000 };
+  assert.equal(mixed.service.propose(planInput({ steps: [mixedStep], timeCeilingMs: 30_000 })).ok, true);
+  assert.equal((await mixed.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await mixed.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(mixed.service.startStep("step-mixed").ok, true);
+  const observe = mixed.service.gateEffect({ effect: "capture", operation: "observe" });
+  assert.equal(observe.ok, true);
+  const observeReceiptId = observe.ok ? observe.value.receipt?.receiptId : undefined;
+  assert.ok(observeReceiptId);
+  mixed.service.notePostcondition(observeReceiptId!, "step-mixed", "delivered");
+  const refused = mixed.service.completeStep("step-mixed");
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "POSTCONDITION_UNVERIFIED");
+});
+
 function ics(value: boolean): void { assert.equal(value, true); }
 
 test("human denial, ordinary cancel and emergency stop never leave plan authority", async () => {

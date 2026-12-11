@@ -11,9 +11,10 @@ internal static class InputPolicyTests
         internal bool Allowed = allow;
         public bool Allows(InputRequest request) => Allowed && request.Frame.Target.ProcessId == Identity.ProcessId && request.Frame.Target.ProcessStartUtcTicks == Identity.ProcessStartUtcTicks && request.Operation is "focus" or "move" or "click" or "doubleClick" or "rightClick" or "drag" or "scroll" or "type" or "chord" or "wait" or "close" or "detach";
     }
-    private sealed class FakePostcondition(PostconditionState state) : IPostconditionProbe
+    private sealed class FakePostcondition(PostconditionState state, PostconditionPreparation? preparation = null) : IPostconditionProbe
     {
-        public PostconditionState Verify(InputRequest request) => state;
+        public PostconditionPreparation Prepare(InputRequest request) => preparation ?? PostconditionPreparation.Allow;
+        public PostconditionState Verify(InputRequest request, PostconditionPreparation prepared) => state;
     }
     private sealed class FakeGuardian : IGuardianInputBinding
     {
@@ -32,6 +33,7 @@ internal static class InputPolicyTests
         public bool Modal;
         public Action? OnSurface;
         public Action? OnSend;
+        public Action? OnFocus;
         public uint Accepted = uint.MaxValue;
         public int Sends;
         public List<NativeInput.InputRecord> Last = [];
@@ -39,7 +41,7 @@ internal static class InputPolicyTests
         public void EnsureNoUnapprovedModal(WindowIdentity target) { if (Modal) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW"); }
         public WindowEntry? Current(WindowIdentity identity) => Entry;
         public void EnsureInteractionSurface(WindowEntry window) { OnSurface?.Invoke(); }
-        public bool Focus(long hwnd) => true;
+        public bool Focus(long hwnd) { OnFocus?.Invoke(); return true; }
         public uint Send(IReadOnlyList<NativeInput.InputRecord> records) { Sends++; Last = records.ToList(); OnSend?.Invoke(); return Accepted == uint.MaxValue ? (uint)records.Count : Accepted; }
         public void Wait(int milliseconds, CancellationToken cancellationToken) { }
         public bool Close(long hwnd) => true;
@@ -114,7 +116,74 @@ internal static class InputPolicyTests
         Expect("NO_LIVE_INPUT_GRANT", () => new NativeInput(revocable, revokedPlatform, new FakeGuardian()).Execute(new("click", Frame(), 0, 30)));
         if (revokedPlatform.Sends != 0) throw new Exception("revoked authority during target preparation still reached SendInput");
         Console.WriteLine("PASS: injected native input policy rejects stale frame, changed geometry, focus drift, unsupported desktop, invalid point/chord, requires guardian arm/tag, and rechecks revocation before send");
+        TestFocusContainment();
+        TestTextAndChordSupport();
         TestAuthenticatedDispatcherInput();
+    }
+
+    private static void TestTextAndChordSupport()
+    {
+        var platform = new FakePlatform(Entry());
+        var input = new NativeInput(new Permit(), platform, new FakeGuardian(), new FakePostcondition(PostconditionState.Unverified));
+        var multiline = input.Execute(new("type", Frame(), Text: "a\n\tb"));
+        if (multiline.Delivery != InputDelivery.Delivered || platform.Last.Count != 8 ||
+            platform.Last[2].Vk != 0x0D || platform.Last[3].Vk != 0x0D || platform.Last[4].Vk != 0x09 || platform.Last[5].Vk != 0x09)
+            throw new Exception("multi-line type did not map newline/tab characters to Enter/Tab key records");
+        Expect("TEXT_LIMIT_OR_CONTROL_CHARACTER", () => input.Execute(new("type", Frame(), Text: "a\rb")));
+
+        var chord = input.Execute(new("chord", Frame(), Chord: ["CTRL", "N"]));
+        if (chord.Delivery != InputDelivery.Delivered || platform.Last.Count != 4)
+            throw new Exception("Ctrl+N chord was not delivered as four key records");
+
+        platform.Entry = Entry(foreground: false);
+        platform.OnFocus = () => platform.Entry = Entry(foreground: true);
+        var focused = input.Execute(new("focus", Frame()));
+        if (focused.Delivery != InputDelivery.Delivered || focused.Code != "FOCUSED")
+            throw new Exception($"focusing a background target did not use the focus-drift allowance: {focused.Delivery}/{focused.Code}");
+        Console.WriteLine("PASS: type maps newline/tab to Enter/Tab and rejects other controls; Ctrl+N and background-window focus are supported");
+    }
+
+    private static void TestFocusContainment()
+    {
+        const long target = 700;
+        var child = new WindowsPostconditionProbe.FocusedElementSnapshot(999, 701, target, false, false);
+        var allowed = WindowsPostconditionProbe.EvaluateFocus(target, child, () => "before");
+        if (!allowed.FocusAllowed || allowed.BeforeText != "before" || allowed.Failure is not null)
+            throw new Exception("a child control whose PID differs from the top-level window was not accepted by top-level HWND containment");
+
+        var topLevel = new WindowsPostconditionProbe.FocusedElementSnapshot(7, target, target, false, false);
+        if (!WindowsPostconditionProbe.EvaluateFocus(target, topLevel, () => "").FocusAllowed)
+            throw new Exception("the target's own top-level window was not accepted");
+
+        var password = new WindowsPostconditionProbe.FocusedElementSnapshot(7, 701, target, true, false);
+        var passwordResult = WindowsPostconditionProbe.EvaluateFocus(target, password, () => "secret");
+        if (passwordResult.FocusAllowed || passwordResult.Failure != "FOCUS_OUTSIDE_TARGET")
+            throw new Exception("a password field was not refused");
+
+        var offscreen = new WindowsPostconditionProbe.FocusedElementSnapshot(7, 701, target, false, true);
+        if (WindowsPostconditionProbe.EvaluateFocus(target, offscreen, () => "").FocusAllowed)
+            throw new Exception("an offscreen focused element was not refused");
+
+        var unavailable = new WindowsPostconditionProbe.FocusedElementSnapshot(7, 701, 0, false, false);
+        var unavailableResult = WindowsPostconditionProbe.EvaluateFocus(target, unavailable, () => "");
+        if (unavailableResult.FocusAllowed || unavailableResult.Failure != "FOCUS_UNVERIFIED")
+            throw new Exception("unavailable UIA focus did not return bounded FOCUS_UNVERIFIED");
+
+        var foreign = new WindowsPostconditionProbe.FocusedElementSnapshot(7, 701, 999, false, false);
+        var foreignResult = WindowsPostconditionProbe.EvaluateFocus(target, foreign, () => "");
+        if (foreignResult.FocusAllowed || foreignResult.Failure != "FOCUS_OUTSIDE_TARGET")
+            throw new Exception("focus in a foreign top-level window was not refused");
+
+        var unreadable = WindowsPostconditionProbe.EvaluateFocus(target, child, () => throw new InvalidOperationException("uia-reading-failed"));
+        if (unreadable.FocusAllowed || unreadable.Failure != "FOCUS_UNVERIFIED")
+            throw new Exception("unreadable UIA focus did not return bounded FOCUS_UNVERIFIED");
+
+        var platform = new FakePlatform(Entry());
+        var input = new NativeInput(new Permit(), platform, new FakeGuardian(), new FakePostcondition(PostconditionState.Unverified, new(false, Failure: "FOCUS_UNVERIFIED")));
+        var result = input.Execute(new("type", Frame(), Text: "x"));
+        if (result.Code != "FOCUS_UNVERIFIED" || platform.Sends != 0)
+            throw new Exception($"bounded focus failure did not propagate before SendInput: {result.Code}, sends={platform.Sends}");
+        Console.WriteLine("PASS: type focus containment requires the target top-level HWND (not PID), refuses password/offscreen/foreign focus, and returns FOCUS_UNVERIFIED when UIA focus is unavailable");
     }
 
     private static void AssertPartialSingleSend(InputRequest request, int expectedRecords)

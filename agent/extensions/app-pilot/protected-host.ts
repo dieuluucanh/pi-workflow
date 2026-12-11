@@ -63,6 +63,7 @@ export type ProtectedHostRefusalCode =
   | "PROTECTED_HOST_PACKAGE_INVALID"
   | "PROTECTED_HOST_BINDING_MISSING"
   | "PROTECTED_HOST_BINDING_INVALID"
+  | "PROTECTED_HOST_TARGET_IDENTITY_INVALID"
   | "PROTECTED_HOST_BINDING_EXPIRED"
   | "PROTECTED_HOST_TARGET_MISMATCH"
   | "PROTECTED_HOST_CREDENTIAL_MISSING"
@@ -583,7 +584,8 @@ export async function createProtectedAppPilotHostComposition(input: ProtectedHos
   const binding = readTargetBinding(path.join(root, PROTECTED_HOST_TARGET_BINDING_FILE), selection, now);
   const identity = await verifyLiveTarget(binding);
   const environmentId = environmentIdFor(selection, input.workspace.root);
-  const candidateIdentity = identity.executableSha256;
+  const candidateIdentity = identity.identityKind === "packaged" ? identity.packageIdentityDigest : identity.executableSha256;
+  if (!candidateIdentity) return fail("PROTECTED_HOST_TARGET_IDENTITY_INVALID", "the live target identity has no verifiable candidate digest");
   const appId = targetAppId(identity);
   const app: ProtectedHostAppBinding = Object.freeze({
     appId,

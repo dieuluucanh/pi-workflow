@@ -23,7 +23,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { HumanCapturePolicy } from "./consent.ts";
 
-export const APP_PILOT_TARGET_IDENTITY_VERSION = 1 as const;
+export const APP_PILOT_TARGET_IDENTITY_VERSION = 2 as const;
+export const APP_PILOT_PACKAGE_DIGEST_DOMAIN = "pkg:v1";
 
 /** Bounded executable-image read for the host-derived digest; never executed. */
 export const APP_PILOT_TARGET_MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024;
@@ -34,6 +35,8 @@ export type TargetIdentityRect = Readonly<{ x: number; y: number; width: number;
 
 export type TargetIdentity = Readonly<{
   version: typeof APP_PILOT_TARGET_IDENTITY_VERSION;
+  identityKind: "win32" | "packaged";
+  identityDigestKind: "win32-sha256" | "package-v1";
   /** Live process id; never accepted from rendered app content. */
   processId: number;
   /** Lossless native UTC ticks decimal string, matching `processStartTime` elsewhere. */
@@ -41,7 +44,12 @@ export type TargetIdentity = Readonly<{
   /** Same instant as an ISO-8601 UTC string, for human-readable evidence only. */
   processStartIso: string;
   executable: string;
-  executableSha256: string;
+  executableSha256?: string;
+  packageFullName?: string;
+  packageFamily?: string;
+  applicationUserModelId?: string;
+  packagePublisher?: string;
+  packageIdentityDigest?: string;
   /** Decimal HWND string (unsigned 64-bit). */
   windowHandle: string;
   bounds: TargetIdentityBounds;
@@ -74,6 +82,11 @@ export type TargetProbeProcess = Readonly<{
   processStartTime: string;
   processStartIso: string;
   executable: string;
+  identityKind?: "win32" | "packaged";
+  packageFullName?: string;
+  packageFamily?: string;
+  applicationUserModelId?: string;
+  packagePublisher?: string;
   windows: readonly TargetProbeWindow[];
 }>;
 
@@ -101,6 +114,7 @@ export type TargetIdentityRefusalCode =
   | "TARGET_BOUNDS_INVALID"
   | "TARGET_DPI_INVALID"
   | "TARGET_RECORD_INVALID"
+  | "TARGET_RECORD_VERSION_UNSUPPORTED"
   | "TARGET_EXECUTABLE_UNREADABLE"
   | "TARGET_EXECUTABLE_TOO_LARGE"
   | "NO_ELIGIBLE_TARGETS";
@@ -124,6 +138,15 @@ const HEX64 = /^[a-f0-9]{64}$/u;
 const DECIMAL = /^(0|[1-9][0-9]{0,19})$/u;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
 const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/u;
+const PACKAGE_FULL_NAME = /^[A-Za-z0-9._~-]{1,256}$/u;
+const PACKAGE_FAMILY = /^[A-Za-z0-9._-]{3,128}$/u;
+const APPLICATION_USER_MODEL_ID = /^[A-Za-z0-9._!-]{1,256}$/u;
+const PACKAGE_PUBLISHER = /^[^\u0000-\u001f\u007f]{1,512}$/u;
+
+/** Domain-separated digest of only host-verified packaged-app facts. */
+export function packageIdentityDigest(packageFullName: string, packageFamily: string, applicationUserModelId: string, packagePublisher: string): string {
+  return createHash("sha256").update(`${APP_PILOT_PACKAGE_DIGEST_DOMAIN}\0${packageFullName}\0${packageFamily}\0${applicationUserModelId}\0${packagePublisher}`, "utf8").digest("hex");
+}
 const OPERATIONS = new Set(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "wait", "close", "detach", "navigate", "submit", "delete", "download"]);
 /** Operations a bounded fixture may never authorize; the consent policy refuses them too. */
 const FORBIDDEN_OPERATIONS = new Set(["shell", "configuration"]);
@@ -164,7 +187,7 @@ function parseProbeProcess(value: unknown): TargetProbeProcess | TargetIdentityR
     if (fault) return refusal(fault, fault === "TARGET_DPI_INVALID" ? "probe window DPI is outside 48..960" : "probe window bounds are invalid");
     windows.push(Object.freeze({ windowHandle: window.windowHandle as string, x: window.x as number, y: window.y as number, width: window.width as number, height: window.height as number, dpiX: window.dpiX as number, dpiY: window.dpiY as number }));
   }
-  return Object.freeze({ processId: record.processId as number, processStartTime: record.processStartTime as string, processStartIso: record.processStartIso, executable: record.executable, windows: Object.freeze(windows) });
+  return Object.freeze({ processId: record.processId as number, processStartTime: record.processStartTime as string, processStartIso: record.processStartIso, executable: record.executable, ...(typeof record.identityKind === "string" ? { identityKind: record.identityKind as "win32" | "packaged" } : {}), ...(typeof record.packageFullName === "string" ? { packageFullName: record.packageFullName } : {}), ...(typeof record.packageFamily === "string" ? { packageFamily: record.packageFamily } : {}), ...(typeof record.applicationUserModelId === "string" ? { applicationUserModelId: record.applicationUserModelId } : {}), ...(typeof record.packagePublisher === "string" ? { packagePublisher: record.packagePublisher } : {}), windows: Object.freeze(windows) });
 }
 
 /** Host-derived SHA-256 of the exact executable image; bounded and never executed. */
@@ -433,12 +456,38 @@ export async function resolveTargetIdentity(query: TargetIdentityQuery, options:
   }
   const fault = boundsFault(window);
   if (fault) return refusal(fault, fault === "TARGET_DPI_INVALID" ? "target window DPI is outside 48..960" : "target window bounds are invalid");
+  const packageComplete = [process.packageFullName, process.packageFamily, process.applicationUserModelId, process.packagePublisher].every((value) => typeof value === "string" && value.length > 0);
+  if (process.identityKind === "packaged" || packageComplete) {
+    if (!packageComplete || !PACKAGE_FULL_NAME.test(process.packageFullName!) || !PACKAGE_FAMILY.test(process.packageFamily!) || !APPLICATION_USER_MODEL_ID.test(process.applicationUserModelId!) || !PACKAGE_PUBLISHER.test(process.packagePublisher!)) return refusal("TARGET_PROBE_INVALID", "packaged target identity is incomplete or invalid");
+    return Object.freeze({
+      ok: true as const,
+      identity: Object.freeze({
+        version: APP_PILOT_TARGET_IDENTITY_VERSION,
+        identityKind: "packaged" as const,
+        identityDigestKind: "package-v1" as const,
+        processId: process.processId,
+        processStartTime: process.processStartTime,
+        processStartIso: process.processStartIso,
+        executable: process.executable,
+        packageFullName: process.packageFullName,
+        packageFamily: process.packageFamily,
+        applicationUserModelId: process.applicationUserModelId,
+        packagePublisher: process.packagePublisher,
+        packageIdentityDigest: packageIdentityDigest(process.packageFullName!, process.packageFamily!, process.applicationUserModelId!, process.packagePublisher!),
+        windowHandle: window.windowHandle,
+        bounds: Object.freeze({ x: window.x, y: window.y, width: window.width, height: window.height, dpiX: window.dpiX, dpiY: window.dpiY }),
+        capturedAtUtcTicks: String((BigInt(Date.now()) + 11644473600000n) * 10_000n),
+      }),
+    });
+  }
   const digest = await readExecutableDigest(process.executable);
   if (!digest.ok) return digest;
   return Object.freeze({
     ok: true as const,
     identity: Object.freeze({
       version: APP_PILOT_TARGET_IDENTITY_VERSION,
+      identityKind: "win32" as const,
+      identityDigestKind: "win32-sha256" as const,
       processId: process.processId,
       processStartTime: process.processStartTime,
       processStartIso: process.processStartIso,
@@ -455,34 +504,47 @@ export async function resolveTargetIdentity(query: TargetIdentityQuery, options:
 export function validateTargetIdentityRecord(value: unknown): TargetIdentityResult {
   if (!value || typeof value !== "object" || Array.isArray(value)) return refusal("TARGET_RECORD_INVALID", "target identity record must be an object");
   const record = value as Record<string, unknown>;
-  const expectedKeys = ["bounds", "capturedAtUtcTicks", "executable", "executableSha256", "processId", "processStartIso", "processStartTime", "version", "windowHandle"];
-  if (Object.keys(record).sort().join(",") !== expectedKeys.join(",")) return refusal("TARGET_RECORD_INVALID", "target identity record has missing or unknown fields");
+  if (record.version === 1) return refusal("TARGET_RECORD_VERSION_UNSUPPORTED", "target identity v1 is unsupported; re-probe the target");
   if (record.version !== APP_PILOT_TARGET_IDENTITY_VERSION) return refusal("TARGET_RECORD_INVALID", "target identity record version is unsupported");
+  const identityKind = record.identityKind;
+  if (identityKind !== "win32" && identityKind !== "packaged") return refusal("TARGET_RECORD_INVALID", "target identity kind must be win32 or packaged");
+  const expectedKeys = identityKind === "win32"
+    ? ["bounds", "capturedAtUtcTicks", "executable", "executableSha256", "identityDigestKind", "identityKind", "processId", "processStartIso", "processStartTime", "version", "windowHandle"]
+    : ["applicationUserModelId", "bounds", "capturedAtUtcTicks", "executable", "identityDigestKind", "identityKind", "packageFamily", "packageFullName", "packageIdentityDigest", "packagePublisher", "processId", "processStartIso", "processStartTime", "version", "windowHandle"];
+  if (Object.keys(record).sort().join(",") !== expectedKeys.join(",")) return refusal("TARGET_RECORD_INVALID", "target identity record has missing or unknown fields");
   if (!safeInt(record.processId, 1, 0x7fffffff)) return refusal("TARGET_PROCESS_ID_INVALID", "target identity PID is invalid");
   if (!validTicks(record.processStartTime)) return refusal("TARGET_RECORD_INVALID", "target identity start ticks are invalid");
   if (typeof record.processStartIso !== "string" || !Number.isFinite(Date.parse(record.processStartIso))) return refusal("TARGET_RECORD_INVALID", "target identity start time is invalid");
-  if (typeof record.executable !== "string" || !record.executable.length || record.executable.length > 1024 || !path.isAbsolute(record.executable)) return refusal("TARGET_EXECUTABLE_INVALID", "target identity executable path is invalid");
-  if (typeof record.executableSha256 !== "string" || !HEX64.test(record.executableSha256)) return refusal("TARGET_RECORD_INVALID", "target identity executable digest must be lower-case SHA-256");
+  if (typeof record.executable !== "string" || !record.executable.length || record.executable.length > 1024 || !WINDOWS_DRIVE_PATH.test(record.executable) || !path.isAbsolute(record.executable)) return refusal("TARGET_EXECUTABLE_INVALID", "target identity executable must be an absolute Windows drive path");
   if (!validHandle(record.windowHandle)) return refusal("TARGET_WINDOW_HANDLE_INVALID", "target identity window handle is invalid");
   if (!record.bounds || typeof record.bounds !== "object" || Array.isArray(record.bounds)) return refusal("TARGET_BOUNDS_INVALID", "target identity bounds are invalid");
   const bounds = record.bounds as Record<string, unknown>;
   const fault = boundsFault(bounds as { x: unknown; y: unknown; width: unknown; height: unknown; dpiX: unknown; dpiY: unknown });
   if (fault) return refusal(fault, fault === "TARGET_DPI_INVALID" ? "target identity DPI is outside 48..960" : "target identity bounds are invalid");
   if (!validTicks(record.capturedAtUtcTicks)) return refusal("TARGET_RECORD_INVALID", "target identity capture ticks are invalid");
-  return Object.freeze({
-    ok: true as const,
-    identity: Object.freeze({
-      version: APP_PILOT_TARGET_IDENTITY_VERSION,
-      processId: record.processId as number,
-      processStartTime: record.processStartTime as string,
-      processStartIso: record.processStartIso,
-      executable: record.executable,
-      executableSha256: record.executableSha256,
-      windowHandle: record.windowHandle,
-      bounds: Object.freeze({ x: bounds.x as number, y: bounds.y as number, width: bounds.width as number, height: bounds.height as number, dpiX: bounds.dpiX as number, dpiY: bounds.dpiY as number }),
-      capturedAtUtcTicks: record.capturedAtUtcTicks as string,
-    }),
-  });
+  const base = {
+    version: APP_PILOT_TARGET_IDENTITY_VERSION,
+    processId: record.processId as number,
+    processStartTime: record.processStartTime as string,
+    processStartIso: record.processStartIso,
+    executable: record.executable,
+    windowHandle: record.windowHandle,
+    bounds: Object.freeze({ x: bounds.x as number, y: bounds.y as number, width: bounds.width as number, height: bounds.height as number, dpiX: bounds.dpiX as number, dpiY: bounds.dpiY as number }),
+    capturedAtUtcTicks: record.capturedAtUtcTicks as string,
+  };
+  if (identityKind === "win32") {
+    if (record.identityDigestKind !== "win32-sha256") return refusal("TARGET_RECORD_INVALID", "win32 identity digest kind must be win32-sha256");
+    if (typeof record.executableSha256 !== "string" || !HEX64.test(record.executableSha256)) return refusal("TARGET_RECORD_INVALID", "target identity executable digest must be lower-case SHA-256");
+    return Object.freeze({ ok: true as const, identity: Object.freeze({ ...base, identityKind: "win32" as const, identityDigestKind: "win32-sha256" as const, executableSha256: record.executableSha256 }) });
+  }
+  if (record.identityDigestKind !== "package-v1") return refusal("TARGET_RECORD_INVALID", "packaged identity digest kind must be package-v1");
+  if (typeof record.packageFullName !== "string" || !PACKAGE_FULL_NAME.test(record.packageFullName)) return refusal("TARGET_RECORD_INVALID", "packageFullName is invalid");
+  if (typeof record.packageFamily !== "string" || !PACKAGE_FAMILY.test(record.packageFamily)) return refusal("TARGET_RECORD_INVALID", "packageFamily is invalid");
+  if (typeof record.applicationUserModelId !== "string" || !APPLICATION_USER_MODEL_ID.test(record.applicationUserModelId)) return refusal("TARGET_RECORD_INVALID", "applicationUserModelId is invalid");
+  if (typeof record.packagePublisher !== "string" || !PACKAGE_PUBLISHER.test(record.packagePublisher)) return refusal("TARGET_RECORD_INVALID", "packagePublisher is invalid");
+  if (typeof record.packageIdentityDigest !== "string" || !HEX64.test(record.packageIdentityDigest)) return refusal("TARGET_RECORD_INVALID", "package identity digest must be lower-case SHA-256");
+  if (record.packageIdentityDigest !== packageIdentityDigest(record.packageFullName, record.packageFamily, record.applicationUserModelId, record.packagePublisher)) return refusal("TARGET_RECORD_INVALID", "package identity digest does not match the host-verified package facts");
+  return Object.freeze({ ok: true as const, identity: Object.freeze({ ...base, identityKind: "packaged" as const, identityDigestKind: "package-v1" as const, packageFullName: record.packageFullName, packageFamily: record.packageFamily, applicationUserModelId: record.applicationUserModelId, packagePublisher: record.packagePublisher, packageIdentityDigest: record.packageIdentityDigest }) });
 }
 
 function validRegion(region: TargetIdentityRect, bounds: TargetIdentityBounds): boolean {
@@ -515,7 +577,7 @@ export function capturePolicyFromIdentity(identity: TargetIdentity, regions?: re
 
 /** Derive the bounded authorize `appId` from the executable file name; never from app content. */
 export function targetAppId(identity: TargetIdentity): string {
-  const base = path.basename(identity.executable).replace(/\.exe$/iu, "").toLowerCase();
+  const base = identity.identityKind === "packaged" && identity.applicationUserModelId ? identity.applicationUserModelId : path.basename(identity.executable).replace(/\.exe$/iu, "").toLowerCase();
   const cleaned = base.replace(/[^a-z0-9._:-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 128);
   return cleaned.length ? cleaned : "target";
 }
@@ -556,6 +618,15 @@ export function buildAuthorizeScope(identity: TargetIdentity, options: TargetAut
     data: [...data],
     origins: [...origins],
     operations: [...operations],
+    ...(target.identityKind === "packaged" ? {
+      identityKind: "packaged" as const,
+      identityDigestKind: "package-v1" as const,
+      packageFullName: target.packageFullName,
+      packageFamily: target.packageFamily,
+      applicationUserModelId: target.applicationUserModelId,
+      packagePublisher: target.packagePublisher,
+      packageIdentityDigest: target.packageIdentityDigest,
+    } : {}),
     ...(policyResult?.ok ? { capturePolicy: policyResult.policy } : {}),
     lifetimeMs,
   };

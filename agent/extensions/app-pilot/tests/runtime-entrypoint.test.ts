@@ -81,7 +81,7 @@ test("registered tools use scoped grant state, truthful evidence, and real helpe
   assert.equal(parsed.targets[0].appId, "fixture");
   assert.doesNotMatch(scoped.content[0].text, /observed|windowHandle/i);
   const unavailable = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
-  assert.match(unavailable.content[0].text, /trusted packaged native helper is unavailable|native capture is unavailable/);
+  assert.match(unavailable.content[0].text, /helper failed to start before any native effect|trusted packaged native helper is unavailable|native capture is unavailable/);
   assert.notEqual(unavailable.details?.code, "OPERATION_NOT_IMPLEMENTED");
 });
 test("forged identity/approval fields and noninteractive UI cannot enter grant issuance", async () => {
@@ -262,6 +262,10 @@ class RuntimeTransport extends EventEmitter {
         const receipt = (outcome: AdmissionOutcome): AdmissionReceipt => ({ kind, outcome, consumedSequence: accepted ? wire.sequence : null, stagedGuardianSequence: accepted ? guardianArm?.sequence ?? null : null });
         if (!accepted) return reply("denied", "AUTHENTICATED_GRANT_REJECTED", undefined, receipt("refused"));
         if (this.denyPurpose === wire.purpose || (this.denyPurpose === undefined && this.denyCode !== undefined)) return reply("denied", this.denyCode ?? "NATIVE_OBSERVATION_BLOCKED", undefined, receipt("refused"));
+        if (wire.purpose === "discovery" && wire.operation === "probe") {
+          const target = { windowHandle: "18446744073709551615", frameId: fakeObservedFrameId, x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120, capturedAtUtcTicks: currentNativeTicks() };
+          return reply("ok", "NATIVE_INPUT_FRAME_READY", { target, foreground: true }, receipt("observed"));
+        }
         if (kind === "input") {
           if (this.inputCode.endsWith("UNCERTAIN")) return reply("error", this.inputCode, undefined, receipt("uncertain"));
           if (this.inputCode === "NO_INPUT") return reply("ok", this.inputCode, undefined, receipt("no-input"));
@@ -487,12 +491,12 @@ test("actual runtime capability factory obtains exact observed frame then signs 
   try {
     const result = await f.cap.actNative(f.grant.handle!, f.target, "model-frame-claim-is-ignored", { action: "click", point: { x: 20, y: 30 } });
     assert.deepEqual(result, { allowed: true, reason: "CLICKED", delivery: "delivered", postcondition: "unverified" });
-    assert.deepEqual(f.child.grants.map(g => [g.purpose, g.operation]), [["discovery", "observe"], ["observed-target", "capture"], ["input", "input"]]);
-    const input = f.child.lastGrant!; assert.equal(input.frameId, "b".repeat(64)); assert.equal(input.windowHandle, "18446744073709551615");
+    assert.deepEqual(f.child.grants.map(g => [g.purpose, g.operation]), [["discovery", "probe"], ["input", "input"]]);
+    const input = f.child.lastGrant!; assert.equal(input.frameId, fakeObservedFrameId); assert.equal(input.windowHandle, "18446744073709551615");
     assert.deepEqual(JSON.parse(input.payload), { operation: "click", x: 20, y: 30, endX: 0, endY: 0, amount: 0, text: null, chord: null, waitMs: 0 });
     assert.equal(input.payloadDigest, createHash("sha256").update(input.payload).digest("hex"));
-    assert.deepEqual(f.guardian.arms.map(a => [a.action, a.frameId, a.grantSequence]), [["click", "b".repeat(64), 3]]);
-    assert.equal(f.child.grants.length, 3, "exact action was submitted once; no retries");
+    assert.deepEqual(f.guardian.arms.map(a => [a.action, a.frameId, a.grantSequence]), [["click", fakeObservedFrameId, 2]]);
+    assert.equal(f.child.grants.length, 2, "exact action was submitted once; no retries");
   } finally { f.runtime.invalidate(); await rm(f.dir, { recursive: true, force: true }); }
 });
 
@@ -504,7 +508,7 @@ test("a native input bound to a different model-seen scene refuses with REFRESH_
       view: { viewId: `ev_${"a".repeat(32)}`, surface: "win32-window" as const, surfaceId: String(scope.processId), surfaceGeneration: String(scope.processStartTime),
         stepId: "step-open", frameId: "f".repeat(64), capturedAt: Date.now(), appId: scope.appId, targetId: scope.appId,
         processId: scope.processId, processStartTime: String(scope.processStartTime), origin: "https://fixture.test",
-        contentRect: { x: -10, y: 20, width: 100, height: 80 }, dpiX: 144, dpiY: 120, containment: "unproven" as const },
+        contentRect: { x: -10, y: 20, width: 100, height: 80 }, dpiX: 144, dpiY: 120, complete: true as const, containment: "unproven" as const },
       policy: APP_PILOT_WINDOWS_INPUT_POLICY,
       payloadDigest: createHash("sha256").update(canonicalWindowsInputPayload(intent)).digest("hex"),
     };
