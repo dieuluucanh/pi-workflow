@@ -17,6 +17,7 @@ import {
   JournalError,
   WIN32_JOURNAL_NATIVE_CONTRACT,
   createNodeJournalNativePort,
+  terminalFromLifecycle,
   validateJournalQualification,
   type JournalBinding,
   type JournalIntentReceipt,
@@ -28,6 +29,12 @@ import { AppPilotTaskLifecycle, type HelperDescriptor, type LifecycleHost, type 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const FIXTURE = path.join(HERE, "fixtures", "execution-journal-child.ts");
+
+test("a blocked lifecycle terminal records no delivery; uncertain stays uncertain", () => {
+  assert.deepEqual(terminalFromLifecycle("blocked", "LIFECYCLE_START_FAILED"), { outcome: "failed", delivery: "none", code: "LIFECYCLE_START_FAILED" });
+  assert.deepEqual(terminalFromLifecycle("uncertain", "LIFECYCLE_START_FAILED"), { outcome: "uncertain", delivery: "uncertain", code: "LIFECYCLE_START_FAILED" });
+  assert.deepEqual(terminalFromLifecycle("shutdown", "LIFECYCLE_CLEAN"), { outcome: "shutdown", delivery: "none", code: "LIFECYCLE_CLEAN" });
+});
 const execFileAsync = promisify(execFile);
 const timeout = { timeout: 20_000 };
 
@@ -173,6 +180,8 @@ test("terminal and drain receipts settle the attempt and release the reservation
   await journal.appendTerminal(receipt, { outcome: "completed", delivery: "delivered", code: "TERMINAL_OK" });
   const undrained = await journal.inspect();
   assert.equal(undrained.attempts[0]!.status, "undrained");
+  assert.equal(undrained.attempts[0]!.terminal?.outcome, "completed");
+  assert.equal(undrained.attempts[0]!.terminal?.delivery, "delivered");
   assert.equal(undrained.custody, "held");
   assert.equal(undrained.reservedBytes, JOURNAL_RESERVATION_BYTES);
 
@@ -681,6 +690,7 @@ test("beta custody acknowledgment keeps the old attempt held, allows only a fres
   assert.equal(state.attempts[0]!.status, "open");
   assert.ok(state.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
   assert.equal(state.custody, "held");
+  assert.equal(state.admission.blocked, false, "an acknowledged hold is not an admission barrier");
   assert.equal(first.effectDecision(receipt).allowed, false);
   assert.equal(first.effectDecision(receipt).reason, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN");
   await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_REPLAY");
@@ -738,4 +748,16 @@ test("a schema-2 acknowledgement is record-digest-bound and a drifted marker nev
     // Re-acknowledging cannot silently overwrite the existing marker and report success.
     await rejectsCode(restarted.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_CONFLICT");
   } finally { await restarted.close(); }
+});
+
+test("a fresh store reports a clear admission barrier", async (t) => {
+  const root = path.join(await tempRoot(t), "missing");
+  const journal = new AppPilotExecutionJournal(root, { nativePort: qualifiedPort() });
+  try {
+    const state = await journal.inspect({ readOnly: true });
+    assert.equal(state.storePresent, false);
+    assert.equal(state.custody, "clear");
+    assert.equal(state.admission.blocked, false);
+    assert.deepEqual(state.admission.holds, []);
+  } finally { await journal.close(); }
 });

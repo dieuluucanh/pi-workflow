@@ -172,13 +172,16 @@ imports AppPilot; AppPilot never imports Workflow.
    the workflow publishes `{mode, role, forcedRole, reviewerOwned}` read live per
    effect. Reload/rebind replaces a stale same-session entry. A malformed
    registry is never repaired; AppPilot fails closed.
-2. `Symbol.for("@dieulc/pi/app-pilot-live-scope/v1")` — AppPilot publishes the
+2. `Symbol.for("@dieulc/pi/app-pilot-live-scope/v2")` — AppPilot publishes the
    human-approved scope (`task`/`environmentId`/`appId`/`executable`/`processId`/
    `processStartTime`/`data`/`origins`/`operations`/`capturePolicy`/`provider`/
-   `model`), the expiry, and an async `release` that awaits the helper drain. The
-   opaque grant handle is never published. It is unpublished by `retire()`, the
-   `app_pilot_stop` tool, and `model_select`.
-3. `Symbol.for("@dieulc/pi/app-pilot-child-grant/v1")` — the workflow publishes a
+   `model`, plus optional `connected`/`vision` and packaged `identityKind`/
+   `packageFamily`/`applicationUserModelId`/`packagePublisher`/
+   `packageIdentityDigest`), the expiry, and an async `release` that awaits the
+   helper drain. The opaque grant handle is never published. It is unpublished
+   by `retire()`, the `app_pilot_stop` tool, and `model_select`. A v1 reader that
+   sees v2 fails closed and requires a re-handoff.
+3. `Symbol.for("@dieulc/pi/app-pilot-child-grant/v2")` — the workflow publishes a
    one-use child grant: `parentScope`, child `destination`, `expiresAt`, and the
    approval envelope. TTL is capped at 30 minutes and never beyond the parent
    expiry.
@@ -187,7 +190,7 @@ Approval envelope:
 
 ```ts
 type AppPilotChildApproval = {
-  authority: "human" | "host-policy";
+  authority: "human" | "connected-session" | "host-policy";
   authorityId: string;
   issuedAt: number;
   expiresAt: number;
@@ -196,8 +199,11 @@ type AppPilotChildApproval = {
 };
 ```
 
-On this base only `authority: "human"` is minted. AppPilot v1 refuses
-`host-policy` with `HOST_POLICY_APPROVAL_UNSUPPORTED`.
+On this base human and versioned `connected-session` approvals are accepted;
+`host-policy` remains refused with `HOST_POLICY_APPROVAL_UNSUPPORTED`. The same
+v2 shape is used for the interactive planless flow: after `/app-pilot connect`,
+`app_pilot_observe` → `app_pilot_input` binds the live grant and a one-use fresh
+UIA view; no AppPilot sealed plan is required.
 
 ## Director port (documented, not implemented here)
 
@@ -327,3 +333,20 @@ not a pass.
 
 The one-line matrix package-list exclusion in `.github/workflows/verify.yml` is
 **unverified locally** (no GitHub Actions run). Do not claim CI green.
+
+## Custody, connect/disconnect and input-surface repair (2026-12-11)
+
+- `/connect` now gates on the journal's ack-filtered admission barrier and prints the exact
+  `/app-pilot journal recover` or `journal acknowledge` command. A pre-existing hold still
+  requires the human's typed acknowledgement; only a fresh proved pre-effect failure is drained
+  automatically.
+- The connect undo manifest is now field-wise: `/disconnect` restores unchanged AppPilot settings,
+  preserves user edits and the launch catalog, reports them, and closes the manifest.
+  `disconnect --recover-orphan` is the explicit override when the manifest owner still appears
+  live; malformed manifests never block a new connect.
+- Packaged Notepad/Paint are discovered by name and replace the classic alias; `apps add` refuses
+  a registered app-execution alias with `LAUNCH_ALIAS_FORWARDER`.
+- Input no longer reuses capture's full-window occlusion rule: keyboard input requires
+  foreground/no owned modal; pointer points must hit the target. Capture stays strict.
+- The connected session enforces its hard action cap; invalid sessions still fall back to
+  per-action human consent, a convenience downgrade rather than a silent grant.

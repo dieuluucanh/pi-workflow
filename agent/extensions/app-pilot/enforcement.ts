@@ -2,7 +2,8 @@ import type { AppPilotEffect } from "./contracts.ts";
 import type { AppPilotConsentAuthority, AppPilotOperation } from "./consent.ts";
 import type { AppPilotTaskIdentity } from "./contracts.ts";
 
-export type AppPilotLiveContext = { handle?: object; task: AppPilotTaskIdentity; effect: AppPilotEffect; operation: AppPilotOperation; appId: string; executable: string; identityKind?: "win32" | "packaged"; packageFullName?: string; packageFamily?: string; applicationUserModelId?: string; packagePublisher?: string; processId: number; processStartTime: number | string; origin?: string; provider: string; model: string; data?: readonly string[] };
+export type AppPilotIdentityKind = "win32" | "packaged";
+export type AppPilotLiveContext = { handle?: object; task: AppPilotTaskIdentity; effect: AppPilotEffect; operation: AppPilotOperation; appId: string; executable: string; identityKind?: AppPilotIdentityKind; packageFullName?: string; packageFamily?: string; applicationUserModelId?: string; packagePublisher?: string; processId: number; processStartTime: number | string; origin?: string; provider: string; model: string; data?: readonly string[] };
 export type EffectCheck = (context: AppPilotLiveContext) => Promise<{ allowed: boolean; reason: string }>;
 
 /** Build an executable-boundary checker from the private in-memory authority. */

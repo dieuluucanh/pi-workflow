@@ -540,7 +540,31 @@ test("named launch candidates resolve Notepad, Paint and VS Code only when prese
     exists: (file) => file.endsWith("notepad.exe") || file.endsWith("Code.exe"),
   });
   assert.deepEqual(candidates.map((candidate) => candidate.id), ["notepad", "code"]);
-  assert.match(candidates[1]!.executable, /Microsoft VS Code[\\/]Code\.exe$/);
+  assert.match(candidates[1]!.executable!, /Microsoft VS Code[\\/]Code\.exe$/);
+});
+
+test("a registered packaged Notepad replaces the classic alias without a duplicate", () => {
+  const packaged = {
+    id: "notepad",
+    displayName: "Notepad",
+    identityKind: "packaged" as const,
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    packagePublisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    packageIdentityDigest: "b".repeat(64),
+    publisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    signer: "0123456789ABCDEF",
+  };
+  const candidates = resolveLaunchCandidates({
+    env: { SystemRoot: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local", ProgramFiles: "C:\\Program Files" },
+    exists: () => true,
+    packages: [packaged],
+  });
+  assert.deepEqual(candidates.map((candidate) => candidate.id), ["notepad", "mspaint", "code"]);
+  assert.equal(candidates.filter((candidate) => candidate.id === "notepad").length, 1);
+  assert.equal(candidates[0]!.identityKind, "packaged");
+  assert.equal(candidates[0]!.executable, undefined);
 });
 
 test("/app-pilot apps add writes the exact catalog entry and undo restores it", async () => {
@@ -555,7 +579,7 @@ test("/app-pilot apps add writes the exact catalog entry and undo restores it", 
     const file = path.join(host.root, "agent", "settings.json");
     const settings = JSON.parse(readFileSync(file, "utf8"));
     const catalog = settings.workflow.appPilot.launchCatalog;
-    assert.equal(catalog.version, 1);
+    assert.equal(catalog.version, 2);
     assert.equal(catalog.revision, 1);
     assert.equal(catalog.entries.length, 1);
     assert.equal(catalog.entries[0].id, "notepad");
@@ -629,7 +653,7 @@ test("app_pilot_launch binds a catalog app with one post-binding confirmation an
     assert.match(prompt.message, /Launch publisher\/signer: CN=Test \/ THUMB/);
     const payload = JSON.parse(result.content[0].text);
     assert.equal(payload.planTemplate.target.appId, "notepad");
-    const plan = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "Type a demo line", steps: [{ description: "Type the line", actions: ["type"] }] }, approve: false }, undefined, undefined, host.ctx);
+    const plan = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "Type a demo line", steps: [{ description: "Type the line", actions: ["observe", "type"] }] }, approve: false }, undefined, undefined, host.ctx);
     assert.equal(plan.details.code, "APPROVAL_REQUIRED");
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
     assert.equal(capture.content[0].text.includes("UNKNOWN_RUNTIME_HANDLE"), false);

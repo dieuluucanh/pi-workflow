@@ -36,7 +36,8 @@ export const APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS = 60_000;
 export const APP_PILOT_INPUT_PROPOSAL_MAX_AGE_MS = 60_000;
 export const APP_PILOT_INPUT_MAX_PAYLOAD_BYTES = 900;
 
-export const APP_PILOT_INPUT_SURFACES = Object.freeze(["win32-window", "edge-browser"] as const);
+export const APP_PILOT_INPUT_SURFACE_WIN32 = "win32-window" as const;
+export const APP_PILOT_INPUT_SURFACES = Object.freeze([APP_PILOT_INPUT_SURFACE_WIN32, "edge-browser"] as const);
 export type AppPilotInputSurface = (typeof APP_PILOT_INPUT_SURFACES)[number];
 
 /** The trusted v1 standalone policy for a plain Windows window; never model-supplied. */

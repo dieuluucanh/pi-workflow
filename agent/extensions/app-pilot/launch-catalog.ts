@@ -19,7 +19,7 @@
 import { createHash } from "node:crypto";
 import { validateWindowsLaunchDescriptor, type WindowsLaunchDescriptor } from "./windows-backend.ts";
 
-export const APP_PILOT_LAUNCH_CATALOG_VERSION = 1 as const;
+export const APP_PILOT_LAUNCH_CATALOG_VERSION = 2 as const;
 export const APP_PILOT_LAUNCH_CATALOG_FIELD = "launchCatalog";
 export const APP_PILOT_LAUNCH_CATALOG_MAX_ENTRIES = 32;
 export const APP_PILOT_LAUNCH_CATALOG_MAX_REVISION = 2_147_483_647;
@@ -61,11 +61,14 @@ export interface AppPilotLaunchCatalogEntry {
   readonly id: string;
   /** Entry revision; bounded by the containing catalog revision. */
   readonly revision: number;
+  readonly identityKind: "win32" | "packaged";
   readonly descriptor: WindowsLaunchDescriptor;
-  /** Canonical absolute Windows executable path (never a bare name, PATH lookup or URI). */
-  readonly executable: string;
-  /** Raw SHA-256 of the exact executable image bytes. */
-  readonly fileDigest: string;
+  /** Canonical absolute Windows executable path (classic entries only). */
+  readonly executable?: string;
+  /** Raw SHA-256 of the exact executable image bytes (classic entries only). */
+  readonly fileDigest?: string;
+  /** Domain-separated package identity digest (packaged entries only). */
+  readonly packageIdentityDigest?: string;
   readonly signature: AppPilotLaunchSignature;
 }
 
@@ -81,8 +84,10 @@ const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
 const WINDOWS_PATH = /^[A-Za-z]:\\(?:[^<>:"|?*\\\u0000-\u001f]+\\)*[^<>:"|?*\\\u0000-\u001f]+$/u;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
-const DESCRIPTOR_KEYS = ["appId", "kind", "executable", "packageFamily", "args"] as const;
-const ENTRY_KEYS = ["id", "revision", "descriptor", "executable", "fileDigest", "signature"] as const;
+const DESCRIPTOR_KEYS = ["appId", "kind", "executable", "packageFamily", "applicationUserModelId", "publisher", "args"] as const;
+const CLASSIC_ENTRY_KEYS = ["id", "revision", "descriptor", "executable", "fileDigest", "signature"] as const;
+const CLASSIC_ENTRY_KEYS_V2 = [...CLASSIC_ENTRY_KEYS, "identityKind"] as const;
+const PACKAGED_ENTRY_KEYS = ["id", "revision", "descriptor", "signature", "identityKind", "packageIdentityDigest"] as const;
 const CATALOG_KEYS = ["version", "revision", "entries"] as const;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -117,6 +122,8 @@ function canonicalDescriptor(descriptor: WindowsLaunchDescriptor): Readonly<Reco
     kind: descriptor.kind,
     ...(descriptor.executable === undefined ? {} : { executable: normalizeWindowsLaunchPath(descriptor.executable) }),
     ...(descriptor.packageFamily === undefined ? {} : { packageFamily: descriptor.packageFamily }),
+    ...(descriptor.applicationUserModelId === undefined ? {} : { applicationUserModelId: descriptor.applicationUserModelId }),
+    ...(descriptor.publisher === undefined ? {} : { publisher: descriptor.publisher }),
     args: Object.freeze([...descriptor.args]),
   });
 }
@@ -144,13 +151,16 @@ function resolveSignature(raw: unknown): LaunchCatalogResult<AppPilotLaunchSigna
 }
 
 function resolveEntry(raw: unknown, catalogRevision: number): LaunchCatalogResult<AppPilotLaunchCatalogEntry> {
-  if (!isRecord(raw) || !exactKeys(raw, ENTRY_KEYS)) return fail("LAUNCH_CATALOG_MALFORMED", "each launch catalog entry must contain exactly id/revision/descriptor/executable/fileDigest/signature");
+  if (!isRecord(raw)) return fail("LAUNCH_CATALOG_MALFORMED", "each launch catalog entry must be an object");
+  const explicitKind = raw.identityKind;
+  if (explicitKind !== undefined && explicitKind !== "win32" && explicitKind !== "packaged") return fail("LAUNCH_CATALOG_MALFORMED", "launch entry identityKind must be win32 or packaged");
+  const packaged = explicitKind === "packaged" || (explicitKind === undefined && raw.fileDigest === undefined && (raw.packageIdentityDigest !== undefined || (isRecord(raw.descriptor) && (raw.descriptor.packageFamily !== undefined || raw.descriptor.applicationUserModelId !== undefined))));
+  const expectedKeys = packaged ? PACKAGED_ENTRY_KEYS : (explicitKind === undefined ? CLASSIC_ENTRY_KEYS : CLASSIC_ENTRY_KEYS_V2);
+  if (!exactKeys(raw, expectedKeys)) return fail("LAUNCH_CATALOG_MALFORMED", packaged ? "a packaged entry must contain exactly id/revision/descriptor/signature/identityKind/packageIdentityDigest" : "a classic entry must contain exactly id/revision/descriptor/executable/fileDigest/signature");
   if (!boundedText(raw.id, 64) || !ID.test(raw.id)) return fail("LAUNCH_CATALOG_MALFORMED", "launch entry id must be an opaque bounded identifier");
   if (!Number.isSafeInteger(raw.revision) || (raw.revision as number) < 1 || (raw.revision as number) > catalogRevision) return fail("LAUNCH_CATALOG_MALFORMED", "launch entry revision must be positive and not exceed the catalog revision");
-  if (!isCanonicalWindowsLaunchPath(raw.executable)) return fail("LAUNCH_CATALOG_PATH_NOT_CANONICAL", "launch entry executable must be a canonical absolute Windows path");
-  if (typeof raw.fileDigest !== "string" || !DIGEST.test(raw.fileDigest)) return fail("LAUNCH_CATALOG_DIGEST_MALFORMED", "launch entry fileDigest must be a lowercase SHA-256 hex digest");
   if (!isRecord(raw.descriptor) || Object.keys(raw.descriptor).some((key) => !(DESCRIPTOR_KEYS as readonly string[]).includes(key))) {
-    return fail("LAUNCH_CATALOG_MALFORMED", "launch entry descriptor must contain only appId/kind/executable/packageFamily/args");
+    return fail("LAUNCH_CATALOG_MALFORMED", "launch entry descriptor must contain only appId/kind/executable/packageFamily/applicationUserModelId/publisher/args");
   }
   let descriptor: WindowsLaunchDescriptor;
   try {
@@ -158,24 +168,51 @@ function resolveEntry(raw: unknown, catalogRevision: number): LaunchCatalogResul
   } catch {
     return fail("LAUNCH_CATALOG_MALFORMED", "launch entry descriptor is not a valid registered-app descriptor with fixed arguments");
   }
-  if (descriptor.executable !== undefined) {
-    if (!isCanonicalWindowsLaunchPath(descriptor.executable) || normalizeWindowsLaunchPath(descriptor.executable) !== normalizeWindowsLaunchPath(raw.executable)) {
-      return fail("LAUNCH_CATALOG_PATH_NOT_CANONICAL", "a descriptor executable must equal the entry's canonical executable path");
-    }
-  }
-  if (isSupervisorTarget(descriptor.appId, raw.executable)) return fail("LAUNCH_CATALOG_SUPERVISOR_TARGET", "Pi, Pi Desktop and supervisor targets can never be launch catalog entries");
+  if (isSupervisorTarget(descriptor.appId, typeof raw.executable === "string" ? raw.executable : descriptor.executable ?? "")) return fail("LAUNCH_CATALOG_SUPERVISOR_TARGET", "Pi, Pi Desktop and supervisor targets can never be launch catalog entries");
   const signature = resolveSignature(raw.signature);
   if (!signature.ok) return signature;
+  if (packaged) {
+    if (explicitKind !== "packaged") return fail("LAUNCH_CATALOG_MALFORMED", "a packaged entry must declare identityKind packaged");
+    if (typeof raw.packageIdentityDigest !== "string" || !DIGEST.test(raw.packageIdentityDigest)) return fail("LAUNCH_CATALOG_DIGEST_MALFORMED", "packaged entry packageIdentityDigest must be a lowercase SHA-256 hex digest");
+    if (!descriptor.packageFamily || !descriptor.applicationUserModelId || !descriptor.publisher) return fail("LAUNCH_CATALOG_MALFORMED", "a packaged descriptor requires packageFamily/applicationUserModelId/publisher");
+    if (descriptor.executable !== undefined) return fail("LAUNCH_CATALOG_PATH_NOT_CANONICAL", "a packaged descriptor carries no executable path");
+    if (signature.value.mode !== "authenticode") return fail("LAUNCH_CATALOG_PUBLISHER_REQUIRED", "a packaged entry requires an Authenticode publisher identity");
+    if (signature.value.publisher !== descriptor.publisher) return fail("LAUNCH_SIGNER_MISMATCH", "the package publisher and signature publisher must match");
+    return {
+      ok: true,
+      value: Object.freeze({
+        id: raw.id,
+        revision: raw.revision as number,
+        identityKind: "packaged" as const,
+        descriptor: Object.freeze({
+          appId: descriptor.appId,
+          kind: descriptor.kind,
+          packageFamily: descriptor.packageFamily,
+          applicationUserModelId: descriptor.applicationUserModelId,
+          publisher: descriptor.publisher,
+          args: Object.freeze([...descriptor.args]),
+        }),
+        packageIdentityDigest: raw.packageIdentityDigest,
+        signature: signature.value,
+      }),
+    };
+  }
+  if (!isCanonicalWindowsLaunchPath(raw.executable)) return fail("LAUNCH_CATALOG_PATH_NOT_CANONICAL", "launch entry executable must be a canonical absolute Windows path");
+  if (typeof raw.fileDigest !== "string" || !DIGEST.test(raw.fileDigest)) return fail("LAUNCH_CATALOG_DIGEST_MALFORMED", "launch entry fileDigest must be a lowercase SHA-256 hex digest");
+  if (descriptor.executable === undefined || normalizeWindowsLaunchPath(descriptor.executable) !== normalizeWindowsLaunchPath(raw.executable)) {
+    return fail("LAUNCH_CATALOG_PATH_NOT_CANONICAL", "a descriptor executable must equal the entry's canonical executable path");
+  }
+  if (descriptor.packageFamily !== undefined || descriptor.applicationUserModelId !== undefined || descriptor.publisher !== undefined) return fail("LAUNCH_CATALOG_MALFORMED", "a classic descriptor carries no package fields");
   return {
     ok: true,
     value: Object.freeze({
       id: raw.id,
       revision: raw.revision as number,
+      identityKind: "win32" as const,
       descriptor: Object.freeze({
         appId: descriptor.appId,
         kind: descriptor.kind,
-        ...(descriptor.executable === undefined ? {} : { executable: descriptor.executable }),
-        ...(descriptor.packageFamily === undefined ? {} : { packageFamily: descriptor.packageFamily }),
+        executable: descriptor.executable,
         args: Object.freeze([...descriptor.args]),
       }),
       executable: raw.executable,
@@ -185,7 +222,7 @@ function resolveEntry(raw: unknown, catalogRevision: number): LaunchCatalogResul
   };
 }
 
-type WindowDescriptorShape = { appId: string; kind: "registered-app"; executable?: string; packageFamily?: string; args: readonly string[] };
+type WindowDescriptorShape = { appId: string; kind: "registered-app"; executable?: string; packageFamily?: string; applicationUserModelId?: string; publisher?: string; args: readonly string[] };
 
 /**
  * Resolve one catalog value. `undefined` is the migrated/empty default, never an
@@ -194,7 +231,7 @@ type WindowDescriptorShape = { appId: string; kind: "registered-app"; executable
 export function resolveAppPilotLaunchCatalog(raw: unknown): LaunchCatalogResult<AppPilotLaunchCatalog> {
   if (raw === undefined || raw === null) return { ok: true, value: EMPTY_APP_PILOT_LAUNCH_CATALOG };
   if (!isRecord(raw) || !exactKeys(raw, CATALOG_KEYS)) return fail("LAUNCH_CATALOG_MALFORMED", "launchCatalog must contain exactly version/revision/entries");
-  if (raw.version !== APP_PILOT_LAUNCH_CATALOG_VERSION) return fail("LAUNCH_CATALOG_VERSION_UNSUPPORTED", `unsupported launchCatalog version ${String(raw.version)}`);
+  if (raw.version !== 1 && raw.version !== APP_PILOT_LAUNCH_CATALOG_VERSION) return fail("LAUNCH_CATALOG_VERSION_UNSUPPORTED", `unsupported launchCatalog version ${String(raw.version)}`);
   const revision = raw.revision;
   if (!Number.isSafeInteger(revision) || (revision as number) < 0 || (revision as number) > APP_PILOT_LAUNCH_CATALOG_MAX_REVISION) {
     return fail("LAUNCH_CATALOG_MALFORMED", "launchCatalog revision must be a bounded non-negative integer");
@@ -261,8 +298,14 @@ export interface LaunchObservedAuthenticode {
 /** Independently observed creation/blind target identity. */
 export interface LaunchObservedIdentity {
   readonly descriptor: WindowsLaunchDescriptor;
-  readonly executable: string;
-  readonly fileDigest: string;
+  readonly identityKind?: "win32" | "packaged";
+  readonly executable?: string;
+  readonly fileDigest?: string;
+  readonly packageFamily?: string;
+  readonly applicationUserModelId?: string;
+  readonly packageIdentityDigest?: string;
+  /** The classic image is a declared app-execution alias, not the real target. */
+  readonly aliasForwarder?: boolean;
   readonly authenticode: LaunchObservedAuthenticode | null;
   readonly elevated: boolean;
   readonly sessionId: string;
@@ -287,8 +330,15 @@ function sameDescriptor(a: WindowsLaunchDescriptor, b: WindowsLaunchDescriptor):
  */
 export function verifyLaunchCatalogBinding(entry: AppPilotLaunchCatalogEntry, observed: LaunchObservedIdentity, options: LaunchVerificationOptions = {}): LaunchCatalogResult<true> {
   if (!sameDescriptor(entry.descriptor, observed.descriptor)) return fail("LAUNCH_DESCRIPTOR_MISMATCH", "the observed launch descriptor is not the approved fixed-argument descriptor");
-  if (!isCanonicalWindowsLaunchPath(observed.executable) || normalizeWindowsLaunchPath(observed.executable) !== normalizeWindowsLaunchPath(entry.executable)) return fail("LAUNCH_TARGET_SUBSTITUTED", "the observed executable path is not the approved canonical path");
-  if (observed.fileDigest !== entry.fileDigest) return fail("LAUNCH_DIGEST_MISMATCH", "the observed executable bytes do not match the approved file digest");
+  if (entry.identityKind === "packaged") {
+    if (observed.identityKind !== "packaged" || !observed.packageFamily || !observed.applicationUserModelId) return fail("LAUNCH_TARGET_SUBSTITUTED", "the observed identity is not the approved packaged app");
+    if (observed.packageFamily !== entry.descriptor.packageFamily || observed.applicationUserModelId !== entry.descriptor.applicationUserModelId) return fail("LAUNCH_TARGET_SUBSTITUTED", "the observed package family/AUMID is not the approved packaged app");
+    if (!entry.packageIdentityDigest || observed.packageIdentityDigest !== entry.packageIdentityDigest) return fail("LAUNCH_DIGEST_MISMATCH", "the observed package identity digest does not match the approved package digest");
+  } else {
+    if (observed.identityKind === "packaged") return fail("LAUNCH_TARGET_SUBSTITUTED", "a packaged identity cannot satisfy a classic catalog entry");
+    if (!entry.executable || !isCanonicalWindowsLaunchPath(observed.executable) || normalizeWindowsLaunchPath(observed.executable) !== normalizeWindowsLaunchPath(entry.executable)) return fail("LAUNCH_TARGET_SUBSTITUTED", "the observed executable path is not the approved canonical path");
+    if (!entry.fileDigest || observed.fileDigest !== entry.fileDigest) return fail("LAUNCH_DIGEST_MISMATCH", "the observed executable bytes do not match the approved file digest");
+  }
   if (entry.signature.mode === "digest-only-fixture") {
     if (options.allowDigestOnlyFixture !== true) return fail("LAUNCH_FIXTURE_NOT_AUTHORIZED", "a digest-only fixture entry requires explicit fixture authorization and is never a release publisher");
     if (observed.authenticode !== null) return fail("LAUNCH_FIXTURE_PUBLISHER_CLAIM", "a digest-only fixture may not present an Authenticode publisher claim");
@@ -308,8 +358,10 @@ export interface LaunchApprovalBinding {
   readonly catalogRevision: number;
   readonly catalogDigest: string;
   readonly descriptorDigest: string;
-  readonly executable: string;
-  readonly fileDigest: string;
+  readonly identityKind: "win32" | "packaged";
+  readonly executable?: string;
+  readonly fileDigest?: string;
+  readonly packageIdentityDigest?: string;
   readonly signerMode: AppPilotLaunchSignature["mode"];
   readonly publisher: string | null;
   readonly signer: string | null;
@@ -321,8 +373,10 @@ export function launchApprovalBinding(entry: AppPilotLaunchCatalogEntry, catalog
     catalogRevision: catalog.revision,
     catalogDigest: catalog.digest,
     descriptorDigest: launchDescriptorDigest(entry.descriptor),
-    executable: normalizeWindowsLaunchPath(entry.executable),
-    fileDigest: entry.fileDigest,
+    identityKind: entry.identityKind,
+    ...(entry.executable ? { executable: normalizeWindowsLaunchPath(entry.executable) } : {}),
+    ...(entry.fileDigest ? { fileDigest: entry.fileDigest } : {}),
+    ...(entry.packageIdentityDigest ? { packageIdentityDigest: entry.packageIdentityDigest } : {}),
     signerMode: entry.signature.mode,
     publisher: entry.signature.mode === "authenticode" ? entry.signature.publisher : null,
     signer: entry.signature.mode === "authenticode" ? entry.signature.signer : null,
@@ -335,8 +389,10 @@ export function sameLaunchApprovalBinding(a: LaunchApprovalBinding, b: LaunchApp
     && a.catalogRevision === b.catalogRevision
     && a.catalogDigest === b.catalogDigest
     && a.descriptorDigest === b.descriptorDigest
+    && a.identityKind === b.identityKind
     && a.executable === b.executable
     && a.fileDigest === b.fileDigest
+    && a.packageIdentityDigest === b.packageIdentityDigest
     && a.signerMode === b.signerMode
     && a.publisher === b.publisher
     && a.signer === b.signer;

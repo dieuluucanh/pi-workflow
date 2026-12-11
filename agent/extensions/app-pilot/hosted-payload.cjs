@@ -818,9 +818,14 @@ class AppPilotTaskLifecycle {
     #fenced = false;
     #mayHaveSpawned = false;
     #uncertain = false;
+    /** A native operation boundary was crossed; its outcome can never be reported as no-delivery. */
+    #effectDispatched = false;
     #phase = "starting";
     #currentStage = "preflight";
     #failureStage;
+    #failureCode;
+    #failureRetryable;
+    #failureOwnership;
     /** Startup ownership proved by the closing process port: no-spawn or closed. */
     #spawnOwnershipProven;
     #pendingHooks = 0;
@@ -856,6 +861,9 @@ class AppPilotTaskLifecycle {
             return Promise.reject(new Error("AppPilot trusted preflight rejected stale runtime"));
         this.#descriptor = pinned;
         this.#failureStage = undefined;
+        this.#failureCode = undefined;
+        this.#failureRetryable = undefined;
+        this.#failureOwnership = undefined;
         this.#spawnOwnershipProven = undefined;
         // Defer callbacks until the exact startup promise is published.
         const startup = Promise.resolve().then(async () => {
@@ -878,6 +886,9 @@ class AppPilotTaskLifecycle {
                     const source = error && typeof error === "object" && "code" in error ? String(error.code) : "";
                     refusal.code = /^[A-Z][A-Z0-9_]{0,63}$/u.test(source) ? source : "JOURNAL_ADMISSION_FAILED";
                     refusal.stage = "journal-admission";
+                    Object.defineProperty(refusal, "startupOwnership", { value: "no-spawn", enumerable: false, configurable: true });
+                    Object.defineProperty(refusal, "startupCode", { value: refusal.code, enumerable: false, configurable: true });
+                    Object.defineProperty(refusal, "retryable", { value: false, enumerable: false, configurable: true });
                     throw refusal;
                 }
                 if (this.#fenced || this.#stop) {
@@ -906,9 +917,14 @@ class AppPilotTaskLifecycle {
             return client;
         }).catch(async (error) => {
             this.#failureStage = this.#currentStage;
+            const startupCode = error?.startupCode;
+            this.#failureCode = typeof startupCode === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(startupCode) ? startupCode : "HELPER_START_FAILED";
+            const startupRetryable = error?.retryable;
+            this.#failureRetryable = typeof startupRetryable === "boolean" ? startupRetryable : undefined;
             // A typed startup ownership fact distinguishes a proved no-spawn / closed worker
             // from an ambiguous spawn. Only the latter may latch lifecycle uncertainty.
             const ownership = error?.startupOwnership;
+            this.#failureOwnership = ownership === "no-spawn" || ownership === "closed" || ownership === "unproven" ? ownership : undefined;
             if (ownership === "no-spawn" || ownership === "closed")
                 this.#spawnOwnershipProven = ownership;
             if (this.#mayHaveSpawned && !this.#client && !this.#spawnOwnershipProven)
@@ -951,6 +967,7 @@ class AppPilotTaskLifecycle {
                 throw new Error("AppPilot trusted runtime is no longer live");
             }
             this.#stage("operation");
+            this.#effectDispatched = true;
             return factory();
         }).then(settle, reject);
         return owned;
@@ -1012,11 +1029,36 @@ class AppPilotTaskLifecycle {
     }
     /** Resolves when owned drain/publication has actually finished (or the bounded stop made a terminal decision). */
     custodySettled() { return this.#custodySettled; }
+    /** Drain a failed startup's custody without fencing the runtime; the caller replaces this lifecycle.
+     * It refuses unless ownership is proved: a captured client must close cleanly, and a spawn that
+     * was never captured must have a proved no-spawn/closed ownership fact. It also refuses after an
+     * operation boundary because that outcome is uncertain, not a pre-effect failure. */
+    async drainFailedStart() {
+        if (this.#fenced || this.#stop || this.#phase === "running" || this.#uncertain || this.#effectDispatched)
+            return false;
+        const client = this.#client;
+        if (client) {
+            const closed = await this.#closeClient(client).catch(() => false);
+            if (!closed)
+                return false;
+        }
+        else if (this.#mayHaveSpawned && !this.#spawnOwnershipProven)
+            return false;
+        this.#stage("drain");
+        try {
+            await this.#settleCustody("blocked", "LIFECYCLE_START_FAILED");
+            await this.#drainCustody("drained");
+            return this.#custodyDrained || !this.#custody || this.#custodyAdmission === undefined;
+        }
+        catch {
+            return false;
+        }
+    }
     status() {
         let phase = this.#phase;
         if (this.#fenced && this.#phase !== "clean")
             phase = this.#uncertain || this.#failures.length ? "blocked" : "stopping";
-        return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length, failureStage: this.#failureStage ?? null });
+        return Object.freeze({ phase, pendingStarts: this.#startupPending ? 1 : 0, pendingOperations: this.#operations.size, pendingHooks: this.#pendingHooks, ownershipUncertain: this.#uncertain, failureCount: this.#failures.length, failureStage: this.#failureStage ?? null, failureCode: this.#failureCode ?? null, failureRetryable: this.#failureRetryable ?? null, failureOwnership: this.#failureOwnership ?? null });
     }
     async #drainOwned() {
         this.#stage("drain");
@@ -1100,7 +1142,11 @@ class AppPilotTaskLifecycle {
     async #settleCustody(outcome, terminalCode) {
         if (!this.#custody || !this.#custodyAdmission || this.#custodyTerminal)
             return;
-        await this.#custody.terminal(this.#custodyAdmission, outcome, terminalCode);
+        // Only a blocked startup is promoted when an operation was already dispatched. The clean
+        // path publishes #custodyOutcome (shutdown/cancel/reload), never "clean"; promoting every
+        // non-clean reason would falsely mark every healthy shutdown as an uncertain delivery.
+        const effective = outcome === "blocked" && this.#effectDispatched ? "uncertain" : outcome;
+        await this.#custody.terminal(this.#custodyAdmission, effective, terminalCode);
         this.#custodyTerminal = true;
     }
     async #drainCustody(ack) {

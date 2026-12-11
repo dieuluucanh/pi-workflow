@@ -18,7 +18,7 @@ import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import os from "node:os";
 import path from "node:path";
-import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_PLAN_ACTIONS } from "../contracts.ts";
+import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_ADVERTISED_PLAN_ACTIONS } from "../contracts.ts";
 import { createAppPilotExtensionForTest } from "../index.ts";
 import { createNodeJournalNativePort, type JournalNativePort } from "../execution-journal.ts";
 import { buildLaunchCatalogEntry } from "../launch-candidates.ts";
@@ -67,7 +67,9 @@ type SpawnCalls = { count: number };
 /** A spawned worker that closes without an exit proof: ownership stays unproven and custody is held. */
 function ambiguousChild() {
   const proc: any = new EventEmitter();
-  proc.pid = 4849;
+  // Keep the pid live (the test process) so the worker close cannot be proved and the
+  // journal attempt remains held, matching an ambiguous spawn rather than a clean close.
+  proc.pid = process.pid;
   proc.stdin = new PassThrough();
   proc.stdout = new PassThrough();
   proc.stderr = new PassThrough();
@@ -541,7 +543,7 @@ test("the registered simple plan schema advertises only the sealed-plan action v
     const simple = parameters.properties.plan.anyOf[0];
     const actionUnion = simple.properties.steps.items.properties.actions.items;
     const literals: string[] = (actionUnion.anyOf ?? []).map((entry: any) => String(entry.const));
-    assert.deepEqual(literals, [...APP_PILOT_PLAN_ACTIONS], "the advertised vocabulary is derived from APP_PILOT_PLAN_ACTIONS");
+    assert.deepEqual(literals, [...APP_PILOT_ADVERTISED_PLAN_ACTIONS], "the advertised vocabulary is derived from APP_PILOT_ADVERTISED_PLAN_ACTIONS");
     assert.equal(JSON.stringify(literals).includes("describe"), false, "app_pilot_describe is a separate tool, never a plan action");
     await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
     // A full-plan ceiling outside the vocabulary is still refused by the sealed contract.

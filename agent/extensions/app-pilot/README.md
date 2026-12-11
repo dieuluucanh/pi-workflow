@@ -2,6 +2,27 @@
 
 `@dieulc/app-pilot` is an independent Pi extension for future desktop interaction. It does not depend on Workflow or Electron; it can be loaded on its own. Its package identity is `@dieulc/app-pilot`, its command is `/app-pilot`, and its reserved tools use the `app_pilot_*` namespace.
 
+## Live-action repair (2026-12-11)
+
+- **Two supported flows.** (1) Plan mode → Workflow plan → Review → handoff → Direct Build or Orchestrator; the Workflow plan is the plan. (2) Interactive Build/Default/Orchestrator directly: after `/app-pilot connect` and target selection, `app_pilot_observe` → `app_pilot_input` works from the live grant without an AppPilot sealed plan. No per-target/input/capture prompt is shown after the displayed destination is accepted.
+- **One-use observed view.** Observe returns a bounded UIA view; input binds the exact view and consumes it once. A truncated view has `complete:false` and is refused for pointer actions; capture remains a separate strict path.
+- **Frame/probe model.** A Win32 UIA input takes a native `discovery/probe` frame (exact HWND/geometry/foreground), not a full screenshot; capture and disclosure stay on the strict snapshot path. `HANDOFF_WAIT_MS` is the only foreground retry budget.
+- **Full implemented action set.** `focus`, `move`, `click`, `doubleClick`, `rightClick`, `drag`, `scroll`, `type`, `chord`, `wait`, `close`, `detach` are exposed and grantable. `type` supports newline/tab and stays verified-only; `ctrl+n` is supported. Unimplemented plan actions (`navigate`, `submit`, `delete`, `download`) are refused at seal with `PLAN_ACTION_UNSUPPORTED`.
+- **Delivered vs verified.** Observe/capture-only steps can complete on host-recorded `delivered`; mixed steps and type still require `verified`. Reports retain the distinction.
+- **Packaged Notepad/Paint (software path).** Connected allowlist and attach match package family/AUMID with `APP_IDENTITY_MISMATCH`/`APP_PACKAGED_UNSUPPORTED`; launch catalog v2 carries packaged descriptors and a `pkg:v1` digest, and packaged activation uses a fixed AUMID COM port that never stops an existing instance. The live Windows 11 Notepad/Paint matrix is **NOT RUN** (operator consent required), and COM qualification is environment-dependent.
+
+Verification for this pass: [`docs/verification-2026-12-11-app-pilot-live-action-repair.md`](../../../docs/verification-2026-12-11-app-pilot-live-action-repair.md).
+
+## Custody, connect/disconnect and input-surface repair (2026-12-11)
+
+- A failed helper start before any effect is drained when its worker close is proved; a pre-existing hold is never auto-cleared. `/app-pilot journal recover` prints the held attempt and requires the typed `ACKNOWLEDGE UNKNOWN <run>/<attempt>` phrase. `/connect` now decides on the ack-filtered admission barrier and reports the exact command.
+- `disconnect` is field-wise: unchanged AppPilot settings are restored, user edits and the launch catalog are preserved and reported, and the undo manifest is closed. A manifest from a previous Pi session is recoverable with `/app-pilot disconnect` (or the explicit `--recover-orphan` when the owner still appears live).
+- Packaged Notepad/Paint are discovered by the named allowlist and replace the classic System32 alias; `/app-pilot apps add` refuses an alias with `LAUNCH_ALIAS_FORWARDER`. To migrate an existing classic notepad entry: `/app-pilot disconnect`, `apps remove notepad`, `apps add` (packaged Notepad), `/app-pilot connect`.
+- Input no longer requires full-window unocclusion: keyboard input needs foreground + no owned modal; click/drag/scroll points must hit the target. Capture keeps the strict unoccluded rule.
+- The connected session enforces its hard action cap with `SESSION_ACTION_CAP`. An invalid connected session still falls back to per-action human consent; that is a convenience downgrade, not a silent grant.
+
+Verification for this pass: [`docs/verification-2026-12-11-app-pilot-custody-input-repair.md`](../../../docs/verification-2026-12-11-app-pilot-custody-input-repair.md).
+
 ## Readiness, publication, and package status
 
 **Unpublished. Local build only. No live gate has passed.**

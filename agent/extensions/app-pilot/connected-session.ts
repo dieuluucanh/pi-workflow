@@ -14,7 +14,13 @@ export const APP_PILOT_CONNECTED_MAX_ACTIONS = 1000 as const;
 export type AppPilotConnectedApp = Readonly<{
   id: string;
   displayName: string;
-  executableDigest: string;
+  identityKind?: "win32" | "packaged";
+  executableDigest?: string;
+  packageFullName?: string;
+  packageFamily?: string;
+  applicationUserModelId?: string;
+  packagePublisher?: string;
+  packageIdentityDigest?: string;
 }>;
 
 export type AppPilotConnectedVision = Readonly<{
@@ -25,6 +31,7 @@ export type AppPilotConnectedVision = Readonly<{
 
 export type AppPilotConnectedTarget = Readonly<{
   appId: string;
+  identityKind?: "win32" | "packaged";
   processId: number;
   processStartTime: string;
   windowHandle: string;
@@ -56,6 +63,23 @@ export type AppPilotSessionToken = Readonly<{ readonly __appPilotSessionToken: u
 
 const TOKENS = new WeakMap<object, AppPilotConnectedSession>();
 const SESSIONS = new WeakMap<object, { value: AppPilotConnectedSession }>();
+const HEX64 = /^[a-f0-9]{64}$/u;
+const PACKAGE_FULL_NAME = /^[A-Za-z0-9._~-]{1,256}$/u;
+const PACKAGE_FAMILY = /^[A-Za-z0-9._-]{3,128}$/u;
+const AUMID = /^[A-Za-z0-9._!-]{1,256}$/u;
+
+function validConnectedApp(app: AppPilotConnectedApp): boolean {
+  if (typeof app.id !== "string" || !app.id || typeof app.displayName !== "string" || !app.displayName) return false;
+  const kind = app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32");
+  const packageFields = [app.packageFullName, app.packageFamily, app.applicationUserModelId, app.packagePublisher, app.packageIdentityDigest];
+  if (kind === "win32") return typeof app.executableDigest === "string" && HEX64.test(app.executableDigest) && packageFields.every((field) => field === undefined);
+  if (kind !== "packaged" || app.executableDigest !== undefined) return false;
+  return (app.packageFullName === undefined || (typeof app.packageFullName === "string" && PACKAGE_FULL_NAME.test(app.packageFullName)))
+    && typeof app.packageFamily === "string" && PACKAGE_FAMILY.test(app.packageFamily)
+    && typeof app.applicationUserModelId === "string" && AUMID.test(app.applicationUserModelId)
+    && typeof app.packagePublisher === "string" && app.packagePublisher.length > 0 && app.packagePublisher.length <= 512
+    && typeof app.packageIdentityDigest === "string" && HEX64.test(app.packageIdentityDigest);
+}
 
 export type MintConnectedSessionInput = Readonly<{
   agentDir: string;
@@ -75,7 +99,7 @@ export function mintConnectedSession(input: MintConnectedSessionInput): Readonly
   if (typeof input.agentDir !== "string" || !input.agentDir || typeof input.piSessionId !== "string" || !input.piSessionId || input.piSessionId.length > 128) throw new TypeError("invalid session identity");
   if (!Number.isSafeInteger(input.catalogRevision) || input.catalogRevision < 1) throw new TypeError("invalid catalog revision");
   if (!Array.isArray(input.apps) || input.apps.length < 1 || input.apps.length > 64) throw new TypeError("enabled apps required");
-  if (input.apps.some((app) => !app || typeof app.id !== "string" || !app.id || typeof app.displayName !== "string" || !app.displayName || typeof app.executableDigest !== "string" || !/^[a-f0-9]{64}$/u.test(app.executableDigest))) throw new TypeError("invalid enabled app");
+  if (input.apps.some((app) => !app || !validConnectedApp(app))) throw new TypeError("invalid enabled app");
   if (typeof input.provider !== "string" || !input.provider || typeof input.model !== "string" || !input.model) throw new TypeError("active provider/model required");
   const id = randomBytes(16).toString("hex");
   const session: AppPilotConnectedSession = Object.freeze({
@@ -84,7 +108,7 @@ export function mintConnectedSession(input: MintConnectedSessionInput): Readonly
     agentDir: input.agentDir,
     piSessionId: input.piSessionId,
     catalogRevision: input.catalogRevision,
-    apps: Object.freeze(input.apps.map((app) => Object.freeze({ id: app.id, displayName: app.displayName, executableDigest: app.executableDigest }))),
+    apps: Object.freeze(input.apps.map((app) => Object.freeze({ id: app.id, displayName: app.displayName, identityKind: app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32"), ...(app.executableDigest ? { executableDigest: app.executableDigest } : {}), ...(app.packageFullName ? { packageFullName: app.packageFullName } : {}), ...(app.packageFamily ? { packageFamily: app.packageFamily } : {}), ...(app.applicationUserModelId ? { applicationUserModelId: app.applicationUserModelId } : {}), ...(app.packagePublisher ? { packagePublisher: app.packagePublisher } : {}), ...(app.packageIdentityDigest ? { packageIdentityDigest: app.packageIdentityDigest } : {}) }))),
     provider: input.provider,
     model: input.model,
     ...(input.vision ? { vision: Object.freeze({ ...input.vision }) } : {}),
@@ -138,35 +162,67 @@ export function checkConnectedSession(token: unknown, check: ConnectedSessionChe
 }
 
 export function connectedApp(session: AppPilotConnectedSession, appId: string, executableDigest?: string): AppPilotConnectedApp | undefined {
+  const match = connectedAppMatch(session, appId, executableDigest);
+  return match.ok ? match.app : undefined;
+}
+
+export type ConnectedAppIdentity = Readonly<{
+  identityKind?: "win32" | "packaged";
+  executableDigest?: string;
+  packageFullName?: string;
+  packageFamily?: string;
+  applicationUserModelId?: string;
+  packageIdentityDigest?: string;
+}>;
+export type ConnectedAppMatch = Readonly<{ ok: true; app: AppPilotConnectedApp }> | Readonly<{ ok: false; code: "APP_NOT_ENABLED" | "APP_IDENTITY_MISMATCH" | "APP_PACKAGED_UNSUPPORTED"; message: string }>;
+
+/** Match an app id plus its host-observed identity without leaking a path or accepting a sibling. */
+export function connectedAppMatch(session: AppPilotConnectedSession, appId: string, identity?: string | ConnectedAppIdentity): ConnectedAppMatch {
   const app = session.apps.find((candidate) => candidate.id === appId);
-  if (!app) return undefined;
-  if (executableDigest !== undefined && app.executableDigest !== executableDigest) return undefined;
-  return app;
+  if (!app) return Object.freeze({ ok: false as const, code: "APP_NOT_ENABLED" as const, message: "the selected app is not in the connected allowlist" });
+  if (identity === undefined) return Object.freeze({ ok: true as const, app });
+  const wanted = typeof identity === "string" ? { executableDigest: identity } : identity;
+  const kind = wanted.identityKind ?? (wanted.packageIdentityDigest || wanted.packageFamily || wanted.applicationUserModelId ? "packaged" : "win32");
+  const appKind = app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32");
+  if (kind !== appKind) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its packaged/classic identity does not" });
+  if (kind === "packaged") {
+    if (!wanted.packageFamily || !wanted.applicationUserModelId) return Object.freeze({ ok: false as const, code: "APP_PACKAGED_UNSUPPORTED" as const, message: "the packaged app identity could not be verified" });
+    if (app.packageFamily !== wanted.packageFamily || app.applicationUserModelId !== wanted.applicationUserModelId || (wanted.packageIdentityDigest !== undefined && app.packageIdentityDigest !== wanted.packageIdentityDigest)) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its package identity does not" });
+    return Object.freeze({ ok: true as const, app });
+  }
+  if (wanted.executableDigest !== undefined && app.executableDigest !== wanted.executableDigest) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its executable identity does not" });
+  return Object.freeze({ ok: true as const, app });
 }
 
 /** Stable non-secret binding id for approval records and diagnostics. */
 export function connectedAuthorityId(session: AppPilotConnectedSession, app: AppPilotConnectedApp, target: AppPilotConnectedTarget, actionCount: number): string {
-  return `connected:${createHash("sha256").update(JSON.stringify([session.id, session.catalogRevision, app.id, app.executableDigest, target.processId, target.processStartTime, target.windowHandle, session.provider, session.model, actionCount])).digest("hex")}`;
+  return `connected:${createHash("sha256").update(JSON.stringify([session.id, session.catalogRevision, app.id, app.packageIdentityDigest ?? app.executableDigest, target.processId, target.processStartTime, target.windowHandle, session.provider, session.model, actionCount])).digest("hex")}`;
 }
 
 export function connectedSummary(session: AppPilotConnectedSession): Readonly<Record<string, unknown>> {
   return Object.freeze({
     state: session.state,
-    apps: session.apps.map((app) => ({ id: app.id, displayName: app.displayName })),
+    apps: session.apps.map((app) => ({ id: app.id, displayName: app.displayName, identityKind: app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32") })),
     catalogRevision: session.catalogRevision,
     provider: session.provider,
     model: session.model,
     vision: session.vision ? { available: true, provider: session.vision.provider, model: session.vision.model, endpoint: session.vision.endpoint } : { available: false },
-    target: session.target ? { appId: session.target.appId } : null,
+    target: session.target ? { appId: session.target.appId, ...(session.target.identityKind ? { identityKind: session.target.identityKind } : {}) } : null,
     shield: session.shield,
     actionCount: session.actionCount,
     createdAt: session.createdAt,
   });
 }
 
+/** Remaining hard action budget for a connected session; never an authority extension. */
+export function connectedActionBudget(session: AppPilotConnectedSession): Readonly<{ allowed: boolean; remaining: number }> {
+  const remaining = Math.max(0, APP_PILOT_CONNECTED_MAX_ACTIONS - session.actionCount);
+  return Object.freeze({ allowed: remaining > 0, remaining });
+}
+
 export type AppPilotCommand =
   | { kind: "connect" }
-  | { kind: "disconnect" }
+  | { kind: "disconnect"; recoverOrphan?: boolean }
   | { kind: "status" }
   | { kind: "stop" }
   | { kind: "apps-list" }
@@ -175,6 +231,7 @@ export type AppPilotCommand =
   | { kind: "apps-undo" }
   | { kind: "journal-status" }
   | { kind: "journal-acknowledge"; rest: string }
+  | { kind: "journal-recover"; target?: string }
   | { kind: "authorize"; json: string }
   | { kind: "attach"; pid: number }
   | { kind: "evidence" }
@@ -186,6 +243,7 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
   if (!text || text === "status") return text === "status" ? { kind: "status" } : { kind: "help" };
   if (text === "connect") return { kind: "connect" };
   if (text === "disconnect") return { kind: "disconnect" };
+  if (text === "disconnect --recover-orphan") return { kind: "disconnect", recoverOrphan: true };
   if (text === "stop" || text === "revoke") return { kind: "stop" };
   if (text === "apps" || text === "apps list") return { kind: "apps-list" };
   if (text === "apps add") return { kind: "apps-add" };
@@ -195,6 +253,11 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
     return id ? { kind: "apps-remove", id } : { kind: "help" };
   }
   if (text === "journal" || text === "journal status") return { kind: "journal-status" };
+  if (text === "journal recover") return { kind: "journal-recover" };
+  if (text.startsWith("journal recover ")) {
+    const target = text.slice("journal recover ".length).trim();
+    return target ? { kind: "journal-recover", target } : { kind: "journal-recover" };
+  }
   if (text.startsWith("journal acknowledge ")) return { kind: "journal-acknowledge", rest: text.slice("journal acknowledge ".length).trim() };
   if (text.startsWith("authorize ")) return { kind: "authorize", json: text.slice("authorize ".length) };
   if (text.startsWith("attach ")) {
@@ -205,4 +268,4 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
   return { kind: "help" };
 }
 
-export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect|status|stop|apps [list|add|remove <id|name>|undo]|evidence. Advanced: authorize <scope JSON>, attach <pid>, journal [status|acknowledge ...].";
+export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|undo]|evidence. Advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|acknowledge ...].";

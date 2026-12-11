@@ -83,7 +83,7 @@ export class AppPilotClient {
   readonly #deadline: number;
   #nextId = 0;
   #closed = false;
-  #exitPromise: Promise<void>;
+  #exited = false;
   #stderr = "";
   #requestActive = false;
   #activeCleanup: (() => void) | undefined;
@@ -99,7 +99,7 @@ export class AppPilotClient {
   #onGuardianStop: (() => void) | undefined;
   readonly #safeStatusOnly: boolean;
   readonly #stage: ((stage: WorkerStartStage) => void) | undefined;
-  private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false, onStage?: (stage: WorkerStartStage) => void) { this.#proc = proc; this.#exitPromise = new Promise<void>((resolve) => proc.once("exit", () => resolve())); this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; this.#stage = onStage; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
+  private constructor(proc: ChildProcessWithoutNullStreams, sessionId: string, owner: string, deadline: number, cleanupGuardian?: HelperOptions["cleanupGuardian"], testTransport = false, onGuardianStop?: () => void, safeStatusOnly = false, onStage?: (stage: WorkerStartStage) => void) { this.#proc = proc; this.#sessionId = sessionId; this.#owner = owner; this.#deadline = deadline; this.#cleanupGuardian = cleanupGuardian; this.#testTransport = testTransport; this.#onGuardianStop = onGuardianStop; this.#safeStatusOnly = safeStatusOnly; this.#stage = onStage; proc.stderr.on("data", b => { this.#stderr = (this.#stderr + b.toString("utf8")).slice(-2048); }); proc.once("exit", () => { this.#exited = true; this.#grantKey?.fill(0); this.#closed = true; process.off("exit", this.#onParentExit); }); process.once("exit", this.#onParentExit); }
   readonly #onParentExit = () => { this.close(); };
   static async start(options: HelperOptions): Promise<AppPilotClient> {
     const fail = (error: unknown, ownership: "no-spawn" | "closed" | "unproven"): Error => markStartupFailure(error, ownership);
@@ -122,6 +122,7 @@ export class AppPilotClient {
     try { proc = spawnProcess(executable, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams; }
     catch (error) { throw fail(error, "no-spawn"); }
     const client = new AppPilotClient(proc, options.sessionId, randomBytes(OWNER_NONCE_BYTES).toString("hex"), deadline, options.cleanupGuardian, !!options.spawnProcess || (options.platform ?? process.platform) !== "win32", options.onGuardianStop, options.safeStatusOnly ?? false, options.onStage);
+    let spawnedGuardian: NativeGuardianClient | undefined;
     try {
       stage("handshake");
       const hello = await Promise.race([client.request("handshake"), ...(options.signal ? [new Promise<never>((_, reject) => options.signal!.addEventListener("abort", () => reject(new ProtocolError("AppPilot helper startup cancelled")), { once: true }))] : [])]);
@@ -132,14 +133,16 @@ export class AppPilotClient {
       // transports remain isolated and cannot assert native readiness.
       if (!options.safeStatusOnly && !options.cleanupGuardian && !options.spawnProcess && (options.platform ?? process.platform) === "win32" && (options.arch ?? process.arch) === "x64") {
         stage("guardian");
-        const guardian = await NativeGuardianClient.start(executable, options.sessionId, client.#owner, proc.pid!, client.#workerStartUtcTicks, ++nextGuardianGeneration, GUARDIAN_START_DEADLINE_MS);
-        client.#cleanupGuardian = guardian;
+        spawnedGuardian = await NativeGuardianClient.start(executable, options.sessionId, client.#owner, proc.pid!, client.#workerStartUtcTicks, ++nextGuardianGeneration, GUARDIAN_START_DEADLINE_MS);
+        client.#cleanupGuardian = spawnedGuardian;
       }
       client.#cleanupGuardian?.onLost?.(() => client.#onGuardianStop?.());
       return client;
     } catch (error) {
       // A spawned worker without a returned client must be closed and its exit/lease
-      // release proved before the lifecycle may report a clean partial startup.
+      // release proved before the lifecycle may report a clean partial startup. A guardian
+      // that started but was not attached to the client is stopped here as well.
+      if (spawnedGuardian && client.#cleanupGuardian !== spawnedGuardian) await spawnedGuardian.prepareStop("owner-close", 1000).catch(() => false);
       const clean = await client.closeSafely().catch(() => false);
       throw fail(error, clean ? "closed" : "unproven");
     }
@@ -251,14 +254,26 @@ export class AppPilotClient {
   async closeSafely(timeoutMs = 1000): Promise<boolean> {
     const clean = await this.#prepareStop("owner-close", timeoutMs);
     this.#terminateWorker();
-    const exited = await Promise.race([
-      this.#exitPromise.then(() => true),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-    ]);
+    const exited = await this.#proveExit(timeoutMs);
     // A proved worker exit is clean even when no guardian was created (for example a
     // failed guardian start or an injected test transport). A created guardian still
     // has to acknowledge its own stop.
     return (this.#cleanupGuardian === undefined || clean) && exited;
+  }
+  /** Prove the disposable worker is gone even if the exit event is delayed or missed. */
+  async #proveExit(timeoutMs: number): Promise<boolean> {
+    const pid = this.#proc.pid;
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.#exited || typeof this.#proc.exitCode === "number" || typeof this.#proc.signalCode === "string") return true;
+      if (!pid || !this.#pidExists(pid)) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise<void>((resolve) => { const timer = setTimeout(resolve, 25); timer.unref?.(); });
+    }
+  }
+  #pidExists(pid: number): boolean {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
   }
   async #prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs = 1000): Promise<boolean> {
     if (!this.#cleanupGuardian) return false;

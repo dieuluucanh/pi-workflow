@@ -300,21 +300,26 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
         EnsureNoCompetingWindow(target);
     }
 
-    internal static void EnsureNoCompetingWindow(WindowIdentity target)
+    private static bool HasOwnedModal(IntPtr target)
     {
         bool competing = false;
         int visited = 0;
         bool enumerationSucceeded = EnumWindows((hwnd, _) =>
         {
             if (++visited > 4096) return false;
-            if (hwnd == new IntPtr(target.Handle) || !IsWindowVisible(hwnd)) return true;
+            if (hwnd == target || !IsWindowVisible(hwnd)) return true;
             // Only an owned/modal window of the exact target competes; an independent same-PID window does not.
-            if (GetWindow(hwnd, GwOwner) != new IntPtr(target.Handle)) return true;
+            if (GetWindow(hwnd, GwOwner) != target) return true;
             competing = true;
             return true;
         }, IntPtr.Zero);
         if (!enumerationSucceeded) throw new InvalidOperationException("MODAL_STATE_UNVERIFIABLE");
-        if (competing) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW");
+        return competing;
+    }
+
+    internal static void EnsureNoCompetingWindow(WindowIdentity target)
+    {
+        if (HasOwnedModal(new IntPtr(target.Handle))) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW");
     }
 
     /// <summary>The same eligibility rule as the JS inventory: visible, titled, top-level, non-minimised, non-cloaked, positive bounds and a bounded DPI.</summary>
@@ -354,6 +359,47 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
     }
 
     private static bool Intersects(PhysicalRect a, NativeRect b) => Math.Max(a.X, b.Left) < Math.Min((long)a.X + a.Width, b.Right) && Math.Max(a.Y, b.Top) < Math.Min((long)a.Y + a.Height, b.Bottom);
+
+    internal readonly record struct InputPoint(int X, int Y, bool Inside, bool HitsTargetProcess);
+
+    /// <summary>Pure input-surface decision. Keyboard input never requires full-window unocclusion.</summary>
+    internal static string? EvaluateInputSurface(WindowEntry w, bool foregroundRequired, IReadOnlyList<InputPoint> points, bool ownedModal)
+    {
+        if (!w.Visible) return "WINDOW_NOT_VISIBLE";
+        if (w.Minimized) return "WINDOW_MINIMIZED";
+        if (w.Cloaked) return "WINDOW_CLOAKED";
+        if (w.Monitor is null || w.Bounds.Width <= 0 || w.Bounds.Height <= 0) return "GEOMETRY_UNVERIFIABLE";
+        if (foregroundRequired && !w.Foreground) return "FOREGROUND_DRIFT";
+        if (ownedModal) return "UNAPPROVED_MODAL_OR_WINDOW";
+        foreach (var point in points)
+        {
+            if (!point.Inside) return "INPUT_POINT_OUT_OF_BOUNDS";
+            if (!point.HitsTargetProcess) return "POINT_COVERED";
+        }
+        return null;
+    }
+
+    /// <summary>Input surface: foreground/no-owned-modal always; only pointer points must be visible.</summary>
+    internal static void EnsureInputSurface(WindowEntry w, (int X, int Y)? point, (int X, int Y)? endPoint = null, bool foregroundRequired = true)
+    {
+        var points = new List<InputPoint>();
+        if (point is { } p) points.Add(InputPointAt(w, p.X, p.Y));
+        if (endPoint is { } e) points.Add(InputPointAt(w, e.X, e.Y));
+        var failure = EvaluateInputSurface(w, foregroundRequired, points, HasOwnedModal(new IntPtr(w.Identity.Handle)));
+        if (failure is not null) throw new InvalidOperationException(failure);
+    }
+
+    private static InputPoint InputPointAt(WindowEntry w, int x, int y)
+    {
+        var inside = x >= w.Bounds.X && y >= w.Bounds.Y && (long)x < (long)w.Bounds.X + w.Bounds.Width && (long)y < (long)w.Bounds.Y + w.Bounds.Height;
+        bool hits = false;
+        if (inside)
+        {
+            var hit = WindowFromPoint(new POINT { X = x, Y = y });
+            if (hit != IntPtr.Zero) { GetWindowThreadProcessId(hit, out uint pid); hits = pid == w.Identity.ProcessId; }
+        }
+        return new InputPoint(x, y, inside, hits);
+    }
 
     internal static void EnsureSafeContext(WindowIdentity target)
     {
@@ -450,6 +496,8 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int GetPackageFamilyName(IntPtr process, ref uint length, System.Text.StringBuilder? familyName);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, System.Text.StringBuilder? applicationUserModelId);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int max);
     [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);

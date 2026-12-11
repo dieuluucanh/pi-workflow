@@ -25,7 +25,7 @@ internal static class NativeCrashFixture
         public void EnsureSafeDesktop(WindowIdentity target) => _real.EnsureSafeDesktop(target);
         public void EnsureNoUnapprovedModal(WindowIdentity target) => _real.EnsureNoUnapprovedModal(target);
         public WindowEntry? Current(WindowIdentity identity) => _real.Current(identity);
-        public void EnsureInteractionSurface(WindowEntry window) => _real.EnsureInteractionSurface(window);
+        public void EnsureInteractionSurface(WindowEntry window, InputRequest request) => _real.EnsureInteractionSurface(window, request);
         public bool Focus(long hwnd) => _real.Focus(hwnd);
         public bool Close(long hwnd) => _real.Close(hwnd);
         public void Wait(int milliseconds, CancellationToken cancellationToken) => _real.Wait(milliseconds, cancellationToken);

@@ -387,7 +387,7 @@ export function createAppPilotRoleCeiling(callback: LiveRoleCeiling): LiveRoleCe
  * The single post-binding launch confirmation: the full grant prompt plus the exact launch
  * entry/image identity. The old pre-create launch text is intentionally not used.
  */
-export function launchGrantPrompt(scope: ConsentScope, launch: Readonly<{ entryId: string; executable: string; fileDigest: string; publisher: string; signer: string; catalogRevision: number; generation: number }>): ConsentPrompt {
+export function launchGrantPrompt(scope: ConsentScope, launch: Readonly<{ entryId: string; identityKind?: "win32" | "packaged"; executable: string; fileDigest?: string; packageFamily?: string; applicationUserModelId?: string; packageIdentityDigest?: string; publisher: string; signer: string; catalogRevision: number; generation: number }>): ConsentPrompt {
   const base = promptFor(scope);
   return Object.freeze({
     ...base,
@@ -396,7 +396,9 @@ export function launchGrantPrompt(scope: ConsentScope, launch: Readonly<{ entryI
       "",
       `Launch catalog: ${launch.entryId} (catalog revision ${launch.catalogRevision}, generation ${launch.generation})`,
       `Launch executable: ${launch.executable}`,
-      `Launch SHA-256: ${launch.fileDigest}`,
+      ...(launch.identityKind === "packaged"
+        ? [`Launch package: ${launch.packageFamily ?? "unknown"} / ${launch.applicationUserModelId ?? "unknown"}`, `Launch package digest: ${launch.packageIdentityDigest ?? "unverified"}`]
+        : [`Launch SHA-256: ${launch.fileDigest ?? "unverified"}`]),
       `Launch publisher/signer: ${launch.publisher || "digest-only"} / ${launch.signer || "digest-only"}`,
       "The model supplied no path, arguments, digest or signer. Cancel to stop only the exact process this attempt created.",
     ].join("\n"),

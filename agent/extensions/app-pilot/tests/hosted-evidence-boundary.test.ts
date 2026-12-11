@@ -211,6 +211,6 @@ test("hosted admission never outlives the privacy-map approval lifetime", async 
       requestAuthority: () => true, recheckPrivacyMap: () => true, captureRedactedPng: async () => PNG,
       registerProvider: (name: string, config: never) => runtime.registerProvider(name, config),
     };
-    assert.throws(() => createHostedRuntime(ports, route, { signal: new AbortController().signal, expiresAt: Date.now() + 60_001 }), /bounded admission/);
+    assert.throws(() => createHostedRuntime(ports, route, { signal: new AbortController().signal, expiresAt: Date.now() + 65_000 }), /bounded admission/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

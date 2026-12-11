@@ -83,6 +83,8 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   #fenced = false;
   #mayHaveSpawned = false;
   #uncertain = false;
+  /** A native operation boundary was crossed; its outcome can never be reported as no-delivery. */
+  #effectDispatched = false;
   #phase: LifecyclePhase = "starting";
   #currentStage: LifecycleStage = "preflight";
   #failureStage: LifecycleStage | undefined;
@@ -220,6 +222,7 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
         throw new Error("AppPilot trusted runtime is no longer live");
       }
       this.#stage("operation");
+      this.#effectDispatched = true;
       return factory();
     }).then(settle, reject);
     return owned;
@@ -274,9 +277,17 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   /** Resolves when owned drain/publication has actually finished (or the bounded stop made a terminal decision). */
   custodySettled(): Promise<void> { return this.#custodySettled; }
 
-  /** Drain a failed startup's custody without fencing the runtime; the caller replaces this lifecycle. */
+  /** Drain a failed startup's custody without fencing the runtime; the caller replaces this lifecycle.
+   * It refuses unless ownership is proved: a captured client must close cleanly, and a spawn that
+   * was never captured must have a proved no-spawn/closed ownership fact. It also refuses after an
+   * operation boundary because that outcome is uncertain, not a pre-effect failure. */
   async drainFailedStart(): Promise<boolean> {
-    if (this.#fenced || this.#stop || this.#client || this.#phase === "running") return false;
+    if (this.#fenced || this.#stop || this.#phase === "running" || this.#uncertain || this.#effectDispatched) return false;
+    const client = this.#client;
+    if (client) {
+      const closed = await this.#closeClient(client).catch(() => false);
+      if (!closed) return false;
+    } else if (this.#mayHaveSpawned && !this.#spawnOwnershipProven) return false;
     this.#stage("drain");
     try {
       await this.#settleCustody("blocked", "LIFECYCLE_START_FAILED");
@@ -352,7 +363,11 @@ export class AppPilotTaskLifecycle<C extends TaskLifecycleClient> {
   /** Publish one terminal receipt; idempotent and never awaited from inside a cleanup hook. */
   async #settleCustody(outcome: TaskCustodyOutcome, terminalCode: string): Promise<void> {
     if (!this.#custody || !this.#custodyAdmission || this.#custodyTerminal) return;
-    await this.#custody.terminal(this.#custodyAdmission, outcome, terminalCode);
+    // Only a blocked startup is promoted when an operation was already dispatched. The clean
+    // path publishes #custodyOutcome (shutdown/cancel/reload), never "clean"; promoting every
+    // non-clean reason would falsely mark every healthy shutdown as an uncertain delivery.
+    const effective: TaskCustodyOutcome = outcome === "blocked" && this.#effectDispatched ? "uncertain" : outcome;
+    await this.#custody.terminal(this.#custodyAdmission, effective, terminalCode);
     this.#custodyTerminal = true;
   }
 

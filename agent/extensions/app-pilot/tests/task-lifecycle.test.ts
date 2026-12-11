@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AppPilotTaskLifecycle, type HelperDescriptor, type LifecycleHost, type TaskLifecycleClient } from "../task-lifecycle.ts";
+import { AppPilotTaskLifecycle, type HelperDescriptor, type LifecycleHost, type TaskCustody, type TaskCustodyAdmission, type TaskCustodyOutcome, type TaskLifecycleClient } from "../task-lifecycle.ts";
 
 type Signals = { entered: Promise<void>; release(): void };
 function signal(): Signals {
@@ -244,4 +244,71 @@ test("a terminal publication failure keeps custody and reports blocked, never cl
   await assert.rejects(owner.stopAndDrain(), /terminal publication failed/);
   assert.equal(terminalCalls, 1);
   assert.equal(owner.status().phase, "blocked", "an unpublished terminal receipt is not a clean shutdown");
+});
+
+function custodyRecorder(): { calls: string[]; custody: TaskCustody } {
+  const calls: string[] = [];
+  return {
+    calls,
+    custody: {
+      admit: async () => ({ id: "custody-1", durable: true, replayable: false }),
+      terminal: async (_admission: TaskCustodyAdmission, outcome: TaskCustodyOutcome) => { calls.push(`terminal:${outcome}`); },
+      drain: async (_admission: TaskCustodyAdmission, ack: "drained" | "cleanup-uncertain" | "not-supported") => { calls.push(`drain:${ack}`); },
+      fence: () => {},
+    },
+  };
+}
+
+test("a captured-client grant-init failure drains blocked after a proved close", timeout, async () => {
+  const client = new RecordingClient();
+  const rec = custodyRecorder();
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({
+    host: host({ initialize: async () => { throw new Error("grant-init failed"); } }, client),
+    deadlineMs: 500,
+    closeTimeoutMs: 100,
+    custody: rec.custody,
+  });
+  await assert.rejects(owner.start(descriptor()), /grant-init failed/);
+  assert.equal(await owner.drainFailedStart(), true);
+  assert.equal(client.closeCalls, 1);
+  assert.deepEqual(rec.calls, ["terminal:blocked", "drain:drained"]);
+});
+
+test("a captured-client grant-init failure with an unproved close stays held", timeout, async () => {
+  const client = new RecordingClient();
+  client.closeResult = false;
+  const rec = custodyRecorder();
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({
+    host: host({ initialize: async () => { throw new Error("grant-init failed"); } }, client),
+    deadlineMs: 500,
+    closeTimeoutMs: 100,
+    custody: rec.custody,
+  });
+  await assert.rejects(owner.start(descriptor()), /grant-init failed/);
+  assert.equal(await owner.drainFailedStart(), false);
+  assert.deepEqual(rec.calls, ["terminal:blocked"]);
+});
+
+test("a no-client unproved spawn refuses to drain", timeout, async () => {
+  const rec = custodyRecorder();
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({
+    host: host({ start: async () => { throw startupError("unproven"); } }),
+    deadlineMs: 500,
+    closeTimeoutMs: 100,
+    custody: rec.custody,
+  });
+  await assert.rejects(owner.start(descriptor()));
+  assert.equal(await owner.drainFailedStart(), false);
+  assert.deepEqual(rec.calls, ["terminal:uncertain"]);
+});
+
+test("a clean drain after a dispatched effect publishes shutdown, never uncertain", timeout, async () => {
+  const rec = custodyRecorder();
+  const owner = new AppPilotTaskLifecycle<RecordingClient>({ host: host(), deadlineMs: 500, closeTimeoutMs: 100, custody: rec.custody });
+  await owner.start(descriptor());
+  await owner.runOwned(async () => undefined);
+  await owner.stopAndDrain("shutdown");
+  assert.ok(rec.calls.includes("terminal:shutdown"));
+  assert.equal(rec.calls.includes("terminal:uncertain"), false);
+  assert.ok(rec.calls.includes("drain:drained"));
 });

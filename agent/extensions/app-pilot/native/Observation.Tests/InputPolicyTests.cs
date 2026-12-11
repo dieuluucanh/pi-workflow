@@ -36,11 +36,12 @@ internal static class InputPolicyTests
         public Action? OnFocus;
         public uint Accepted = uint.MaxValue;
         public int Sends;
+        public int SurfaceCalls;
         public List<NativeInput.InputRecord> Last = [];
         public void EnsureSafeDesktop(WindowIdentity target) { if (!Safe) throw new InvalidOperationException("SECURE_DESKTOP"); }
         public void EnsureNoUnapprovedModal(WindowIdentity target) { if (Modal) throw new InvalidOperationException("UNAPPROVED_MODAL_OR_WINDOW"); }
         public WindowEntry? Current(WindowIdentity identity) => Entry;
-        public void EnsureInteractionSurface(WindowEntry window) { OnSurface?.Invoke(); }
+        public void EnsureInteractionSurface(WindowEntry window, InputRequest request) { SurfaceCalls++; OnSurface?.Invoke(); }
         public bool Focus(long hwnd) { OnFocus?.Invoke(); return true; }
         public uint Send(IReadOnlyList<NativeInput.InputRecord> records) { Sends++; Last = records.ToList(); OnSend?.Invoke(); return Accepted == uint.MaxValue ? (uint)records.Count : Accepted; }
         public void Wait(int milliseconds, CancellationToken cancellationToken) { }
@@ -184,6 +185,28 @@ internal static class InputPolicyTests
         if (result.Code != "FOCUS_UNVERIFIED" || platform.Sends != 0)
             throw new Exception($"bounded focus failure did not propagate before SendInput: {result.Code}, sends={platform.Sends}");
         Console.WriteLine("PASS: type focus containment requires the target top-level HWND (not PID), refuses password/offscreen/foreign focus, and returns FOCUS_UNVERIFIED when UIA focus is unavailable");
+
+        var surfaceEntry = Entry();
+        if (WindowObservation.EvaluateInputSurface(surfaceEntry, true, Array.Empty<WindowObservation.InputPoint>(), false) is not null) throw new Exception("keyboard input with no full-window occlusion check was refused");
+        var hiddenEntry = Entry(foreground: false);
+        if (WindowObservation.EvaluateInputSurface(hiddenEntry, true, Array.Empty<WindowObservation.InputPoint>(), false) != "FOREGROUND_DRIFT") throw new Exception("keyboard input without foreground was not refused");
+        if (WindowObservation.EvaluateInputSurface(hiddenEntry, false, Array.Empty<WindowObservation.InputPoint>(), false) is not null) throw new Exception("focus/detach drift exception was not honored");
+        if (WindowObservation.EvaluateInputSurface(surfaceEntry, true, [new WindowObservation.InputPoint(0, 30, false, true)], false) != "INPUT_POINT_OUT_OF_BOUNDS") throw new Exception("outside pointer was not refused");
+        if (WindowObservation.EvaluateInputSurface(surfaceEntry, true, [new WindowObservation.InputPoint(0, 30, true, false)], false) != "POINT_COVERED") throw new Exception("covered pointer was not refused");
+        if (WindowObservation.EvaluateInputSurface(surfaceEntry, true, Array.Empty<WindowObservation.InputPoint>(), true) != "UNAPPROVED_MODAL_OR_WINDOW") throw new Exception("owned modal was not refused");
+        Console.WriteLine("PASS: input surface allows keyboard input without full-window unocclusion, refuses covered points/owned modals, and keeps the focus drift exception");
+
+        var surfacePlatform = new FakePlatform(Entry());
+        var surfaceInput = new NativeInput(new Permit(), surfacePlatform, new FakeGuardian(), new FakePostcondition(PostconditionState.Unverified));
+        surfaceInput.Execute(new("type", Frame(), Text: "x"));
+        if (surfacePlatform.SurfaceCalls < 1) throw new Exception($"type did not use the input surface: {surfacePlatform.SurfaceCalls}");
+        surfacePlatform.SurfaceCalls = 0;
+        surfaceInput.Execute(new("focus", Frame()));
+        if (surfacePlatform.SurfaceCalls != 1) throw new Exception($"focus did not use the input surface after focus: {surfacePlatform.SurfaceCalls}");
+        surfacePlatform.SurfaceCalls = 0;
+        surfaceInput.Execute(new("detach", Frame()));
+        if (surfacePlatform.SurfaceCalls != 0) throw new Exception("detach did not keep the drift exception");
+        Console.WriteLine("PASS: type uses the input surface; focus/detach keep the drift exception");
     }
 
     private static void AssertPartialSingleSend(InputRequest request, int expectedRecords)

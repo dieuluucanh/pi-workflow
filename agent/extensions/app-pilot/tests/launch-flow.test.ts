@@ -30,6 +30,8 @@ import {
   type LaunchProcessInspection,
   type LaunchProcessPort,
   type LaunchWindowRecord,
+  type PackagedLaunchInspection,
+  type PackagedLaunchPort,
   type LocalTargetInventoryPort,
 } from "../launch-flow.ts";
 
@@ -385,4 +387,88 @@ test("the unavailable production ports and an uncertain create never claim a lau
 test("binding preflight matches the catalog entry used by the flow", () => {
   const current = catalog();
   assert.equal(verifyLaunchCatalogBinding(entry(current), observed()).ok, true);
+});
+
+test("packaged activation uses the fixed package identity, never stops an existing instance, and cleans only the created process", async () => {
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const packagedEntry = {
+    id: "notepad",
+    revision: 1,
+    identityKind: "packaged",
+    descriptor: { appId: "notepad", kind: "registered-app", packageFamily: family, applicationUserModelId: aumid, publisher: PUBLISHER, args: [] },
+    packageIdentityDigest: sha("package-bytes"),
+    signature: { mode: "authenticode", publisher: PUBLISHER, signer: SIGNER },
+  };
+  const current = catalog({ version: 2, revision: 1, entries: [packagedEntry] });
+  const window: LaunchWindowRecord = { windowHandle: "123456", visible: true, processId: PID, processStartUtcTicks: TICKS };
+  const baseInspection: PackagedLaunchInspection = {
+    processId: PID,
+    processStartUtcTicks: TICKS,
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: family,
+    packagePublisher: PUBLISHER,
+    authenticode: { valid: true, publisher: PUBLISHER, signer: SIGNER },
+    sessionId: "session-1",
+    contained: true,
+    elevated: false,
+  };
+  function packagedPort(options: { running?: Readonly<{ processId: number; processStartUtcTicks: string }>; windows?: readonly LaunchWindowRecord[]; inspection?: Partial<PackagedLaunchInspection>; proveStopped?: boolean } = {}) {
+    let activations = 0;
+    const stops: (readonly [number, string])[] = [];
+    const port: PackagedLaunchPort = {
+      async running() { return options.running; },
+      async activate() { activations += 1; return { processId: PID, processStartUtcTicks: TICKS }; },
+      async inspect() { return { ...baseInspection, ...options.inspection }; },
+      async windows() { return options.windows ?? [window]; },
+      async stop(processId, ticks) { stops.push([processId, ticks] as const); },
+      async proveStopped() { return options.proveStopped ?? true; },
+    };
+    return { port, stops, activations: () => activations };
+  }
+  async function run(options: Parameters<typeof packagedPort>[0] = {}) {
+    const p = packagedPort(options);
+    const found = resolveLaunchCatalogEntry(current, "notepad");
+    if (!found.ok) throw new Error(found.error);
+    const ledger = new LaunchApprovalLedger();
+    const receipt = ledger.issue({ generation: 3, binding: launchApprovalBinding(found.value, current) }).receipt;
+    const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "notepad", approvalReceipt: receipt, ledger, identity: UNAVAILABLE_LAUNCH_IDENTITY_GUARD, process: UNAVAILABLE_LAUNCH_PROCESS_PORT, packaged: p.port, now: () => 9 });
+    return { outcome, p };
+  }
+
+  const success = await run();
+  assert.equal(success.outcome.ok, true, success.outcome.ok ? "" : success.outcome.code);
+  if (success.outcome.ok) {
+    assert.equal(success.outcome.launch.identityKind, "packaged");
+    assert.equal(success.outcome.launch.packageFamily, family);
+    assert.equal(success.outcome.launch.applicationUserModelId, aumid);
+    assert.equal(success.outcome.launch.fileDigest, undefined);
+  }
+  assert.equal(success.p.activations(), 1);
+
+  const existing = await run({ running: { processId: 777, processStartUtcTicks: TICKS } });
+  assert.equal(existing.outcome.ok === false ? existing.outcome.code : "ok", "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+  assert.equal(existing.p.activations(), 0);
+  assert.equal(existing.p.stops.length, 0);
+
+  const zero = await run({ windows: [] });
+  assert.equal(zero.outcome.ok === false ? zero.outcome.code : "ok", "LAUNCH_WINDOW_NOT_FOUND");
+  assert.equal(zero.outcome.ok === false ? zero.outcome.delivery : "", "created-and-stopped");
+  assert.deepEqual(zero.p.stops, [[PID, TICKS]]);
+
+  const ambiguous = await run({ windows: [window, { ...window, windowHandle: "654321" }] });
+  assert.equal(ambiguous.outcome.ok === false ? ambiguous.outcome.code : "ok", "LAUNCH_WINDOW_AMBIGUOUS");
+
+  const mismatch = await run({ inspection: { packageFamily: "Microsoft.Paint_8wekyb3d8bbwe" } });
+  assert.equal(mismatch.outcome.ok === false ? mismatch.outcome.code : "ok", "LAUNCH_PACKAGED_IDENTITY");
+  assert.deepEqual(mismatch.p.stops, [[PID, TICKS]]);
+
+  const alias = await run({ inspection: { aliasForwarder: true } });
+  assert.equal(alias.outcome.ok === false ? alias.outcome.code : "ok", "LAUNCH_ALIAS_FORWARDER");
+
+  const elevated = await run({ inspection: { elevated: true } });
+  assert.equal(elevated.outcome.ok === false ? elevated.outcome.code : "ok", "LAUNCH_PACKAGED_IDENTITY");
+
+  const unproved = await run({ windows: [], proveStopped: false });
+  assert.equal(unproved.outcome.ok === false ? unproved.outcome.delivery : "", "created-cleanup-uncertain");
 });

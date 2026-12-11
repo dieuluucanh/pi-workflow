@@ -132,6 +132,14 @@ export type JournalBlockedCode =
   | "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"
   | "JOURNAL_ACKNOWLEDGEMENT_REPLAY";
 
+/** One durable custody barrier as reported by a read-only inspection. */
+export type JournalHold = Readonly<{
+  code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA";
+  run: string | null;
+  attempt: string | null;
+  ref: string;
+}>;
+
 export class JournalError extends Error {
   readonly code: JournalBlockedCode;
   constructor(code: JournalBlockedCode, message: string) {
@@ -686,6 +694,8 @@ export type JournalAttemptState = Readonly<{
   attempt: string;
   status: "empty" | "open" | "undrained" | "settled" | "torn" | "corrupt";
   records: readonly { record: JournalRecordType; sequence: number; digest: string; issuedAt: number; code: string }[];
+  /** Terminal outcome/delivery when a terminal record exists (optional for older readers). */
+  terminal?: Readonly<{ code: string; outcome: JournalOutcome | null; delivery: JournalDelivery | null }> | null;
   bytes: number;
   reservationBytes: number;
   released: boolean;
@@ -699,7 +709,9 @@ export type JournalStoreState = Readonly<{
   /** False only for a read-only inspection of a root that does not exist yet. */
   storePresent: boolean;
   attempts: readonly JournalAttemptState[];
-  holds: readonly { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[];
+  holds: readonly JournalHold[];
+  /** The actual admission barrier (ack-filtered holds); unlike custody, an acknowledged hold is excluded. */
+  admission: Readonly<{ blocked: boolean; holds: readonly JournalHold[] }>;
   usedBytes: number;
   reservedBytes: number;
   tempBytes: number;
@@ -731,7 +743,7 @@ type JournalRecord = Readonly<{
 
 type Scan = Readonly<{
   attempts: readonly JournalAttemptState[];
-  holds: readonly { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[];
+  holds: readonly JournalHold[];
   /** Held attempts whose outcome a human explicitly acknowledged as unknown. */
   acknowledged: ReadonlySet<string>;
   usedBytes: number;
@@ -1247,7 +1259,7 @@ export class AppPilotExecutionJournal {
   }
 
   async #scanLocked(readOnly = false): Promise<Scan> {
-    const holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[] = [];
+    const holds: JournalHold[] = [];
     const attempts: JournalAttemptState[] = [];
     const acknowledged = new Set<string>();
     let usedBytes = 0, reservedBytes = 0, reservedOwnBytes = 0, tempBytes = 0, markerBytes = 0;
@@ -1301,7 +1313,7 @@ export class AppPilotExecutionJournal {
     return Object.freeze({ attempts: Object.freeze(attempts), holds: Object.freeze(visibleHolds), acknowledged: Object.freeze(acknowledged), usedBytes, reservedBytes, reservedOwnBytes, tempBytes, markerBytes });
   }
 
-  async #classifyAttempt(run: string, attempt: string, directory: string, entries: readonly { name: string; kind: string; size: number }[], holds: { code: JournalBlockedCode | "JOURNAL_TORN_WRITE" | "JOURNAL_UNCLASSIFIABLE_METADATA"; run: string | null; attempt: string | null; ref: string }[], readOnly = false): Promise<{ state: JournalAttemptState; bytes: number; reservationBytes: number; tempBytes: number }> {
+  async #classifyAttempt(run: string, attempt: string, directory: string, entries: readonly { name: string; kind: string; size: number }[], holds: JournalHold[], readOnly = false): Promise<{ state: JournalAttemptState; bytes: number; reservationBytes: number; tempBytes: number }> {
     const records = new Map<number, JournalRecord>();
     const temps: { name: string; size: number }[] = [];
     let bytes = 0, tempBytes = 0, other = false;
@@ -1361,7 +1373,7 @@ export class AppPilotExecutionJournal {
       holds.push({ code: "JOURNAL_ATTEMPT_CAP_EXCEEDED", run, attempt, ref: sha256(`${run}/${attempt}`) });
     }
     return Object.freeze({
-      state: Object.freeze({ run, attempt, status, records: Object.freeze(ordered.map((record) => Object.freeze({ record: record.record, sequence: record.sequence, digest: record.digest, issuedAt: record.issuedAt, code: record.code }))), bytes, reservationBytes, released, codes: Object.freeze(codes) }),
+      state: Object.freeze({ run, attempt, status, records: Object.freeze(ordered.map((record) => Object.freeze({ record: record.record, sequence: record.sequence, digest: record.digest, issuedAt: record.issuedAt, code: record.code }))), terminal: records.get(2) ? Object.freeze({ code: records.get(2)!.code, outcome: records.get(2)!.outcome, delivery: records.get(2)!.delivery }) : null, bytes, reservationBytes, released, codes: Object.freeze(codes) }),
       bytes, reservationBytes, tempBytes,
     });
   }
@@ -1405,6 +1417,7 @@ export class AppPilotExecutionJournal {
       rootDigest: sha256(this.root),
       attempts: scan.attempts,
       holds,
+      admission: Object.freeze({ blocked: scan.holds.length > 0, holds: Object.freeze([...scan.holds]) }),
       usedBytes: scan.usedBytes,
       reservedBytes: scan.reservedBytes,
       tempBytes: scan.tempBytes,
@@ -1423,6 +1436,7 @@ export class AppPilotExecutionJournal {
       rootDigest: sha256(this.root),
       attempts: Object.freeze([]),
       holds: Object.freeze([]),
+      admission: Object.freeze({ blocked: false, holds: Object.freeze([]) }),
       usedBytes: 0,
       reservedBytes: 0,
       tempBytes: 0,
@@ -1592,8 +1606,10 @@ function journalOutcome(outcome: TaskCustodyOutcome): JournalOutcome {
   return outcome;
 }
 function journalDelivery(outcome: TaskCustodyOutcome): JournalDelivery {
-  return outcome === "uncertain" || outcome === "blocked" ? "uncertain" : "none";
+  // `blocked` is a pre-effect refusal. The lifecycle promotes a blocked outcome to uncertain
+  // when an operation boundary was crossed, so only `uncertain` can mean uncertain delivery.
+  return outcome === "uncertain" ? "uncertain" : "none";
 }
-function terminalFromLifecycle(outcome: TaskCustodyOutcome, terminalCode: string): JournalTerminalInput {
+export function terminalFromLifecycle(outcome: TaskCustodyOutcome, terminalCode: string): JournalTerminalInput {
   return { outcome: journalOutcome(outcome), delivery: journalDelivery(outcome), code: code(terminalCode) };
 }

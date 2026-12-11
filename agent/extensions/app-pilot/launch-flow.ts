@@ -65,6 +65,11 @@ export type LaunchFlowRefusalCode =
   | "LAUNCH_SIGNATURE_INVALID"
   | "LAUNCH_PUBLISHER_UNVERIFIED"
   | "LAUNCH_SINGLE_INSTANCE_HANDOFF_UNPROVABLE"
+  | "LAUNCH_ALIAS_FORWARDER"
+  | "LAUNCH_PACKAGED_IDENTITY"
+  | "LAUNCH_HANDOFF_REQUIRES_ATTACH"
+  | "LAUNCH_PACKAGE_QUERY_FAILED"
+  | "APP_IDENTITY_MISMATCH"
   | "LAUNCH_FIXTURE_NOT_AUTHORIZED"
   | AppPilotLaunchCatalogRefusalCode
   | LaunchRevisionRefusalCode;
@@ -225,6 +230,31 @@ export interface LaunchProcessPort {
   proveStopped(processId: number, processStartUtcTicks: string): Promise<boolean>;
 }
 
+export interface PackagedLaunchInspection {
+  readonly processId: number;
+  readonly processStartUtcTicks: string;
+  readonly packageFullName: string;
+  readonly packageFamily: string;
+  readonly packagePublisher: string;
+  readonly authenticode: LaunchObservedAuthenticode | null;
+  readonly sessionId: string;
+  readonly contained: boolean;
+  readonly elevated: boolean;
+  /** The activation resolved through the classic alias/forwarder instead of the package entry. */
+  readonly aliasForwarder?: boolean;
+}
+
+export interface PackagedLaunchPort {
+  /** Existing instance detection; never stop or restart this process. */
+  running(entry: AppPilotLaunchCatalogEntry): Promise<Readonly<{ processId: number; processStartUtcTicks: string }> | undefined>;
+  /** Activate only the catalog-pinned package AUMID. */
+  activate(entry: AppPilotLaunchCatalogEntry): Promise<Readonly<{ processId: number; processStartUtcTicks: string }>>;
+  inspect(entry: AppPilotLaunchCatalogEntry, processId: number): Promise<PackagedLaunchInspection | undefined>;
+  windows(processId: number): Promise<readonly LaunchWindowRecord[]>;
+  stop(processId: number, processStartUtcTicks: string): Promise<void>;
+  proveStopped(processId: number, processStartUtcTicks: string): Promise<boolean>;
+}
+
 export interface LaunchApprovalUI {
   confirm(prompt: Readonly<{ title: string; message: string }>): Promise<boolean>;
 }
@@ -238,7 +268,11 @@ export interface BoundedLaunchReceipt {
   readonly processId: number;
   readonly processStartUtcTicks: string;
   readonly windowHandle: string;
-  readonly fileDigest: string;
+  readonly identityKind?: "win32" | "packaged";
+  readonly fileDigest?: string;
+  readonly packageFamily?: string;
+  readonly applicationUserModelId?: string;
+  readonly packageIdentityDigest?: string;
   readonly publisher: string | null;
   readonly signer: string | null;
   readonly startedAt: number;
@@ -345,6 +379,95 @@ async function cleanupCreatedLaunch(input: {
   return proved ? "created-and-stopped" : "created-cleanup-uncertain";
 }
 
+async function launchPackagedApprovedCatalogEntry(input: {
+  readonly catalog: AppPilotLaunchCatalog;
+  readonly entryId: string;
+  readonly approvalReceipt?: unknown;
+  readonly ledger?: LaunchApprovalLedger;
+  readonly packaged?: PackagedLaunchPort;
+  readonly interlock?: Pick<AppPilotLaunchRevisionInterlock, "requirePinnedEntry" | "pin">;
+  readonly now?: () => number;
+}): Promise<LaunchOutcome> {
+  const notCreated = (code: LaunchFlowRefusalCode, error: string): LaunchOutcome => ({ ok: false, code, error, delivery: "not-created" });
+  const resolved = resolveLaunchCatalogEntry(input.catalog, input.entryId);
+  if (!resolved.ok) return notCreated("LAUNCH_ENTRY_UNKNOWN", resolved.error);
+  const entry = resolved.value;
+  if (entry.identityKind !== "packaged") return notCreated("LAUNCH_PACKAGED_IDENTITY", "the catalog entry is not a packaged application");
+  if (!input.packaged) return notCreated("LAUNCH_BACKEND_UNAVAILABLE", "no packaged activation port is qualified");
+  let pinnedGeneration: number | undefined;
+  if (input.interlock) {
+    const gate = input.interlock.requirePinnedEntry(entry.id);
+    if (!gate.ok) return notCreated(gate.code, gate.error);
+    if (gate.value.catalogDigest !== input.catalog.digest || gate.value.catalogRevision !== input.catalog.revision) return notCreated("LAUNCH_APPROVAL_BINDING_CHANGED", "the supplied catalog is not the pinned running selection");
+    pinnedGeneration = gate.value.generation;
+  }
+  if (input.ledger && input.approvalReceipt !== undefined) {
+    const inspected = input.ledger.inspect(input.approvalReceipt);
+    if (!inspected.live) return notCreated(inspected.code, inspected.error);
+    if (pinnedGeneration !== undefined && inspected.generation !== pinnedGeneration) return notCreated("LAUNCH_APPROVAL_STALE_GENERATION", "the approval belongs to a prior generation; fresh admission and approval are required");
+  }
+  let running: Readonly<{ processId: number; processStartUtcTicks: string }> | undefined;
+  try { running = await input.packaged.running(entry); }
+  catch (error) { return notCreated("LAUNCH_PACKAGE_QUERY_FAILED", error instanceof Error ? error.message : "the installed package query failed"); }
+  if (running) return notCreated("LAUNCH_HANDOFF_REQUIRES_ATTACH", "an existing instance is already running; attach to it instead of restarting or stopping it");
+  const binding = launchApprovalBinding(entry, input.catalog);
+  if (input.ledger && input.approvalReceipt !== undefined) {
+    const consumed = input.ledger.consume(input.approvalReceipt, binding);
+    if (!consumed.ok) return notCreated(consumed.code, consumed.error);
+  }
+  let created: Readonly<{ processId: number; processStartUtcTicks: string }>;
+  try { created = await input.packaged.activate(entry); }
+  catch (error) { return { ok: false, code: "LAUNCH_CREATE_FAILED", error: error instanceof Error ? error.message : "packaged activation failed", delivery: "not-created" }; }
+  if (!Number.isSafeInteger(created?.processId) || created.processId < 1 || typeof created.processStartUtcTicks !== "string" || !TICKS.test(created.processStartUtcTicks) || created.processStartUtcTicks === "0") {
+    return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: "packaged activation returned no bounded process lifetime identity", delivery: "created-cleanup-uncertain" };
+  }
+  const cleanup = async (): Promise<LaunchDelivery> => {
+    let current: PackagedLaunchInspection | undefined;
+    try { current = await input.packaged!.inspect(entry, created.processId); } catch { current = undefined; }
+    if (current && (current.processStartUtcTicks !== created.processStartUtcTicks || current.processId !== created.processId)) return "created-cleanup-uncertain";
+    try { await input.packaged!.stop(created.processId, created.processStartUtcTicks); } catch { /* proof decides */ }
+    const proved = await input.packaged!.proveStopped(created.processId, created.processStartUtcTicks).catch(() => false);
+    return proved ? "created-and-stopped" : "created-cleanup-uncertain";
+  };
+  const inspection = await input.packaged.inspect(entry, created.processId).catch(() => undefined);
+  if (!inspection || inspection.processStartUtcTicks !== created.processStartUtcTicks || inspection.processId !== created.processId) {
+    const delivery = await cleanup();
+    return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: "the activated package process cannot be corroborated", delivery };
+  }
+  if (inspection.aliasForwarder) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_ALIAS_FORWARDER", error: "activation resolved through the classic alias/forwarder instead of the approved package identity", delivery }; }
+  if (!inspection.contained || inspection.elevated || inspection.packageFamily !== entry.descriptor.packageFamily || inspection.packagePublisher !== entry.descriptor.publisher) {
+    const delivery = await cleanup();
+    return { ok: false, code: "LAUNCH_PACKAGED_IDENTITY", error: "the activated package identity is not the approved family/publisher", delivery };
+  }
+  let windows: readonly LaunchWindowRecord[];
+  try { windows = await input.packaged.windows(created.processId); }
+  catch (error) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_PROBE_FAILED", error: error instanceof Error ? error.message : "the created window inventory could not be probed", delivery }; }
+  const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
+  if (matching.length === 0) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_NOT_FOUND", error: "the activated package owns no eligible visible window", delivery }; }
+  if (matching.length > 1) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_AMBIGUOUS", error: "the activated package owns more than one eligible visible window", delivery }; }
+  if (!matching[0]!.visible || !/^[1-9][0-9]{0,19}$/u.test(matching[0]!.windowHandle)) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_INVALID", error: "the single owned window is not a valid visible window handle", delivery }; }
+  return {
+    ok: true,
+    launch: Object.freeze({
+      entryId: entry.id,
+      catalogRevision: input.catalog.revision,
+      catalogDigest: input.catalog.digest,
+      descriptorDigest: binding.descriptorDigest,
+      generation: pinnedGeneration ?? null,
+      processId: created.processId,
+      processStartUtcTicks: created.processStartUtcTicks,
+      windowHandle: matching[0]!.windowHandle,
+      identityKind: "packaged" as const,
+      packageFamily: entry.descriptor.packageFamily,
+      applicationUserModelId: entry.descriptor.applicationUserModelId,
+      packageIdentityDigest: entry.packageIdentityDigest,
+      publisher: entry.signature.mode === "authenticode" ? entry.signature.publisher : null,
+      signer: entry.signature.mode === "authenticode" ? entry.signature.signer : null,
+      startedAt: (input.now ?? Date.now)(),
+    }),
+  };
+}
+
 /**
  * Launch one approved catalog entry. The model-facing input is `entryId` only;
  * every path/argument/digest/signer decision comes from the pinned catalog.
@@ -356,6 +479,7 @@ export async function launchApprovedCatalogEntry(input: {
   readonly ledger?: LaunchApprovalLedger;
   readonly identity: LaunchIdentityGuard;
   readonly process: LaunchProcessPort;
+  readonly packaged?: PackagedLaunchPort;
   readonly interlock?: Pick<AppPilotLaunchRevisionInterlock, "requirePinnedEntry" | "pin">;
   readonly allowDigestOnlyFixture?: boolean;
   readonly now?: () => number;
@@ -364,6 +488,15 @@ export async function launchApprovedCatalogEntry(input: {
   const resolved = resolveLaunchCatalogEntry(input.catalog, input.entryId);
   if (!resolved.ok) return notCreated("LAUNCH_ENTRY_UNKNOWN", resolved.error);
   const entry = resolved.value;
+  if (entry.identityKind === "packaged") return launchPackagedApprovedCatalogEntry({
+    catalog: input.catalog,
+    entryId: input.entryId,
+    ...(input.approvalReceipt === undefined ? {} : { approvalReceipt: input.approvalReceipt }),
+    ...(input.ledger ? { ledger: input.ledger } : {}),
+    ...(input.packaged ? { packaged: input.packaged } : {}),
+    ...(input.interlock ? { interlock: input.interlock } : {}),
+    ...(input.now ? { now: input.now } : {}),
+  });
   if (entry.signature.mode === "digest-only-fixture" && input.allowDigestOnlyFixture !== true) return notCreated("LAUNCH_FIXTURE_NOT_AUTHORIZED", "a digest-only fixture entry requires explicit fixture authorization and is never a release publisher");
 
   let pinnedGeneration: number | undefined;
@@ -392,6 +525,7 @@ export async function launchApprovedCatalogEntry(input: {
   }
   const bindingCheck = verifyLaunchCatalogBinding(entry, observed, input.allowDigestOnlyFixture === true ? { allowDigestOnlyFixture: true } : {});
   if (!bindingCheck.ok) return notCreated(bindingCheck.code, bindingCheck.error);
+  if (observed.aliasForwarder) return notCreated("LAUNCH_ALIAS_FORWARDER", "the approved executable is a registered app-execution alias; remove it and add the packaged app instead");
 
   // 2. Hold file identity / replace-write exclusion across the creation boundary.
   let hold: { release(): Promise<void>; readonly proof: string } | undefined;
@@ -418,7 +552,7 @@ export async function launchApprovedCatalogEntry(input: {
   let created: Readonly<{ processId: number; processStartUtcTicks: string }>;
   try {
     created = await input.process.create({
-      executable: entry.executable,
+      executable: entry.executable!,
       args: [...entry.descriptor.args],
       appId: entry.descriptor.appId,
       ...(entry.descriptor.packageFamily === undefined ? {} : { packageFamily: entry.descriptor.packageFamily }),
@@ -487,7 +621,7 @@ export async function launchApprovedCatalogEntry(input: {
         processId: created.processId,
         processStartUtcTicks: created.processStartUtcTicks,
         windowHandle: matching[0].windowHandle,
-        fileDigest: entry.fileDigest,
+        fileDigest: entry.fileDigest!,
         publisher: entry.signature.mode === "authenticode" ? entry.signature.publisher : null,
         signer: entry.signature.mode === "authenticode" ? entry.signature.signer : null,
         startedAt: (input.now ?? Date.now)(),
@@ -508,6 +642,7 @@ export async function launchForConfirmation(input: {
   readonly entryId: string;
   readonly identity: LaunchIdentityGuard;
   readonly process: LaunchProcessPort;
+  readonly packaged?: PackagedLaunchPort;
   readonly allowDigestOnlyFixture?: boolean;
   readonly now?: () => number;
 }): Promise<LaunchOutcome> {
@@ -516,6 +651,7 @@ export async function launchForConfirmation(input: {
     entryId: input.entryId,
     identity: input.identity,
     process: input.process,
+    ...(input.packaged === undefined ? {} : { packaged: input.packaged }),
     ...(input.allowDigestOnlyFixture === undefined ? {} : { allowDigestOnlyFixture: input.allowDigestOnlyFixture }),
     ...(input.now === undefined ? {} : { now: input.now }),
   });

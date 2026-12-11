@@ -1,14 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { AppPilotConsentAuthority, createAppPilotRoleCeiling, narrowChildConsentRequest, type ConfirmedGrantApproval, type ConsentPrompt, type ConsentRequest, type ConsentScope, type HumanCapturePolicy, type LiveRoleCeiling } from "./consent.ts";
-import { createAppPilotProviderGate, runGuardedAppPilotEffect, type AppPilotLiveContext } from "./enforcement.ts";
+import { createAppPilotProviderGate, runGuardedAppPilotEffect, type AppPilotIdentityKind, type AppPilotLiveContext } from "./enforcement.ts";
 import { APP_PILOT_CONTRACT_VERSION, type AppPilotTaskIdentity } from "./contracts.ts";
 import { AppPilotClient, NativeInputNotDispatched, type HelperOptions } from "./protocol.ts";
 import { decodeDiscovery, decodeCapture, decodeInputFrameProbe, NATIVE_PRIVACY_COVERAGE, type ExactObservedTarget, type Response as NativeWireResponse } from "./native-wire.ts";
 import { randomBytes } from "node:crypto";
 import type { NativeGrantWire } from "./native-grant-wire.ts";
 import type { InputIntent } from "./input.ts";
-import { recheckInputDelivery, type AppPilotInputBindingPolicy, type AppPilotTargetView } from "./input-binding.ts";
+import { APP_PILOT_INPUT_SURFACE_WIN32, recheckInputDelivery, type AppPilotInputBindingPolicy, type AppPilotTargetView } from "./input-binding.ts";
 import { AppPilotEvidenceStore, canonicalSceneDigest, redactPngRegions, type EvidenceMetadata, type SafeActionLog } from "./evidence-store.ts";
 import { APP_PILOT_PRIVACY_MAP_MAX_LIFETIME_MS, createApprovedPrivacyMap, privacyMapAllows, privacyMaskRegions, recheckPrivacyMap, type ApprovedPrivacyMap, type HumanPrivacyApproval, type NativePrivacyMap, type PrivacyViewIdentity } from "./privacy-map.ts";
 import { APP_PILOT_ACTION_LIMIT_DEFAULT, AppPilotBackendError, type AppPilotBackend, type AppPilotBackendSession } from "./backend.ts";
@@ -458,12 +458,16 @@ export class AppPilotSessionRuntime {
   async adoptLaunchGrant(
     proposal: Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model">,
     approval: ConfirmedGrantApproval,
-    receipt: Readonly<{ entryId: string; catalogDigest: string; fileDigest: string; processId: number; processStartUtcTicks: string; windowHandle: string }>,
-    expected: Readonly<{ entryId: string; catalogDigest: string; fileDigest: string; executable: string }>,
+    receipt: Readonly<{ entryId: string; catalogDigest: string; identityKind?: AppPilotIdentityKind; fileDigest?: string; packageIdentityDigest?: string; processId: number; processStartUtcTicks: string; windowHandle: string }>,
+    expected: Readonly<{ entryId: string; catalogDigest: string; identityKind?: AppPilotIdentityKind; fileDigest?: string; packageIdentityDigest?: string; executable: string }>,
     connectedToken?: Record<string, unknown>,
   ): Promise<{ granted: boolean; handle?: object; reason: string }> {
     if (!this.isCurrent() || !this.#host.model) return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
-    if (!proposal.capturePolicy || receipt.entryId !== expected.entryId || receipt.catalogDigest !== expected.catalogDigest || receipt.fileDigest !== expected.fileDigest || receipt.processId !== proposal.processId || String(receipt.processStartUtcTicks) !== String(proposal.processStartTime) || receipt.windowHandle !== proposal.capturePolicy.windowHandle || proposal.executable !== expected.executable) {
+    const packaged = expected.identityKind === "packaged";
+    const identityMatches = packaged
+      ? receipt.identityKind === "packaged" && receipt.packageIdentityDigest === expected.packageIdentityDigest
+      : receipt.identityKind !== "packaged" && receipt.fileDigest === expected.fileDigest;
+    if (!proposal.capturePolicy || receipt.entryId !== expected.entryId || receipt.catalogDigest !== expected.catalogDigest || !identityMatches || receipt.processId !== proposal.processId || String(receipt.processStartUtcTicks) !== String(proposal.processStartTime) || receipt.windowHandle !== proposal.capturePolicy.windowHandle || proposal.executable !== expected.executable) {
       return { granted: false, reason: "LAUNCH_RECEIPT_MISMATCH" };
     }
     const request: ConsentRequest = { ...proposal, task: { ...this.identity }, environmentId: this.identity.environmentId, provider: this.#host.model.provider, model: this.#host.model.id } as ConsentRequest;
@@ -503,8 +507,9 @@ export class AppPilotSessionRuntime {
       this.#lastStartupRetryable = status.failureRetryable;
       const stage = status.failureStage;
       const preDispatch = stage !== null && stage !== "operation" && stage !== "drain";
-      const proved = status.failureOwnership === "no-spawn" || status.failureOwnership === "closed";
-      if (preDispatch && proved && !status.ownershipUncertain) {
+      if (preDispatch) {
+        // drainFailedStart itself proves a captured client closed (or that a no-client spawn
+        // has no-spawn/closed ownership before it settles `blocked` and drains.
         const drained = await this.#lifecycle.drainFailedStart().catch(() => false);
         if (drained) { this.#restartLifecycle(); throw error; }
       }
@@ -625,11 +630,9 @@ export class AppPilotSessionRuntime {
     if (receipt.outcome === "observed" && !observedTarget && !decodeDiscovery(admitted.payload, false, message)) {
       this.invalidate(); return { allowed: false, reason: "INVALID_NATIVE_DISCOVERY_REPLY" };
     }
-    return receipt.outcome === "observed"
-      ? { allowed: true, reason: admitted.code, observation: admitted.payload }
-      : receipt.outcome === "truncated"
-        ? { allowed: true, reason: admitted.code, observation: admitted.payload, truncated: true }
-        : { allowed: false, reason: admitted.code };
+    if (receipt.outcome === "observed") return { allowed: true, reason: admitted.code, observation: admitted.payload };
+    if (receipt.outcome === "truncated") return { allowed: true, reason: admitted.code, observation: admitted.payload, truncated: true };
+    return { allowed: false, reason: admitted.code };
   }
   async admitNativeProbe(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, frame: string): Promise<{ allowed: boolean; reason: string; probe?: Readonly<{ target: ExactObservedTarget; foreground: boolean }> }> {
     const capability = this.#capability("observe");
@@ -863,7 +866,7 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
       const authorize = () => runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
       let decision = await authorize();
       if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason, delivery: "not-delivered" };
-      const uiaView = expected ? expected.view.surface === "win32-window" && expected.view.grounding === "uia" : true;
+      const uiaView = expected ? expected.view.surface === APP_PILOT_INPUT_SURFACE_WIN32 && expected.view.grounding === "uia" : true;
       if (uiaView) {
         const probed = await probeWithHandoffWait(runtime, handle, target, frame, authorize, action !== "focus" && action !== "detach");
         if (!probed.ok || !runtime.isCurrent()) return { allowed: false, reason: probed.ok ? "STALE_RUNTIME_IDENTITY" : probed.reason, delivery: "not-delivered" };

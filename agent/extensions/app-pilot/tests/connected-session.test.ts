@@ -5,10 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import {
   APP_PILOT_COMMAND_USAGE,
+  APP_PILOT_CONNECTED_MAX_ACTIONS,
   checkConnectedSession,
+  connectedActionBudget,
   connectedApp,
+  connectedAppMatch,
   connectedAuthorityId,
   connectedSession,
+  connectedSummary,
   mintConnectedSession,
   parseAppPilotCommand,
   updateConnectedSession,
@@ -36,14 +40,67 @@ test("connected session token is opaque, bounded and invalidates on catalog/mode
   assert.throws(() => mintConnectedSession({ agentDir: "C:/agent", piSessionId: "s1", catalogRevision: 1, apps: [], provider: "p", model: "m" }), /enabled apps required/u);
 });
 
+test("the connected action budget refuses only at the hard cap", () => {
+  const minted = mintConnectedSession({ agentDir: "C:/agent", piSessionId: "s1", catalogRevision: 2, apps, provider: "p", model: "m" });
+  assert.deepEqual(connectedActionBudget(minted.session), { allowed: true, remaining: APP_PILOT_CONNECTED_MAX_ACTIONS });
+  const near = updateConnectedSession(minted.token, { actionCount: APP_PILOT_CONNECTED_MAX_ACTIONS - 1 });
+  assert.deepEqual(connectedActionBudget(near!), { allowed: true, remaining: 1 });
+  const at = updateConnectedSession(minted.token, { actionCount: APP_PILOT_CONNECTED_MAX_ACTIONS });
+  assert.deepEqual(connectedActionBudget(at!), { allowed: false, remaining: 0 });
+});
+
+test("packaged allowlist identities match by package family/AUMID and never leak paths", () => {
+  const packageApp = {
+    id: "notepad",
+    displayName: "Notepad",
+    identityKind: "packaged" as const,
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    packagePublisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    packageIdentityDigest: "b".repeat(64),
+  };
+  const minted = mintConnectedSession({ agentDir: "C:/agent", piSessionId: "s1", catalogRevision: 2, apps: [packageApp], provider: "p", model: "m" });
+  const withoutFullName = { ...packageApp };
+  delete (withoutFullName as { packageFullName?: string }).packageFullName;
+  const mintedWithoutFullName = mintConnectedSession({ agentDir: "C:/agent", piSessionId: "s1", catalogRevision: 2, apps: [withoutFullName], provider: "p", model: "m" });
+  assert.equal(mintedWithoutFullName.session.apps[0]?.packageFullName, undefined, "the catalog has no packageFullName; family/AUMID/publisher/digest are sufficient");
+  const mixed = mintConnectedSession({ agentDir: "C:/agent", piSessionId: "s1", catalogRevision: 2, apps: [apps[0]!, packageApp], provider: "p", model: "m" });
+  assert.deepEqual(mixed.session.apps.map((app) => app.identityKind), ["win32", "packaged"]);
+  const identity = { identityKind: "packaged" as const, packageFamily: packageApp.packageFamily, applicationUserModelId: packageApp.applicationUserModelId, packageIdentityDigest: packageApp.packageIdentityDigest };
+  const match = connectedAppMatch(minted.session, "notepad", identity);
+  assert.equal(match.ok, true);
+  const mismatch = connectedAppMatch(minted.session, "notepad", { ...identity, packageFamily: "Microsoft.Paint_8wekyb3d8bbwe" });
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) assert.equal(mismatch.code, "APP_IDENTITY_MISMATCH");
+  const unsupported = connectedAppMatch(minted.session, "notepad", { identityKind: "packaged" });
+  assert.equal(unsupported.ok, false);
+  if (!unsupported.ok) assert.equal(unsupported.code, "APP_PACKAGED_UNSUPPORTED");
+  const absent = connectedAppMatch(minted.session, "paint", identity);
+  assert.equal(absent.ok, false);
+  if (!absent.ok) assert.equal(absent.code, "APP_NOT_ENABLED");
+  const classicMismatch = connectedAppMatch(minted.session, "notepad", digest);
+  assert.equal(classicMismatch.ok, false);
+  if (!classicMismatch.ok) assert.equal(classicMismatch.code, "APP_IDENTITY_MISMATCH");
+  const updated = updateConnectedSession(minted.token, { target: { appId: "notepad", identityKind: "packaged", processId: 42, processStartTime: "1234", windowHandle: "77" } });
+  assert.equal(updated?.target?.identityKind, "packaged");
+  const summary = connectedSummary(updated!);
+  assert.equal(JSON.stringify(summary).includes("C:/"), false, "connected summaries never expose paths");
+  assert.deepEqual(summary.target, { appId: "notepad", identityKind: "packaged" });
+});
+
 test("typed command parser keeps normal commands and advanced escape hatches explicit", () => {
   assert.deepEqual(parseAppPilotCommand("connect"), { kind: "connect" });
   assert.deepEqual(parseAppPilotCommand("disconnect"), { kind: "disconnect" });
+  assert.deepEqual(parseAppPilotCommand("disconnect --recover-orphan"), { kind: "disconnect", recoverOrphan: true });
   assert.deepEqual(parseAppPilotCommand("apps remove Notepad"), { kind: "apps-remove", id: "Notepad" });
   assert.deepEqual(parseAppPilotCommand("attach 42"), { kind: "attach", pid: 42 });
+  assert.deepEqual(parseAppPilotCommand("journal recover"), { kind: "journal-recover" });
+  assert.deepEqual(parseAppPilotCommand("journal recover run-1/attempt-1"), { kind: "journal-recover", target: "run-1/attempt-1" });
   assert.deepEqual(parseAppPilotCommand("attach 0"), { kind: "help" });
   assert.equal(parseAppPilotCommand("nonsense").kind, "help");
   assert.match(APP_PILOT_COMMAND_USAGE, /connect\|disconnect/u);
+  assert.match(APP_PILOT_COMMAND_USAGE, /disconnect \[--recover-orphan\]/u);
 });
 
 test("connect settings write restores the exact prior section only while unchanged", async () => {
@@ -65,7 +122,7 @@ test("connect settings write restores the exact prior section only while unchang
   assert.equal(path.basename(begun.manifestPath), `${sessionId}.json`);
   assert.equal(connectedUndoManifestPath(path.dirname(path.dirname(settings)), sessionId), begun.manifestPath);
   const restored = await restoreConnectedSettings(begun.manifestPath, sessionId);
-  assert.deepEqual(restored, { status: "restored" });
+  assert.equal(restored.status, "restored");
   const after = JSON.parse(await readFile(settings, "utf8"));
   assert.deepEqual(after.workflow.appPilot, prior);
 });

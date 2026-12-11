@@ -12,7 +12,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { probeLaunchFile } from "./launch-candidates.ts";
 import type { AppPilotLaunchCatalogEntry, LaunchObservedIdentity } from "./launch-catalog.ts";
-import type { LaunchIdentityGuard, LaunchProcessInspection, LaunchProcessPort, LaunchWindowRecord } from "./launch-flow.ts";
+import type { LaunchIdentityGuard, LaunchProcessInspection, LaunchProcessPort, LaunchWindowRecord, PackagedLaunchInspection, PackagedLaunchPort } from "./launch-flow.ts";
 import { probeAttachCandidates } from "./target-identity.ts";
 
 const execFileAsync = promisify(execFile);
@@ -50,6 +50,12 @@ async function processStartTicks(processId: number): Promise<string | undefined>
     const stdout = await runPowerShell(`$p = Get-Process -Id ${processId} -ErrorAction Stop; [string]$p.StartTime.ToUniversalTime().Ticks`);
     return /^[1-9][0-9]{0,19}$/u.test(stdout) ? stdout : undefined;
   } catch { return undefined; }
+}
+
+/** Shared process-lifetime query for the connect-undo owner identity. */
+export async function windowsProcessStartTicks(processId: number): Promise<string | undefined> {
+  if (!Number.isSafeInteger(processId) || processId < 1) return undefined;
+  return processStartTicks(processId);
 }
 
 async function inspectProcess(processId: number): Promise<LaunchProcessInspection | undefined> {
@@ -93,18 +99,22 @@ function waitForReady(child: ChildProcessWithoutNullStreams, timeoutMs: number):
 export function createWindowsLaunchIdentityGuard(): LaunchIdentityGuard {
   return Object.freeze({
     async openIdentity(entry: AppPilotLaunchCatalogEntry): Promise<LaunchObservedIdentity> {
-      const identity = await probeLaunchFile(entry.executable);
+      const identity = await probeLaunchFile(entry.executable!);
       return Object.freeze({
         descriptor: entry.descriptor,
         executable: entry.executable,
         fileDigest: identity.fileDigest,
+        ...(identity.aliasForwarder ? { aliasForwarder: true } : {}),
+        ...(identity.packageFullName ? { packageFullName: identity.packageFullName } : {}),
+        ...(identity.packageFamily ? { packageFamily: identity.packageFamily } : {}),
+        ...(identity.applicationUserModelId ? { applicationUserModelId: identity.applicationUserModelId } : {}),
         authenticode: Object.freeze({ valid: true, publisher: identity.publisher, signer: identity.signer }),
         elevated: false,
         sessionId: await currentSessionId(),
       });
     },
     async holdExclusion(entry: AppPilotLaunchCatalogEntry) {
-      const script = `$f = [System.IO.File]::Open('${escapePowerShell(entry.executable)}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('READY'); [Console]::In.ReadLine() | Out-Null; $f.Dispose()`;
+      const script = `$f = [System.IO.File]::Open('${escapePowerShell(entry.executable!)}', [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); [Console]::Out.WriteLine('READY'); [Console]::In.ReadLine() | Out-Null; $f.Dispose()`;
       const child = spawn(POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", script], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] }) as ChildProcessWithoutNullStreams;
       try {
         await waitForReady(child, 5_000);
@@ -166,6 +176,168 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
     async proveStopped(processId: number, processStartUtcTicks: string) {
       const current = await inspectProcess(processId);
       return !current || current.processStartUtcTicks !== processStartUtcTicks;
+    },
+  });
+}
+
+const PACKAGED_ACTIVATION_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+if (-not ('AppPilotActivation' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+[ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IApplicationActivationManager {
+  int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appUserModelId, [MarshalAs(UnmanagedType.LPWStr)] string arguments, int options, out uint processId);
+}
+public static class AppPilotActivation {
+  public static uint Activate(string aumid) {
+    var manager = (IApplicationActivationManager)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")));
+    uint pid; int hr = manager.ActivateApplication(aumid, null, 0, out pid);
+    if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+    return pid;
+  }
+}
+'@
+}
+$id = [AppPilotActivation]::Activate($env:APP_PILOT_PACKAGE_AUMID)
+$p = Get-Process -Id $id -ErrorAction Stop
+[pscustomobject]@{ processId = $id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress
+`;
+
+/** Pure parser for the packaged "existing instance" query. */
+export function parseRunningQuery(text: string): Readonly<{ processId: number; processStartUtcTicks: string }> | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  let parsed: any;
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  if (!Number.isSafeInteger(parsed?.processId) || parsed.processId < 1 || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks)) return undefined;
+  return Object.freeze({ processId: parsed.processId, processStartUtcTicks: parsed.ticks });
+}
+
+/** Pure parser for the pid/ticks/image-path query used by stop/proveStopped. */
+export function parseInspectProcessQuery(text: string, processId: number): Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }> | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  let parsed: any;
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  if (!parsed || parsed.processId !== processId || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks) || typeof parsed.imagePath !== "string" || !parsed.imagePath) return undefined;
+  return Object.freeze({ processId, processStartUtcTicks: parsed.ticks, imagePath: parsed.imagePath });
+}
+
+/** Pure parser for the package/family/publisher inspection (no process AUMID is claimed). */
+export function parseInspectQuery(text: string, processId: number, entry: AppPilotLaunchCatalogEntry, contained: boolean): PackagedLaunchInspection | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  let parsed: any;
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  if (!parsed || parsed.processId !== processId || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks)) return undefined;
+  if (typeof parsed.packageFullName !== "string" || typeof parsed.packageFamily !== "string" || typeof parsed.packagePublisher !== "string") return undefined;
+  if (parsed.packageFamily !== entry.descriptor.packageFamily || parsed.packagePublisher !== entry.descriptor.publisher) return undefined;
+  return Object.freeze({
+    processId,
+    processStartUtcTicks: parsed.ticks,
+    packageFullName: parsed.packageFullName,
+    packageFamily: parsed.packageFamily,
+    packagePublisher: parsed.packagePublisher,
+    authenticode: typeof parsed.publisher === "string" && parsed.publisher && typeof parsed.signer === "string" && parsed.signer ? Object.freeze({ valid: parsed.status === "Valid", publisher: parsed.publisher, signer: parsed.signer }) : null,
+    sessionId: /^[0-9]{1,10}$/u.test(String(parsed.session)) ? String(parsed.session) : "",
+    contained,
+    elevated: false,
+    ...(parsed.aliasForwarder === true ? { aliasForwarder: true } : {}),
+  });
+}
+
+/** Pure, package-free process re-inspection for stop/proveStopped. */
+async function inspectPackagedProcess(processId: number): Promise<Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }>> {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$p = Get-Process -Id ${processId} -ErrorAction Stop`,
+    "$path = $p.Path",
+    "if ([string]::IsNullOrWhiteSpace($path)) { throw 'LAUNCH_PACKAGE_QUERY_FAILED' }",
+    "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $path } | ConvertTo-Json -Compress",
+  ].join("; ");
+  try {
+    const parsed = parseInspectProcessQuery(await runPowerShell(script), processId);
+    if (!parsed) throw new Error("LAUNCH_PACKAGE_QUERY_FAILED");
+    return parsed;
+  } catch {
+    throw Object.assign(new Error("LAUNCH_PACKAGE_QUERY_FAILED"), { code: "LAUNCH_PACKAGE_QUERY_FAILED" });
+  }
+}
+
+/** Real packaged activation port: source-fixed COM activation, no shell:AppsFolder fallback. */
+export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
+  const created = new Map<number, string>();
+  return Object.freeze({
+    async running(entry: AppPilotLaunchCatalogEntry) {
+      const family = entry.descriptor.packageFamily;
+      if (!family) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      const script = [
+        `$family='${escapePowerShell(family)}'`,
+        "$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq $family } | Select-Object -First 1",
+        "if (-not $pkg) { exit 0 }",
+        "$root = $pkg.InstallLocation",
+        "$p = Get-Process | Where-Object { try { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } catch { $false } } | Select-Object -First 1",
+        "if ($p) { [pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress }",
+      ].join("; ");
+      let text: string;
+      try { text = await runPowerShell(script); } catch { throw Object.assign(new Error("LAUNCH_PACKAGE_QUERY_FAILED"), { code: "LAUNCH_PACKAGE_QUERY_FAILED" }); }
+      return parseRunningQuery(text);
+    },
+    async activate(entry: AppPilotLaunchCatalogEntry) {
+      const aumid = entry.descriptor.applicationUserModelId;
+      if (!aumid) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      let stdout: string;
+      try {
+        const result = await execFileAsync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PACKAGED_ACTIVATION_SCRIPT], { encoding: "utf8", timeout: 15_000, env: { ...process.env, APP_PILOT_PACKAGE_AUMID: aumid } });
+        stdout = String(result.stdout).trim();
+      } catch { throw new Error("LAUNCH_CREATE_FAILED"); }
+      let parsed: any;
+      try { parsed = JSON.parse(stdout); } catch { throw new Error("LAUNCH_CREATE_UNCERTAIN"); }
+      if (!Number.isSafeInteger(parsed?.processId) || parsed.processId < 1 || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks)) throw new Error("LAUNCH_CREATE_UNCERTAIN");
+      created.set(parsed.processId, parsed.ticks);
+      return Object.freeze({ processId: parsed.processId, processStartUtcTicks: parsed.ticks });
+    },
+    async inspect(entry: AppPilotLaunchCatalogEntry, processId: number) {
+      const family = entry.descriptor.packageFamily;
+      if (!family) return undefined;
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        `$p = Get-Process -Id ${processId} -ErrorAction Stop`,
+        "$path = $p.Path",
+        "if ([string]::IsNullOrWhiteSpace($path)) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
+        `$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq '${escapePowerShell(family)}' } | Select-Object -First 1`,
+        "if (-not $pkg) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
+        "$sig = Get-AuthenticodeSignature -LiteralPath $path",
+        "$cert = $sig.SignerCertificate",
+        "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $path; packageFullName = [string]$pkg.PackageFullName; packageFamily = [string]$pkg.PackageFamilyName; packagePublisher = [string]$pkg.Publisher; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint }; aliasForwarder = (-not $path.StartsWith([string]$pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase)) } | ConvertTo-Json -Compress",
+      ].join("; ");
+      let text: string;
+      try { text = await runPowerShell(script); } catch { return undefined; }
+      let ticks = "";
+      try { ticks = String(JSON.parse(text || "{}").ticks ?? ""); } catch { return undefined; }
+      return parseInspectQuery(text, processId, entry, created.get(processId) === ticks);
+    },
+    async windows(processId: number): Promise<readonly LaunchWindowRecord[]> {
+      const deadline = Date.now() + WINDOW_WAIT_MS;
+      let probeFailure: string | undefined;
+      for (;;) {
+        const probed = await probeAttachCandidates({ processId }).catch((error: unknown) => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE", message: error instanceof Error ? error.message : "probe failed" }));
+        if (probed.ok && probed.value.length) return Object.freeze(probed.value.map((candidate) => Object.freeze({ windowHandle: candidate.windowHandle, visible: true, processId: candidate.processId, processStartUtcTicks: candidate.processStartUtcTicks })));
+        if (!probed.ok) probeFailure = probed.code;
+        if (Date.now() >= deadline) { if (probeFailure) throw new Error(`LAUNCH_WINDOW_PROBE_FAILED: ${probeFailure}`); return Object.freeze([]); }
+        await new Promise<void>((resolve) => { setTimeout(resolve, POLL_MS); });
+      }
+    },
+    async stop(processId: number, processStartUtcTicks: string) {
+      let current: Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }> | undefined;
+      try { current = await inspectPackagedProcess(processId); } catch { return; }
+      if (current && current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
+      if (current) process.kill(processId);
+    },
+    async proveStopped(processId: number, processStartUtcTicks: string) {
+      try {
+        const current = await inspectPackagedProcess(processId);
+        return !current || current.processStartUtcTicks !== processStartUtcTicks;
+      } catch { return false; }
     },
   });
 }

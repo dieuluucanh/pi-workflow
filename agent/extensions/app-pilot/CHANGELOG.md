@@ -1,5 +1,24 @@
 # Changelog
 
+## Custody, connect/disconnect and input-surface repair (2026-12-11)
+
+- A provably pre-effect helper startup failure now closes the captured client and drains its journal attempt; a no-client unproven spawn stays held. `blocked` terminal records use `delivery:"none"`; operation-stage failures stay `uncertain`.
+- `/connect` gates on the ack-filtered admission barrier, not `custody`, and reports the exact `/app-pilot journal recover`/`journal acknowledge` command. The new `/journal recover` requires the typed phrase and never rewrites records.
+- Connected-session minting maps classic and packaged identities; `packageFullName` is optional because the catalog carries family/AUMID/publisher/digest.
+- `/disconnect` and `/connect` are durable: one field-wise restore preserves user edits/catalogs, closes the undo manifest, ignores malformed manifests, and supports `disconnect --recover-orphan` plus the owner-liveness check.
+- The connected hard action cap is enforced (`SESSION_ACTION_CAP`).
+- `apps add` discovers named packaged Notepad/Paint, refuses classic app-execution aliases with `LAUNCH_ALIAS_FORWARDER`, and labels packaged candidates without paths. The packaged port uses pure running/inspect parsers, a package-free `inspectProcess` for stop/proveStopped, and fails closed with `LAUNCH_PACKAGE_QUERY_FAILED`.
+- Input and capture surfaces are split: keyboard input requires foreground/no owned modal; pointer points must hit the target. Capture keeps the strict unoccluded rule. The `app_pilot_input` catch reuses the proved startup ownership check.
+- Verification: see `docs/verification-2026-12-11-app-pilot-custody-input-repair.md`.
+
+## Live-action repair, planless AppPilot and packaged launch (2026-12-11)
+
+- Added bounded helper-startup diagnostics (`startupCode`/`startupOwnership`/`retryable`), a separate 15 s startup deadline, and proved-close cleanup; pre-dispatch startup failures are non-fencing and retryable from a drained custody epoch.
+- AppPilot input now works directly from the live grant after `/app-pilot connect`/observe (`PLAN_NOT_REQUIRED`); the one-use UIA view is authority-bound and consumed after dispatch. Bridge v2 publishes connected destination/authority and packaged identity; v1 readers fail closed.
+- Added the native `discovery/probe` input frame (exact HWND/geometry/foreground, no pixels), focus containment by top-level HWND with `FOCUS_UNVERIFIED`, newline/tab mapping, Ctrl+N, and the full implemented action set. Type remains verified-only; observe/capture-only steps record `delivered` separately.
+- Unimplemented plan actions (`navigate`/`submit`/`delete`/`download`) are refused at seal with `PLAN_ACTION_UNSUPPORTED`. Target identity is v2 (`win32-sha256` or domain-separated `pkg:v1`), packaged entries use launch catalog v2 and AUMID activation, and an existing packaged instance requires attach rather than restart/stop.
+- Verification: root 243/243; AppPilot unit 415 pass/3 skip; runtime 60; native contract 7/7; installed-native smoke pass; journal-native 15/15 with the built host. Full observation fixture and live Notepad/Paint matrix remain operator-gated and **NOT RUN**.
+
 ## Computer-use reliability, read-only custody and verified native input (2026-12-10)
 
 - Journal inspection is read-only (`inspect({readOnly:true})`): a missing root is reported without

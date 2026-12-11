@@ -118,7 +118,7 @@ internal interface IInputPlatform
     void EnsureSafeDesktop(WindowIdentity target);
     void EnsureNoUnapprovedModal(WindowIdentity target);
     WindowEntry? Current(WindowIdentity identity);
-    void EnsureInteractionSurface(WindowEntry window);
+    void EnsureInteractionSurface(WindowEntry window, InputRequest request);
     bool Focus(long hwnd);
     uint Send(IReadOnlyList<NativeInput.InputRecord> records);
     void Wait(int milliseconds, CancellationToken cancellationToken);
@@ -148,13 +148,13 @@ internal sealed class NativeInput
             ValidateRequest(request);
             Demand(request);
             if (request.Operation == "wait") { _platform.Wait(request.WaitMs, cancellationToken); Demand(request); return cancellationToken.IsCancellationRequested ? new(InputDelivery.NotDelivered, "CANCELLED") : new(InputDelivery.NoInput, "WAITED"); }
-            ValidateObservedTarget(request.Frame, allowForegroundDrift: request.Operation == "focus");
+            ValidateObservedTarget(request.Frame, request, allowForegroundDrift: request.Operation is "focus" or "detach");
             if (request.Operation == "focus")
             {
                 try
                 {
                     if (!_platform.Focus(request.Frame.Target.Handle)) return new(InputDelivery.Uncertain, "FOCUS_NOT_CONFIRMED");
-                    ValidateObservedTarget(request.Frame);
+                    ValidateObservedTarget(request.Frame, request);
                     return new(InputDelivery.Delivered, "FOCUSED");
                 }
                 catch { return new(InputDelivery.Uncertain, "POST_INPUT_STATE_UNCERTAIN"); }
@@ -162,7 +162,7 @@ internal sealed class NativeInput
             if (request.Operation == "detach") return new(InputDelivery.NoInput, "DETACHED");
             if (request.Operation == "close")
             {
-                ValidateObservedTarget(request.Frame);
+                ValidateObservedTarget(request.Frame, request);
                 try { return _platform.Close(request.Frame.Target.Handle) ? new(InputDelivery.Delivered, "CLOSE_REQUEST_SENT") : new(InputDelivery.Uncertain, "CLOSE_NOT_CONFIRMED"); }
                 catch { return new(InputDelivery.Uncertain, "POST_INPUT_STATE_UNCERTAIN"); }
             }
@@ -172,7 +172,7 @@ internal sealed class NativeInput
             // Revalidate authority and target immediately before native delivery; earlier checks
             // may have crossed UIA/platform calls where revocation or role narrowing can occur.
             Demand(request);
-            ValidateObservedTarget(request.Frame);
+            ValidateObservedTarget(request.Frame, request);
             Demand(request);
             var prepared = _postcondition.Prepare(request);
             if (!prepared.FocusAllowed) return new(InputDelivery.NotDelivered, prepared.Failure ?? "FOCUS_OUTSIDE_TARGET");
@@ -191,7 +191,7 @@ internal sealed class NativeInput
             }
             else
             {
-                try { ValidateObservedTarget(request.Frame); Demand(request); var state = _postcondition.Verify(request, prepared); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
+                try { ValidateObservedTarget(request.Frame, request); Demand(request); var state = _postcondition.Verify(request, prepared); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
                 catch { delivery = new(InputDelivery.Uncertain, "POST_INPUT_STATE_UNCERTAIN"); }
             }
             return Finish(delivery);
@@ -204,7 +204,7 @@ internal sealed class NativeInput
         }
     }
 
-    private void ValidateObservedTarget(InputFrame frame, bool allowForegroundDrift = false)
+    private void ValidateObservedTarget(InputFrame frame, InputRequest request, bool allowForegroundDrift = false)
     {
         if (string.IsNullOrWhiteSpace(frame.FrameId) || frame.FrameId.Length > 256 || DateTime.UtcNow.Ticks - frame.CapturedAtUtcTicks > TimeSpan.FromSeconds(5).Ticks || frame.CapturedAtUtcTicks > DateTime.UtcNow.Ticks + TimeSpan.FromSeconds(1).Ticks) throw new InvalidOperationException("STALE_INPUT_FRAME");
         _platform.EnsureSafeDesktop(frame.Target);
@@ -213,7 +213,7 @@ internal sealed class NativeInput
         if (current is null || current.Identity != frame.Target) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
         if (!current.Visible || current.Minimized || current.Cloaked || (!allowForegroundDrift && !current.Foreground)) throw new InvalidOperationException("FOREGROUND_OR_WINDOW_STATE_DRIFT");
         if (current.Bounds != frame.Bounds || current.Monitor?.DpiX != frame.DpiX || current.Monitor?.DpiY != frame.DpiY) throw new InvalidOperationException("INPUT_GEOMETRY_CHANGED");
-        if (!allowForegroundDrift) _platform.EnsureInteractionSurface(current);
+        if (!allowForegroundDrift) _platform.EnsureInteractionSurface(current, request);
     }
     private void Demand(InputRequest request)
     { if (!_authorization.Allows(request)) throw new InvalidOperationException("NO_LIVE_INPUT_GRANT"); }
@@ -328,7 +328,12 @@ internal sealed class NativeInput
         public void EnsureSafeDesktop(WindowIdentity target) => WindowObservation.EnsureSafeContext(target);
         public void EnsureNoUnapprovedModal(WindowIdentity target) => WindowObservation.EnsureNoCompetingWindow(target);
         public WindowEntry? Current(WindowIdentity identity) { try { return WindowObservation.ValidateCurrent(identity); } catch { return null; } }
-        public void EnsureInteractionSurface(WindowEntry window) => WindowObservation.EnsureCaptureSurface(window);
+        public void EnsureInteractionSurface(WindowEntry window, InputRequest request)
+        {
+            bool pointer = request.Operation is "move" or "click" or "doubleClick" or "rightClick" or "drag" or "scroll";
+            bool foregroundRequired = request.Operation is not ("focus" or "detach");
+            WindowObservation.EnsureInputSurface(window, pointer ? (request.X, request.Y) : null, request.Operation == "drag" ? (request.EndX, request.EndY) : null, foregroundRequired);
+        }
         public bool Focus(long hwnd) { SetForegroundWindow(new IntPtr(hwnd)); return GetForegroundWindow().ToInt64() == hwnd; }
         public uint Send(IReadOnlyList<InputRecord> records)
         {

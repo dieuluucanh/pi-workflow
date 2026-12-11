@@ -99,7 +99,7 @@ export interface WindowsAppIdentity { kind: "win32" | "packaged"; canonicalId: s
 export interface WindowsProcessWindowIdentity { pid: number; processStartTime: number; hwnd: string; identity: WindowsAppIdentity }
 export interface WindowsWindowGeometry { bounds: Rect; monitorId: string; dpiX: number; dpiY: number; frameId: string; capturedAt: number }
 export type WindowsIdentityLookup = { kind: "win32"; executable: string } | { kind: "packaged"; packageFullName?: string; packageFamily?: string; applicationUserModelId?: string; packagePublisher?: string; lookupAvailable: boolean };
-export interface WindowsLaunchDescriptor { appId: string; kind: "registered-app"; executable?: string; packageFamily?: string; args: readonly string[] }
+export interface WindowsLaunchDescriptor { appId: string; kind: "registered-app"; executable?: string; packageFamily?: string; applicationUserModelId?: string; publisher?: string; args: readonly string[] }
 
 /** Win32/packaged identity resolution. Deliberately never executes or probes an app. */
 export function resolveWindowsObservedIdentity(lookup: WindowsIdentityLookup): { identity?: WindowsAppIdentity; blocked?: string } {
@@ -141,7 +141,7 @@ export function windowsFrameId(identity: WindowsProcessWindowIdentity, geometry:
 }
 
 export function validateWindowsLaunchDescriptor(d: WindowsLaunchDescriptor): WindowsLaunchDescriptor {
-  if (!d || d.kind !== "registered-app" || !/^[A-Za-z0-9_.-]{1,128}$/.test(d.appId) || d.args.length > 16 || d.args.some(a => typeof a !== "string" || a.length > 256) || (d.executable && d.executable.length > 1024) || (d.packageFamily && !/^[A-Za-z0-9._-]{3,128}$/.test(d.packageFamily))) throw new Error("invalid approved launch descriptor");
+  if (!d || d.kind !== "registered-app" || !/^[A-Za-z0-9_.-]{1,128}$/.test(d.appId) || d.args.length > 16 || d.args.some(a => typeof a !== "string" || a.length > 256) || (d.executable && d.executable.length > 1024) || (d.packageFamily && !/^[A-Za-z0-9._-]{3,128}$/.test(d.packageFamily)) || (d.applicationUserModelId && (d.applicationUserModelId.length > 256 || !/^[A-Za-z0-9._!-]{1,256}$/.test(d.applicationUserModelId))) || (d.publisher && (d.publisher.length > 512 || [...d.publisher].some((char) => { const code = char.codePointAt(0)!; return code < 0x20 || code === 0x7f; })))) throw new Error("invalid approved launch descriptor");
   // Deliberately does not resolve or execute the descriptor.
   return { ...d, args: [...d.args] };
 }

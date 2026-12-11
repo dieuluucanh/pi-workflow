@@ -81,7 +81,9 @@ test("missing catalog resolves to the frozen empty default, never an enablement"
 test("a valid authenticode entry resolves with a stable digest and frozen fixed arguments", () => {
   const { catalog, entry: app } = catalogEntry();
   assert.equal(catalog.revision, 1);
+  assert.equal(catalog.version, 2);
   assert.equal(catalog.entries.length, 1);
+  assert.equal(app.identityKind, "win32");
   assert.deepEqual(app.descriptor.args, ["--profile", "approved"]);
   assert.equal(app.signature.mode, "authenticode");
   assert.equal(catalog.digest, launchCatalogDigest(catalog.entries));
@@ -92,7 +94,7 @@ test("a valid authenticode entry resolves with a stable digest and frozen fixed 
 
 test("malformed catalogs refuse with distinct bounded codes", () => {
   const cases: readonly [unknown, string][] = [
-    [{ version: 2, revision: 1, entries: [] }, "LAUNCH_CATALOG_VERSION_UNSUPPORTED"],
+    [{ version: 3, revision: 1, entries: [] }, "LAUNCH_CATALOG_VERSION_UNSUPPORTED"],
     [{ version: 1, revision: 1, entries: [], extra: true }, "LAUNCH_CATALOG_MALFORMED"],
     [{ version: 1, revision: 0, entries: [entry()] }, "LAUNCH_CATALOG_MALFORMED"],
     [rawCatalog([entry({ id: "BAD ID" })]), "LAUNCH_CATALOG_MALFORMED"],
@@ -181,6 +183,44 @@ test("a digest-only fixture is never a release publisher and needs explicit fixt
   assert.equal(verifyLaunchCatalogBinding(app, digestOnly, { allowDigestOnlyFixture: true }).ok, true);
   const claimed = verifyLaunchCatalogBinding(app, observed(), { allowDigestOnlyFixture: true });
   assert.equal(claimed.ok === false ? claimed.code : "ok", "LAUNCH_FIXTURE_PUBLISHER_CLAIM");
+});
+
+test("v2 packaged entries round-trip and refuse cross-domain observations", () => {
+  const packaged = {
+    id: "notepad",
+    revision: 1,
+    identityKind: "packaged",
+    descriptor: { appId: "notepad", kind: "registered-app", packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe", applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", publisher: PUBLISHER, args: [] },
+    packageIdentityDigest: "a".repeat(64),
+    signature: { mode: "authenticode", publisher: PUBLISHER, signer: SIGNER },
+  };
+  const result = resolveAppPilotLaunchCatalog({ version: 2, revision: 1, entries: [packaged] });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const app = resolveLaunchCatalogEntry(result.value, "notepad");
+  assert.equal(app.ok, true);
+  if (!app.ok) return;
+  assert.equal(app.value.identityKind, "packaged");
+  assert.equal(app.value.executable, undefined);
+  assert.equal(app.value.fileDigest, undefined);
+  const observedPackaged = {
+    descriptor: app.value.descriptor,
+    identityKind: "packaged" as const,
+    packageFamily: packaged.descriptor.packageFamily,
+    applicationUserModelId: packaged.descriptor.applicationUserModelId,
+    packageIdentityDigest: packaged.packageIdentityDigest,
+    authenticode: { valid: true, publisher: PUBLISHER, signer: SIGNER },
+    elevated: false,
+    sessionId: "session-1",
+  };
+  assert.equal(verifyLaunchCatalogBinding(app.value, observedPackaged).ok, true);
+  assert.equal(verifyLaunchCatalogBinding(app.value, observed()).ok, false);
+  const classic = catalogEntry().entry;
+  assert.equal(verifyLaunchCatalogBinding(classic, observedPackaged as never).ok, false);
+  const binding = launchApprovalBinding(app.value, result.value);
+  assert.equal(binding.identityKind, "packaged");
+  assert.equal(binding.packageIdentityDigest, packaged.packageIdentityDigest);
+  assert.equal(binding.executable, undefined);
 });
 
 test("approval bindings are exact, bounded and compare every identity field", () => {

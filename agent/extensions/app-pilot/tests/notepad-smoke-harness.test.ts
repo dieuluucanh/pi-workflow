@@ -24,7 +24,7 @@ const BYTES = Buffer.from("MZ app-pilot smoke harness fixture", "utf8");
 const DIGEST = createHash("sha256").update(BYTES).digest("hex");
 await writeFile(EXE, BYTES);
 const identity = {
-  version: 1, processId: 4242, processStartTime: TICKS, processStartIso: ISO,
+  version: 2, identityKind: "win32", identityDigestKind: "win32-sha256", processId: 4242, processStartTime: TICKS, processStartIso: ISO,
   executable: EXE, executableSha256: DIGEST, windowHandle: "132456",
   bounds: { x: 100, y: 120, width: 800, height: 600, dpiX: 96, dpiY: 96 },
   capturedAtUtcTicks: TICKS,
