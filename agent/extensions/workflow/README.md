@@ -417,7 +417,7 @@ rows it already understands.
 
 #### Contribution compatibility
 
-| Capability | 0.13.0 (previous npm release) | 0.14.0 milestone | 0.17.5 (this release; additions since 0.15.0) |
+| Capability | 0.17.5 (previous npm release) | 0.14.0 milestone | 0.21.0 (this release; additions since 0.17.5) |
 | --- | --- | --- | --- |
 | `action.group` / `placement` | absent; extra fields are ignored | absent | published (`inline` + `menu`) |
 | `kind: "mode-choice"` / slot | absent; older host drops the unknown kind | absent | published; four choices, same-owner `actionRef` |
@@ -425,7 +425,7 @@ rows it already understands.
 | Review controls | standalone action/status only | `/review pause\|resume\|abort` status hints | inline Pause/Resume + Abort group |
 | Child status | `orchestrator-child` status row | same | removed; `workflow-orchestrator` line only |
 
-This package is **0.17.5**; the previous npm release was **0.13.0**.
+This package is **0.21.0**; the previous npm release was **0.17.5**.
 The intervening changelog versions are development milestones, not separate
 published artifacts. Hosts supporting groups and mode choices consume these
 additions additively; older hosts keep supported rows. Publishing Workflow does
@@ -907,7 +907,7 @@ kickoff, no unbound-notes section in the mission, no note-to-row binding. The
 number of plan steps is the model's call (one step per row), never a heuristic
 over the file, so a long plan cannot produce a false step-count warning.
 
-**Which build runs the loop.** Workflow **0.17.5** includes the loop, whether
+**Which build runs the loop.** Workflow **0.21.0** includes the loop, whether
 loaded from npm or a checkout. A packaged Pi Desktop uses its own pinned bundle,
 so it gains the loop only after that artifact is updated. Re-pinning and Desktop
 acceptance are separate release steps, not established by publishing this package.
@@ -1291,7 +1291,7 @@ these paths.
 | Apply | `setEditorText` with an expected-buffer check | CAS apply on the exact draft revision + idempotent receipt |
 | Old host / old extension | — | Additive fallback: text/status only, `attachmentAware: false` |
 
-**Tested versions.** This release is Workflow **0.17.5** against Pi SDK
+**Tested versions.** This release is Workflow **0.21.0** against Pi SDK
 **1.5.0**. The composer-transform handshake is verified against unmodified SDK
 1.5, and automated suites are listed under [Development](#development) and in
 W `docs/`. Pi Desktop's bundled version is independent; this release does not

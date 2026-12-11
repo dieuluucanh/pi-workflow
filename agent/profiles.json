@@ -29,21 +29,6 @@
           "provider": "opencode-go",
           "id": "deepseek-v4.1-flash",
           "thinking": "max"
-        },
-        "director": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
-          "thinking": "max"
-        },
-        "tester": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
-          "thinking": "high"
-        },
-        "product-user": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
-          "thinking": "high"
         }
       },
       "defaultModel": {
@@ -196,39 +181,60 @@
           "thinking": "xhigh"
         },
         "explorer": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
+          "provider": "command-code",
+          "id": "deepseek/deepseek-v4.1-flash",
           "thinking": "low"
         },
         "builder": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
+          "provider": "command-code",
+          "id": "deepseek/deepseek-v4.1-flash",
           "thinking": "high"
         },
         "reviewer": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
+          "provider": "command-code",
+          "id": "deepseek/deepseek-v4.1-flash",
           "thinking": "max"
         },
         "orchestrator": {
           "provider": "openai-codex",
           "id": "gpt-6.2-sol",
           "thinking": "xhigh"
-        },
-        "director": {
+        }
+      },
+      "defaultModel": {
+        "provider": "openai-codex",
+        "id": "gpt-6.2-sol",
+        "thinking": "high"
+      }
+    },
+    {
+      "name": "openAI-pure",
+      "description": "",
+      "roles": {
+        "planner": {
           "provider": "openai-codex",
           "id": "gpt-6.2-sol",
-          "thinking": "max"
+          "thinking": "xhigh"
         },
-        "tester": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
+        "explorer": {
+          "provider": "openai-codex",
+          "id": "gpt-6.2-sol",
+          "thinking": "medium"
+        },
+        "builder": {
+          "provider": "openai-codex",
+          "id": "gpt-6.2-sol",
           "thinking": "high"
         },
-        "product-user": {
-          "provider": "opencode-go",
-          "id": "deepseek-v4.1-flash",
-          "thinking": "high"
+        "reviewer": {
+          "provider": "openai-codex",
+          "id": "gpt-6.2-sol",
+          "thinking": "xhigh"
+        },
+        "orchestrator": {
+          "provider": "openai-codex",
+          "id": "gpt-6.2-sol",
+          "thinking": "xhigh"
         }
       },
       "defaultModel": {

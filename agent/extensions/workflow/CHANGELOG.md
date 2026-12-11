@@ -1,4 +1,16 @@
-## Unreleased — Orchestrator lifecycle recovery (2026-12-05)
+# Changelog
+
+All notable changes to this package are documented in this file.
+
+## [0.21.0] - 2026-12-11
+
+Published **2026-12-11**: **0.21.0**, the first npm release after **0.17.5**.
+The `0.17.7-dev.0`, `0.18`–`0.20` milestones and `Unreleased` notes below are
+development sections included in this release, not separately published
+versions. Orchestrator parent parity, acceptance/lifecycle recovery, Direct
+Build continuation and the Review Mode scope audit are all included.
+
+### Orchestrator lifecycle recovery (2026-12-05)
 
 - Replacement now follows the run record: `runAcceptsNewStart` ignores the TODO
   list, so cancelling a bound TODO can no longer discard a report-ready row.
@@ -20,7 +32,7 @@
 - Ordinary parent work and the existing one-use `/commit` behavior are
   unchanged (regression coverage only).
 
-## 0.21.0 — Orchestrator parent parity (2026-12-05)
+### Orchestrator parent parity (2026-12-05)
 
 - The Orchestrator parent is an ordinary Builder with delegation tools: it may
   do the work itself (including Git) or dispatch a scoped child, in either
@@ -41,7 +53,7 @@
 - The child Git classifier denies by default for mixed read/write history
   forms (`branch -D`, `tag -d`, `symbolic-ref -d`, `apply --3way`).
 
-## 0.20.0 — terminal-run merge recovery (2026-12-05)
+### Terminal-run merge recovery (2026-12-05)
 
 - Run schema 8 round-trips `requiredGit`, the full `gitHandoff` state and
   `commitOutcome`; unreconcilable records are held in `repair_needed` and a
@@ -57,13 +69,9 @@
 - `runBoundedGitSync` accepts an invocation-only `env`; recovery reads refuse
   inherited Git redirection.
 
-# Changelog
+### Orchestrator commit handoff
 
-All notable changes to this package are documented in this file.
-
-## [Unreleased] — Orchestrator commit handoff
-
-### Fixed
+#### Fixed
 
 - A released, disposed, absent or presentation-detached Orchestrator child no
   longer keeps the pinned TODO panel. Auto returns to the effective parent scope
@@ -100,16 +108,16 @@ All notable changes to this package are documented in this file.
   notice so a round prefers reporting or one targeted check over another broad
   suite.
 
-### Compatibility
+#### Compatibility
 
 - Run schema 7 adds `requiredGit`, `gitHandoff` and `commitOutcome` (migrated
   rows have none). Accept schema 4 adds the `verified_for_git` checkpoint.
   `TOOLS_SCHEMA_VERSION` 8 and mission 13 add `orchestrator_git_handoff`.
   Ordinary Plan/Build tools, roles and commands are unchanged.
 
-## [Unreleased] — Direct Build initializes before continuing
+### Direct Build initializes before continuing
 
-### Changed
+#### Changed
 
 - Review Mode now requires an explicit scope/simplicity audit with every
   `review_submit` (`scopeAudit`). The reviewer restates the user's goal, names
@@ -122,7 +130,7 @@ All notable changes to this package are documented in this file.
   now requires the explicit smallest-viable-change comparison. The audit is
   persisted on the review state and the `workflow-review-submitted` entry.
 
-### Fixed
+#### Fixed
 
 - An approved Direct Build no longer seeds a synthesized title row. The kickoff
   run stays in a setup phase until the model publishes ONE atomic
@@ -147,9 +155,9 @@ All notable changes to this package are documented in this file.
   plan that is merely correct but materially over-built (or keyed to one
   incident) cannot pass as reviewed.
 
-## [0.19.0] — Orchestrator child commit policy
+### Orchestrator child commit policy (0.19.0 milestone)
 
-### Fixed
+#### Fixed
 
 - An in-process Orchestrator child can no longer run the legacy per-step
   auto-commit (`git add -A` + commit) on its own task-local TODO and sweep the
@@ -163,7 +171,7 @@ All notable changes to this package are documented in this file.
   candidate or a row `commitPolicy: "never"` skips the automatic commit while
   acceptance stands. `/commit` is the recovery.
 
-### Changed
+#### Changed
 
 - Run schema v6 (v1–v5 readers) adds the per-row `commitPolicy`
   (`inherit`/`never`). Existing rows migrate to `inherit`; the child marker
@@ -172,9 +180,9 @@ All notable changes to this package are documented in this file.
   history. Full five-domain policy inheritance and child-marker v4 remain a
   separate follow-up.
 
-## [Unreleased] — Build parity for the in-process child
+### Build parity for the in-process child
 
-### Added
+#### Added
 
 - The ordinary Orchestrator child shares the parent's callable tool surface:
   the default extension captures executable definitions, source metadata and
@@ -189,7 +197,7 @@ All notable changes to this package are documented in this file.
 - Terminal row dispositions: late report/failure/abort and acceptance are
   refused after `orchestrator_skip`.
 
-### Changed
+#### Changed
 
 - The ordinary Build child uses the host composition; row restrictions narrow by
   registry exclusion plus the execution gate. `questionnaire` is available to
@@ -199,18 +207,18 @@ All notable changes to this package are documented in this file.
 - Schemas: run 5 (v1–v4 readers), accept 3, tools 7, adapter 8, mission 12.
   Child marker stays v3.
 
-### Fixed
+#### Fixed
 
 - A benign exploratory command (grep miss, baseline comparison, earlier failed
   run replaced by a valid rerun) no longer vetoes a different proven criterion.
 - A piped/masked command can no longer satisfy a check with the pipe's status.
 
-## [Unreleased — earlier]
+### Earlier milestones
 
 Parent-owned Orchestrator acceptance. The Orchestrator parent now decides every
 reported row itself; routine acceptance opens no user dialog.
 
-### Direct Build continues an authorized list (2026-12-03)
+#### Direct Build continues an authorized list (2026-12-03)
 
 A Direct Build run no longer ends at the model's first final answer while the
 approved TODO list still has open rows.
@@ -248,9 +256,9 @@ approved TODO list still has open rows.
   a tightened exactly-one-kickoff assertion and new settlement tests in
   `review-negotiation.test.ts`.
 
-### Remediation after the install/build pass (2026-12-01)
+#### Remediation after the install/build pass (2026-12-01)
 
-### Changed
+#### Changed
 
 - **`orchestrator_accept` has a normal, non-privileged path.** A row with no
   machine checklist is a whole-row parent review recorded in `evidenceSummary`;
@@ -277,7 +285,7 @@ approved TODO list still has open rows.
   snapshots still load; completed/accepted rows and historical unknowns are
   preserved, never invented.
 
-### Compatibility
+#### Compatibility
 
 The registered parent tool names and ordinary Plan/Build active sets are
 unchanged (seven Orchestrator tools). Descriptor schema is now 5, the tool
