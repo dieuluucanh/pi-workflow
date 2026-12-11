@@ -19905,6 +19905,12 @@ export default function workflowExtension(
             "Do not retry. Ask the user to grant that repository folder or change /folder-policy.",
         };
       }
+      const allowReason =
+        workflowMode === "orchestrator"
+          ? `Commit policy is 'allow' while the Orchestrator parent owns git history: \`git ${hit}\` is managed by the workflow, so do not run it yourself. ` +
+            "The parent commits accepted rows; finish the row and report it, or use /commit for a user-invoked commit."
+          : `Commit policy is 'allow' with an open plan: the extension commits each completed step automatically, so do not run \`git ${hit}\` yourself. ` +
+            "If the step is already complete and no commit appeared, retry after the next step or use /commit; once every row is settled the list no longer owns commit timing.";
       return {
         block: true,
         reason:
@@ -19912,10 +19918,7 @@ export default function workflowExtension(
             ? `Commit policy is 'never' (workflow.commitPolicy): \`git ${hit}\` is blocked. ` +
               "Finish your steps and leave changes uncommitted for user review — the user commits manually or runs /commit. " +
               `Change the policy with /commit-policy allow.\nCommand: ${cmd}`
-            : `Commit policy is 'allow' with an active plan: a commit is made AUTOMATICALLY after each completed step — do not run \`git ${hit}\` yourself. ` +
-              "Finish the step, mark it done via workflow_todo, and continue; the extension commits it (exactly one commit per step). " +
-              "/commit always works for user-invoked commits.\nCommand: " +
-              cmd,
+            : `${allowReason}\nCommand: ${cmd}`,
       };
     }
     // decision === "ask" → confirmation overlay. Headless has no one to ask →
@@ -21530,9 +21533,23 @@ export default function workflowExtension(
       if (workflowMode === "orchestrator" || inProcessChildContext) return;
       const cwd = ctx?.cwd ?? process.cwd();
       if (!isGitRepoSync(cwd)) return;
+      const repoRoot = detectRepoRoot(cwd) ?? cwd;
+      const status = runGitZ(repoRoot, [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+      ]);
+      if (!status.ok) {
+        ctx?.ui?.notify?.(
+          `Per-step commit skipped: sensitive-file check could not run (${status.error ?? "git status failed"}).`,
+          "warning",
+        );
+        return;
+      }
+      const dirty = status.paths.length > 0;
       seedCommittedStepRefs();
       const completed = uncommittedDoneSteps();
-      const dirty = await isDirty(pi as any, cwd);
       const trusted = ctx?.isProjectTrusted?.() === true;
       const commitConfig = readCommitPolicyConfig(cwd, getAgentDir(), {
         trusted,
@@ -21540,7 +21557,6 @@ export default function workflowExtension(
       const folderConfig = readFolderPolicyConfig(cwd, getAgentDir(), {
         trusted,
       }).config;
-      const repoRoot = detectRepoRoot(cwd) ?? cwd;
       const folder = evaluateFolderTargets(
         [{ path: repoRoot, kind: "dir" }],
         {
@@ -21561,19 +21577,6 @@ export default function workflowExtension(
       if (folder.outside.length > 0) {
         ctx?.ui?.notify?.(
           `Per-step commit skipped: ${repoRoot} is outside the permitted folders (use /folder-policy or grant it first).`,
-          "warning",
-        );
-        return;
-      }
-      const status = runGitZ(repoRoot, [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-      ]);
-      if (!status.ok) {
-        ctx?.ui?.notify?.(
-          `Per-step commit skipped: sensitive-file check could not run (${status.error ?? "git status failed"}).`,
           "warning",
         );
         return;
@@ -21626,7 +21629,7 @@ export default function workflowExtension(
         completed,
       });
       if (!decision.commit) return;
-      const addRes = await piExecGit(["add", "-A"], cwd);
+      const addRes = await piExecGit(["add", "-A"], repoRoot);
       if (addRes.exitCode !== 0) {
         try {
           ctx?.ui?.notify?.(
@@ -21638,7 +21641,7 @@ export default function workflowExtension(
         }
         return;
       }
-      const commitRes = await piExecGit(["commit", "-m", decision.message], cwd);
+      const commitRes = await piExecGit(["commit", "-m", decision.message], repoRoot);
       if (commitRes.exitCode !== 0) {
         try {
           ctx?.ui?.notify?.(

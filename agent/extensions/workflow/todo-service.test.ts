@@ -121,6 +121,23 @@ test("store: add is duplicate-aware, toggle flips, clear drops the plan link", (
   assert.equal(store.planPath, undefined);
 });
 
+test("store: remainingCount counts only pending/in-progress rows", () => {
+  const store = createTodoStore();
+  assert.equal(store.remainingCount(), 0, "an empty list has no remaining work");
+  store.replace([
+    item(1, "pending"),
+    item(2, "active", { status: "in_progress" }),
+    item(3, "done", { status: "completed", completed: true }),
+    item(4, "cancelled", { status: "cancelled" }),
+  ]);
+  assert.equal(store.remainingCount(), 2);
+  assert.equal(store.isSettled(), false);
+  store.setStatus("1", "completed");
+  store.setStatus("2", "cancelled");
+  assert.equal(store.remainingCount(), 0);
+  assert.equal(store.isSettled(), true);
+});
+
 test("store: snapshot round-trips and a partial restore keeps present fields", () => {
   const store = createTodoStore("worker");
   store.replace([item(1, "one")]);

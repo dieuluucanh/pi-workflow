@@ -2,6 +2,14 @@
 
 All notable changes to this package are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- `workflow.commitPolicy: allow` no longer deadlocks after a plan settles: the commit gate treats only a plan with open (pending/in-progress) steps as owning commit timing, so a fully completed/cancelled list restores the model's ability to commit, and an armed `/commit` authorization is not consumed when no plan is active.
+- The per-step auto-commit checks the real repository (`git status` at the repo root) instead of the shadow checkpoint repo, whose HEAD is refreshed every turn and made pre-existing uncommitted work look clean; `git add -A`/`git commit` run at the same repo root the status was read from.
+- The `allow` refusal distinguishes the Orchestrator parent (accepted rows are committed by the parent) from Build, and no longer tells the model to mark an already-completed step done.
+
 ## [0.21.0] - 2026-12-11
 
 Published **2026-12-11**: **0.21.0**, the first npm release after **0.17.5**.
