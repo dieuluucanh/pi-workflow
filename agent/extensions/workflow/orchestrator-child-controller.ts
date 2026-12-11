@@ -36,6 +36,12 @@ import type { TodoItem } from "./utils.ts";
 import type { OrchestratorFailureKind } from "./orchestrator-run.ts";
 import type { NestedRunPortLease } from "./director-nested-run-port.ts";
 import { requestChildStop } from "./child-session-control.ts";
+import {
+  createStallWatch,
+  DEFAULT_STALL_TIMEOUT_MS,
+  type StallTimerFactory,
+  type StallWatch,
+} from "./stall-watch.ts";
 
 export type OrchestratorChildPhase =
   | "idle"
@@ -121,8 +127,6 @@ export interface OrchestratorChildState {
   settlingAt?: number;
   /** Bounded policy refusals the child hit (commit/folder/write/read/shell). */
   policyRefusals?: string[];
-  /** Absolute end of the current attempt's active execution budget. */
-  deadlineAt?: number;
   /** When the post-report warm retention started (phase `reported`). */
   reportedAt?: number;
   /** When the warm retention expires and the child is released. */
@@ -315,7 +319,12 @@ export interface OrchestratorChildPorts {
    */
   desiredModel?: () => { provider: string; id: string; thinking?: string } | undefined;
   now?: () => number;
-  timeoutMs?: number;
+  /** Test seam; production uses a real unref'ed Timeout. */
+  setTimer?: StallTimerFactory;
+  /** Silence bound for one Build turn; never a total-turn deadline. */
+  stallTimeoutMs?: number;
+  /** The session's effective shell cap; the window never undercuts it. */
+  shellMaxTimeoutSeconds?: number;
   maxToolCalls?: number;
   /** Bound on recording a settle report before the child is failed/released. */
   settleReportTimeoutMs?: number;
@@ -524,7 +533,7 @@ export function createOrchestratorChildController(
   ports: OrchestratorChildPorts,
 ): OrchestratorChildController {
   const now = ports.now ?? (() => Date.now());
-  const timeoutMs = ports.timeoutMs ?? DEFAULT_CHILD_TIMEOUT_MS;
+  const stallTimeoutMs = ports.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
   const maxToolCalls = ports.maxToolCalls ?? MAX_CHILD_TOOL_CALLS;
   const settleReportTimeoutMs =
     typeof ports.settleReportTimeoutMs === "number" &&
@@ -561,9 +570,8 @@ export function createOrchestratorChildController(
   let toolCalls = 0;
   let summary = "";
   let startedAt = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  /** One bounded, pre-deadline nudge per round. */
-  let preDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Activity watch for the current round; canceled on pause/settle. */
+  let stallWatch: StallWatch | undefined;
   /**
    * Post-report warm-retention timer. Captures the generation AND the attempt
    * id, so a stale callback can never release a newer continue round.
@@ -576,10 +584,7 @@ export function createOrchestratorChildController(
    */
   let pauseState: "none" | "requested" | "settled" = "none";
   let pauseWaiters: Array<(settled: boolean) => void> = [];
-  /** Remaining ACTIVE execution budget; paused wall time is excluded. */
-  let remainingMs = timeoutMs;
-  let deadlineStartedAt: number | undefined;
-  let deadlineGen = -1;
+
   let queuedNote: string | undefined;
   /** The last row input, so a re-prompt targets the same root. */
   let lastInput: CreateChildInput | undefined;
@@ -858,15 +863,8 @@ export function createOrchestratorChildController(
   };
 
   const clearTimer = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (preDeadlineTimer !== undefined) {
-      clearTimeout(preDeadlineTimer);
-      preDeadlineTimer = undefined;
-    }
-    deadlineStartedAt = undefined;
+    stallWatch?.cancel();
+    stallWatch = undefined;
   };
 
   /** Cancel the warm-retention timer; never touches the held child. */
@@ -924,86 +922,54 @@ export function createOrchestratorChildController(
   };
 
   /**
-   * Freeze the execution deadline while paused. The remaining budget is kept,
-   * so repeated pause/resume neither expires a warm child nor resets the
-   * execution budget indefinitely.
-   */
-  const suspendDeadline = (): void => {
-    if (
-      timer !== undefined &&
-      deadlineStartedAt !== undefined &&
-      deadlineGen === generation
-    ) {
-      remainingMs = Math.max(
-        1_000,
-        remainingMs - Math.max(0, now() - deadlineStartedAt),
-      );
-    }
-    clearTimer();
-  };
-
-  /**
-   * Arm the execution deadline.
+   * Arm the activity watch for the current round.
    *
-   * `unref()`ed: the deadline is an enforcement budget, not work, so it must
-   * never keep the process alive on its own (headless runs, tests, shutdown
-   * after the last row). The child's own streaming keeps the loop alive while
-   * there is real work.
+   * The watch fires only after a full silence window with no child event. It is
+   * not a total-turn deadline: a productive child may run for as long as it
+   * keeps working. A pause cancels the watch; resume re-arms it with a fresh
+   * window, so paused wall time never accumulates.
    */
-  const armDeadline = (gen: number): void => {
+  const armStallWatch = (gen: number): void => {
     clearTimer();
-    if (remainingMs <= 0) return;
-    deadlineStartedAt = now();
-    deadlineGen = gen;
-    publish({ deadlineAt: deadlineStartedAt + remainingMs });
-    timer = setTimeout(() => {
-      if (gen !== generation || settledOnce) return;
-      if (state.phase === "paused") return;
-      expectedAbort = "abort";
-      void child?.abort();
-      release();
-      fail(`the child did not finish within ${Math.round(timeoutMs / 1000)}s`, {
-        kind: "execution_timeout",
-      });
-    }, remainingMs);
-    // One bounded nudge at 75 % of the budget: prefer reporting current
-    // evidence or one targeted check over starting another broad suite.
-    const leadMs = Math.floor(remainingMs * 0.75);
-    if (leadMs > 0 && remainingMs - leadMs > 5_000) {
-      preDeadlineTimer = setTimeout(() => {
+    stallWatch = createStallWatch({
+      timeoutMs: stallTimeoutMs,
+      ...(ports.shellMaxTimeoutSeconds === undefined
+        ? {}
+        : { shellMaxTimeoutSeconds: ports.shellMaxTimeoutSeconds }),
+      now,
+      ...(ports.setTimer === undefined ? {} : { setTimer: ports.setTimer }),
+      warnAtFraction: 0.75,
+      onWarning: () => {
         if (gen !== generation || settledOnce) return;
         if (state.phase !== "running") return;
-        const left = Math.max(0, Math.round((remainingMs - leadMs) / 1000));
+        const minutes = Math.round(stallTimeoutMs / 60_000);
         ops([
           {
             op: "new",
             kind: "notice",
-            text: `deadline: about ${left}s remain; prefer a report or one targeted check`,
+            text: `no activity for most of the ${minutes}m window; prefer a report or one targeted check`,
           },
         ]);
         void child
           ?.prompt(
-            `[deadline] About ${left}s remain in this work round. Do not start another broad suite. Prefer recording your report with the evidence you already have, or run one narrow targeted check, then settle.`,
+            `[stall] No child activity has been observed for most of the ${minutes}-minute silence window. Do not start another broad suite. Prefer recording your report with the evidence you already have, or run one narrow targeted check, then settle.`,
           )
           .catch(() => undefined);
-      }, leadMs);
-      // SAFETY: a Node Timeout may expose unref(); a non-Node host may return
-      // a numeric handle, so the optional call is guarded.
-      const leadHandle = preDeadlineTimer as unknown as { unref?: () => void };
-      try {
-        leadHandle.unref?.();
-      } catch {
-        /* display-only */
-      }
-    }
-    // SAFETY: Node's Timeout carries `unref()`; the DOM-style numeric handle a
-    // non-Node host may return does not, and the optional call keeps it safe.
-    const handle = timer as unknown as { unref?: () => void };
-    try {
-      handle.unref?.();
-    } catch {
-      /* an unref refusal must not break the deadline */
-    }
+      },
+      onStall: () => {
+        if (gen !== generation || settledOnce) return;
+        if (state.phase === "paused") return;
+        expectedAbort = "abort";
+        void child?.abort();
+        release();
+        fail(
+          `the child produced no activity for ${Math.round(
+            stallTimeoutMs / 60_000,
+          )} minutes`,
+          { kind: "stalled" },
+        );
+      },
+    });
   };
 
   /** Unsubscribe the current listener; the session may stay warm. */
@@ -1270,6 +1236,9 @@ export function createOrchestratorChildController(
     const event =
       raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
     const type = typeof event.type === "string" ? event.type : "";
+    // Every child event is forward motion: renew the silence window before any
+    // handler can settle/abort the round.
+    stallWatch?.note();
     if (type === "tool_execution_start") {
       const name = typeof event.toolName === "string" ? event.toolName : "tool";
       const label = formatActionLabel(name, event.args);
@@ -1350,9 +1319,6 @@ export function createOrchestratorChildController(
     }
     if (type === "auto_retry_start") {
       const message = typeof event.errorMessage === "string" ? event.errorMessage : "";
-      // Provider backoff is not child execution time: freeze the deadline so a
-      // long retry never becomes a fake "execution timeout" and burns a round.
-      suspendDeadline();
       publish({ retrying: true });
       ops([
         {
@@ -1368,8 +1334,7 @@ export function createOrchestratorChildController(
     if (type === "auto_retry_end") {
       publish({ retrying: false });
       if (event.success !== false) {
-        // Resume the SAME attempt's remaining budget after a successful retry.
-        armDeadline(generation);
+        // The retry event itself is activity; the watch already renewed above.
         return;
       }
       const detail =
@@ -1522,7 +1487,6 @@ export function createOrchestratorChildController(
       expectedAbort = undefined;
       pauseState = "none";
       resolvePause();
-      remainingMs = timeoutMs;
       toolCalls = 0;
       summary = "";
       queuedNote = undefined;
@@ -1686,7 +1650,7 @@ export function createOrchestratorChildController(
       });
       refreshStats();
       unsubscribe = child.subscribe((event) => onEvent(event, gen));
-      armDeadline(gen);
+      armStallWatch(gen);
       // Short admission: the parent must regain control immediately. The run's
       // completion arrives through `agent_settled`; a rejection is handled
       // exactly like `resume()` so a real failure is still reported once.
@@ -1720,7 +1684,7 @@ export function createOrchestratorChildController(
       if (!child && state.phase === "running") return false;
       const gen = generation;
       pauseState = "requested";
-      suspendDeadline();
+      clearTimer();
       // Freeze elapsed on pause: a warm child must not accumulate wall time.
       publish({
         phase: "paused",
@@ -1944,7 +1908,6 @@ export function createOrchestratorChildController(
       toolCalls = 0;
       summary = "";
       queuedNote = undefined;
-      remainingMs = timeoutMs;
       startedAt = now();
       unsubscribeEvents();
       publish({
@@ -1961,7 +1924,7 @@ export function createOrchestratorChildController(
         lastError: undefined,
       });
       unsubscribe = child.subscribe((event) => onEvent(event, gen));
-      armDeadline(gen);
+      armStallWatch(gen);
       // Short admission: return as soon as the child accepts the prompt. The
       // round's completion still arrives through `agent_settled`, and a prompt
       // rejection is reported exactly once for THIS attempt. A synchronous
@@ -2018,7 +1981,7 @@ export function createOrchestratorChildController(
       settledOnce = false;
       summary = "";
       publish({ phase: "running", pausedAt: undefined, pausePending: false, retrying: false });
-      armDeadline(gen);
+      armStallWatch(gen);
       // Resume is a SHORT admission: controls (including a new pause) must not
       // wait for the whole run to finish. Completion/failure still arrives via
       // the event stream and the attempt-scoped rejection handler below.

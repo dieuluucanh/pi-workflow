@@ -65,14 +65,14 @@ test("an invalid value falls back with one diagnostic and never throws", () => {
       gate: "sometimes",
       maxMilestones: 999,
       maxPlannerAttempts: "3",
-      plannerTimeoutMs: 5,
+      stallTimeoutMs: 5,
     });
     const resolved = readDirectorConfig(tmp.cwd, tmp.agentDir);
     assert.equal(resolved.config.gate, "roadmap");
     assert.equal(resolved.config.maxMilestones, DEFAULT_DIRECTOR_CONFIG.maxMilestones);
     assert.equal(
-      resolved.config.plannerTimeoutMs,
-      DEFAULT_DIRECTOR_CONFIG.plannerTimeoutMs,
+      resolved.config.stallTimeoutMs,
+      DEFAULT_DIRECTOR_CONFIG.stallTimeoutMs,
     );
     // The removed cap keys are inert: they add no value and no diagnostic.
     assert.equal(resolved.diagnostics.length, 3);
@@ -98,7 +98,7 @@ test("removed Director cap keys are ignored without diagnostics or writes", () =
     const resolved = readDirectorConfig(tmp.cwd, tmp.agentDir);
     assert.equal(resolved.config.gate, "milestone");
     assert.equal(resolved.config.maxMilestones, 4);
-    assert.equal(resolved.config.plannerTimeoutMs, DEFAULT_DIRECTOR_CONFIG.plannerTimeoutMs);
+    assert.equal(resolved.config.stallTimeoutMs, DEFAULT_DIRECTOR_CONFIG.stallTimeoutMs);
     assert.deepEqual(resolved.diagnostics, []);
     assert.equal(fs.readFileSync(paths.global, "utf8"), before);
     for (const key of Object.keys(legacy)) {

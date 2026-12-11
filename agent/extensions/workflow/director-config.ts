@@ -15,6 +15,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { CONFIG_DIR_NAME } from "@earendil-works/pi-coding-agent";
+import {
+  DEFAULT_STALL_TIMEOUT_MS,
+  MAX_STALL_TIMEOUT_MS,
+  MIN_STALL_TIMEOUT_MS,
+} from "./stall-watch.ts";
 
 export const DIRECTOR_SETTINGS_KEY = "director";
 
@@ -24,15 +29,18 @@ export interface DirectorConfig {
   /** `roadmap` = one human approval up front; `milestone` = per Plan N. */
   gate: DirectorGate;
   maxMilestones: number;
-  plannerTimeoutMs: number;
-  orchestratorTimeoutMs: number;
+  /**
+   * Silence window for a Director child turn. This is NOT a total attempt
+   * budget: a productive child may run as long as it keeps emitting events.
+   * The effective window is raised to the session's shell cap plus margin.
+   */
+  stallTimeoutMs: number;
 }
 
 export const DEFAULT_DIRECTOR_CONFIG: DirectorConfig = {
   gate: "roadmap",
   maxMilestones: 12,
-  plannerTimeoutMs: 1_800_000,
-  orchestratorTimeoutMs: 5_400_000,
+  stallTimeoutMs: DEFAULT_STALL_TIMEOUT_MS,
 };
 
 export interface DirectorConfigPaths {
@@ -144,20 +152,12 @@ export function readDirectorConfig(
         50,
         diagnostics,
       ),
-      plannerTimeoutMs: numberField(
+      stallTimeoutMs: numberField(
         merged,
-        "plannerTimeoutMs",
-        DEFAULT_DIRECTOR_CONFIG.plannerTimeoutMs,
-        60_000,
-        86_400_000,
-        diagnostics,
-      ),
-      orchestratorTimeoutMs: numberField(
-        merged,
-        "orchestratorTimeoutMs",
-        DEFAULT_DIRECTOR_CONFIG.orchestratorTimeoutMs,
-        60_000,
-        172_800_000,
+        "stallTimeoutMs",
+        DEFAULT_DIRECTOR_CONFIG.stallTimeoutMs,
+        MIN_STALL_TIMEOUT_MS,
+        MAX_STALL_TIMEOUT_MS,
         diagnostics,
       ),
     },

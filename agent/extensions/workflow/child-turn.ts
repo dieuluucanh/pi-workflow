@@ -1,17 +1,24 @@
 /**
  * Workflow Extension — role-neutral child turn boundary.
  *
- * The Orchestrator → Build path proved that a parent must not block for the
- * whole child turn: it reserves the attempt, subscribes BEFORE prompting, then
- * lets completion arrive as a settled event. A late or duplicate callback for
- * an older attempt/turn must never win.
+ * A parent must not block for the whole child turn: it reserves the attempt,
+ * subscribes BEFORE prompting, then lets completion arrive as a settled event.
+ * A late or duplicate callback for an older attempt/turn must never win.
+ *
+ * A turn is bounded by ACTIVITY, never by a wall-clock attempt budget. The
+ * shared stall watch stops a child that has emitted no event for the effective
+ * silence window; a productive child may run as long as it keeps working.
  *
  * This module owns only that shared mechanics. It has no evidence, acceptance,
  * retention or Director milestone semantics: the callers keep their own ledgers
  * and decide what a settlement means.
- *
- * Pure apart from the injected child handle and timer.
  */
+
+import {
+  createStallWatch,
+  type StallTimerFactory,
+  type StallWatch,
+} from "./stall-watch.ts";
 
 /** One admitted turn: a fresh child attempt, or a warm reply within it. */
 export interface ChildTurnAttempt {
@@ -24,7 +31,14 @@ export type ChildTurnOutcome =
   | { kind: "settled"; attemptId: string; turnToken: string }
   | { kind: "rejected"; attemptId: string; turnToken: string; error: string }
   | { kind: "aborted"; attemptId: string; turnToken: string }
-  | { kind: "timeout"; attemptId: string; turnToken: string };
+  | {
+      kind: "stalled";
+      attemptId: string;
+      turnToken: string;
+      /** Milliseconds since the last observed child event. */
+      silentMs: number;
+      lastEventAt: number;
+    };
 
 export interface ChildTurnHandle {
   readonly attempt: ChildTurnAttempt;
@@ -55,10 +69,21 @@ export interface StartChildTurnInput {
   child: ChildTurnHandleSource;
   text: string;
   attempt: ChildTurnAttempt;
-  /** Active-turn bound. A timeout aborts the child and settles `timeout`. */
-  timeoutMs: number;
+  /**
+   * Silence bound. A turn with no event for the effective window is aborted
+   * and settles `stalled`; it is never a total-attempt deadline.
+   */
+  stallTimeoutMs: number;
+  /** The session's effective shell cap; the silence window never undercuts it. */
+  shellMaxTimeoutSeconds?: number;
+  /** Optional one-shot warning before the abort (default 75% of the window). */
+  warnAtFraction?: number;
+  onWarning?: () => void;
   /** Diagnostic-only sink; never authority. */
   onEvent?: (event: unknown) => void;
+  /** Test seam; production uses Date.now and a real Timeout. */
+  now?: () => number;
+  setTimer?: StallTimerFactory;
 }
 
 /**
@@ -69,7 +94,7 @@ export function startChildTurn(input: StartChildTurnInput): ChildTurnHandle {
   const { attempt } = input;
   let finished = false;
   let aborting = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let watch: StallWatch | undefined;
   let unsubscribe: (() => void) | undefined;
   let resolveOutcome: (value: ChildTurnOutcome) => void = () => {};
 
@@ -80,8 +105,8 @@ export function startChildTurn(input: StartChildTurnInput): ChildTurnHandle {
   const finish = (value: ChildTurnOutcome): void => {
     if (finished) return;
     finished = true;
-    if (timer !== undefined) clearTimeout(timer);
-    timer = undefined;
+    watch?.cancel();
+    watch = undefined;
     try {
       unsubscribe?.();
     } catch {
@@ -116,6 +141,7 @@ export function startChildTurn(input: StartChildTurnInput): ChildTurnHandle {
           ? (event as Record<string, unknown>)
           : undefined;
       if (!record) return;
+      watch?.note();
       if (input.onEvent !== undefined) {
         try {
           input.onEvent(event);
@@ -131,13 +157,27 @@ export function startChildTurn(input: StartChildTurnInput): ChildTurnHandle {
     unsubscribe = undefined;
   }
 
-  timer = setTimeout(() => {
-    void input.child.abort();
-    finish({ kind: "timeout", ...attempt });
-  }, Math.max(1_000, input.timeoutMs));
-  // SAFETY: Node's Timeout exposes `unref()`; a DOM-style handle does not, so
-  // the call is optional and no other JS engine invariant is assumed.
-  (timer as { unref?: () => void }).unref?.();
+  const now = input.now ?? Date.now;
+  watch = createStallWatch({
+    timeoutMs: input.stallTimeoutMs,
+    ...(input.shellMaxTimeoutSeconds === undefined
+      ? {}
+      : { shellMaxTimeoutSeconds: input.shellMaxTimeoutSeconds }),
+    ...(input.warnAtFraction === undefined
+      ? {}
+      : { warnAtFraction: input.warnAtFraction }),
+    ...(input.onWarning === undefined ? {} : { onWarning: input.onWarning }),
+    now,
+    ...(input.setTimer === undefined ? {} : { setTimer: input.setTimer }),
+    onStall: () => {
+      if (finished) return;
+      const lastEventAt = watch?.lastActivityAt() ?? now();
+      const silentMs = Math.max(0, now() - lastEventAt);
+      aborting = true;
+      void input.child.abort();
+      finish({ kind: "stalled", ...attempt, silentMs, lastEventAt });
+    },
+  });
 
   let launched: Promise<void>;
   try {

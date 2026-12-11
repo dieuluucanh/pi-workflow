@@ -824,13 +824,21 @@ export function failMilestone(
   return {
     ok: true,
     value: {
-      ...update(run, ref, (current) => ({
-        ...current,
-        status: "failed",
-        notes: reason,
-        ...(report === undefined ? {} : { lastReport: report }),
-        endedAt: Date.now(),
-      })),
+      ...update(run, ref, (current) => {
+        // A failed row has no live wait and no answerable question. Leaving
+        // `waitingFor: "nested Build work"` makes the durable status claim
+        // work that does not exist; the reason lives in `notes`.
+        const { waitingFor: _waiting, openQuestion: _open, ...rest } = current;
+        void _waiting;
+        void _open;
+        return {
+          ...rest,
+          status: "failed",
+          notes: reason,
+          ...(report === undefined ? {} : { lastReport: report }),
+          endedAt: Date.now(),
+        };
+      }),
       currentRef: undefined,
     },
   };

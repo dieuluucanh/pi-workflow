@@ -327,18 +327,9 @@ export interface DirectorChildSnapshot {
   failure?: string;
 }
 
-export const DEFAULT_DIRECTOR_PHASE_TIMEOUTS: Readonly<
-  Record<"starting" | "running" | "question_pending", number>
-> = {
-  starting: 120_000,
-  running: 1_800_000,
-  question_pending: 900_000,
-};
-
 export interface DirectorChildControllerOptions {
   now?: () => number;
   retentionMs?: number;
-  timeouts?: Partial<typeof DEFAULT_DIRECTOR_PHASE_TIMEOUTS>;
 }
 
 export type DirectorTransition =
@@ -371,7 +362,6 @@ export interface DirectorChildController {
   retry(): DirectorTransition;
   dispose(): DirectorTransition;
   retained(now?: number): boolean;
-  timeoutAt(): number | undefined;
   exclusivePhase(): OrchestratorChildPhase;
 }
 
@@ -403,7 +393,6 @@ export function createDirectorChildController(
 ): DirectorChildController {
   const now = options.now ?? Date.now;
   const retentionMs = options.retentionMs ?? 600_000;
-  const timeouts = { ...DEFAULT_DIRECTOR_PHASE_TIMEOUTS, ...options.timeouts };
   let state: DirectorChildSnapshot = {
     kind: "planner",
     phase: "idle",
@@ -479,8 +468,9 @@ export function createDirectorChildController(
     },
 
     /**
-     * A user pause. Legal only while a turn can actually be stopped; the
-     * timeout clock is suspended for `paused` (`timeoutAt` returns undefined).
+     * A user pause. Legal only while a turn can actually be stopped. The
+     * activity watch is canceled by the caller, so paused wall time never
+     * accumulates against the silence window.
      */
     markPaused() {
       if (
@@ -658,18 +648,6 @@ export function createDirectorChildController(
 
     retained(at = now()) {
       return state.retainedUntil !== undefined && at <= state.retainedUntil;
-    },
-
-    timeoutAt() {
-      if (state.startedAt === undefined) return undefined;
-      if (
-        state.phase !== "starting" &&
-        state.phase !== "running" &&
-        state.phase !== "question_pending"
-      ) {
-        return undefined;
-      }
-      return state.startedAt + timeouts[state.phase];
     },
 
     exclusivePhase: () => directorChildExclusivePhase(state.phase),

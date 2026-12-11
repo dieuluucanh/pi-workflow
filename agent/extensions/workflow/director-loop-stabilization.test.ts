@@ -250,7 +250,7 @@ test("admission writes the binding before the prompt", () => {
       warm: false,
     },
     binding: binding(),
-    timeoutMs: 5_000,
+    stallTimeoutMs: 61_000,
     runtime: {
       onAdmitted: () => fake.order.push("admitted"),
       onOutcome: () => {},
@@ -274,7 +274,7 @@ test("admission refuses a pre-change child that cannot record the binding", () =
       warm: true,
     },
     binding: binding(),
-    timeoutMs: 5_000,
+    stallTimeoutMs: 61_000,
     runtime: {
       onAdmitted: () => {
         admitted += 1;
@@ -297,7 +297,8 @@ test("retained observation re-checks across turns and settles once", () => {
   observeDirectorSettlement({
     child: fake.child,
     attempt: { attemptId: "1-orchestrator-1", turnToken: "1-orchestrator-1.1" },
-    deadlineAt: Date.now() + 60_000,
+    stallTimeoutMs: 61_000,
+    isProgressing: () => false,
     check: () => {
       checks.push(`check-${waiting}`);
       if (waiting > 0) {
@@ -318,6 +319,144 @@ test("retained observation re-checks across turns and settles once", () => {
   assert.deepEqual(checks, ["check-2", "check-1", "check-0"]);
   fake.emit({ type: "agent_settled" });
   assert.equal(settled, 1);
+});
+
+function manualScheduler() {
+  let t = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  return {
+    now: () => t,
+    advance(ms: number) {
+      const target = t + ms;
+      for (let guard = 0; guard < 1_000; guard += 1) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        const [id, timer] = due;
+        timers.delete(id);
+        t = timer.at;
+        timer.run();
+      }
+      t = target;
+    },
+    setTimer(run: () => void, ms: number) {
+      const id = ++seq;
+      timers.set(id, { at: t + Math.max(1, ms), run });
+      return { cancel: () => timers.delete(id) };
+    },
+  };
+}
+
+test("the incident shape stalls exactly once: retained child, no live descendant", () => {
+  const fake = fakeChild();
+  const sched = manualScheduler();
+  const results: Array<{ outcome?: string; waiting: boolean }> = [];
+  // The durable shape: run running, waitingFor "nested Build work", custody
+  // released, no live Build child. `isProgressing` is false because no depth>=1
+  // node is starting/running/settling (the retained self does not count).
+  observeDirectorSettlement({
+    child: fake.child,
+    attempt: { attemptId: "1-orchestrator-3", turnToken: "1-orchestrator-3.1" },
+    stallTimeoutMs: 60_000,
+    shellMaxTimeoutSeconds: 1,
+    isProgressing: () => false,
+    check: () => ({ waiting: true, text: "waiting on nested Build work" }),
+    onSettled: (result) => results.push(result),
+    now: sched.now,
+    setTimer: sched.setTimer,
+    sampleMs: 1_000,
+  });
+  sched.advance(60_999);
+  assert.equal(results.length, 0);
+  sched.advance(2);
+  assert.equal(results.length, 1);
+  assert.equal(results[0]?.outcome, "stalled");
+  sched.advance(600_000);
+  assert.equal(results.length, 1, "a stalled observer fires once");
+});
+
+test("an actively working descendant suspends the stall clock", () => {
+  const fake = fakeChild();
+  const sched = manualScheduler();
+  const results: Array<{ outcome?: string; waiting: boolean }> = [];
+  let active = true;
+  observeDirectorSettlement({
+    child: fake.child,
+    attempt: { attemptId: "1-orchestrator-4", turnToken: "1-orchestrator-4.1" },
+    stallTimeoutMs: 60_000,
+    shellMaxTimeoutSeconds: 1,
+    isProgressing: () => active,
+    check: () => ({ waiting: true, text: "waiting on nested Build work" }),
+    onSettled: (result) => results.push(result),
+    now: sched.now,
+    setTimer: sched.setTimer,
+    sampleMs: 1_000,
+  });
+  sched.advance(180_000);
+  assert.equal(results.length, 0, "a working descendant is not a stall");
+  active = false;
+  sched.advance(62_000);
+  assert.equal(results.length, 1);
+  assert.equal(results[0]?.outcome, "stalled");
+});
+
+test("a report that arrives first settles normally, not as a stall", () => {
+  const fake = fakeChild();
+  const sched = manualScheduler();
+  const results: Array<{ outcome?: string; text: string }> = [];
+  observeDirectorSettlement({
+    child: fake.child,
+    attempt: { attemptId: "1-orchestrator-5", turnToken: "1-orchestrator-5.1" },
+    stallTimeoutMs: 60_000,
+    shellMaxTimeoutSeconds: 1,
+    isProgressing: () => false,
+    check: () => ({ waiting: false, text: "terminal report" }),
+    onSettled: (result) => results.push(result),
+    now: sched.now,
+    setTimer: sched.setTimer,
+    sampleMs: 1_000,
+  });
+  assert.deepEqual(results, [{ waiting: false, text: "terminal report" }]);
+  sched.advance(600_000);
+  assert.equal(results.length, 1);
+});
+
+test("a report written while paused is current for the paused turn and stale after a new token", () => {
+  // The 11:23 incident: the .2 report landed while the Director was paused;
+  // resuming minted .3 before reading it, so the settlement was discarded as
+  // stale_attempt. The drain must therefore classify with the PAUSED attempt
+  // and turn, before any resume mints a new token.
+  const record = {
+    kind: "report" as const,
+    report: buildWorkflowReport(
+      report({
+        role: "orchestrator",
+        kind: "failed",
+        childKey: "orchestrator-2",
+        attemptId: "1-orchestrator-2",
+        turnToken: "1-orchestrator-2.2",
+      }),
+    ),
+  };
+  const expected = {
+    rootSessionId: "root-1",
+    milestoneRef: "1",
+    childKey: "orchestrator-2",
+    role: "orchestrator" as const,
+    attemptId: "1-orchestrator-2",
+    turnToken: "1-orchestrator-2.2",
+    kinds: ["run_end", "failed"] as const,
+  };
+  assert.equal(classifyDirectorSettlement(record, expected), "current");
+  assert.equal(
+    classifyDirectorSettlement(record, {
+      ...expected,
+      turnToken: "1-orchestrator-2.3",
+    }),
+    "stale_attempt",
+  );
 });
 
 // ── ledger transitions ─────────────────────────────────────────────

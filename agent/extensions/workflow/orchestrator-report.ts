@@ -412,6 +412,7 @@ const HOST_FAILURE_LABEL: Record<string, string> = {
   bootstrap: "child bootstrap/session creation",
   provider: "provider/auth or retry exhaustion",
   execution_timeout: "child execution deadline",
+  stalled: "child stalled with no activity",
   tool_budget: "child tool-call budget",
   report_timeout: "report persistence deadline",
 };
@@ -603,14 +604,14 @@ export function evaluateRowAcceptance(
           reviewedDiagnostics.has(`todo:${item.step}`) ||
           coveredByPriorPolicy(item),
       );
-    if (!allReviewed) {
+    if (allReviewed) {
+      diagnostics.push(
+        `${plural(todos.cancelled, "cancelled child step was", "cancelled child steps were")} acknowledged as optional or external-policy work`,
+      );
+    } else {
       add(
         `${plural(todos.cancelled, "child step was", "child steps were")} cancelled without an external policy reason`,
         true,
-      );
-    } else {
-      diagnostics.push(
-        `${plural(todos.cancelled, "cancelled child step was", "cancelled child steps were")} acknowledged as optional or external-policy work`,
       );
     }
   }

@@ -273,11 +273,24 @@ test("failMilestone keeps the optional report on the row", () => {
     summary: "the Planner did not report",
     createdAt: 2,
   });
-  const failed = failMilestone(begun.value, "1", "did not report", report);
+  // The incident's stale shape: a failed row that still claimed a live wait
+  // and an answerable question. A failure owns neither.
+  const staleWait = {
+    ...begun.value,
+    rows: begun.value.rows.map((row) => ({
+      ...row,
+      waitingFor: "nested Build work",
+      openQuestion: { id: "q1" } as never,
+    })),
+  };
+  const failed = failMilestone(staleWait, "1", "did not report", report);
   assert.equal(failed.ok, true);
   if (!failed.ok) return;
   assert.equal(failed.value.rows[0]?.status, "failed");
   assert.equal(failed.value.rows[0]?.lastReport?.kind, "failed");
+  assert.equal(failed.value.rows[0]?.waitingFor, undefined);
+  assert.equal(failed.value.rows[0]?.openQuestion, undefined);
+  assert.equal(failed.value.rows[0]?.notes, "did not report");
 });
 
 test("releaseProvisionalAttempt restores status without refunding or erasing history", () => {

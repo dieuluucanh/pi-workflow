@@ -404,6 +404,10 @@ export interface WorktreeRunSummaryInput {
   total: number;
   currentRef?: string;
   childPhase?: string;
+  /** Derived: a durable failed row with no live child. */
+  blocked?: boolean;
+  /** The exact operator verb, e.g. `/director retry`. */
+  nextAction?: string;
 }
 
 /**
@@ -421,7 +425,8 @@ export function renderWorktreeRunSummary(
     ...(input.childPhase === undefined
       ? []
       : [`child ${input.childPhase}`]),
-    `phase ${input.phase}`,
+    `phase ${input.blocked ? "interrupted" : input.phase}`,
+    ...(input.blocked && input.nextAction ? [input.nextAction] : []),
   ];
   return parts.join(" · ");
 }

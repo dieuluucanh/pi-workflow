@@ -10,6 +10,34 @@ import assert from "node:assert/strict";
 import { startChildTurn } from "./child-turn.ts";
 import { launchDirectorTurn } from "./director-turn.ts";
 
+function manualClock() {
+  let t = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  return {
+    now: () => t,
+    advance(ms: number) {
+      const target = t + ms;
+      for (let guard = 0; guard < 100; guard += 1) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        const [id, timer] = due;
+        timers.delete(id);
+        t = timer.at;
+        timer.run();
+      }
+      t = target;
+    },
+    setTimer(run: () => void, ms: number) {
+      const id = ++seq;
+      timers.set(id, { at: t + Math.max(1, ms), run });
+      return { cancel: () => timers.delete(id) };
+    },
+  };
+}
+
 function fakeChild(script: {
   settle?: "sync" | "async" | "never";
   reject?: string;
@@ -20,6 +48,9 @@ function fakeChild(script: {
   return {
     prompted,
     aborted: () => aborted,
+    emit(event: unknown) {
+      for (const listener of [...listeners]) listener(event);
+    },
     child: {
       subscribe(listener: (event: unknown) => void) {
         listeners.add(listener);
@@ -58,7 +89,7 @@ test("a settle inside prompt() is not lost", async () => {
     child: fake.child,
     text: "go",
     attempt: { attemptId: "a1", turnToken: "a1.1" },
-    timeoutMs: 5_000,
+    stallTimeoutMs: 60_000,
   });
   const outcome = await handle.outcome;
   assert.equal(outcome.kind, "settled");
@@ -72,7 +103,7 @@ test("the launch returns before a delayed settle", async () => {
     child: fake.child,
     text: "go",
     attempt: { attemptId: "a2", turnToken: "a2.1" },
-    timeoutMs: 5_000,
+    stallTimeoutMs: 60_000,
   });
   assert.equal(fake.prompted.length, 1, "the prompt was launched immediately");
   assert.equal(await handle.outcome.then((o) => o.kind), "settled");
@@ -84,7 +115,7 @@ test("a rejected prompt settles once as rejected", async () => {
     child: fake.child,
     text: "go",
     attempt: { attemptId: "a3", turnToken: "a3.1" },
-    timeoutMs: 5_000,
+    stallTimeoutMs: 60_000,
   });
   const outcome = await handle.outcome;
   assert.equal(outcome.kind, "rejected");
@@ -92,17 +123,43 @@ test("a rejected prompt settles once as rejected", async () => {
   assert.match(outcome.error, /provider down/);
 });
 
-test("a missing settle times out and aborts the child", async () => {
+test("a silent turn stalls and aborts the child", async () => {
+  const clock = manualClock();
   const fake = fakeChild({ settle: "never" });
   const handle = startChildTurn({
     child: fake.child,
     text: "go",
     attempt: { attemptId: "a4", turnToken: "a4.1" },
-    timeoutMs: 1_000,
+    stallTimeoutMs: 61_000,
+    shellMaxTimeoutSeconds: 1,
+    now: clock.now,
+    setTimer: clock.setTimer,
   });
+  clock.advance(61_000);
   const outcome = await handle.outcome;
-  assert.equal(outcome.kind, "timeout");
+  assert.equal(outcome.kind, "stalled");
   assert.equal(fake.aborted(), 1);
+});
+
+test("a child event renews the silence window", async () => {
+  const clock = manualClock();
+  const fake = fakeChild({ settle: "never" });
+  const handle = startChildTurn({
+    child: fake.child,
+    text: "go",
+    attempt: { attemptId: "a4b", turnToken: "a4b.1" },
+    stallTimeoutMs: 61_000,
+    shellMaxTimeoutSeconds: 1,
+    now: clock.now,
+    setTimer: clock.setTimer,
+  });
+  clock.advance(30_000);
+  fake.emit({ type: "tool_execution_start" });
+  clock.advance(30_000);
+  assert.equal(fake.aborted(), 0, "the note renewed the window");
+  clock.advance(31_000);
+  const outcome = await handle.outcome;
+  assert.equal(outcome.kind, "stalled");
 });
 
 test("an explicit abort settles the turn as aborted, once", async () => {
@@ -111,7 +168,7 @@ test("an explicit abort settles the turn as aborted, once", async () => {
     child: fake.child,
     text: "go",
     attempt: { attemptId: "a5", turnToken: "a5.1" },
-    timeoutMs: 30_000,
+    stallTimeoutMs: 61_000,
   });
   await handle.abort();
   const outcome = await handle.outcome;
@@ -143,7 +200,7 @@ test("the Director adapter records admission before the prompt", () => {
       revision: 0,
       at: Date.now(),
     },
-    timeoutMs: 5_000,
+    stallTimeoutMs: 60_000,
     runtime: {
       onAdmitted: () => {
         order.push("admitted");
@@ -182,7 +239,7 @@ test("the Director adapter refuses without recording an admission", () => {
       revision: 0,
       at: Date.now(),
     },
-    timeoutMs: 5_000,
+    stallTimeoutMs: 60_000,
     runtime: {
       onAdmitted: () => {
         admitted += 1;

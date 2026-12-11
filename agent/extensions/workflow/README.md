@@ -231,17 +231,43 @@ Workflow defect state and is reported with a typed code and a diagnostic.
 
 **Interaction bounds and recovery.** Director has no per-milestone cap on
 Planner/Orchestrator launches, question batches, warm feedback rounds or exact
-artifact audits; those counters are observations. `maxMilestones` and the two
-child timeouts remain, and the nested Review/Orchestrator budgets are unchanged
+artifact audits; those counters are observations. `maxMilestones` remains, and
+the nested Review/Orchestrator budgets are unchanged
 (`workflow.reviewMode.maxRevisions` and
-`workflow.orchestrator.maxAttemptsPerRow`). A typed launch/settlement failure or
-an unchanged unresolved plan after feedback stops automatic repetition: no wake,
-no re-audit, one notification and a `director_status` blocker. The model is
-refused until the operator runs `/director retry` or `/director review`; a retry
-resets the row once but never launches or accepts. The stop is memory-only, so a
-reload keeps the failed/interrupted status or verdict but never resumes a child.
-The six removed settings keys are inert in existing files. See
-[Director mode](../../docs/director.md).
+`workflow.orchestrator.maxAttemptsPerRow`).
+
+**No wall-clock attempt deadline.** A child turn is bounded by *activity*, not by
+a total budget. `workflow.director.stallTimeoutMs` (default 20 minutes,
+60000–7200000) is the silence window; the effective window is raised to the
+session's shell cap plus 60 s, so a legitimate long command never looks like a
+stall. A paused child does not accumulate stall time. `plannerTimeoutMs` and
+`orchestratorTimeoutMs` are inert in existing files.
+
+**Stall recovery is bounded.** When a retained child has no forward motion (no
+direct event and no depth≥1 node in `starting`/`running`/`settling`), the runtime
+fails the row, drains custody, and retries **once** in the same row only when the
+attempt left accepted nested work and the row is still the first unresolved row.
+Any refusal, no progress, a second stall, or an unverified custody release stops
+and delivers exactly one wake naming `/director retry`; nothing is accepted
+automatically. A report written between a pause and a resume is drained before a
+new turn token is minted, so a current settlement is never lost as
+`stale_attempt`.
+
+**Typed failures still stop automatic repetition.** A typed launch/settlement
+failure or an unchanged unresolved plan after feedback stops automatic
+repetition: no wake, no re-audit, one notification and a `director_status`
+blocker. The model is refused until the operator runs `/director retry` or
+`/director review`; a retry resets the row once but never launches or accepts.
+The stop is memory-only, so a reload keeps the failed/interrupted status or
+verdict but never resumes a child. The six removed settings keys are inert in
+existing files. See [Director mode](../../docs/director.md).
+
+**Honest blocked state.** A durable `failed`/`interrupted` row with no live
+child is shown as `blocked` (footer, `/director status`, `director_status` and
+the worktree summary) with the exact operator verb, without any write; the
+incident's restored `phase: "running"` record therefore reads as blocked after
+a reload. `failMilestone` clears `waitingFor` and `openQuestion`, so a failed row
+never claims a live wait. See [Director mode](../../docs/director.md).
 
 **Recursive pause/resume.** `/director pause` suspends every active owned session at every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up and keeps each warm; `/director resume` releases the Director-wide scope first, then one independent pause (`/director resume <node-id>` for an ambiguous set). A cooperative stop is bounded: `pausing` names the blocking tools and resume is refused until the stop is proved. `/worktree` exercises the same capability matrix (`p` subtree/leaf, `r` anchored, `a` whole-run on the direct child or child-scoped on a nested row, `s` owner-routed via `control.deliver`), and the pinned compact view keeps the root, this instance's current direct child, the non-root view row when the runtime tree is empty, and only live nested rows while excluding history. **No automatic wake after the pause fence**; a send already handed to Pi before it cannot be recalled, but the mutation fence stops that turn from advancing held work.
 
@@ -422,7 +448,8 @@ and an invalid value is ignored with a diagnostic.
 | `maxAttemptsPerRow` | 5 | 1–100 | TOTAL started work rounds per row, including the initial dispatch; fresh retry and continue share it. At the cap the route refuses with `attempt_cap` and the run pauses for a user decision. |
 | `continueGraceMs` | 900000 | 1–900000 | Warm retention window for a `reported` child before `orchestrator_continue` must go fresh. |
 | `maxInstructionChars` | 8000 | 1–1000000 | **Advisory warning only**: it adds diagnostic text to the tool result and never refuses, slices or clamps delivery. |
-| `childTimeoutMs` | 2700000 | 1–3600000 | One Build child turn. |
+| `stallTimeoutMs` | 1200000 | 60000–7200000 | Silence window for one Build turn. It is **not** a total-turn budget: every child event renews it, and it is raised to the session's effective shell cap plus 60 s. A turn with no event for the window is aborted and reported as `stalled`. |
+| `childTimeoutMs` | inert | — | Former total-turn budget. The key is still accepted so an existing settings file round-trips, but no path enforces it; use `stallTimeoutMs`. |
 | `gitTimeoutMs` | 60000 | 1–3600000 | One `git` invocation in the workspace resolver. |
 
 The only prompt-size gate is kickoff assembly: 12,000 characters counting the

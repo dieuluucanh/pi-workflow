@@ -8,6 +8,11 @@
  *   2. launch the turn and return to the parent immediately,
  *   3. settle once, fenced by attempt + turn token, from the turn outcome.
  *
+ * A turn is bounded by ACTIVITY, not by a total attempt budget. The launch
+ * watch stops a child that has emitted no event for the silence window; the
+ * retained observer keeps sampling while a nested descendant is genuinely
+ * working. Neither path invents a wall-clock failure for a productive child.
+ *
  * The adapter owns only that wiring. The Director ledger and the wake channel
  * stay in the caller, so no acceptance/evidence semantics leak in here.
  */
@@ -20,6 +25,7 @@ import {
 } from "./child-turn.ts";
 import type { ChildTurnHandleSource } from "./child-turn.ts";
 import type { DirectorTurnBinding } from "./session-lineage.ts";
+import { createStallWatch } from "./stall-watch.ts";
 
 export interface DirectorTurnAdmission {
   /** Milestone ref this turn belongs to. */
@@ -50,7 +56,10 @@ export interface LaunchDirectorTurnInput {
   admission: DirectorTurnAdmission;
   /** The host-owned binding written to the child BEFORE the prompt. */
   binding: DirectorTurnBinding;
-  timeoutMs: number;
+  /** Silence bound for the first turn; never a total attempt deadline. */
+  stallTimeoutMs: number;
+  /** The session's effective shell cap; the window never undercuts it. */
+  shellMaxTimeoutSeconds?: number;
   runtime: DirectorTurnRuntime;
 }
 
@@ -121,7 +130,10 @@ export function launchDirectorTurn(
     child: input.child,
     text: input.text,
     attempt,
-    timeoutMs: input.timeoutMs,
+    stallTimeoutMs: input.stallTimeoutMs,
+    ...(input.shellMaxTimeoutSeconds === undefined
+      ? {}
+      : { shellMaxTimeoutSeconds: input.shellMaxTimeoutSeconds }),
   });
   void handle.outcome.then(async (outcome) => {
     try {
@@ -139,20 +151,30 @@ export interface DirectorContinuationCheck {
   waiting: boolean;
   /** Final text for the parent when `waiting` is false. */
   text: string;
-  /** Terminal reason; a deadline is a typed timeout, not a generic wake. */
-  outcome?: "timeout" | "error";
+  /** Terminal reason; a stall is an activity outcome, not a wall clock. */
+  outcome?: "stalled" | "error";
 }
 
 export interface ObserveDirectorSettlementInput {
   child: ChildTurnHandleSource;
   attempt: ChildTurnAttempt;
-  /** Absolute deadline for the whole attempt, not just the first turn. */
-  deadlineAt: number;
+  /** Configured silence window; the shared watch applies the shell-cap floor. */
+  stallTimeoutMs: number;
+  /** The session's effective shell cap; the window never undercuts it. */
+  shellMaxTimeoutSeconds?: number;
+  /**
+   * Forward motion owned by a DESCENDANT of the retained child: true only for
+   * a depth>=1 node in starting/running/settling. Never the retained self and
+   * never a settled/reported/paused node; those are the waiting shape itself.
+   */
+  isProgressing: () => boolean;
   /** Re-check the child branch; returns `waiting: true` while work continues. */
   check: () => DirectorContinuationCheck;
-  /** Called exactly once with the terminal check (or a timeout check). */
+  /** Called exactly once with the terminal check (or a stall check). */
   onSettled: (result: DirectorContinuationCheck) => void;
   now?: () => number;
+  /** How often descendant progress is sampled; default 30 s. */
+  sampleMs?: number;
   setTimer?: (
     run: () => void,
     ms: number,
@@ -163,8 +185,14 @@ export interface ObserveDirectorSettlementInput {
  * Keep observing a retained child across its internal turns. The first turn's
  * one-shot outcome is not the end of a nested Orchestrator: it later wakes for
  * its own Build work and writes its terminal report. This observer re-checks on
- * every settled event until the check stops waiting, or the attempt deadline
- * expires. Stale events for an older attempt are ignored by the caller's fence.
+ * every settled event and samples descendant progress; it finishes `stalled`
+ * only after a full silence window with no descendant in an active phase.
+ * Stale events for an older attempt are ignored by the caller's fence.
+ *
+ * Progress is deliberately NOT "any owner reports itself live": the retained
+ * Orchestrator is `running` between rows and the nested projection reports
+ * `pendingWork` for an open run, i.e. both are true in the exact stuck shape.
+ * Only a nested (depth>=1) node that is actually working suspends the clock.
  */
 export function observeDirectorSettlement(
   input: ObserveDirectorSettlementInput,
@@ -177,9 +205,10 @@ export function observeDirectorSettlement(
       (timer as { unref?: () => void }).unref?.();
       return { cancel: () => clearTimeout(timer) };
     });
+  const sampleMs = Math.max(100, input.sampleMs ?? 30_000);
   let finished = false;
   let checking = false;
-  let timer: { cancel(): void } | undefined;
+  let sampling: { cancel(): void } | undefined;
   let unsubscribe: (() => void) | undefined;
 
   const cleanup = (): void => {
@@ -189,8 +218,8 @@ export function observeDirectorSettlement(
       /* ignore */
     }
     unsubscribe = undefined;
-    timer?.cancel();
-    timer = undefined;
+    sampling?.cancel();
+    sampling = undefined;
   };
 
   const finish = (result: DirectorContinuationCheck): void => {
@@ -224,12 +253,34 @@ export function observeDirectorSettlement(
     if (!result.waiting) finish(result);
   };
 
+  // One shared activity watch: any direct-child event notes activity; a sample
+  // notes activity only while a nested descendant is actively working. When
+  // neither happens for the full window, the child is stalled.
+  const watch = createStallWatch({
+    timeoutMs: input.stallTimeoutMs,
+    ...(input.shellMaxTimeoutSeconds === undefined
+      ? {}
+      : { shellMaxTimeoutSeconds: input.shellMaxTimeoutSeconds }),
+    now,
+    setTimer,
+    onStall: () => {
+      finish({
+        waiting: false,
+        outcome: "stalled",
+        text: `no forward motion for ${Math.round(
+          input.stallTimeoutMs / 60_000,
+        )} minutes; the retained child has no active descendant`,
+      });
+    },
+  });
+
   // Re-check on every settled event: the nested orchestrator wakes once per
   // Build report, so this is the only reliable "it may be done now" signal.
   const subscribe = input.child.subscribe;
   if (typeof subscribe === "function") {
     try {
       unsubscribe = subscribe((event: unknown) => {
+        watch.note();
         const record =
           event && typeof event === "object"
             ? (event as Record<string, unknown>)
@@ -241,19 +292,24 @@ export function observeDirectorSettlement(
     }
   }
 
-  const remaining = Math.max(1_000, input.deadlineAt - now());
-  timer = setTimer(() => {
-    finish({
-      waiting: false,
-      outcome: "timeout",
-      text: "the retained child reached its attempt deadline without a terminal report",
-    });
-  }, remaining);
+  const sample = (): void => {
+    if (finished) return;
+    let progressing = false;
+    try {
+      progressing = input.isProgressing() === true;
+    } catch {
+      progressing = false;
+    }
+    if (progressing) watch.note();
+    sampling = setTimer(sample, sampleMs);
+  };
+  sampling = setTimer(sample, sampleMs);
 
   // A report may already be present when the continuation is installed.
   runCheck();
   return { cancel: () => {
     finished = true;
+    watch.cancel();
     cleanup();
   } };
 }

@@ -75,7 +75,7 @@ test("dispatch returns after admission while the child is still live", async () 
       revision: 0,
       at: Date.now(),
     },
-    timeoutMs: 30_000,
+    stallTimeoutMs: 61_000,
     runtime: {
       onAdmitted: (admission) => {
         admissions.push(admission.attemptId);
@@ -118,7 +118,7 @@ test("one settled turn produces exactly one recorded decision", async () => {
       revision: 0,
       at: Date.now(),
     },
-    timeoutMs: 30_000,
+    stallTimeoutMs: 61_000,
     runtime: {
       onAdmitted: () => {},
       onOutcome: () => {

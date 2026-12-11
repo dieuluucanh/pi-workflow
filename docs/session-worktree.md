@@ -126,6 +126,20 @@ keeps the warm session; resume writes `running` on the same node.
 `accepted` is called in the handoff/accept path before the child is disposed;
 `failed` on a provider/creation error; `cancelled` on abort/stop/dispose.
 
+**Activity is the only child deadline.** A managed Director/Build child is not
+failed on a total-turn budget. The shared `stall-watch.ts` renews a silence
+window on every child event and is raised to the session's effective shell cap
+plus 60 s; a pause cancels it and a resume re-arms it, so paused wall time never
+accumulates. A silent Build child is reported as `stalled` (a host failure
+kind), which wakes its owner instead of leaving a `running` ghost.
+
+**Blocked is derived, not stored.** A durable `failed`/`interrupted` Director row
+with no live child is rendered as `blocked` in the footer, `director_status`,
+`/director status` and the no-store run summary, with the exact operator verb.
+The incident's restored `phase: "running"` record therefore reads honestly after
+a reload without a write; `failMilestone` clears `waitingFor`/`openQuestion` so a
+failed row cannot claim a live wait.
+
 ## Visibility
 
 - `workflow-worktree` (`aboveEditor`, up to 10 lines) renders the **full

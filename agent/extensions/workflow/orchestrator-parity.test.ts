@@ -123,7 +123,7 @@ function binding() {
     },
     buildPrompt: (input) =>
       `row ${input.ref}/${input.total} ${input.taskId}${input.repair ? ` repair:${input.repair}` : ""}`,
-    timeoutMs: 60_000,
+    stallTimeoutMs: 61_000,
     onSettled: (event) => {
       settles.push({ taskId: event.taskId, attemptId: event.attemptId });
     },

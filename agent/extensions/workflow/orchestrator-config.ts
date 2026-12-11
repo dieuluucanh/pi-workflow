@@ -39,6 +39,11 @@ import { reviewConfigPaths, WORKFLOW_SETTINGS_KEY } from "./review.ts";
 import { DEFAULT_CHILD_TIMEOUT_MS } from "./orchestrator-child-controller.ts";
 import { DEFAULT_GIT_TIMEOUT_MS } from "./git-bounded.ts";
 import { HARD_MAX_SHELL_TIMEOUT_SECONDS } from "./shell-guard.ts";
+import {
+  DEFAULT_STALL_TIMEOUT_MS,
+  MAX_STALL_TIMEOUT_MS,
+  MIN_STALL_TIMEOUT_MS,
+} from "./stall-watch.ts";
 
 /** Nested key under `workflow` in settings.json. */
 export const ORCHESTRATOR_SETTINGS_KEY = "orchestrator";
@@ -58,7 +63,17 @@ export const MAX_ATTEMPTS_PER_ROW_CEILING = 100;
 export const MAX_INSTRUCTION_CHARS_CEILING = 1_000_000;
 
 export interface OrchestratorLimits {
-  /** Wall-clock bound on one Build child turn. */
+  /**
+   * Silence window for one Build turn. NOT a total-turn budget: a productive
+   * child may run as long as it keeps emitting events. The effective window is
+   * raised to the session's shell cap plus margin by the shared watch.
+   */
+  stallTimeoutMs: number;
+  /**
+   * Deprecated and inert: the old total-turn budget. Retained only so an
+   * existing settings file round-trips without a diagnostic; no path enforces
+   * it. Use `stallTimeoutMs`.
+   */
   childTimeoutMs: number;
   /** Bound on one `git` invocation in the workspace resolver path. */
   gitTimeoutMs: number;
@@ -71,6 +86,7 @@ export interface OrchestratorLimits {
 }
 
 export const ORCHESTRATOR_LIMIT_KEYS = [
+  "stallTimeoutMs",
   "childTimeoutMs",
   "gitTimeoutMs",
   "maxAttemptsPerRow",
@@ -80,6 +96,7 @@ export const ORCHESTRATOR_LIMIT_KEYS = [
 export type OrchestratorLimitKey = (typeof ORCHESTRATOR_LIMIT_KEYS)[number];
 
 export const DEFAULT_ORCHESTRATOR_LIMITS: Readonly<OrchestratorLimits> = {
+  stallTimeoutMs: DEFAULT_STALL_TIMEOUT_MS,
   childTimeoutMs: DEFAULT_CHILD_TIMEOUT_MS,
   gitTimeoutMs: DEFAULT_GIT_TIMEOUT_MS,
   maxAttemptsPerRow: DEFAULT_MAX_ATTEMPTS_PER_ROW,
@@ -96,6 +113,11 @@ interface LimitBound {
 }
 
 const LIMIT_BOUNDS: Readonly<Record<OrchestratorLimitKey, LimitBound>> = {
+  stallTimeoutMs: {
+    min: MIN_STALL_TIMEOUT_MS,
+    max: MAX_STALL_TIMEOUT_MS,
+    unit: "milliseconds",
+  },
   childTimeoutMs: {
     min: 1,
     max: HARD_MAX_SHELL_TIMEOUT_SECONDS * 1_000,
@@ -380,7 +402,7 @@ export function orchestratorInstructionWarning(
 /** One-line display, used by status output and diagnostics. */
 export function describeOrchestratorLimits(config: OrchestratorLimits): string {
   return [
-    `child ${Math.round(config.childTimeoutMs / 1_000)}s`,
+    `stall ${Math.round(config.stallTimeoutMs / 1_000)}s`,
     `git ${Math.round(config.gitTimeoutMs / 1_000)}s`,
     `attempts ${config.maxAttemptsPerRow}/row`,
     `continue grace ${Math.round(config.continueGraceMs / 1_000)}s`,

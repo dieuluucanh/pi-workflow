@@ -1,3 +1,48 @@
+## Unreleased — Director stall recovery: activity bounds, not attempt deadlines (2026-12-10)
+
+- **No wall-clock attempt deadline.** `workflow.director.plannerTimeoutMs` and
+  `orchestratorTimeoutMs` are inert in existing files; `workflow.director.stallTimeoutMs`
+  (default 20 minutes, 60000–7200000) is a silence window, renewed by every
+  child event and raised to the session's shell cap plus 60 s. A paused child
+  does not accumulate stall time. `director-child-controller` no longer exposes
+  phase deadlines or `timeoutAt()`; a restored legacy `timeout` phase is still
+  readable/retryable.
+- **Shared inactivity watchdog.** New `stall-watch.ts` is used by Director turns
+  (`child-turn.ts`) and the Orchestrator's Build controller. A silent turn is
+  aborted exactly once and settles `stalled`; `OrchestratorFailureKind` gains
+  `stalled`, `isHostFailureKind` classifies it as host/infrastructure, and the
+  report label is "child stalled with no activity". The old 45-minute
+  `workflow.orchestrator.childTimeoutMs` total-turn kill is inert;
+  `workflow.orchestrator.stallTimeoutMs` replaces it. The 75 % nudge is kept as
+  a one-shot warning inside the silence window, not a deadline.
+- **Progress-gated recovery.** On a stall the row fails, custody is drained, and
+  one automatic retry is authorized only when the attempt left accepted nested
+  work and the row is still the first unresolved row. Any refusal, no progress,
+  a second stall or an unverified release stops and delivers exactly one wake
+  naming `/director retry`; nothing is accepted automatically. Recovery starts a
+  fresh Orchestrator on the same reviewed plan and instructs it to verify
+  existing work first.
+- **Resume drain.** `resume`, `answer` and `feedback` consume a settlement that
+  is already current for the paused attempt/turn before minting a new token, and
+  a resume refuses while the Orchestrator is genuinely waiting on nested Build
+  work. This fixes the incident's `.2` report being discarded as
+  `stale_attempt` after a resume stamped `.3`.
+- **Honest blocked state.** `failMilestone` clears `waitingFor`/`openQuestion`.
+  A durable `failed`/`interrupted` row with no live child is projected as
+  `blocked` (footer, `director_status`, `/director status`, no-store worktree
+  summary) with the exact verb, derived at read time with no new stored field;
+  the incident's restored `phase: "running"` record reads honestly after reload.
+- **Provider visibility.** `provider-idle.ts` reads (never writes)
+  `httpIdleTimeoutMs`/`retry.provider.timeoutMs`; `director_start` warns once and
+  `director_status` names it when the bound is disabled or wider than the stall
+  window. The installed SDK exposes no per-call timeout; the watchdog is the
+  backstop.
+- **Tests/docs:** `stall-watch`, `director-stall`, `director-recovery` and
+  `provider-idle` unit suites; `child-turn`/observer stall cases; the incident
+  shape is pinned by a restored-run footer test. README, `docs/director.md`,
+  `docs/session-worktree.md` and the new verification record are updated. Live
+  terminal/provider checks are NOT RUN.
+
 ## Unreleased — Director worktree overlay and compact-view corrections (2026-12-10)
 
 - **Pinned compact view:** the root, this instance's current direct child, the

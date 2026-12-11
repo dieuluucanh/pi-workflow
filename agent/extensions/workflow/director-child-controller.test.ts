@@ -137,21 +137,17 @@ test("controller: the full planner → plan_ready → feedback → run_end lifec
   const c = createDirectorChildController({
     now: () => clock,
     retentionMs: 1_000,
-    timeouts: { starting: 50, running: 100, question_pending: 200 },
   });
   assert.equal(c.begin("planner", "m1").ok, true);
   assert.equal(c.state().phase, "starting");
-  assert.equal(c.timeoutAt(), 50);
   clock = 10;
   assert.equal(c.markStarted().ok, true);
-  assert.equal(c.timeoutAt(), 110);
   clock = 20;
   assert.equal(c.markQuestion("q1").ok, true);
   const pending = c.state();
   assert.equal(pending.phase, "question_pending");
   assert.equal(pending.questionId, "q1");
   assert.equal(pending.questionsAsked, 1);
-  assert.equal(c.timeoutAt(), 220);
   clock = 30;
   assert.equal(c.answer().ok, true);
   assert.equal(c.state().phase, "running");
@@ -197,7 +193,6 @@ test("controller: timeout and retry settle for retention", () => {
   const c = createDirectorChildController({
     now: () => clock,
     retentionMs: 500,
-    timeouts: { starting: 25, running: 50, question_pending: 75 },
   });
   c.begin("orchestrator", "m2");
   clock = 26;
@@ -220,7 +215,6 @@ test("question batches and feedback rounds are unbounded observations", () => {
   const c = createDirectorChildController({
     now: () => clock,
     retentionMs: 1_000,
-    timeouts: { starting: 50, running: 100, question_pending: 200 },
   });
   assert.equal(c.begin("planner", "m1").ok, true);
   assert.equal(c.markStarted().ok, true);

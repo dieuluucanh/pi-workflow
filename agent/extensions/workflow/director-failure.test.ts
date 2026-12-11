@@ -76,17 +76,15 @@ test("large observed counts never refuse a dispatch", async () => {
   assert.equal(calls, 2);
 });
 
-test("a phase timeout settles the child and retry is one more attempt", () => {
+test("an explicit timeout settles the child and retry is one more attempt", () => {
   let clock = 0;
   const controller = createDirectorChildController({
     now: () => clock,
     retentionMs: 100,
-    timeouts: { starting: 10, running: 20, question_pending: 30 },
   });
   controller.begin("planner", "2");
   controller.markStarted();
   clock = 21;
-  assert.equal(controller.timeoutAt(), 20);
   assert.equal(controller.markTimeout().ok, true);
   assert.equal(controller.state().settlement, "timeout");
   assert.equal(controller.retained(120), true);

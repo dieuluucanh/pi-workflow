@@ -87,6 +87,7 @@ export type OrchestratorFailureKind =
   | "bootstrap"
   | "provider"
   | "execution_timeout"
+  | "stalled"
   | "tool_budget"
   | "report_timeout"
   | "policy"
@@ -97,6 +98,7 @@ const FAILURE_KINDS: ReadonlySet<string> = new Set([
   "bootstrap",
   "provider",
   "execution_timeout",
+  "stalled",
   "tool_budget",
   "report_timeout",
   "policy",
@@ -112,6 +114,7 @@ export function isHostFailureKind(
     kind === "bootstrap" ||
     kind === "provider" ||
     kind === "execution_timeout" ||
+    kind === "stalled" ||
     kind === "tool_budget" ||
     kind === "report_timeout"
   );

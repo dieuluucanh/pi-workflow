@@ -113,6 +113,10 @@ export interface WorkflowStatusInput {
     accepted: number;
     skipped: number;
     failed: number;
+    /** Derived at read time: a durable failed row with no live child. */
+    blocked?: boolean;
+    /** The exact operator verb, e.g. `/director retry`. */
+    nextAction?: string;
   };
 }
 
@@ -184,11 +188,16 @@ export function buildDirectorSegment(
   director: WorkflowStatusInput["director"],
 ): string {
   if (!director) return "";
-  const parts = [`🎬 ${director.phase}`];
+  // A blocked run must not keep saying `running`: the durable row is failed
+  // and no child is live. The verb is part of the segment so the footer names
+  // the recovery action instead of only the symptom.
+  const phase = director.blocked ? "interrupted" : director.phase;
+  const parts = [`🎬 ${phase}`];
   if (director.currentRef) parts.push(`milestone ${director.currentRef}`);
   parts.push(`${director.accepted}/${director.total} accepted`);
   if (director.skipped > 0) parts.push(`${director.skipped} skipped`);
   if (director.failed > 0) parts.push(`${director.failed} failed`);
+  if (director.blocked && director.nextAction) parts.push(director.nextAction);
   return parts.join(" · ");
 }
 

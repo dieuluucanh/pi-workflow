@@ -449,6 +449,15 @@ import {
   type WorkflowReport,
 } from "./director-protocol.ts";
 import {
+  decideDirectorStall,
+  settlementHasAcceptedRows,
+} from "./director-stall.ts";
+import { directorRecoveryState } from "./director-recovery.ts";
+import {
+  providerIdleWarning,
+  readProviderIdleTimeout,
+} from "./provider-idle.ts";
+import {
   approveMilestone,
   beginOrchestrator,
   beginPlanner,
@@ -907,6 +916,7 @@ import {
   effectiveShellLimits,
   encodeShellLimitsEnv,
   parseShellGuardArgs,
+  readShellGuardConfig,
   shellGuardArgumentCompletions,
   writeShellGuardConfig,
   SHELL_GUARD_LIMITS_ENV,
@@ -1691,6 +1701,7 @@ export default function workflowExtension(
     ref: string,
     text: string,
     nextAction?: string,
+    opts?: { allowAfterStop?: boolean },
   ): void {
     // A paused run never receives an automatic wake. This is the first half of
     // the fence; the send closure below re-checks the epoch and phase so an
@@ -1701,7 +1712,7 @@ export default function workflowExtension(
     ) {
       return;
     }
-    if (directorStopApplies({ ref })) return;
+    if (!opts?.allowAfterStop && directorStopApplies({ ref })) return;
     const coordinator = directorContinuityFor(currentSessionCtx);
     if (!coordinator) return;
     const pauseEpoch = directorWakeEpoch;
@@ -1774,6 +1785,15 @@ export default function workflowExtension(
     if (!controller || !child) {
       return { ok: false, code: "state", text: "No Director child is bound." };
     }
+    // Final fence: a report that is still current for this exact attempt/turn
+    // is consumed instead of being buried by a new prompt.
+    if (directorCurrentTerminalReport(input.ref)) {
+      return {
+        ok: false,
+        code: "already_settled",
+        text: "The child already produced a current settlement; no new turn was started.",
+      };
+    }
     const state = controller.state();
     const run = directorRun;
     const row = run?.rows.find((candidate) => candidate.ref === input.ref);
@@ -1801,14 +1821,14 @@ export default function workflowExtension(
       revision: row?.attempts.length ?? 0,
       at: Date.now(),
     };
-    const timeoutMs = directorChildTimeoutMs(state.kind);
-    const deadlineAt = Date.now() + timeoutMs;
+    const { stallTimeoutMs, shellMaxTimeoutSeconds } = directorStallWindow();
     const launched = launchDirectorTurn({
       child,
       text: input.text,
       admission,
       binding,
-      timeoutMs,
+      stallTimeoutMs,
+      shellMaxTimeoutSeconds,
       runtime: {
         onAdmitted: () => {
           // Every admission (including `dispatch`) consumes the wake it acted
@@ -1849,7 +1869,25 @@ export default function workflowExtension(
           ) {
             return;
           }
-          if (outcome.kind === "timeout") directorChild?.markTimeout();
+          if (outcome.kind === "stalled") {
+            // Activity-based terminal outcome: fail the turn and recover (or
+            // stop) through the stall path. It must NOT fall through to the
+            // generic settlement read, which would see the retained child's
+            // pending nested work and re-install the observer on a failed turn.
+            directorChild?.markFailed(
+              `the child produced no activity for ${Math.round(
+                outcome.silentMs / 60_000,
+              )} minutes`,
+            );
+            void handleDirectorStall(
+              input.ref,
+              admission,
+              `the child produced no activity for ${Math.round(
+                outcome.silentMs / 60_000,
+              )} minutes`,
+            );
+            return;
+          }
           if (outcome.kind === "rejected") {
             directorChild?.markFailed(outcome.error);
           }
@@ -1870,7 +1908,9 @@ export default function workflowExtension(
                 attemptId: admission.attemptId,
                 turnToken: admission.turnToken,
               },
-              deadlineAt,
+              stallTimeoutMs,
+              shellMaxTimeoutSeconds,
+              isProgressing: () => directorHasActiveDescendant(),
               check: () => {
                 const again = settleDirectorChildRecord(input.ref);
                 return {
@@ -1891,19 +1931,9 @@ export default function workflowExtension(
                   return;
                 }
                 directorContinuation = undefined;
-                if (result.outcome === "timeout") {
-                  // A retained-child deadline is a typed terminal outcome, not a
-                  // generic text wake: record the timeout and fail the turn.
-                  directorChild?.markTimeout();
-                  const timedOut = settleDirectorChildRecord(input.ref);
-                  stopDirectorAutomaticRepetition({
-                    ref: input.ref,
-                    action: "retry",
-                    reason: "the retained child missed its attempt deadline",
-                    attemptId: admission.attemptId,
-                    turnToken: admission.turnToken,
-                  });
-                  void timedOut;
+                if (result.outcome === "stalled") {
+                  directorChild?.markFailed(result.text);
+                  void handleDirectorStall(input.ref, admission, result.text);
                   return;
                 }
                 wakeDirectorWithDecision(input.ref, result.text);
@@ -2064,6 +2094,14 @@ export default function workflowExtension(
   }
   let directorAutoStop: DirectorAutoStop | undefined;
   let directorAutoStopNotified: string | undefined;
+  /** One provider-idle warning per session; never a refusal. */
+  let providerIdleWarned = false;
+  /**
+   * One automatic stall recovery per row per process. Keyed by run:ref so a
+   * stale callback can never spend a successor's recovery. Memory-only: a
+   * reload keeps the durable failed row and requires the operator verb.
+   */
+  const directorStallRecoveries = new Map<string, number>();
   /** The exact plan body a warm feedback turn started from. */
   let directorFeedbackBaseline:
     | { ref: string; planHash?: string; planHashBody?: string }
@@ -2144,6 +2182,142 @@ export default function workflowExtension(
     if (ref !== undefined && directorAutoStop.ref !== ref) return;
     directorAutoStop = undefined;
     directorAutoStopNotified = undefined;
+  }
+
+  /** Warn once when the host's provider bound is disabled or wider than the watch. */
+  function maybeWarnProviderIdle(stallTimeoutMs: number): void {
+    if (providerIdleWarned) return;
+    const warning = providerIdleWarning(
+      readProviderIdleTimeout(getAgentDir()),
+      stallTimeoutMs,
+    );
+    if (!warning) return;
+    providerIdleWarned = true;
+    try {
+      currentSessionCtx?.ui?.notify?.(warning, "warning");
+    } catch {
+      /* notification only */
+    }
+  }
+
+  /**
+   * Did the stalled attempt leave forward progress worth continuing? The test
+   * is the child's own terminal record (an accepted nested row), never the
+   * retained-run projection: `pendingWork` is true for the waiting shape too.
+   */
+  function directorSettlementHasProgress(ref: string): boolean {
+    try {
+      return settlementHasAcceptedRows(readCurrentDirectorSettlement(ref).record);
+    } catch {
+      return false;
+    }
+  }
+
+  /** One terminal stall wake after automatic recovery is exhausted. */
+  function stopAndWakeDirectorStall(ref: string, reason: string): void {
+    stopDirectorAutomaticRepetition({
+      ref,
+      action: "retry",
+      reason,
+    });
+    wakeDirectorWithDecision(
+      ref,
+      `Milestone ${ref} stalled: ${reason}. Automatic recovery is exhausted. Run /director retry to authorize the next attempt.`,
+      "/director retry",
+      { allowAfterStop: true },
+    );
+  }
+
+  /**
+   * A stalled Director child is failed, drained and recovered at most once per
+   * row when the attempt left accepted nested work. Any refusal falls through
+   * to the same stop + one wake the operator would need anyway; it never
+   * leaves an approved row with no child and no message.
+   */
+  async function handleDirectorStall(
+    ref: string,
+    admission: { attemptId: string; turnToken: string },
+    reason: string,
+  ): Promise<void> {
+    const live = directorChild?.state();
+    if (
+      !live ||
+      live.attemptId !== admission.attemptId ||
+      live.turnToken !== admission.turnToken
+    ) {
+      return;
+    }
+    const run = directorRun;
+    if (!run) return;
+    const progress = directorSettlementHasProgress(ref);
+    const failed = failMilestone(
+      run,
+      ref,
+      reason,
+      directorFailureReport({
+        ref,
+        kind: live.kind,
+        reason,
+        code: "stalled",
+      }),
+    );
+    if (failed.ok) directorRun = failed.value;
+    if (directorRun) {
+      directorRun = recordAttemptOutcome(directorRun, ref, {
+        attemptId: admission.attemptId,
+        outcome: "failed",
+      });
+    }
+    persistState();
+    updateStatusIfBound();
+    const release = await releaseDirectorCustody(ref, {
+      reason,
+      outcome: "failed",
+    });
+    const next = directorRun ? firstUnresolvedRow(directorRun) : undefined;
+    const key = `${run.runId}:${ref}`;
+    const decision = decideDirectorStall({
+      progress,
+      recovered: directorStallRecoveries.has(key),
+      firstUnresolved: next?.ref === ref,
+      custodyReleased:
+        release.drained && directorCustodyBlockerFor() === undefined,
+      reason,
+      custodyText: release.text,
+    });
+    if (decision.action !== "retry") {
+      stopAndWakeDirectorStall(ref, decision.reason);
+      return;
+    }
+    directorStallRecoveries.set(key, 1);
+    const retried = await performDirectorRetry(
+      {
+        instructions:
+          "Stall recovery: verify the existing worktree and accepted nested rows before redoing them.",
+      },
+      "host",
+    );
+    if (!retried.ok) {
+      stopAndWakeDirectorStall(
+        ref,
+        `${reason}; automatic recovery was refused: ${retried.text}`,
+      );
+      return;
+    }
+    const approved = await directorToolRuntime.call("director_approve", {});
+    if (!approved.ok) {
+      stopAndWakeDirectorStall(
+        ref,
+        `${reason}; automatic recovery could not start a new Orchestrator: ${approved.text}`,
+      );
+      return;
+    }
+    wakeDirectorWithDecision(
+      ref,
+      `Milestone ${ref} stalled (${reason}). One automatic recovery started a fresh Orchestrator on the same reviewed plan; verify the existing work before redoing it.`,
+      "director_status",
+      { allowAfterStop: true },
+    );
   }
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
   /**
@@ -3911,6 +4085,18 @@ export default function workflowExtension(
     } catch {
       folderMode = null;
     }
+    const directorRecovery = directorRecoveryState(directorRun ?? ({ rows: [] } as never), {
+      childPhase: directorChild?.state().phase,
+      ...(directorAutoStop === undefined
+        ? {}
+        : {
+            autoStop: {
+              ref: directorAutoStop.ref,
+              action: directorAutoStop.action,
+              reason: directorAutoStop.reason,
+            },
+          }),
+    });
     const segments = buildWorkflowStatusSegments({
       mode: workflowMode,
       reviewPhase: reviewTurn,
@@ -3946,6 +4132,10 @@ export default function workflowExtension(
               failed: directorRun.rows.filter(
                 (row) => row.status === "failed",
               ).length,
+              blocked: directorRecovery.blocked,
+              ...(directorRecovery.nextAction === undefined
+                ? {}
+                : { nextAction: directorRecovery.nextAction }),
             },
           }
         : {}),
@@ -4975,6 +5165,26 @@ export default function workflowExtension(
             ? {}
             : { currentRef: directorRun.currentRef }),
           childPhase: directorChild?.state().phase ?? "none",
+          ...(() => {
+            const recovery = directorRecoveryState(directorRun, {
+              childPhase: directorChild?.state().phase,
+              ...(directorAutoStop === undefined
+                ? {}
+                : {
+                    autoStop: {
+                      ref: directorAutoStop.ref,
+                      action: directorAutoStop.action,
+                      reason: directorAutoStop.reason,
+                    },
+                  }),
+            });
+            return {
+              blocked: recovery.blocked,
+              ...(recovery.nextAction === undefined
+                ? {}
+                : { nextAction: recovery.nextAction }),
+            };
+          })(),
         }),
       ];
     }
@@ -6041,6 +6251,8 @@ export default function workflowExtension(
    * warm and the author's plan is returned, so `/review-resume` continues
    * cheaply. Never throws — a broken review must never break the handoff.
    */
+  // pi-lens-ignore: high-fan-out
+  // pi-lens-ignore: high-complexity
   async function executeReviewRound(opts: {
     planText: string;
     round: number;
@@ -13438,9 +13650,23 @@ export default function workflowExtension(
         }
         if (verb === "" || verb === "status") {
           await switchWorkflowMode("director", ctx);
+          const recovery = directorRecoveryState(directorRun, {
+            childPhase: directorChild?.state().phase,
+            ...(directorAutoStop === undefined
+              ? {}
+              : {
+                  autoStop: {
+                    ref: directorAutoStop.ref,
+                    action: directorAutoStop.action,
+                    reason: directorAutoStop.reason,
+                  },
+                }),
+          });
           ctx.ui.notify(
-            `Director: milestone ${directorRun.currentRef ?? "-"} of ${directorRun.rows.length}; phase ${directorRun.phase}.`,
-            "info",
+            recovery.blocked
+              ? `Director: milestone ${recovery.ref ?? "-"} of ${directorRun.rows.length}; blocked — ${recovery.reason}. Run ${recovery.nextAction}.`
+              : `Director: milestone ${directorRun.currentRef ?? "-"} of ${directorRun.rows.length}; phase ${directorRun.phase}.`,
+            recovery.blocked ? "warning" : "info",
           );
           return;
         }
@@ -20016,13 +20242,42 @@ export default function workflowExtension(
 
   const DIRECTOR_PAUSE_SETTLE_MS = 5_000;
 
-  /** The configured phase timeout for the child role. */
-  function directorChildTimeoutMs(kind: "planner" | "orchestrator"): number {
-    const cfg = readDirectorConfig(
-      lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
-      getAgentDir(),
-    ).config;
-    return kind === "planner" ? cfg.plannerTimeoutMs : cfg.orchestratorTimeoutMs;
+  /**
+   * The configured silence window plus the session's effective shell cap. The
+   * shell cap is a floor: a legitimate long command must not look like a stall.
+   */
+  function directorStallWindow(): {
+    stallTimeoutMs: number;
+    shellMaxTimeoutSeconds: number;
+  } {
+    const cwd =
+      lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
+    const agentDir = getAgentDir();
+    const cfg = readDirectorConfig(cwd, agentDir).config;
+    const shell = readShellGuardConfig(cwd, agentDir, {
+      trusted: lastDirectorToolCtx?.isProjectTrusted?.() === true,
+    }).config;
+    return {
+      stallTimeoutMs: cfg.stallTimeoutMs,
+      shellMaxTimeoutSeconds: shell.maxTimeoutSeconds,
+    };
+  }
+
+  /**
+   * Forward motion owned by a DESCENDANT of the retained Director child.
+   * The retained Orchestrator is `running` between rows and the nested
+   * projection reports `pendingWork` for an open run: both are true in the
+   * stuck shape, so neither may suspend the stall clock. Only a depth>=1 node
+   * that is actually starting/running/settling counts.
+   */
+  function directorHasActiveDescendant(): boolean {
+    return directorOwnedTree().some(
+      (node) =>
+        node.depth >= 1 &&
+        (node.phase === "starting" ||
+          node.phase === "running" ||
+          node.phase === "settling"),
+    );
   }
 
   /**
@@ -20568,6 +20823,24 @@ export default function workflowExtension(
         text: resumePlan.anchors?.length
           ? `${resumePlan.reason} Anchors: ${resumePlan.anchors.join(", ")}.`
           : resumePlan.reason,
+      };
+    }
+    // A terminal report written between the pause and this resume must be
+    // consumed BEFORE a new turn token is minted; otherwise it is discarded as
+    // `stale_attempt` and the only record of the attempt is lost.
+    const drained = drainDirectorSettlementBeforeTurn(
+      controller.state().milestoneRef,
+    );
+    if (!drained.ok) return drained;
+    const liveNested = directorChildSession?.readNestedRunState?.();
+    if (
+      controller.state().kind === "orchestrator" &&
+      liveNested?.pendingWork === true
+    ) {
+      return {
+        ok: false,
+        code: "waiting",
+        text: "The Orchestrator is waiting on nested Build work; nothing to resume. Wait for its report.",
       };
     }
     const resumeScopes: TreePauseScope[] = resumePlan.scopes;
@@ -21610,8 +21883,68 @@ export default function workflowExtension(
     nestedRunManager = undefined;
   }
 
+  /**
+   * The report the CURRENT attempt/turn already produced, if any. Used by the
+   * pre-turn drain: a paused child can write its terminal report between the
+   * pause and the resume, and minting a new turn token would discard it as
+   * `stale_attempt`. Absence is not a failure here; it just means no drain.
+   */
+  function directorCurrentTerminalReport(
+    ref: string,
+  ): WorkflowReport | undefined {
+    const run = directorRun;
+    const state = directorChild?.state();
+    const row = run?.rows.find((candidate) => candidate.ref === ref);
+    if (!run || !state || !row) return undefined;
+    const { record } = readCurrentDirectorSettlement(ref);
+    if (record?.kind !== "report") return undefined;
+    const childKey =
+      directorChildNodeId ??
+      (directorChildSession as { sessionId?: string } | undefined)?.sessionId;
+    const verdict = classifyDirectorSettlement(record, {
+      rootSessionId: sessionLineage?.rootSessionId ?? sessionRefFor(),
+      milestoneRef: ref,
+      ...(childKey === undefined ? {} : { childKey }),
+      role: state.kind,
+      attemptId: state.attemptId ?? row.currentAttemptId ?? "",
+      turnToken: state.turnToken ?? row.currentTurnToken ?? "",
+      ...(row.consumedTurnToken === undefined
+        ? {}
+        : { consumedTurnToken: row.consumedTurnToken }),
+      kinds:
+        state.kind === "planner"
+          ? (["plan_ready", "failed"] as const)
+          : (["run_end", "failed"] as const),
+    });
+    return verdict === "current" ? record.report : undefined;
+  }
+
+  /**
+   * Consume a settlement that is already current BEFORE a resume/answer/
+   * feedback mints a new turn. Returns a refusal when the caller must not
+   * prompt; the report has already been recorded and the Director woken.
+   */
+  function drainDirectorSettlementBeforeTurn(
+    ref: string,
+  ): { ok: true } | { ok: false; code: string; text: string } {
+    if (!directorCurrentTerminalReport(ref)) return { ok: true };
+    const settled = settleDirectorChildRecord(ref, { allowPaused: true });
+    if (!settled.ok) {
+      return { ok: false, code: settled.code, text: settled.text };
+    }
+    if (settled.waiting === true) return { ok: true };
+    consumeDirectorDecision();
+    wakeDirectorWithDecision(ref, settled.text);
+    return {
+      ok: false,
+      code: "already_settled",
+      text: `The child already produced a current settlement; it was recorded instead of starting a new turn. ${settled.text}`,
+    };
+  }
+
   function settleDirectorChildRecord(
     ref: string,
+    opts?: { allowPaused?: boolean },
   ):
     | { ok: true; text: string; details?: unknown; waiting?: boolean }
     | { ok: false; code: string; text: string; details?: unknown } {
@@ -21648,7 +21981,7 @@ export default function workflowExtension(
         text: `The ${state.kind} timed out for milestone ${ref}; the row is failed. Call director_retry.`,
       };
     }
-    if (state.phase === "paused") {
+    if (state.phase === "paused" && opts?.allowPaused !== true) {
       // A user pause owns settlement: keep the warm child and the row status.
       persistState();
       updateStatusIfBound();
@@ -22604,6 +22937,10 @@ export default function workflowExtension(
       return {
         ok: true,
         text: `Director run ${started.value.runId} started with ${started.value.rows.length} milestone(s).`,
+        ...(() => {
+          maybeWarnProviderIdle(directorStallWindow().stallTimeoutMs);
+          return {};
+        })(),
         details: { runId: started.value.runId, rows: started.value.rows.length },
       };
     },
@@ -22655,13 +22992,32 @@ export default function workflowExtension(
           ? ` · baseline ${preflight.result.head.slice(0, 8)}`
           : ` · baseline blocked (${preflight.result.code}): ${preflight.result.reason}`;
       }
+      const recovery = directorRecoveryState(run, {
+        childPhase,
+        ...(directorAutoStop === undefined
+          ? {}
+          : {
+              autoStop: {
+                ref: directorAutoStop.ref,
+                action: directorAutoStop.action,
+                reason: directorAutoStop.reason,
+              },
+            }),
+      });
+      const recoveryLine = recovery.blocked
+        ? `\nBLOCKED for milestone ${recovery.ref}: ${recovery.reason} — run ${recovery.nextAction}; no child is live.`
+        : "";
+      const providerWarning = providerIdleWarning(
+        readProviderIdleTimeout(getAgentDir()),
+        directorStallWindow().stallTimeoutMs,
+      );
       return {
         ok: true,
         text: `Director ${run.runId} (${run.phase}); child ${childPhase} · ${accepted} accepted, ${undone} UNDONE${waitLine}${attemptLine}${baselineLine}${
           directorChildNodeId === undefined
             ? ""
             : ` · node ${directorChildNodeId}`
-        }${custodyLine}${
+        }${custodyLine}${recoveryLine}${providerWarning === undefined ? "" : `\nPROVIDER ${providerWarning}`}${
           directorAutoStop !== undefined &&
           (directorAutoStop.ref === (next?.ref ?? directorRun?.currentRef))
             ? `\nAUTO-STOP for milestone ${directorAutoStop.ref} (${directorAutoStop.action}): ${directorAutoStop.reason} — the operator must run /director ${directorAutoStop.action === "review" ? "review" : "retry"}; nothing is retried automatically.`
@@ -22681,26 +23037,6 @@ export default function workflowExtension(
         return { ok: false, code: "roadmap_changed", text: roadmap.text };
       }
       const live = directorChild?.state();
-      const timeoutAt = directorChild?.timeoutAt();
-      if (live && timeoutAt !== undefined && Date.now() > timeoutAt) {
-        directorChild?.markTimeout();
-        directorRun = {
-          ...run,
-          rows: run.rows.map((candidate) =>
-            candidate.ref === live.milestoneRef
-              ? { ...candidate, status: "failed" as const }
-              : candidate,
-          ),
-          updatedAt: Date.now(),
-        };
-        persistState();
-        updateStatusIfBound();
-        return {
-          ok: false,
-          code: "timeout",
-          text: `The Planner timed out for milestone ${live.milestoneRef}; the row is failed. Call director_retry.`,
-        };
-      }
       if (
         live &&
         !["idle", "disposed", "failed", "timeout"].includes(live.phase)
@@ -22753,10 +23089,6 @@ export default function workflowExtension(
       if (!owner) {
         return { ok: false, code: "unavailable", text: "No live session context." };
       }
-      const cfg = readDirectorConfig(
-        owner.cwd ?? process.cwd(),
-        getAgentDir(),
-      ).config;
       const model = owner.model ?? owner.modelRegistry?.current?.();
       if (!model) {
         return {
@@ -22914,13 +23246,9 @@ export default function workflowExtension(
       prepared.finalize(childSession.sessionFile);
       directorChildNodeId = prepared.nodeId;
       directorChildSession = childSession as typeof directorChildSession;
-      directorChild = createDirectorChildController({
-        timeouts: {
-          starting: cfg.plannerTimeoutMs,
-          running: cfg.plannerTimeoutMs,
-          question_pending: cfg.plannerTimeoutMs,
-        },
-      });
+      // No wall-clock phase timeouts: a Planner that keeps working is bounded
+      // by the shared activity watch, never by a total attempt budget.
+      directorChild = createDirectorChildController();
       directorChild.begin("planner", row.ref, {
         attemptId: dispatchAttemptId,
         turnToken: `${dispatchAttemptId}.1`,
@@ -22972,27 +23300,6 @@ export default function workflowExtension(
           text: `The Planner is ${controller.state().phase}, not awaiting an answer.`,
         };
       }
-      const timeoutAt = controller.timeoutAt();
-      if (timeoutAt !== undefined && Date.now() > timeoutAt) {
-        controller.markTimeout();
-        const timedOutRef = controller.state().milestoneRef;
-        directorRun = {
-          ...run,
-          rows: run.rows.map((candidate) =>
-            candidate.ref === timedOutRef
-              ? { ...candidate, status: "failed" as const }
-              : candidate,
-          ),
-          updatedAt: Date.now(),
-        };
-        persistState();
-        updateStatusIfBound();
-        return {
-          ok: false,
-          code: "timeout",
-          text: `The Planner question timed out; milestone ${timedOutRef} is failed. Call director_retry.`,
-        };
-      }
       const ref = controller.state().milestoneRef;
       const open = run.rows.find((row) => row.ref === ref)?.openQuestion;
       if (!open) {
@@ -23012,6 +23319,8 @@ export default function workflowExtension(
             `${question.question}\nAnswer: ${answers.value[index]}`,
         )
         .join("\n\n");
+      const drained = drainDirectorSettlementBeforeTurn(ref);
+      if (!drained.ok) return drained;
       // The token minted by `answer()` belongs to the NEW turn; the token that
       // was just consumed is the one the open question was produced under.
       const consumedToken = controller.state().turnToken;
@@ -23095,6 +23404,8 @@ export default function workflowExtension(
       const beforePlanHash = controller.state().planHash;
       // Remember the exact plan this feedback started from: an identical plan
       // body coming back unresolved stops automatic feedback.
+      const drained = drainDirectorSettlementBeforeTurn(ref);
+      if (!drained.ok) return drained;
       if (row !== undefined) {
         directorFeedbackBaseline = {
           ref,
@@ -23399,10 +23710,6 @@ export default function workflowExtension(
           };
         }
       }
-      const cfg = readDirectorConfig(
-        owner.cwd ?? process.cwd(),
-        getAgentDir(),
-      ).config;
       const model = owner.model ?? owner.modelRegistry?.current?.();
       if (!model) {
         return {
@@ -23565,13 +23872,9 @@ export default function workflowExtension(
       prepared.finalize(childSession.sessionFile);
       directorChildNodeId = prepared.nodeId;
       directorChildSession = childSession as typeof directorChildSession;
-      directorChild = createDirectorChildController({
-        timeouts: {
-          starting: cfg.orchestratorTimeoutMs,
-          running: cfg.orchestratorTimeoutMs,
-          question_pending: cfg.orchestratorTimeoutMs,
-        },
-      });
+      // No wall-clock phase timeouts: an Orchestrator that keeps working is
+      // bounded by the shared activity watch, never by a total attempt budget.
+      directorChild = createDirectorChildController();
       directorChild.begin("orchestrator", row.ref, {
         attemptId: dispatchAttemptId,
         turnToken: `${dispatchAttemptId}.1`,
@@ -31265,10 +31568,16 @@ export default function workflowExtension(
     };
     /** The child-facing workspace: one root, with its primary flag resolved. */
     const childWorkspace = childWorkspaceForRun;
+    const orchestratorLimitsNow = orchestratorLimitsFor(ctx).config;
     orchestratorChild = createOrchestratorChildController({
       desiredModel: () => builderModelPlan(),
-      timeoutMs: orchestratorLimitsFor(ctx).config.childTimeoutMs,
-      continueGraceMs: orchestratorLimitsFor(ctx).config.continueGraceMs,
+      stallTimeoutMs: orchestratorLimitsNow.stallTimeoutMs,
+      shellMaxTimeoutSeconds: effectiveShellLimits(
+        ctx?.cwd ?? process.cwd(),
+        getAgentDir(),
+        { trusted: ctx?.isProjectTrusted?.() === true },
+      ).config.maxTimeoutSeconds,
+      continueGraceMs: orchestratorLimitsNow.continueGraceMs,
       create: async (input) => {
         const worktree = builderWorktreePrepared;
         const { run, row } = runContext(input);

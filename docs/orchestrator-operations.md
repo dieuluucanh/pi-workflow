@@ -185,7 +185,7 @@ files as the other workflow blocks:
 {
   "workflow": {
     "orchestrator": {
-      "childTimeoutMs": 2700000,
+      "stallTimeoutMs": 1200000,
       "gitTimeoutMs": 60000,
       "maxAttemptsPerRow": 5,
       "continueGraceMs": 900000,
@@ -197,10 +197,14 @@ files as the other workflow blocks:
 
 - Files: global `~/.pi/agent/settings.json`, project `<cwd>/.pi/settings.json`.
 - Precedence: defaults < global < project, merged **field by field**.
-  `childTimeoutMs`/`gitTimeoutMs` clamp to the shell guard's hard cap;
-  `maxAttemptsPerRow` accepts 1–100; `continueGraceMs` accepts 1–900000 ms (the
-  15-minute default is also the ceiling); `maxInstructionChars` accepts
-  1–1,000,000.
+  `stallTimeoutMs` accepts 60000–7200000 ms and is raised to the session's
+  effective shell cap plus 60 s; a Build turn is aborted only after that much
+  silence, never on a total-turn budget. `gitTimeoutMs` clamps to the shell
+  guard's hard cap; `maxAttemptsPerRow` accepts 1–100; `continueGraceMs`
+  accepts 1–900000 ms (the 15-minute default is also the ceiling);
+  `maxInstructionChars` accepts 1–1,000,000. `childTimeoutMs` is inert in
+  existing files: the key round-trips without a diagnostic but nothing
+  enforces it.
 - A non-numeric or non-positive value is ignored **with a diagnostic** naming the
   key and the ignored value; it is never silently treated as the default.
 - `workflow.orchestrator.verificationTimeoutSeconds` is removed and produces one

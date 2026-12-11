@@ -118,9 +118,11 @@ rendered as a `workflow-director-transcript` entry); `/director pause`,
 
 ## Bounds, failure and recovery
 
-`workflow.director` keeps structural/runtime bounds only: `maxMilestones` 12,
-`plannerTimeoutMs` 1,800,000 and `orchestratorTimeoutMs` 5,400,000. The former
-per-milestone interaction ceilings (`maxPlannerAttempts`,
+`workflow.director` keeps structural/runtime bounds only: `maxMilestones` 12 and
+`stallTimeoutMs` 1,200,000 (the silence window, 60000–7200000; raised to the
+session's shell cap plus 60 s). There is **no wall-clock attempt deadline**:
+`plannerTimeoutMs` and `orchestratorTimeoutMs` are inert in existing files. The
+former per-milestone interaction ceilings (`maxPlannerAttempts`,
 `maxOrchestratorAttempts`, `maxQuestionsPerMilestone`,
 `maxPlanFeedbackRounds`, `maxReviewAttempts`, `maxReviewRetries`) were removed.
 Counters are still recorded as observations and never gate a valid next step.
@@ -152,14 +154,37 @@ recorded in this document and the Workflow CHANGELOG.
   is not rewritten. A dispatched `failed`/`interrupted` row is never silently
   reset: `director_dispatch` refuses with `retry_required` and points at
   `director_retry`.
-- **Timeouts are enforced while the child runs.** The awaited turn races the
-  configured `plannerTimeoutMs`/`orchestratorTimeoutMs`; a timeout aborts the
-  child and settles the row `failed` with `code: "timeout"` (never
-  `no_report`). The question/feedback waits use the same race.
-- **Settlement consults the phase.** `timeout` → retryable failed row; `paused`
-  → the row keeps its status and the warm child survives; `question_pending` /
-  `plan_ready` → the recorded settlement; anything else → `failed` +
-  `no_report` **plus** the diagnostic.
+- **Activity bounds the child, not a total deadline.** `workflow.director.stallTimeoutMs`
+  (default 20 minutes, 60000–7200000) is the silence window. Every child event
+  renews it; the effective window is raised to the session's shell cap plus
+  60 s, so a legitimate long command is not a stall. A paused child does not
+  accumulate stall time. `plannerTimeoutMs`/`orchestratorTimeoutMs` are inert
+  in existing files: a productive child may run as long as it keeps working.
+- **Stall recovery is bounded.** When a retained child has no forward motion
+  (no direct event and no depth≥1 node in `starting`/`running`/`settling`), the
+  row is failed, custody is drained, and the runtime retries **once** in the
+  same row only when the attempt left accepted nested work and the row is still
+  the first unresolved row. Refusals, no progress, a second stall, and an
+  unverified custody release all stop and deliver exactly one wake naming
+  `/director retry`. The recovery starts a fresh Orchestrator on the same
+  reviewed plan; it never accepts and its instructions say to verify existing
+  work before redoing it.
+- **Settlement consults the phase.** `paused` → the row keeps its status and
+  the warm child survives; `question_pending` / `plan_ready` → the recorded
+  settlement; anything else → `failed` + `no_report` **plus** the diagnostic.
+  The reducer no longer invents a wall-clock `timeout`; a restored legacy
+  `timeout` phase is still readable and retryable.
+- **A current report is drained before a new turn.** `resume`, `answer` and
+  `feedback` read and record a settlement that is already current for the
+  paused attempt/turn before minting a new token. The incident's `.2` report is
+  therefore recorded instead of being discarded as `stale_attempt` when a
+  resume would have stamped `.3`.
+- **Blocked is derived, never stored.** A durable `failed`/`interrupted` row
+  with no live child (or the memory-only auto-stop) makes the footer,
+  `/director status`, `director_status` and the worktree summary say `blocked`
+  and name the exact verb. The incident's saved `phase: "running"` record is
+  therefore honest after a reload without any write. `failMilestone` clears
+  `waitingFor` and `openQuestion`.
 - **A failure carries evidence:** phase, attempts, node/last tool, the child's
   last assistant text and the absolute child session file (read from the
   persisted JSONL) appear in the tool text, `details` and `director_status`.
@@ -322,8 +347,7 @@ authorized follow-up; the root keeps `/commit` for recovery.
     "director": {
       "gate": "roadmap",
       "maxMilestones": 12,
-      "plannerTimeoutMs": 1800000,
-      "orchestratorTimeoutMs": 5400000
+      "stallTimeoutMs": 1200000
     }
   }
 }
