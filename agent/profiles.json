@@ -105,33 +105,33 @@
       "roles": {
         "planner": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "high"
+          "id": "subq-savant-1.4-free",
+          "thinking": "max"
         },
         "explorer": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "off"
+          "id": "subq-savant-1.4-free",
+          "thinking": "low"
         },
         "builder": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
+          "id": "subq-savant-1.4-free",
           "thinking": "high"
         },
         "reviewer": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "high"
+          "id": "subq-savant-1.4-free",
+          "thinking": "max"
         },
         "orchestrator": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "high"
+          "id": "subq-savant-1.4-free",
+          "thinking": "max"
         }
       },
       "defaultModel": {
         "provider": "opencode-go",
-        "id": "hy4-flash-free",
+        "id": "subq-savant-1.4-free",
         "thinking": "high"
       }
     },

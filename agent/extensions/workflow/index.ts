@@ -19849,7 +19849,7 @@ export default function workflowExtension(
     const decision = decideCommitGate({
       policy,
       hit: hit as CommitGateHit,
-      hasTodos: openMergeDirectWork ? false : todos.items.length > 0,
+      hasTodos: openMergeDirectWork ? false : todos.remainingCount() > 0,
       auth: commitAuthorization,
       now,
       folder: folderDecision,
@@ -19859,11 +19859,11 @@ export default function workflowExtension(
     if (decision === "allow") {
       // Count a granted `git commit` against the authorization, but only when
       // the authorization was actually the deciding factor (never/ask, or
-      // allow-with-an-active-plan). `allow` outside a plan is free regardless.
+      // allow-with-an-open-plan). `allow` outside a plan is free regardless.
       const authWasDecisive =
         hit === "commit" &&
         commitAuthorization !== null &&
-        !(policy === "allow" && todos.items.length === 0);
+        !(policy === "allow" && todos.remainingCount() === 0);
       if (authWasDecisive && commitAuthorization) {
         const auth = commitAuthorization;
         if (!isAuthorizationActive(auth, now)) {
