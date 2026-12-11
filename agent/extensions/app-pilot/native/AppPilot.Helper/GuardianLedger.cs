@@ -25,8 +25,9 @@ internal sealed class GuardianLedger(int capacity, int maxEvents = 4096)
         if (_conflict) return true;
         if (!injected)
         {
-            // Any physical keyboard/pointer activity is an explicit human takeover signal;
-            // never swallow it or infer that unrelated input is safe to ignore.
+            // Unshielded physical input is a takeover signal. The guardian may suppress input only
+            // through the explicit target shield path before this ledger is consulted; outside-target
+            // input passes and is never inferred safe to ignore.
             _conflict = true;
             return true;
         }

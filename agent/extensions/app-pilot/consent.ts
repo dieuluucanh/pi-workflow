@@ -38,13 +38,16 @@ export type LiveRoleCeiling = (request: RoleCeilingRequest) => boolean | Promise
 export type ConsentRequest = Omit<ConsentScope, "lifetimeMs"> & { lifetimeMs?: number; /** For exact-action human approval; never an approval claim. */ exactAction?: string };
 
 /** The versioned approval envelope a host publishes with a child grant. */
-export type GrantApprovalAuthority = "human" | "host-policy";
+export const APP_PILOT_CONNECTED_APPROVAL_VERSION = 1 as const;
+export type GrantApprovalAuthority = "human" | "host-policy" | "connected-session";
 export type GrantDestinationChange = Readonly<{
   from: Readonly<{ provider: string; model: string }>;
   to: Readonly<{ provider: string; model: string }>;
 }>;
 export type ConfirmedGrantApproval = Readonly<{
   authority: GrantApprovalAuthority;
+  /** Required for authority:"connected-session"; absent/1 for legacy human records. */
+  version?: number;
   authorityId: string;
   issuedAt: number;
   expiresAt: number;
@@ -68,6 +71,7 @@ export class AppPilotConsentAuthority {
   readonly #roleCeiling: LiveRoleCeiling;
   readonly #now: () => number;
   readonly #uiTimeoutMs: number;
+  readonly #connectedSessions = new WeakSet<object>();
   constructor(ui: HumanConsentUI, roleCeiling: LiveRoleCeiling, now: () => number = Date.now, uiTimeoutMs = 60_000) { this.#ui = ui; this.#roleCeiling = roleCeiling; this.#now = now; this.#uiTimeoutMs = Number.isInteger(uiTimeoutMs) && uiTimeoutMs >= 1 && uiTimeoutMs <= 300_000 ? uiTimeoutMs : 60_000; }
 
   async requestHumanGrant(request: ConsentRequest): Promise<{ granted: boolean; handle?: object; reason: string }> {
@@ -101,9 +105,32 @@ export class AppPilotConsentAuthority {
    * live scope/task. v1 accepts `human` only: `host-policy` is refused so a
    * future Director cannot widen authority without an explicit version gate.
    */
+  /** Register a live session token so only this authority can admit its records. */
+  registerConnectedSession(token: Record<string, unknown>): void { if (token && typeof token === "object") this.#connectedSessions.add(token); }
+  revokeConnectedSession(token: Record<string, unknown>): void { if (token && typeof token === "object") this.#connectedSessions.delete(token); }
+
   adoptConfirmedGrant(
     request: ConsentRequest,
     approval: ConfirmedGrantApproval,
+  ): { granted: boolean; handle?: object; reason: string } {
+    if (approval?.authority === "connected-session") return { granted: false, reason: "CONNECTED_SESSION_TOKEN_REQUIRED" };
+    return this.#adopt(request, approval, false);
+  }
+
+  /** Adopt a record minted by the in-process connected-session authority. */
+  adoptConnectedGrant(
+    request: ConsentRequest,
+    approval: ConfirmedGrantApproval,
+    token: Record<string, unknown>,
+  ): { granted: boolean; handle?: object; reason: string } {
+    if (!token || typeof token !== "object" || !this.#connectedSessions.has(token)) return { granted: false, reason: "CONNECTED_SESSION_TOKEN_REQUIRED" };
+    return this.#adopt(request, approval, true);
+  }
+
+  #adopt(
+    request: ConsentRequest,
+    approval: ConfirmedGrantApproval,
+    connected: boolean,
   ): { granted: boolean; handle?: object; reason: string } {
     const scope = normalize(request);
     if (!scope) return { granted: false, reason: "INVALID_SCOPE" };
@@ -113,7 +140,9 @@ export class AppPilotConsentAuthority {
     if (approval.authority === "host-policy") {
       return { granted: false, reason: "HOST_POLICY_APPROVAL_UNSUPPORTED" };
     }
-    if (approval.authority !== "human") {
+    if (approval.authority === "connected-session") {
+      if (!connected || approval.version !== APP_PILOT_CONNECTED_APPROVAL_VERSION || !/^connected:[a-f0-9]{64}$/u.test(approval.authorityId)) return { granted: false, reason: "CONNECTED_SESSION_APPROVAL_INVALID" };
+    } else if (approval.authority !== "human") {
       return { granted: false, reason: "APPROVAL_INVALID" };
     }
     if (!validText(approval.authorityId, 128) || !validText(approval.reason, 512)) {
@@ -153,7 +182,7 @@ export class AppPilotConsentAuthority {
     this.#grants.set(id, grant);
     const handle = Object.freeze(Object.create(null));
     HANDLE_GRANTS.set(handle, { authority: this, id });
-    return { granted: true, handle, reason: "HOST_GRANT_ADOPTED" };
+    return { granted: true, handle, reason: connected ? "CONNECTED_SESSION_GRANT_ADOPTED" : "HOST_GRANT_ADOPTED" };
   }
 
   approvedCapturePolicy(handle: OpaqueGrantHandle): HumanCapturePolicy | undefined {

@@ -147,7 +147,7 @@ export function decodeCapture(value: unknown, target: Pick<ExactObservedTarget, 
 }
 
 export type GuardianIdentity = { version: typeof NATIVE_PROTOCOL_VERSION; owner: string; session: string; generation: number; ownerPid: number; ownerStartUtcTicks: string; workerPid: number; workerStartUtcTicks: string };
-export type GuardianReply = { version: typeof NATIVE_PROTOCOL_VERSION; status: "ready" | "alive" | "armed" | "stopped" | "error"; code: string; owner: string; session: string; generation: number; tag?: string; held?: number; consumedSequence?: number; action?: string; frameId?: string; grantSequence?: number; payloadDigest?: string; guardianPid?: number; guardianStartUtcTicks?: string; ownerStartUtcTicks?: string; workerStartUtcTicks?: string };
+export type GuardianReply = { version: typeof NATIVE_PROTOCOL_VERSION; status: "ready" | "alive" | "armed" | "shielded" | "stopped" | "error"; code: string; owner: string; session: string; generation: number; tag?: string; held?: number; consumedSequence?: number; action?: string; frameId?: string; grantSequence?: number; payloadDigest?: string; guardianPid?: number; guardianStartUtcTicks?: string; ownerStartUtcTicks?: string; workerStartUtcTicks?: string };
 export function decodeGuardianReply(bytes: Buffer, identity: GuardianIdentity): GuardianReply {
   const v = json(bytes, "guardian reply");
   const fail = (): never => { throw new ProtocolError("guardian reply version, identity or fields mismatch"); };
@@ -162,6 +162,9 @@ export function decodeGuardianReply(bytes: Buffer, identity: GuardianIdentity): 
       break;
     case "stopped":
       if (!fields(v, [...base, "held"]) || (v.held !== 0 && !safePositive(v.held, 16))) return fail();
+      break;
+    case "shielded":
+      if (!fields(v, base) || !["SHIELD_ARMED", "SHIELD_DISARMED"].includes(v.code as string)) return fail();
       break;
     case "alive":
     case "error":

@@ -302,40 +302,67 @@ The native helper has a bounded private initialization and `grant-admission` rou
 
 Native compilation is no longer blocked: the self-contained win-x64 helper, hashed runtime closure, asset manifest, and build metadata were published with the locally installed .NET SDK 10.0.404, `npm run test:native` passed against that bundle (15/15 including the real helper lifecycle case when `APP_PILOT_HELPER_EXE` points at it), and the local `npm pack` tarball passed `verify:native-package`. Actual fixture desktop execution remains unrun (no approved interactive desktop/consent). LSP diagnostics were unavailable/inconclusive. Native source still cannot prove universal semantic redaction or coverage of non-HWND desktop overlays. A blocked provider call is cut off by killing the isolated helper at the supervising client boundary, rather than by the cooperative UIA timer; native API behavior remains uncompiled/unexecuted here. The SDK 1.5.0 deterministic end-to-end capture→metadata-only tool result→guarded-route final-write media→revoke→next-request/provider-switch/reload/fork/tree/compaction tests exercise the supported paths described above; arbitrary external provider APIs and SDK versions other than the installed 1.5.0 are not established. AppPilot evidence-file retention, redaction and explicit orphan scavenging are implemented in source with portable tests; selective redaction combines the helper-observed password rectangles with fresh human-approved app-specific regions in the privacy map; native UIA coverage and real desktop behavior remain source-only/unverified, while non-HWND overlays and custom canvases remain explicitly uncovered. Live desktop acceptance remains unrun; packaged helper integrity verification is outstanding. The signed native authorizer/operation binding and private guardian transport are connected in source but have not been compiled or exercised on Windows. Consent APIs currently validate exact task/session/attempt/environment, canonical executable/app and PID/process lifetime, data/origin/action/provider/model context, finite expiry, and revocation; scope is process-local and intentionally not persisted. They are not a claim that Workflow role gates, provider replay guards, or native live enforcement are integrated. Input calls run as one bounded SendInput batch; the in-process worker releases only inputs identified in a confirmed accepted prefix after a short SendInput return. The opt-in real-process crash fixture source blocks inside a test-only platform adapter after forwarding a real first tagged SendInput event; the worker is killed before returning its accepted count, and the guardian's observed ledger must release that key/button and acknowledge zero held events. It also contains explicitly consent-gated OS lease contention/abandonment and global stop scenarios. This fixture source is not yet compiled or executed here. There is no protection against whole-job/whole-machine termination or universal ownership ambiguity. No operation was run against the user's applications. No runtime or desktop interaction is implied by this dormant scaffold.
 
-## Try it locally (beta launcher)
+## Try it locally (connected beta)
 
-One command loads this worktree's AppPilot into a normal interactive Pi terminal with the tool
-surface pinned to `app_pilot_*` (no shell, file-editing, browser or MCP tools). It reuses your
-existing model configuration and credentials in place; it does not copy secrets, install into
-`<agentDir>/extensions`, or change the default model.
+The tested development entry is the repo launcher. It loads this exact worktree extension with the
+`app_pilot_*` surface pinned and no MCP tools. Plain `pi` from `~/.pi` becomes the entry point only
+after this worktree is merged into the dev branch. A local `pi-preview` wrapper is outside this
+repository and is not an acceptance dependency.
 
 ```sh
-# 1. Enable only workflow.appPilot in the normal global settings (preview first, then apply)
-node scripts/app-pilot-profile-setup.mjs --setup
-node scripts/app-pilot-profile-setup.mjs --setup --apply --vision-provider <p> --vision-model <m> --vision-endpoint https://<host>/v1/chat/completions
-
-# 2. Check readiness and the exact build, then launch
 node scripts/app-pilot-launch.mjs --check
 node scripts/app-pilot-launch.mjs
-
-# Undo later (restores the exact previous workflow.appPilot section)
-node scripts/app-pilot-profile-setup.mjs --undo --apply
 ```
 
-The vision broker is required for the model to *see* a capture: capture returns metadata and an
-opaque `viewId` only, and `app_pilot_describe` performs the separate one-use disclosure. A model
-that advertises image input still never receives pixels.
+Then use commands only:
 
-Then ask in plain language, for example:
+```text
+/app-pilot apps add
+/app-pilot connect
+... ask the LLM to work on an enabled app ...
+/app-pilot disconnect
+```
 
-> Use AppPilot to click in my blank editor and type `Hello from AppPilot`. Don't save anything.
+`/app-pilot connect` is the single session consent. It self-enables `workflow.appPilot` in the
+current agent dir and asks one summary confirmation. After that there are no target, plan, input,
+capture or describe prompts for the session. The summary shows the enabled apps, active
+provider/model, capture availability and the broker destination. If capture is available, it
+states verbatim:
 
-The model calls `app_pilot_select_target`; the picker is host-owned, so the model never names a
-PID, window title or region. Choose the running app, confirm the content area, then bring that
-window forward when Pi says to (AppPilot waits up to 10 seconds and never steals focus). Approve
-the plan/scope prompt and any per-action prompt in `per-action` mode. Watch the real desktop;
-completion is reported only after host read-back, and an unverified edit is never claimed.
-`/app-pilot stop` stops everything.
+> Connect also authorizes AppPilot capture/describe disclosure to the broker destination shown
+> above for this session; there are no further disclosure prompts. Capture remains limited by the
+> approved region policy and the per-capture one-use lease, and this authorization ends at
+> disconnect.
+
+The session lasts until `/app-pilot disconnect`, a model/session change or a safety stop. Enabled
+apps form an allowlist; one app is active at a time and may be switched without reconnecting.
+`/app-pilot apps add` offers running apps, Notepad, Paint, VS Code and a manual executable;
+`/app-pilot apps remove <id|name>` edits the allowlist. Add/remove is refused while connected so
+consent never expands silently.
+
+While an AppPilot step executes, the active target is in a best-effort, target-scoped input lock:
+physical keyboard/mouse input to that app is suppressed, while other apps remain usable. The lock
+is not an OS security boundary; secure desktops/UAC and some overlays are outside it.
+`Ctrl+Alt+Pause` releases the target and disconnects. The target is usable again after disconnect,
+guardian loss or target death.
+
+`/app-pilot disconnect` revokes the session, drains the helper and restores the exact pre-connect
+`workflow.appPilot` section when it is unchanged. If the section changed during the session it is
+left untouched and the summary reports `SETTINGS_CHANGED_DURING_SESSION`. `/app-pilot stop` stops
+the current task and target grant but keeps the connection so you can steer a new plan.
+
+Vision is derived from the active image-capable model when its provider has a credential and a
+pinned HTTPS OpenAI-compatible `/v1/chat/completions` endpoint; otherwise observe/click/type still
+work and capture/describe report `VISION_UNCONFIGURED`. Capture pixels never enter tool output,
+session history or the model transcript; describe returns bounded text only.
+
+The model calls `app_pilot_select_target` (or `app_pilot_launch` for an enabled catalog app) using
+the app name. The human does not supply a PID, path, title, region or window handle. Completion is
+reported only after host read-back; an unverified edit is never claimed. `/app-pilot status` shows
+the connected apps, target, shield state, vision availability and action count.
+
+Advanced raw `authorize`/`attach`/profile-setup commands remain in the expert appendix and are not
+needed for normal use. Do not publish or tag this beta.
 
 ### Target identity and window selection (2026-12-10)
 

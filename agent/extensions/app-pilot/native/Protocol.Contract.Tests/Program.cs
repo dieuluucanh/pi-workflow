@@ -99,6 +99,8 @@ sealed class SyntheticGuardian(GuardianControl hello) : IGuardianBackend
     public Task EmergencyStop => _pending;
     public Task TakeoverOrContextLost => _pending;
     public bool IsOwnerAndWorkerCurrent() => !_clean;
+    public bool ArmShield(string windowHandle, int processId, string processStartUtcTicks) => !_clean;
+    public void DisarmShield() { }
     public bool ArmSequence(long sequence, string action, string frameId, long grantSequence, string payloadDigest)
     {
         if (_clean || sequence != _sequence + 1) return false;

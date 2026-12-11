@@ -12,7 +12,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import os from "node:os";
@@ -20,6 +21,7 @@ import path from "node:path";
 import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_PLAN_ACTIONS } from "../contracts.ts";
 import { createAppPilotExtensionForTest } from "../index.ts";
 import { createNodeJournalNativePort, type JournalNativePort } from "../execution-journal.ts";
+import { buildLaunchCatalogEntry } from "../launch-candidates.ts";
 import { FakeNativeCaptureProcess } from "./sdk-native-fixture.ts";
 import { projectUiObservation } from "../observation.ts";
 
@@ -132,6 +134,34 @@ async function authorizeAndPlan(host: ReturnType<typeof setupExtension>, appId =
   const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "capture", stepId: "step-observe", exactAction: "capture:provider-a/vision-a" }, undefined, undefined, host.ctx);
   assert.equal(proposed.details.code, "EFFECT_PROPOSED", "the exact disclosure action is proposed before capture");
 }
+
+test("connect asks once, creates no helper, stop keeps the connection, disconnect restores settings", async () => {
+  const host = setupExtension();
+  try {
+    const entry = buildLaunchCatalogEntry(
+      { id: "notepad", displayName: "Notepad", executable: "C:\\Windows\\System32\\notepad.exe" },
+      { fileDigest: DIGEST, publisher: "CN=Test Publisher", signer: "ABCDEF" },
+      1,
+    );
+    const settingsPath = path.join(host.root, "agent", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    const prior = { ...settings.workflow.appPilot, launchCatalog: { version: 1, revision: 1, entries: [entry] } };
+    settings.workflow.appPilot = prior;
+    writeFileSync(settingsPath, JSON.stringify(settings));
+    const prompts = host.ctx.ui.prompts.length;
+    await host.commands["app-pilot"].handler("connect", host.ctx);
+    assert.equal(host.ctx.ui.prompts.length, prompts + 1, "connect asks exactly once");
+    assert.equal(host.spawns.count, 0, "connect starts no helper");
+    assert.match(host.ctx.ui.notices.at(-1), /connected/u);
+    await host.commands["app-pilot"].handler("stop", host.ctx);
+    assert.match(host.ctx.ui.notices.at(-1), /connection remains/u);
+    await host.commands["app-pilot"].handler("disconnect", host.ctx);
+    assert.equal(host.spawns.count, 0, "disconnect starts no helper");
+    assert.match(host.ctx.ui.notices.at(-1), /disconnected/u);
+    const restored = JSON.parse(readFileSync(settingsPath, "utf8"));
+    assert.deepEqual(restored.workflow.appPilot, prior, "disconnect restores the exact pre-connect section");
+  } finally { host.dispose(); }
+});
 
 test("a launch refusal is bounded and creates no process", async () => {
   let created = 0;
@@ -317,8 +347,41 @@ function attachRecord(name = "fixture") {
   const dir = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-attach-"));
   const executable = path.join(dir, `${name}.exe`);
   writeFileSync(executable, "MZ attach fixture");
-  return { dir, record: { processId: 4242, processStartTime: "639323863735457172", processStartIso: new Date("2026-12-09T04:12:53.545Z").toISOString(), executable, elevated: false, windows: [{ windowHandle: "77", x: 0, y: 0, width: 100, height: 80, dpiX: 96, dpiY: 96 }] } };
+  const digest = createHash("sha256").update("MZ attach fixture").digest("hex");
+  return { dir, digest, record: { processId: 4242, processStartTime: "639323863735457172", processStartIso: new Date("2026-12-09T04:12:53.545Z").toISOString(), executable, elevated: false, windows: [{ windowHandle: "77", x: 0, y: 0, width: 100, height: 80, dpiX: 96, dpiY: 96 }] } };
 }
+
+test("connected target selection and planning create no prompt after connect", async () => {
+  const f = attachRecord();
+  const host = setupExtension({ attachProbe: async () => [f.record], targetProbe: async () => [f.record] });
+  try {
+    const entry = buildLaunchCatalogEntry({ id: "fixture", displayName: "fixture", executable: f.record.executable }, { fileDigest: f.digest, publisher: "CN=Test Publisher", signer: "ABCDEF" }, 1);
+    const settingsPath = path.join(host.root, "agent", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    settings.workflow.appPilot.launchCatalog = { version: 1, revision: 1, entries: [entry] };
+    writeFileSync(settingsPath, JSON.stringify(settings));
+    await host.commands["app-pilot"].handler("connect", host.ctx);
+    assert.match(host.ctx.ui.notices.at(-1), /connected/u, host.ctx.ui.notices.at(-1));
+    const afterConnect = host.ctx.ui.prompts.length;
+    const selected = await host.tools.app_pilot_select_target.execute("select", { app: "fixture" }, undefined, undefined, host.ctx);
+    assert.equal(selected.details.status, "ok", selected.content[0].text);
+    assert.equal(host.ctx.ui.prompts.length, afterConnect, "select after connect asks nothing");
+    const plan = { ...capturePlanInput("fixture"), target: { appId: "fixture", targetId: "fixture", executableDigest: DIGEST, intent: "Observe fixture" } };
+    const sealed = await host.tools.app_pilot_plan.execute("seal", { plan }, undefined, undefined, host.ctx);
+    assert.equal(sealed.details.code, "approved");
+    assert.equal(host.ctx.ui.prompts.length, afterConnect, "plan after connect asks nothing");
+    const started = await host.tools.app_pilot_step.execute("start", { action: "start", stepId: "step-observe" }, undefined, undefined, host.ctx);
+    assert.equal(started.details.code, "running");
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "capture", stepId: "step-observe", exactAction: "capture:provider-a/vision-a" }, undefined, undefined, host.ctx);
+    assert.equal(proposed.details.code, "EFFECT_PROPOSED");
+    assert.equal(host.ctx.ui.prompts.length, afterConnect, "capture proposal after connect asks nothing");
+    const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
+    const summary = JSON.parse(report.content[0].text);
+    assert.equal(summary.session.state, "connected");
+    assert.equal(summary.session.apps[0].id, "fixture");
+    assert.equal(JSON.stringify(summary).includes(f.record.executable), false, "session summary omits executable paths");
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
 
 test("a text-only broker-off profile can select/attach a window without a vision gate", async () => {
   const f = attachRecord();

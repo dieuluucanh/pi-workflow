@@ -8,7 +8,10 @@ internal sealed record GuardianControl([property: JsonPropertyName("version")] i
     [property: JsonPropertyName("ownerStartUtcTicks")] string OwnerStartUtcTicks, [property: JsonPropertyName("workerPid")] int WorkerPid,
     [property: JsonPropertyName("workerStartUtcTicks")] string WorkerStartUtcTicks, [property: JsonPropertyName("sequence")] long? Sequence = null,
     [property: JsonPropertyName("action")] string? Action = null, [property: JsonPropertyName("frameId")] string? FrameId = null,
-    [property: JsonPropertyName("grantSequence")] int? GrantSequence = null, [property: JsonPropertyName("payloadDigest")] string? PayloadDigest = null)
+    [property: JsonPropertyName("grantSequence")] int? GrantSequence = null, [property: JsonPropertyName("payloadDigest")] string? PayloadDigest = null,
+    [property: JsonPropertyName("targetWindowHandle")] string? TargetWindowHandle = null,
+    [property: JsonPropertyName("targetProcessId")] int? TargetProcessId = null,
+    [property: JsonPropertyName("targetProcessStartUtcTicks")] string? TargetProcessStartUtcTicks = null)
 {
     internal static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
     internal static GuardianControl Parse(byte[] bytes)
@@ -19,8 +22,12 @@ internal sealed record GuardianControl([property: JsonPropertyName("version")] i
             !NativeWire.Hex(c.Owner, 64) || c.Session.Length is < 1 or > 128) throw new InvalidDataException();
         bool armed = c.Sequence is long seq && NativeWire.SafeSequence(seq) && c.Action is not null && InputActions.Contains(c.Action) &&
             c.FrameId is { Length: > 0 and <= 256 } && c.GrantSequence is > 0 && c.PayloadDigest is not null && NativeWire.Hex(c.PayloadDigest, 64);
-        bool empty = c.Sequence is null && c.Action is null && c.FrameId is null && c.GrantSequence is null && c.PayloadDigest is null;
-        if (!(c.Command == "arm-sequence" ? armed : (c.Command is "arm" or "heartbeat" or "stop") && empty)) throw new InvalidDataException();
+        bool empty = c.Sequence is null && c.Action is null && c.FrameId is null && c.GrantSequence is null && c.PayloadDigest is null &&
+            c.TargetWindowHandle is null && c.TargetProcessId is null && c.TargetProcessStartUtcTicks is null;
+        bool shieldArm = c.Command == "shield-arm" && c.Sequence is null && c.Action is null && c.FrameId is null && c.GrantSequence is null && c.PayloadDigest is null &&
+            c.TargetWindowHandle is { Length: > 0 and <= 20 } && ulong.TryParse(c.TargetWindowHandle, out var h) && h > 0 &&
+            c.TargetProcessId is > 0 && c.TargetProcessStartUtcTicks is not null && NativeWire.Tick(c.TargetProcessStartUtcTicks, out _);
+        if (!(c.Command == "arm-sequence" ? armed : shieldArm ? true : (c.Command is "arm" or "heartbeat" or "stop" or "shield-disarm") && empty)) throw new InvalidDataException();
         return c;
     }
     internal bool Matches(GuardianControl pinned) => Owner == pinned.Owner && Session == pinned.Session && Generation == pinned.Generation &&

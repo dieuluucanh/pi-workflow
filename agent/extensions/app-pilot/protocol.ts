@@ -51,7 +51,7 @@ export class FrameDecoder {
 }
 
 export type WorkerStartStage = "worker-spawn" | "handshake" | "guardian" | "grant-init";
-export interface HelperOptions { executable: string; sessionId: string; safeStatusOnly?: boolean; deadlineMs?: number; spawnProcess?: typeof spawn; platform?: NodeJS.Platform; arch?: string; signal?: AbortSignal; cleanupGuardian?: { isReady(): boolean; onLost?(handler: () => void): void; prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs: number): Promise<boolean>; armSequence?(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number, timeoutMs?: number): Promise<boolean>; injectionTag?: string; generation?: number; processId?: number; processStartUtcTicks?: string; owner?: string; session?: string }; onGuardianStop?: () => void; /** Bounded, content-free startup progress marker; never logs paths or payloads. */ onStage?: (stage: WorkerStartStage) => void }
+export interface HelperOptions { executable: string; sessionId: string; safeStatusOnly?: boolean; deadlineMs?: number; spawnProcess?: typeof spawn; platform?: NodeJS.Platform; arch?: string; signal?: AbortSignal; cleanupGuardian?: { isReady(): boolean; onLost?(handler: () => void): void; prepareStop(reason: "cancel" | "deadline" | "worker-error" | "owner-close", timeoutMs: number): Promise<boolean>; armSequence?(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number, timeoutMs?: number): Promise<boolean>; armShield?(windowHandle: string, processId: number, processStartUtcTicks: string, timeoutMs?: number): Promise<boolean>; disarmShield?(timeoutMs?: number): Promise<boolean>; injectionTag?: string; generation?: number; processId?: number; processStartUtcTicks?: string; owner?: string; session?: string }; onGuardianStop?: () => void; /** Bounded, content-free startup progress marker; never logs paths or payloads. */ onStage?: (stage: WorkerStartStage) => void }
 export class AppPilotClient {
   readonly #proc: ChildProcessWithoutNullStreams;
   readonly #sessionId: string;
@@ -217,6 +217,17 @@ export class AppPilotClient {
     } finally { clearTimeout(timeout); this.#requestActive = false; }
   }
   /** Await the independent cleanup owner before terminating the helper. A failed/missing ack is surfaced and never treated as a clean stop. */
+  async armShield(target: Readonly<{ windowHandle: string; processId: number; processStartUtcTicks: string }>): Promise<boolean> {
+    const guardian = this.#cleanupGuardian;
+    if (!guardian?.isReady()) return false;
+    return guardian.armShield ? guardian.armShield(target.windowHandle, target.processId, target.processStartUtcTicks, 1000).catch(() => false) : false;
+  }
+  async disarmShield(): Promise<boolean> {
+    const guardian = this.#cleanupGuardian;
+    if (!guardian?.isReady()) return false;
+    return guardian.disarmShield ? guardian.disarmShield(1000).catch(() => false) : false;
+  }
+
   async closeSafely(timeoutMs = 1000): Promise<boolean> {
     const clean = await this.#prepareStop("owner-close", timeoutMs);
     this.#terminateWorker();

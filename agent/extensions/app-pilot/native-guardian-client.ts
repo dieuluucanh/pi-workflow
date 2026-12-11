@@ -52,6 +52,32 @@ export class NativeGuardianClient {
   /** Private injection tag is exposed only to the internal native request binder. */
   get injectionTag(): string { if (!this.isReady() || !this.#tag) throw new ProtocolError("guardian tag unavailable"); return this.#tag; }
 
+  async armShield(windowHandle: string, processId: number, processStartUtcTicks: string, timeoutMs = 1000): Promise<boolean> {
+    if (!this.isReady() || !/^[1-9][0-9]{0,19}$/.test(windowHandle) || !safePositive(processId, 0x7fffffff) || !nativeTicksString(processStartUtcTicks) || this.#controlBusy) return false;
+    this.#controlBusy = true;
+    try {
+      const replyPromise = this.#readReply(timeoutMs);
+      this.#proc.stdin.write(encodeFrame({ ...this.#identity, command: "shield-arm", targetWindowHandle: windowHandle, targetProcessId: processId, targetProcessStartUtcTicks: processStartUtcTicks }, 4096));
+      const reply = await replyPromise;
+      const accepted = this.isReady() && reply.status === "shielded" && reply.code === "SHIELD_ARMED";
+      if (!accepted) this.#failHeartbeat();
+      return accepted;
+    } catch { this.#failHeartbeat(); return false; }
+    finally { this.#controlBusy = false; }
+  }
+
+  async disarmShield(timeoutMs = 1000): Promise<boolean> {
+    if (!this.isReady() || this.#controlBusy) return false;
+    this.#controlBusy = true;
+    try {
+      const replyPromise = this.#readReply(timeoutMs);
+      this.#proc.stdin.write(encodeFrame({ ...this.#identity, command: "shield-disarm" }, 4096));
+      const reply = await replyPromise;
+      return this.isReady() && reply.status === "shielded" && reply.code === "SHIELD_DISARMED";
+    } catch { this.#failHeartbeat(); return false; }
+    finally { this.#controlBusy = false; }
+  }
+
   async armSequence(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number, timeoutMs = 1000): Promise<boolean> {
     if (!this.isReady() || !Number.isSafeInteger(sequence) || sequence < 1 || !/^[a-zA-Z]{1,32}$/.test(action) || !frameId || frameId.length > 256 || !/^[a-f0-9]{64}$/.test(payloadDigest) || !Number.isSafeInteger(grantSequence) || grantSequence < 1) return false;
     if (this.#controlBusy) return false;

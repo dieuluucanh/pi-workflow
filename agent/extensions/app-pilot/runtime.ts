@@ -350,6 +350,29 @@ export class AppPilotSessionRuntime {
   isCurrentFor(provider: string, model: string): boolean {
     return this.isCurrent() && this.#snapshot.provider === provider && this.#snapshot.model === model;
   }
+  registerConnectedSession(token: Record<string, unknown>): void { this.authority.registerConnectedSession(token); }
+  revokeConnectedSession(token: Record<string, unknown>): void { this.authority.revokeConnectedSession(token); }
+
+  /** Adopt a target/scope record minted by the in-process connected-session authority. */
+  async adoptConnectedGrant(
+    proposal: Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model">,
+    approval: ConfirmedGrantApproval,
+    token: Record<string, unknown>,
+  ): Promise<{ granted: boolean; handle?: object; reason: string }> {
+    if (!this.isCurrent() || !this.#host.model) return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
+    if (approval.authority !== "connected-session") return { granted: false, reason: "APPROVAL_INVALID" };
+    const before = snapshot(this.#host, this.generation);
+    const request: ConsentRequest = { ...proposal, task: this.identity, environmentId: this.identity.environmentId, provider: this.#host.model.provider, model: this.#host.model.id } as ConsentRequest;
+    const result = this.authority.adoptConnectedGrant(request, approval, token);
+    if (!result.granted || !result.handle) return result;
+    if (!this.isCurrent() || !sameSnapshot(before, snapshot(this.#host, this.generation))) {
+      this.authority.revoke(result.handle);
+      return { granted: false, reason: "HOST_CONTEXT_CHANGED_DURING_CONFIRMATION" };
+    }
+    this.#handles.add(result.handle);
+    return result;
+  }
+
   async requestHumanGrant(proposal: Omit<ConsentRequest, "task" | "environmentId" | "provider" | "model">): Promise<{ granted: boolean; handle?: object; reason: string }> {
     if (!this.isCurrent() || !this.#host.model) return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
     const before = snapshot(this.#host, this.generation);
@@ -423,14 +446,17 @@ export class AppPilotSessionRuntime {
     approval: ConfirmedGrantApproval,
     receipt: Readonly<{ entryId: string; catalogDigest: string; fileDigest: string; processId: number; processStartUtcTicks: string; windowHandle: string }>,
     expected: Readonly<{ entryId: string; catalogDigest: string; fileDigest: string; executable: string }>,
+    connectedToken?: Record<string, unknown>,
   ): Promise<{ granted: boolean; handle?: object; reason: string }> {
     if (!this.isCurrent() || !this.#host.model) return { granted: false, reason: "STALE_OR_MISSING_HOST_CONTEXT" };
     if (!proposal.capturePolicy || receipt.entryId !== expected.entryId || receipt.catalogDigest !== expected.catalogDigest || receipt.fileDigest !== expected.fileDigest || receipt.processId !== proposal.processId || String(receipt.processStartUtcTicks) !== String(proposal.processStartTime) || receipt.windowHandle !== proposal.capturePolicy.windowHandle || proposal.executable !== expected.executable) {
       return { granted: false, reason: "LAUNCH_RECEIPT_MISMATCH" };
     }
     const request: ConsentRequest = { ...proposal, task: { ...this.identity }, environmentId: this.identity.environmentId, provider: this.#host.model.provider, model: this.#host.model.id } as ConsentRequest;
-    if (approval.authority !== "human" || approval.destinationChange.to.provider !== request.provider || approval.destinationChange.to.model !== request.model) return { granted: false, reason: "DESTINATION_MISMATCH" };
-    const result = this.authority.adoptConfirmedGrant(request, approval);
+    if ((approval.authority !== "human" && approval.authority !== "connected-session") || approval.destinationChange.to.provider !== request.provider || approval.destinationChange.to.model !== request.model) return { granted: false, reason: "DESTINATION_MISMATCH" };
+    const result = approval.authority === "connected-session"
+      ? (connectedToken ? this.authority.adoptConnectedGrant(request, approval, connectedToken) : { granted: false, reason: "CONNECTED_SESSION_TOKEN_REQUIRED" })
+      : this.authority.adoptConfirmedGrant(request, approval);
     if (!result.granted || !result.handle) return result;
     this.#handles.add(result.handle);
     return result;
@@ -459,6 +485,18 @@ export class AppPilotSessionRuntime {
       await this.stopAndDrain().catch(() => {});
       throw error;
     }
+  }
+  hasNativeClient(): boolean { return this.#nativeClient !== undefined; }
+  async armTargetShield(target: Readonly<{ windowHandle: string; processId: number; processStartUtcTicks: string }>): Promise<boolean> {
+    if (!this.isCurrent()) return false;
+    const client = this.#nativeClient;
+    if (!client) return false;
+    return client.armShield(target);
+  }
+  async disarmTargetShield(): Promise<boolean> {
+    const client = this.#nativeClient;
+    if (!client) return false;
+    return client.disarmShield();
   }
   async admitNativeInput(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, frame: string, target: ExactObservedTarget, intent: InputIntent): Promise<NativeInputOutcome> {
     const capability = this.#capability("input");
@@ -553,6 +591,7 @@ export class AppPilotSessionRuntime {
   registerStopHook(hook: () => void | Promise<void>): () => void { return this.#lifecycle.registerCleanup(hook); }
   /** Strict, memoized shutdown owned by the task lifecycle. */
   stopAndDrain(reason: TaskCustodyOutcome = "shutdown"): Promise<void> {
+    void this.disarmTargetShield().catch(() => {});
     const stop = this.#lifecycle.stopAndDrain(reason);
     const journal = this.#journal;
     if (journal) {

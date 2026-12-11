@@ -11,6 +11,8 @@ internal interface IGuardianBackend : IDisposable
     Task TakeoverOrContextLost { get; }
     bool IsOwnerAndWorkerCurrent();
     bool ArmSequence(long sequence, string action, string frameId, long grantSequence, string payloadDigest);
+    bool ArmShield(string windowHandle, int processId, string processStartUtcTicks);
+    void DisarmShield();
     void Cleanup();
     void StopOwnedWorker();
 }
@@ -58,6 +60,19 @@ internal sealed class GuardianDispatcher(int guardianPid, string guardianStartUt
                 {
                     if (!guardian.IsOwnerAndWorkerCurrent()) { guardian.StopOwnedWorker(); guardian.Cleanup(); return 4; }
                     await Write(Reply("alive", "GUARDIAN_HEARTBEAT"));
+                    continue;
+                }
+                if (command.Command == "shield-arm")
+                {
+                    bool armed = guardian.ArmShield(command.TargetWindowHandle!, command.TargetProcessId!.Value, command.TargetProcessStartUtcTicks!);
+                    await Write(armed ? Reply("shielded", "SHIELD_ARMED") : Reply("error", "SHIELD_ARM_REJECTED"));
+                    if (!armed) { guardian.StopOwnedWorker(); guardian.Cleanup(); return 4; }
+                    continue;
+                }
+                if (command.Command == "shield-disarm")
+                {
+                    guardian.DisarmShield();
+                    await Write(Reply("shielded", "SHIELD_DISARMED"));
                     continue;
                 }
                 if (command.Command == "arm-sequence")
