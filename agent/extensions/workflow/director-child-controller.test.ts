@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import {
   createDirectorChildController,
   directorChildExclusivePhase,
+  directorChildIsLive,
   dispatchOrchestratorChild,
   dispatchPlannerChild,
   type OrchestratorDispatchInput,
@@ -229,4 +230,22 @@ test("question batches and feedback rounds are unbounded observations", () => {
     assert.equal(c.feedback().ok, true);
   }
   assert.equal(c.state().feedbackRounds, 11);
+});
+
+test("directorChildIsLive: only starting/running own an active turn", () => {
+  for (const phase of ["starting", "running"] as const) {
+    assert.equal(directorChildIsLive(phase), true, phase);
+  }
+  for (const phase of [
+    "idle",
+    "paused",
+    "question_pending",
+    "plan_ready",
+    "run_end",
+    "failed",
+    "timeout",
+    "disposed",
+  ] as const) {
+    assert.equal(directorChildIsLive(phase), false, phase);
+  }
 });

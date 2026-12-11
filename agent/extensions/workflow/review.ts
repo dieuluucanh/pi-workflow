@@ -72,6 +72,8 @@ export interface ReviewFallbackModel {
   provider: string;
   id: string;
   thinking: string;
+  /** Provenance supplied by the resolver (`parent`, `profile:<name>`, `role:*`, `explicit`). */
+  source?: string;
 }
 
 export interface ReviewModeConfig {
@@ -197,12 +199,39 @@ export function buildReviewerFallbacks(input: {
         /* a registry miss keeps the stored level */
       }
     }
-    out.push({ provider, id, thinking });
+    out.push({
+      provider,
+      id,
+      thinking,
+      ...(candidate.source ? { source: candidate.source } : {}),
+    });
   };
   push(input.parentModel);
   push(input.baseReviewer);
   push(input.basePlanner);
   return out;
+}
+
+/**
+ * The derived fallback list (parent → reviewer role → planner role), deduped
+ * and thinking-clamped, with each candidate's `source` preserved.
+ *
+ * It deliberately does NOT take the explicit `fallbackModel`: the existing
+ * `buildReviewerAttempts` owns the base + explicit ordering, so the explicit
+ * fallback is never added twice.
+ */
+export function reviewFallbackModels(input: {
+  parentModel?: ReviewFallbackModel;
+  reviewerRole?: ReviewFallbackModel;
+  plannerRole?: ReviewFallbackModel;
+  clampThinking?: (model: ReviewFallbackModel) => string;
+}): ReviewFallbackModel[] {
+  return buildReviewerFallbacks({
+    ...(input.parentModel ? { parentModel: input.parentModel } : {}),
+    ...(input.reviewerRole ? { baseReviewer: input.reviewerRole } : {}),
+    ...(input.plannerRole ? { basePlanner: input.plannerRole } : {}),
+    ...(input.clampThinking ? { clampThinking: input.clampThinking } : {}),
+  });
 }
 
 /**
@@ -230,6 +259,7 @@ export function buildReviewerAttempts(input: {
       provider,
       id,
       thinking: candidate.thinking.trim() || "high",
+      ...(candidate.source ? { source: candidate.source } : {}),
     });
   };
   push(input.base);

@@ -58,8 +58,13 @@ import {
 import { appendProviderAuthHint } from "./review-providers.ts";
 import {
   classifyReviewFailureKind,
-  isRecoverableProviderFailure,
+  isModelSwitchWorthyFailure,
 } from "./review-recovery.ts";
+import {
+  createReviewIdleWatch,
+  type ReviewIdleWatch,
+  type ReviewIdleWatchInput,
+} from "./review-idle-watch.ts";
 import { createReviewTools } from "./review-tools.ts";
 import type { WorktreePrepared } from "./worktree-session.ts";
 import {
@@ -79,6 +84,18 @@ import {
 function readEventType(event: unknown): string {
   const type = (event as { type?: unknown } | undefined)?.type;
   return typeof type === "string" ? type : "";
+}
+
+/** `toolCallId` from a tool-execution event, or "" when absent. */
+function readEventToolCallId(event: unknown): string {
+  const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+  return typeof id === "string" ? id : "";
+}
+
+/** `toolName` from a tool-execution event, when it is a string. */
+function readEventToolName(event: unknown): string | undefined {
+  const name = (event as { toolName?: unknown } | undefined)?.toolName;
+  return typeof name === "string" ? name : undefined;
 }
 
 /**
@@ -116,6 +133,11 @@ export interface ReviewRuntimeDeps {
   reviewerModelSource?: () => string | undefined;
   /** Automatic fallback models for provider recovery (parent, base reviewer, base planner). */
   fallbackReviewerModels?: () => readonly ReviewFallbackModel[];
+  /**
+   * Idle-watch seam (tests inject a deterministic clock/timer). Defaults to
+   * `createReviewIdleWatch`; the production timer is `unref()`ed.
+   */
+  idleWatchFactory?: (input: ReviewIdleWatchInput) => ReviewIdleWatch;
   /** Resolve a model from the parent's registry. */
   findModel: (provider: string, id: string) => unknown;
   /**
@@ -753,8 +775,10 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * `review_pass_done` or the end of its run arrives — see `runPass()`.
    */
   let settleCount = 0;
-  /** Last child event, for the per-pass idle watchdog. */
-  let lastChildEventAt = 0;
+  /** The current pass's idle watch, if one is armed. Runtime-scoped so the
+   * subscriber (installed in `ensureSession`) can feed it events. */
+  let activeIdleWatch: ReviewIdleWatch | undefined;
+  /** Last observed child event type, for the stalled reason/failure provenance. */
   let lastChildEventType = "";
   /**
    * Incremented for every pass. A deferred `agent_end` fallback scheduled in an
@@ -870,6 +894,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     submitted: ReviewSubmitPayloadLike | undefined;
     passDone: ReviewPassResult | undefined;
     stop: PassStop;
+    /** Last child event type the pass observed (for the stalled reason). */
+    lastEvent?: string;
     /** Set only when `stop === "error"`. */
     error?: unknown;
   }
@@ -905,7 +931,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     // settles. Otherwise their timers (up to `timeoutMs`, 5 minutes by
     // default) stay referenced and keep the process alive after the round.
     const waitAbort = new AbortController();
-    let idleTimer: ReturnType<typeof setInterval> | undefined;
+    let idleWatch: ReviewIdleWatch | undefined;
 
     const stop = await new Promise<PassStop>((resolve) => {
       let done = false;
@@ -914,8 +940,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       const finish = (s: PassStop): void => {
         if (done) return;
         done = true;
+        idleWatch?.cancel();
+        if (activeIdleWatch === idleWatch) activeIdleWatch = undefined;
         if (timer !== undefined) clearTimeout(timer);
-        if (idleTimer !== undefined) clearInterval(idleTimer);
         rc.signal.removeEventListener("abort", onAbort);
         waitAbort.abort();
         resolve(s);
@@ -928,12 +955,14 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       if (cap !== undefined) timer = setTimeout(() => finish("timeout"), cap);
       const idleMs = config().idleTimeoutMs;
       if (idleMs > 0) {
-        lastChildEventAt = Date.now();
-        const checkMs = Math.max(50, Math.min(1_000, Math.floor(idleMs / 4)));
-        idleTimer = setInterval(() => {
-          if (Date.now() - lastChildEventAt >= idleMs) finish("stalled");
-        }, checkMs);
-        idleTimer.unref?.();
+        idleWatch = (deps.idleWatchFactory ?? createReviewIdleWatch)({
+          windowMs: idleMs,
+          onIdle: (last) => {
+            if (last) lastChildEventType = last;
+            finish("stalled");
+          },
+        });
+        activeIdleWatch = idleWatch;
       }
       rc.signal.addEventListener("abort", onAbort, { once: true });
       void gate.waitForPassDone(remaining(), waitAbort.signal).then((result) => {
@@ -975,6 +1004,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       submitted,
       passDone,
       stop,
+      ...(idleWatch?.lastEvent() || lastChildEventType
+        ? { lastEvent: idleWatch?.lastEvent() || lastChildEventType }
+        : {}),
       ...(sendError === undefined ? {} : { error: sendError }),
     };
   }
@@ -1010,6 +1042,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     state = undefined;
     transcript = undefined;
     sessionModelKey = undefined;
+    activeIdleWatch?.cancel();
+    activeIdleWatch = undefined;
     // A choice for a session that never existed has no target anymore.
     pendingModel = undefined;
     gate = createReviewRoundGate();
@@ -1298,6 +1332,19 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           // while Build/Plan had already started).
           if (!roundActive) return;
           const type = readEventType(event);
+          if (type) lastChildEventType = type;
+          const idleWatch = activeIdleWatch;
+          if (idleWatch !== undefined && type) {
+            idleWatch.note(type);
+            if (type === "tool_execution_start") {
+              idleWatch.toolStarted(
+                readEventToolCallId(event),
+                readEventToolName(event),
+              );
+            } else if (type === "tool_execution_end") {
+              idleWatch.toolEnded(readEventToolCallId(event));
+            }
+          }
           // Classify BEFORE ingest/capture: a stop the runtime requested itself
           // must never reach the transcript or the provider-error slot. The
           // SDK can label that stop `error` with an abort-shaped message, so
@@ -1440,6 +1487,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           reason: truncateErrorText(reason),
           at: now,
           elapsedMs: Math.max(0, now - started),
+          ...(lastChildEventType === ""
+            ? {}
+            : { lastEvent: lastChildEventType }),
           ...(lastProviderError === undefined
             ? {}
             : {
@@ -1618,7 +1668,11 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           lastFailure = `provider recovery budget expired before ${attemptLabel(attempt)}`;
           break;
         }
-        recoveryAttempts.push(attemptLabel(attempt));
+        recoveryAttempts.push(
+          attempt.source
+            ? `${attemptLabel(attempt)} (${attempt.source})`
+            : attemptLabel(attempt),
+        );
         if (attemptIndex > 0) {
           deps.log(
             `reviewer recovering on ${attemptLabel(attempt)} (attempt ${attemptIndex + 1}/${attempts.length}).`,
@@ -1670,6 +1724,11 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }
         state.round = input.round;
         state.planPath = input.planPath;
+        // Per-attempt provenance: the label is the model that is actually
+        // auditing now (`provider/id`, the footer/status contract) and the
+        // source names the layer that supplied it, not the primary's layer.
+        state.modelLabel = `${attempt.provider}/${attempt.id}`;
+        if (attempt.source !== undefined) state.modelSource = attempt.source;
         state.recoveryAttempts = [...recoveryAttempts];
         setPhase("reviewing");
 
@@ -1752,7 +1811,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         const canFallback =
           nextExists && !rc.signal.aborted && !budgetExpired;
         if (budgetExpired) lastFailure += " — provider recovery budget expired";
-        if (canFallback && isRecoverableProviderFailure(providerMessage)) {
+        if (canFallback && isModelSwitchWorthyFailure(providerMessage)) {
           deps.log(
             `reviewer attempt failed on ${attemptLabel(attempt)} — ${truncateErrorText(providerMessage)}; trying the next model.`,
             "warning",
@@ -1775,7 +1834,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           lastFailure = `the reviewer produced no event for ${Math.round(
             (cfg.idleTimeoutMs ?? 0) / 1000,
           )}s on ${attemptLabel(attempt)} (last event: ${
-            lastChildEventType || "none"
+            p1.lastEvent || lastChildEventType || "none"
           })`;
           if (budgetExpired) lastFailure += " — provider recovery budget expired";
           if (canFallback) continue;
@@ -1801,7 +1860,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           if (budgetExpired) lastFailure += " — provider recovery budget expired";
           if (
             canFallback &&
-            isRecoverableProviderFailure(lastProviderError.message)
+            isModelSwitchWorthyFailure(lastProviderError.message)
           ) {
             continue;
           }

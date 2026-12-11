@@ -15,8 +15,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { createReviewRuntime } from "./review-runtime.ts";
+import { createReviewIdleWatch, type ReviewIdleWatchInput } from "./review-idle-watch.ts";
 import { DEFAULT_REVIEW_MODE_CONFIG } from "./review.ts";
-import { fakeSdk } from "./test-support.ts";
+import { fakeSdk, makeFakeClock, submitThenFinish } from "./test-support.ts";
 import type { WorktreePrepared } from "./worktree-session.ts";
 
 const MODEL = { provider: "parent-provider", id: "reviewer-model", thinking: "high" };
@@ -158,4 +159,155 @@ test("a throwing worktree prepare degrades to the in-memory reviewer", async () 
   // no worktree `SessionManager.create` may run for it.
   assert.equal(await runtime.ensureStarted(), true);
   assert.deepEqual(capture.sessionManagerCreates, []);
+});
+
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 2_000,
+): Promise<void> {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) {
+      throw new Error("waitFor timeout");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test("idle watch: events keep the pass alive; true silence stalls with the last event", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { sdk, capture } = fakeSdk({
+    pass1: async () => {
+      await held;
+    },
+  });
+  const clock = makeFakeClock();
+  const watches: Array<ReturnType<typeof createReviewIdleWatch>> = [];
+  const runtime = createReviewRuntime({
+    cwd: "/tmp/review-runtime-test",
+    agentDir: "/tmp/review-runtime-test-agent",
+    config: () => ({
+      ...DEFAULT_REVIEW_MODE_CONFIG,
+      enabled: true,
+      idleTimeoutMs: 60_000,
+      timeoutMs: 0,
+      passes: 1,
+      verify: false,
+    }),
+    reviewerModel: () => MODEL,
+    findModel: (provider: string, id: string) =>
+      provider === MODEL.provider && id === MODEL.id ? { provider, id } : undefined,
+    planPath: () => "/tmp/review-runtime-test/plan.md",
+    readPlan: () => "# Plan\n",
+    contextEntries: () => [],
+    promptText: () => "review",
+    runExplore: async () => "",
+    writePlan: () => ({ ok: true, path: "/tmp/review-runtime-test/plan.md" }),
+    log: () => {},
+    notify: () => {},
+    loadSdk: async () => sdk,
+    idleWatchFactory: (input: ReviewIdleWatchInput) => {
+      const watch = createReviewIdleWatch({
+        ...input,
+        now: clock.now,
+        setTimer: clock.setTimer,
+      });
+      watches.push(watch);
+      return watch;
+    },
+  } as unknown as Parameters<typeof createReviewRuntime>[0]);
+  const round = runtime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  try {
+    await waitFor(() => capture.prompts.length === 1);
+    assert.equal(watches.length, 1);
+    for (let i = 0; i < 4; i += 1) {
+      capture.emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", delta: "…" },
+      });
+      clock.advance(40_000);
+    }
+    let finished = false;
+    void round.then(() => {
+      finished = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(finished, false);
+
+    clock.advance(60_000);
+    const result = await round;
+    assert.equal(result.ok, false);
+    assert.equal(result.state?.failure?.kind, "stalled");
+    assert.equal(result.state?.failure?.lastEvent, "message_update");
+  } finally {
+    release();
+  }
+});
+
+test("a quota failure advances to the fallback model and records its source", async () => {
+  const { sdk, capture } = fakeSdk({
+    failPrompts: [
+      '429: {"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (monthly)"}',
+    ],
+    pass1: submitThenFinish("# Plan\n"),
+  });
+  const fallback = {
+    provider: "opencode-go",
+    id: "deepseek-v4.1-flash",
+    thinking: "max",
+    source: "role:reviewer",
+  };
+  const runtime = createReviewRuntime({
+    cwd: "/tmp/review-runtime-test",
+    agentDir: "/tmp/review-runtime-test-agent",
+    config: () => ({
+      ...DEFAULT_REVIEW_MODE_CONFIG,
+      enabled: true,
+      idleTimeoutMs: 0,
+      timeoutMs: 0,
+      passes: 1,
+      verify: false,
+    }),
+    reviewerModel: () => MODEL,
+    fallbackReviewerModels: () => [fallback],
+    findModel: (provider: string, id: string) =>
+      (provider === MODEL.provider && id === MODEL.id) ||
+      (provider === fallback.provider && id === fallback.id)
+        ? { provider, id }
+        : undefined,
+    planPath: () => "/tmp/review-runtime-test/plan.md",
+    readPlan: () => "# Plan\n",
+    contextEntries: () => [],
+    promptText: () => "review",
+    runExplore: async () => "",
+    writePlan: () => ({ ok: true, path: "/tmp/review-runtime-test/plan.md" }),
+    log: () => {},
+    notify: () => {},
+    loadSdk: async () => sdk,
+  } as unknown as Parameters<typeof createReviewRuntime>[0]);
+  const result = await runtime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  assert.equal(capture.prompts.length, 2);
+  assert.equal(capture.createdWith?.provider, fallback.provider);
+  assert.equal(result.ok, true);
+  assert.equal(
+    result.state.modelLabel,
+    `${fallback.provider}/${fallback.id}`,
+  );
+  assert.equal(result.state.modelSource, "role:reviewer");
+  assert.ok(
+    result.state.recoveryAttempts?.some((entry) =>
+      entry.includes("role:reviewer"),
+    ),
+  );
 });

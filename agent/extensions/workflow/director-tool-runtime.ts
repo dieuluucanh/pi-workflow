@@ -118,6 +118,11 @@ export function validateDirectorToolInput(
       const notes = nonEmpty(params.notes);
       return { ok: true, value: notes === undefined ? {} : { notes } };
     }
+    case "director_delegate_review": {
+      const ref = nonEmpty(params.ref);
+      if (!ref) return { ok: false, error: "ref is required" };
+      return { ok: true, value: { ref } };
+    }
     case "director_dispatch":
     case "director_approve":
     case "director_status":
@@ -157,6 +162,7 @@ export interface DirectorToolPorts {
   accept(input: { notes?: string }): Promise<DirectorToolResult>;
   status(): DirectorToolResult | Promise<DirectorToolResult>;
   review(): Promise<DirectorToolResult>;
+  delegateReview(input: { ref: string }): Promise<DirectorToolResult>;
   retry(input: { instructions?: string }): Promise<DirectorToolResult>;
   skip(input: { reason: string }): Promise<DirectorToolResult>;
   abort(input: { reason: string }): Promise<DirectorToolResult>;
@@ -212,6 +218,10 @@ export function createDirectorToolRuntime(
           return ports.status();
         case "director_review":
           return ports.review();
+        case "director_delegate_review":
+          return ports.delegateReview({
+            ref: validated.value.ref as string,
+          });
         case "director_retry":
           return ports.retry({
             ...(validated.value.instructions === undefined

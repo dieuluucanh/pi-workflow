@@ -29,6 +29,7 @@ export type DirectorVerb =
   | "pause"
   | "resume"
   | "review"
+  | "delegate-review"
   | "retry"
   | "abort"
   | "skip"
@@ -76,10 +77,18 @@ export const DIRECTOR_VERBS: readonly DirectorVerbSpec[] = [
   },
   {
     name: "review",
-    usage: "/director review [node-id]",
-    summary: "Re-audit the bound exact artifact.",
+    usage: "/director review",
+    summary:
+      "Review the Director roadmap/high-level plan (writable; appends Reviewer Revisions).",
     group: "control",
-    args: "[node-id]",
+  },
+  {
+    name: "delegate-review",
+    usage: "/director delegate-review [milestone-ref]",
+    summary:
+      "Delegate a manual /review to the retained Planner child for one plan_ready milestone.",
+    group: "control",
+    args: "[milestone-ref]",
   },
   {
     name: "retry",
@@ -189,8 +198,10 @@ export function directorHelpLines(verb?: string): string[] {
 }
 
 export interface DirectorCompletionOptions {
-  /** Node keys the run currently owns (resume/review arguments). */
+  /** Node keys the run currently owns (resume arguments). */
   anchors?: readonly string[];
+  /** Plan-ready milestone refs (delegate-review arguments). */
+  milestones?: readonly string[];
 }
 
 /**
@@ -223,8 +234,8 @@ export function directorCompletionItems(
       ? []
       : items;
   }
-  if (exactVerb === "steer") return [];
-  if (exactVerb === "resume" || exactVerb === "review") {
+  if (exactVerb === "steer" || exactVerb === "review") return [];
+  if (exactVerb === "resume") {
     const rest = head.rest.trim();
     const anchors = options.anchors ?? [];
     const items = anchors
@@ -233,6 +244,23 @@ export function directorCompletionItems(
         value: joinArgumentValue(`${exactVerb} `, anchor),
         label: anchor,
         description: `Pause anchor ${anchor}`,
+      }));
+    return suppressExactArgumentMatch(
+      items.map((item) => item.value),
+      text,
+    )
+      ? []
+      : items;
+  }
+  if (exactVerb === "delegate-review") {
+    const rest = head.rest.trim();
+    const milestones = options.milestones ?? [];
+    const items = milestones
+      .filter((ref) => ref.startsWith(rest))
+      .map((ref) => ({
+        value: joinArgumentValue(`${exactVerb} `, ref),
+        label: ref,
+        description: `Review milestone ${ref}`,
       }));
     return suppressExactArgumentMatch(
       items.map((item) => item.value),

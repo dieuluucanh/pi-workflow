@@ -197,7 +197,7 @@ every phase; leaving Director is refused while the run is `running`/`paused` or
 a child owns custody. `/role` and `/profile` show Director before Planner. The
 Director is not a child session: the human's session is the root, and worktree
 depth is capped at 2. It keeps the full Build-equivalent surface and
-`/commit`, plus eleven `director_*` tools; accepted-row auto-commit stays
+`/commit`, plus thirteen `director_*` tools; accepted-row auto-commit stays
 Orchestrator-only. A nested Orchestrator never touches Git. The deferred
 `DirectorCommitRequest` bridge is **inactive**: `director_accept` records
 verified completion and does not stage or commit, and a legacy request payload
@@ -256,11 +256,31 @@ new turn token is minted, so a current settlement is never lost as
 **Typed failures still stop automatic repetition.** A typed launch/settlement
 failure or an unchanged unresolved plan after feedback stops automatic
 repetition: no wake, no re-audit, one notification and a `director_status`
-blocker. The model is refused until the operator runs `/director retry` or
-`/director review`; a retry resets the row once but never launches or accepts.
+blocker. The model is refused until the operator
+runs `/director retry`, `/director review` (roadmap) or
+`/director delegate-review <ref>` (child); a retry resets the row once but never
+launches or accepts.
 The stop is memory-only, so a reload keeps the failed/interrupted status or
 verdict but never resumes a child. The six removed settings keys are inert in
 existing files. See [Director mode](../../docs/director.md).
+
+**Review routing.** `/director review` reviews the Director
+roadmap/high-level plan through the normal writable review flow. The Reviewer
+Revisions are appended to the roadmap and the Director may revise the roadmap
+body; child plans are never reviewed by this verb. Any completed review appends
+a Reviewer Revisions section and changes `planHash`, so a bound run then returns
+`roadmap_changed` and requires a fresh session; the approved
+`roadmapHash`/`roadmapArtifact` are never rewritten. Child-plan reviews are
+delegated with `director_delegate_review` / `/director delegate-review <ref>`:
+the retained Planner child runs its own `/review` (the Planner→Reviewer flow)
+and its next `plan_ready` report records the result. The child's automatic
+`agent_end` handoff is unchanged.
+
+**Retained children are not live.** Only a `starting`/`running` child blocks
+`/director review`, `/director delegate-review`, `/director retry` or a dispatch. A settled child retained in
+`plan_ready`, `run_end`, `question_pending` or `paused` is not live, so the
+operator's documented recovery verb is admitted instead of refusing with
+`live_child`.
 
 **Honest blocked state.** A durable `failed`/`interrupted` row with no live
 child is shown as `blocked` (footer, `/director status`, `director_status` and
@@ -1761,6 +1781,7 @@ Review Mode settings live under `workflow.reviewMode`:
 | `recoveryBudgetMs` | `0` | Overall time budget for the provider/fallback attempts. `0` uses the round deadline |
 | `exploreBudget` | `1` | Max `review_explore` subagents per round (cost ceiling). `0` whenever the Planner manifest already carries `explore` recon — the reviewer then verifies instead of re-exploring |
 | `timeoutMs` | `300000` | Wall-clock cap for a whole round, run included (5 minutes). `0` = unlimited (explicit opt-out); a pass then ends on `review_pass_done`, run settle, abort or error. A silent reviewer is still caught immediately by the settle race. `/review mode status` prints the value and the settings file that set it, and `/review mode timeout <seconds\|unlimited>` changes it without editing JSON |
+| `idleTimeoutMs` | `180000` | Per-pass **no-event** window (3 minutes). Every reviewer event renews it, and an in-flight tool suppresses expiry (the tool's own shell timeout is the bound), so a productive long review is never cut. `0` disables it; the round `timeoutMs` (if any) still applies. |
 | `contextChars` | `15000` | Max chars of shared Plan Mode context in the pass-1 prompt (diet default; the reviewer re-reads truncated parts with `read`/`grep`) |
 | `contextEntries` | `30` | Max pruned entries handed to the context renderer |
 | `contextToolChars` | `1000` | Max chars kept per tool-result string when pruning |
@@ -1772,6 +1793,8 @@ Review Mode settings live under `workflow.reviewMode`:
   }
 }
 ```
+
+Provider recovery follows the **effective** roles: the parent model first, then the active profile's reviewer/planner (or the base `roles.json` role when the profile does not override it). A profile that pins every role to one provider therefore has a single-attempt chain; set `fallbackModel` explicitly to choose a cross-provider fallback. A quota/account/billing exhaustion is not retried on the same model (`providerRetries` owns same-model retries) but **does** advance to the next model, so a quota-dead provider cannot end the chain by itself.
 
 `"reviewMode": true` is accepted as shorthand for `{ "enabled": true }`. `/review mode` writes **only the patched fields**: `/review mode timeout` changes `timeoutMs` without materializing `enabled` (so it cannot silently turn automatic review on/off). `on`/`off` is made effective across scopes when the other scope would otherwise defeat it — e.g. a project `enabled: true` is also set to `false` by a plain `/review mode off` — and both settings paths are reported. `/review mode status` names any shadowed explicit `enabled` value.
 

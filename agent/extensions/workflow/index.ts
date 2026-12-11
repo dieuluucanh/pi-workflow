@@ -482,19 +482,15 @@ import {
 } from "./director-run.ts";
 import { readDirectorConfig } from "./director-config.ts";
 import {
-  boundDirectorReviewFindings,
   directorPlanReadyWake,
-  directorReviewAdmission,
-  directorReviewNextAction,
   directorReviewStatusLine,
-  recordDirectorReview,
-  type DirectorReviewOrigin,
-  type DirectorReviewRecord,
+  roadmapReviewChanged,
+  roadmapReviewPath,
+  roadmapReviewPausedForRoadmap,
+  roadmapReviewRunOutcome,
 } from "./director-review.ts";
 import {
-  directorReviewResumeAdmission,
   reviewPauseAdmission,
-  type DirectorReviewOperation,
 } from "./review-owner-control.ts";
 import {
   buildCompactWorktreeRows,
@@ -538,6 +534,7 @@ import {
 import {
   createDirectorChildController,
   directorChildExclusivePhase,
+  directorChildIsLive,
   dispatchOrchestratorChild,
   dispatchPlannerChild,
   type DirectorChildController,
@@ -775,7 +772,7 @@ import { createInspectionAuthority } from "./inspection-policy.ts";
 import { createIsolatedSession } from "./isolated-session.ts";
 import {
   applySubmittedPlan,
-  buildReviewerFallbacks,
+  reviewFallbackModels as buildReviewFallbackList,
   classifyReviewExecution,
   createReviewHandoffGate,
   DEFAULT_REVIEW_MODE_CONFIG,
@@ -4673,22 +4670,7 @@ export default function workflowExtension(
    */
   let reviewModelSnapshot: RoleModel | undefined;
 
-  /** Exact-artifact scope for a root-owned Director re-review. */
-  let directorReviewScope:
-    | {
-        planPath: string;
-        planText: string;
-        bodySha256: string;
-        artifactSha256: string;
-      }
-    | undefined;
-  /**
-   * A paused Director-owned exact-artifact audit. Retained across pause so the
-   * SAME warm round/scope is re-audited; a changed artifact or row invalidates
-   * it (the caller then takes a fresh, separately admitted audit). Memory-only:
-   * a reload drops it, so a stale audit can never be resumed after restart.
-   */
-  let directorReviewOperation: DirectorReviewOperation | undefined;
+  /** Retained Planner review delegation is memory-only; reload drops it. */
 
   /**
    * Resolve the reviewer role's model (planner fallback when unset).
@@ -4756,8 +4738,10 @@ export default function workflowExtension(
 
   /**
    * Automatic provider-recovery chain: the parent model that just planned,
-   * then the base reviewer and planner roles from roles.json (ignoring the
-   * active profile). Deduped and thinking-clamped through the parent registry.
+   * then the EFFECTIVE reviewer and planner roles (the active profile overlay),
+   * deduped and thinking-clamped through the parent registry. The explicit
+   * fallback stays in `buildReviewerAttempts` (base + explicit ordering), so
+   * this helper returns only the derived list.
    */
   function reviewFallbackModels(): ReviewFallbackModel[] {
     try {
@@ -4765,20 +4749,43 @@ export default function workflowExtension(
       ensureProfilesConfig(reviewCwd());
       const parent = currentSessionCtx?.model;
       const parentThinking = currentSessionCtx?.thinkingLevel;
-      const baseReviewer = getRole(roleConfig, REVIEW_ROLE_NAME)?.model;
-      const basePlanner = getRole(roleConfig, "planner")?.model;
-      return buildReviewerFallbacks({
+      const profile = resolveActiveProfile();
+      const reviewerRole = getEffectiveRole(REVIEW_ROLE_NAME)?.model;
+      const plannerRole = getEffectiveRole("planner")?.model;
+      const overlaid = (roleName: string): boolean =>
+        profile !== null &&
+        (profile.roles as Record<string, unknown>)[roleName] !== undefined;
+      const sourceFor = (roleName: string): string =>
+        overlaid(roleName)
+          ? `profile:${profile?.name ?? "unknown"}`
+          : `role:${roleName}`;
+      return buildReviewFallbackList({
         ...(parent
           ? {
               parentModel: {
                 provider: parent.provider,
                 id: parent.id,
                 thinking: parentThinking ?? "high",
+                source: "parent",
               },
             }
           : {}),
-        ...(baseReviewer ? { baseReviewer } : {}),
-        ...(basePlanner ? { basePlanner } : {}),
+        ...(reviewerRole
+          ? {
+              reviewerRole: {
+                ...reviewerRole,
+                source: sourceFor(REVIEW_ROLE_NAME),
+              },
+            }
+          : {}),
+        ...(plannerRole
+          ? {
+              plannerRole: {
+                ...plannerRole,
+                source: sourceFor("planner"),
+              },
+            }
+          : {}),
         clampThinking: (model) => {
           const found = (currentSessionCtx as any)?.modelRegistry?.find?.(
             model.provider,
@@ -5866,9 +5873,8 @@ export default function workflowExtension(
       // no surface, nothing is seeded and the preflight reports the escape
       // hatch. No-op for providers every runtime composes by construction.
       parentProviders: () => findParentProviderSurface(currentSessionCtx),
-      planPath: () => directorReviewScope?.planPath ?? currentPlanFile,
+      planPath: () => currentPlanFile,
       readPlan: () => {
-        if (directorReviewScope) return directorReviewScope.planText;
         const p = currentPlanFile;
         if (!p) return undefined;
         try {
@@ -5915,28 +5921,14 @@ export default function workflowExtension(
       },
       runExplore: (task: string, signal?: AbortSignal) =>
         runReviewExplore(task, signal),
-      writePlan: (input: any) => {
-        if (directorReviewScope) {
-          if (
-            exactArtifactHash(input.planBody) !==
-            directorReviewScope.bodySha256
-          ) {
-            return {
-              ok: false,
-              error:
-                "the Director re-review may not rewrite the plan body; submit findings only",
-            };
-          }
-          return { ok: true, path: directorReviewScope.planPath };
-        }
-        return applySubmittedPlan({
+      writePlan: (input: any) =>
+        applySubmittedPlan({
           ...input,
           cwd,
           pi: pi as any,
           notify: (m: string, l?: "info" | "warning" | "error") =>
             notifyReview(m, l ?? "info"),
-        });
-      },
+        }),
       log: (m: string, l?: "info" | "warning" | "error") =>
         notifyReview(m, l ?? "info"),
       notify: (m: string, l?: "info" | "warning" | "error") =>
@@ -9322,14 +9314,6 @@ export default function workflowExtension(
    * completion owns the gate/handoff tail and is never awaited by the overlay.
    */
   function beginReviewResumeFromOwner(ctx: ExtensionContext): ReviewResumeStart {
-    if (directorReviewOperation) {
-      return {
-        ok: false,
-        code: "busy",
-        reason:
-          "A retained Director review audit owns this round; resume it through /director review.",
-      };
-    }
     const paused = currentPausedReview();
     if (!paused) {
       return {
@@ -9408,16 +9392,6 @@ export default function workflowExtension(
     parsed: Extract<ReviewInvocation, { kind: "verb" }>,
     ctx: ExtensionContext,
   ): Promise<void> {
-    // A retained Director exact-artifact audit keeps its own scope and round
-    // identity. Manual resume must never re-run it as an ordinary manual round
-    // (that would lose the no-write scope and the sole recordDirectorReview
-    // path). Resume it through the Director adapter instead.
-    if (directorReviewOperation) {
-      const ref = directorReviewOperation.ref;
-      const reviewed = await runDirectorReview(ref, "host");
-      ctx.ui.notify(reviewed.text, reviewed.ok ? "info" : "warning");
-      return;
-    }
     // Manual control: resume works whether or not Review Mode is on.
     // Gate only on paused-session state below — no `enabled` check here.
     const paused = currentPausedReview();
@@ -13642,6 +13616,12 @@ export default function workflowExtension(
             );
             return;
           }
+          if (verb === "review") {
+            // Authoring: /director review is the ordinary writable manual review
+            // of the current roadmap plan.
+            await handleReviewRound({ kind: "default", text: "" }, ctx);
+            return;
+          }
           ctx.ui.notify(
             "No Director run is bound. Use /director to author a roadmap.",
             "info",
@@ -13676,8 +13656,22 @@ export default function workflowExtension(
           return;
         }
         if (verb === "review") {
-          const reviewed = await runDirectorReview(undefined, "host");
+          const reviewed = await runRoadmapReview();
           ctx.ui.notify(reviewed.text, reviewed.ok ? "info" : "warning");
+          return;
+        }
+        if (verb === "delegate-review") {
+          const ref =
+            parsed.kind === "verb" && parsed.arg ? parsed.arg.trim() : "";
+          if (!ref) {
+            ctx.ui.notify(
+              "Usage: /director delegate-review <milestone-ref>",
+              "warning",
+            );
+            return;
+          }
+          const delegated = await runDirectorDelegateReview(ref);
+          ctx.ui.notify(delegated.text, delegated.ok ? "info" : "warning");
           return;
         }
         if (verb === "steer") {
@@ -22353,62 +22347,25 @@ export default function workflowExtension(
   }
 
   /**
-   * Root-owned exact-artifact re-review. Reads the bound `.pi/plans/` file,
-   * adopts its exact identity, runs the isolated reviewer in a no-write scope,
-   * and records exactly one counter (content audit vs infrastructure retry).
+   * Review the Director roadmap / high-level plan through the normal writable
+   * review flow. The roadmap is the only `/director review` target; child
+   * plans are delegated to their Planner (see runDirectorDelegateReview).
+   *
+   * `planPathOverride` reaches the round's prompts/state, but `review_submit`
+   * writes through `deps.planPath()` -> `currentPlanFile`. Point both
+   * `currentPlanFile` and `lastPlanWritePath` at the roadmap before the round
+   * so the Reviewer Revisions land in the roadmap. The values are restored
+   * afterwards unless the round paused on this roadmap: `/review resume` re-runs
+   * the paused round without re-pointing the path (`handleReviewRound` never
+   * restores it, and `markReviewPaused` stores no path).
    */
-  async function runDirectorReview(
-    refArg?: string,
-    origin: DirectorReviewOrigin = "model",
-  ): Promise<{
+  async function runRoadmapReview(): Promise<{
     ok: boolean;
     code?: string;
     text: string;
     details?: Record<string, unknown>;
   }> {
     const run = directorRun;
-    if (!run) {
-      return { ok: false, code: "no_run", text: "No Director run is bound." };
-    }
-    const row = refArg
-      ? run.rows.find((candidate) => candidate.ref === refArg)
-      : firstUnresolvedRow(run);
-    if (!row) {
-      return {
-        ok: false,
-        code: "not_plan_ready",
-        text: "No open milestone can be re-reviewed.",
-      };
-    }
-    const liveChild =
-      directorChild !== undefined &&
-      !["idle", "disposed", "failed", "timeout"].includes(
-        directorChild.state().phase,
-      );
-    if (origin === "model" && directorStopApplies({ ref: row.ref })) {
-      return {
-        ok: false,
-        code: "operator_recovery_required",
-        text: `Milestone ${row.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director review or /director retry.`,
-      };
-    }
-    const admission = directorReviewAdmission(run, row.ref, {
-      liveChild,
-      activeReview: reviewRoundInFlight(),
-      custodyBlocker: directorCustodyBlockerFor(row.ref) !== undefined,
-      origin,
-    });
-    if (!admission.ok) {
-      return { ok: false, code: admission.code, text: admission.reason };
-    }
-    if (origin === "host") clearDirectorAutoStop(row.ref);
-    if (!row.planPath || !row.planHash) {
-      return {
-        ok: false,
-        code: "artifact_missing",
-        text: `Milestone ${row.ref} has no bound plan artifact.`,
-      };
-    }
     const owner = (lastDirectorToolCtx ?? currentSessionCtx) as
       | ExtensionContext
       | undefined;
@@ -22416,13 +22373,21 @@ export default function workflowExtension(
       return { ok: false, code: "unavailable", text: "No live session context." };
     }
     const ownerCwd = (owner as any).cwd ?? process.cwd();
+    const roadmapPath = roadmapReviewPath(run, currentPlanFile);
+    if (!roadmapPath) {
+      return {
+        ok: false,
+        code: "no_plan",
+        text: "No roadmap plan is bound; write/approve a Director roadmap before reviewing.",
+      };
+    }
     const plansRoot = path.resolve(ownerCwd, ".pi", "plans");
-    const canonical = canonicalArtifactWithin(plansRoot, row.planPath, ownerCwd);
+    const canonical = canonicalArtifactWithin(plansRoot, roadmapPath, ownerCwd);
     if (!canonical.ok) {
       return {
         ok: false,
         code: "artifact_missing",
-        text: `The plan at ${row.planPath} is not a readable artifact inside .pi/plans (${canonical.reason}); nothing was reviewed.`,
+        text: `The roadmap at ${roadmapPath} is not a readable artifact inside .pi/plans (${canonical.reason}); nothing was reviewed.`,
       };
     }
     let planText = "";
@@ -22435,260 +22400,249 @@ export default function workflowExtension(
       return {
         ok: false,
         code: "artifact_unreadable",
-        text: `The plan at ${canonical.path} is unreadable; nothing was reviewed.`,
-      };
-    }
-    if (planHash(planText) !== row.planHash) {
-      return {
-        ok: false,
-        code: "artifact_changed",
-        text: `The plan at ${canonical.path} changed after the Planner reported it; nothing was reviewed.`,
-      };
-    }
-    const bodyText = splitReviewerAppendix(planText).body;
-    if (
-      row.planHashBody !== undefined &&
-      planHash(bodyText) !== row.planHashBody
-    ) {
-      return {
-        ok: false,
-        code: "artifact_changed",
-        text: `The reviewed body of ${canonical.path} changed after the Planner reported it; nothing was reviewed.`,
-      };
-    }
-    const artifactSha256 = exactArtifactHash(planText);
-    const bodySha256 = exactArtifactHash(bodyText);
-    if (
-      row.reviewedPlanArtifact !== undefined &&
-      row.reviewedPlanArtifact.sha256 !== artifactSha256
-    ) {
-      return {
-        ok: false,
-        code: "artifact_changed",
-        text: `The exact bytes of ${canonical.path} changed after the bound handoff; nothing was reviewed.`,
+        text: `The roadmap at ${canonical.path} is unreadable; nothing was reviewed.`,
       };
     }
 
-    // One-time adoption (before the round), no counters yet.
-    if (row.reviewedPlanArtifact === undefined) {
-      directorRun = {
-        ...run,
-        rows: run.rows.map((candidate) =>
-          candidate.ref === row.ref
-            ? {
-                ...candidate,
-                reviewedPlanArtifact: {
-                  path: canonical.path,
-                  sha256: artifactSha256,
-                  bodySha256,
-                },
-              }
-            : candidate,
-        ),
-        updatedAt: Date.now(),
-      };
-      persistState();
-    }
-
-    directorReviewScope = {
-      planPath: canonical.path,
-      planText,
-      bodySha256,
-      artifactSha256,
-    };
-    // A retained pause resumes the SAME warm round and exact scope. A stale
-    // operation (changed bytes/row/run) is dropped and this is a fresh audit.
-    const retained = directorReviewOperation;
-    const resumeAdmission = retained
-      ? directorReviewResumeAdmission(retained, {
-          runId: run.runId,
-          ref: row.ref,
-          usedPlanPath: canonical.path,
-          planHash: row.planHash,
-          artifactSha256,
-          bodySha256,
-        })
-      : ({ ok: false, code: "not_director_audit", reason: "no retained audit" } as const);
-    const resumedOp = resumeAdmission.ok ? retained : undefined;
-    if (retained && !resumeAdmission.ok) directorReviewOperation = undefined;
-    directorReviewOperation = {
-      operationId: `${run.runId}:${row.ref}:${directorWakeEpoch}`,
-      runId: run.runId,
-      ref: row.ref,
-      planPath: canonical.path,
-      planHash: row.planHash,
-      artifactSha256,
-      bodySha256,
-      round: resumedOp?.round ?? 1,
-    };
+    const beforeBytes = exactArtifactHash(planText);
     const saved = {
+      currentPlanFile,
+      lastPlanWritePath,
       reviewState,
       lastReviewedPlanHash,
       pausedReview,
       reviewGatePhase,
       reviewTurn,
       reviewOwnerSession,
+      reviewRound,
     };
     try {
+      currentPlanFile = canonical.path;
+      lastPlanWritePath = canonical.path;
+      notePlanTargetForReviewCycle(canonical.path);
+      lastReviewedPlanHash = undefined; // explicit /director review is a fresh audit
+      abortedReviewHash = undefined;
+      reviewRound = 0;
       const result = await executeReviewRound({
         planText,
-        round: resumedOp?.round ?? 1,
+        round: 1,
         previousFindings: undefined,
         ctx: owner,
         trigger: "director",
         planPathOverride: canonical.path,
-        ...(resumedOp === undefined ? {} : { resumed: true }),
       });
-      if (
-        result.outcome === "skipped" ||
-        result.outcome === "aborted" ||
-        result.outcome === "paused"
-      ) {
-        if (result.outcome === "paused") {
-          // Keep the snapshot, the exact scope and the operation so a resume
-          // re-audits these bytes. No counter is incremented.
-          return {
-            ok: false,
-            code: "paused",
-            text:
-              result.reason ??
-              "The Director review paused; run /review resume or /director review to continue the same audit.",
-          };
-        }
-        directorReviewOperation = undefined;
+      if (result.outcome === "paused") {
+        return {
+          ok: false,
+          code: "paused",
+          text:
+            result.reason ??
+            "The roadmap review paused; run /review resume to continue it.",
+        };
+      }
+      if (result.outcome === "aborted" || result.outcome === "skipped") {
         return {
           ok: false,
           code: result.outcome,
-          text: result.reason ?? `The Director review ${result.outcome}.`,
+          text: result.reason ?? `The roadmap review ${result.outcome}.`,
         };
       }
-      directorReviewOperation = undefined;
-
-      const latest = directorRun;
-      const latestRow = latest?.rows.find((candidate) => candidate.ref === row.ref);
-      if (
-        !latest ||
-        latest.runId !== run.runId ||
-        !latestRow ||
-        latestRow.status !== "plan_ready" ||
-        latestRow.planHash !== row.planHash
-      ) {
+      if (result.outcome === "fallback") {
         return {
           ok: false,
-          code: "stale_director_review",
-          text: "The Director row changed during the review; nothing was recorded.",
+          code: "review_failed",
+          text: result.reason ?? "The roadmap review failed without a verdict.",
         };
       }
+
       let after = "";
       try {
         after = fs.readFileSync(canonical.path, "utf8");
       } catch (_e) {
         void _e;
       }
-      if (!after || exactArtifactHash(after) !== artifactSha256) {
-        return {
-          ok: false,
-          code: "artifact_changed",
-          text: "The plan bytes changed during the review; nothing was recorded.",
-        };
-      }
-
-      const state = result.state ?? reviewState;
-      const failure =
-        state?.failure ??
-        (result.outcome === "fallback"
-          ? {
-              kind: "unknown" as const,
-              reason: result.reason ?? "the review failed without a verdict",
-              at: Date.now(),
-            }
-          : undefined);
-      const verdict: "approved" | "rejected" | "failed" =
-        failure !== undefined
-          ? "failed"
-          : state?.verdict === "approve"
-            ? "approved"
-            : state?.verdict
-              ? "rejected"
-              : "failed";
-      const record: DirectorReviewRecord = {
-        verdict,
-        source: "director",
-        at: Date.now(),
-        modelLabel: state?.modelLabel ?? "reviewer",
-        ...(state?.modelSource === undefined
-          ? {}
-          : { modelSource: state.modelSource }),
-        artifactSha256,
-        bodySha256,
-        ...(failure === undefined ? {} : { failure }),
-        findings: boundDirectorReviewFindings(
-          (state?.findings ?? []).map((finding) => ({
-            id: finding.id,
-            severity: String(finding.severity),
-            summary: finding.summary,
-          })),
-        ),
-        findingCount: state?.findings.length ?? 0,
+      const changed = !after || roadmapReviewChanged(planText, after);
+      const details = {
+        planPath: canonical.path,
+        changed,
+        beforeBytes,
+        ...(after ? { afterBytes: exactArtifactHash(after) } : {}),
       };
-      const recorded = recordDirectorReview(latest, row.ref, {
-        record,
-        increment: verdict === "failed" ? "retries" : "attempts",
-      });
-      if (!recorded.ok) {
-        return { ok: false, code: "state", text: recorded.reason };
-      }
-      directorRun = recorded.value;
-      if (verdict === "failed") {
-        stopDirectorAutomaticRepetition({
-          ref: row.ref,
-          action: "review",
-          reason: "the exact-artifact review failed",
-          artifactSha256,
-        });
-      }
-      persistState();
-      updateStatusIfBound();
-      const updated = recorded.value.rows.find(
-        (candidate) => candidate.ref === row.ref,
-      );
-      const next = directorReviewNextAction(updated);
-      const preview =
-        record.findings
-          ?.slice(0, 3)
-          .map((finding) => `${finding.id} ${finding.severity}: ${finding.summary}`)
-          .join("; ") ?? "";
       return {
-        ok: true,
-        text: `Milestone ${row.ref} review: ${verdict}${
-          failure ? ` (${failure.kind}: ${failure.reason})` : ""
-        }. Next: ${next}${preview ? `\nFindings: ${preview}` : ""}`,
-        details: {
-          review: record,
-          findings: record.findings ?? [],
-          next,
-        },
+        ...roadmapReviewRunOutcome({
+          runBound: run !== undefined,
+          changed,
+          planPath: canonical.path,
+        }),
+        details,
+      };
+    } catch (e: unknown) {
+      return {
+        ok: false,
+        code: "failed",
+        text: `Roadmap review failed: ${
+          e instanceof Error ? e.message : String(e)
+        }`,
       };
     } finally {
-      // A paused Director audit keeps its exact scope and snapshot: the round
-      // must be resumable on the same bytes. Every terminal path clears both.
-      if (directorReviewOperation === undefined) {
-        directorReviewScope = undefined;
-      }
-      reviewState = saved.reviewState;
-      lastReviewedPlanHash = saved.lastReviewedPlanHash;
-      if (directorReviewOperation === undefined) {
+      const pauseAfter = currentPausedReview();
+      const pausedForRoadmap = roadmapReviewPausedForRoadmap(
+        pauseAfter,
+        saved.pausedReview,
+      );
+      if (!pausedForRoadmap) {
+        currentPlanFile = saved.currentPlanFile;
+        lastPlanWritePath = saved.lastPlanWritePath;
+        reviewState = saved.reviewState;
+        lastReviewedPlanHash = saved.lastReviewedPlanHash;
         pausedReview = saved.pausedReview;
+        reviewGatePhase = saved.reviewGatePhase;
+        reviewTurn = saved.reviewTurn;
+        reviewOwnerSession = saved.reviewOwnerSession;
+        reviewRound = saved.reviewRound;
       }
-      reviewGatePhase = saved.reviewGatePhase;
-      reviewTurn = saved.reviewTurn;
-      reviewOwnerSession = saved.reviewOwnerSession;
       try {
         updateStatusIfBound();
       } catch (_e) {
         void _e;
       }
     }
+  }
+
+  /**
+   * Delegate a manual `/review` to the retained Planner child for one
+   * milestone. This is the child's own Planner -> Reviewer flow: the child's
+   * `/review` command runs handleReviewRound -> runReviewStep("manual") and its
+   * Reviewer appends revisions to the child plan. The root never runs a
+   * reviewer on a child plan.
+   *
+   * The transition copies `director_feedback`: capture the consumed turn token,
+   * drain a current settlement, mint the plan_ready -> running turn, put the
+   * row back into `planner` with the stale plan authority cleared, then launch
+   * `"/review"` through the existing turn launcher (which validates the binding
+   * and arms the stall watch). The SDK dispatches the child's registered
+   * command from prompt(); steer/followUp reject extension commands.
+   *
+   * The child's handleReviewRound resets `lastReviewedPlanHash` before the round
+   * and the successful round sets it to the reviewed plan hash. The child's own
+   * `agent_end` handoff then calls runReviewStep("auto") with the same hash and
+   * short-circuits as "already reviewed", so one delegated round yields exactly
+   * one reviewer round.
+   */
+  async function runDirectorDelegateReview(
+    refArg: string,
+  ): Promise<DirectorToolResult> {
+    const run = directorRun;
+    if (!run) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const ref = String(refArg ?? "").trim();
+    if (!ref) {
+      return {
+        ok: false,
+        code: "invalid",
+        text: "A milestone ref is required, e.g. /director delegate-review 1.",
+      };
+    }
+    const row = run.rows.find((candidate) => candidate.ref === ref);
+    if (!row) {
+      return {
+        ok: false,
+        code: "not_plan_ready",
+        text: `Milestone ${ref} does not exist. Use /director status to list milestones.`,
+      };
+    }
+    if (row.status !== "plan_ready") {
+      return {
+        ok: false,
+        code: "not_plan_ready",
+        text: `Milestone ${ref} is ${row.status}, not plan_ready; only the current plan_ready Planner can be delegated to.`,
+      };
+    }
+    const controller = directorChild;
+    const child = directorChildSession;
+    if (!controller || !child) {
+      return {
+        ok: false,
+        code: "state",
+        text: `No retained Planner child is bound for milestone ${ref}; use /director retry to start one, then delegate the review.`,
+      };
+    }
+    const state = controller.state();
+    if (state.milestoneRef !== ref || state.phase !== "plan_ready") {
+      return {
+        ok: false,
+        code: "state",
+        text: `The retained Planner is ${state.phase} for milestone ${state.milestoneRef ?? "-"}; only the current plan_ready Planner can be delegated to. Use /director retry for ${ref}.`,
+      };
+    }
+    if (directorStopApplies({ ref })) {
+      return {
+        ok: false,
+        code: "operator_recovery_required",
+        text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director review or /director retry.`,
+      };
+    }
+
+    const consumedToken = state.turnToken;
+    const beforePlanHash = state.planHash;
+    const drained = drainDirectorSettlementBeforeTurn(ref);
+    if (!drained.ok) return drained;
+
+    const current = directorRun;
+    if (!current) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const beforeFeedback = current.rows.find((candidate) => candidate.ref === ref);
+    controller.feedback(); // plan_ready -> running; mints the new turn token
+    consumeDirectorDecision();
+    directorRun = {
+      ...current,
+      rows: current.rows.map((candidate) =>
+        candidate.ref === ref
+          ? {
+              ...candidate,
+              status: "planner" as const,
+              feedbackRounds: candidate.feedbackRounds + 1,
+              planPath: undefined,
+              planHash: undefined,
+              planHashBody: undefined,
+              reviewVerdict: undefined,
+              reviewedPlanArtifact: undefined,
+              review: undefined,
+              lastReport: undefined,
+              waitingFor: undefined,
+              ...(consumedToken === undefined
+                ? {}
+                : { consumedTurnToken: consumedToken }),
+            }
+          : candidate,
+      ),
+      updatedAt: Date.now(),
+    };
+    persistState();
+    updateStatusIfBound();
+
+    const launched = launchDirectorChildTurn({
+      ref,
+      text: "/review",
+      warm: true,
+    });
+    if (!launched.ok && beforeFeedback) {
+      // The review turn was never admitted: restore the exact pre-call row and
+      // the controller, so a later feedback/approve is not wedged.
+      if (beforePlanHash !== undefined) controller.reopenPlan(beforePlanHash);
+      directorRun = {
+        ...(directorRun as DirectorRun),
+        rows: (directorRun as DirectorRun).rows.map((candidate) =>
+          candidate.ref === ref ? beforeFeedback : candidate,
+        ),
+        updatedAt: Date.now(),
+      };
+      persistState();
+      updateStatusIfBound();
+    }
+    return launched;
   }
 
   async function performDirectorRetry(
@@ -22700,10 +22654,7 @@ export default function workflowExtension(
         return { ok: false, code: "no_run", text: "No Director run is bound." };
       }
       const live = directorChild?.state();
-      if (
-        live !== undefined &&
-        !["idle", "disposed", "failed", "timeout"].includes(live.phase)
-      ) {
+      if (live !== undefined && directorChildIsLive(live.phase)) {
         return {
           ok: false,
           code: "child_live",
@@ -23037,10 +22988,7 @@ export default function workflowExtension(
         return { ok: false, code: "roadmap_changed", text: roadmap.text };
       }
       const live = directorChild?.state();
-      if (
-        live &&
-        !["idle", "disposed", "failed", "timeout"].includes(live.phase)
-      ) {
+      if (live && directorChildIsLive(live.phase)) {
         return { ok: true, text: `The Planner child is ${live.phase}.` };
       }
       // Always take the FIRST unresolved milestone: a later row must never be
@@ -24149,7 +24097,8 @@ export default function workflowExtension(
         text: `Director aborted: ${interrupted} open milestone(s) interrupted.${input.reason ? ` Reason: ${input.reason}` : ""}`,
       };
     },
-    review: async () => runDirectorReview(),
+    review: async () => runRoadmapReview(),
+    delegateReview: async (input) => runDirectorDelegateReview(input.ref),
     steer: async (input) => steerDirectorChild(input.text),
   });
   for (const spec of DIRECTOR_TOOLS) {

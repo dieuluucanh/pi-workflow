@@ -1,3 +1,45 @@
+## Unreleased — Director review routing: roadmap review and child delegation (2026-12-11)
+
+- **`/director review` is roadmap-only and writable.** It reviews
+  `run.roadmapPath` (or the authoring roadmap) through the normal writable
+  review flow; the Reviewer Revisions are appended to the roadmap and the
+  Director may edit the roadmap body. It never reviews a child plan. Any
+  completed bound-run roadmap review appends the revision heading and changes
+  `planHash`, so dispatch/approve return the existing `roadmap_changed` blocker
+  and require a fresh session; the approved `roadmapHash`/`roadmapArtifact` are
+  never rewritten.
+- **Child-plan review is delegated.** New `director_delegate_review` /
+  `/director delegate-review <milestone-ref>`: the retained Planner child runs
+  its own `/review` via the `director_feedback` transition and
+  `launchDirectorChildTurn`, so the child's Reviewer appends revisions to the
+  child plan and the next `plan_ready` report is recorded on that row. The
+  child's automatic `agent_end` handoff is unchanged.
+- **Wrong child exact-artifact path removed.** The no-write `writePlan` scope,
+  `directorReviewScope`/`directorReviewOperation`, the two `/review resume`
+  interceptions and the child admission/record helpers are gone.
+- **Tests/docs:** command/tool schema, review-owner-control and director-review
+  routing tests; README, `docs/director.md` and the routing verification note.
+
+## Unreleased — Review idle clock, profile-aware recovery, Director liveness (2026-12-11)
+
+- **Idle clock is event-driven.** `workflow.reviewMode.idleTimeoutMs` now renews
+  on every reviewer event and is suppressed while a `review_bash` tool is in
+  flight, instead of acting as a hard per-pass wall clock. `0` still disables it.
+  The stalled failure names the last event (`reviewFailure.lastEvent`).
+- **Profile-aware recovery.** The reviewer fallback chain now uses the effective
+  (profile-overlaid) reviewer/planner roles instead of the base `roles.json`
+  models; each attempt carries its source (`profile:<name>`, `role:*`, `parent`,
+  `explicit`). A quota/billing limit is not retried on the same model but
+  advances to the next model, so a dead fallback no longer ends the chain.
+- **Director liveness gate.** A retained settled child (`plan_ready`, `run_end`,
+  `question_pending`, `paused`) no longer counts as live; only
+  `starting`/`running` block `/director review`, `/director retry` and
+  `director_dispatch`.
+- **Tests/docs:** new `review-idle-watch` and `review-fallback` suites, quota
+  classifier/chain tests, a `directorChildIsLive` test; README/CHANGELOG updated.
+  The deferred Director live model/profile switch is a separate plan, not
+  shipped here.
+
 ## Unreleased — Director stall recovery: activity bounds, not attempt deadlines (2026-12-10)
 
 - **No wall-clock attempt deadline.** `workflow.director.plannerTimeoutMs` and

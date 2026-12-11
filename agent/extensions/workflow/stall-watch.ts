@@ -91,7 +91,8 @@ export interface StallWatch {
   windowMs(): number;
 }
 
-const defaultSetTimer: StallTimerFactory = (run, ms) => {
+/** The default timer factory: one `unref()`ed timeout (never keeps the process alive). */
+export const defaultStallTimer: StallTimerFactory = (run, ms) => {
   const timer = setTimeout(run, Math.max(1, ms));
   // SAFETY: Node's Timeout exposes `unref()`; a DOM-style numeric handle from
   // a non-Node host does not, and the optional call keeps it portable.
@@ -105,7 +106,7 @@ const defaultSetTimer: StallTimerFactory = (run, ms) => {
  */
 export function createStallWatch(input: CreateStallWatchInput): StallWatch {
   const now = input.now ?? Date.now;
-  const setTimer = input.setTimer ?? defaultSetTimer;
+  const setTimer = input.setTimer ?? defaultStallTimer;
   const windowMs = effectiveStallTimeoutMs(
     input.timeoutMs,
     input.shellMaxTimeoutSeconds,

@@ -22,6 +22,7 @@ export type DirectorToolName =
   | "director_accept"
   | "director_status"
   | "director_review"
+  | "director_delegate_review"
   | "director_retry"
   | "director_skip"
   | "director_abort"
@@ -144,10 +145,23 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
   {
     name: "director_review",
     description:
-      "Re-audit the exact bound plan with the Reviewer. Exact bytes, no Planner/Orchestrator attempt and no execution; the verdict is recorded on the row. Use after a review infrastructure failure or to verify an unchanged artifact.",
+      "Review the Director roadmap/high-level plan with the Reviewer. The review is writable: Reviewer Revisions are appended to the roadmap and the Director may revise the roadmap body. Not for child plans. A completed review changes the roadmap hash; a bound run then requires the roadmap_changed/fresh-session recovery.",
     parameters: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "director_delegate_review",
+    description:
+      "Delegate a manual /review to the retained Planner child for one plan_ready milestone. The child runs its own Planner-to-Reviewer flow and its Reviewer appends revisions to the child plan; the root does not review the child plan. The child's next plan_ready report records the result. Use director_status to list milestone refs.",
+    parameters: {
+      type: "object",
+      properties: {
+        ref: STRING("Milestone ref from director_status, e.g. 1."),
+      },
+      required: ["ref"],
       additionalProperties: false,
     },
   },

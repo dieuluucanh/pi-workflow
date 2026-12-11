@@ -77,7 +77,7 @@ test("an exact verb is not offered again, and steer stays free text", () => {
   assert.deepEqual(directorCompletionItems("steer hello"), []);
 });
 
-test("resume and review complete owned anchors only", () => {
+test("resume completes node anchors; review has no child target; delegate-review completes milestone refs", () => {
   const items = directorCompletionItems("resume node", {
     anchors: ["node-1", "other-2"],
   });
@@ -85,11 +85,13 @@ test("resume and review complete owned anchors only", () => {
     items.map((item) => item.value),
     ["resume node-1"],
   );
+  // /director review is the roadmap review: no child/node selector.
+  assert.deepEqual(directorCompletionItems("review ", { anchors: ["node-1"] }), []);
   assert.deepEqual(
-    directorCompletionItems("review ", { anchors: ["node-1"] }).map(
+    directorCompletionItems("delegate-review ", { milestones: ["1", "2"] }).map(
       (item) => item.value,
     ),
-    ["review node-1"],
+    ["delegate-review 1", "delegate-review 2"],
   );
 });
 

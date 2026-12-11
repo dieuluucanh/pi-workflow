@@ -77,14 +77,22 @@ modify stable profiles just to see Director.
 ## Tools
 
 The Director has the **full Build-equivalent** surface plus `/commit`, and
-**twelve** parent tools: `director_start`, `director_dispatch`,
+**thirteen** parent tools: `director_start`, `director_dispatch`,
 `director_answer`, `director_feedback`, `director_approve`, `director_accept`,
-`director_status`, `director_review`, `director_retry`, `director_skip`,
-`director_abort`, `director_steer`. `director_review` re-audits the exact bound
-`.pi/plans/` bytes in a no-write reviewer scope; it never spends a
-Planner/Orchestrator attempt and never dispatches. It has no
-`plan_revision_done` and no `orchestrator_*`;
-accepted-row auto-commit remains Orchestrator-only. `director_steer` delivers
+`director_status`, `director_review`, `director_delegate_review`,
+`director_retry`, `director_skip`, `director_abort`, `director_steer`.
+`director_review` reviews the Director **roadmap/high-level plan** through the
+normal writable review flow: Reviewer Revisions are appended to the roadmap and
+the Director may revise the roadmap body. It never reviews a child plan. Any
+completed review changes the roadmap hash (even an approve with no required
+changes), so a bound run then refuses dispatch/approve with `roadmap_changed`
+and requires a fresh session. `director_delegate_review <milestone-ref>` (and
+`/director delegate-review <ref>`) delegates a manual `/review` to the retained
+Planner child; the child's Reviewer appends revisions to the child plan and its
+next `plan_ready` report records the result. The child's automatic `agent_end`
+handoff remains the automatic review. `director_review` has no
+`plan_revision_done`/`orchestrator_*`; accepted-row auto-commit remains
+Orchestrator-only. `director_steer` delivers
 one bounded instruction to the live child (queued while it is paused and
 rendered as a `workflow-director-transcript` entry); `/director pause`,
 `/director resume` and `/director steer <text>` expose the same controls.
@@ -254,14 +262,15 @@ recorded in this document and the Workflow CHANGELOG.
   a verdict is `failed` with a bounded failure/model, not a content `rejected`;
   it is never executable. `director_approve` returns `review_failed`,
   `review_rejected` or `review_missing` (a review proof is never charged to the
-  Orchestrator attempt budget). `director_review` re-audits the exact bound
-  artifact; a model/wake-origin call is admitted only while the row has no
-  terminal `failed`/`rejected` verdict for those bytes, while the operator's
-  `/director review` may retry them. A Director-owned `/review resume` continues
-  the retained operation only and cannot become a fresh audit. A stale fence,
-  custody blocker, live child, byte change or pre-abort records nothing; one
-  terminal counter is recorded for content or infrastructure failure only.
-  `director_retry` preflights custody, the ordered open row, the terminal phase,
+  Orchestrator attempt budget). `/director review` reviews the roadmap, not a
+  child plan; child-plan reviews are delegated to the retained Planner via
+  `director_delegate_review` / `/director delegate-review <ref>`, which runs the
+  child's own `/review` and Planner→Reviewer flow. A completed bound-run
+  roadmap review appends a Reviewer Revisions section and changes `planHash`, so
+  dispatch/approve then refuse with `roadmap_changed`; the approved
+  `roadmapHash`/`roadmapArtifact` are never rewritten and a fresh session is the
+  recovery. `director_retry` preflights custody, the ordered open row, the
+  terminal phase,
   the exact plan/review and the HEAD/index baseline before mutating, refuses a
   failed review with `review_retry_requires_review`, and keeps a rejected
   artifact as `previousPlan`. `/director resume` without a paused child is

@@ -8,11 +8,8 @@
  * legal next action.
  */
 
-import type {
-  DirectorMilestone,
-  DirectorRun,
-  DirectorRunValidation,
-} from "./director-run.ts";
+import type { DirectorMilestone } from "./director-run.ts";
+import { exactArtifactHash, planHash } from "./utils.ts";
 
 export type DirectorReviewVerdict = "approved" | "rejected" | "failed" | "off";
 
@@ -200,166 +197,70 @@ export function restoreDirectorReviewRecord(
   };
 }
 
-/** True for a failure that is not the Reviewer's content judgement. */
-export function isInfrastructureReviewFailure(
-  kindValue: DirectorReviewFailureKind | undefined,
-): boolean {
-  return kindValue !== undefined;
-}
-
-export type DirectorReviewOrigin = "host" | "model";
-
-export type DirectorReviewAdmissionCode =
-  | "no_run"
-  | "not_plan_ready"
-  | "live_child"
-  | "review_active"
-  | "custody_release_pending"
-  | "artifact_missing"
-  | "artifact_unreadable"
-  | "artifact_changed"
-  | "already_approved"
-  | "model_review_requires_operator";
-
-export interface DirectorReviewAdmissionInput {
-  liveChild: boolean;
-  activeReview: boolean;
-  custodyBlocker: boolean;
-  /** `host` = the operator's /director review; `model` = a tool/wake call. */
-  origin: DirectorReviewOrigin;
-}
-
-export type DirectorReviewAdmission =
-  | { ok: true }
-  | { ok: false; code: DirectorReviewAdmissionCode; reason: string };
-
-/** Pure admissibility gate for a root-owned exact-artifact re-review. */
-export function directorReviewAdmission(
-  run: DirectorRun | undefined,
-  ref: string,
-  input: DirectorReviewAdmissionInput,
-): DirectorReviewAdmission {
-  if (!run) return { ok: false, code: "no_run", reason: "No Director run is bound." };
-  const row = run.rows.find((candidate) => candidate.ref === ref);
-  if (!row) {
-    return {
-      ok: false,
-      code: "not_plan_ready",
-      reason: `Milestone ${ref} does not exist.`,
-    };
-  }
-  if (row.status !== "plan_ready") {
-    return {
-      ok: false,
-      code: "not_plan_ready",
-      reason: `Milestone ${ref} is ${row.status}, not plan_ready.`,
-    };
-  }
-  if (input.liveChild) {
-    return {
-      ok: false,
-      code: "live_child",
-      reason: "A Director child is live; wait for its decision or abort it before re-reviewing.",
-    };
-  }
-  if (input.activeReview) {
-    return {
-      ok: false,
-      code: "review_active",
-      reason: "A review round is already running.",
-    };
-  }
-  if (input.custodyBlocker) {
-    return {
-      ok: false,
-      code: "custody_release_pending",
-      reason: "Director custody is unresolved; run /director abort to recheck release.",
-    };
-  }
-  if (row.reviewVerdict === "approved") {
-    return {
-      ok: false,
-      code: "already_approved",
-      reason: `Milestone ${ref} already has an approved verdict.`,
-    };
-  }
-  if (!row.planPath || !row.planHash) {
-    return {
-      ok: false,
-      code: "artifact_missing",
-      reason: `Milestone ${ref} has no bound plan artifact.`,
-    };
-  }
-  // A model/wake call must not re-audit bytes that already produced a terminal
-  // failed/rejected verdict. Only the operator's /director review may retry the
-  // exact bound artifact.
-  if (
-    input.origin === "model" &&
-    (row.reviewVerdict === "failed" || row.reviewVerdict === "rejected")
-  ) {
-    return {
-      ok: false,
-      code: "model_review_requires_operator",
-      reason: `Milestone ${ref} already has a ${row.reviewVerdict} verdict for this exact artifact; run /director review to retry it, or act on the review changes.`,
-    };
-  }
-  return { ok: true };
+/** The only /director review target: the run roadmap, else the authoring plan. */
+export function roadmapReviewPath(
+  run: { roadmapPath?: string } | undefined,
+  currentPlanFile: string | undefined,
+): string | undefined {
+  return run?.roadmapPath ?? currentPlanFile;
 }
 
 /**
- * Apply one review record. The caller increments exactly one counter after the
- * round (content → attempts, infrastructure → retries); a stale round passes
- * `none`. The last record's attempt/retry fields are the counter snapshot.
+ * True when the round left a NEW pause for the roadmap. `markReviewPaused`
+ * stores no path, so a paused roadmap review must keep currentPlanFile /
+ * lastPlanWritePath pointed at the roadmap for /review resume; only a pause on
+ * a different plan (or no pause) restores the previous target.
  */
-export function recordDirectorReview(
-  run: DirectorRun,
-  ref: string,
-  input: {
-    record: DirectorReviewRecord;
-    increment: "attempts" | "retries" | "none";
-  },
-): DirectorRunValidation<DirectorRun> {
-  const row = run.rows.find((candidate) => candidate.ref === ref);
-  if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
-  if (row.status !== "plan_ready") {
-    return { ok: false, reason: `milestone ${ref} is ${row.status}, not plan_ready` };
-  }
-  if (
-    row.reviewedPlanArtifact !== undefined &&
-    input.record.artifactSha256 !== undefined &&
-    row.reviewedPlanArtifact.sha256 !== input.record.artifactSha256
-  ) {
+export function roadmapReviewPausedForRoadmap(
+  pauseAfter: unknown,
+  savedPause: unknown,
+): boolean {
+  return pauseAfter !== undefined && pauseAfter !== savedPause;
+}
+
+/**
+ * Any successful review_submit appends a Reviewer Revisions section, and
+ * planHash does not strip it, so even an approve changes the roadmap identity.
+ */
+export function roadmapReviewChanged(
+  beforeText: string,
+  afterText: string,
+): boolean {
+  return (
+    exactArtifactHash(afterText) !== exactArtifactHash(beforeText) ||
+    planHash(afterText) !== planHash(beforeText)
+  );
+}
+
+/**
+ * The bound-run consequence of a completed roadmap review. The approved
+ * `roadmapHash`/`roadmapArtifact` are never rewritten here: a changed roadmap
+ * (which every completed review produces, even an approve) returns the
+ * existing roadmap_changed blocker and the fresh-session recovery.
+ */
+export function roadmapReviewRunOutcome(input: {
+  runBound: boolean;
+  changed: boolean;
+  planPath: string;
+}): { ok: boolean; code?: string; text: string } {
+  if (!input.runBound) {
     return {
-      ok: false,
-      reason: `milestone ${ref} artifact identity changed during the review`,
+      ok: true,
+      text: input.changed
+        ? `Roadmap review completed: Reviewer Revisions were appended to ${input.planPath}. Approve the revised roadmap to start the run.`
+        : `Roadmap review completed; ${input.planPath} was unchanged.`,
     };
   }
-  const reviewAttempts =
-    (row.reviewAttempts ?? 0) + (input.increment === "attempts" ? 1 : 0);
-  const reviewRetries =
-    (row.reviewRetries ?? 0) + (input.increment === "retries" ? 1 : 0);
-  const record: DirectorReviewRecord = {
-    ...input.record,
-    attempt: reviewAttempts,
-    retry: reviewRetries,
-  };
+  if (input.changed) {
+    return {
+      ok: false,
+      code: "roadmap_changed",
+      text: `Roadmap review wrote revisions to ${input.planPath}. The bound roadmap changed, so dispatch/approve are refused; start a new session to re-approve and re-bind the revised roadmap.`,
+    };
+  }
   return {
     ok: true,
-    value: {
-      ...run,
-      rows: run.rows.map((candidate) =>
-        candidate.ref === ref
-          ? {
-              ...candidate,
-              reviewVerdict: record.verdict,
-              review: record,
-              reviewAttempts,
-              reviewRetries,
-            }
-          : candidate,
-      ),
-      updatedAt: Date.now(),
-    },
+    text: `Roadmap review completed; the approved roadmap ${input.planPath} is unchanged.`,
   };
 }
 
@@ -432,7 +333,7 @@ export function directorReviewStatusLine(
 
 /**
  * Cap a findings list to the durable summary (id/severity/summary). The full
- * plan appendix is the artifact; this is the bounded diagnostic copy.
+ * plan appendix remains the artifact; this is the bounded diagnostic copy.
  */
 export function boundDirectorReviewFindings(
   findings: readonly {

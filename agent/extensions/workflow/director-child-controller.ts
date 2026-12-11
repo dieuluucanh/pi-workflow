@@ -61,6 +61,18 @@ export function directorChildExclusivePhase(
   }
 }
 
+/**
+ * True only for a phase that owns an active turn. Every settled/retained
+ * phase (`plan_ready`, `run_end`, `question_pending`, `paused`) maps to
+ * `paused` in the custody projection, so it must not block `/director review`,
+ * `/director retry` or a dispatch that the row status already gates. A
+ * genuinely `starting`/`running` child still blocks all three.
+ */
+export function directorChildIsLive(phase: DirectorChildPhase): boolean {
+  const projected = directorChildExclusivePhase(phase);
+  return projected === "starting" || projected === "running";
+}
+
 export interface DirectorChildSessionInput {
   cwd: string;
   agentDir: string;

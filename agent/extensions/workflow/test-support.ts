@@ -17,6 +17,51 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import type { WorkflowTabEditor } from "./tab-editor.ts";
 import type { ParentToolSurface } from "./parent-tool-composition.ts";
+import type { StallTimerFactory } from "./stall-watch.ts";
+
+/** Deterministic clock/timer pair for watchdog tests (no real waits). */
+export interface FakeClock {
+  now(): number;
+  setTimer: StallTimerFactory;
+  advance(ms: number): void;
+  pending(): number;
+}
+
+export function makeFakeClock(): FakeClock {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const setTimer: StallTimerFactory = (run, ms) => {
+    const id = ++seq;
+    timers.set(id, { at: now + Math.max(1, ms), run });
+    return {
+      cancel: () => {
+        timers.delete(id);
+      },
+    };
+  };
+  const advance = (ms: number): void => {
+    const target = now + Math.max(0, ms);
+    for (;;) {
+      let dueId: number | undefined;
+      let dueAt = Number.POSITIVE_INFINITY;
+      for (const [id, timer] of timers) {
+        if (timer.at <= target && timer.at < dueAt) {
+          dueId = id;
+          dueAt = timer.at;
+        }
+      }
+      if (dueId === undefined) break;
+      const due = timers.get(dueId);
+      timers.delete(dueId);
+      if (!due) continue;
+      now = Math.max(now, due.at);
+      due.run();
+    }
+    now = target;
+  };
+  return { now: () => now, setTimer, advance, pending: () => timers.size };
+}
 
 // ── Plan fixtures ────────────────────────────────────────────────────
 
@@ -298,6 +343,8 @@ export function fakeSdk(script: {
   runtime?: unknown;
   /** Make the child's first prompt reject with this value (preflight-style). */
   failPrompt1?: unknown;
+  /** Per-prompt failures (index 0 = first attempt); `failPrompt1` is the fallback. */
+  failPrompts?: ReadonlyArray<unknown>;
   /** Text the fake review_bash backend returns (used by shell-guard tests). */
   bashResultText?: string;
   /**
@@ -525,7 +572,11 @@ export function fakeSdk(script: {
           },
           prompt: async (text: string) => {
             capture.prompts.push(text);
-            if (script.failPrompt1 !== undefined) throw script.failPrompt1;
+            const attemptFail =
+              script.failPrompts?.[capture.prompts.length - 1];
+            const fail =
+              attemptFail !== undefined ? attemptFail : script.failPrompt1;
+            if (fail !== undefined) throw fail;
             beginPass();
             emit({
               type: "tool_execution_start",

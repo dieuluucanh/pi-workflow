@@ -51,6 +51,10 @@ function harness(over: Partial<DirectorToolPorts> = {}) {
       calls.push({ name: "review" });
       return ok("review");
     },
+    delegateReview: async (input) => {
+      calls.push({ name: "delegateReview", args: input });
+      return ok("delegated");
+    },
     retry: async (input) => {
       calls.push({ name: "retry", args: input });
       return ok("retry");
@@ -72,13 +76,14 @@ function harness(over: Partial<DirectorToolPorts> = {}) {
   return { runtime: createDirectorToolRuntime(ports), calls };
 }
 
-test("the runtime exposes all twelve Director tools", () => {
+test("the runtime exposes all thirteen Director tools", () => {
   const { runtime } = harness();
   assert.deepEqual([...runtime.names].sort(), [
     "director_abort",
     "director_accept",
     "director_answer",
     "director_approve",
+    "director_delegate_review",
     "director_dispatch",
     "director_feedback",
     "director_retry",
@@ -88,6 +93,18 @@ test("the runtime exposes all twelve Director tools", () => {
     "director_status",
     "director_steer",
   ]);
+});
+
+test("delegate-review validates and routes its milestone ref", async () => {
+  const { runtime, calls } = harness();
+  assert.equal(
+    (await runtime.call("director_delegate_review", { ref: "2" })).text,
+    "delegated",
+  );
+  assert.deepEqual(calls, [{ name: "delegateReview", args: { ref: "2" } }]);
+  const invalid = await runtime.call("director_delegate_review", {});
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.code, "invalid_input");
 });
 
 test("the loop routes dispatch → answer → feedback to its port", async () => {
