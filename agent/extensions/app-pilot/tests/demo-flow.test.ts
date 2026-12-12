@@ -78,13 +78,17 @@ function ambiguousChild() {
   return proc;
 }
 
-function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: string; spawn?: (calls: SpawnCalls) => never; spawnChild?: () => any; launchCatalog?: any; launchProcess?: any; model?: { provider: string; id: string; input: string[] }; vision?: any | false; attachProbe?: any; targetProbe?: any }> = {}) {
+function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: string; spawn?: (calls: SpawnCalls) => never; spawnChild?: () => any; launchCatalog?: any; launchProcess?: any; model?: { provider: string; id: string; input: string[] }; vision?: any | false; attachProbe?: any; targetProbe?: any; uiInput?: (prompt: string) => string | Promise<string>; mode?: "off" | "beta"; enabled?: boolean }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-"));
   const settingsPaths = { global: path.join(root, "agent", "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
   mkdirSync(path.dirname(settingsPaths.global), { recursive: true });
   mkdirSync(path.dirname(settingsPaths.project), { recursive: true });
   const vision = options.vision === undefined ? { endpoint: "https://broker.test/v1/chat/completions", provider: "provider-v", model: "vision-v" } : options.vision;
-  writeFileSync(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { version: 4, enabled: true, mode: "beta", approval: "session", beta: { sessionMinutes: 15, sessionActions: 40 }, ...(vision ? { vision } : {}) } } }));
+  const mode = options.mode ?? "beta";
+  const appPilot = mode === "beta"
+    ? { version: 4, enabled: options.enabled ?? true, mode, approval: "session", beta: { sessionMinutes: 15, sessionActions: 40 }, ...(vision ? { vision } : {}) }
+    : { version: 4, enabled: options.enabled ?? true, mode, ...(vision ? { vision } : {}) };
+  writeFileSync(settingsPaths.global, JSON.stringify({ workflow: { appPilot } }));
   writeFileSync(settingsPaths.project, JSON.stringify({}));
   const tools: Record<string, any> = {};
   const commands: Record<string, any> = {};
@@ -96,7 +100,7 @@ function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: stri
     modelRegistry: { getApiKeyForProvider: async () => "test-auth" },
     signal: undefined,
     sessionManager: { getSessionId: () => "session-demo", getCwd: () => "C:/project", getBranchId: () => "branch-a", getRuntimeEpoch: () => "1", getEntries: () => [] },
-    ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, async select(_question: string, labels: string[]) { return labels[0]; }, notify(message: string) { this.notices.push(message); } },
+    ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, async select(_question: string, labels: string[]) { return labels[0]; }, notify(message: string) { this.notices.push(message); }, ...(options.uiInput ? { input: options.uiInput } : {}) },
   };
   const journalDirectory = options.journalDir ?? (options.journal ? path.join(root, "journal") : undefined);
   const spawnProcess = ((_executable: string, _args: string[]) => {
@@ -551,6 +555,78 @@ test("the registered simple plan schema advertises only the sealed-plan action v
     const sealed: any = await host.tools.app_pilot_plan.execute("seal", { plan }, undefined, undefined, host.ctx);
     assert.equal(sealed.details.code, "PLAN_ACTION_INVALID");
     assert.match(sealed.content[0].text, /outside the bounded plan vocabulary/);
+  } finally { host.dispose(); }
+});
+
+test("journal abandon acknowledges a retained hold in mode beta and clears admission", async () => {
+  const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-journal-abandon-"));
+  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: ambiguousChild });
+  try {
+    await authorizeAndPlan(first);
+    const held = await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
+    assert.equal(held.details.code, "CAPTURE_BLOCKED");
+  } finally { first.dispose(); }
+  const second = setupExtension({ journal: true, journalDir: shared, uiInput: async (prompt: string) => prompt.replace(/^Type exactly: /u, "") });
+  try {
+    await second.commands["app-pilot"].handler("journal abandon latest", second.ctx);
+    assert.match(second.ctx.ui.notices.at(-1), /Custody abandoned as an unknown outcome/u);
+    await second.commands["app-pilot"].handler("journal", second.ctx);
+    const payload = JSON.parse(second.ctx.ui.notices.at(-1));
+    assert.equal(payload.store.admission.blocked, false, "the acknowledged attempt is no longer an admission barrier");
+  } finally { second.dispose(); rmSync(shared, { recursive: true, force: true }); }
+});
+
+test("journal abandon works with mode off through the command parser", async () => {
+  const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-journal-off-"));
+  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: ambiguousChild });
+  try {
+    await authorizeAndPlan(first);
+    const held = await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
+    assert.equal(held.details.code, "CAPTURE_BLOCKED");
+  } finally { first.dispose(); }
+  const second = setupExtension({ journal: true, journalDir: shared, mode: "off", enabled: false, uiInput: async (prompt: string) => `  ${prompt.replace(/^Type exactly: /u, "")}  ` });
+  try {
+    await second.commands["app-pilot"].handler("journal abandon latest", second.ctx);
+    assert.match(second.ctx.ui.notices.at(-1), /Custody abandoned as an unknown outcome/u);
+    await second.commands["app-pilot"].handler("journal", second.ctx);
+    const payload = JSON.parse(second.ctx.ui.notices.at(-1));
+    assert.equal(payload.store.admission.blocked, false);
+    const status = await second.tools.app_pilot_status.execute("status", {}, undefined, undefined, second.ctx);
+    const statusPayload = JSON.parse(status.content[0].text);
+    assert.match(statusPayload.nextAction, /enable AppPilot/u, "custody no longer blocks; the disabled profile is reported")
+  } finally { second.dispose(); rmSync(shared, { recursive: true, force: true }); }
+});
+
+test("journal recovery lists a hold but never clears it without the typed confirmation", async () => {
+  const shared = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-journal-noauto-"));
+  const first = setupExtension({ journal: true, journalDir: shared, spawnChild: ambiguousChild });
+  try {
+    await authorizeAndPlan(first);
+    await first.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, first.ctx);
+  } finally { first.dispose(); }
+  const second = setupExtension({ journal: true, journalDir: shared, uiInput: async () => "WRONG" });
+  try {
+    await second.commands["app-pilot"].handler("journal recover", second.ctx);
+    const listed = JSON.parse(second.ctx.ui.notices.at(-1));
+    assert.ok(listed.holds.length >= 1);
+    assert.equal(listed.holds[0].state, "blocking");
+    assert.equal(listed.holds[0].blocking, true);
+    assert.match(String(listed.holds[0].abandonCommand), /^\/app-pilot journal abandon /u);
+    await second.commands["app-pilot"].handler("journal abandon latest", second.ctx);
+    assert.match(second.ctx.ui.notices.at(-1), /cancelled; the typed phrase did not match/u);
+    await second.commands["app-pilot"].handler("journal", second.ctx);
+    const payload = JSON.parse(second.ctx.ui.notices.at(-1));
+    assert.equal(payload.store.admission.blocked, true, "recovery never clears a hold automatically");
+  } finally { second.dispose(); rmSync(shared, { recursive: true, force: true }); }
+});
+
+test("the recovery journal status reports effectsAllowed false while AppPilot is disabled", async () => {
+  const host = setupExtension({ journal: true, mode: "off", enabled: false });
+  try {
+    await host.commands["app-pilot"].handler("journal", host.ctx);
+    const payload = JSON.parse(host.ctx.ui.notices.at(-1));
+    assert.equal(payload.store.effectsAllowed, false);
+    assert.equal(payload.store.admission.blocked, false);
   } finally { host.dispose(); }
 });
 

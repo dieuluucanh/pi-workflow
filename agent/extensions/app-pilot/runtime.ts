@@ -339,7 +339,6 @@ export class AppPilotSessionRuntime {
   /** Human-only acknowledgment that a held attempt's outcome is unknown. It never settles it or authorizes it. */
   async acknowledgeUnknownCustody(input: Readonly<{ run: string; attempt: string; expectedRecordDigest: string; confirmation: string }>): Promise<{ acknowledged: boolean; reason?: string; run?: string; attempt?: string }> {
     if (!this.#journal) return { acknowledged: false, reason: "JOURNAL_NOT_SUPPLIED" };
-    if (!this.#betaEffects) return { acknowledged: false, reason: "BETA_MODE_REQUIRED" };
     if (this.#nativeClient) return { acknowledged: false, reason: "HELPER_LIVE" };
     const lifecycle = this.#lifecycle.status();
     if (lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) return { acknowledged: false, reason: "WORKER_LIVE" };

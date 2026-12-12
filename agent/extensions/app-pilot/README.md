@@ -15,9 +15,9 @@ Verification for this pass: [`docs/verification-2026-12-11-app-pilot-live-action
 
 ## Custody, connect/disconnect and input-surface repair (2026-12-11)
 
-- A failed helper start before any effect is drained when its worker close is proved; a pre-existing hold is never auto-cleared. `/app-pilot journal recover` prints the held attempt and requires the typed `ACKNOWLEDGE UNKNOWN <run>/<attempt>` phrase. `/connect` now decides on the ack-filtered admission barrier and reports the exact command.
+- A failed helper start before any effect is drained when its worker close is proved; a pre-existing hold is never auto-cleared. `/app-pilot journal recover` prints the held attempt and requires the typed `ACKNOWLEDGE UNKNOWN <run>/<attempt>` phrase (whitespace-normalized). `/connect` decides on the ack-filtered admission barrier and reports the exact command. Recovery works even when AppPilot is disabled; `apps repair` is catalog-only and never clears custody.
 - `disconnect` is field-wise: unchanged AppPilot settings are restored, user edits and the launch catalog are preserved and reported, and the undo manifest is closed. A manifest from a previous Pi session is recoverable with `/app-pilot disconnect` (or the explicit `--recover-orphan` when the owner still appears live).
-- Packaged Notepad/Paint are discovered by the named allowlist and replace the classic System32 alias; `/app-pilot apps add` refuses an alias with `LAUNCH_ALIAS_FORWARDER`. To migrate an existing classic notepad entry: `/app-pilot disconnect`, `apps remove notepad`, `apps add` (packaged Notepad), `/app-pilot connect`.
+- Packaged Notepad/Paint are discovered by the named allowlist and the real WindowsApps alias is resolved to its verified packaged identity; `/app-pilot apps add` no longer refuses a genuine alias with `LAUNCH_ALIAS_FORWARDER`. `C:\Windows\System32\notepad.exe` is treated as a real classic image, not an alias. To migrate or refresh an existing entry: `/app-pilot disconnect`, `apps repair notepad`, `/app-pilot connect`.
 - Input no longer requires full-window unocclusion: keyboard input needs foreground + no owned modal; click/drag/scroll points must hit the target. Capture keeps the strict unoccluded rule.
 - The connected session enforces its hard action cap with `SESSION_ACTION_CAP`. An invalid connected session still falls back to per-action human consent; that is a convenience downgrade, not a silent grant.
 
@@ -485,9 +485,10 @@ The beta journal status now reports `qualified:false` as **non-durable**, not bl
 packaged Win32 journal host and its persistence primitives are present; the owner ACL is proved at
 the first native admission. A portable/missing-primitive/non-beta runtime still reports the blocker.
 
-Limits: Win32 classic executables only (packaged/AUMID deferred; a packaged-only Paint is reported
-unsupported); no job-object containment claim; no arbitrary model-supplied path; the full
-installed-app scan is a follow-up. **Live Notepad/VS Code/Paint matrix: NOT RUN** (human-consented;
+Limits: classic Win32 and packaged/AUMID entries are both supported; a genuine execution alias is
+resolved to its verified package identity, and a packaged image path is refused with
+`LAUNCH_PACKAGE_IMAGE`. No job-object containment claim; no arbitrary model-supplied path; the full
+installed-app/Start-menu scan remains a follow-up. **Live Notepad/VS Code/Paint matrix: NOT RUN** (human-consented;
 run `/app-pilot apps add`, then ask "Open Notepad and type: Hello from AppPilot!", confirm the
 post-binding target and the sealed plan, and record the launch/selection, capture view,
 delivered/uncertain input outcome, host postcondition and any refusal code; repeat for VS Code and
@@ -539,13 +540,16 @@ status label is “beta — non-durable”. **Do not treat a beta run as crash-s
 - `approval: "session"` (beta default) auto-confirms only per-effect sensitive exact-action
   prompts while bound to the session/binding/scope/target/route/plan step and an expiry/cap.
   It never approves the target/scope grant, plan/revision approval, or broker disclosure.
-- `/app-pilot journal` shows custody; `/app-pilot journal acknowledge <run> <attempt>
-  ACKNOWLEDGE UNKNOWN <run>/<attempt>` releases only store-level custody after a typed human
-  acknowledgment. Both work without a live runtime (same configured root/host/policy) and refuse
-  while a live or starting in-process task still owns the runtime. The acknowledgement is a
-  digest-bound schema-2 marker: a schema-1 marker or a drifted digest is kept as evidence and
-  never clears admission. The old attempt stays held, is never authorized again, and any new
-  action needs reattach plus a fresh plan/grant.
+- `/app-pilot journal` shows custody; `/app-pilot journal abandon [latest|run/attempt]` (or
+  `/app-pilot journal acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>`)
+  releases only store-level custody after a typed human acknowledgment. These commands work
+  without a live runtime (same configured root/host/policy) and refuse while a live or starting
+  in-process task still owns the runtime; stop it or use `/app-pilot disconnect [--recover-orphan]`
+  first. Beta mode is not required for recovery: acknowledgement never restores effect
+  authority. The acknowledgement is a digest-bound schema-2 marker: a schema-1 marker or a
+  drifted digest is kept as evidence and never clears admission. The old attempt stays held
+  forever as evidence, is never authorized again, and any new action needs reattach plus a
+  fresh plan/grant. General Start-menu discovery remains a follow-up.
 - A pre-dispatch admission refusal (stage `preflight`/`journal-admission`, zero spawn) is reported
   as a bounded `blocked` result with the real journal code in content and `lastRefusal`; it is not
   an uncertain delivery and does not start a replay cooldown. Terminal/drain publication failures

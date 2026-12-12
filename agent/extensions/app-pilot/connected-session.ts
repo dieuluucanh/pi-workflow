@@ -228,9 +228,11 @@ export type AppPilotCommand =
   | { kind: "apps-list" }
   | { kind: "apps-add" }
   | { kind: "apps-remove"; id: string }
+  | { kind: "apps-repair"; id?: string }
   | { kind: "apps-undo" }
   | { kind: "journal-status" }
   | { kind: "journal-acknowledge"; rest: string }
+  | { kind: "journal-abandon"; target?: string }
   | { kind: "journal-recover"; target?: string }
   | { kind: "authorize"; json: string }
   | { kind: "attach"; pid: number }
@@ -247,12 +249,22 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
   if (text === "stop" || text === "revoke") return { kind: "stop" };
   if (text === "apps" || text === "apps list") return { kind: "apps-list" };
   if (text === "apps add") return { kind: "apps-add" };
+  if (text === "apps repair") return { kind: "apps-repair" };
+  if (text.startsWith("apps repair ")) {
+    const id = text.slice("apps repair ".length).trim();
+    return id ? { kind: "apps-repair", id } : { kind: "apps-repair" };
+  }
   if (text === "apps undo") return { kind: "apps-undo" };
   if (text.startsWith("apps remove ")) {
     const id = text.slice("apps remove ".length).trim();
     return id ? { kind: "apps-remove", id } : { kind: "help" };
   }
   if (text === "journal" || text === "journal status") return { kind: "journal-status" };
+  if (text === "journal abandon") return { kind: "journal-abandon" };
+  if (text.startsWith("journal abandon ")) {
+    const target = text.slice("journal abandon ".length).trim();
+    return target ? { kind: "journal-abandon", target } : { kind: "journal-abandon" };
+  }
   if (text === "journal recover") return { kind: "journal-recover" };
   if (text.startsWith("journal recover ")) {
     const target = text.slice("journal recover ".length).trim();
@@ -268,4 +280,4 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
   return { kind: "help" };
 }
 
-export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|undo]|evidence. Advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|acknowledge ...].";
+export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|repair [id]|undo]|evidence. Advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>].";

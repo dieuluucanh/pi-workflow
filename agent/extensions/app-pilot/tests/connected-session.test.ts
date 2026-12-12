@@ -94,9 +94,14 @@ test("typed command parser keeps normal commands and advanced escape hatches exp
   assert.deepEqual(parseAppPilotCommand("disconnect"), { kind: "disconnect" });
   assert.deepEqual(parseAppPilotCommand("disconnect --recover-orphan"), { kind: "disconnect", recoverOrphan: true });
   assert.deepEqual(parseAppPilotCommand("apps remove Notepad"), { kind: "apps-remove", id: "Notepad" });
+  assert.deepEqual(parseAppPilotCommand("apps repair"), { kind: "apps-repair" });
+  assert.deepEqual(parseAppPilotCommand("apps repair notepad"), { kind: "apps-repair", id: "notepad" });
   assert.deepEqual(parseAppPilotCommand("attach 42"), { kind: "attach", pid: 42 });
   assert.deepEqual(parseAppPilotCommand("journal recover"), { kind: "journal-recover" });
   assert.deepEqual(parseAppPilotCommand("journal recover run-1/attempt-1"), { kind: "journal-recover", target: "run-1/attempt-1" });
+  assert.deepEqual(parseAppPilotCommand("journal abandon"), { kind: "journal-abandon" });
+  assert.deepEqual(parseAppPilotCommand("journal abandon latest"), { kind: "journal-abandon", target: "latest" });
+  assert.deepEqual(parseAppPilotCommand("journal abandon run-1/attempt-1"), { kind: "journal-abandon", target: "run-1/attempt-1" });
   assert.deepEqual(parseAppPilotCommand("attach 0"), { kind: "help" });
   assert.equal(parseAppPilotCommand("nonsense").kind, "help");
   assert.match(APP_PILOT_COMMAND_USAGE, /connect\|disconnect/u);

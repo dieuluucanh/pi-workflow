@@ -1,5 +1,12 @@
 # Changelog
 
+## Recovery reachability and catalog repair (2026-12-11)
+
+- Journal status/acknowledge/abandon now use a recovery-only handle that ignores `workflow.appPilot.enabled`/`mode`, omits qualification, and pins `betaUnqualifiedEffects:false`; disabled recovery status reports `effectsAllowed:false`.
+- `/app-pilot connect` can recover custody before its self-enable write, and the live-owner refusal is shared with `journal recover`.
+- Typed custody confirmations are whitespace-normalized with a bounded mismatch diagnostic.
+- `/app-pilot apps repair` is explicit: no picker, ambiguous appIds are refused, and the notice states it is catalog-only and does not clear custody.
+
 ## Custody, connect/disconnect and input-surface repair (2026-12-11)
 
 - A provably pre-effect helper startup failure now closes the captured client and drains its journal attempt; a no-client unproven spawn stays held. `blocked` terminal records use `delivery:"none"`; operation-stage failures stay `uncertain`.
@@ -9,6 +16,8 @@
 - The connected hard action cap is enforced (`SESSION_ACTION_CAP`).
 - `apps add` discovers named packaged Notepad/Paint, refuses classic app-execution aliases with `LAUNCH_ALIAS_FORWARDER`, and labels packaged candidates without paths. The packaged port uses pure running/inspect parsers, a package-free `inspectProcess` for stop/proveStopped, and fails closed with `LAUNCH_PACKAGE_QUERY_FAILED`.
 - Input and capture surfaces are split: keyboard input requires foreground/no owned modal; pointer points must hit the target. Capture keeps the strict unoccluded rule. The `app_pilot_input` catch reuses the proved startup ownership check.
+- App identity: app-execution-alias detection now compares the actual WindowsApps path (so classic `System32\notepad.exe` is accepted), classic and packaged variants are offered separately, genuine aliases resolve to verified packaged entries, `/app-pilot apps repair` replaces a stale or duplicate logical app, launch resolution reports `LAUNCH_ENTRY_NEEDS_REPAIR`, and packaged process identity/classic handoff are corroborated without native protocol changes.
+- Recovery no longer requires beta mode. `/app-pilot journal abandon [latest|run/attempt]` reuses the digest-bound acknowledgement, status separates blocking custody from acknowledged evidence, and the acknowledgement command always names the attempt's last record digest. The old attempt remains held forever as evidence and a fresh plan/grant is required.
 - Verification: see `docs/verification-2026-12-11-app-pilot-custody-input-repair.md`.
 
 ## Live-action repair, planless AppPilot and packaged launch (2026-12-11)

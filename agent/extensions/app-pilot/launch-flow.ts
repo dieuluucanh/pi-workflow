@@ -527,6 +527,12 @@ export async function launchApprovedCatalogEntry(input: {
   if (!bindingCheck.ok) return notCreated(bindingCheck.code, bindingCheck.error);
   if (observed.aliasForwarder) return notCreated("LAUNCH_ALIAS_FORWARDER", "the approved executable is a registered app-execution alias; remove it and add the packaged app instead");
 
+  const packagedVariant = input.catalog.entries.find((candidate) => candidate.identityKind === "packaged" && candidate.descriptor.appId === entry.descriptor.appId);
+  if (packagedVariant && input.packaged) {
+    const alreadyRunning = await input.packaged.running(packagedVariant).catch(() => undefined);
+    if (alreadyRunning) return notCreated("LAUNCH_HANDOFF_REQUIRES_ATTACH", `packaged ${packagedVariant.id} is already running; attach with app_pilot_select_target instead of launching the classic entry`);
+  }
+
   // 2. Hold file identity / replace-write exclusion across the creation boundary.
   let hold: { release(): Promise<void>; readonly proof: string } | undefined;
   try {
@@ -572,6 +578,14 @@ export async function launchApprovedCatalogEntry(input: {
   }
 
   try {
+    const handoffOutcome = async (createdExited: boolean): Promise<LaunchOutcome | undefined> => {
+      if (!createdExited || !packagedVariant || !input.packaged) return undefined;
+      const packagedAfter = await input.packaged.running(packagedVariant).catch(() => undefined);
+      if (!packagedAfter) return undefined;
+      const stopped = await stopOwnedLaunch({ process: input.process, processId: created.processId, processStartUtcTicks: created.processStartUtcTicks }).catch(() => undefined);
+      if (!stopped || !stopped.ok) return { ok: false, code: "LAUNCH_CLEANUP_UNCERTAIN", error: "the classic launch handed off to the packaged app and the created lifetime stop is not proved", delivery: "created-cleanup-uncertain" };
+      return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `the classic entry handed off to packaged ${packagedVariant.id}; run /app-pilot apps repair ${entry.id} or attach with app_pilot_select_target`, delivery: "created-and-stopped" };
+    };
     // 5. Corroborate the created image, lifetime, session and containment.
     const inspection = await input.process.inspect(created.processId).catch(() => undefined);
     const corroboration = inspection
@@ -582,6 +596,8 @@ export async function launchApprovedCatalogEntry(input: {
       || inspection.processStartUtcTicks !== created.processStartUtcTicks
       || !inspection.contained
       || inspection.sessionId !== observed.sessionId) {
+      const handoff = await handoffOutcome(!inspection || inspection.processStartUtcTicks !== created.processStartUtcTicks);
+      if (handoff) return handoff;
       const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
       const detail = inspection === undefined ? "EXITED_BEFORE_IDENTITY" : "the created image/lifetime/session/containment is not the approved one";
       return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: detail, delivery };
@@ -598,6 +614,9 @@ export async function launchApprovedCatalogEntry(input: {
     }
     const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
     if (matching.length === 0) {
+      const createdStill = await input.process.inspect(created.processId).catch(() => undefined);
+      const handoff = await handoffOutcome(!createdStill || createdStill.processStartUtcTicks !== created.processStartUtcTicks);
+      if (handoff) return handoff;
       const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
       return { ok: false, code: "LAUNCH_WINDOW_NOT_FOUND", error: "the created process owns no eligible visible window", delivery };
     }

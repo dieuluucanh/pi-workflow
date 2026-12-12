@@ -42,7 +42,7 @@ const SIGNER = "0123456789ABCDEF";
 const PID = 4_242;
 const TICKS = "638000000000000000";
 
-function rawCatalog(entryOverrides: Record<string, unknown> = {}): Record<string, unknown> {
+function rawCatalog(entryOverrides: Record<string, unknown> = {}): { version: number; revision: number; entries: readonly Record<string, unknown>[] } {
   return {
     version: 1,
     revision: 1,
@@ -108,6 +108,7 @@ function processPort(options: {
   windows?: readonly LaunchWindowRecord[];
   inspection?: Partial<LaunchProcessInspection>;
   inspectionMissing?: boolean;
+  createdExited?: boolean;
   proveStopped?: boolean;
   createThrows?: boolean;
   windowsError?: string;
@@ -134,7 +135,7 @@ function processPort(options: {
         created.push(request);
         return { processId: PID, processStartUtcTicks: TICKS };
       },
-      async inspect() { return options.inspectionMissing ? undefined : inspection; },
+      async inspect() { return options.inspectionMissing || (options.createdExited && created.length > 0) ? undefined : inspection; },
       async windows(): Promise<readonly LaunchWindowRecord[]> {
         if (options.windowsError) throw new Error(options.windowsError);
         return options.windows ?? [{ windowHandle: "123456", visible: true, processId: PID, processStartUtcTicks: TICKS }];
@@ -387,6 +388,77 @@ test("the unavailable production ports and an uncertain create never claim a lau
 test("binding preflight matches the catalog entry used by the flow", () => {
   const current = catalog();
   assert.equal(verifyLaunchCatalogBinding(entry(current), observed()).ok, true);
+});
+
+test("a classic launch that hands off to the packaged app is stopped and reported for attach", async () => {
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const packagedRaw = { id: "ledger-app-store", revision: 1, identityKind: "packaged", descriptor: { appId: "ledger-app", kind: "registered-app", packageFamily: family, applicationUserModelId: aumid, publisher: PUBLISHER, args: [] }, packageIdentityDigest: "b".repeat(64), signature: { mode: "authenticode", publisher: PUBLISHER, signer: SIGNER } };
+  const current = catalog({ version: 2, revision: 1, entries: [rawCatalog().entries[0], packagedRaw] });
+  const { ledger, receipt } = approval(current);
+  let runningCalls = 0;
+  const packaged: PackagedLaunchPort = {
+    async running() { runningCalls += 1; return runningCalls === 1 ? undefined : { processId: 777, processStartUtcTicks: TICKS }; },
+    async activate() { throw new Error("unused"); },
+    async inspect() { return undefined; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  const { port, calls } = processPort({ windows: [], createdExited: true });
+  const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: port, packaged });
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) {
+    assert.equal(outcome.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+    assert.equal(outcome.delivery, "created-and-stopped");
+    assert.match(outcome.error, /apps repair ledger-app/u);
+  }
+  assert.deepEqual(calls.stops, [[PID, TICKS]]);
+});
+
+test("a pre-existing packaged instance is attached instead of relaunching the classic entry", async () => {
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const packagedRaw = { id: "ledger-app-store", revision: 1, identityKind: "packaged", descriptor: { appId: "ledger-app", kind: "registered-app", packageFamily: family, applicationUserModelId: aumid, publisher: PUBLISHER, args: [] }, packageIdentityDigest: "b".repeat(64), signature: { mode: "authenticode", publisher: PUBLISHER, signer: SIGNER } };
+  const current = catalog({ version: 2, revision: 1, entries: [rawCatalog().entries[0], packagedRaw] });
+  const { ledger, receipt } = approval(current);
+  const packaged: PackagedLaunchPort = {
+    async running() { return { processId: 777, processStartUtcTicks: TICKS }; },
+    async activate() { throw new Error("unused"); },
+    async inspect() { return undefined; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  const { port, calls } = processPort();
+  const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: port, packaged });
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) assert.equal(outcome.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+  assert.equal(calls.created.length, 0);
+});
+
+test("an unproved classic handoff stop is reported as cleanup-uncertain", async () => {
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const packagedRaw = { id: "ledger-app-store", revision: 1, identityKind: "packaged", descriptor: { appId: "ledger-app", kind: "registered-app", packageFamily: family, applicationUserModelId: aumid, publisher: PUBLISHER, args: [] }, packageIdentityDigest: "b".repeat(64), signature: { mode: "authenticode", publisher: PUBLISHER, signer: SIGNER } };
+  const current = catalog({ version: 2, revision: 1, entries: [rawCatalog().entries[0], packagedRaw] });
+  const { ledger, receipt } = approval(current);
+  let runningCalls = 0;
+  const packaged: PackagedLaunchPort = {
+    async running() { runningCalls += 1; return runningCalls === 1 ? undefined : { processId: 777, processStartUtcTicks: TICKS }; },
+    async activate() { throw new Error("unused"); },
+    async inspect() { return undefined; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  const { port } = processPort({ windows: [], createdExited: true, proveStopped: false });
+  const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: port, packaged });
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) {
+    assert.equal(outcome.code, "LAUNCH_CLEANUP_UNCERTAIN");
+    assert.equal(outcome.delivery, "created-cleanup-uncertain");
+  }
 });
 
 test("packaged activation uses the fixed package identity, never stops an existing instance, and cleans only the created process", async () => {

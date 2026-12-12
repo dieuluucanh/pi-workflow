@@ -180,6 +180,20 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
   });
 }
 
+const PACKAGE_IDENTITY_PINVOKE = String.raw`
+if (-not ('AppPilotProcessIdentity' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AppPilotProcessIdentity {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+  public static extern int GetApplicationUserModelId(IntPtr hProcess, ref uint applicationUserModelIdLength, StringBuilder applicationUserModelId);
+}
+'@
+}
+`;
+
 const PACKAGED_ACTIVATION_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 if (-not ('AppPilotActivation' -as [type])) {
@@ -231,6 +245,7 @@ export function parseInspectQuery(text: string, processId: number, entry: AppPil
   if (!parsed || parsed.processId !== processId || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks)) return undefined;
   if (typeof parsed.packageFullName !== "string" || typeof parsed.packageFamily !== "string" || typeof parsed.packagePublisher !== "string") return undefined;
   if (parsed.packageFamily !== entry.descriptor.packageFamily || parsed.packagePublisher !== entry.descriptor.publisher) return undefined;
+  if (typeof parsed.applicationUserModelId !== "string" || parsed.applicationUserModelId !== entry.descriptor.applicationUserModelId) return undefined;
   return Object.freeze({
     processId,
     processStartUtcTicks: parsed.ticks,
@@ -241,7 +256,6 @@ export function parseInspectQuery(text: string, processId: number, entry: AppPil
     sessionId: /^[0-9]{1,10}$/u.test(String(parsed.session)) ? String(parsed.session) : "",
     contained,
     elevated: false,
-    ...(parsed.aliasForwarder === true ? { aliasForwarder: true } : {}),
   });
 }
 
@@ -268,15 +282,22 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
   const created = new Map<number, string>();
   return Object.freeze({
     async running(entry: AppPilotLaunchCatalogEntry) {
-      const family = entry.descriptor.packageFamily;
-      if (!family) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      const aumid = entry.descriptor.applicationUserModelId;
+      if (!aumid) throw new Error("LAUNCH_PACKAGED_IDENTITY");
       const script = [
-        `$family='${escapePowerShell(family)}'`,
-        "$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq $family } | Select-Object -First 1",
-        "if (-not $pkg) { exit 0 }",
-        "$root = $pkg.InstallLocation",
-        "$p = Get-Process | Where-Object { try { $_.Path -and $_.Path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) } catch { $false } } | Select-Object -First 1",
-        "if ($p) { [pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress }",
+        "$ErrorActionPreference = 'Stop'",
+        PACKAGE_IDENTITY_PINVOKE,
+        `$aumid = '${escapePowerShell(aumid)}'`,
+        "$found = $null",
+        "foreach ($p in @(Get-Process)) {",
+        "  try {",
+        "    $sb = [System.Text.StringBuilder]::new(256)",
+        "    $len = [uint32]256",
+        "    $hr = [AppPilotProcessIdentity]::GetApplicationUserModelId($p.Handle, [ref]$len, $sb)",
+        "    if ($hr -eq 0 -and $sb.ToString() -ieq $aumid) { $found = $p; break }",
+        "  } catch { }",
+        "}",
+        "if ($found) { [pscustomobject]@{ processId = $found.Id; ticks = [string]$found.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress }",
       ].join("; ");
       let text: string;
       try { text = await runPowerShell(script); } catch { throw Object.assign(new Error("LAUNCH_PACKAGE_QUERY_FAILED"), { code: "LAUNCH_PACKAGE_QUERY_FAILED" }); }
@@ -301,14 +322,19 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
       if (!family) return undefined;
       const script = [
         "$ErrorActionPreference = 'Stop'",
+        PACKAGE_IDENTITY_PINVOKE,
         `$p = Get-Process -Id ${processId} -ErrorAction Stop`,
         "$path = $p.Path",
         "if ([string]::IsNullOrWhiteSpace($path)) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
+        "$sb = [System.Text.StringBuilder]::new(256)",
+        "$len = [uint32]256",
+        "$hr = [AppPilotProcessIdentity]::GetApplicationUserModelId($p.Handle, [ref]$len, $sb)",
+        "if ($hr -ne 0) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
         `$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq '${escapePowerShell(family)}' } | Select-Object -First 1`,
         "if (-not $pkg) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
         "$sig = Get-AuthenticodeSignature -LiteralPath $path",
         "$cert = $sig.SignerCertificate",
-        "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $path; packageFullName = [string]$pkg.PackageFullName; packageFamily = [string]$pkg.PackageFamilyName; packagePublisher = [string]$pkg.Publisher; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint }; aliasForwarder = (-not $path.StartsWith([string]$pkg.InstallLocation, [StringComparison]::OrdinalIgnoreCase)) } | ConvertTo-Json -Compress",
+        "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $path; applicationUserModelId = $sb.ToString(); packageFullName = [string]$pkg.PackageFullName; packageFamily = [string]$pkg.PackageFamilyName; packagePublisher = [string]$pkg.Publisher; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } } | ConvertTo-Json -Compress",
       ].join("; ");
       let text: string;
       try { text = await runPowerShell(script); } catch { return undefined; }

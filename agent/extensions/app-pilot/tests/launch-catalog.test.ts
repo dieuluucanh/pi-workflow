@@ -15,6 +15,7 @@ import {
   resolveAppPilotLaunchCatalog,
   resolveAppPilotLaunchCatalogUpdate,
   resolveLaunchCatalogEntry,
+  resolveLaunchEntryForRequest,
   sameLaunchApprovalBinding,
   verifyLaunchCatalogBinding,
   type AppPilotLaunchCatalog,
@@ -124,6 +125,28 @@ test("the model-facing request is an opaque id only; paths and arguments are ref
     assert.equal(result.ok, false);
     assert.equal(result.ok === false ? result.code : "ok", "LAUNCH_ENTRY_UNKNOWN");
   }
+});
+
+test("launch entry resolution never masks a variant behind a stale first entry", () => {
+  const classic = entry({ id: "notepad-win32", descriptor: { appId: "notepad", kind: "registered-app", executable: EXE, args: [] } });
+  const packaged = entry({ id: "notepad-store", descriptor: { appId: "notepad", kind: "registered-app", executable: EXE, args: [] } });
+  const catalog = catalogValue(rawCatalog([classic, packaged], 2));
+  const exact = resolveLaunchEntryForRequest(catalog, "notepad-win32");
+  assert.equal(exact.ok, true);
+  assert.equal(exact.ok && exact.value.id, "notepad-win32");
+  const ambiguous = resolveLaunchEntryForRequest(catalog, "notepad");
+  assert.equal(ambiguous.ok, false);
+  if (!ambiguous.ok) {
+    assert.equal(ambiguous.code, "LAUNCH_ENTRY_AMBIGUOUS");
+    assert.equal(ambiguous.next, "/app-pilot apps repair notepad");
+  }
+  const lone = catalogValue(rawCatalog([classic]));
+  const loneByApp = resolveLaunchEntryForRequest(lone, "notepad");
+  assert.equal(loneByApp.ok, true);
+  assert.equal(loneByApp.ok && loneByApp.value.id, "notepad-win32");
+  const unknown = resolveLaunchEntryForRequest(catalog, "missing");
+  assert.equal(unknown.ok, false);
+  if (!unknown.ok) assert.equal(unknown.code, "LAUNCH_ENTRY_UNKNOWN");
 });
 
 test("source-aware edits deny project/model/tool/overlay and require the human/admin token", () => {

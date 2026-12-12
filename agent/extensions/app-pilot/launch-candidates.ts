@@ -23,6 +23,10 @@ import {
 const execFileAsync = promisify(execFile);
 
 export type LaunchCandidate = Readonly<{
+  /** Unique catalog key for this installed variant; legacy callers fall back to `id`. */
+  entryId?: string;
+  /** Logical app shared by variants (classic and packaged Notepad); falls back to `id`. */
+  appId?: string;
   id: string;
   displayName: string;
   identityKind?: "win32" | "packaged";
@@ -50,6 +54,9 @@ export type LaunchCatalogWriteResult =
   | Readonly<{ ok: false; code: string; message: string }>;
 
 const MAX_IMAGE_BYTES = 256 * 1024 * 1024;
+
+export function launchCandidateEntryId(candidate: LaunchCandidate): string { return candidate.entryId ?? candidate.id; }
+export function launchCandidateAppId(candidate: LaunchCandidate): string { return candidate.appId ?? candidate.id; }
 
 /** Named packaged apps this build may discover; the only Store packages the picker offers. */
 export const APP_PILOT_NAMED_PACKAGES = Object.freeze([
@@ -108,8 +115,70 @@ export function parseAliasQuery(text: string): AliasForwarder | undefined {
   return undefined;
 }
 
+/** Pure parser for one verified packaged identity resolved from an app-execution alias. */
+export function parsePackagedIdentityQuery(text: string): LaunchPackageIdentity | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  if (!isRecord(parsed)) return undefined;
+  if (typeof parsed.packageFullName !== "string" || !PACKAGE_FULL_NAME.test(parsed.packageFullName)) return undefined;
+  if (typeof parsed.packageFamily !== "string" || !PACKAGE_FAMILY.test(parsed.packageFamily)) return undefined;
+  if (typeof parsed.applicationUserModelId !== "string" || !AUMID.test(parsed.applicationUserModelId)) return undefined;
+  if (typeof parsed.packagePublisher !== "string" || !parsed.packagePublisher || parsed.packagePublisher.length > 512) return undefined;
+  if (typeof parsed.publisher !== "string" || !parsed.publisher || parsed.publisher.length > 512) return undefined;
+  if (typeof parsed.signer !== "string" || !parsed.signer || parsed.signer.length > 256) return undefined;
+  if (parsed.status !== "Valid" || parsed.publisher !== parsed.packagePublisher) return undefined;
+  return Object.freeze({
+    packageFullName: parsed.packageFullName,
+    packageFamily: parsed.packageFamily,
+    applicationUserModelId: parsed.applicationUserModelId,
+    packagePublisher: parsed.packagePublisher,
+    packageIdentityDigest: packageIdentityDigest(parsed.packageFullName, parsed.packageFamily, parsed.applicationUserModelId, parsed.packagePublisher),
+    publisher: parsed.publisher,
+    signer: parsed.signer,
+  });
+}
+
+/** Resolve a genuine execution alias to its verified packaged identity (never a classic entry). */
+export async function probePackagedLaunchIdentity(alias: AliasForwarder, options: Readonly<{ runPowerShell?: (script: string) => Promise<string> }> = {}): Promise<LaunchCandidate | undefined> {
+  const family = alias.packageFamily.replaceAll("'", "''");
+  const aumid = alias.applicationUserModelId.replaceAll("'", "''");
+  const script = [
+    `$family = '${family}'`,
+    `$aumid = '${aumid}'`,
+    "$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq $family } | Select-Object -First 1",
+    "if (-not $pkg) { exit 0 }",
+    "$m = Get-AppxPackageManifest $pkg -ErrorAction SilentlyContinue",
+    "if (-not $m) { exit 0 }",
+    "$app = @($m.Package.Applications.Application) | Where-Object { ('{0}!{1}' -f $pkg.PackageFamilyName, $_.Id) -eq $aumid } | Select-Object -First 1",
+    "if (-not $app) { exit 0 }",
+    "$exe = Join-Path $pkg.InstallLocation $app.Executable",
+    "if (-not (Test-Path -LiteralPath $exe)) { exit 0 }",
+    "$sig = Get-AuthenticodeSignature -LiteralPath $exe",
+    "$cert = $sig.SignerCertificate",
+    "[pscustomobject]@{ packageFullName=[string]$pkg.PackageFullName; packageFamily=[string]$pkg.PackageFamilyName; applicationUserModelId=('{0}!{1}' -f $pkg.PackageFamilyName, $app.Id); packagePublisher=[string]$pkg.Publisher; publisher=if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer=if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint }; status=[string]$sig.Status } | ConvertTo-Json -Compress",
+  ].join("; ");
+  try {
+    const identity = parsePackagedIdentityQuery(await (options.runPowerShell ?? defaultPowerShellRunner)(script));
+    if (!identity) return undefined;
+    const rawId = path.win32.basename(alias.alias, path.win32.extname(alias.alias)).toLowerCase();
+    const id = rawId.replace(/[^a-z0-9._-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 64) || "app";
+    return Object.freeze({ id, entryId: id, appId: id, displayName: id === "mspaint" ? "Paint (Windows Store)" : id === "notepad" ? "Notepad (Windows Store)" : id, identityKind: "packaged" as const, ...identity });
+  } catch { return undefined; }
+}
+
+function canonicalWindowsPath(value: string): string {
+  return path.win32.normalize(value).replaceAll("/", "\\").toLowerCase();
+}
+
+function isUnderWindowsPath(file: string, root: string): boolean {
+  const canonicalFile = canonicalWindowsPath(file);
+  const canonicalRoot = canonicalWindowsPath(root).replace(/\\+$/u, "");
+  return canonicalFile === canonicalRoot || canonicalFile.startsWith(`${canonicalRoot}\\`);
+}
+
 /** Return the registered package facts when the classic image is a declared execution alias. */
-export async function probeExecutionAlias(executable: string, runPowerShell: (script: string) => Promise<string> = defaultPowerShellRunner): Promise<AliasForwarder | undefined> {
+export async function probeExecutionAlias(executable: string, runPowerShell: (script: string) => Promise<string> = defaultPowerShellRunner, env: NodeJS.ProcessEnv = process.env): Promise<AliasForwarder | undefined> {
   if (!path.isAbsolute(executable) || !/^[A-Za-z]:\\/u.test(executable)) return undefined;
   const name = path.basename(executable).replaceAll("'", "''");
   const script = [
@@ -135,7 +204,31 @@ export async function probeExecutionAlias(executable: string, runPowerShell: (sc
     "}",
     "if ($found) { $found | ConvertTo-Json -Compress }",
   ].join("; ");
-  try { return parseAliasQuery(await runPowerShell(script)); } catch { return undefined; }
+  try {
+    const alias = parseAliasQuery(await runPowerShell(script));
+    if (!alias) return undefined;
+    // The manifest declares an alias NAME; only the actual WindowsApps alias path is a
+    // forwarder. System32\notepad.exe is a real Win32 image even when a package also
+    // declares notepad.exe.
+    if (!env.LOCALAPPDATA) return undefined;
+    const aliasPath = path.win32.join(env.LOCALAPPDATA, "Microsoft", "WindowsApps", alias.alias);
+    return canonicalWindowsPath(executable) === canonicalWindowsPath(aliasPath) ? alias : undefined;
+  } catch { return undefined; }
+}
+
+/** Read installed package roots so a packaged image is never admitted as a classic entry. */
+async function probePackageInstallLocations(runPowerShell: (script: string) => Promise<string>): Promise<readonly string[]> {
+  const script = "$locations = @(Get-AppxPackage | ForEach-Object { $_.InstallLocation } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique); $locations | ConvertTo-Json -Compress";
+  try {
+    const parsed: unknown = JSON.parse(await runPowerShell(script));
+    const values = Array.isArray(parsed) ? parsed : [parsed];
+    return Object.freeze(values.filter((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 1024));
+  } catch { return Object.freeze([]); }
+}
+
+async function refusePackageImage(executable: string, runPowerShell: (script: string) => Promise<string>): Promise<void> {
+  const locations = await probePackageInstallLocations(runPowerShell);
+  if (locations.some((location) => isUnderWindowsPath(executable, location))) throw new Error("LAUNCH_PACKAGE_IMAGE");
 }
 
 /** Pure parser for bounded packaged-app discovery output. */
@@ -187,6 +280,8 @@ export async function discoverPackagedLaunchCandidates(options: Readonly<{ runPo
     if (item.publisher !== item.packagePublisher) continue;
     candidates.push(Object.freeze({
       id: named.id,
+      entryId: named.id,
+      appId: named.id,
       displayName: named.displayName,
       identityKind: "packaged" as const,
       packageFullName: item.packageFullName,
@@ -204,29 +299,38 @@ export async function discoverPackagedLaunchCandidates(options: Readonly<{ runPo
 /** Resolve only the three named candidates from their known Win32 install roots.
  * A registered packaged candidate always replaces the classic System32 alias candidate;
  * the classic forwarder is never offered alongside it. */
-export function resolveLaunchCandidates(options: Readonly<{ env?: NodeJS.ProcessEnv; exists?: (file: string) => boolean; packages?: readonly LaunchCandidate[] }> = {}): readonly LaunchCandidate[] {
+export function resolveLaunchCandidates(options: Readonly<{ env?: NodeJS.ProcessEnv; exists?: (file: string) => boolean; packages?: readonly LaunchCandidate[]; aliases?: ReadonlyMap<string, LaunchCandidate> }> = {}): readonly LaunchCandidate[] {
   const env = options.env ?? process.env;
   const exists = options.exists ?? existsSync;
   const systemRoot = env.SystemRoot ?? "C:\\Windows";
   const packages = options.packages ?? [];
-  const packagedIds = new Set(packages.map((candidate) => candidate.id));
-  const candidates: LaunchCandidate[] = [...packages];
+  const byEntry = new Map<string, LaunchCandidate>();
+  const add = (candidate: LaunchCandidate): void => { const key = launchCandidateEntryId(candidate); if (!byEntry.has(key)) byEntry.set(key, Object.freeze({ ...candidate, entryId: key, appId: launchCandidateAppId(candidate) })); };
+  for (const candidate of packages) add(candidate);
   const notepad = path.join(systemRoot, "System32", "notepad.exe");
-  if (!packagedIds.has("notepad") && exists(notepad)) candidates.push({ id: "notepad", displayName: "Notepad", executable: notepad });
+  if (exists(notepad)) {
+    const alias = options.aliases?.get(notepad) ?? options.aliases?.get(notepad.toLowerCase());
+    if (alias) add(alias);
+    else add({ id: "notepad-win32", entryId: "notepad-win32", appId: "notepad", displayName: "Notepad (classic)", executable: notepad });
+  }
   const paint = path.join(systemRoot, "System32", "mspaint.exe");
-  if (!packagedIds.has("mspaint") && exists(paint)) candidates.push({ id: "mspaint", displayName: "Paint", executable: paint });
+  if (exists(paint)) {
+    const alias = options.aliases?.get(paint) ?? options.aliases?.get(paint.toLowerCase());
+    if (alias) add(alias);
+    else add({ id: "mspaint-win32", entryId: "mspaint-win32", appId: "mspaint", displayName: "Paint (classic)", executable: paint });
+  }
   const codePaths: string[] = [];
   if (env.LOCALAPPDATA) codePaths.push(path.join(env.LOCALAPPDATA, "Programs", "Microsoft VS Code", "Code.exe"));
   for (const root of [env.ProgramFiles, env["ProgramFiles(x86)"]]) {
     if (root) codePaths.push(path.join(root, "Microsoft VS Code", "Code.exe"));
   }
   const code = codePaths.find((executable) => exists(executable));
-  if (code) candidates.push({ id: "code", displayName: "VS Code", executable: code });
-  return Object.freeze(candidates);
+  if (code) add({ id: "code", entryId: "code", appId: "code", displayName: "VS Code", executable: code });
+  return Object.freeze([...byEntry.values()]);
 }
 
 /** SHA-256 plus the Authenticode Subject/Thumbprint used by the catalog entry. */
-export async function probeLaunchFile(executable: string, options: Readonly<{ runPowerShell?: (script: string) => Promise<string> }> = {}): Promise<LaunchFileIdentity> {
+export async function probeLaunchFile(executable: string, options: Readonly<{ runPowerShell?: (script: string) => Promise<string>; env?: NodeJS.ProcessEnv }> = {}): Promise<LaunchFileIdentity> {
   if (!path.isAbsolute(executable) || !/^[A-Za-z]:\\/u.test(executable)) throw new Error("LAUNCH_PATH_NOT_CANONICAL");
   const info = statSync(executable);
   if (!info.isFile() || info.size < 1 || info.size > MAX_IMAGE_BYTES) throw new Error("LAUNCH_IMAGE_INVALID");
@@ -244,7 +348,8 @@ export async function probeLaunchFile(executable: string, options: Readonly<{ ru
   let parsed: { publisher?: unknown; signer?: unknown };
   try { parsed = JSON.parse(String(stdout).trim()); } catch { throw new Error("LAUNCH_PUBLISHER_UNVERIFIED"); }
   if (typeof parsed.publisher !== "string" || !parsed.publisher || parsed.publisher.length > 512 || typeof parsed.signer !== "string" || !parsed.signer || parsed.signer.length > 256) throw new Error("LAUNCH_PUBLISHER_UNVERIFIED");
-  const alias = await probeExecutionAlias(executable, runPowerShell);
+  const alias = await probeExecutionAlias(executable, runPowerShell, options.env ?? process.env);
+  if (!alias) await refusePackageImage(executable, runPowerShell);
   return Object.freeze({
     fileDigest,
     publisher: parsed.publisher,
@@ -257,28 +362,35 @@ export async function probeLaunchFile(executable: string, options: Readonly<{ ru
 export function buildLaunchCatalogEntry(candidate: LaunchCandidate, identity: LaunchFileIdentity | LaunchPackageIdentity, revision: number): AppPilotLaunchCatalogEntry {
   if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("LAUNCH_CATALOG_REVISION_INVALID");
   const packaged = candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined;
+  const entryId = launchCandidateEntryId(candidate);
+  const appId = launchCandidateAppId(candidate);
   if (packaged) {
     if (!("packageIdentityDigest" in identity) || candidate.executable !== undefined) throw new Error("LAUNCH_PACKAGE_IDENTITY_INVALID");
     if (!candidate.packageFamily || !candidate.applicationUserModelId || !identity.packagePublisher) throw new Error("LAUNCH_PACKAGE_IDENTITY_INVALID");
     return Object.freeze({
-      id: candidate.id,
+      id: entryId,
       revision,
       identityKind: "packaged" as const,
-      descriptor: Object.freeze({ appId: candidate.id, kind: "registered-app" as const, packageFamily: candidate.packageFamily, applicationUserModelId: candidate.applicationUserModelId, publisher: identity.packagePublisher, args: Object.freeze([]) }),
+      descriptor: Object.freeze({ appId, kind: "registered-app" as const, packageFamily: candidate.packageFamily, applicationUserModelId: candidate.applicationUserModelId, publisher: identity.packagePublisher, args: Object.freeze([]) }),
       packageIdentityDigest: identity.packageIdentityDigest,
       signature: Object.freeze({ mode: "authenticode" as const, publisher: identity.publisher, signer: identity.signer }),
     });
   }
   if (!candidate.executable || !("fileDigest" in identity)) throw new Error("LAUNCH_CLASSIC_IDENTITY_INVALID");
   return Object.freeze({
-    id: candidate.id,
+    id: entryId,
     revision,
     identityKind: "win32" as const,
-    descriptor: Object.freeze({ appId: candidate.id, kind: "registered-app" as const, executable: candidate.executable, args: Object.freeze([]) }),
+    descriptor: Object.freeze({ appId, kind: "registered-app" as const, executable: candidate.executable, args: Object.freeze([]) }),
     executable: candidate.executable,
     fileDigest: identity.fileDigest,
     signature: Object.freeze({ mode: "authenticode" as const, publisher: identity.publisher, signer: identity.signer }),
   });
+}
+
+/** Replace the logical app's entry (and any duplicate appId variants) with one repaired entry. */
+export function replaceLaunchCatalogEntry(current: AppPilotLaunchCatalog, repaired: AppPilotLaunchCatalogEntry): readonly AppPilotLaunchCatalogEntry[] {
+  return Object.freeze([...current.entries.filter((entry) => entry.id !== repaired.id && entry.descriptor.appId !== repaired.descriptor.appId), repaired]);
 }
 
 /** Read the catalog-only preimage (used by `/app-pilot apps undo`). */

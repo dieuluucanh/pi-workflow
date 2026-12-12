@@ -16,8 +16,8 @@ import { appPilotSettingsPaths, readAppPilotConfig, type AppPilotSettingsPaths }
 import { APP_PILOT_COMMAND_USAGE, APP_PILOT_CONNECTED_MAX_ACTIONS, checkConnectedSession, connectedActionBudget, connectedAppMatch, connectedAuthorityId, connectedSummary, mintConnectedSession, parseAppPilotCommand, updateConnectedSession, type AppPilotConnectedApp, type AppPilotConnectedSession, type AppPilotSessionToken } from "./connected-session.ts";
 import { beginConnectedSettings, listConnectedUndoManifests, restoreConnectedSettings } from "./connected-config.ts";
 import { resolveConnectedVision } from "./connected-vision.ts";
-import { EMPTY_APP_PILOT_LAUNCH_CATALOG, buildLaunchCatalogEntry, discoverPackagedLaunchCandidates, probeLaunchFile, resolveLaunchCandidates, restoreLaunchCatalog, writeLaunchCatalog, type LaunchCandidate, type LaunchFileIdentity, type LaunchPackageIdentity } from "./launch-candidates.ts";
-import type { AppPilotLaunchCatalog } from "./launch-catalog.ts";
+import { EMPTY_APP_PILOT_LAUNCH_CATALOG, buildLaunchCatalogEntry, discoverPackagedLaunchCandidates, launchCandidateEntryId, probeLaunchFile, probePackagedLaunchIdentity, replaceLaunchCatalogEntry, resolveLaunchCandidates, restoreLaunchCatalog, writeLaunchCatalog, type AliasForwarder, type LaunchCandidate, type LaunchFileIdentity, type LaunchPackageIdentity } from "./launch-candidates.ts";
+import { resolveLaunchEntryForRequest, type AppPilotLaunchCatalog } from "./launch-catalog.ts";
 import { launchGrantPrompt, type ConfirmedGrantApproval, type ConsentScope } from "./consent.ts";
 import { createWindowsLaunchIdentityGuard, createWindowsLaunchProcessPort, createWindowsPackagedLaunchPort, windowsProcessStartTicks } from "./windows-launch.ts";
 import { readJournalQualification } from "./journal-qualification.ts";
@@ -146,6 +146,7 @@ export type AppPilotTestDependencies = Readonly<{
   /** Test-only launch candidates and identity probe for the human catalog command. */
   launchCandidates?: readonly LaunchCandidate[];
   launchProbe?: (executable: string) => Promise<LaunchFileIdentity>;
+  launchPackagedProbe?: (alias: AliasForwarder) => Promise<LaunchCandidate | undefined>;
   /** Test-only launch catalog and ports for the model-facing launch tool. */
   launchCatalog?: AppPilotLaunchCatalog;
   launchIdentity?: LaunchIdentityGuard;
@@ -449,6 +450,13 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   (pi.on as any)("before_provider_request", (event: any, ctx: any) => { refreshProvenance(ctx); return provenance.guardPayload(event.payload, runtime?.identity.taskId ?? "standalone-app-pilot", ctx.sessionManager.getSessionId(), ctx.model?.provider ?? "", ctx.model?.id ?? "", () => !!runtime?.isCurrent()); });
 
   const textResult = (text: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text }], details });
+  const normalizeCustodyConfirmation = (value: unknown): string | undefined => {
+    if (typeof value !== "string") return undefined;
+    let text = value.replace(/\s+/gu, " ").trim();
+    const quoted = /^(['"`])(.*)\1$/u.exec(text);
+    if (quoted) text = quoted[2]!.trim();
+    return text;
+  };
   const normalizeAppRequest = (value: unknown): string | undefined => {
     if (typeof value !== "string") return undefined;
     const raw = value.trim().toLowerCase();
@@ -461,6 +469,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   const nextActionFor = (ctx: any, journalRead?: JournalStatusRead): string => {
     const config = currentConfig(ctx)?.value;
     if (!config?.enabled) return "enable AppPilot: node scripts/app-pilot-profile-setup.mjs --setup --apply";
+    const hold = journalRead?.hold;
+    if (hold?.acknowledged) return "journal custody was previously acknowledged as unknown; start a fresh plan/grant";
+    if (hold) return `journal ${hold.blocking ? "custody held" : "hold requires attention"} for ${hold.hold.run ?? "unknown"}/${hold.hold.attempt ?? "unknown"} (${hold.hold.code}); run ${hold.command ?? "/app-pilot journal recover"}`;
     if (config.mode !== "beta") return 'set workflow.appPilot.mode to "beta" in the global settings';
     // Configuration facts come first; only then the session surface. A disabled headless session must say "enable", not "interactive".
     if (!(testDependencies?.humanUI?.hasUI ?? ctx?.hasUI)) return "run AppPilot in an interactive terminal (scripts/app-pilot-launch.mjs) so it can show the target picker";
@@ -470,7 +481,6 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const journal = diagnostics.journal;
     if (journal?.supplied !== true) return "the execution journal is not supplied; launch through scripts/app-pilot-launch.mjs";
     if (journal.blocker !== null && !(journal.betaEffects === true && journal.hostPrimitives === true)) return `the execution journal is not ready (${journal.blocker}); launch through scripts/app-pilot-launch.mjs`;
-    if (journalRead?.hold) return `journal custody held for ${journalRead.hold.hold.run ?? "unknown"}/${journalRead.hold.hold.attempt ?? "unknown"} (${journalRead.hold.hold.code}); run ${journalRead.hold.command ?? "/app-pilot journal recover"}`;
     if (journalRead && journalRead.status !== "read" && journalRead.status !== "skipped") return `the execution journal could not be read (${journalRead.code ?? journalRead.status}); run /app-pilot journal status`;
     if (!attachSelection) {
       const catalog = currentConfig(ctx)?.value.launchCatalog;
@@ -565,14 +575,20 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!catalog.entries.length) return blocked("no approved launch catalog exists; ask the human to run /app-pilot apps add.", "LAUNCH_CATALOG_EMPTY");
     const requested = normalizeAppRequest(params.app);
     if (!requested) return blocked("the app name is not a bounded identifier.", "LAUNCH_ENTRY_UNKNOWN");
-    const entry = catalog.entries.find((candidate) => candidate.id === requested || candidate.descriptor.appId === requested);
-    if (!entry) return blocked(`no approved launch entry ${requested}; ask the human to run /app-pilot apps add.`, "LAUNCH_ENTRY_UNKNOWN");
+    const resolvedEntry = resolveLaunchEntryForRequest(catalog, requested);
+    if (!resolvedEntry.ok) return blocked(`${resolvedEntry.error}${resolvedEntry.next ? `; run ${resolvedEntry.next}` : ""}.`, resolvedEntry.code);
+    const entry = resolvedEntry.value;
+    if (entry.identityKind === "win32" && (!entry.executable || !existsSync(entry.executable))) return blocked(`the approved executable for ${entry.id} is missing or changed; run /app-pilot apps repair ${entry.id}`, "LAUNCH_ENTRY_NEEDS_REPAIR");
     const identity = testDependencies?.launchIdentity ?? createWindowsLaunchIdentityGuard();
     const process = testDependencies?.launchProcess ?? createWindowsLaunchProcessPort();
     const packagedPort = testDependencies?.launchPackaged ?? createWindowsPackagedLaunchPort();
     if (connectedCapBlocked(ctx)) return blocked("the connected session reached its hard action cap; disconnect and reconnect.", "SESSION_ACTION_CAP");
     const launched = await launchForConfirmation({ catalog, entryId: entry.id, identity, process, packaged: packagedPort });
-    if (!launched.ok) return blocked(launched.error, launched.code);
+    if (!launched.ok) {
+      const repairable = ["LAUNCH_ALIAS_FORWARDER", "LAUNCH_DIGEST_MISMATCH", "LAUNCH_SIGNER_MISMATCH", "LAUNCH_TARGET_SUBSTITUTED", "LAUNCH_PACKAGED_IDENTITY", "LAUNCH_PACKAGE_QUERY_FAILED"].includes(launched.code);
+      if (repairable) return blocked(`${launched.error}; run /app-pilot apps repair ${entry.id}`, "LAUNCH_ENTRY_NEEDS_REPAIR");
+      return blocked(launched.error, launched.code);
+    }
     const receipt = launched.launch;
     const stopExact = async () => {
       if (receipt.identityKind === "packaged") { await packagedPort.stop(receipt.processId, receipt.processStartUtcTicks).catch(() => undefined); await packagedPort.proveStopped(receipt.processId, receipt.processStartUtcTicks).catch(() => false); }
@@ -1056,26 +1072,31 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
    * and beta policy as the task runtime but is independent of any task/grant/fenced runtime.
    * Construction performs no I/O; the caller owns `close()` and no authority is granted.
    */
-  const openJournalAdmin = (ctx: any) => {
+  const openJournalAdmin = (ctx: any, purpose: "effects" | "recovery" = "recovery") => {
     const config = currentConfig(ctx)?.value;
-    if (!config?.enabled) return { ok: false as const, error: "APP_PILOT_DISABLED" };
+    const recovery = purpose === "recovery";
+    if (!config) return { ok: false as const, error: recovery ? "APP_PILOT_CONFIG_INVALID" : "APP_PILOT_DISABLED" };
+    if (!recovery && !config.enabled) return { ok: false as const, error: "APP_PILOT_DISABLED" };
+    const beta = !recovery && config.mode === "beta";
     if (testDependencies) {
       const root = testDependencies.journalDirectory;
       if (!root) return { ok: false as const, error: "JOURNAL_NOT_SUPPLIED" };
-      return { ok: true as const, beta: config.mode === "beta", journal: openAppPilotExecutionJournal({ root, ...(testDependencies.journalNativePort ? { nativePort: testDependencies.journalNativePort } : {}), betaUnqualifiedEffects: true }) };
+      return { ok: true as const, beta, journal: openAppPilotExecutionJournal({ root, ...(testDependencies.journalNativePort ? { nativePort: testDependencies.journalNativePort } : {}), betaUnqualifiedEffects: !recovery }) };
     }
     const root = path.join(getAgentDir(), "runtime", "app-pilot", "journal");
     if (process.platform === "win32" && !existsSync(JOURNAL_HOST_PATH)) {
       return { ok: false as const, error: "JOURNAL_NATIVE_PORT_UNAVAILABLE" };
     }
+    // Recovery only inspects/acknowledges: it carries no qualification and no beta effect policy.
+    const qualification = recovery ? undefined : readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT });
     return {
       ok: true as const,
-      beta: config.mode === "beta",
+      beta,
       journal: openAppPilotExecutionJournal({
         root,
         ...(process.platform === "win32" ? { hostPath: JOURNAL_HOST_PATH } : {}),
-        qualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }),
-        betaUnqualifiedEffects: true,
+        ...(qualification === undefined ? {} : { qualification }),
+        betaUnqualifiedEffects: !recovery,
       }),
     };
   };
@@ -1112,7 +1133,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           timer.unref?.();
         }),
       ]);
-      const hold = describeJournalHolds(state)[0];
+      const described = describeJournalHolds(state);
+      const hold = described.find((candidate) => candidate.blocking) ?? described.find((candidate) => candidate.acknowledged) ?? described[0];
       return hold ? { status: "read", hold } : { status: "read" };
     } catch (error) {
       const code = boundedErrorCode(error) ?? (error instanceof Error && error.message.includes("timeout") ? "JOURNAL_INSPECT_TIMEOUT" : "JOURNAL_UNAVAILABLE");
@@ -1125,34 +1147,53 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       await admin.journal.close().catch(() => {});
     }
   };
-  const connectJournalPreflight = async (): Promise<{ ok: true } | { ok: false; code: string; detail: string; recovery?: JournalHoldRecovery }> => {
-    const root = testDependencies?.journalDirectory ?? path.join(agentDirFor(), "runtime", "app-pilot", "journal");
+  const connectJournalPreflight = async (ctx: any): Promise<{ ok: true } | { ok: false; code: string; detail: string; recovery?: JournalHoldRecovery }> => {
+    if (runtime) {
+      const lifecycle = runtime.lifecycleStatus();
+      if (runtime.hasNativeClient() || lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) {
+        return { ok: false, code: "NATIVE_OPERATION_LIVE", detail: "a live or starting AppPilot task owns this runtime; run /app-pilot stop or /app-pilot disconnect [--recover-orphan] first" };
+      }
+    }
     if (testDependencies && !testDependencies.journalDirectory) return { ok: true };
-    if (!testDependencies && process.platform === "win32" && !existsSync(JOURNAL_HOST_PATH)) return { ok: false, code: "JOURNAL_NATIVE_PORT_UNAVAILABLE", detail: "the packaged JournalHost is missing" };
-    let journal: ReturnType<typeof openAppPilotExecutionJournal> | undefined;
+    const admin = openJournalAdmin(ctx, "recovery");
+    if (!admin.ok) return { ok: false, code: admin.error, detail: admin.error === "JOURNAL_NOT_SUPPLIED" ? "no execution journal is configured" : "the recovery journal handle is unavailable" };
     try {
-      journal = openAppPilotExecutionJournal({ root, ...(testDependencies?.journalNativePort ? { nativePort: testDependencies.journalNativePort } : {}), ...(!testDependencies && process.platform === "win32" ? { hostPath: JOURNAL_HOST_PATH } : {}), betaUnqualifiedEffects: true });
-      const state = await journal.inspect({ readOnly: true });
+      const state = await admin.journal.inspect({ readOnly: true });
       if (state.admission.blocked) {
-        const recovery = describeJournalHolds(state)[0];
-        return { ok: false, code: "JOURNAL_CUSTODY_HELD", detail: recovery ? `${recovery.hold.run ?? "unknown"}/${recovery.hold.attempt ?? "unknown"} ${recovery.hold.code} ${recovery.hold.ref}` : "the store reports an admission barrier", ...(recovery ? { recovery } : {}) };
+        const described = describeJournalHolds(state);
+        const recovery = described.find((candidate) => candidate.blocking);
+        const acknowledged = described.filter((candidate) => candidate.acknowledged).length;
+        const run = recovery?.hold.run ?? "unknown";
+        const attempt = recovery?.hold.attempt ?? "unknown";
+        const next = recovery?.recoverable ? `/app-pilot journal abandon ${run}/${attempt}` : "/app-pilot journal status";
+        return { ok: false, code: "JOURNAL_CUSTODY_HELD", detail: recovery ? `${run}/${attempt} ${recovery.hold.code} (${recovery.state}); run ${next}${acknowledged ? `; ${acknowledged} acknowledged attempt(s) remain as evidence` : ""}` : "the store reports an admission barrier; run /app-pilot journal status", ...(recovery ? { recovery } : {}) };
       }
       return { ok: true };
     } catch (error) {
       return { ok: false, code: boundedErrorCode(error) ?? "JOURNAL_UNAVAILABLE", detail: error instanceof Error ? error.message : "the journal preflight failed" };
-    } finally { await journal?.close().catch(() => {}); }
+    } finally { await admin.journal.close().catch(() => {}); }
   };
   const promptJournalRecovery = async (ctx: any, recovery: JournalHoldRecovery): Promise<boolean> => {
-    if (!recovery.recoverable || !recovery.command || !recovery.hold.run || !recovery.hold.attempt) { ctx.ui.notify(`AppPilot journal recovery refused: ${recovery.message}.`, "warning"); return false; }
+    if (!recovery.recoverable || !recovery.command || !recovery.recordDigest || !recovery.hold.run || !recovery.hold.attempt) { ctx.ui.notify(`AppPilot journal recovery refused: ${recovery.message}.`, "warning"); return false; }
+    if (runtime) {
+      const lifecycle = runtime.lifecycleStatus();
+      if (runtime.hasNativeClient() || lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) {
+        ctx.ui.notify("AppPilot journal recovery refused: a live or starting in-process task still owns this runtime; run /app-pilot stop or /app-pilot disconnect [--recover-orphan] first.", "warning");
+        return false;
+      }
+    }
     if (typeof (ctx.ui as any)?.input !== "function") { ctx.ui.notify("AppPilot journal recovery refused: interactive input is unavailable.", "warning"); return false; }
     const phrase = `ACKNOWLEDGE UNKNOWN ${recovery.hold.run}/${recovery.hold.attempt}`;
-    const entered = await (ctx.ui as any).input(`Type exactly: ${phrase}`);
-    if (entered !== phrase) { ctx.ui.notify("AppPilot journal recovery cancelled; the typed phrase did not match.", "info"); return false; }
+    const entered = normalizeCustodyConfirmation(await (ctx.ui as any).input(`Type exactly: ${phrase}`));
+    if (entered !== phrase) {
+      const prefix = entered && phrase.startsWith(entered.split(" ").slice(0, 3).join(" ")) ? "; the run/attempt prefix matched" : "";
+      ctx.ui.notify(`AppPilot journal recovery cancelled; the typed phrase did not match (expected ${phrase.length} chars, received ${entered?.length ?? 0}${prefix}).`, "info");
+      return false;
+    }
     const admin = openJournalAdmin(ctx);
     if (!admin.ok) { ctx.ui.notify(`AppPilot journal recovery refused (${admin.error}).`, "warning"); return false; }
     try {
-      if (!admin.beta) { ctx.ui.notify("AppPilot journal recovery refused (BETA_MODE_REQUIRED).", "warning"); return false; }
-      await admin.journal.acknowledgeUnknownAttempt({ run: recovery.hold.run, attempt: recovery.hold.attempt, expectedRecordDigest: recovery.hold.ref, confirmation: phrase });
+      await admin.journal.acknowledgeUnknownAttempt({ run: recovery.hold.run, attempt: recovery.hold.attempt, expectedRecordDigest: recovery.recordDigest, confirmation: phrase });
       retire();
       ctx.ui.notify(`Custody acknowledged for ${recovery.hold.run}/${recovery.hold.attempt}. The attempt stays held and is never replayed.`, "warning");
       return true;
@@ -1173,7 +1214,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       return;
     } finally { await admin.journal.close().catch(() => {}); }
     if (!target) {
-      ctx.ui.notify(JSON.stringify({ holds: holds.map((entry) => ({ run: entry.hold.run, attempt: entry.hold.attempt, code: entry.hold.code, ref: entry.hold.ref, recoverable: entry.recoverable, preEffect: entry.preEffect, command: entry.command ?? null, message: entry.message })) }, null, 2), "info");
+      ctx.ui.notify(JSON.stringify({ holds: holds.map((entry) => ({ run: entry.hold.run, attempt: entry.hold.attempt, code: entry.hold.code, ref: entry.hold.ref, state: entry.state, blocking: entry.blocking, acknowledged: entry.acknowledged, corrupt: entry.corrupt, recordDigest: entry.recordDigest ?? null, recoverable: entry.recoverable, preEffect: entry.preEffect, command: entry.command ?? null, abandonCommand: entry.recoverable && entry.hold.run && entry.hold.attempt ? `/app-pilot journal abandon ${entry.hold.run}/${entry.hold.attempt}` : null, message: entry.message })) }, null, 2), "info");
       return;
     }
     const [run, attempt] = target.split("/");
@@ -1181,6 +1222,106 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!selected) { ctx.ui.notify(`AppPilot journal recover: no hold matches ${target}.`, "warning"); return; }
     if (!selected.recoverable) { ctx.ui.notify(`AppPilot journal recover: ${selected.message}.`, "warning"); return; }
     await promptJournalRecovery(ctx, selected);
+  };
+  const journalAbandon = async (ctx: any, target?: string): Promise<void> => {
+    const admin = openJournalAdmin(ctx);
+    if (!admin.ok) { ctx.ui.notify(`AppPilot journal abandon unavailable (${admin.error}); no store was read.`, "warning"); return; }
+    let state: Awaited<ReturnType<typeof admin.journal.inspect>>;
+    try {
+      state = await admin.journal.inspect({ readOnly: true });
+    } catch (error) {
+      const code = boundedErrorCode(error) ?? "JOURNAL_UNAVAILABLE";
+      ctx.ui.notify(code === "JOURNAL_WRITER_BUSY"
+        ? "AppPilot journal abandon refused (JOURNAL_WRITER_BUSY): another AppPilot process still holds the journal; close it or wait for it to exit."
+        : `AppPilot journal abandon refused (${code}); no store was modified.`, "warning");
+      return;
+    } finally { await admin.journal.close().catch(() => {}); }
+    const holds = describeJournalHolds(state);
+    const selected = target && target !== "latest"
+      ? (() => { const [run, attempt] = target.split("/"); return holds.find((entry) => entry.hold.run === run && (!attempt || entry.hold.attempt === attempt)); })()
+      : holds.find((entry) => entry.blocking) ?? holds.find((entry) => entry.recoverable) ?? holds[0];
+    if (!selected || !selected.hold.run || !selected.hold.attempt) { ctx.ui.notify(target && target !== "latest" ? `AppPilot journal abandon: no hold matches ${target}.` : "AppPilot journal abandon: no held attempt was found.", "warning"); return; }
+    const run = selected.hold.run, attempt = selected.hold.attempt;
+    const attemptState = state.attempts.find((candidate) => candidate.run === run && candidate.attempt === attempt);
+    ctx.ui.notify(`AppPilot hold ${run}/${attempt}: code=${selected.hold.code} state=${selected.state} terminal=${attemptState?.terminal?.code ?? "none"} outcome=${attemptState?.terminal?.outcome ?? "none"} delivery=${attemptState?.terminal?.delivery ?? "none"}.`, "warning");
+    if (selected.acknowledged) { ctx.ui.notify("AppPilot journal abandon: this attempt was already acknowledged as unknown; no further acknowledgement is needed.", "info"); return; }
+    if (!selected.recoverable || !selected.recordDigest) { ctx.ui.notify(`AppPilot journal abandon refused: ${selected.message}.`, "warning"); return; }
+    if (runtime) {
+      const lifecycle = runtime.lifecycleStatus();
+      if (runtime.hasNativeClient() || lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) {
+        ctx.ui.notify("AppPilot journal abandon refused: a live or starting in-process task still owns this runtime; run /app-pilot stop or /app-pilot disconnect [--recover-orphan] first.", "warning");
+        return;
+      }
+    }
+    if (typeof (ctx.ui as any)?.input !== "function") { ctx.ui.notify("AppPilot journal abandon refused: interactive input is unavailable.", "warning"); return; }
+    const phrase = `ACKNOWLEDGE UNKNOWN ${run}/${attempt}`;
+    const entered = normalizeCustodyConfirmation(await (ctx.ui as any).input(`Type exactly: ${phrase}`));
+    if (entered !== phrase) {
+      const prefix = entered && phrase.startsWith(entered.split(" ").slice(0, 3).join(" ")) ? "; the run/attempt prefix matched" : "";
+      ctx.ui.notify(`AppPilot journal abandon cancelled; the typed phrase did not match (expected ${phrase.length} chars, received ${entered?.length ?? 0}${prefix}).`, "info");
+      return;
+    }
+    const confirmAdmin = openJournalAdmin(ctx);
+    if (!confirmAdmin.ok) { ctx.ui.notify(`AppPilot journal abandon refused (${confirmAdmin.error}).`, "warning"); return; }
+    try {
+      await confirmAdmin.journal.acknowledgeUnknownAttempt({ run, attempt, expectedRecordDigest: selected.recordDigest, confirmation: phrase });
+      retire();
+      ctx.ui.notify(`Custody abandoned as an unknown outcome for ${run}/${attempt}. The attempt stays held, is never replayed, and a fresh plan/grant is required before any new action.`, "warning");
+    } catch (error) {
+      ctx.ui.notify(`AppPilot journal abandon refused (${boundedErrorCode(error) ?? "ACKNOWLEDGEMENT_FAILED"}); nothing was cleared.`, "warning");
+    } finally { await confirmAdmin.journal.close().catch(() => {}); }
+  };
+  const packagedIdentityFromCandidate = (candidate: LaunchCandidate): LaunchPackageIdentity | undefined => {
+    if (!candidate.packageFullName || !candidate.packageFamily || !candidate.applicationUserModelId || !candidate.packagePublisher || !candidate.packageIdentityDigest || !candidate.publisher || !candidate.signer) return undefined;
+    return Object.freeze({ packageFullName: candidate.packageFullName, packageFamily: candidate.packageFamily, applicationUserModelId: candidate.applicationUserModelId, packagePublisher: candidate.packagePublisher, packageIdentityDigest: candidate.packageIdentityDigest, publisher: candidate.publisher, signer: candidate.signer });
+  };
+  const appsRepair = async (ctx: any, requested?: string): Promise<void> => {
+    if (connectedValid(ctx)) { ctx.ui.notify("AppPilot apps repair refused while connected. Run /app-pilot disconnect, then /app-pilot apps repair [id], then /app-pilot connect.", "warning"); return; }
+    const current = currentConfig(ctx)?.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
+    if (!current.entries.length) { ctx.ui.notify("AppPilot apps repair: no enabled apps; use /app-pilot apps add.", "warning"); return; }
+    const listing = current.entries.map((candidate) => `${candidate.id} (${candidate.descriptor.appId}, ${candidate.identityKind})`).join(", ");
+    if (!requested) { ctx.ui.notify(`AppPilot apps repair: specify one entry id: ${listing}.`, "warning"); return; }
+    const matches = current.entries.filter((candidate) => candidate.id === requested || candidate.descriptor.appId === requested || (candidate.executable !== undefined && path.basename(candidate.executable, path.extname(candidate.executable)).toLowerCase() === requested.toLowerCase()));
+    if (matches.length === 0) { ctx.ui.notify(`AppPilot apps repair: no entry matches ${requested}; available: ${listing}.`, "warning"); return; }
+    if (matches.length > 1) { ctx.ui.notify(`AppPilot apps repair: ${requested} is ambiguous (${matches.map((candidate) => candidate.id).join(", ")}); specify one entry id: ${listing}.`, "warning"); return; }
+    const entry = matches[0]!;
+    const logical = entry.descriptor.appId;
+    let candidate: LaunchCandidate | undefined;
+    let identity: LaunchFileIdentity | LaunchPackageIdentity | undefined;
+    if (entry.identityKind === "packaged") {
+      const resolved = await (testDependencies?.launchPackagedProbe ?? probePackagedLaunchIdentity)({ alias: `${logical}.exe`, packageFullName: "", packageFamily: entry.descriptor.packageFamily ?? "", applicationUserModelId: entry.descriptor.applicationUserModelId ?? "" }).catch(() => undefined);
+      if (resolved) { candidate = resolved; identity = packagedIdentityFromCandidate(resolved); }
+    } else if (entry.executable && existsSync(entry.executable)) {
+      try {
+        const observed = await (testDependencies?.launchProbe ?? probeLaunchFile)(entry.executable);
+        if (observed.aliasForwarder) {
+          const resolved = await (testDependencies?.launchPackagedProbe ?? probePackagedLaunchIdentity)({ alias: path.basename(entry.executable), packageFullName: observed.packageFullName ?? "", packageFamily: observed.packageFamily ?? "", applicationUserModelId: observed.applicationUserModelId ?? "" }).catch(() => undefined);
+          if (resolved) { candidate = resolved; identity = packagedIdentityFromCandidate(resolved); }
+        } else {
+          candidate = { id: entry.id, entryId: entry.id, appId: logical, displayName: logical, executable: entry.executable };
+          identity = observed;
+        }
+      } catch { /* fall through to packaged discovery */ }
+    }
+    if (!candidate || !identity) {
+      const discovered = testDependencies?.launchCandidates
+        ? testDependencies.launchCandidates.filter((item) => item.identityKind === "packaged" && (item.appId ?? item.id) === logical)
+        : await discoverPackagedLaunchCandidates().catch(() => []);
+      const packaged = discovered.find((item) => item.identityKind === "packaged");
+      if (packaged) { candidate = packaged; identity = packagedIdentityFromCandidate(packaged); }
+    }
+    if (!candidate || !identity) { ctx.ui.notify(`AppPilot apps repair could not re-probe ${entry.id} (${logical}); remove it and add the installed app with /app-pilot apps add.`, "warning"); return; }
+    candidate = { ...candidate, entryId: entry.id, appId: logical };
+    const revision = current.revision + 1;
+    const repaired = buildLaunchCatalogEntry(candidate, identity, revision);
+    const oldSummary = entry.identityKind === "packaged" ? `packaged ${entry.descriptor.packageFamily} / ${entry.descriptor.applicationUserModelId}` : `win32 ${entry.executable} SHA-256 ${entry.fileDigest}`;
+    const newSummary = repaired.identityKind === "packaged" ? `packaged ${repaired.descriptor.packageFamily} / ${repaired.descriptor.applicationUserModelId}` : `win32 ${repaired.executable} SHA-256 ${repaired.fileDigest}`;
+    const confirmed = await ctx.ui.confirm("AppPilot catalog repair", [`Repair ${entry.id} (${logical})?`, `Old: ${oldSummary}`, `New: ${newSummary}`, "The model still sees only the opaque entry id."].join("\n"));
+    if (!confirmed) { ctx.ui.notify("AppPilot apps repair cancelled; no catalog entry was written.", "info"); return; }
+    const settings = testDependencies?.settingsPaths ?? appPilotSettingsPaths(path.resolve(ctx.cwd), path.resolve(getAgentDir()));
+    const result = writeLaunchCatalog(settings.global, path.join(path.dirname(settings.global), "runtime", "app-pilot", "launch-catalog-backup.json"), current, { version: 2, revision, entries: replaceLaunchCatalogEntry(current, repaired) });
+    if (!result.ok) { ctx.ui.notify(`AppPilot apps repair refused [${result.code}]: ${result.message}`, "warning"); return; }
+    ctx.ui.notify(`AppPilot repaired catalog entry ${entry.id} (app id ${logical}); reconnect before using it. This repairs the launch catalog only and does not clear journal custody; use /app-pilot journal abandon for a held attempt.`, "info");
   };
   const connectSession = async (ctx: any): Promise<void> => {
     if (connected && connectedValid(ctx)) { ctx.ui.notify(`AppPilot is connected (${connected.session.apps.length} enabled apps). Use /app-pilot disconnect to revoke.`, "info"); return; }
@@ -1212,9 +1353,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       `The session lasts until /app-pilot disconnect, a model/session change or a safety stop. Hard action cap: ${APP_PILOT_CONNECTED_MAX_ACTIONS}.`,
       `/app-pilot disconnect restores the pre-connect workflow.appPilot settings when unchanged; if they changed during the session, it leaves them untouched and reports SETTINGS_CHANGED_DURING_SESSION.`,
     ];
-    let journal = await connectJournalPreflight();
+    let journal = await connectJournalPreflight(ctx);
     if (!journal.ok && journal.recovery?.recoverable) {
-      if (await promptJournalRecovery(ctx, journal.recovery)) journal = await connectJournalPreflight();
+      if (await promptJournalRecovery(ctx, journal.recovery)) journal = await connectJournalPreflight(ctx);
     }
     if (!journal.ok) {
       const recovery = journal.recovery ? ` ${journal.recovery.command ? `Recovery: ${journal.recovery.command}` : journal.recovery.message}` : "";
@@ -1323,7 +1464,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const parsed = parseAppPilotCommand(command);
       if (parsed.kind === "connect") { await connectSession(ctx); return; }
       if (parsed.kind === "disconnect") { await disconnectSession(ctx, parsed.recoverOrphan === true); return; }
+      if (parsed.kind === "journal-abandon") { await journalAbandon(ctx, parsed.target); return; }
       if (parsed.kind === "journal-recover") { await journalRecover(ctx, parsed.target); return; }
+      if (parsed.kind === "apps-repair") { await appsRepair(ctx, parsed.id); return; }
       if (parsed.kind === "status") { await connectedStatus(ctx); return; }
       if (parsed.kind === "stop") { await stopConnectedTask(ctx); return; }
       if (command === "revoke" || command === "stop") { retire(); provenance.revoke(); ctx.ui.notify("AppPilot grants revoked and screenshot replay suppressed. Previously sent/persisted transcript or provider copies are not erased; no secure erasure is promised.", "info"); return; }
@@ -1333,7 +1476,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (!catalog.entries.length) { ctx.ui.notify("No enabled apps. Use /app-pilot apps add to offer a running app, Notepad, Paint, VS Code, or a manual executable.", "info"); return; }
         const inventory = await probeLocalTargets(testDependencies?.attachProbe).catch(() => ({ ok: false as const, code: "INVENTORY_UNAVAILABLE" }));
         const runningIds = inventory.ok ? new Set(inventory.value.map((target) => target.appId)) : new Set<string>();
-        const rows = catalog.entries.map((entry) => `${entry.id} (${entry.descriptor.appId})${runningIds.has(entry.id) || runningIds.has(entry.descriptor.appId) ? " � running" : ""}`);
+        const rows = catalog.entries.map((entry) => `${entry.id} (${entry.descriptor.appId}, ${entry.identityKind}${entry.identityKind === "win32" && entry.executable && !existsSync(entry.executable) ? ", missing" : ""})${runningIds.has(entry.id) || runningIds.has(entry.descriptor.appId) ? " � running" : ""}`);
         const active = connectedValid(ctx) ? connected?.session.target : undefined;
         ctx.ui.notify(`Enabled apps: ${rows.join(", ")}${connectedValid(ctx) ? `; connected${active ? `; active target: ${active.appId} (${active.identityKind ?? "win32"})` : ""}` : ""}. Use /app-pilot apps add or /app-pilot apps remove <id|name>.`, "info");
         return;
@@ -1377,11 +1520,17 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
               if (runningCandidates.some((candidate) => candidate.id === target.appId) || knownCandidates.some((candidate) => candidate.id === target.appId)) continue;
               const resolved = await resolveTargetIdentity({ processId: target.processId, windowHandle: target.windowHandle }, targetProbe() ? { probe: targetProbe() } : {}).catch(() => ({ ok: false as const }));
               if (!resolved.ok) continue;
-              runningCandidates.push({ id: target.appId, displayName: `${target.appId} (running)`, executable: resolved.identity.executable });
+              runningCandidates.push({ id: target.appId, entryId: target.appId, appId: target.appId, displayName: `${target.appId} (running)`, executable: resolved.identity.executable });
             }
           }
         }
-        const candidates = [...runningCandidates, ...knownCandidates];
+        const seenCandidates = new Set<string>();
+        const candidates = [...runningCandidates, ...knownCandidates].filter((candidate) => {
+          const key = launchCandidateEntryId(candidate);
+          if (seenCandidates.has(key)) return false;
+          seenCandidates.add(key);
+          return true;
+        });
         const manualLabel = "Manual .exe path…";
         const canManual = typeof (ctx.ui as any)?.input === "function";
         const labels = candidates.map((candidate) => candidate.executable ? `${candidate.displayName} — ${candidate.executable}` : `${candidate.displayName} — packaged ${candidate.packageFamily ?? candidate.applicationUserModelId ?? "unknown"}`);
@@ -1394,10 +1543,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           const raw = await (ctx.ui as any).input("Absolute .exe path");
           if (typeof raw !== "string" || !path.isAbsolute(raw) || !/^[A-Za-z]:\\/u.test(raw)) { ctx.ui.notify("AppPilot apps add refused: a canonical absolute Windows .exe path is required.", "warning"); return; }
           const id = path.basename(raw).replace(/\.exe$/iu, "").toLowerCase().replace(/[^a-z0-9._-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 64) || "app";
-          candidate = { id, displayName: path.basename(raw), executable: raw };
+          candidate = { id, entryId: id, appId: id, displayName: path.basename(raw), executable: raw };
         }
         if (!candidate) { ctx.ui.notify("AppPilot apps add cancelled; no catalog entry was written.", "info"); return; }
-        const packaged = candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined;
+        let packaged = candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined;
         let identity: LaunchFileIdentity | LaunchPackageIdentity;
         if (packaged) {
           if (!candidate.packageFullName || !candidate.packageFamily || !candidate.applicationUserModelId || !candidate.packagePublisher || !candidate.packageIdentityDigest || !candidate.publisher || !candidate.signer) {
@@ -1407,13 +1556,27 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         } else {
           if (!candidate.executable) { ctx.ui.notify("AppPilot apps add refused: the classic identity is incomplete.", "warning"); return; }
           try { identity = await (testDependencies?.launchProbe ?? probeLaunchFile)(candidate.executable); } catch (error) { ctx.ui.notify(`AppPilot apps add refused: ${error instanceof Error ? error.message : "the image identity could not be verified"}.`, "warning"); return; }
-          if (identity.aliasForwarder) { ctx.ui.notify(`AppPilot apps add refused [LAUNCH_ALIAS_FORWARDER]: ${candidate.executable} is a registered app-execution alias; add the packaged app instead.`, "warning"); return; }
+          if (identity.aliasForwarder) {
+            const resolved = await probePackagedLaunchIdentity({
+              alias: path.basename(candidate.executable),
+              packageFullName: identity.packageFullName ?? "",
+              packageFamily: identity.packageFamily ?? "",
+              applicationUserModelId: identity.applicationUserModelId ?? "",
+            }).catch(() => undefined);
+            if (!resolved || !resolved.packageFullName || !resolved.packageFamily || !resolved.applicationUserModelId || !resolved.packagePublisher || !resolved.packageIdentityDigest || !resolved.publisher || !resolved.signer) {
+              ctx.ui.notify("AppPilot apps add refused: the app-execution alias could not be resolved to a verified packaged identity; choose the packaged app or a real classic executable.", "warning"); return;
+            }
+            candidate = resolved;
+            packaged = true;
+            identity = { packageFullName: resolved.packageFullName, packageFamily: resolved.packageFamily, applicationUserModelId: resolved.applicationUserModelId, packagePublisher: resolved.packagePublisher, packageIdentityDigest: resolved.packageIdentityDigest, publisher: resolved.publisher, signer: resolved.signer };
+          }
         }
         const revision = current.revision + 1;
         const entry = buildLaunchCatalogEntry(candidate, identity, revision);
         const confirmed = await ctx.ui.confirm("AppPilot catalog edit", ["Confirm this exact approved application. The model may request only its opaque id and never receives a path.", `App: ${candidate.displayName} (${candidate.id})`, ...(packaged ? [`Package: ${candidate.packageFamily} / ${candidate.applicationUserModelId}`, `Publisher: ${identity.publisher}`] : [`Executable: ${candidate.executable!}`, `SHA-256: ${(identity as LaunchFileIdentity).fileDigest}`]), `Signer: ${identity.signer}`].join("\n"));
         if (!confirmed) { ctx.ui.notify("AppPilot apps add cancelled; no catalog entry was written.", "info"); return; }
-        const result = writeLaunchCatalog(settings.global, path.join(path.dirname(settings.global), "runtime", "app-pilot", "launch-catalog-backup.json"), current, { version: 2, revision, entries: [...current.entries, entry] });
+        const entries = [...current.entries.filter((existing) => existing.descriptor.appId !== entry.descriptor.appId), entry];
+        const result = writeLaunchCatalog(settings.global, path.join(path.dirname(settings.global), "runtime", "app-pilot", "launch-catalog-backup.json"), current, { version: 2, revision, entries });
         if (!result.ok) { ctx.ui.notify(`AppPilot apps add refused [${result.code}]: ${result.message}`, "warning"); return; }
         ctx.ui.notify(`AppPilot approved ${candidate.displayName} (${candidate.id}); the model can request the id only.`, "info");
         return;
@@ -1435,19 +1598,25 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const parts = command.slice("journal acknowledge ".length).trim().split(/\s+/u);
         const [run, attempt, expectedRecordDigest, ...phrase] = parts;
         const confirmation = phrase.join(" ");
-        if (!run || !attempt || !expectedRecordDigest || !confirmation) { ctx.ui.notify("Usage: /app-pilot journal acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>", "warning"); return; }
+        if (!run || !attempt || !expectedRecordDigest || !confirmation) { ctx.ui.notify("Usage: /app-pilot journal acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt> (or /app-pilot journal abandon [latest|run/attempt])", "warning"); return; }
         // A live/starting in-process owner must be drained before its store is reconciled; this
         // is an ownership check on this host, never proof that no other process is live.
         if (runtime) {
           const lifecycle = runtime.lifecycleStatus();
           if (lifecycle.phase === "running" || lifecycle.phase === "starting" || lifecycle.pendingOperations > 0) {
-            ctx.ui.notify("AppPilot journal acknowledgment refused: a live or starting in-process task still owns this runtime; stop it and verify drain first.", "warning");
+            ctx.ui.notify("AppPilot journal acknowledgment refused: a live or starting in-process task still owns this runtime; run /app-pilot stop or /app-pilot disconnect [--recover-orphan] first.", "warning");
             return;
           }
         }
         if (runtime) {
           const result = await runtime.acknowledgeUnknownCustody({ run, attempt, expectedRecordDigest, confirmation });
-          if (!result.acknowledged) { ctx.ui.notify(`AppPilot journal acknowledgment refused (${result.reason ?? "ACKNOWLEDGEMENT_FAILED"}); nothing was cleared.`, "warning"); return; }
+          if (!result.acknowledged) {
+            const reason = result.reason ?? "ACKNOWLEDGEMENT_FAILED";
+            ctx.ui.notify(reason === "HELPER_LIVE" || reason === "WORKER_LIVE"
+              ? `AppPilot journal acknowledgment refused (${reason}): stop the live AppPilot task first with /app-pilot stop or /app-pilot disconnect [--recover-orphan].`
+              : `AppPilot journal acknowledgment refused (${reason}); nothing was cleared.`, "warning");
+            return;
+          }
           retire();
           ctx.ui.notify(`Custody acknowledged as an unknown outcome for ${result.run}/${result.attempt}. The attempt stays held, is never replayed, and a fresh plan/grant is required before any new action.`, "warning");
           return;
@@ -1455,7 +1624,6 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const admin = openJournalAdmin(ctx);
         if (!admin.ok) { ctx.ui.notify(`AppPilot journal acknowledgment refused (${admin.error}).`, "warning"); return; }
         try {
-          if (!admin.beta) { ctx.ui.notify("AppPilot journal acknowledgment refused (BETA_MODE_REQUIRED).", "warning"); return; }
           const result = await admin.journal.acknowledgeUnknownAttempt({ run, attempt, expectedRecordDigest, confirmation });
           retire();
           ctx.ui.notify(`Custody acknowledged as an unknown outcome for ${result.run}/${result.attempt} (record ${result.recordDigest.slice(0, 16)}…). The attempt stays held, is never replayed, and a fresh plan/grant is required before any new action.`, "warning");

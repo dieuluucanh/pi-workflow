@@ -258,6 +258,21 @@ export function resolveLaunchCatalogEntry(catalog: AppPilotLaunchCatalog, opaque
   return entry ? { ok: true, value: entry } : fail("LAUNCH_ENTRY_UNKNOWN", `no approved launch entry ${opaqueId}`);
 }
 
+/** Explicit entry selection: exact id wins, a lone appId variant is accepted, and a stale first entry never masks another variant. */
+export type LaunchEntryResolution =
+  | Readonly<{ ok: true; value: AppPilotLaunchCatalogEntry }>
+  | Readonly<{ ok: false; code: "LAUNCH_ENTRY_UNKNOWN" | "LAUNCH_ENTRY_AMBIGUOUS"; error: string; next?: string }>;
+
+export function resolveLaunchEntryForRequest(catalog: AppPilotLaunchCatalog, request: unknown): LaunchEntryResolution {
+  if (typeof request !== "string" || !ID.test(request)) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_UNKNOWN" as const, error: "launch request must be one bounded app or entry id" });
+  const exact = catalog.entries.find((candidate) => candidate.id === request);
+  if (exact) return Object.freeze({ ok: true as const, value: exact });
+  const variants = catalog.entries.filter((candidate) => candidate.descriptor.appId === request);
+  if (variants.length === 0) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_UNKNOWN" as const, error: `no approved launch entry ${request}; run /app-pilot apps add` });
+  if (variants.length > 1) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_AMBIGUOUS" as const, error: `${variants.length} approved variants match ${request} (${variants.map((variant) => variant.id).join(", ")})`, next: `/app-pilot apps repair ${request}` });
+  return Object.freeze({ ok: true as const, value: variants[0]! });
+}
+
 const HUMAN_EDIT_AUTHORITIES = new WeakSet<object>();
 
 /** Only an explicit human/admin catalog operation holds this opaque token. */

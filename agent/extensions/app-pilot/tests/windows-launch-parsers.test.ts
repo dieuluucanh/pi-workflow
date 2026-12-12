@@ -34,11 +34,11 @@ test("the packaged running/inspect parsers accept only bounded, corroborated fac
     packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
     packageFamily: family,
     packagePublisher: publisher,
+    applicationUserModelId: aumid,
     session: "1",
     status: "Valid",
     publisher,
     signer: "0123456789ABCDEF",
-    aliasForwarder: false,
   });
   const inspection = parseInspectQuery(inspectionText, 42, entry, true);
   assert.equal(inspection?.packageFamily, family);
@@ -47,4 +47,5 @@ test("the packaged running/inspect parsers accept only bounded, corroborated fac
   assert.equal(inspection?.aliasForwarder, undefined);
   assert.equal(parseInspectQuery(inspectionText.replace(family, "Microsoft.Paint_8wekyb3d8bbwe"), 42, entry, true), undefined);
   assert.equal(parseInspectQuery(inspectionText.replace(publisher, "CN=Other"), 42, entry, true), undefined);
+  assert.equal(parseInspectQuery(inspectionText.replace(aumid, `${family}!Other`), 42, entry, true), undefined);
 });

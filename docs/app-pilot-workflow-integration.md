@@ -337,15 +337,20 @@ The one-line matrix package-list exclusion in `.github/workflows/verify.yml` is
 ## Custody, connect/disconnect and input-surface repair (2026-12-11)
 
 - `/connect` now gates on the journal's ack-filtered admission barrier and prints the exact
-  `/app-pilot journal recover` or `journal acknowledge` command. A pre-existing hold still
+  `/app-pilot journal recover`, `journal abandon [latest|run/attempt]`, or
+  `journal acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>` command. A pre-existing hold still
   requires the human's typed acknowledgement; only a fresh proved pre-effect failure is drained
-  automatically.
+  automatically. Recovery does not require beta mode, and an acknowledged attempt remains held
+  forever as evidence: it is never replayed, and a fresh plan/grant is required. Recovery works
+  while AppPilot is disabled; `apps repair` edits only the launch catalog and never clears custody.
 - The connect undo manifest is now field-wise: `/disconnect` restores unchanged AppPilot settings,
   preserves user edits and the launch catalog, reports them, and closes the manifest.
   `disconnect --recover-orphan` is the explicit override when the manifest owner still appears
   live; malformed manifests never block a new connect.
-- Packaged Notepad/Paint are discovered by name and replace the classic alias; `apps add` refuses
-  a registered app-execution alias with `LAUNCH_ALIAS_FORWARDER`.
+- Packaged Notepad/Paint are discovered by name; a registered app-execution alias is resolved to
+  its verified packaged identity instead of being refused, and the real classic
+  `System32\notepad.exe` is not mislabelled as an alias. `/app-pilot apps repair <id>` refreshes a
+  stale catalog entry in place.
 - Input no longer reuses capture's full-window occlusion rule: keyboard input requires
   foreground/no owned modal; pointer points must hit the target. Capture stays strict.
 - The connected session enforces its hard action cap; invalid sessions still fall back to

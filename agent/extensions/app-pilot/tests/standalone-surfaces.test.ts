@@ -539,7 +539,7 @@ test("named launch candidates resolve Notepad, Paint and VS Code only when prese
     env: { SystemRoot: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local", ProgramFiles: "C:\\Program Files" },
     exists: (file) => file.endsWith("notepad.exe") || file.endsWith("Code.exe"),
   });
-  assert.deepEqual(candidates.map((candidate) => candidate.id), ["notepad", "code"]);
+  assert.deepEqual(candidates.map((candidate) => candidate.entryId), ["notepad-win32", "code"]);
   assert.match(candidates[1]!.executable!, /Microsoft VS Code[\\/]Code\.exe$/);
 });
 
@@ -561,8 +561,8 @@ test("a registered packaged Notepad replaces the classic alias without a duplica
     exists: () => true,
     packages: [packaged],
   });
-  assert.deepEqual(candidates.map((candidate) => candidate.id), ["notepad", "mspaint", "code"]);
-  assert.equal(candidates.filter((candidate) => candidate.id === "notepad").length, 1);
+  assert.deepEqual(candidates.map((candidate) => candidate.entryId), ["notepad", "notepad-win32", "mspaint-win32", "code"]);
+  assert.equal(candidates.filter((candidate) => candidate.appId === "notepad").length, 2, "both installed Notepad variants are offered");
   assert.equal(candidates[0]!.identityKind, "packaged");
   assert.equal(candidates[0]!.executable, undefined);
 });
@@ -592,7 +592,7 @@ test("/app-pilot apps add writes the exact catalog entry and undo restores it", 
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test("/app-pilot apps add refuses duplicate, unverified and supervisor entries without writing", async () => {
+test("/app-pilot apps add replaces a duplicate logical app and refuses unverified and supervisor entries without writing", async () => {
   const f = launchCandidateFixture();
   const probe = async () => ({ fileDigest: "a".repeat(64), publisher: "CN=Test", signer: "THUMB" });
   const duplicate = setupExtension({ launchCandidates: [f.candidate], launchProbe: probe, select: () => `Notepad — ${f.candidate.executable}` });
@@ -600,8 +600,8 @@ test("/app-pilot apps add refuses duplicate, unverified and supervisor entries w
     await duplicate.commands["app-pilot"].handler("apps add", duplicate.ctx);
     await duplicate.commands["app-pilot"].handler("apps add", duplicate.ctx);
     const settings = JSON.parse(readFileSync(path.join(duplicate.root, "agent", "settings.json"), "utf8"));
-    assert.equal(settings.workflow.appPilot.launchCatalog.entries.length, 1);
-    assert.match(duplicate.ctx.ui.notices.at(-1), /LAUNCH_CATALOG_ENTRY_DUPLICATE/);
+    assert.equal(settings.workflow.appPilot.launchCatalog.entries.length, 1, "one approved entry per logical app");
+    assert.match(duplicate.ctx.ui.notices.at(-1), /approved Notepad/u);
   } finally { duplicate.dispose(); }
 
   const unsigned = setupExtension({ launchCandidates: [f.candidate], launchProbe: async () => { throw new Error("LAUNCH_SIGNATURE_INVALID"); }, select: () => `Notepad — ${f.candidate.executable}` });
