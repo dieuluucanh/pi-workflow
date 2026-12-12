@@ -273,19 +273,25 @@ recorded in this document and the Workflow CHANGELOG.
   terminal phase,
   the exact plan/review and the HEAD/index baseline before mutating, refuses a
   failed review with `review_retry_requires_review`, and keeps a rejected
-  artifact as `previousPlan`. `/director resume` without a paused child is
+  artifact as `previousPlan`. `/director resume` with no pause scope is
   refused.
-- `/director pause` is **recursive**: it suspends every active owned session at
-  every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up, then
-  keeps each warm session. It records one memory-only scope and the durable run
-  phase `paused`; a `question_pending` pause keeps the open question without
-  prompting it. A cooperative stop is bounded: an unacknowledged stop is
-  `pausing` (with the blocking tools) and resume is refused until it settles.
-  `/director resume` releases the Director-wide scope first, then a single
-  independent pause; several independent pauses require `/director resume
-  <node-id>` or the overlay's `r` on that anchor. Resume only restarts work the
-  scope suspended and now free of every enclosing hold; a warm continuation is
-  role-correct (an Orchestrator finishes its row report, a Planner finishes with
+- `/director pause` is the **Director-wide** pause: it suspends every active
+  owned session at every managed level (Planner→Reviewer, Orchestrator→Builder)
+  bottom-up, then keeps each warm session. It records one memory-only `global`
+  scope and the durable run phase `paused`; a `question_pending` pause keeps the
+  open question without prompting it. The overlay's `p` on the **direct child**
+  is a **subtree** pause instead: it suspends that child and its running
+  descendants but never the root or the run phase. The root row's `p`/`r` is
+  available only in the Director root session. ESC in the Director root
+  composer requests the same Director-wide pause as `/director pause`.
+- A cooperative stop is bounded: an unacknowledged stop is `pausing` (with the
+  blocking tools) and resume is refused until it settles. `/director resume`
+  releases the Director-wide scope first, then a single independent pause;
+  several independent pauses require `/director resume <node-id>` or the
+  overlay's `r` on that anchor. Resume restores **only** the sessions the
+  released scope suspended (a child paused independently stays paused) and only
+  when it is free of every enclosing hold; a warm continuation is role-correct
+  (an Orchestrator finishes its row report, a Planner finishes with
   `plan_ready`). Resume from `question_pending` restores the question and does
   not prompt — answer it with `director_answer`.
 - **No automatic wake while paused.** The guarantee starts at the synchronous
@@ -298,12 +304,14 @@ recorded in this document and the Workflow CHANGELOG.
   the boundary stay in the validated record path; resume settles/delivers the
   one current result before considering a fresh prompt.
 - **Overlay parity.** The `/worktree` overlay consumes the same capability
-  matrix as the slash verbs: `p` pauses the selected coordinator and its
-  subtree (or a leaf); `r` releases only that anchor and cannot bypass an
-  enclosing hold; `a` aborts the whole Director run on the direct child and
-  stops only the selected nested session/round on a nested row; `s` routes
-  through the owning parent's published `control.deliver` and never starts an
-  idle turn. `e` opens the selected row's detail pane; `Esc` closes. Refusals
+  matrix as the slash verbs: `p` routes through the row's owner (root → the
+  Director-wide pause, direct child → that child's subtree, nested row → its
+  owner-published control as a leaf or subtree); `r` releases only that anchor
+  and cannot bypass an enclosing hold; `a` aborts the whole Director run on the
+  direct child and stops only the selected nested session/round on a nested
+  row; `s` routes through the owning parent's published `control.deliver` and
+  never starts an idle turn. `e` opens the selected row's detail pane; `Esc`
+  closes. Refusals
   name their reason.
 - A reload marks a `running`/`paused` run `interrupted` (a live child cannot
   survive the reload), releases its child nodes `cancelled`, and refuses to

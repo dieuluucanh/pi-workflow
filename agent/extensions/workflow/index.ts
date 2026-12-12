@@ -464,6 +464,7 @@ import {
   closeDirectorMilestone,
   createDirectorRun,
   directorCommandTransition,
+  directorRootStatus,
   directorPlanReuse,
   directorSamePlanProvenanceMissing,
   failMilestone,
@@ -499,6 +500,7 @@ import {
   buildOverlayRows,
   createWorktreeOverlayController,
   overlayKeyAction,
+  overlayPauseRoute,
   renderOverlayLines,
   type OverlayTarget,
 } from "./worktree-overlay.ts";
@@ -514,10 +516,14 @@ import {
   acquireTreeScope,
   createTreeControlState,
   planTreeResume,
+  reconcileTreeScope,
+  recordTreePauseResult,
   releaseTreeScopes,
-  settleTreeScope,
+  resumeTargets,
+  scopeAnchorMatches,
+  settleTreeScopeIfComplete,
   shouldDeliverAutomaticWake,
-  type TreePauseScope,
+  type TreePauseResult,
 } from "./director-tree-control.ts";
 import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
 import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
@@ -571,6 +577,10 @@ import {
   type SkippedCheck,
 } from "./orchestrator-evidence.ts";
 import { orchestratorActivity } from "./orchestrator-activity.ts";
+import {
+  composerPauseOwner,
+  directorActivity,
+} from "./director-activity.ts";
 import { createChildUiBridge, type ChildUiBridge } from "./orchestrator-child-ui.ts";
 import {
   ORCHESTRATOR_CHILD_BAND_ENTRY,
@@ -590,6 +600,7 @@ import {
   claimNestedRunCleanup,
   publishNestedRunTopology,
   readNestedRunTopologyTree,
+  nestedResumeBlocker,
   projectNestedSelfPhase,
   reserveNestedRunPort,
   type DirectorNestedRunState,
@@ -2338,6 +2349,8 @@ export default function workflowExtension(
   let orchestratorWorkingMessageOwned = false;
   /** One deterministic pause request at a time; repeated Esc is a no-op. */
   let orchestratorPauseInFlight = false;
+  /** The Director root's own Esc pause guard. */
+  let directorPauseInFlight = false;
   /** Set only inside the child session; suppresses parent-only surfaces. */
   let inProcessChildContext: OrchestratorChildContext | undefined;
   /** v1 `workflow-child` identity for a Director-era child. */
@@ -3901,7 +3914,7 @@ export default function workflowExtension(
   function refreshParentComposer(ctx: ExtensionContext | undefined): void {
     try {
       if (!ctx || isChildSession()) return;
-      if (workflowMode !== "orchestrator") return;
+      if (workflowMode !== "orchestrator" && workflowMode !== "director") return;
       syncOrchestratorComposer(ctx);
     } catch (_e) {
       void _e;
@@ -3916,8 +3929,21 @@ export default function workflowExtension(
    */
   function composerActivity(
     parentCtx?: ExtensionContext,
-  ): ReturnType<typeof orchestratorActivity> {
+  ):
+    | ReturnType<typeof orchestratorActivity>
+    | ReturnType<typeof directorActivity> {
     try {
+      // The Director root owns its own composer line; a Director child session
+      // is an Orchestrator/Planner and keeps the orchestrator projection.
+      if (workflowMode === "director" && !isChildSession()) {
+        return directorActivity({
+          ...(directorRun ? { runPhase: directorRun.phase } : {}),
+          ...(directorChild
+            ? { childPhase: directorChild.state().phase }
+            : {}),
+          escAvailable: workflowEditor !== undefined,
+        });
+      }
       const run = orchestratorRun;
       const child = orchestratorChild?.state();
       const childLive =
@@ -3948,6 +3974,32 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
       return undefined;
+    }
+  }
+
+  /**
+   * The focused editor's Esc route for Director. Repeated presses are ignored
+   * while the first pause is in flight; the pause path is idempotent and never
+   * escalates into an abort.
+   */
+  async function pauseDirectorFromComposer(): Promise<void> {
+    const child = directorChild;
+    if (!child) return;
+    if (directorPauseInFlight) return;
+    directorPauseInFlight = true;
+    try {
+      const result = await pauseDirectorTree("global");
+      if (!result.ok) notifyWorkflow(result.text, "warning");
+      updateStatusIfBound();
+    } catch (error: unknown) {
+      notifyWorkflow(
+        `The Director could not be paused: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        "warning",
+      );
+    } finally {
+      directorPauseInFlight = false;
     }
   }
 
@@ -5079,14 +5131,11 @@ export default function workflowExtension(
           row.status === "failed",
       ).length;
       const childPhase = directorChild?.state().phase;
-      const status =
-        childPhase === "paused"
-          ? "paused"
-          : directorChild !== undefined
-            ? "running"
-            : run.phase === "complete"
-              ? "reported"
-              : "running";
+      const status = directorRootStatus({
+        runPhase: run.phase,
+        childPresent: directorChild !== undefined,
+        ...(childPhase === undefined ? {} : { childPhase }),
+      });
       updateWorktreeNode({
         agentDir: reviewAgentDir(),
         rootId,
@@ -5244,12 +5293,16 @@ export default function workflowExtension(
   }
 
   /**
-   * `paused` is live only while the in-memory child is paused, so a reload can
-   * never leave a childless paused node repainting forever.
+   * `paused` is live while the durable run is paused or the in-memory child is
+   * paused; a root paused by the run phase must keep repainting even when no
+   * child is paused.
    */
   function isTickerLiveStatus(status: WorktreeNodeRecord["status"]): boolean {
     if (status === "paused") {
-      return directorChild?.state().phase === "paused";
+      return (
+        directorRun?.phase === "paused" ||
+        directorChild?.state().phase === "paused"
+      );
     }
     return isLiveStatus(status);
   }
@@ -13651,7 +13704,7 @@ export default function workflowExtension(
           return;
         }
         if (verb === "pause") {
-          const paused = await pauseDirectorChild();
+          const paused = await pauseDirectorTree("global");
           ctx.ui.notify(paused.text, paused.ok ? "info" : "warning");
           return;
         }
@@ -13683,47 +13736,43 @@ export default function workflowExtension(
           ctx.ui.notify(steered.text, steered.ok ? "info" : "warning");
           return;
         }
-        if (["retry", "resume", "abort", "skip"].includes(verb)) {
+        if (verb === "resume") {
+          const target = parsed.kind === "verb" ? parsed.arg : undefined;
+          const identities = new Set<string>();
+          if (target) {
+            identities.add(target);
+            const node = directorOwnedTree().find(
+              (candidate) =>
+                candidate.key === target ||
+                candidate.sessionId === target ||
+                candidate.nodeId === target,
+            );
+            if (node) {
+              identities.add(node.key);
+              identities.add(node.sessionId);
+              if (node.nodeId) identities.add(node.nodeId);
+            }
+            if (
+              target === "root" ||
+              target === directorChildNodeId ||
+              target === directorChildSession?.sessionId
+            ) {
+              if (directorChildNodeId) identities.add(directorChildNodeId);
+              if (directorChildSession?.sessionId) {
+                identities.add(directorChildSession.sessionId);
+              }
+            }
+          }
+          const resumed = await resumeDirectorTree({
+            ...(target ? { target } : {}),
+            identities: [...identities],
+          });
+          ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
+          return;
+        }
+        if (["retry", "abort", "skip"].includes(verb)) {
           const run = directorRun;
           if (!run) return;
-          // `resume <node-id>` targets one anchor; a bare resume keeps the
-          // fixed order (Director-wide first, then a single independent pause).
-          if (verb === "resume" && parsed.kind === "verb" && parsed.arg) {
-            const plan = planTreeResume(directorTreeControl, parsed.arg);
-            if (!plan.ok) {
-              const resumed = await resumeDirectorChild();
-              ctx.ui.notify(
-                plan.anchors?.length
-                  ? `${plan.reason} Anchors: ${plan.anchors.join(", ")}.`
-                  : plan.reason,
-                "warning",
-              );
-              void resumed;
-              return;
-            }
-            const resumed = await resumeDirectorChild(parsed.arg);
-            ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
-            return;
-          }
-          if (verb === "resume" && directorChild?.state().phase === "paused") {
-            const resumed = await resumeDirectorChild();
-            ctx.ui.notify(resumed.text, resumed.ok ? "info" : "warning");
-            return;
-          }
-          if (verb === "resume" && directorChild !== undefined) {
-            ctx.ui.notify(
-              `/director resume refused: the child is ${directorChild?.state().phase}; only a paused child can resume.`,
-              "warning",
-            );
-            return;
-          }
-          if (verb === "resume" && directorChild === undefined) {
-            ctx.ui.notify(
-              "/director resume refused: no paused child. Use /director retry, /director review or start a new run.",
-              "warning",
-            );
-            return;
-          }
           // `/director retry` shares the SAME validated recovery path as the
           // tool: no unvalidated transition, no implicit Planner restart.
           if (verb === "retry") {
@@ -13748,7 +13797,7 @@ export default function workflowExtension(
             );
             return;
           }
-          if (verb !== "resume") {
+          if (verb === "abort" || verb === "skip") {
             const releaseRef =
               directorChild?.state().milestoneRef ?? firstUnresolvedRow(run)?.ref;
             if (releaseRef !== undefined && directorChildSession) {
@@ -20745,34 +20794,88 @@ export default function workflowExtension(
   }
 
   /**
-   * Resume a paused Director child: wait for the abort to settle, mark the
-   * phase running, prompt with the queued note (or a continuation), then run
-   * the same settlement read as dispatch.
+   * Resume one anchored pause scope (or the Director-wide pause first, else the
+   * single independent one).
+   *
+   * The scope plan is resolved FIRST. Direct-child guards (phase, settlement,
+   * drain, markResumed, continuation) apply only when the released scope covers
+   * the direct child; a nested leaf/subtree release only calls its owner's
+   * control and never touches the direct child.
    */
-  async function resumeDirectorChild(
-    note?: string,
+  async function resumeDirectorTree(
+    input: {
+      target?: string;
+      identities?: readonly (string | undefined)[];
+      note?: string;
+    } = {},
   ): Promise<
     | { ok: true; text: string; details?: unknown }
     | { ok: false; code: string; text: string; details?: unknown }
   > {
     const controller = directorChild;
     const child = directorChildSession;
+    const directIdentities = [
+      directorChildNodeId,
+      child?.sessionId,
+    ].filter(
+      (value): value is string =>
+        typeof value === "string" && value.length > 0,
+    );
+    const plan = planTreeResume(directorTreeControl, input.target, [
+      ...(input.identities ?? []),
+      ...directIdentities,
+    ]);
+    if (!plan.ok) {
+      return {
+        ok: false,
+        code: "ambiguous_resume",
+        text: plan.anchors?.length
+          ? `${plan.reason} Anchors: ${plan.anchors.join(", ")}.`
+          : plan.reason,
+      };
+    }
+    const coversDirectChild = plan.scopes.some(
+      (scope) =>
+        scope.kind === "global" ||
+        scopeAnchorMatches(scope, directIdentities),
+    );
+    // Deepest first: a coordinator's owner control resumes its own subtree, so
+    // only the keys this exact scope suspended are touched.
+    const resumeNestedOwners = async (): Promise<void> => {
+      for (const scope of plan.scopes) {
+        const targets = new Set(resumeTargets(scope));
+        if (targets.size === 0) continue;
+        for (const node of [...directorOwnedTree()].reverse()) {
+          if (!targets.has(node.key)) continue;
+          if (!node.control?.resume) continue;
+          try {
+            await node.control.resume(scope.scopeId);
+          } catch {
+            /* one owner's refusal must not strand the rest */
+          }
+        }
+      }
+    };
+    if (!coversDirectChild) {
+      // Nested-only release: no direct-child phase, settlement, drain or
+      // continuation. A running direct child neither refuses nor blocks it.
+      await resumeNestedOwners();
+      releaseTreeScopes(directorTreeControl, plan.scopes);
+      updateStatusIfBound();
+      return {
+        ok: true,
+        text: `Resumed ${input.target ?? plan.scopes[0]?.anchor ?? "the pause"}.`,
+      };
+    }
     if (!controller || !child) {
       return { ok: false, code: "state", text: "No Director child is bound." };
     }
     const phase = controller.state().phase;
-    if (phase === "question_pending") {
-      return {
-        ok: false,
-        code: "state",
-        text: "The Planner is awaiting an answer; use director_answer instead of resuming.",
-      };
-    }
     if (phase !== "paused") {
       return {
         ok: false,
         code: "state",
-        text: `The Planner is ${phase}, not paused.`,
+        text: `The ${controller.state().kind} is ${phase}, not paused.`,
       };
     }
     if (!directorPauseSettled) {
@@ -20798,25 +20901,13 @@ export default function workflowExtension(
     if (controller.state().phase === "question_pending") {
       const restored = controller.markResumed();
       if (!restored.ok) return { ok: false, code: "state", text: restored.error };
+      releaseTreeScopes(directorTreeControl, plan.scopes);
       directorPauseSettled = true;
       persistState();
       updateStatusIfBound();
       return {
         ok: true,
         text: "Resumed; the open question is still waiting for director_answer.",
-      };
-    }
-    // Resume only what these controls suspended, in the fixed order: the
-    // Director-wide scope first, then a single independent pause. Anything
-    // else is ambiguous and names its anchors instead of guessing.
-    const resumePlan = planTreeResume(directorTreeControl);
-    if (!resumePlan.ok) {
-      return {
-        ok: false,
-        code: "ambiguous_resume",
-        text: resumePlan.anchors?.length
-          ? `${resumePlan.reason} Anchors: ${resumePlan.anchors.join(", ")}.`
-          : resumePlan.reason,
       };
     }
     // A terminal report written between the pause and this resume must be
@@ -20826,36 +20917,30 @@ export default function workflowExtension(
       controller.state().milestoneRef,
     );
     if (!drained.ok) return drained;
-    const liveNested = directorChildSession?.readNestedRunState?.();
-    if (
-      controller.state().kind === "orchestrator" &&
-      liveNested?.pendingWork === true
-    ) {
-      return {
-        ok: false,
-        code: "waiting",
-        text: "The Orchestrator is waiting on nested Build work; nothing to resume. Wait for its report.",
-      };
-    }
-    const resumeScopes: TreePauseScope[] = resumePlan.scopes;
-    for (const scope of resumeScopes) {
-      for (const node of [...directorOwnedTree()].reverse()) {
-        if (!node.control?.resume) continue;
-        try {
-          await node.control.resume(scope.scopeId);
-        } catch {
-          /* the direct child's own resume below is the authoritative path */
-        }
+    const liveNested = child.readNestedRunState?.();
+    if (controller.state().kind === "orchestrator") {
+      // Exact predicate: a retained/paused Build is no longer active work, so
+      // it must not block the resume that is about to continue it. A genuinely
+      // executing Build, a registered continuity wake or an owed receipt still
+      // refuses; `pendingWork` alone is too broad because it includes the
+      // paused child term.
+      const blocker = nestedResumeBlocker(liveNested);
+      if (blocker !== undefined) {
+        return {
+          ok: false,
+          code: "waiting",
+          text: `The Orchestrator is waiting on nested Build work (${blocker}); nothing to resume. Wait for its report.`,
+        };
       }
     }
+    await resumeNestedOwners();
     const resumed = controller.markResumed();
     if (!resumed.ok) {
       return { ok: false, code: "state", text: resumed.error };
     }
-    if (resumeScopes.length > 0) {
-      releaseTreeScopes(directorTreeControl, resumeScopes);
-    }
-    if (directorRun) {
+    const releasedGlobal = plan.scopes.some((scope) => scope.kind === "global");
+    releaseTreeScopes(directorTreeControl, plan.scopes);
+    if (releasedGlobal && directorRun) {
       const running = directorCommandTransition(directorRun, "resume-phase");
       if (running.ok && running.value.phase !== directorRun.phase) {
         directorRun = running.value;
@@ -20872,7 +20957,7 @@ export default function workflowExtension(
       role === "orchestrator"
         ? "Continue the assigned row from where you stopped. Keep your task-local TODO list current, then finish with the row report."
         : "Continue the assigned milestone from where you stopped. Finish with plan_ready or a question.";
-    const text = note?.trim() || directorChildQueuedNote || fallbackText;
+    const text = input.note?.trim() || directorChildQueuedNote || fallbackText;
     directorChildQueuedNote = undefined;
     return launchDirectorChildTurn({
       ref: controller.state().milestoneRef,
@@ -20955,8 +21040,14 @@ export default function workflowExtension(
     return { ok: true, text: "Instruction delivered to the live child." };
   }
 
-  /** Pause a running Director child: mark paused, then cooperatively stop it. */
-  async function pauseDirectorChild(): Promise<{
+  /**
+   * Pause one Director tree scope.
+   *
+   * `global` is the Director-wide pause (root row, `/director pause`): it is the
+   * only kind that writes the durable run phase. `subtree` anchors at the
+   * direct child (overlay `p` on that row) and leaves the root untouched.
+   */
+  async function pauseDirectorTree(kind: "global" | "subtree"): Promise<{
     ok: boolean;
     text: string;
     details?: unknown;
@@ -20977,6 +21068,17 @@ export default function workflowExtension(
         text: `The child is ${phase}; only an active turn or a pending question can be paused.`,
       };
     }
+    // The Director-wide pause is the durable run phase. Validate and keep the
+    // next value BEFORE mutating the child, so a refused transition changes
+    // nothing. A subtree pause never writes the root's phase.
+    let pausedRun: typeof directorRun;
+    if (kind === "global" && directorRun) {
+      const paused = directorCommandTransition(directorRun, "pause");
+      if (!paused.ok) {
+        return { ok: false, text: `/director pause refused: ${paused.reason}` };
+      }
+      pausedRun = paused.value;
+    }
     const marked = controller.markPaused();
     if (!marked.ok) return { ok: false, text: marked.error };
     // Both automatic-wake owners must stop: the nudge coordinator AND the
@@ -20985,49 +21087,96 @@ export default function workflowExtension(
     directorContinuation?.cancel();
     directorContinuation = undefined;
     directorWakeEpoch += 1;
-    // One global scope covers the direct child and every live descendant the
-    // owner graph reports. The durable run phase records the pause; the scope
-    // ledger records WHO suspended what (memory-only, reload = interrupted).
     const ownedTree = directorOwnedTree();
     const childKey =
-      directorChildNodeId ??
-      (child as { sessionId?: string }).sessionId ??
-      "director-child";
+      directorChildNodeId ?? child.sessionId ?? "director-child";
     const acq = acquireTreeScope(directorTreeControl, {
-      kind: "global",
-      anchor: "root",
-      nodeKeys: [childKey, ...ownedTree.map((node) => node.key)],
+      kind,
+      anchor: kind === "global" ? "root" : childKey,
+      // The global scope owns the root identity; a subtree owns only itself
+      // and its descendants. `suspendedKeys` starts empty and is filled from
+      // the real control results below.
+      nodeKeys: [
+        ...(kind === "global" ? ["root"] : []),
+        childKey,
+        ...ownedTree.map((node) => node.key),
+      ],
     });
-    const scopeId = acq.ok ? acq.scope.scopeId : "global";
-    if (directorRun) {
-      const paused = directorCommandTransition(directorRun, "pause");
-      if (paused.ok) {
-        directorRun = paused.value;
-        persistState();
-      }
+    if (!acq.ok) return { ok: false, text: acq.reason };
+    const scope = acq.scope;
+    const scopeId = scope.scopeId;
+    if (pausedRun !== undefined) {
+      directorRun = pausedRun;
+      persistState();
     }
     // Bottom-up: suspend the nested sessions through the control their OWNER
-    // published, never by reaching into another instance's session.
+    // published, never by reaching into another instance's session. One
+    // failure is recorded and the loop continues: the remaining owners still
+    // get their chance, and the scope stays pausing until it is proved.
     for (const node of [...ownedTree].reverse()) {
       if (!node.control?.pause) continue;
+      let pauseResult: TreePauseResult;
       try {
-        await node.control.pause(scopeId);
-      } catch {
-        /* the direct child's own stop below is the authoritative path */
+        const result = await node.control.pause(scopeId);
+        if (!result.ok) {
+          pauseResult = {
+            ok: false,
+            reason: result.reason,
+            ...(result.blocking === undefined
+              ? {}
+              : { blocking: result.blocking }),
+          };
+        } else if (result.status === "settled") {
+          pauseResult = { ok: true, status: "settled" };
+        } else if (result.status === "pausing") {
+          pauseResult = {
+            ok: true,
+            status: "pausing",
+            ...(result.blocking === undefined
+              ? {}
+              : { blocking: result.blocking }),
+          };
+        } else {
+          pauseResult = {
+            ok: true,
+            status: "noop",
+            reason:
+              result.status === "noop"
+                ? result.reason
+                : `the owner returned ${result.status}`,
+          };
+        }
+      } catch (error: unknown) {
+        pauseResult = {
+          ok: false,
+          reason: error instanceof Error ? error.message : String(error),
+        };
       }
+      recordTreePauseResult(directorTreeControl, scopeId, node.key, pauseResult);
     }
+    const blockerText = (): string => {
+      if (scope.blockingKeys.length === 0) return "";
+      const parts = scope.blockingKeys.map((key) =>
+        scope.blockingDetail[key]
+          ? `${key} (${scope.blockingDetail[key]})`
+          : key,
+      );
+      return ` Still pausing: ${parts.join(", ")}.`;
+    };
     // A pending question owns no turn: freezing it needs no abort, and resume
     // must restore the question without prompting.
     if (phase === "question_pending") {
       const settled = settlePlannerRecord(controller.state().milestoneRef);
+      settleTreeScopeIfComplete(scope, true);
       return {
         ok: true,
-        text: `${settled.text} The open question is preserved; answer it with director_answer.`,
+        text: `${settled.text} The open question is preserved; answer it with director_answer.${blockerText()}`,
         details: settled.details,
       };
     }
     // Cooperative and bounded: a timeout is `pausing`, never success. The
     // paused phase stays recorded; resume refuses until settlement is proved.
+    const turnAtPause = controller.state().turnToken;
     const stop = requestChildStop(child, {
       timeoutMs: DIRECTOR_PAUSE_SETTLE_MS,
       pendingToolCalls: () => child.pendingToolCalls?.() ?? [],
@@ -21035,34 +21184,55 @@ export default function workflowExtension(
         directorChild === controller &&
         controller.state().turnToken === turnAtPause,
     });
-    const turnAtPause = controller.state().turnToken;
     const evidence = await stop.evidence;
     if (evidence.status === "settled") {
       directorPauseSettled = true;
-      settleTreeScope(directorTreeControl, scopeId, true);
+      settleTreeScopeIfComplete(scope, true);
       const settled = settlePlannerRecord(controller.state().milestoneRef);
       return {
         ok: true,
-        text: `${settled.text} Paused ${1 + ownedTree.filter((node) => node.active).length} active session(s).`,
+        text: `${settled.text} Paused ${scope.suspendedKeys.length + 1} session(s).${blockerText()}`,
         details: settled.details,
       };
     }
     directorPauseSettled = false;
-    settleTreeScope(directorTreeControl, scopeId, false);
     if (evidence.status === "unconfirmed") {
+      recordTreePauseResult(directorTreeControl, scopeId, childKey, {
+        ok: false,
+        reason: "the child turn changed while pausing",
+      });
       return {
         ok: false,
         text: "The child turn changed while pausing; no pause transition was recorded.",
       };
     }
+    recordTreePauseResult(directorTreeControl, scopeId, childKey, {
+      ok: true,
+      status: "pausing",
+      ...(evidence.blocking.length === 0
+        ? {}
+        : { blocking: evidence.blocking }),
+    });
     void stop.settledLater.then((settledLate) => {
-      if (settledLate) directorPauseSettled = true;
+      if (!settledLate) return;
+      directorPauseSettled = true;
+      reconcileTreeScope(directorTreeControl, scopeId, {
+        nodes: directorOwnedTree().map((node) => ({
+          key: node.key,
+          sessionId: node.sessionId,
+          phase: node.phase,
+        })),
+        directSettled: true,
+      });
+      updateStatusIfBound();
     });
     const blocking =
-      evidence.blocking.length > 0 ? ` (blocking: ${evidence.blocking.join(", ")})` : "";
+      evidence.blocking.length > 0
+        ? ` (blocking: ${evidence.blocking.join(", ")})`
+        : "";
     return {
       ok: true,
-      text: `Director child paused; its turn is still settling${blocking}. Resume is refused until the stop is proved.`,
+      text: `Director child paused; its turn is still settling${blocking}. Resume is refused until the stop is proved.${blockerText()}`,
       details: { pausePending: true, blocking: evidence.blocking },
     };
   }
@@ -21140,6 +21310,7 @@ export default function workflowExtension(
                   : []),
               ],
               ownedRoles: ["planner", "orchestrator"],
+              ownsRoot: !isChildSession() && directorRun !== undefined,
             });
           const ownedTreeNodeFor = (target: OverlayTarget) => {
             const ids = new Set(
@@ -21159,58 +21330,112 @@ export default function workflowExtension(
             actions: {
               pause: async (target, scope) => {
                 const id = target.id;
-                if (
-                  scope === "global" ||
-                  target.kind === "direct" ||
-                  id === directorChildNodeId
-                ) {
-                  const result = await pauseDirectorChild();
+                // Root owns the Director-wide pause; the direct child owns a
+                // subtree pause; every nested row is reached ONLY through the
+                // control its owner published.
+                const route = overlayPauseRoute(target);
+                if (route === "global") {
+                  const result = await pauseDirectorTree("global");
+                  return result.text;
+                }
+                if (route === "subtree") {
+                  const result = await pauseDirectorTree("subtree");
                   return result.text;
                 }
                 const node = ownedTreeNodeFor(target);
                 const control = node?.control;
                 if (!control?.pause) return `Nothing to pause at ${id}.`;
+                const key = node?.key ?? id;
                 const acq = acquireTreeScope(directorTreeControl, {
-                  kind: "leaf",
-                  anchor: id,
-                  nodeKeys: [id, target.sessionId].filter(
+                  kind: scope === "subtree" ? "subtree" : "leaf",
+                  anchor: key,
+                  nodeKeys: [
+                    id,
+                    target.sessionId,
+                    target.nodeId,
+                    node?.key,
+                    node?.sessionId,
+                  ].filter(
                     (value): value is string =>
                       typeof value === "string" && value.length > 0,
                   ),
                 });
                 if (!acq.ok) return acq.reason;
-                const result = await control.pause(acq.scope.scopeId);
-                if (!result.ok || result.status === "noop") {
+                let result: Awaited<ReturnType<typeof control.pause>>;
+                try {
+                  result = await control.pause(acq.scope.scopeId);
+                } catch (error: unknown) {
+                  const reason =
+                    error instanceof Error ? error.message : String(error);
+                  recordTreePauseResult(directorTreeControl, acq.scope.scopeId, key, {
+                    ok: false,
+                    reason,
+                  });
+                  return `Pausing ${id} failed: ${reason}.`;
+                }
+                if (!result.ok) {
+                  recordTreePauseResult(directorTreeControl, acq.scope.scopeId, key, {
+                    ok: false,
+                    reason: result.reason,
+                    ...(result.blocking === undefined
+                      ? {}
+                      : { blocking: result.blocking }),
+                  });
+                  return result.reason;
+                }
+                if (result.status === "noop") {
                   if (!acq.joined) {
                     releaseTreeScopes(directorTreeControl, [acq.scope]);
                   }
-                  return result.ok ? result.reason : result.reason;
+                  return result.reason;
                 }
                 if (result.status === "settled") {
-                  settleTreeScope(directorTreeControl, acq.scope.scopeId, true);
+                  recordTreePauseResult(
+                    directorTreeControl,
+                    acq.scope.scopeId,
+                    key,
+                    { ok: true, status: "settled" },
+                  );
+                  settleTreeScopeIfComplete(acq.scope, true);
+                  return `Paused ${id}.`;
                 }
-                return result.status === "pausing"
-                  ? `Pausing ${id}${result.blocking?.length ? ` (${result.blocking.join(", ")})` : ""}.`
-                  : `Paused ${id}.`;
+                if (result.status === "pausing") {
+                  recordTreePauseResult(
+                    directorTreeControl,
+                    acq.scope.scopeId,
+                    key,
+                    {
+                      ok: true,
+                      status: "pausing",
+                      ...(result.blocking === undefined
+                        ? {}
+                        : { blocking: result.blocking }),
+                    },
+                  );
+                  return `Pausing ${id}${
+                    result.blocking?.length
+                      ? ` (${result.blocking.join(", ")})`
+                      : ""
+                  }.`;
+                }
+                recordTreePauseResult(
+                  directorTreeControl,
+                  acq.scope.scopeId,
+                  key,
+                  {
+                    ok: true,
+                    status: "noop",
+                    reason: `the owner returned ${result.status}`,
+                  },
+                );
+                return `The owner of ${id} returned ${result.status}.`;
               },
               resume: async (target) => {
-                if (target.id === "root" || target.kind === "direct") {
-                  const result = await resumeDirectorChild();
-                  return result.text;
-                }
-                const plan = planTreeResume(directorTreeControl, target.id);
-                if (!plan.ok) return plan.reason;
-                const node = ownedTreeNodeFor(target);
-                const control = node?.control;
-                if (!control?.resume) return `Nothing to resume at ${target.id}.`;
-                const result = await control.resume(
-                  plan.scopes[0]?.scopeId ?? "",
-                );
-                if (!result.ok) return result.reason;
-                releaseTreeScopes(directorTreeControl, plan.scopes);
-                return result.status === "noop"
-                  ? result.reason
-                  : `Resumed ${target.id}.`;
+                const result = await resumeDirectorTree({
+                  target: target.id,
+                  identities: [target.id, target.sessionId, target.nodeId],
+                });
+                return result.text;
               },
               abort: async (target) => {
                 if (target.kind === "direct") {
@@ -21543,6 +21768,9 @@ export default function workflowExtension(
       sampledAt: Date.now(),
       ...(run?.runId === undefined ? {} : { nativeRunId: run.runId }),
       ...(run?.phase === undefined ? {} : { phase: String(run.phase) }),
+      ...(childPhase === undefined ? {} : { childPhase }),
+      activeWork: childLive,
+      owesReceipt,
       pendingWork,
       pendingWake,
       identity: {
@@ -25172,7 +25400,10 @@ export default function workflowExtension(
         editor = new WorkflowTabEditor(tui, theme, kb, {
           activity: () => composerActivity(currentSessionCtx ?? undefined),
           onEscConsumed: (action) => {
-            if (action === "pause") void pauseOrchestratorFromComposer();
+            if (action !== "pause") return;
+            const owner = composerPauseOwner(workflowMode);
+            if (owner === "director") void pauseDirectorFromComposer();
+            else if (owner === "orchestrator") void pauseOrchestratorFromComposer();
           },
         });
         workflowEditor = editor;
@@ -32075,6 +32306,7 @@ export default function workflowExtension(
     // old ticker, widget, working message or Esc route pointing at a dead run.
     orchestratorDialogActive = false;
     orchestratorPauseInFlight = false;
+    directorPauseInFlight = false;
     try {
       workflowEditor?.disposeStatus();
     } catch (_e) {

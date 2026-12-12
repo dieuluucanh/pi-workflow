@@ -51,6 +51,27 @@ export type DirectorRunPhase =
 
 export type DirectorGate = "roadmap" | "milestone";
 
+export type DirectorRootStatus = "running" | "paused" | "reported";
+
+/**
+ * The root worktree row's status projection.
+ *
+ * Only the durable run phase may mark the root paused: a pause scoped to the
+ * direct child (or any nested session) leaves the root running. `childPhase`
+ * is accepted because the caller already has it, but it never promotes the
+ * root; a completed run with no bound child is reported instead.
+ */
+export function directorRootStatus(input: {
+  runPhase: DirectorRunPhase | string;
+  childPresent: boolean;
+  childPhase?: string;
+}): DirectorRootStatus {
+  if (input.runPhase === "paused") return "paused";
+  if (input.childPresent) return "running";
+  if (input.runPhase === "complete") return "reported";
+  return "running";
+}
+
 export interface DirectorCommitOutcome {
   state: "committed" | "uncommitted" | "skipped";
   reason?: string;

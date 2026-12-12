@@ -26,8 +26,32 @@ import {
   publishNestedRunControl,
   claimNestedRunControl,
   hasNestedRunControl,
+  nestedResumeBlocker,
   projectNestedSelfPhase,
 } from "./director-nested-run-port.ts";
+
+test("a retained/paused child does not block resume; active work, a wake or a receipt does", () => {
+  const base = {
+    sampledAt: 1,
+    pendingWork: true,
+    pendingWake: false,
+    identity: {},
+  };
+  assert.equal(nestedResumeBlocker(undefined), undefined);
+  assert.equal(
+    nestedResumeBlocker({ ...base, activeWork: false, owesReceipt: false }),
+    undefined,
+  );
+  assert.equal(nestedResumeBlocker({ ...base, activeWork: true }), "active child");
+  assert.equal(
+    nestedResumeBlocker({ ...base, pendingWake: true }),
+    "registered wake",
+  );
+  assert.equal(
+    nestedResumeBlocker({ ...base, owesReceipt: true }),
+    "owed receipt",
+  );
+});
 
 test("the projector publishes a busy Planner and hides a genuinely idle one", () => {
   assert.deepEqual(

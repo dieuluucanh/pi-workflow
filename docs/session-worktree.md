@@ -163,11 +163,15 @@ failed row cannot claim a live wait.
   select, `p` pause, `r` resume, `a` abort, `s` steer, `e` details,
   `Esc` close). The overlay panel paints a distinct background; selection is
   tracked by node id and survives refresh, and effects are serialized so a
-  repeated key cannot retarget an action. `p`/`r` address the selected
-  coordinator (and its subtree) or a leaf; `a` is the whole Director run on the
+  repeated key cannot retarget an action. `p`/`r` address the selected row
+  through its owner: the root row (root session only) is the Director-wide
+  pause, the direct child is that child's subtree, and a nested row is a
+  leaf/subtree through the control its owner published. Resume restores only
+  the sessions that scope suspended. `a` is the whole Director run on the
   direct child and stops only that nested session/round on a nested row; `s` is
   routed through the owning parent's published `control.deliver`. Rows held by
-  a pause name that scope and its resume route. `/worktree status` prints the
+  a pause name that scope (`Director-wide pause`, `pause subtree:<anchor>`,
+  `pause leaf:<anchor>`) and its resume route. `/worktree status` prints the
   full/active-path status (it is not the compact projection), `/worktree tree`
   the full tree (max 40 rows), and `/worktree show <nodeId>` one node's detail
   (session file, progress, refs). A failed Director child stops automatic

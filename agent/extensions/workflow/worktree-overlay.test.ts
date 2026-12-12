@@ -11,6 +11,7 @@ import {
   buildOverlayRows,
   createWorktreeOverlayController,
   overlayKeyAction,
+  overlayPauseRoute,
   paintOverlayLine,
   renderOverlayLines,
   resolveOverlayAction,
@@ -266,6 +267,101 @@ test("a hold recorded on the session id is found on the store row", () => {
   const decision = resolveOverlayAction("resume", build, control);
   assert.equal(decision.ok, false);
   assert.equal(decision.reason.includes("enclosing"), true);
+});
+
+test("a subtree pause at the Orchestrator lets it resume while the Build stays enclosed", () => {
+  const control = createTreeControlState();
+  const scope = acquireTreeScope(control, {
+    kind: "subtree",
+    anchor: "orch-1",
+    nodeKeys: ["orch-1", "build-1"],
+  });
+  if (scope.ok) settleTreeScope(control, scope.scope.scopeId, true);
+  const rows = buildOverlayRows({ ...baseInput(), control });
+  const orch = rows.find((row) => row.id === "orch-1");
+  const build = rows.find((row) => row.id === "build-1");
+  assert.ok(orch && build);
+  assert.equal(resolveOverlayAction("resume", orch, control).ok, true);
+  const refused = resolveOverlayAction("resume", build, control);
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /enclosing/);
+});
+
+test("a scope anchored at a session id matches its node-id row", () => {
+  const control = createTreeControlState();
+  const scope = acquireTreeScope(control, {
+    kind: "subtree",
+    anchor: "s-orch",
+    nodeKeys: ["s-orch", "build-1"],
+  });
+  if (scope.ok) settleTreeScope(control, scope.scope.scopeId, true);
+  const rows = buildOverlayRows({
+    ...baseInput(),
+    control,
+    view: view([
+      { id: "orch-1", status: "running", sessionId: "s-orch" },
+      { id: "build-1", status: "running", depth: 1 },
+    ]),
+    runtime: [
+      { key: "orch-1", sessionId: "s-orch", role: "orchestrator" as const, phase: "running", active: true, depth: 0 },
+      { key: "build-1", role: "builder" as const, phase: "running", active: true, depth: 1 },
+    ],
+  });
+  const orch = rows.find((row) => row.id === "orch-1");
+  assert.ok(orch);
+  assert.equal(resolveOverlayAction("resume", orch, control).ok, true);
+});
+
+test("a nested coordinator pauses through its owner, never the direct child", () => {
+  const rows = buildOverlayRows({
+    view: view([
+      { id: "orch-1", status: "running" },
+      { id: "nested-orch", status: "running", depth: 1 },
+      { id: "build-2", status: "running", depth: 2 },
+    ]),
+    runtime: [
+      { key: "orch-1", sessionId: "s-orch", role: "orchestrator" as const, phase: "running", active: true, depth: 0 },
+      { key: "nested-orch", sessionId: "s-nested", role: "orchestrator" as const, phase: "running", active: true, depth: 1, parentSessionId: "s-orch" },
+      { key: "build-2", sessionId: "s-build", role: "builder" as const, phase: "running", active: true, depth: 2, parentSessionId: "s-nested" },
+    ],
+    control: createTreeControlState(),
+    ownedNodeIds: ["orch-1"],
+    ownedRoles: ["planner", "orchestrator"],
+  });
+  const nested = rows.find((row) => row.id === "nested-orch");
+  assert.ok(nested);
+  assert.equal(nested.kind, "nested");
+  assert.equal(nested.coordinator, true);
+  assert.equal(
+    resolveOverlayAction("pause", nested, createTreeControlState()).scope,
+    "subtree",
+  );
+  assert.equal(overlayPauseRoute(nested), "nested");
+});
+
+test("the root row is a control target only when the root session owns it", () => {
+  const control = createTreeControlState();
+  const rootView = view([{ id: "root", status: "running", role: "root" }]);
+  const ownedRows = buildOverlayRows({
+    view: rootView,
+    runtime: [],
+    control,
+    ownsRoot: true,
+  });
+  const root = ownedRows[0];
+  assert.ok(root);
+  assert.equal(root.kind, "root");
+  assert.equal(overlayPauseRoute(root), "global");
+  assert.equal(resolveOverlayAction("pause", root, control).scope, "global");
+
+  const childRows = buildOverlayRows({
+    view: rootView,
+    runtime: [],
+    control,
+    ownsRoot: false,
+  });
+  assert.equal(childRows[0]?.kind, "historical");
+  assert.equal(resolveOverlayAction("pause", childRows[0]!, control).ok, false);
 });
 
 test("the key table maps navigation, controls and Esc", () => {

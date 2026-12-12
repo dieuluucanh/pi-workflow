@@ -14,8 +14,11 @@ import {
   nodeHeldBy,
   nodeHeldByAny,
   planTreeResume,
+  reconcileTreeScope,
+  recordTreePauseResult,
   releaseTreeScopes,
   resolveTreeAction,
+  scopeAnchorMatches,
   scopeLabelsFor,
   scopeLabelsForAny,
   settleTreeScope,
@@ -269,6 +272,147 @@ test("a failed acknowledgement never counts as a live pause", () => {
     assert.equal(nodeHeldBy(state, "rev-1"), undefined);
     assert.equal(planTreeResume(state).ok, false);
   }
+});
+
+test("a pause records only the nodes it actually suspended", () => {
+  const state = createTreeControlState();
+  const acq = acquireTreeScope(state, {
+    kind: "subtree",
+    anchor: "orch-1",
+    nodeKeys: ["orch-1"],
+  });
+  assert.equal(acq.ok, true);
+  if (!acq.ok) return;
+  recordTreePauseResult(state, acq.scope.scopeId, "build-1", {
+    ok: true,
+    status: "settled",
+  });
+  recordTreePauseResult(state, acq.scope.scopeId, "build-2", {
+    ok: true,
+    status: "pausing",
+    blocking: ["bash"],
+  });
+  recordTreePauseResult(state, acq.scope.scopeId, "build-3", {
+    ok: false,
+    reason: "refused",
+  });
+  recordTreePauseResult(state, acq.scope.scopeId, "build-4", {
+    ok: true,
+    status: "noop",
+    reason: "already paused",
+  });
+  assert.deepEqual(acq.scope.suspendedKeys, ["build-1"]);
+  assert.deepEqual([...acq.scope.blockingKeys].sort(), ["build-2", "build-3"]);
+  assert.match(acq.scope.blockingDetail["build-2"] ?? "", /bash/);
+  assert.equal(acq.scope.blockingDetail["build-4"], undefined);
+});
+
+test("a joined scope merges newly suspended keys and never drops old ones", () => {
+  const state = createTreeControlState();
+  const first = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "a",
+    nodeKeys: ["a"],
+  });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  recordTreePauseResult(state, first.scope.scopeId, "a", {
+    ok: true,
+    status: "settled",
+  });
+  const second = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "a",
+    nodeKeys: ["b"],
+    suspendedKeys: ["b"],
+  });
+  assert.equal(second.ok, true);
+  if (!second.ok) return;
+  assert.equal(second.joined, true);
+  assert.deepEqual(first.scope.suspendedKeys, ["a", "b"]);
+});
+
+test("a blocked scope is re-observed and settles only when proved", () => {
+  const state = createTreeControlState();
+  const acq = acquireTreeScope(state, {
+    kind: "subtree",
+    anchor: "orch",
+    nodeKeys: ["orch"],
+  });
+  assert.equal(acq.ok, true);
+  if (!acq.ok) return;
+  recordTreePauseResult(state, acq.scope.scopeId, "build", {
+    ok: true,
+    status: "pausing",
+    blocking: ["bash"],
+  });
+  assert.equal(acq.scope.state, "pausing");
+  const before = planTreeResume(state, "orch");
+  assert.equal(before.ok, false);
+  assert.match(before.reason, /still pausing/);
+  assert.equal(
+    reconcileTreeScope(state, acq.scope.scopeId, {
+      nodes: [{ key: "build", phase: "paused" }],
+      directSettled: true,
+    }),
+    true,
+  );
+  assert.deepEqual(acq.scope.suspendedKeys, ["build"]);
+  assert.deepEqual(acq.scope.blockingKeys, []);
+  assert.equal(acq.scope.state, "paused");
+});
+
+test("a scope anchored at a session id matches its node-id row", () => {
+  const state = createTreeControlState();
+  const leaf = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "s-build",
+    nodeKeys: ["s-build"],
+  });
+  assert.equal(leaf.ok, true);
+  if (leaf.ok) settleTreeScope(state, leaf.scope.scopeId, true);
+  assert.equal(
+    scopeAnchorMatches(leaf.ok ? leaf.scope : ({} as never), [
+      "s-build",
+      "build-node",
+    ]),
+    true,
+  );
+  const plan = planTreeResume(state, "build-node", ["s-build", "build-node"]);
+  assert.equal(plan.ok, true);
+  assert.equal(plan.scopes[0]?.anchor, "s-build");
+});
+
+test("a descendant target cannot release its enclosing subtree", () => {
+  const state = createTreeControlState();
+  const subtree = acquireTreeScope(state, {
+    kind: "subtree",
+    anchor: "s-orch",
+    nodeKeys: ["s-orch", "build-1"],
+  });
+  const leaf = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "build-1",
+    nodeKeys: ["build-1"],
+  });
+  if (subtree.ok) settleTreeScope(state, subtree.scope.scopeId, true);
+  if (leaf.ok) settleTreeScope(state, leaf.scope.scopeId, true);
+  const plan = planTreeResume(state, "build-1");
+  assert.equal(plan.ok, false);
+  assert.deepEqual(plan.anchors, ["s-orch"]);
+});
+
+test("the Director-wide scope owns the root identity", () => {
+  const state = createTreeControlState();
+  const global = acquireTreeScope(state, {
+    kind: "global",
+    anchor: "root",
+    nodeKeys: ["root", "orch-1"],
+  });
+  assert.equal(global.ok, true);
+  if (global.ok) settleTreeScope(state, global.scope.scopeId, true);
+  assert.deepEqual(scopeLabelsFor(state, "root"), ["Director-wide pause"]);
+  assert.equal(nodeHeldByAny(state, ["root"])?.kind, "global");
 });
 
 test("an automatic wake is withheld while paused or after a newer epoch", () => {

@@ -213,7 +213,14 @@ export interface TreePauseScope {
   kind: "global" | "subtree" | "leaf";
   /** `root` for the Director-wide scope, else the anchor node key. */
   anchor: string;
+  /** Every node this scope holds (enclosing-hold checks). */
   nodeKeys: string[];
+  /** Only the nodes this scope actually suspended (resume targets). */
+  suspendedKeys: string[];
+  /** Nodes whose pause is requested but not yet acknowledged. */
+  blockingKeys: string[];
+  /** Bounded reason per blocking key (tool names or a refusal). */
+  blockingDetail: Record<string, string>;
   createdAt: number;
   state: "pausing" | "paused" | "resuming" | "failed";
 }
@@ -232,6 +239,8 @@ export interface AcquireScopeInput {
   kind: "global" | "subtree" | "leaf";
   anchor: string;
   nodeKeys: readonly string[];
+  /** Keys already proven suspended; results extend this after acquisition. */
+  suspendedKeys?: readonly string[];
   now?: number;
 }
 
@@ -255,6 +264,12 @@ export function acquireTreeScope(
     for (const key of input.nodeKeys) {
       if (!existing.nodeKeys.includes(key)) existing.nodeKeys.push(key);
     }
+    for (const key of input.suspendedKeys ?? []) {
+      if (!existing.suspendedKeys.includes(key)) existing.suspendedKeys.push(key);
+      const blocker = existing.blockingKeys.indexOf(key);
+      if (blocker >= 0) existing.blockingKeys.splice(blocker, 1);
+      delete existing.blockingDetail[key];
+    }
     return { ok: true, scope: existing, joined: true };
   }
   const scope: TreePauseScope = {
@@ -262,6 +277,9 @@ export function acquireTreeScope(
     kind: input.kind,
     anchor: input.anchor,
     nodeKeys: [...new Set(input.nodeKeys)],
+    suspendedKeys: [...new Set(input.suspendedKeys ?? [])],
+    blockingKeys: [],
+    blockingDetail: {},
     createdAt: input.now ?? Date.now(),
     state: "pausing",
   };
@@ -277,7 +295,119 @@ export function settleTreeScope(
 ): void {
   const scope = state.scopes.find((candidate) => candidate.scopeId === scopeId);
   if (!scope) return;
-  scope.state = settled ? "paused" : "failed";
+  if (settled) {
+    scope.state = "paused";
+    scope.blockingKeys = [];
+    scope.blockingDetail = {};
+  } else {
+    scope.state = "failed";
+  }
+}
+
+/** One pause result, narrowed to what the ledger needs to record. */
+export type TreePauseResult =
+  | { ok: true; status: "settled" }
+  | { ok: true; status: "pausing"; blocking?: readonly string[] }
+  | { ok: true; status: "noop"; reason?: string }
+  | { ok: false; reason: string; blocking?: string };
+
+/**
+ * Record what one owner control actually did for a node.
+ *
+ * `settled` is the only result that makes the node a resume target. A `noop`
+ * means the node was already paused independently and is not ours to resume,
+ * so it is deliberately not recorded. `pausing`/failure stay blockers until a
+ * later re-observation proves the owner paused.
+ */
+export function recordTreePauseResult(
+  state: TreeControlState,
+  scopeId: string,
+  key: string,
+  result: TreePauseResult,
+): void {
+  const scope = state.scopes.find((candidate) => candidate.scopeId === scopeId);
+  if (!scope || key === "") return;
+  if (!scope.nodeKeys.includes(key)) scope.nodeKeys.push(key);
+  if (result.ok && result.status === "settled") {
+    if (!scope.suspendedKeys.includes(key)) scope.suspendedKeys.push(key);
+    const blocker = scope.blockingKeys.indexOf(key);
+    if (blocker >= 0) scope.blockingKeys.splice(blocker, 1);
+    delete scope.blockingDetail[key];
+    return;
+  }
+  if (result.ok && result.status === "noop") return;
+  if (!scope.blockingKeys.includes(key)) scope.blockingKeys.push(key);
+  scope.blockingDetail[key] = result.ok
+    ? `pausing${result.blocking?.length ? ` (${result.blocking.join(", ")})` : ""}`
+    : result.reason;
+}
+
+/** The nodes a released scope may resume, in the order they were suspended. */
+export function resumeTargets(scope: TreePauseScope): string[] {
+  return [...scope.suspendedKeys];
+}
+
+/** True when a scope's anchor is one of a row's identities. */
+export function scopeAnchorMatches(
+  scope: TreePauseScope,
+  identities: readonly (string | undefined)[],
+): boolean {
+  return identities.some(
+    (identity) => identity !== undefined && identity !== "" && identity === scope.anchor,
+  );
+}
+
+/**
+ * Re-observe a pausing scope against the current owner topology.
+ *
+ * A blocked key becomes a resume target once its owner reports `paused` (or
+ * the node is gone). The scope settles only when the direct side is settled
+ * and no blocker remains; otherwise it stays `pausing` so resume keeps
+ * refusing instead of releasing unverified work.
+ */
+export function reconcileTreeScope(
+  state: TreeControlState,
+  scopeId: string,
+  input: {
+    nodes: readonly {
+      key?: string;
+      sessionId?: string;
+      phase?: string;
+    }[];
+    directSettled?: boolean;
+  },
+): boolean {
+  const scope = state.scopes.find((candidate) => candidate.scopeId === scopeId);
+  if (!scope) return false;
+  for (const key of [...scope.blockingKeys]) {
+    const node = input.nodes.find(
+      (candidate) => candidate.key === key || candidate.sessionId === key,
+    );
+    if (node === undefined || node.phase === "paused") {
+      if (!scope.suspendedKeys.includes(key)) scope.suspendedKeys.push(key);
+      scope.blockingKeys = scope.blockingKeys.filter((value) => value !== key);
+      delete scope.blockingDetail[key];
+    }
+  }
+  if (input.directSettled !== false && scope.blockingKeys.length === 0) {
+    scope.state = "paused";
+    return true;
+  }
+  scope.state = "pausing";
+  return false;
+}
+
+/** Settle a scope only when the direct side and every descendant are proved. */
+export function settleTreeScopeIfComplete(
+  scope: TreePauseScope,
+  directSettled: boolean,
+): boolean {
+  if (directSettled && scope.blockingKeys.length === 0) {
+    scope.state = "paused";
+    return true;
+  }
+  scope.state = "pausing";
+  return false;
 }
 
 export interface ResumePlan {
@@ -298,13 +428,36 @@ export interface ResumePlan {
 export function planTreeResume(
   state: TreeControlState,
   target?: string,
+  identities: readonly (string | undefined)[] = [],
 ): ResumePlan {
   const live = state.scopes.filter(
     (scope) => scope.state === "pausing" || scope.state === "paused",
   );
+  const pausingRefusal = (scope: TreePauseScope): ResumePlan | undefined => {
+    if (scope.state !== "pausing") return undefined;
+    const blockers =
+      scope.blockingKeys.length > 0
+        ? scope.blockingKeys
+            .map((key) =>
+              scope.blockingDetail[key]
+                ? `${key} (${scope.blockingDetail[key]})`
+                : key,
+            )
+            .join(", ")
+        : "the direct child";
+    return {
+      scopes: [],
+      ok: false,
+      reason: `The pause anchored at ${scope.anchor} is still pausing: ${blockers}. Wait for it to settle.`,
+      anchors: [scope.anchor],
+    };
+  };
   if (target !== undefined && target !== "root") {
     const scope = live.find(
-      (candidate) => candidate.anchor === target || candidate.scopeId === target,
+      (candidate) =>
+        candidate.anchor === target ||
+        candidate.scopeId === target ||
+        scopeAnchorMatches(candidate, identities),
     );
     if (!scope) {
       return {
@@ -328,6 +481,8 @@ export function planTreeResume(
         anchors: [enclosing.anchor],
       };
     }
+    const settling = pausingRefusal(scope);
+    if (settling) return settling;
     return {
       scopes: [scope],
       ok: true,
@@ -336,6 +491,8 @@ export function planTreeResume(
   }
   const global = live.find((scope) => scope.kind === "global");
   if (global) {
+    const settling = pausingRefusal(global);
+    if (settling) return settling;
     return {
       scopes: [global],
       ok: true,
@@ -343,8 +500,11 @@ export function planTreeResume(
     };
   }
   if (live.length === 1) {
+    const only = live[0] as TreePauseScope;
+    const settling = pausingRefusal(only);
+    if (settling) return settling;
     return {
-      scopes: [live[0] as TreePauseScope],
+      scopes: [only],
       ok: true,
       reason: "Release the only independent pause.",
     };
@@ -414,7 +574,7 @@ export function nodeHeldByAny(
     if (!scope) continue;
     if (
       scope.kind === "global" ||
-      (scope.kind === "subtree" && !present.includes(scope.anchor))
+      (scope.kind === "subtree" && !scopeAnchorMatches(scope, present))
     ) {
       return scope;
     }

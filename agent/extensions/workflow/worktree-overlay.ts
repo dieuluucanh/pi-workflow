@@ -26,6 +26,7 @@ import {
   availableTreeActions,
   nodeHeldByAny,
   resolveTreeAction,
+  scopeAnchorMatches,
   scopeLabelsForAny,
   type TreeControlAction,
   type TreeControlState,
@@ -82,6 +83,12 @@ export interface OverlayInput {
   ownedNodeIds?: readonly string[];
   /** Roles this session may act on. */
   ownedRoles?: readonly NestedRunRole[];
+  /**
+   * True only in the Director root session. It promotes the stored root row
+   * from history to a real control target; a child session must never control
+   * the root's Director-wide pause.
+   */
+  ownsRoot?: boolean;
 }
 
 /**
@@ -144,6 +151,8 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
     node: OverlayRuntimeNode | undefined,
     stored: WorktreeViewRow | undefined,
   ): TreeRowKind => {
+    // The root row is controllable only from the Director root itself.
+    if (input.ownsRoot === true && stored?.node.role === "root") return "root";
     if (!node) return stored ? "historical" : "foreign";
     if (node.depth === 0) return isOwned(node) ? "direct" : "foreign";
     if (isUnderDirect(node)) return "nested";
@@ -237,6 +246,20 @@ export function overlayKeyAction(
   return undefined;
 }
 
+/** Which Director tree authority owns a row's pause key. */
+export type OverlayPauseRoute = "global" | "subtree" | "nested";
+
+/**
+ * Route a pause by row kind, never by the matrix scope alone: a nested
+ * coordinator resolves to `subtree` but must still pause through its owner
+ * control, not the direct child.
+ */
+export function overlayPauseRoute(row: Pick<OverlayRow, "kind">): OverlayPauseRoute {
+  if (row.kind === "root") return "global";
+  if (row.kind === "direct") return "subtree";
+  return "nested";
+}
+
 export interface OverlayDecision {
   ok: boolean;
   /** The row id the decision applies to. */
@@ -255,13 +278,15 @@ export function resolveOverlayAction(
   row: OverlayRow,
   control: TreeControlState,
 ): OverlayDecision {
-  const enclosing = nodeHeldByAny(control, [row.id, row.sessionId]);
+  const enclosing = nodeHeldByAny(control, [row.id, row.sessionId, row.nodeId]);
   // A global pause always encloses a nested row. A subtree pause encloses its
-  // descendants, but its own anchor is the exact scope that may resume.
+  // descendants, but its own anchor (matched by any row identity) is the exact
+  // scope that may resume.
   const enclosingHold =
     enclosing !== undefined &&
     (enclosing.kind === "global" ||
-      (enclosing.kind === "subtree" && enclosing.anchor !== row.id));
+      (enclosing.kind === "subtree" &&
+        !scopeAnchorMatches(enclosing, [row.id, row.sessionId, row.nodeId])));
   const decision = resolveTreeAction({
     action,
     rowKind: row.kind,
@@ -282,7 +307,7 @@ export function resolveOverlayAction(
 
 /** Keys the selected row currently accepts, for the hint line. */
 export function hintFor(row: OverlayRow, control: TreeControlState): string {
-  const enclosing = nodeHeldByAny(control, [row.id, row.sessionId]);
+  const enclosing = nodeHeldByAny(control, [row.id, row.sessionId, row.nodeId]);
   const actions = availableTreeActions({
     rowKind: row.kind,
     ...(row.phase === undefined ? {} : { phase: row.phase }),
@@ -291,7 +316,8 @@ export function hintFor(row: OverlayRow, control: TreeControlState): string {
     enclosingHold:
       enclosing !== undefined &&
       (enclosing.kind === "global" ||
-        (enclosing.kind === "subtree" && enclosing.anchor !== row.id)),
+        (enclosing.kind === "subtree" &&
+          !scopeAnchorMatches(enclosing, [row.id, row.sessionId, row.nodeId]))),
     settling: row.settling,
   });
   if (actions.length === 0) return "no actions for this row";

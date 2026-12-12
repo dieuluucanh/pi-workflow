@@ -56,7 +56,33 @@ export interface DirectorNestedRunState {
   pendingWork: boolean;
   /** True while a bounded child continuity wake is registered. */
   pendingWake: boolean;
+  /** The Orchestrator's own Build child phase, when one is bound. */
+  childPhase?: string;
+  /**
+   * True while an owned descendant is actually executing
+   * (`starting`/`running`/`settling`). A paused descendant is false.
+   */
+  activeWork?: boolean;
+  /** True while a reported/accepted row still owes the parent a receipt. */
+  owesReceipt?: boolean;
   identity: DirectorNestedOwnerIdentity;
+}
+
+/**
+ * Why resuming an Orchestrator must still wait, if at all.
+ *
+ * `pendingWork` alone cannot answer this: it also counts a retained/paused
+ * child, which is exactly what a resume continues. Only genuinely active work,
+ * a registered continuity wake or an owed receipt block the resume.
+ */
+export function nestedResumeBlocker(
+  state: DirectorNestedRunState | undefined,
+): "active child" | "registered wake" | "owed receipt" | undefined {
+  if (!state) return undefined;
+  if (state.activeWork === true) return "active child";
+  if (state.pendingWake === true) return "registered wake";
+  if (state.owesReceipt === true) return "owed receipt";
+  return undefined;
 }
 
 export type DirectorNestedRunReader = () =>

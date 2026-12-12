@@ -15,6 +15,7 @@ import {
   createDirectorRun,
   directorCommandTransition,
   directorPlanReuse,
+  directorRootStatus,
   directorSamePlanProvenanceMissing,
   retryDirectorRow,
   failMilestone,
@@ -26,6 +27,37 @@ import {
   type DirectorRunCaps,
 } from "./director-run.ts";
 import { buildWorkflowReport } from "./director-protocol.ts";
+
+test("the root worktree status follows the run phase, not a paused child", () => {
+  assert.equal(
+    directorRootStatus({
+      runPhase: "paused",
+      childPresent: true,
+      childPhase: "paused",
+    }),
+    "paused",
+  );
+  assert.equal(
+    directorRootStatus({
+      runPhase: "running",
+      childPresent: true,
+      childPhase: "paused",
+    }),
+    "running",
+  );
+  assert.equal(
+    directorRootStatus({ runPhase: "running", childPresent: false }),
+    "running",
+  );
+  assert.equal(
+    directorRootStatus({ runPhase: "complete", childPresent: false }),
+    "reported",
+  );
+  assert.equal(
+    directorRootStatus({ runPhase: "complete", childPresent: true }),
+    "running",
+  );
+});
 
 const caps: DirectorRunCaps = {
   maxMilestones: 3,

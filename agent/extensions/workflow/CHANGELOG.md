@@ -1,3 +1,29 @@
+## Unreleased — Director tree pause scoping and root Esc pause (2026-12-11)
+
+- **A child pause is a subtree pause, not the Director-wide pause.** The
+  overlay's `p` on the direct child acquires a `subtree` scope anchored at that
+  child and never writes the run phase, so the root store row stays `running`.
+  The root row's `p`/`r` (Director root session only) and
+  `/director pause|resume` keep the `global` scope.
+- **Resume restores exactly what the released scope suspended.** Scopes record
+  the real owner-control results (`suspendedKeys`/`blockingKeys`); an
+  independently paused child is not resumed, a still-`pausing` scope refuses
+  resume and names its blockers, and `reconcileTreeScope` settles it once the
+  owners acknowledge. `/director resume <node-id>` now targets that anchor
+  instead of using the text as a prompt note, and a nested-scope resume no
+  longer runs the direct child's phase/settlement guards.
+- **A paused Build no longer blocks its Orchestrator's resume.**
+  `DirectorNestedRunState` publishes `childPhase`/`activeWork`/`owesReceipt`, so
+  only genuinely executing nested work, a registered wake or an owed receipt
+  refuses; the retained paused child is what resume continues.
+- **ESC pause in the Director root composer.** The composer border advertises
+  `ESC to pause` while a Director child is active; ESC requests the
+  Director-wide pause, repeats are swallowed while held, and the Orchestrator
+  ESC route is unchanged. New pure `director-activity.ts`.
+- **Tests/docs:** tree-control, overlay, activity, run-status and nested-port
+  tests; README, `docs/director.md`, `docs/session-worktree.md` and the package
+  `files`/test inventory.
+
 ## Unreleased — Director review routing: roadmap review and child delegation (2026-12-11)
 
 - **`/director review` is roadmap-only and writable.** It reviews
