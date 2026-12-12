@@ -33,6 +33,7 @@
 
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 
 import {
   WORKTREE_CHILD_ROLES,
@@ -100,6 +101,7 @@ export interface WorktreeSessionManager {
   appendSessionInfo?(name: string): string;
   appendCustomEntry?(customType: string, data?: unknown): string;
   getSessionFile?(): string | undefined;
+  getSessionId?(): string;
 }
 
 export interface WorktreePrepared {
@@ -503,7 +505,203 @@ export function recordWorktreeActivity(input: {
   });
 }
 
-/** Convenience wrapper for non-terminal status writes (`paused`/`running`). */
+/** A resume refusal the caller can report without parsing prose. */
+export class WorktreeResumeError extends Error {
+  readonly code:
+    | "worktree_resume_path"
+    | "worktree_resume_missing"
+    | "worktree_resume_identity"
+    | "worktree_resume_terminal";
+  constructor(
+    message: string,
+    code:
+      | "worktree_resume_path"
+      | "worktree_resume_missing"
+      | "worktree_resume_identity"
+      | "worktree_resume_terminal",
+  ) {
+    super(message);
+    this.name = "WorktreeResumeError";
+    this.code = code;
+  }
+}
+
+/**
+ * Open the EXISTING file-backed manager for one child session.
+ *
+ * The file must live inside this root's `sessions/` directory, exist, and (once
+ * opened) report the expected session id. A pre-open path check cannot know the
+ * id, so ownership is verified on the opened manager.
+ */
+export function openChildSessionManager(
+  sdk: unknown,
+  input: {
+    cwd: string;
+    sessionsDir: string;
+    sessionId: string;
+    sessionFile: string;
+  },
+): WorktreeSessionManager {
+  const holder = sdk as { SessionManager?: { open?: unknown } };
+  const open = holder.SessionManager?.open;
+  if (typeof open !== "function") {
+    throw new Error("the SDK does not expose SessionManager.open");
+  }
+  const sessionsDir = path.resolve(input.sessionsDir);
+  const sessionFile = path.resolve(input.sessionFile);
+  const relative = path.relative(sessionsDir, sessionFile);
+  if (
+    relative === "" ||
+    relative.startsWith("..") ||
+    path.isAbsolute(relative)
+  ) {
+    throw new WorktreeResumeError(
+      `session file ${input.sessionFile} is outside ${input.sessionsDir}`,
+      "worktree_resume_path",
+    );
+  }
+  if (!fs.existsSync(sessionFile)) {
+    throw new WorktreeResumeError(
+      `session file ${input.sessionFile} does not exist`,
+      "worktree_resume_missing",
+    );
+  }
+  const manager = (
+    open as (
+      file: string,
+      dir?: string,
+      cwd?: string,
+    ) => WorktreeSessionManager
+  ).call(holder.SessionManager, sessionFile, sessionsDir, input.cwd);
+  if (!manager || typeof manager !== "object") {
+    throw new Error("SessionManager.open returned no manager");
+  }
+  const actual = manager.getSessionId?.();
+  if (actual !== undefined && actual !== input.sessionId) {
+    throw new WorktreeResumeError(
+      `session file ${input.sessionFile} belongs to ${actual}, not ${input.sessionId}`,
+      "worktree_resume_identity",
+    );
+  }
+  return manager;
+}
+
+export interface PrepareResumedChildSessionInput {
+  agentDir: string;
+  rootId: string;
+  cwd: string;
+  nodeId: string;
+  sessionFile: string;
+  /**
+   * Operator-authorized revival of a node released `failed`/`cancelled` (e.g.
+   * the startup release). The revival is written only after the session opens,
+   * and provenance is appended to the session ledger.
+   */
+  reviveTerminal?: boolean;
+}
+
+export interface ResumedChildSession {
+  /** The node as read (still terminal until `finalize` revives it). */
+  readonly node: WorktreeNodeRecord;
+  readonly sessionId: string;
+  readonly sessionManager: (
+    sdk: unknown,
+    sessionId: string,
+  ) => WorktreeSessionManager;
+  readonly finalize: (sessionFile?: string) => WorktreeNodeRecord;
+  readonly release: (status: WorktreeTerminalStatus) => void;
+}
+
+/**
+ * Prepare a handle that re-opens one persisted child session instead of
+ * allocating a new node. The terminal disposition is first-wins by default:
+ * `reviveTerminal` is the only way back, and it records why in the ledger.
+ */
+export function prepareResumedChildSession(
+  input: PrepareResumedChildSessionInput,
+): ResumedChildSession {
+  const rootId = sanitizeWorktreeId(input.rootId);
+  if (!rootId) throw new Error("invalid worktree root id");
+  const cwd = validateWorktreePath(input.cwd);
+  if (!cwd) throw new Error(`invalid worktree cwd: ${String(input.cwd)}`);
+  const nodeId = sanitizeWorktreeId(input.nodeId);
+  if (!nodeId) throw new Error("invalid worktree node id");
+  const sessionFile = validateWorktreePath(input.sessionFile);
+  if (!sessionFile) throw new Error("invalid session file");
+  const node = readNode(input.agentDir, rootId, nodeId);
+  if (!node) {
+    throw new WorktreeResumeError(
+      `worktree node ${nodeId} does not exist in ${rootId}`,
+      "worktree_resume_missing",
+    );
+  }
+  if (node.role === "root") {
+    throw new WorktreeResumeError(
+      `worktree node ${nodeId} is the root, not a child`,
+      "worktree_resume_identity",
+    );
+  }
+  const paths = worktreeStorePaths(input.agentDir, rootId);
+  if (isTerminalStatus(node.status) && input.reviveTerminal !== true) {
+    throw new WorktreeResumeError(
+      `worktree node ${nodeId} is already ${node.status}; an operator resume must explicitly revive it`,
+      "worktree_resume_terminal",
+    );
+  }
+  let createdManager: WorktreeSessionManager | undefined;
+  const sessionManager = (
+    sdk: unknown,
+    sessionId: string,
+  ): WorktreeSessionManager => {
+    const manager = openChildSessionManager(sdk, {
+      cwd,
+      sessionsDir: paths.sessionsDir,
+      sessionId,
+      sessionFile,
+    });
+    createdManager = manager;
+    return manager;
+  };
+  const finalize = (file?: string): WorktreeNodeRecord => {
+    const current = readNode(input.agentDir, rootId, nodeId) ?? node;
+    const resolved = file ?? sessionFile;
+    if (isTerminalStatus(current.status)) {
+      if (input.reviveTerminal !== true) return current;
+      try {
+        createdManager?.appendCustomEntry?.("worktree-resume", {
+          from: current.status,
+          at: Date.now(),
+          sessionFile: resolved,
+        });
+      } catch {
+        /* provenance is best-effort; the status write still happens */
+      }
+    }
+    return writeNode(input.agentDir, rootId, {
+      ...current,
+      status: "running",
+      sessionFile: resolved,
+      updatedAt: Date.now(),
+    });
+  };
+  const release = (status: WorktreeTerminalStatus): void => {
+    const current = readNode(input.agentDir, rootId, nodeId) ?? node;
+    if (isTerminalStatus(current.status)) return;
+    writeNode(input.agentDir, rootId, {
+      ...current,
+      status,
+      updatedAt: Date.now(),
+    });
+  };
+  return {
+    node,
+    sessionId: node.sessionId,
+    sessionManager,
+    finalize,
+    release,
+  };
+}
+
 export function setWorktreeNodeStatus(input: {
   agentDir: string;
   rootId: string;

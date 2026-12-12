@@ -414,6 +414,7 @@ export function retryDirectorRow(
   delete rest.consumedTurnToken;
   delete rest.settlementCursor;
   delete rest.orchestratorRunId;
+  delete rest.pause;
   return {
     ok: true,
     value: {

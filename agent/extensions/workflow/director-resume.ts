@@ -17,6 +17,13 @@ import {
   type DirectorMilestone,
   type DirectorRun,
 } from "./director-run.ts";
+import {
+  resolveModelPlan,
+  type ModelLimits,
+  type ModelLimitsLookup,
+  type ModelPlanRef,
+  type ModelPlanResult,
+} from "./orchestrator-model-plan.ts";
 
 export interface DirectorResumeLiveChild {
   attemptId: string;
@@ -154,6 +161,32 @@ function refsForId(
     }
   }
   return [...refs];
+}
+
+/**
+ * Resolve the model a Director child should run on from the CURRENT profile.
+ *
+ * The model-plan resolver only knows the two execution roles, so a Planner
+ * maps to its nearest execution role (`builder`, the Read/Explore-capable
+ * role) and the error text still says "Planner". An Orchestrator maps to
+ * `orchestrator` directly.
+ */
+export function resolveDirectorChildModelPlan(input: {
+  kind: "planner" | "orchestrator";
+  roleModel?: ModelPlanRef | null;
+  fallbackModel?: ModelLimits | null;
+  lookupLimits?: (ref: {
+    provider: string;
+    id: string;
+  }) => ModelLimitsLookup | undefined;
+}): ModelPlanResult {
+  return resolveModelPlan({
+    role: input.kind === "planner" ? "builder" : "orchestrator",
+    roleName: input.kind === "planner" ? "Planner" : "Orchestrator",
+    roleModel: input.roleModel,
+    fallbackModel: input.fallbackModel,
+    lookupLimits: input.lookupLimits,
+  });
 }
 
 /**

@@ -14,10 +14,12 @@ import { fakeSdk } from "./test-support.ts";
 import { createInProcessChildSession } from "./in-process-child.ts";
 import {
   prepareChildSession,
+  prepareResumedChildSession,
   prepareWorktreeNode,
   recordWorktreeActivity,
   setWorktreeNodeStatus,
   updateWorktreeNode,
+  WorktreeResumeError,
 } from "./worktree-session.ts";
 import { listNodes, readNode, writeNode, worktreeStorePaths } from "./worktree-store.ts";
 import { WORKTREE_NODE_ENTRY } from "./worktree-ledger.ts";
@@ -528,6 +530,161 @@ test("prepareChildSession persists the node when asked and skips the parent chec
       persistNode: false,
     });
     assert.equal(disabled.node, undefined);
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("prepareResumedChildSession reopens the existing file and revives a terminal node explicitly", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const rootId = "root-resume";
+    const prepared = prepareChildSession({
+      agentDir: tmp.agentDir,
+      rootId,
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+      parentNodeId: "root",
+      persistNode: true,
+    });
+    const paths = worktreeStorePaths(tmp.agentDir, rootId);
+    const file = path.join(paths.sessionsDir, `${prepared.sessionId}.jsonl`);
+    fs.writeFileSync(
+      file,
+      `${JSON.stringify({ type: "session", id: prepared.sessionId })}\n`,
+    );
+    prepared.finalize(file);
+    prepared.release("failed");
+    assert.equal(
+      readNode(tmp.agentDir, rootId, prepared.nodeId as string)?.status,
+      "failed",
+    );
+
+    const provenance: Array<[string, unknown]> = [];
+    const resumeSdk = {
+      SessionManager: {
+        open: (opened: string) => ({
+          getSessionFile: () => opened,
+          getSessionId: () => prepared.sessionId,
+          appendCustomEntry: (customType: string, data?: unknown) => {
+            provenance.push([customType, data]);
+            return "entry";
+          },
+        }),
+      },
+    };
+    const resumed = prepareResumedChildSession({
+      agentDir: tmp.agentDir,
+      rootId,
+      cwd: tmp.cwd,
+      nodeId: prepared.nodeId as string,
+      sessionFile: file,
+      reviveTerminal: true,
+    });
+    const manager = resumed.sessionManager(resumeSdk, prepared.sessionId);
+    assert.equal(manager.getSessionFile?.(), file);
+    resumed.finalize();
+    assert.equal(
+      readNode(tmp.agentDir, rootId, prepared.nodeId as string)?.status,
+      "running",
+    );
+    assert.equal(provenance[0]?.[0], "worktree-resume");
+    assert.equal(
+      (provenance[0]?.[1] as { from?: string } | undefined)?.from,
+      "failed",
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("prepareResumedChildSession refuses a terminal node, a foreign path and a wrong owner", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const rootId = "root-resume-refuse";
+    const prepared = prepareChildSession({
+      agentDir: tmp.agentDir,
+      rootId,
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner",
+      task: "plan",
+      parentNodeId: "root",
+      persistNode: true,
+    });
+    const paths = worktreeStorePaths(tmp.agentDir, rootId);
+    const file = path.join(paths.sessionsDir, `${prepared.sessionId}.jsonl`);
+    fs.writeFileSync(file, "\n");
+    prepared.finalize(file);
+    prepared.release("failed");
+    assert.throws(
+      () =>
+        prepareResumedChildSession({
+          agentDir: tmp.agentDir,
+          rootId,
+          cwd: tmp.cwd,
+          nodeId: prepared.nodeId as string,
+          sessionFile: file,
+        }),
+      (error: unknown) =>
+        error instanceof WorktreeResumeError &&
+        error.code === "worktree_resume_terminal",
+    );
+
+    // A fresh non-terminal node for the path/identity refusals.
+    const live = prepareChildSession({
+      agentDir: tmp.agentDir,
+      rootId,
+      cwd: tmp.cwd,
+      role: "planner",
+      title: "[wt] planner 2",
+      task: "plan",
+      parentNodeId: "root",
+      persistNode: true,
+    });
+    const liveFile = path.join(paths.sessionsDir, `${live.sessionId}.jsonl`);
+    fs.writeFileSync(liveFile, "\n");
+    live.finalize(liveFile);
+    const outside = path.join(tmp.root, "outside.jsonl");
+    fs.writeFileSync(outside, "\n");
+    const resumed = prepareResumedChildSession({
+      agentDir: tmp.agentDir,
+      rootId,
+      cwd: tmp.cwd,
+      nodeId: live.nodeId as string,
+      sessionFile: outside,
+    });
+    const anySdk = {
+      SessionManager: {
+        open: (opened: string) => ({
+          getSessionFile: () => opened,
+          getSessionId: () => "someone-else",
+        }),
+      },
+    };
+    assert.throws(
+      () => resumed.sessionManager(anySdk, live.sessionId),
+      (error: unknown) =>
+        error instanceof WorktreeResumeError &&
+        error.code === "worktree_resume_path",
+    );
+    const owned = prepareResumedChildSession({
+      agentDir: tmp.agentDir,
+      rootId,
+      cwd: tmp.cwd,
+      nodeId: live.nodeId as string,
+      sessionFile: liveFile,
+    });
+    assert.throws(
+      () => owned.sessionManager(anySdk, live.sessionId),
+      (error: unknown) =>
+        error instanceof WorktreeResumeError &&
+        error.code === "worktree_resume_identity",
+    );
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });
   }

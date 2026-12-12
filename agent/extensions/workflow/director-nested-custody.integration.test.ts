@@ -743,7 +743,20 @@ test("a failed settlement stops automatic repetition until the operator retries"
     assert.equal(wakes.length, 0, "a typed failure never wakes the model");
 
     const modelRetry = await callTool(fixture, "director_retry");
-    assert.equal(modelRetry.details.code, "operator_recovery_required");
+    assert.equal(modelRetry.details.code, "not_eligible");
+    const pausedRun = rootWorkflowState(fixture).directorRun as {
+      phase?: string;
+      rows?: Array<Record<string, unknown>>;
+    };
+    assert.equal(pausedRun.phase, "paused", "a resumable failure pauses the run");
+    const pause = pausedRun.rows?.[0]?.pause as
+      | { reason?: unknown }
+      | undefined;
+    assert.equal(
+      typeof pause?.reason,
+      "string",
+      "the pause records why it stopped",
+    );
     assert.equal(
       ((rootWorkflowState(fixture).directorRun as { rows?: Array<Record<string, unknown>> })
         ?.rows?.[0]?.status),

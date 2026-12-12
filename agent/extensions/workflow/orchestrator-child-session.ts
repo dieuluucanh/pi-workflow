@@ -364,6 +364,11 @@ export interface CreateOrchestratorChildInput {
    * Orchestrator child marker on top and returns the same manager.
    */
   sessionManager?: (sdk: unknown, sessionId: string) => unknown;
+  /**
+   * Operator resume of an EXISTING child session: the manager already carries
+   * the lineage/child markers, so this factory must not append them again.
+   */
+  resume?: { sessionId: string; nodeId: string; sessionFile: string };
   /** Child-extension teardown, run after `AgentSession.dispose()`. */
   onDispose?: () => void;
   loadSdk?: () => Promise<unknown>;
@@ -478,9 +483,11 @@ export async function createOrchestratorBuildChild(
       const manager = input.sessionManager
         ? input.sessionManager(sdk, sessionId)
         : sdk.SessionManager.inMemory(input.cwd, { id: sessionId });
-      (manager as {
-        appendCustomEntry?: (customType: string, data?: unknown) => unknown;
-      }).appendCustomEntry?.(ORCHESTRATOR_CHILD_ENTRY, input.context);
+      if (input.resume === undefined) {
+        (manager as {
+          appendCustomEntry?: (customType: string, data?: unknown) => unknown;
+        }).appendCustomEntry?.(ORCHESTRATOR_CHILD_ENTRY, input.context);
+      }
       return manager;
     },
     sessionId: buildSessionId,
@@ -587,6 +594,10 @@ export interface CreateWorkflowChildInput {
   uiContext?: unknown;
   sessionId?: string;
   sessionManager?: (sdk: unknown, sessionId: string) => unknown;
+  /** SDK same-model retries for this child (0–2). */
+  providerRetries?: number;
+  /** Operator resume of an existing child session (see CreateOrchestratorChildInput). */
+  resume?: { sessionId: string; nodeId: string; sessionFile: string };
   onDispose?: () => void;
   loadSdk?: () => Promise<unknown>;
   /** Builder only: the validated row contract. */
@@ -624,6 +635,7 @@ export async function createWorkflowChild(
         : { parentToolSurface: input.parentToolSurface }),
       ...(input.uiContext === undefined ? {} : { uiContext: input.uiContext }),
       ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      ...(input.resume === undefined ? {} : { resume: input.resume }),
       ...(input.onDispose === undefined ? {} : { onDispose: input.onDispose }),
       ...(input.loadSdk === undefined ? {} : { loadSdk: input.loadSdk }),
       sessionManager: (sdk, sessionId) => {
@@ -709,14 +721,19 @@ export async function createWorkflowChild(
       const manager = input.sessionManager
         ? input.sessionManager(sdk, sessionId)
         : sdk.SessionManager.inMemory(input.cwd, { id: sessionId });
-      writeWorkflowChildEntry(
-        manager as {
-          appendCustomEntry(customType: string, data?: unknown): string;
-        },
-        input.lineage,
-      );
+      if (input.resume === undefined) {
+        writeWorkflowChildEntry(
+          manager as {
+            appendCustomEntry(customType: string, data?: unknown): string;
+          },
+          input.lineage,
+        );
+      }
       return manager;
     },
+    ...(input.providerRetries === undefined
+      ? {}
+      : { providerRetries: input.providerRetries }),
     ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
     sessionId,
     ...(nestedRunLease === undefined ? {} : { nestedRunLease }),

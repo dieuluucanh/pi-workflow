@@ -454,6 +454,8 @@ import {
 } from "./director-stall.ts";
 import {
   classifyDirectorFailure,
+  isStaleHostBundleError,
+  staleHostBundleChunks,
 } from "./director-failure.ts";
 import { directorRecoveryState } from "./director-recovery.ts";
 import {
@@ -477,6 +479,7 @@ import {
   planDelivered,
   recordAttemptOutcome,
   releaseProvisionalAttempt,
+  resumeMilestone,
   restoreDirectorRunOutcome,
   retryDirectorPreflight,
   retryDirectorRow,
@@ -486,6 +489,7 @@ import {
   type DirectorRun,
 } from "./director-run.ts";
 import { readDirectorConfig } from "./director-config.ts";
+import { resolveDirectorChildModelPlan, resolveDirectorResumeTarget } from "./director-resume.ts";
 import {
   directorPlanReadyWake,
   directorReviewStatusLine,
@@ -2129,6 +2133,8 @@ export default function workflowExtension(
   let directorAutoStopNotified: string | undefined;
   /** One provider-idle warning per session; never a refusal. */
   let providerIdleWarned = false;
+  /** One stale-host-bundle notice per process; a retry cannot repair it. */
+  let hostBundleStaleNotified = false;
   /**
    * One automatic stall recovery per row per process. Keyed by run:ref so a
    * stale callback can never spend a successor's recovery. Memory-only: a
@@ -3426,6 +3432,8 @@ export default function workflowExtension(
       );
     if (live.reviewer?.changed && live.reviewer.model)
       extras.push(liveReviewerSwitchLine(live.reviewer.model, "profile"));
+    const directorChildSwitch = await reconcileDirectorChildModel();
+    if (directorChildSwitch.text) extras.push(directorChildSwitch.text);
     if (!opts?.quiet) {
       let summary = activeProfileName
         ? profileActivationSummary(activeProfileName)
@@ -13875,6 +13883,13 @@ export default function workflowExtension(
         }
         if (verb === "resume") {
           const target = parsed.kind === "verb" ? parsed.arg : undefined;
+          if (!hasLiveTreeScopes()) {
+            const recovered = await resumeDirectorAfterFailure(
+              target ? { target } : {},
+            );
+            ctx.ui.notify(recovered.text, recovered.ok ? "info" : "warning");
+            return;
+          }
           const identities = new Set<string>();
           if (target) {
             identities.add(target);
@@ -21103,6 +21118,155 @@ export default function workflowExtension(
     });
   }
 
+  /** True when a memory pause scope is still live (the pause path owns it). */
+  function hasLiveTreeScopes(): boolean {
+    return directorTreeControl.scopes.some(
+      (scope) => scope.state === "pausing" || scope.state === "paused",
+    );
+  }
+
+  /**
+   * Resume a row that stopped on a failure. A warm child is continued in
+   * place; a cold row is re-admitted on its recorded plan. The exact-session
+   * reopen handle exists in the worktree layer, but admission of a reopened
+   * child is not wired here yet: a saved session is re-admitted with an
+   * explicit note instead of being claimed as reopened.
+   */
+  async function resumeDirectorAfterFailure(
+    input: { target?: string } = {},
+  ): Promise<
+    | { ok: true; text: string; details?: unknown }
+    | { ok: false; code: string; text: string; details?: unknown }
+  > {
+    const run = directorRun;
+    if (!run) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const live = directorChild?.state();
+    const target = resolveDirectorResumeTarget(run, {
+      ...(input.target === undefined ? {} : { sessionId: input.target }),
+      ...(live === undefined
+        ? {}
+        : {
+            live: {
+              attemptId: live.attemptId ?? "",
+              turnToken: live.turnToken ?? "",
+              ...(directorChildSession?.sessionId === undefined
+                ? {}
+                : { sessionId: directorChildSession.sessionId }),
+              ...(directorChildNodeId === undefined
+                ? {}
+                : { nodeId: directorChildNodeId }),
+              phase: live.phase,
+            },
+          }),
+    });
+    if (!target.ok) {
+      return { ok: false, code: target.code, text: target.reason };
+    }
+    // A nested id is routed to its owning child: resuming the owner continues
+    // the nested session. This is the fallback when the owner publishes no
+    // direct recover control.
+    const nestedTarget = directorOwnedTree().find(
+      (node) =>
+        input.target !== undefined &&
+        (node.key === input.target ||
+          node.sessionId === input.target ||
+          node.nodeId === input.target),
+    );
+    const nestedNote =
+      nestedTarget !== undefined &&
+      nestedTarget.key !== directorChildNodeId &&
+      nestedTarget.sessionId !== directorChildSession?.sessionId
+        ? ` The nested session ${input.target} is continued by its owning ${target.role}.`
+        : "";
+    if (target.mode === "warm") {
+      const reconciled = await reconcileDirectorChildModel();
+      if (!reconciled.ok) {
+        return {
+          ok: false,
+          code: "model_switch_refused",
+          text:
+            reconciled.text ??
+            "The Director child model could not be switched.",
+        };
+      }
+      const drained = drainDirectorSettlementBeforeTurn(target.ref);
+      if (!drained.ok) return drained;
+      const resumed = directorChild?.markResumed();
+      if (!resumed || !resumed.ok) {
+        return {
+          ok: false,
+          code: "state",
+          text: resumed?.error ?? "No Director child is bound.",
+        };
+      }
+      const token = directorChild?.state().turnToken;
+      const rowResumed = resumeMilestone(run, target.ref, {
+        role: target.role,
+        ...(target.attempt === undefined
+          ? {}
+          : { attemptId: target.attempt.attemptId }),
+        ...(token === undefined ? {} : { turnToken: token }),
+      });
+      if (!rowResumed.ok) {
+        return { ok: false, code: "state", text: rowResumed.reason };
+      }
+      directorRun = rowResumed.value;
+      directorPauseSettled = true;
+      clearDirectorAutoStop(target.ref);
+      persistState();
+      updateStatusIfBound();
+      const row = run.rows.find((candidate) => candidate.ref === target.ref);
+      const launched = launchDirectorChildTurn({
+        ref: target.ref,
+        warm: true,
+        text: `Resume after failure (${row?.lastFailure?.reason ?? "the previous attempt stopped"}). Continue from where you stopped; the current model comes from the active profile. Keep the task-local TODO current, then finish with the row report or plan_ready.`,
+      });
+      return launched.ok
+        ? {
+            ok: true,
+            text: `Resumed milestone ${target.ref} (${target.role})${reconciled.text ? `: ${reconciled.text}` : ""}.${nestedNote}`,
+          }
+        : { ok: false, code: launched.code, text: launched.text };
+    }
+
+    const row = run.rows.find((candidate) => candidate.ref === target.ref);
+    const hasPlan =
+      row?.planPath !== undefined && row?.planHash !== undefined;
+    if (target.mode === "reopen" && !hasPlan) {
+      return {
+        ok: false,
+        code: "resume_reopen_unwired",
+        text: `Milestone ${target.ref} has a saved child session but no reviewed plan to re-admit; run /director retry for a Planner attempt.`,
+      };
+    }
+    const retried = await performDirectorRetry(
+      {
+        instructions: `Resume milestone ${target.ref} from its saved state.${
+          target.mode === "reopen"
+            ? ` The saved ${target.role} session is ${target.sessionFile ?? target.sessionId ?? "recorded"}; continue on its recorded plan.`
+            : ""
+        }`,
+      },
+      "host",
+    );
+    if (!retried.ok) {
+      return { ok: false, code: "retry_refused", text: retried.text };
+    }
+    const admitted = hasPlan
+      ? await directorToolRuntime.call("director_approve", {})
+      : await directorToolRuntime.call("director_dispatch", {});
+    if (!admitted.ok) {
+      return { ok: false, code: "admit_refused", text: admitted.text };
+    }
+    return {
+      ok: true,
+      text: `Resumed milestone ${target.ref} by re-admitting its ${target.role} on the recorded plan. ${admitted.text}${nestedNote}`,
+      ...(admitted.details === undefined ? {} : { details: admitted.details }),
+    };
+  }
+
   /** Display-only transcript entry for a delivered steer. */
   function appendDirectorTranscript(text: string): void {
     try {
@@ -23064,6 +23228,17 @@ export default function workflowExtension(
           text: `Milestone ${retryTarget.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry (or /director review).`,
         };
       }
+      if (
+        origin === "model" &&
+        run.phase === "paused" &&
+        retryTarget.pause !== undefined
+      ) {
+        return {
+          ok: false,
+          code: "operator_recovery_required",
+          text: `Milestone ${retryTarget.ref} is paused after a failure; the operator must run /director resume (or /director retry to reset it).`,
+        };
+      }
       const preflight = retryDirectorPreflight(run, retryTarget.ref, {
         role: retryRole,
         preservePlan: keepPlan,
@@ -23142,8 +23317,8 @@ export default function workflowExtension(
       return {
         ok: true,
         text: keepPlan
-          ? `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to approved with its reviewed plan; call director_approve to start the Orchestrator.`
-          : `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to pending; phase running. Call director_dispatch.`,
+          ? `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to approved with its reviewed plan. Run /director resume to continue it, or call the director_approve tool to admit a fresh Orchestrator.`
+          : `Director retry: milestone ${directorRun.currentRef ?? "-"} reset to pending; phase running. Run /director resume or call the director_dispatch tool.`,
       };
   }
 
@@ -23368,7 +23543,7 @@ export default function workflowExtension(
       if (row.status === "plan_ready" || row.status === "approved") {
         return {
           ok: true,
-          text: `Milestone ${row.ref} is ${row.status}; call director_approve to start its Orchestrator.`,
+          text: `Milestone ${row.ref} is ${row.status}; call the director_approve tool to start its Orchestrator.`,
         };
       }
       if (row.status !== "pending") {
@@ -23496,6 +23671,10 @@ export default function workflowExtension(
         selfExtensionPath: fileURLToPath(import.meta.url),
         ...(parentToolSurface ? { parentToolSurface } : {}),
         ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
+        providerRetries: readDirectorConfig(
+          owner.cwd ?? process.cwd(),
+          agentDirNow,
+        ).config.providerRetries,
         rootSessionId,
         parentSessionId: rootSessionId,
         rootId,
@@ -24125,6 +24304,10 @@ export default function workflowExtension(
         selfExtensionPath: fileURLToPath(import.meta.url),
         ...(parentToolSurface ? { parentToolSurface } : {}),
         ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
+        providerRetries: readDirectorConfig(
+          owner.cwd ?? process.cwd(),
+          agentDirNow,
+        ).config.providerRetries,
         rootSessionId,
         parentSessionId: rootSessionId,
         rootId: storeRootId,
@@ -29598,6 +29781,55 @@ export default function workflowExtension(
       readGateBatchCallIds = callIds;
       readGateTurnAnswer = null;
       readGateTurnSteered = false;
+      if (
+        message.stopReason === "error" &&
+        !hostBundleStaleNotified &&
+        isStaleHostBundleError(
+          typeof message.errorMessage === "string"
+            ? message.errorMessage
+            : undefined,
+        )
+      ) {
+        hostBundleStaleNotified = true;
+        const errorMessage =
+          typeof message.errorMessage === "string" ? message.errorMessage : "";
+        const chunks = staleHostBundleChunks(errorMessage);
+        try {
+          currentSessionCtx?.ui?.notify?.(
+            `Pi's running process is using a stale bundle after an update${
+              chunks.missing === undefined ? "" : ` (${chunks.missing})`
+            }. Restart Pi; the Director run is preserved and /director resume continues it after restart.`,
+            "warning",
+          );
+        } catch {
+          /* notification only */
+        }
+        const run = directorRun;
+        const row = run ? firstUnresolvedRow(run) : undefined;
+        const attemptId =
+          row?.currentAttemptId ??
+          [...(row?.attempts ?? [])].reverse()[0]?.attemptId;
+        if (
+          run !== undefined &&
+          row !== undefined &&
+          attemptId !== undefined &&
+          run.phase !== "complete" &&
+          run.phase !== "incomplete"
+        ) {
+          const paused = pauseMilestone(run, row.ref, {
+            source: "failure",
+            kind: "host_bundle_stale",
+            reason: errorMessage,
+            attemptId,
+            at: Date.now(),
+          });
+          if (paused.ok) {
+            directorRun = paused.value;
+            persistState();
+            updateStatusIfBound();
+          }
+        }
+      }
     } catch (_e) {
       void _e;
     }
@@ -31449,6 +31681,84 @@ export default function workflowExtension(
     const builder = await reconcileLiveBuilderModel(ctx, opts);
     const reviewer = await reconcileLiveReviewerModel(ctx, opts);
     return { builder, reviewer };
+  }
+
+  /**
+   * A retained Director child follows the active profile too. A mid-turn child
+   * is never switched under itself: the switch is deferred to the next resume.
+   */
+  async function reconcileDirectorChildModel(): Promise<{
+    ok: boolean;
+    changed: boolean;
+    text?: string;
+  }> {
+    const child = directorChildSession;
+    const state = directorChild?.state();
+    if (!child || state === undefined) return { ok: true, changed: false };
+    if (state.phase === "starting" || state.phase === "running") {
+      return {
+        ok: true,
+        changed: false,
+        text: `Director child (${state.kind}) is mid-turn; its model switches on the next /director resume.`,
+      };
+    }
+    const switchable = child as {
+      setModel?: (
+        provider: string,
+        id: string,
+        thinking?: string,
+      ) => Promise<
+        | { ok: true; model: { provider: string; id: string; thinking?: string } }
+        | { ok: false; error: string }
+      >;
+      currentModel?: () =>
+        | { provider: string; id: string; thinking?: string }
+        | undefined;
+    };
+    const setModel = switchable.setModel;
+    const currentModel = switchable.currentModel;
+    if (setModel === undefined) {
+      return {
+        ok: false,
+        changed: false,
+        text: "The retained Director child cannot switch models; /director resume will use the profile at reopen.",
+      };
+    }
+    const plan = resolveDirectorChildModelPlan({
+      kind: state.kind,
+      roleModel: getEffectiveRole(state.kind)?.model,
+      fallbackModel: lastKnownModel,
+      lookupLimits: (ref) => registryLimitsFor(ref),
+    });
+    if (!plan.ok) return { ok: false, changed: false, text: plan.error };
+    const current = currentModel?.();
+    const wanted = `${plan.launch.provider}/${plan.launch.id}`;
+    const kept =
+      current === undefined ? "current" : `${current.provider}/${current.id}`;
+    if (
+      current !== undefined &&
+      current.provider === plan.launch.provider &&
+      current.id === plan.launch.id
+    ) {
+      return { ok: true, changed: false };
+    }
+    const switched = await setModel(
+      plan.launch.provider,
+      plan.launch.id,
+      plan.launch.thinking,
+    );
+    if (!switched.ok) {
+      return {
+        ok: false,
+        changed: false,
+        text: `Director child model switch refused: keeping ${kept} (${switched.error}).`,
+      };
+    }
+    return {
+      ok: true,
+      changed: true,
+      text: `Director child (${state.kind}): model → ${wanted}`,
+    };
   }
 
   /** Provider-catalogue limits for a model that is not the live session model. */

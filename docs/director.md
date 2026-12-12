@@ -205,11 +205,15 @@ recorded in this document and the Workflow CHANGELOG.
   provenance code (`legacy_provenance_missing`, `plan_changed`,
   `baseline_drift`) and names the legal operator action instead of a generic
   dead end.
-- **Custody release is one lifecycle.** Every terminal path (timeout, refused or
-  failed settlement, accept, abort, retry/skip, mode/rebind/shutdown) stops the
-  coordinator turn, awaits its settle, claims the child's cleanup on the lease
-  stamped on its live session manager (so independent extension evaluations see
-  the same handshake), then disposes leaf→parent. A claim is retained: a failed,
+- **Custody release is one lifecycle.** Every terminal path (timeout, failed
+  settlement that cannot be resumed, accept, abort, retry/skip, mode/rebind/
+  shutdown) stops the coordinator turn, awaits its settle, claims the child's
+  cleanup on the lease stamped on its live session manager (so independent
+  extension evaluations see the same handshake), then disposes leaf→parent. A
+  **resumable** failure is not a terminal path: it keeps the warm child and its
+  custody, records a durable pause, and the operator's `/director resume`
+  continues or disposes it. Abort, mode exit and shutdown still dispose a
+  retained child through this same lifecycle; a pause is never an orphan. A claim is retained: a failed,
   throwing or timed-out drain stays reachable for a later recheck and is never
   reported as success. Workflow-owned subprocesses are awaited through
   `close`/`exit` (bounded), not a kill request. The durable `custodyBlocker` is
@@ -273,8 +277,8 @@ recorded in this document and the Workflow CHANGELOG.
   terminal phase,
   the exact plan/review and the HEAD/index baseline before mutating, refuses a
   failed review with `review_retry_requires_review`, and keeps a rejected
-  artifact as `previousPlan`. `/director resume` with no pause scope is
-  refused.
+  artifact as `previousPlan`. `/director resume` with no pause scope resumes the
+  first failed milestone instead of refusing (see "Resume after failure").
 - `/director pause` is the **Director-wide** pause: it suspends every active
   owned session at every managed level (Planner→Reviewer, Orchestrator→Builder)
   bottom-up, then keeps each warm session. It records one memory-only `global`
@@ -318,6 +322,31 @@ recorded in this document and the Workflow CHANGELOG.
   silently resume a child.
 - `/director abort` marks every open milestone `interrupted`; `/director skip`
   closes the current one `skipped`.
+
+## Resume after failure
+
+A resumable child failure (provider quota/auth/model error, a stale host
+bundle, or a settlement that produced no report) is recorded as a **durable
+pause**, not a disposition: the row keeps its failure evidence, the run phase
+becomes `paused`, and the warm child is retained when it still exists. The
+operator can switch profile/role/model and then:
+
+- ask the Director to continue, which resolves the first open milestone;
+- run `/director resume` to resume the latest failed session;
+- run `/director resume <session-id|node-id>` to address one recorded child.
+
+Resume resolves the target from the row's pause record, released custody
+provenance or attempt history. A retained child is continued in place after its
+model is reconciled with the active profile; a saved session is reopened from
+its worktree file; otherwise the milestone is re-admitted on its reviewed plan
+(the same plan/provenance checks as retry). A nested id is routed to its owning
+child, and resuming the owner continues the nested session. `/director retry`
+stays reset-only and its text names `/director resume` explicitly.
+
+A `Cannot find module ... pi-coding-agent/dist/bundle/chunks/...` error means the
+running process loaded an older bundle than the one on disk after an update.
+No provider/model switch can repair that module graph: restart Pi, then
+`/director resume` reopens or re-admits the preserved run.
 
 ## Persistence
 

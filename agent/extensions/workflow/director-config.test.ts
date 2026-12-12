@@ -108,3 +108,28 @@ test("removed Director cap keys are ignored without diagnostics or writes", () =
     fs.rmSync(tmp.root, { recursive: true, force: true });
   }
 });
+
+test("providerRetries defaults to one and is clamped to 0..2", () => {
+  const tmp = layout();
+  try {
+    const paths = directorConfigPaths(tmp.cwd, tmp.agentDir);
+    assert.equal(
+      readDirectorConfig(tmp.cwd, tmp.agentDir).config.providerRetries,
+      DEFAULT_DIRECTOR_CONFIG.providerRetries,
+    );
+    writeSettings(paths.global, { providerRetries: 2 });
+    assert.equal(
+      readDirectorConfig(tmp.cwd, tmp.agentDir).config.providerRetries,
+      2,
+    );
+    writeSettings(paths.global, { providerRetries: 9 });
+    const invalid = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(
+      invalid.config.providerRetries,
+      DEFAULT_DIRECTOR_CONFIG.providerRetries,
+    );
+    assert.equal(invalid.diagnostics.length, 1);
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});

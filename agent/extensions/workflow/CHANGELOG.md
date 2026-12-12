@@ -1,3 +1,31 @@
+## Unreleased — Director failure pause and session resume (2026-12-11)
+
+- **A resumable child failure is now a durable pause.** Quota/auth/model,
+  stale-host-bundle and no-report failures keep the warm child and its custody,
+  record a pause with the exact attempt/session identity, and set the run phase
+  `paused` instead of failing and disposing it. `/director resume` is the
+  operator verb; transient failures still use the bounded provider retry budget.
+- **`/director resume [session-id|node-id]` recovers failed work.** With no id it
+  resumes the latest failed session for the first open milestone; with an id it
+  targets that recorded attempt/node. A retained child is continued in place
+  after its model is reconciled with the active profile; a cold row is re-admitted
+  on its reviewed plan with the same provenance checks as retry. Nested ids route
+  to their owning child.
+- **Attempts persist their session identity.** `DirectorAttempt` records
+  session id/node id/session file/model/failure kind, and `DirectorMilestone`
+  records the recovery pause and last failure, so a later resume can address the
+  exact child.
+- **The Director child follows the active profile.** `/profile use` switches a
+  retained paused child (a mid-turn child defers the switch to resume).
+- **Stale host bundle is named, not retried.** A
+  `Cannot find module .../pi-coding-agent/dist/bundle/chunks/...` error pauses the
+  run once and tells the operator to restart Pi; `/director resume` continues
+  after the restart.
+- **`/director retry` text is corrected.** It stays reset-only but now names
+  `/director resume` and says `director_approve`/`director_dispatch` are tools.
+- **New `workflow.director.providerRetries`** (0–2, default 1) for the Director
+  child's SDK same-model retries.
+
 ## Unreleased — Director tree pause scoping and root Esc pause (2026-12-11)
 
 - **A child pause is a subtree pause, not the Director-wide pause.** The

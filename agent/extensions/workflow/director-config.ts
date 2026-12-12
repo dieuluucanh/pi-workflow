@@ -35,12 +35,15 @@ export interface DirectorConfig {
    * The effective window is raised to the session's shell cap plus margin.
    */
   stallTimeoutMs: number;
+  /** SDK same-model retries for a Director child (0–2, default 1). */
+  providerRetries: number;
 }
 
 export const DEFAULT_DIRECTOR_CONFIG: DirectorConfig = {
   gate: "roadmap",
   maxMilestones: 12,
   stallTimeoutMs: DEFAULT_STALL_TIMEOUT_MS,
+  providerRetries: 1,
 };
 
 export interface DirectorConfigPaths {
@@ -158,6 +161,14 @@ export function readDirectorConfig(
         DEFAULT_DIRECTOR_CONFIG.stallTimeoutMs,
         MIN_STALL_TIMEOUT_MS,
         MAX_STALL_TIMEOUT_MS,
+        diagnostics,
+      ),
+      providerRetries: numberField(
+        merged,
+        "providerRetries",
+        DEFAULT_DIRECTOR_CONFIG.providerRetries,
+        0,
+        2,
         diagnostics,
       ),
     },

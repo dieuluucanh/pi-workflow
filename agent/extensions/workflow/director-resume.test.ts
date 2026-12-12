@@ -6,7 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { createDirectorRun, type DirectorMilestone, type DirectorRun } from "./director-run.ts";
-import { resolveDirectorResumeTarget } from "./director-resume.ts";
+import {
+  resolveDirectorChildModelPlan,
+  resolveDirectorResumeTarget,
+} from "./director-resume.ts";
 
 function run(
   rows: Array<Partial<DirectorMilestone>>,
@@ -189,4 +192,36 @@ test("a terminal run is never resumed", () => {
   assert.equal(incomplete.ok, false);
   if (incomplete.ok) return;
   assert.equal(incomplete.code, "director_run_incomplete");
+});
+
+test("the Director child model plan maps Planner to builder and names the role", () => {
+  const planner = resolveDirectorChildModelPlan({
+    kind: "planner",
+    roleModel: { provider: "p", id: "m", thinking: "high" },
+  });
+  assert.equal(planner.ok, true);
+  if (!planner.ok) return;
+  assert.deepEqual(planner.launch, {
+    provider: "p",
+    id: "m",
+    thinking: "high",
+  });
+
+  const fallback = resolveDirectorChildModelPlan({
+    kind: "orchestrator",
+    fallbackModel: {
+      provider: "f",
+      id: "g",
+      contextWindow: 10,
+      maxOutputTokens: 2,
+    },
+  });
+  assert.equal(fallback.ok, true);
+  if (!fallback.ok) return;
+  assert.equal(fallback.launch.provider, "f");
+
+  const missing = resolveDirectorChildModelPlan({ kind: "planner" });
+  assert.equal(missing.ok, false);
+  if (missing.ok) return;
+  assert.match(missing.error, /Planner model is required/);
 });

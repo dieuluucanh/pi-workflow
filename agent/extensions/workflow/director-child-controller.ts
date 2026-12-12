@@ -86,6 +86,8 @@ export interface DirectorChildSessionInput {
   sessionManager?: (sdk: unknown, sessionId: string) => unknown;
   onDispose?: () => void;
   loadSdk?: () => Promise<unknown>;
+  /** SDK same-model retries for this child (0–2). */
+  providerRetries?: number;
 }
 
 export interface DirectorRootRef {
@@ -199,6 +201,9 @@ function childInput(
       : { sessionManager: input.sessionManager }),
     ...(input.onDispose === undefined ? {} : { onDispose: input.onDispose }),
     ...(input.loadSdk === undefined ? {} : { loadSdk: input.loadSdk }),
+    ...(input.providerRetries === undefined
+      ? {}
+      : { providerRetries: input.providerRetries }),
   };
 }
 
