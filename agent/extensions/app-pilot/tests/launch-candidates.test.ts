@@ -13,6 +13,7 @@ import {
   probePackagedLaunchIdentity,
   replaceLaunchCatalogEntry,
   resolveLaunchCandidates,
+  selectPackagedCandidateForApp,
   type LaunchCandidate,
 } from "../launch-candidates.ts";
 
@@ -71,9 +72,9 @@ test("candidate resolution offers packaged and classic variants without duplicat
   const exists = (file: string) => /(?:notepad|mspaint|Code)\.exe$/iu.test(file);
   const packaged: LaunchCandidate = { id: "notepad", entryId: "notepad", appId: "notepad", displayName: "Notepad (Windows Store)", identityKind: "packaged", packageFamily: family, applicationUserModelId: aumid };
   const resolved = resolveLaunchCandidates({ env, exists, packages: [packaged] });
-  assert.deepEqual(resolved.map((candidate) => candidate.entryId), ["notepad", "notepad-win32", "mspaint-win32", "code"]);
-  assert.equal(resolved.filter((candidate) => candidate.appId === "notepad").length, 2, "both real Notepad variants are offered");
-  assert.equal(resolved.find((candidate) => candidate.entryId === "notepad-win32")?.displayName, "Notepad (classic)");
+  assert.deepEqual(resolved.map((candidate) => candidate.entryId), ["notepad", "mspaint-win32", "code"]);
+  assert.equal(resolved.filter((candidate) => candidate.appId === "notepad").length, 1, "the packaged Notepad replaces the classic forwarder");
+  assert.equal(resolved.some((candidate) => candidate.entryId === "notepad-win32"), false, "the classic forwarder is hidden when the packaged app is known");
 
   const alias = new Map([[path.win32.join(env.SystemRoot, "System32", "notepad.exe"), packaged]]);
   const aliased = resolveLaunchCandidates({ env, exists, aliases: alias });
@@ -92,6 +93,8 @@ test("catalog entries keep the variant entryId separate from the logical appId",
   const packagedEntry = buildLaunchCatalogEntry(packaged, { packageFullName: fullName, packageFamily: family, applicationUserModelId: aumid, packagePublisher: "CN=Microsoft", packageIdentityDigest: "b".repeat(64), publisher: "CN=Microsoft", signer: "ABCDEF" }, 2);
   assert.equal(packagedEntry.id, "notepad");
   assert.equal(packagedEntry.descriptor.appId, "notepad");
+  assert.equal(packagedEntry.displayName, "Notepad (Windows Store)");
+  assert.doesNotMatch(`${packagedEntry.id} ${packagedEntry.descriptor.appId} ${packagedEntry.displayName}`, /Microsoft\.|_8wekyb3d8bbwe|!App/u);
 });
 
 test("a genuine alias resolves to a verified packaged candidate and refuses unverifiable facts", async () => {
@@ -118,29 +121,44 @@ test("catalog repair replaces the logical app and removes duplicate appId varian
   assert.equal(entries[0]!.identityKind, "packaged");
 });
 
-test("packaged discovery accepts only named, signed, publisher-matched packages", async () => {
-  const valid = {
-    packageName: "Microsoft.WindowsNotepad",
-    packageFullName: fullName,
-    packageFamily: family,
-    applicationUserModelId: aumid,
-    packagePublisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
-    publisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
-    signer: "0123456789ABCDEF",
-    status: "Valid",
-  };
-  assert.deepEqual(parsePackagedDiscoveryQuery(JSON.stringify([valid])).length, 1);
-  const candidates = await discoverPackagedLaunchCandidates({ runPowerShell: async () => JSON.stringify([valid]) });
-  assert.equal(candidates.length, 1);
-  assert.equal(candidates[0]!.id, "notepad");
-  assert.equal(candidates[0]!.identityKind, "packaged");
-  assert.equal(candidates[0]!.executable, undefined);
-  assert.match(candidates[0]!.packageIdentityDigest!, /^[a-f0-9]{64}$/u);
+test("repair fallback never pins the first unrelated packaged app", () => {
+  const notepad: LaunchCandidate = { id: "notepad", appId: "notepad", displayName: "Notepad", identityKind: "packaged", packageFamily: family, applicationUserModelId: aumid };
+  const paint: LaunchCandidate = { id: "mspaint", appId: "mspaint", displayName: "Paint", identityKind: "packaged", packageFamily: "Microsoft.Paint_8wekyb3d8bbwe", applicationUserModelId: "Microsoft.Paint_8wekyb3d8bbwe!App" };
+  assert.equal(selectPackagedCandidateForApp([notepad, paint], "mspaint")?.appId, "mspaint");
+  assert.equal(selectPackagedCandidateForApp([notepad], "mspaint"), undefined);
+});
 
-  const unsigned = await discoverPackagedLaunchCandidates({ runPowerShell: async () => JSON.stringify([{ ...valid, status: "NotSigned" }]) });
-  assert.equal(unsigned.length, 0);
-  const publisherMismatch = await discoverPackagedLaunchCandidates({ runPowerShell: async () => JSON.stringify([{ ...valid, publisher: "CN=Someone Else" }]) });
-  assert.equal(publisherMismatch.length, 0);
-  const unknown = await discoverPackagedLaunchCandidates({ runPowerShell: async () => JSON.stringify([{ ...valid, packageName: "Microsoft.Other" }]) });
-  assert.equal(unknown.length, 0);
+test("generic packaged discovery returns a structured bounded result for Notepad and Paint", async () => {
+  const app = (name: string, familyName: string, aumidValue: string, exe: string) => ({ packageFullName: `${familyName.split("_")[0]}_11.0.0.0_x64__8wekyb3d8bbwe`, packageFamily: familyName, applicationUserModelId: aumidValue, packagePublisher: "CN=Microsoft Corporation", executable: exe, displayName: name });
+  const notepad = app("Notepad", family, aumid, "C:\\Apps\\Notepad.exe");
+  const paint = app("Paint", "Microsoft.Paint_8wekyb3d8bbwe", "Microsoft.Paint_8wekyb3d8bbwe!App", "C:\\Apps\\mspaint.exe");
+  const envelope = JSON.stringify({ truncated: false, inspected: 5, apps: [notepad, paint] });
+  const signatures = JSON.stringify([
+    { executable: notepad.executable, status: "Valid", publisher: notepad.packagePublisher, signer: "ABC" },
+    { executable: paint.executable, status: "Valid", publisher: paint.packagePublisher, signer: "DEF" },
+  ]);
+  const run = async (script: string) => script.includes("truncated = $truncated") ? envelope : signatures;
+  const complete = await discoverPackagedLaunchCandidates({ runPowerShell: run });
+  assert.equal(complete.status, "complete");
+  assert.deepEqual(complete.candidates.map((candidate) => candidate.id), ["notepad", "mspaint"], "Notepad and Paint are discovered generically");
+  assert.equal(complete.candidates[0]!.identityKind, "packaged");
+  assert.equal(complete.candidates[0]!.executable, undefined);
+  assert.match(complete.candidates[0]!.packageIdentityDigest!, /^[a-f0-9]{64}$/u);
+
+  const truncated = await discoverPackagedLaunchCandidates({ runPowerShell: async (script) => script.includes("truncated = $truncated") ? JSON.stringify({ truncated: true, inspected: 200, apps: [notepad] }) : JSON.stringify([{ executable: notepad.executable, status: "Valid", publisher: notepad.packagePublisher, signer: "ABC" }]) });
+  assert.equal(truncated.status, "truncated");
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.candidates.length, 1);
+
+  const rejected = await discoverPackagedLaunchCandidates({ runPowerShell: async (script) => script.includes("truncated = $truncated") ? envelope : JSON.stringify([{ executable: notepad.executable, status: "NotSigned", publisher: "", signer: "" }, { executable: paint.executable, status: "Valid", publisher: "CN=Someone Else", signer: "DEF" }]) });
+  assert.equal(rejected.candidates.length, 0);
+  assert.equal(rejected.rejected, 2);
+
+  const timedOut = await discoverPackagedLaunchCandidates({ runPowerShell: async () => { throw Object.assign(new Error("Command failed: timeout"), { killed: true, signal: "SIGTERM" }); } });
+  assert.equal(timedOut.status, "timeout");
+  assert.equal(timedOut.timedOut, true);
+  assert.equal(timedOut.candidates.length, 0);
+
+  assert.equal(parsePackagedDiscoveryQuery(JSON.stringify({ truncated: false, inspected: 1, apps: [notepad] }))?.apps.length, 1);
+  assert.equal(parsePackagedDiscoveryQuery(JSON.stringify([notepad])), undefined, "a bare array is no longer a valid envelope");
 });

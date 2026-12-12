@@ -1,5 +1,15 @@
 # Changelog
 
+## End-to-end workflow hardening (2026-12-11)
+
+- Guardian baseline scans exactly `0x01..0xFE` through `InputBaseline`; `0xFF` is never treated as a held key, and `GuardianLedger.Observe` ignores out-of-domain hook codes (no conflict, no throw). Native policy tests cover the range, `0xFF`, a real held key and ledger bounds.
+- The target probe now reports host-derived packaged identity (full name, family, AUMID, publisher) with one cached `PackageFamilyName`→publisher enumeration; incomplete package facts are refused.
+- Packaged discovery is generic and returns `PackagedDiscoveryResult` (`candidates`, `truncated`, `rejected`, `timedOut`, `status`); call sites report caps, signature/publisher rejections and timeouts. A packaged variant hides the classic System32 forwarder.
+- Classic launch checks for an already-running instance and returns `LAUNCH_HANDOFF_REQUIRES_ATTACH`/`LAUNCH_APP_RUNNING_NO_WINDOW`; post-create handoff detection is generalized and proved stopped. `LaunchCreateUncertain` carries `created-and-stopped` vs `created-cleanup-uncertain` across the port boundary.
+- Connected-session tokens are re-registered after a runtime replacement; stale targets clear; `select_target` reports the real refusal code; `session_shutdown` silently disconnects and restores settings for every reason.
+- Acknowledged journal attempts remain audit evidence (excluded from admission, visible in status, never replayed) and are reworded as informational.
+- `PLAN_STEP_VIEW_SOURCE_MISSING` shows a corrected step example; bare `authorize`/`attach` give targeted guidance; `TARGET_NOT_APPROVED` is connected-aware.
+
 ## Recovery reachability and catalog repair (2026-12-11)
 
 - Journal status/acknowledge/abandon now use a recovery-only handle that ignores `workflow.appPilot.enabled`/`mode`, omits qualification, and pins `betaUnqualifiedEffects:false`; disabled recovery status reports `effectsAllowed:false`.

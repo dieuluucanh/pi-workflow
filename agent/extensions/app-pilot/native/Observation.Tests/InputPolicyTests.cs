@@ -72,6 +72,13 @@ internal static class InputPolicyTests
         if (!overflow.Observe(2, true, false, true, true) || overflow.ReleaseSnapshot().Length != 0) throw new Exception("ledger cap did not fail closed");
         Console.WriteLine("PASS: guardian ledger tracks tagged down/up, distinguishes physical/foreign injection from own tagged movement, and fails closed at capacity");
 
+        if (!InputBaseline.ScanCodes().SequenceEqual(Enumerable.Range(0x01, 0xFE))) throw new Exception("baseline scan domain is not exactly 0x01..0xFE");
+        if (InputBaseline.Conflict([0xFF]) is not null || InputBaseline.Conflict([0x10]) != 0x10) throw new Exception("baseline conflict classification accepted an out-of-domain code or missed a real key");
+        var oddCode = new GuardianLedger(2);
+        if (oddCode.Observe(0xFF, true, false, false, false) || oddCode.HeldCount != 0 || oddCode.ReleaseSnapshot().Length != 0) throw new Exception("out-of-domain 0xFF was tracked as held input");
+        foreach (int invalid in new[] { 0, 0xFF }) { try { new GuardianLedger(2).SetBaseline([invalid]); throw new Exception($"baseline accepted out-of-domain {invalid}"); } catch (ArgumentOutOfRangeException) { } }
+        Console.WriteLine("PASS: baseline scans exactly 0x01..0xFE; 0xFF is never a held key; ledger refuses out-of-domain baselines");
+
         string processTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         using (var binding = new PrivateGuardianBinding(new string('a', 64), "fixture", 9, "123456789abcdef0", Environment.ProcessId, processTicks, Environment.ProcessId, processTicks))
         {

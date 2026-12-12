@@ -14,7 +14,7 @@ internal sealed class GuardianLedger(int capacity, int maxEvents = 4096)
     {
         foreach (int code in codes)
         {
-            if (code <= 0 || code > 255) throw new ArgumentOutOfRangeException(nameof(codes));
+            if (!InputBaseline.InDomain(code)) throw new ArgumentOutOfRangeException(nameof(codes));
             _baseline.Add(code);
         }
     }
@@ -23,6 +23,14 @@ internal sealed class GuardianLedger(int capacity, int maxEvents = 4096)
     internal bool Observe(int code, bool down, bool up, bool injected, bool tagged)
     {
         if (_conflict) return true;
+        if (!InputBaseline.InDomain(code))
+        {
+            // Out-of-domain codes can never represent a held physical key. A foreign injected
+            // event is still a takeover signal; our own or a malformed non-injected event is
+            // ignored and never tracked or released.
+            if (injected && !tagged) { _conflict = true; return true; }
+            return false;
+        }
         if (!injected)
         {
             // Unshielded physical input is a takeover signal. The guardian may suppress input only

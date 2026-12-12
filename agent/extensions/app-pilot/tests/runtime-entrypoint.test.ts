@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -17,6 +17,7 @@ import { currentNativeTicks, FakeNativeCaptureProcess, fakeObservationPayload, s
 import { NATIVE_PROTOCOL_VERSION, type AdmissionOutcome, type AdmissionReceipt, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
 import { APP_PILOT_WINDOWS_INPUT_POLICY } from "../input-binding.ts";
 import { canonicalWindowsInputPayload, canonicalWireApp } from "../windows-backend.ts";
+import { windowsProcessStartTicks } from "../windows-launch.ts";
 
 const scope = { appId: "fixture", executable: "C:/Apps/fixture.exe", processId: 42, processStartTime: 1234, data: ["fixture-data"], capturePolicy: { windowHandle: "18446744073709551615", bounds: { x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120 }, regions: [{ x: 0, y: 20, width: 1, height: 1 }], coverage: "human-defined-app-regions" as const }, origins: ["https://fixture.test"], operations: ["observe", "capture", "click"] as const, lifetimeMs: 60_000 };
 const fakeObservedFrameId = createHash("sha256").update("18446744073709551615|9223372036854775807|-10|20|100|80|144|120").digest("hex");
@@ -33,9 +34,28 @@ function setup(hasUI = true) {
   const ctx: any = { hasUI, cwd, model: { provider: "provider-a", id: "vision-a", input: ["text", "image"] }, modelRegistry: { async getApiKeyForProvider() { return "test-auth"; } }, signal: undefined, sessionManager: { getSessionId: () => session, getCwd: () => cwd, getBranchId: () => branch, getEntries: () => [], getBranch: () => [] }, ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, notify(message: string) { this.notices.push(message); } } };
   const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath: path.join(root, "helper.exe"), spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as any, humanUI: { hasUI, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } } as any });
   extension({ registerTool(t: any) { tools[t.name] = t; }, registerCommand(n: string, c: any) { commands[n] = c; }, on(n: string, cb: Function) { events[n] = cb; } } as never);
-  return { tools, commands, events, ctx, setSession(v: string) { session = v; }, setCwd(v: string) { cwd = v; }, setBranch(v: string) { branch = v; } };
+  return { tools, commands, events, ctx, root, settingsPaths, setSession(v: string) { session = v; }, setCwd(v: string) { cwd = v; }, setBranch(v: string) { branch = v; } };
 }
 const cmd = (scopeValue: unknown = scope) => `authorize ${JSON.stringify(scopeValue)}`;
+
+test("session shutdown silently restores an orphan connect manifest owned by this process", async () => {
+  const host = setup();
+  const manifestDir = path.join(host.root, "agent", "runtime", "app-pilot", "connect-undo");
+  mkdirSync(manifestDir, { recursive: true });
+  const written = { enabled: true, marker: "written" };
+  writeFileSync(host.settingsPaths.global, JSON.stringify({ workflow: { appPilot: written } }));
+  const ownerTicks = await windowsProcessStartTicks(process.pid);
+  const manifestPath = path.join(manifestDir, "session-a.json");
+  writeFileSync(manifestPath, JSON.stringify({ version: 1, sessionId: "session-a", settingsPath: host.settingsPaths.global, prior: { enabled: true, marker: "prior" }, written, writtenDigest: createHash("sha256").update(JSON.stringify(written)).digest("hex"), createdAt: Date.now(), ownerPid: process.pid, ownerStartUtcTicks: ownerTicks }));
+  const prompts = host.ctx.ui.prompts.length, notices = host.ctx.ui.notices.length;
+  await host.events.session_shutdown({ reason: "quit" }, host.ctx);
+  assert.equal(host.ctx.ui.prompts.length, prompts, "no confirmation dialog during shutdown");
+  assert.equal(host.ctx.ui.notices.length, notices, "no notification during shutdown");
+  assert.equal(JSON.parse(readFileSync(host.settingsPaths.global, "utf8")).workflow.appPilot.marker, "prior");
+  assert.equal(existsSync(manifestPath), false);
+  await host.events.session_shutdown({ reason: "quit" }, host.ctx);
+  assert.equal(host.ctx.ui.prompts.length, prompts, "a second shutdown is a no-op");
+});
 
 test("persisted enabled=false blocks authorization and native factory launch", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "app-pilot-disabled-"));

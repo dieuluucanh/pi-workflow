@@ -68,6 +68,7 @@ export type LaunchFlowRefusalCode =
   | "LAUNCH_ALIAS_FORWARDER"
   | "LAUNCH_PACKAGED_IDENTITY"
   | "LAUNCH_HANDOFF_REQUIRES_ATTACH"
+  | "LAUNCH_APP_RUNNING_NO_WINDOW"
   | "LAUNCH_PACKAGE_QUERY_FAILED"
   | "APP_IDENTITY_MISMATCH"
   | "LAUNCH_FIXTURE_NOT_AUTHORIZED"
@@ -76,6 +77,16 @@ export type LaunchFlowRefusalCode =
 
 export type LaunchFlowResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly code: LaunchFlowRefusalCode; readonly error: string };
 const fail = <T>(code: LaunchFlowRefusalCode, error: string): LaunchFlowResult<T> => Object.freeze({ ok: false as const, code, error });
+
+/** A create that may have spawned a process; the port proves whether its lifetime is stopped. */
+export class LaunchCreateUncertain extends Error {
+  readonly delivery: "created-and-stopped" | "created-cleanup-uncertain";
+  constructor(delivery: "created-and-stopped" | "created-cleanup-uncertain", message = "LAUNCH_CREATE_UNCERTAIN") {
+    super(message);
+    this.name = "LaunchCreateUncertain";
+    this.delivery = delivery;
+  }
+}
 
 /** Local attach inventory: bounded metadata only, never a model-facing list. */
 export interface BoundedLocalTarget {
@@ -228,6 +239,8 @@ export interface LaunchProcessPort {
   windows(processId: number): Promise<readonly LaunchWindowRecord[]>;
   stop(processId: number, processStartUtcTicks: string): Promise<void>;
   proveStopped(processId: number, processStartUtcTicks: string): Promise<boolean>;
+  /** Bounded running-instance probe for a classic entry; never returns a path. */
+  running?(entry: AppPilotLaunchCatalogEntry): Promise<Readonly<{ processId: number; processStartUtcTicks: string; windowCount: number }> | undefined>;
 }
 
 export interface PackagedLaunchInspection {
@@ -532,6 +545,13 @@ export async function launchApprovedCatalogEntry(input: {
     const alreadyRunning = await input.packaged.running(packagedVariant).catch(() => undefined);
     if (alreadyRunning) return notCreated("LAUNCH_HANDOFF_REQUIRES_ATTACH", `packaged ${packagedVariant.id} is already running; attach with app_pilot_select_target instead of launching the classic entry`);
   }
+  if (input.process.running) {
+    const alreadyRunning = await input.process.running(entry).catch(() => undefined);
+    if (alreadyRunning) {
+      if (alreadyRunning.windowCount === 0) return notCreated("LAUNCH_APP_RUNNING_NO_WINDOW", `${entry.descriptor.appId} is already running without a visible window; open a window and call app_pilot_select_target`);
+      return notCreated("LAUNCH_HANDOFF_REQUIRES_ATTACH", `${entry.descriptor.appId} is already running; call app_pilot_select_target with ${entry.descriptor.appId} instead of launching another instance`);
+    }
+  }
 
   // 2. Hold file identity / replace-write exclusion across the creation boundary.
   let hold: { release(): Promise<void>; readonly proof: string } | undefined;
@@ -569,7 +589,8 @@ export async function launchApprovedCatalogEntry(input: {
     if (message === "LAUNCH_CREATE_FAILED" || message.startsWith("LAUNCH_CREATE_FAILED:")) {
       return { ok: false, code: "LAUNCH_CREATE_FAILED", error: message, delivery: "not-created" };
     }
-    return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery: "created-cleanup-uncertain" };
+    const delivery = error instanceof LaunchCreateUncertain ? error.delivery : "created-cleanup-uncertain";
+    return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery };
   }
   if (!created || !Number.isSafeInteger(created.processId) || created.processId < 1 || typeof created.processStartUtcTicks !== "string" || !TICKS.test(created.processStartUtcTicks) || created.processStartUtcTicks === "0") {
     const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created: { processId: created?.processId ?? 0, processStartUtcTicks: created?.processStartUtcTicks ?? "0" } });
@@ -579,12 +600,13 @@ export async function launchApprovedCatalogEntry(input: {
 
   try {
     const handoffOutcome = async (createdExited: boolean): Promise<LaunchOutcome | undefined> => {
-      if (!createdExited || !packagedVariant || !input.packaged) return undefined;
-      const packagedAfter = await input.packaged.running(packagedVariant).catch(() => undefined);
-      if (!packagedAfter) return undefined;
+      if (!createdExited) return undefined;
+      const packagedAfter = packagedVariant && input.packaged ? await input.packaged.running(packagedVariant).catch(() => undefined) : undefined;
+      const classicAfter = !packagedAfter && input.process.running ? await input.process.running(entry).catch(() => undefined) : undefined;
+      if (!packagedAfter && !classicAfter) return undefined;
       const stopped = await stopOwnedLaunch({ process: input.process, processId: created.processId, processStartUtcTicks: created.processStartUtcTicks }).catch(() => undefined);
-      if (!stopped || !stopped.ok) return { ok: false, code: "LAUNCH_CLEANUP_UNCERTAIN", error: "the classic launch handed off to the packaged app and the created lifetime stop is not proved", delivery: "created-cleanup-uncertain" };
-      return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `the classic entry handed off to packaged ${packagedVariant.id}; run /app-pilot apps repair ${entry.id} or attach with app_pilot_select_target`, delivery: "created-and-stopped" };
+      if (!stopped || !stopped.ok) return { ok: false, code: "LAUNCH_CLEANUP_UNCERTAIN", error: "the launch handed off to an existing instance and the created lifetime stop is not proved", delivery: "created-cleanup-uncertain" };
+      return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; run /app-pilot apps repair ${entry.id} or attach with app_pilot_select_target`, delivery: "created-and-stopped" };
     };
     // 5. Corroborate the created image, lifetime, session and containment.
     const inspection = await input.process.inspect(created.processId).catch(() => undefined);

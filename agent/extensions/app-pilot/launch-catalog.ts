@@ -65,6 +65,8 @@ export interface AppPilotLaunchCatalogEntry {
   readonly descriptor: WindowsLaunchDescriptor;
   /** Canonical absolute Windows executable path (classic entries only). */
   readonly executable?: string;
+  /** Bounded human-facing name; never carries package internals. */
+  readonly displayName?: string;
   /** Raw SHA-256 of the exact executable image bytes (classic entries only). */
   readonly fileDigest?: string;
   /** Domain-separated package identity digest (packaged entries only). */
@@ -82,8 +84,8 @@ export interface AppPilotLaunchCatalog {
 const EMPTY_DIGEST = createHash("sha256").update("[]").digest("hex");
 const ID = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 const DIGEST = /^[a-f0-9]{64}$/u;
-const WINDOWS_PATH = /^[A-Za-z]:\\(?:[^<>:"|?*\\\u0000-\u001f]+\\)*[^<>:"|?*\\\u0000-\u001f]+$/u;
-const CONTROL = /[\u0000-\u001f\u007f]/u;
+const WINDOWS_PATH = /^[A-Za-z]:\\(?:[^<>:"|?*\\\x00-\x1f]+\\)*[^<>:"|?*\\\x00-\x1f]+$/u;
+const CONTROL = /[\x00-\x1f\x7f]/u;
 const DESCRIPTOR_KEYS = ["appId", "kind", "executable", "packageFamily", "applicationUserModelId", "publisher", "args"] as const;
 const CLASSIC_ENTRY_KEYS = ["id", "revision", "descriptor", "executable", "fileDigest", "signature"] as const;
 const CLASSIC_ENTRY_KEYS_V2 = [...CLASSIC_ENTRY_KEYS, "identityKind"] as const;
@@ -155,8 +157,13 @@ function resolveEntry(raw: unknown, catalogRevision: number): LaunchCatalogResul
   const explicitKind = raw.identityKind;
   if (explicitKind !== undefined && explicitKind !== "win32" && explicitKind !== "packaged") return fail("LAUNCH_CATALOG_MALFORMED", "launch entry identityKind must be win32 or packaged");
   const packaged = explicitKind === "packaged" || (explicitKind === undefined && raw.fileDigest === undefined && (raw.packageIdentityDigest !== undefined || (isRecord(raw.descriptor) && (raw.descriptor.packageFamily !== undefined || raw.descriptor.applicationUserModelId !== undefined))));
-  const expectedKeys = packaged ? PACKAGED_ENTRY_KEYS : (explicitKind === undefined ? CLASSIC_ENTRY_KEYS : CLASSIC_ENTRY_KEYS_V2);
-  if (!exactKeys(raw, expectedKeys)) return fail("LAUNCH_CATALOG_MALFORMED", packaged ? "a packaged entry must contain exactly id/revision/descriptor/signature/identityKind/packageIdentityDigest" : "a classic entry must contain exactly id/revision/descriptor/executable/fileDigest/signature");
+  let expectedKeys: readonly string[];
+  if (packaged) expectedKeys = PACKAGED_ENTRY_KEYS;
+  else if (explicitKind === undefined) expectedKeys = CLASSIC_ENTRY_KEYS;
+  else expectedKeys = CLASSIC_ENTRY_KEYS_V2;
+  const keysAllowed = expectedKeys.every((key) => Object.hasOwn(raw, key)) && Object.keys(raw).every((key) => (expectedKeys as readonly string[]).includes(key) || key === "displayName");
+  if (!keysAllowed) return fail("LAUNCH_CATALOG_MALFORMED", packaged ? "a packaged entry must contain id/revision/descriptor/signature/identityKind/packageIdentityDigest (displayName optional)" : "a classic entry must contain id/revision/descriptor/executable/fileDigest/signature (displayName optional)");
+  if (raw.displayName !== undefined && !boundedText(raw.displayName, 128)) return fail("LAUNCH_CATALOG_MALFORMED", "launch entry displayName must be bounded text without control characters");
   if (!boundedText(raw.id, 64) || !ID.test(raw.id)) return fail("LAUNCH_CATALOG_MALFORMED", "launch entry id must be an opaque bounded identifier");
   if (!Number.isSafeInteger(raw.revision) || (raw.revision as number) < 1 || (raw.revision as number) > catalogRevision) return fail("LAUNCH_CATALOG_MALFORMED", "launch entry revision must be positive and not exceed the catalog revision");
   if (!isRecord(raw.descriptor) || Object.keys(raw.descriptor).some((key) => !(DESCRIPTOR_KEYS as readonly string[]).includes(key))) {
@@ -193,6 +200,7 @@ function resolveEntry(raw: unknown, catalogRevision: number): LaunchCatalogResul
           args: Object.freeze([...descriptor.args]),
         }),
         packageIdentityDigest: raw.packageIdentityDigest,
+        ...(raw.displayName === undefined ? {} : { displayName: raw.displayName }),
         signature: signature.value,
       }),
     };
@@ -217,6 +225,7 @@ function resolveEntry(raw: unknown, catalogRevision: number): LaunchCatalogResul
       }),
       executable: raw.executable,
       fileDigest: raw.fileDigest,
+      ...(raw.displayName === undefined ? {} : { displayName: raw.displayName }),
       signature: signature.value,
     }),
   };
@@ -267,10 +276,13 @@ export function resolveLaunchEntryForRequest(catalog: AppPilotLaunchCatalog, req
   if (typeof request !== "string" || !ID.test(request)) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_UNKNOWN" as const, error: "launch request must be one bounded app or entry id" });
   const exact = catalog.entries.find((candidate) => candidate.id === request);
   if (exact) return Object.freeze({ ok: true as const, value: exact });
+  const requestKey = (value: string): string => value.trim().toLowerCase().replace(/\.exe$/u, "").replace(/[\s_]+/gu, "-");
   const variants = catalog.entries.filter((candidate) => candidate.descriptor.appId === request);
-  if (variants.length === 0) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_UNKNOWN" as const, error: `no approved launch entry ${request}; run /app-pilot apps add` });
-  if (variants.length > 1) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_AMBIGUOUS" as const, error: `${variants.length} approved variants match ${request} (${variants.map((variant) => variant.id).join(", ")})`, next: `/app-pilot apps repair ${request}` });
-  return Object.freeze({ ok: true as const, value: variants[0]! });
+  const byDisplay = catalog.entries.filter((candidate) => candidate.displayName !== undefined && requestKey(candidate.displayName) === request);
+  const matches = [...new Map([...variants, ...byDisplay].map((entry) => [entry.id, entry])).values()];
+  if (matches.length === 0) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_UNKNOWN" as const, error: `no approved launch entry ${request}; run /app-pilot apps add` });
+  if (matches.length > 1) return Object.freeze({ ok: false as const, code: "LAUNCH_ENTRY_AMBIGUOUS" as const, error: `${matches.length} approved variants match ${request} (${matches.map((variant) => variant.id).join(", ")})`, next: `/app-pilot apps repair ${request}` });
+  return Object.freeze({ ok: true as const, value: matches[0]! });
 }
 
 const HUMAN_EDIT_AUTHORITIES = new WeakSet<object>();

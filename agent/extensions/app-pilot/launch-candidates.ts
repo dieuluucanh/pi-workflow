@@ -58,12 +58,6 @@ const MAX_IMAGE_BYTES = 256 * 1024 * 1024;
 export function launchCandidateEntryId(candidate: LaunchCandidate): string { return candidate.entryId ?? candidate.id; }
 export function launchCandidateAppId(candidate: LaunchCandidate): string { return candidate.appId ?? candidate.id; }
 
-/** Named packaged apps this build may discover; the only Store packages the picker offers. */
-export const APP_PILOT_NAMED_PACKAGES = Object.freeze([
-  Object.freeze({ id: "notepad", displayName: "Notepad", packageName: "Microsoft.WindowsNotepad" }),
-  Object.freeze({ id: "mspaint", displayName: "Paint", packageName: "Microsoft.Paint" }),
-] as const);
-
 export type AliasForwarder = Readonly<{
   alias: string;
   packageFullName: string;
@@ -72,15 +66,26 @@ export type AliasForwarder = Readonly<{
 }>;
 
 export type PackagedDiscovery = Readonly<{
-  packageName: string;
   packageFullName: string;
   packageFamily: string;
   applicationUserModelId: string;
   packagePublisher: string;
-  publisher: string;
-  signer: string;
-  status: string;
+  executable: string;
+  displayName: string;
 }>;
+
+export type PackagedDiscoveryEnvelope = Readonly<{ apps: readonly PackagedDiscovery[]; truncated: boolean; inspected: number }>;
+
+export type PackagedDiscoveryResult = Readonly<{
+  candidates: readonly LaunchCandidate[];
+  truncated: boolean;
+  rejected: number;
+  timedOut: boolean;
+  status: "complete" | "truncated" | "timeout" | "unavailable";
+  message?: string;
+}>;
+
+export type PackagedSignature = Readonly<{ executable: string; status: string; publisher: string; signer: string }>;
 
 function powershellExecutable(): string {
   const root = process.env.SystemRoot;
@@ -163,7 +168,8 @@ export async function probePackagedLaunchIdentity(alias: AliasForwarder, options
     if (!identity) return undefined;
     const rawId = path.win32.basename(alias.alias, path.win32.extname(alias.alias)).toLowerCase();
     const id = rawId.replace(/[^a-z0-9._-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 64) || "app";
-    return Object.freeze({ id, entryId: id, appId: id, displayName: id === "mspaint" ? "Paint (Windows Store)" : id === "notepad" ? "Notepad (Windows Store)" : id, identityKind: "packaged" as const, ...identity });
+    const displayName = ({ mspaint: "Paint (Windows Store)", notepad: "Notepad (Windows Store)" } as Record<string, string>)[id] ?? id;
+    return Object.freeze({ id, entryId: id, appId: id, displayName, identityKind: "packaged" as const, ...identity });
   } catch { return undefined; }
 }
 
@@ -231,69 +237,142 @@ async function refusePackageImage(executable: string, runPowerShell: (script: st
   if (locations.some((location) => isUnderWindowsPath(executable, location))) throw new Error("LAUNCH_PACKAGE_IMAGE");
 }
 
-/** Pure parser for bounded packaged-app discovery output. */
-export function parsePackagedDiscoveryQuery(text: string): readonly PackagedDiscovery[] {
-  if (typeof text !== "string" || !text.trim()) return Object.freeze([]);
+/** Pure parser for the bounded discovery envelope; no package allowlist. */
+export function parsePackagedDiscoveryQuery(text: string): PackagedDiscoveryEnvelope | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
   let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { return Object.freeze([]); }
-  const values = Array.isArray(parsed) ? parsed : [parsed];
-  const result: PackagedDiscovery[] = [];
-  for (const value of values) {
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  if (!isRecord(parsed) || !Array.isArray(parsed.apps) || typeof parsed.truncated !== "boolean") return undefined;
+  if (!Number.isSafeInteger(parsed.inspected) || (parsed.inspected as number) < 0 || (parsed.inspected as number) > 10_000) return undefined;
+  const apps: PackagedDiscovery[] = [];
+  for (const value of parsed.apps) {
     if (!isRecord(value)) continue;
-    if (typeof value.packageName !== "string" || !APP_PILOT_NAMED_PACKAGES.some((named) => named.packageName === value.packageName)) continue;
     if (typeof value.packageFullName !== "string" || !PACKAGE_FULL_NAME.test(value.packageFullName)) continue;
     if (typeof value.packageFamily !== "string" || !PACKAGE_FAMILY.test(value.packageFamily)) continue;
     if (typeof value.applicationUserModelId !== "string" || !AUMID.test(value.applicationUserModelId)) continue;
     if (typeof value.packagePublisher !== "string" || !value.packagePublisher || value.packagePublisher.length > 512) continue;
-    if (typeof value.publisher !== "string" || typeof value.signer !== "string" || typeof value.status !== "string") continue;
-    result.push(Object.freeze({ packageName: value.packageName, packageFullName: value.packageFullName, packageFamily: value.packageFamily, applicationUserModelId: value.applicationUserModelId, packagePublisher: value.packagePublisher, publisher: value.publisher, signer: value.signer, status: value.status }));
+    if (typeof value.executable !== "string" || value.executable.length > 1024 || !path.isAbsolute(value.executable)) continue;
+    if (typeof value.displayName !== "string" || value.displayName.length > 256) continue;
+    apps.push(Object.freeze({ packageFullName: value.packageFullName, packageFamily: value.packageFamily, applicationUserModelId: value.applicationUserModelId, packagePublisher: value.packagePublisher, executable: value.executable, displayName: value.displayName }));
   }
-  return Object.freeze(result);
+  return Object.freeze({ apps: Object.freeze(apps), truncated: parsed.truncated, inspected: parsed.inspected as number });
 }
 
-/** Discover only the named packaged apps; a query failure is the caller's to report as non-fatal. */
-export async function discoverPackagedLaunchCandidates(options: Readonly<{ runPowerShell?: (script: string) => Promise<string> }> = {}): Promise<readonly LaunchCandidate[]> {
-  const runPowerShell = options.runPowerShell ?? defaultPowerShellRunner;
-  const names = APP_PILOT_NAMED_PACKAGES.map((named) => named.packageName).map((name) => `'${name}'`).join(",");
-  const script = [
-    `$names = @(${names})`,
-    "$out = foreach ($name in $names) {",
-    "  foreach ($pkg in @(Get-AppxPackage -Name $name)) {",
-    "    $m = Get-AppxPackageManifest $pkg -ErrorAction SilentlyContinue",
-    "    if (-not $m) { continue }",
-    "    foreach ($app in @($m.Package.Applications.Application)) {",
-    "      $exe = Join-Path $pkg.InstallLocation $app.Executable",
-    "      if (-not (Test-Path -LiteralPath $exe)) { continue }",
-    "      $sig = Get-AuthenticodeSignature -LiteralPath $exe",
-    "      $cert = $sig.SignerCertificate",
-    "      [pscustomobject]@{ packageName=$name; packageFullName=[string]$pkg.PackageFullName; packageFamily=[string]$pkg.PackageFamilyName; applicationUserModelId=('{0}!{1}' -f $pkg.PackageFamilyName, $app.Id); packagePublisher=[string]$pkg.Publisher; publisher=if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer=if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint }; status=[string]$sig.Status }",
-    "    }",
-    "  }",
+/** Pure parser for the per-executable signature verification reply. */
+export function parsePackagedSignatureQuery(text: string): ReadonlyMap<string, PackagedSignature> | undefined {
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { return undefined; }
+  const values = Array.isArray(parsed) ? parsed : [parsed];
+  const result = new Map<string, PackagedSignature>();
+  for (const value of values) {
+    if (!isRecord(value)) continue;
+    if (typeof value.executable !== "string" || value.executable.length > 1024 || !path.isAbsolute(value.executable)) continue;
+    if (typeof value.status !== "string" || typeof value.publisher !== "string" || typeof value.signer !== "string") continue;
+    result.set(value.executable, Object.freeze({ executable: value.executable, status: value.status, publisher: value.publisher, signer: value.signer }));
+  }
+  return result;
+}
+
+const PACKAGED_ENUMERATE_SCRIPT = String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+$limit = 200; $appLimit = 64
+$inspected = 0; $truncated = $false; $apps = @()
+foreach ($pkg in @(Get-AppxPackage)) {
+  if ($inspected -ge $limit) { $truncated = $true; break }
+  $inspected++
+  $m = Get-AppxPackageManifest $pkg
+  if (-not $m) { continue }
+  foreach ($app in @($m.Package.Applications.Application)) {
+    $exe = Join-Path $pkg.InstallLocation $app.Executable
+    if (-not (Test-Path -LiteralPath $exe)) { continue }
+    $apps += [pscustomobject]@{ packageFullName=[string]$pkg.PackageFullName; packageFamily=[string]$pkg.PackageFamilyName; applicationUserModelId=('{0}!{1}' -f $pkg.PackageFamilyName, $app.Id); packagePublisher=[string]$pkg.Publisher; executable=[string]$exe; displayName=[string]$app.DisplayName }
+    if ($apps.Count -ge $appLimit) { $truncated = $true; break }
+  }
+  if ($apps.Count -ge $appLimit) { break }
+}
+[pscustomobject]@{ truncated = $truncated; inspected = $inspected; apps = @($apps) } | ConvertTo-Json -Compress -Depth 4
+`;
+
+function packagedSignatureScript(executables: readonly string[]): string {
+  const list = executables.slice(0, 64).map((value) => `'${value.replaceAll("'", "''")}'`).join(",");
+  return [
+    `$paths = @(${list})`,
+    "$out = foreach ($p in $paths) {",
+    "  $sig = Get-AuthenticodeSignature -LiteralPath $p",
+    "  $cert = $sig.SignerCertificate",
+    "  [pscustomobject]@{ executable=$p; status=[string]$sig.Status; publisher=if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer=if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } }",
     "}",
-    "$out | ConvertTo-Json -Compress -Depth 4",
+    "$out | ConvertTo-Json -Compress -Depth 3",
   ].join("; ");
-  const discovered = parsePackagedDiscoveryQuery(await runPowerShell(script));
+}
+
+function runnerTimedOut(error: unknown): boolean {
+  const value = error as { killed?: unknown; signal?: unknown; code?: unknown; message?: unknown } | undefined;
+  return value?.killed === true || value?.signal === "SIGTERM" || value?.code === "ETIMEDOUT" || /timeout|timed out/iu.test(typeof value?.message === "string" ? value.message : "");
+}
+
+function logicalPackagedId(executable: string): string {
+  const raw = path.win32.basename(executable, path.win32.extname(executable)).toLowerCase();
+  return raw.replace(/[^a-z0-9._-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 64) || "app";
+}
+
+function withoutControlCharacters(value: string): string {
+  let result = "";
+  for (const character of value) {
+    const code = character.codePointAt(0) ?? 0;
+    result += code < 0x20 || code === 0x7f ? " " : character;
+  }
+  return result;
+}
+
+function packagedDisplayName(value: string, fallback: string): string {
+  const cleaned = withoutControlCharacters(value.replace(/^ms-resource:\S*?\s*/iu, "")).replace(/\s+/gu, " ").trim();
+  return (cleaned && !/^ms-resource:/iu.test(cleaned) ? cleaned : fallback).slice(0, 128);
+}
+
+/** Bounded generic discovery. Caps/timeouts are explicit; a rejection is counted, never hidden. */
+export async function discoverPackagedLaunchCandidates(options: Readonly<{ runPowerShell?: (script: string) => Promise<string> }> = {}): Promise<PackagedDiscoveryResult> {
+  const runPowerShell = options.runPowerShell ?? defaultPowerShellRunner;
+  let envelope: PackagedDiscoveryEnvelope | undefined;
+  try { envelope = parsePackagedDiscoveryQuery(await runPowerShell(PACKAGED_ENUMERATE_SCRIPT)); }
+  catch (error) {
+    const timedOut = runnerTimedOut(error);
+    return Object.freeze({ candidates: [], truncated: true, rejected: 0, timedOut, status: timedOut ? "timeout" as const : "unavailable" as const, message: timedOut ? "packaged app discovery timed out" : "packaged app discovery failed" });
+  }
+  if (!envelope) return Object.freeze({ candidates: [], truncated: true, rejected: 0, timedOut: false, status: "unavailable" as const, message: "packaged app discovery returned an invalid envelope" });
+  if (envelope.apps.length === 0) return Object.freeze({ candidates: [], truncated: envelope.truncated, rejected: 0, timedOut: false, status: envelope.truncated ? "truncated" as const : "complete" as const });
+  let signatures: ReadonlyMap<string, PackagedSignature> | undefined;
+  try { signatures = parsePackagedSignatureQuery(await runPowerShell(packagedSignatureScript(envelope.apps.map((app) => app.executable)))); }
+  catch (error) {
+    const timedOut = runnerTimedOut(error);
+    return Object.freeze({ candidates: [], truncated: true, rejected: 0, timedOut, status: timedOut ? "timeout" as const : "unavailable" as const, message: timedOut ? "packaged signature verification timed out" : "packaged signature verification failed" });
+  }
+  const verified = signatures ?? new Map<string, PackagedSignature>();
   const candidates: LaunchCandidate[] = [];
-  for (const item of discovered) {
-    const named = APP_PILOT_NAMED_PACKAGES.find((candidate) => candidate.packageName === item.packageName);
-    if (!named || item.status !== "Valid" || !item.publisher || !item.signer) continue;
-    if (item.publisher !== item.packagePublisher) continue;
+  const used = new Set<string>();
+  let rejected = 0;
+  for (const app of envelope.apps) {
+    const signature = verified.get(app.executable);
+    if (!signature || signature.status !== "Valid" || signature.publisher !== app.packagePublisher || !signature.signer) { rejected++; continue; }
+    const base = logicalPackagedId(app.executable);
+    let id = base; let suffix = 2;
+    while (used.has(id)) id = `${base}-${suffix++}`.slice(0, 64);
+    used.add(id);
     candidates.push(Object.freeze({
-      id: named.id,
-      entryId: named.id,
-      appId: named.id,
-      displayName: named.displayName,
+      id, entryId: id, appId: id,
+      displayName: packagedDisplayName(app.displayName, id),
       identityKind: "packaged" as const,
-      packageFullName: item.packageFullName,
-      packageFamily: item.packageFamily,
-      applicationUserModelId: item.applicationUserModelId,
-      packagePublisher: item.packagePublisher,
-      packageIdentityDigest: packageIdentityDigest(item.packageFullName, item.packageFamily, item.applicationUserModelId, item.packagePublisher),
-      publisher: item.publisher,
-      signer: item.signer,
+      packageFullName: app.packageFullName,
+      packageFamily: app.packageFamily,
+      applicationUserModelId: app.applicationUserModelId,
+      packagePublisher: app.packagePublisher,
+      packageIdentityDigest: packageIdentityDigest(app.packageFullName, app.packageFamily, app.applicationUserModelId, app.packagePublisher),
+      publisher: signature.publisher,
+      signer: signature.signer,
     }));
   }
-  return Object.freeze(candidates);
+  return Object.freeze({ candidates: Object.freeze(candidates), truncated: envelope.truncated, rejected, timedOut: false, status: envelope.truncated ? "truncated" as const : "complete" as const });
 }
 
 /** Resolve only the three named candidates from their known Win32 install roots.
@@ -304,17 +383,18 @@ export function resolveLaunchCandidates(options: Readonly<{ env?: NodeJS.Process
   const exists = options.exists ?? existsSync;
   const systemRoot = env.SystemRoot ?? "C:\\Windows";
   const packages = options.packages ?? [];
+  const packagedAppIds = new Set(packages.map((candidate) => launchCandidateAppId(candidate)));
   const byEntry = new Map<string, LaunchCandidate>();
   const add = (candidate: LaunchCandidate): void => { const key = launchCandidateEntryId(candidate); if (!byEntry.has(key)) byEntry.set(key, Object.freeze({ ...candidate, entryId: key, appId: launchCandidateAppId(candidate) })); };
   for (const candidate of packages) add(candidate);
   const notepad = path.join(systemRoot, "System32", "notepad.exe");
-  if (exists(notepad)) {
+  if (exists(notepad) && !packagedAppIds.has("notepad")) {
     const alias = options.aliases?.get(notepad) ?? options.aliases?.get(notepad.toLowerCase());
     if (alias) add(alias);
     else add({ id: "notepad-win32", entryId: "notepad-win32", appId: "notepad", displayName: "Notepad (classic)", executable: notepad });
   }
   const paint = path.join(systemRoot, "System32", "mspaint.exe");
-  if (exists(paint)) {
+  if (exists(paint) && !packagedAppIds.has("mspaint")) {
     const alias = options.aliases?.get(paint) ?? options.aliases?.get(paint.toLowerCase());
     if (alias) add(alias);
     else add({ id: "mspaint-win32", entryId: "mspaint-win32", appId: "mspaint", displayName: "Paint (classic)", executable: paint });
@@ -364,6 +444,7 @@ export function buildLaunchCatalogEntry(candidate: LaunchCandidate, identity: La
   const packaged = candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined;
   const entryId = launchCandidateEntryId(candidate);
   const appId = launchCandidateAppId(candidate);
+  const displayName = typeof candidate.displayName === "string" ? withoutControlCharacters(candidate.displayName).replace(/\s+/gu, " ").trim().slice(0, 128) : "";
   if (packaged) {
     if (!("packageIdentityDigest" in identity) || candidate.executable !== undefined) throw new Error("LAUNCH_PACKAGE_IDENTITY_INVALID");
     if (!candidate.packageFamily || !candidate.applicationUserModelId || !identity.packagePublisher) throw new Error("LAUNCH_PACKAGE_IDENTITY_INVALID");
@@ -373,6 +454,7 @@ export function buildLaunchCatalogEntry(candidate: LaunchCandidate, identity: La
       identityKind: "packaged" as const,
       descriptor: Object.freeze({ appId, kind: "registered-app" as const, packageFamily: candidate.packageFamily, applicationUserModelId: candidate.applicationUserModelId, publisher: identity.packagePublisher, args: Object.freeze([]) }),
       packageIdentityDigest: identity.packageIdentityDigest,
+      ...(displayName ? { displayName } : {}),
       signature: Object.freeze({ mode: "authenticode" as const, publisher: identity.publisher, signer: identity.signer }),
     });
   }
@@ -384,6 +466,7 @@ export function buildLaunchCatalogEntry(candidate: LaunchCandidate, identity: La
     descriptor: Object.freeze({ appId, kind: "registered-app" as const, executable: candidate.executable, args: Object.freeze([]) }),
     executable: candidate.executable,
     fileDigest: identity.fileDigest,
+    ...(displayName ? { displayName } : {}),
     signature: Object.freeze({ mode: "authenticode" as const, publisher: identity.publisher, signer: identity.signer }),
   });
 }
@@ -391,6 +474,11 @@ export function buildLaunchCatalogEntry(candidate: LaunchCandidate, identity: La
 /** Replace the logical app's entry (and any duplicate appId variants) with one repaired entry. */
 export function replaceLaunchCatalogEntry(current: AppPilotLaunchCatalog, repaired: AppPilotLaunchCatalogEntry): readonly AppPilotLaunchCatalogEntry[] {
   return Object.freeze([...current.entries.filter((entry) => entry.id !== repaired.id && entry.descriptor.appId !== repaired.descriptor.appId), repaired]);
+}
+
+/** Pick the packaged candidate that belongs to one logical app; never the first unrelated package. */
+export function selectPackagedCandidateForApp(candidates: readonly LaunchCandidate[], logical: string): LaunchCandidate | undefined {
+  return candidates.find((candidate) => candidate.identityKind === "packaged" && (candidate.appId ?? candidate.id) === logical);
 }
 
 /** Read the catalog-only preimage (used by `/app-pilot apps undo`). */

@@ -128,9 +128,9 @@ internal static class InputGuardianHost
         private void CheckDesktopAndBaseline()
         {
             CheckActiveDesktop();
-            var baseline = Enumerable.Range(1, 255).Where(vk => (GetAsyncKeyState(vk) & 0x8000) != 0).ToArray();
-            if (baseline.Length != 0) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT");
-            _ledger.SetBaseline(baseline);
+            var down = InputBaseline.ScanCodes().Where(vk => (GetAsyncKeyState(vk) & 0x8000) != 0);
+            if (InputBaseline.Conflict(down) is not null) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT");
+            _ledger.SetBaseline([]);
         }
 
         private static void CheckActiveDesktop()

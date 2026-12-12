@@ -98,6 +98,25 @@ test("packaged target identity uses domain-separated host facts and v1 records a
   assert.equal(codes(validateTargetIdentityRecord({ ...(await resolvedIdentity()), packageFullName: facts.packageFullName })), "TARGET_RECORD_INVALID");
 });
 
+test("probe identityKind is validated, never guessed, and package facts are all-or-nothing", async () => {
+  const facts = {
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    packagePublisher: "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+  };
+  const packaged = await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ identityKind: "packaged", ...facts })) });
+  assert.equal(packaged.ok, true);
+  if (packaged.ok) assert.equal(packaged.identity.identityKind, "packaged");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ identityKind: "bogus" })) })), "TARGET_PROBE_INVALID");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ identityKind: "packaged", packageFamily: facts.packageFamily })) })), "TARGET_PROBE_INVALID");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ packageFullName: facts.packageFullName })) })), "TARGET_PROBE_INVALID");
+  assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ identityKind: "win32", ...facts })) })), "TARGET_PROBE_INVALID");
+  const win32 = await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess()) });
+  assert.equal(win32.ok, true);
+  if (win32.ok) assert.equal(win32.identity.identityKind, "win32");
+});
+
 test("refuses missing, ambiguous, not-found and mismatched targets", async () => {
   assert.equal(codes(await resolveTargetIdentity({}, { probe: probeOf(rawProcess()) })), "TARGET_REQUIRED");
   assert.equal(codes(await resolveTargetIdentity({ processId: 0 }, { probe: probeOf(rawProcess()) })), "TARGET_PROCESS_ID_INVALID");
@@ -121,6 +140,17 @@ test("refuses zero or multiple windows and invalid bounds/DPI", async () => {
   assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ windows: [{ windowHandle: HANDLE, x: 0, y: 0, width: 0, height: 10, dpiX: 96, dpiY: 96 }] })) })), "TARGET_BOUNDS_INVALID");
   assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ windows: [{ windowHandle: HANDLE, x: 0, y: 0, width: 10, height: 10, dpiX: 0, dpiY: 96 }] })) })), "TARGET_DPI_INVALID");
   assert.equal(codes(await resolveTargetIdentity({ processId: 4242 }, { probe: probeOf(rawProcess({ windows: [{ windowHandle: "0", x: 0, y: 0, width: 10, height: 10, dpiX: 96, dpiY: 96 }] })) })), "TARGET_WINDOW_HANDLE_INVALID");
+});
+
+test("the strict attach inventory carries packaged kind and package facts without a path in the label", () => {
+  const record = rawProcess({ elevated: false, identityKind: "packaged", packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe", packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe", applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", packagePublisher: "CN=Microsoft Corporation" });
+  const attach = boundedAttachCandidates([record]);
+  assert.equal(attach.ok, true);
+  if (!attach.ok) return;
+  assert.equal(attach.value[0].kind, "packaged");
+  assert.equal(attach.value[0].packageFamily, "Microsoft.WindowsNotepad_8wekyb3d8bbwe");
+  assert.equal(attach.value[0].applicationUserModelId, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App");
+  assert.equal(attach.value[0].label.includes(EXE), false);
 });
 
 test("refuses malformed probe output, probe failures and unreadable executables", async () => {

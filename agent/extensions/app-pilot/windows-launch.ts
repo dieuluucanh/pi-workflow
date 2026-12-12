@@ -6,14 +6,14 @@
  * identity inspection; no shell is used for creation, and the stop path always
  * re-checks the exact pid/start-ticks lifetime.
  */
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import { probeLaunchFile } from "./launch-candidates.ts";
 import type { AppPilotLaunchCatalogEntry, LaunchObservedIdentity } from "./launch-catalog.ts";
-import type { LaunchIdentityGuard, LaunchProcessInspection, LaunchProcessPort, LaunchWindowRecord, PackagedLaunchInspection, PackagedLaunchPort } from "./launch-flow.ts";
-import { probeAttachCandidates } from "./target-identity.ts";
+import { LaunchCreateUncertain, type LaunchIdentityGuard, type LaunchProcessInspection, type LaunchProcessPort, type LaunchWindowRecord, type PackagedLaunchInspection, type PackagedLaunchPort } from "./launch-flow.ts";
+import { probeAttachCandidates, probeTargetIdentityOnWindows } from "./target-identity.ts";
 
 const execFileAsync = promisify(execFile);
 const POWERSHELL = process.env.SystemRoot
@@ -130,6 +130,15 @@ export function createWindowsLaunchIdentityGuard(): LaunchIdentityGuard {
   });
 }
 
+/** Bounded child-exit proof; true only when the OS reported the exit. */
+async function awaitChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  return await new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(child.exitCode !== null || child.signalCode !== null), timeoutMs);
+    child.once("exit", () => { clearTimeout(timer); resolve(true); });
+  });
+}
+
 /** Real Win32 process port: no-shell creation, exact lifetime inspection, bounded window wait. */
 export function createWindowsLaunchProcessPort(): LaunchProcessPort {
   const created = new Map<number, string>();
@@ -140,7 +149,16 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       const processId = child.pid;
       if (!processId) { child.kill(); throw new Error("LAUNCH_CREATE_FAILED"); }
       const ticks = await processStartTicks(processId);
-      if (!ticks) { try { child.kill(); } catch { /* best effort */ } throw new Error("LAUNCH_CREATE_UNCERTAIN"); }
+      if (!ticks) {
+        let delivery: "created-and-stopped" | "created-cleanup-uncertain" = "created-cleanup-uncertain";
+        try {
+          child.kill();
+          const exited = await awaitChildExit(child, 2_000);
+          const current = await inspectProcess(processId);
+          if (exited && (!current || current.imagePath.toLowerCase() !== request.executable.toLowerCase())) delivery = "created-and-stopped";
+        } catch { /* keep uncertain */ }
+        throw new LaunchCreateUncertain(delivery);
+      }
       created.set(processId, ticks);
       return Object.freeze({ processId, processStartUtcTicks: ticks });
     },
@@ -172,6 +190,19 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       const current = await inspectProcess(processId);
       if (current && current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
       if (current) process.kill(processId);
+    },
+    async running(entry: AppPilotLaunchCatalogEntry) {
+      if (!entry.executable) return undefined;
+      let records: readonly unknown[];
+      try { records = await probeTargetIdentityOnWindows({ executable: entry.executable }); } catch { return undefined; }
+      for (const record of Array.isArray(records) ? records : []) {
+        if (!record || typeof record !== "object") continue;
+        const row = record as Record<string, unknown>;
+        if (!Number.isSafeInteger(row.processId) || (row.processId as number) < 1) continue;
+        if (typeof row.processStartTime !== "string" || !/^[1-9][0-9]{0,19}$/u.test(row.processStartTime)) continue;
+        return Object.freeze({ processId: row.processId as number, processStartUtcTicks: row.processStartTime, windowCount: Array.isArray(row.windows) ? row.windows.length : 0 });
+      }
+      return undefined;
     },
     async proveStopped(processId: number, processStartUtcTicks: string) {
       const current = await inspectProcess(processId);

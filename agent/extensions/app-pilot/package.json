@@ -86,6 +86,7 @@
     "native/AppPilot.Helper/WindowObservation.cs",
     "native/AppPilot.Helper/NativeInput.cs",
     "native/AppPilot.Helper/InputGuardianHost.cs",
+    "native/AppPilot.Helper/InputBaseline.cs",
     "native/AppPilot.Helper/DesktopOwnership.cs",
     "native/AppPilot.Helper/PrivateGuardianBinding.cs",
     "native/AppPilot.Helper/AuthenticatedGrantVerifier.cs",

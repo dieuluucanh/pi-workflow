@@ -16,8 +16,9 @@ import { appPilotSettingsPaths, readAppPilotConfig, type AppPilotSettingsPaths }
 import { APP_PILOT_COMMAND_USAGE, APP_PILOT_CONNECTED_MAX_ACTIONS, checkConnectedSession, connectedActionBudget, connectedAppMatch, connectedAuthorityId, connectedSummary, mintConnectedSession, parseAppPilotCommand, updateConnectedSession, type AppPilotConnectedApp, type AppPilotConnectedSession, type AppPilotSessionToken } from "./connected-session.ts";
 import { beginConnectedSettings, listConnectedUndoManifests, restoreConnectedSettings } from "./connected-config.ts";
 import { resolveConnectedVision } from "./connected-vision.ts";
-import { EMPTY_APP_PILOT_LAUNCH_CATALOG, buildLaunchCatalogEntry, discoverPackagedLaunchCandidates, launchCandidateEntryId, probeLaunchFile, probePackagedLaunchIdentity, replaceLaunchCatalogEntry, resolveLaunchCandidates, restoreLaunchCatalog, writeLaunchCatalog, type AliasForwarder, type LaunchCandidate, type LaunchFileIdentity, type LaunchPackageIdentity } from "./launch-candidates.ts";
+import { EMPTY_APP_PILOT_LAUNCH_CATALOG, buildLaunchCatalogEntry, discoverPackagedLaunchCandidates, launchCandidateEntryId, probeLaunchFile, probePackagedLaunchIdentity, replaceLaunchCatalogEntry, resolveLaunchCandidates, restoreLaunchCatalog, selectPackagedCandidateForApp, writeLaunchCatalog, type AliasForwarder, type LaunchCandidate, type LaunchFileIdentity, type LaunchPackageIdentity, type PackagedDiscoveryResult } from "./launch-candidates.ts";
 import { resolveLaunchEntryForRequest, type AppPilotLaunchCatalog } from "./launch-catalog.ts";
+import { startupRefusalGuidance } from "./protocol.ts";
 import { launchGrantPrompt, type ConfirmedGrantApproval, type ConsentScope } from "./consent.ts";
 import { createWindowsLaunchIdentityGuard, createWindowsLaunchProcessPort, createWindowsPackagedLaunchPort, windowsProcessStartTicks } from "./windows-launch.ts";
 import { readJournalQualification } from "./journal-qualification.ts";
@@ -147,6 +148,8 @@ export type AppPilotTestDependencies = Readonly<{
   launchCandidates?: readonly LaunchCandidate[];
   launchProbe?: (executable: string) => Promise<LaunchFileIdentity>;
   launchPackagedProbe?: (alias: AliasForwarder) => Promise<LaunchCandidate | undefined>;
+  /** Test-only packaged discovery result so the command notices can be asserted without PowerShell. */
+  packagedDiscovery?: () => Promise<PackagedDiscoveryResult>;
   /** Test-only launch catalog and ports for the model-facing launch tool. */
   launchCatalog?: AppPilotLaunchCatalog;
   launchIdentity?: LaunchIdentityGuard;
@@ -221,10 +224,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     connected: connectedValid(ctx),
     ...(connected?.session.vision ? { vision: connected.session.vision } : {}),
   });
+  const clearConnectedTarget = (): void => {
+    if (!connected?.session.target) return;
+    const updated = updateConnectedSession(connected.token, { target: undefined });
+    if (updated) connected = { token: connected.token, session: updated };
+  };
   const retire = () => {
     approvedViews.clear();
     brokerConsumed.clear();
     attachSelection = undefined;
+    clearConnectedTarget();
     unpublishHostLiveScope?.();
     unpublishHostLiveScope = undefined;
     grantSource = "standalone";
@@ -287,6 +296,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const config = currentConfig(ctx);
       if (!config?.value.enabled) throw new Error("AppPilot is disabled or its user-owned configuration is invalid");
       runtime = new AppPilotSessionRuntime(host, async (prompt) => testDependencies?.humanUI ? testDependencies.humanUI.confirm(prompt) : !!ctx.hasUI && ctx.ui.confirm(prompt.title, prompt.message, { timeout: 60_000, signal: ctx.signal }), resolveHostLiveRoleCeiling(() => ctx.sessionManager?.getSessionId?.()), undefined, config.value);
+      // The connected token is authority-scoped: a runtime replacement must not orphan it.
+      if (connected && connectedValid(ctx)) runtime.registerConnectedSession(sessionTokenRecord(connected.token));
     }
     return runtime;
   };
@@ -352,7 +363,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!enabled(ctx)) return { error: "APP_PILOT_DISABLED", message: "AppPilot is disabled or its user-owned configuration is invalid" };
     if (!grant) await adoptHostChildGrant(ctx);
     const approved = grant;
-    if (!approved) return { error: "TARGET_NOT_APPROVED", message: "no human-approved target/scope exists; confirm an exact target first with /app-pilot authorize" };
+    if (!approved) return { error: "TARGET_NOT_APPROVED", message: connectedValid(ctx) ? "no target is bound; call app_pilot_launch for the named app, or app_pilot_select_target if it is already open" : "no human-approved target/scope exists; confirm an exact target first with /app-pilot authorize" };
     // Pin the human grant locally. getRuntime/currentConfig may retire a stale runtime and
     // clear this extension's grant; after that the pinned object must never be dereferenced
     // through shared mutable state (the observed `undefined.scope` crash).
@@ -379,7 +390,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const key = JSON.stringify([owner.identity, target, executableDigest, facts.destination, facts.branchId, owner.generation]);
     if (!task || taskKey !== key) {
       task?.stop("task binding changed");
-      task = new AppPilotStandaloneTaskService(facts, async (prompt) => connectedValid(ctx) ? true : testDependencies?.humanUI ? testDependencies.humanUI.confirm(prompt as never) : !!ctx.hasUI && ctx.ui.confirm(prompt.title, prompt.message, { timeout: 60_000, signal: ctx.signal }));
+      const confirmTaskPrompt = async (prompt: any): Promise<boolean> => {
+        if (connectedValid(ctx)) return true;
+        if (testDependencies?.humanUI) return testDependencies.humanUI.confirm(prompt as never);
+        return !!ctx.hasUI && ctx.ui.confirm(prompt.title, prompt.message, { timeout: 60_000, signal: ctx.signal });
+      };
+      task = new AppPilotStandaloneTaskService(facts, confirmTaskPrompt);
       taskKey = key;
     }
     return { task };
@@ -442,8 +458,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   };
   pi.on("session_start", (_event, ctx) => { retire(); provenanceSessionId = undefined; refreshProvenance(ctx); });
   pi.on("session_tree", (_event, ctx) => { refreshProvenance(ctx, true); });
-  pi.on("session_shutdown", () => { retire(); });
-  pi.on("model_select", () => { unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone"; runtime?.revoke(); grant = undefined; provenance.revoke(); });
+  pi.on("session_shutdown", async (_event: any, ctx: any) => { try { await disconnectSession(ctx, false, { silent: true }); } catch { /* best effort; shutdown never hangs on a dialog */ } retire(); });
+  pi.on("model_select", () => { clearConnectedTarget(); unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone"; runtime?.revoke(); grant = undefined; provenance.revoke(); });
   const guardMessages = (messages: any[], ctx: any) => { refreshProvenance(ctx); return provenance.guard(messages, runtime?.identity.taskId ?? "standalone-app-pilot", ctx.sessionManager.getSessionId(), ctx.model?.provider ?? "", ctx.model?.id ?? "", () => !!runtime?.isCurrent()); };
   (pi.on as any)("context", (event: any, ctx: any) => ({ messages: guardMessages(event.messages, ctx) }));
   (pi.on as any)("context_with_system", (event: any, ctx: any) => ({ messages: guardMessages(event.messages, ctx) }));
@@ -470,8 +486,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const config = currentConfig(ctx)?.value;
     if (!config?.enabled) return "enable AppPilot: node scripts/app-pilot-profile-setup.mjs --setup --apply";
     const hold = journalRead?.hold;
-    if (hold?.acknowledged) return "journal custody was previously acknowledged as unknown; start a fresh plan/grant";
-    if (hold) return `journal ${hold.blocking ? "custody held" : "hold requires attention"} for ${hold.hold.run ?? "unknown"}/${hold.hold.attempt ?? "unknown"} (${hold.hold.code}); run ${hold.command ?? "/app-pilot journal recover"}`;
+    if (hold && !hold.acknowledged) return `journal ${hold.blocking ? "custody held" : "hold requires attention"} for ${hold.hold.run ?? "unknown"}/${hold.hold.attempt ?? "unknown"} (${hold.hold.code}); run ${hold.command ?? "/app-pilot journal recover"}`;
     if (config.mode !== "beta") return 'set workflow.appPilot.mode to "beta" in the global settings';
     // Configuration facts come first; only then the session surface. A disabled headless session must say "enable", not "interactive".
     if (!(testDependencies?.humanUI?.hasUI ?? ctx?.hasUI)) return "run AppPilot in an interactive terminal (scripts/app-pilot-launch.mjs) so it can show the target picker";
@@ -552,7 +567,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const approval = enabledApp ? connectedApproval(enabledApp, { appId: selected.value.target.appId, processId: selected.value.target.processId, processStartTime: String(selected.value.target.processStartUtcTicks), windowHandle: selected.value.target.windowHandle }, ctx) : undefined;
       // SAFETY: the scope was built by the host from the freshly verified target identity.
       const result = approval ? await owner.adoptConnectedGrant(scopeResult.scope as never, approval, sessionTokenRecord(connected!.token)) : await owner.requestHumanGrant(scopeResult.scope as Parameters<ReturnType<typeof getRuntime>["requestHumanGrant"]>[0]);
-      if (!result.granted || !result.handle) { attachSelection = undefined; return blocked(`the target grant was not minted (${result.reason}).`, enabledApp ? "APP_NOT_ENABLED" : "ATTACH_DENIED"); }
+      if (!result.granted || !result.handle) {
+        attachSelection = undefined;
+        let reason = enabledApp ? "APP_NOT_ENABLED" : "ATTACH_DENIED";
+        if (typeof result.reason === "string" && /^[A-Z][A-Z0-9_]{0,63}$/u.test(result.reason)) reason = result.reason;
+        let remedy = "";
+        if (result.reason === "CONNECTED_SESSION_TOKEN_REQUIRED") remedy = " Re-run /app-pilot connect to re-establish the connected session.";
+        else if (result.reason === "APP_IDENTITY_MISMATCH") remedy = " Run /app-pilot apps repair <id> and reconnect.";
+        else if (result.reason === "SESSION_ACTION_CAP") remedy = " Disconnect and reconnect to start a new action budget.";
+        return blocked(`the target grant was not minted (${result.reason}).${remedy}`, reason);
+      }
       grant = { handle: result.handle, scope: scopeResult.scope as Grant["scope"] };
       if (connectedValid(ctx)) { updateConnectedSession(connected!.token, { target: { appId: selected.value.target.appId, identityKind: resolved.identity.identityKind, processId: selected.value.target.processId, processStartTime: String(selected.value.target.processStartUtcTicks), windowHandle: selected.value.target.windowHandle } }); bumpConnectedActions(); }
       grantSource = "standalone";
@@ -587,6 +611,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!launched.ok) {
       const repairable = ["LAUNCH_ALIAS_FORWARDER", "LAUNCH_DIGEST_MISMATCH", "LAUNCH_SIGNER_MISMATCH", "LAUNCH_TARGET_SUBSTITUTED", "LAUNCH_PACKAGED_IDENTITY", "LAUNCH_PACKAGE_QUERY_FAILED"].includes(launched.code);
       if (repairable) return blocked(`${launched.error}; run /app-pilot apps repair ${entry.id}`, "LAUNCH_ENTRY_NEEDS_REPAIR");
+      if (launched.code === "LAUNCH_HANDOFF_REQUIRES_ATTACH") return blocked(`${launched.error}; call app_pilot_select_target with ${requested}.`, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+      if (launched.code === "LAUNCH_APP_RUNNING_NO_WINDOW") return blocked(`${launched.error}; open a window first, then call app_pilot_select_target with ${requested}.`, "LAUNCH_APP_RUNNING_NO_WINDOW");
       return blocked(launched.error, launched.code);
     }
     const receipt = launched.launch;
@@ -678,9 +704,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       return taskText({ status: obtained.task.status(), report: obtained.task.report(), resumed: obtained.task.status().phase === "running" }, obtained.task.status().phase);
     }
     const isFullPlan = !!params.plan && typeof params.plan === "object" && !Array.isArray(params.plan) && Object.hasOwn(params.plan, "contractVersion");
-    const sealed = params.revision === true
-      ? (isFullPlan ? obtained.task.revise(params.plan) : obtained.task.reviseSimple(params.plan))
-      : (isFullPlan ? obtained.task.propose(params.plan) : obtained.task.proposeSimple(params.plan));
+    const sealed = (() => {
+      if (params.revision === true) return isFullPlan ? obtained.task.revise(params.plan) : obtained.task.reviseSimple(params.plan);
+      return isFullPlan ? obtained.task.propose(params.plan) : obtained.task.proposeSimple(params.plan);
+    })();
     if (!sealed.ok) return taskText(`AppPilot plan refused [${sealed.code}]: ${sealed.message}`, sealed.code);
     if (params.approve === false) return taskText({ status: obtained.task.status(), plan: sealed.value.plan, progress: sealed.value.progress, requiresApproval: true }, "APPROVAL_REQUIRED");
     const kinds: Array<"plan" | "scope" | "revision"> = params.revision === true ? ["revision"] : ["scope", "plan"];
@@ -729,12 +756,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     return taskText({ status: obtained.task.status(), progress: result.value }, obtained.task.status().phase);
   } });
   pi.registerTool({ name: "app_pilot_report", label: "AppPilot report", description: "Report bounded plan progress, remaining steps, receipts, approval state and passive diagnostics. Never claims a refused or uncertain effect as completion.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { ensurePassiveRuntime(ctx); return taskText({ report: task?.report() ?? null, session: connected ? connectedSummary(connected.session) : null, grantSource, diagnostics: passiveSnapshot(ctx) }, task?.status().phase ?? "idle"); } });
-  pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: "clean" as const }; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone"; runtime?.revoke(); grant = undefined; provenance.revoke(); ctx?.ui?.notify?.("AppPilot stopped: plan authority revoked and runtime cleanup requested; no replay.", "warning"); return taskText(stopped, "STOPPED"); } });
+  pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. It does not close the launched app (closing a window is a planned native action and may lose unsaved work). No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: "clean" as const }; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone"; runtime?.revoke(); grant = undefined; clearConnectedTarget(); provenance.revoke(); ctx?.ui?.notify?.("AppPilot stopped: plan authority revoked and runtime cleanup requested; the launched app is not closed; no replay.", "warning"); return taskText(stopped, "STOPPED"); } });
   pi.registerTool({ name: "app_pilot_apps", label: "AppPilot enabled apps", description: "List the enabled-app allowlist and the active target for the connected session. Returns no executable paths or window handles.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) {
     if (!enabled(ctx)) return textResult("AppPilot is disabled or configuration is invalid.", { status: "blocked", code: "APP_PILOT_DISABLED" });
     if (connectedValid(ctx)) {
       const session = connected!.session;
-      return textResult(JSON.stringify({ source: "connected-enabled-apps", apps: session.apps.map((app) => ({ id: app.id, displayName: app.displayName, identityKind: app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32") })), activeTarget: session.target ? { appId: session.target.appId, ...(session.target.identityKind ? { identityKind: session.target.identityKind } : {}) } : null, state: session.state }), { status: "ok" });
+      return textResult(JSON.stringify({ source: "connected-enabled-apps", apps: session.apps.map((app) => ({ id: app.id, displayName: app.displayName, identityKind: app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32") })), activeTarget: session.target && grant && runtime?.isCurrent() ? { appId: session.target.appId, ...(session.target.identityKind ? { identityKind: session.target.identityKind } : {}) } : null, state: session.state }), { status: "ok" });
     }
     if (!grant || !runtime?.isCurrent()) return textResult("AppPilot apps unavailable: no current authorized target scope; no applications were scanned.", { status: "unavailable", code: "NO_ACTIVE_TARGET_GRANT" });
     return textResult(JSON.stringify({ source: "human-authorized-scope-not-os-observation", targets: [{ appId: grant.scope.appId, executable: grant.scope.executable, processId: grant.scope.processId, processStartTime: String(grant.scope.processStartTime), data: grant.scope.data, origins: grant.scope.origins, operations: grant.scope.operations, capturePolicy: grant.scope.capturePolicy ? { bounds: grant.scope.capturePolicy.bounds } : null }] }), { status: "ok" });
@@ -812,7 +839,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const refusal = code ?? (typeof details.startupCode === "string" ? details.startupCode : "HELPER_START_FAILED");
         if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", refusal);
         current?.logRefusal(refusal, stage);
-        return block(`the helper failed to start before any native effect (stage ${stage}, code ${refusal}); the target grant and approved plan are unchanged; retry the observation after fixing the startup cause.`, "blocked", refusal, details);
+        return block(`the helper failed to start before any native effect (stage ${stage}, code ${refusal}); the target grant and approved plan are unchanged; ${startupRefusalGuidance(refusal) ?? "retry the observation after fixing the startup cause"}.`, "blocked", refusal, details);
       }
       if (preDispatch) {
         // No worker was spawned and no native effect was dispatched: this is a known
@@ -905,7 +932,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           const refusal = code ?? (typeof details.startupCode === "string" ? details.startupCode : "HELPER_START_FAILED");
           task?.noteOutcome(captureReceiptId, "blocked", refusal);
           current?.logRefusal(refusal, stage);
-          return block(`the helper failed to start before any native effect (stage ${stage}, code ${refusal}); the target grant and approved plan are unchanged; retry after fixing the startup cause.`, "blocked", refusal, stage, details);
+          return block(`the helper failed to start before any native effect (stage ${stage}, code ${refusal}); the target grant and approved plan are unchanged; ${startupRefusalGuidance(refusal) ?? "retry after fixing the startup cause"}.`, "blocked", refusal, stage, details);
         }
         // Known pre-dispatch boundaries never reached a native effect: report a bounded
         // refusal with the real journal/startup code instead of an uncertain delivery and
@@ -1002,7 +1029,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const code = boundedErrorCode(error);
       if (nonFencingStartup(error, stage, current)) {
         activeTask.noteOutcome(inputReceiptId, "blocked", code ?? "INPUT_BLOCKED");
-        return textResult("AppPilot input blocked before any native dispatch; the target grant and plan are unchanged where startup was proved pre-effect.", { status: "blocked", code: code ?? "INPUT_BLOCKED", stage, ...startupDetails(error) });
+        const remedy = startupRefusalGuidance(code ?? undefined);
+        return textResult(`AppPilot input blocked before any native dispatch; the target grant and plan are unchanged where startup was proved pre-effect.${remedy ? ` ${remedy}.` : ""}`, { status: "blocked", code: code ?? "INPUT_BLOCKED", stage, ...startupDetails(error) });
       }
       activeTask.noteOutcome(inputReceiptId, "uncertain", "NATIVE_INPUT_UNCERTAIN");
       approvedViews.clear();
@@ -1304,10 +1332,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       } catch { /* fall through to packaged discovery */ }
     }
     if (!candidate || !identity) {
-      const discovered = testDependencies?.launchCandidates
-        ? testDependencies.launchCandidates.filter((item) => item.identityKind === "packaged" && (item.appId ?? item.id) === logical)
-        : await discoverPackagedLaunchCandidates().catch(() => []);
-      const packaged = discovered.find((item) => item.identityKind === "packaged");
+      const discovery = testDependencies?.launchCandidates
+        ? { candidates: testDependencies.launchCandidates.filter((item) => item.identityKind === "packaged" && (item.appId ?? item.id) === logical), timedOut: false }
+        : await discoverPackagedLaunchCandidates();
+      if (discovery.timedOut) { ctx.ui.notify(`AppPilot apps repair could not re-probe ${entry.id}: packaged app discovery timed out; no catalog entry was written.`, "warning"); return; }
+      const packaged = selectPackagedCandidateForApp(discovery.candidates, logical);
       if (packaged) { candidate = packaged; identity = packagedIdentityFromCandidate(packaged); }
     }
     if (!candidate || !identity) { ctx.ui.notify(`AppPilot apps repair could not re-probe ${entry.id} (${logical}); remove it and add the installed app with /app-pilot apps add.`, "warning"); return; }
@@ -1324,7 +1353,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     ctx.ui.notify(`AppPilot repaired catalog entry ${entry.id} (app id ${logical}); reconnect before using it. This repairs the launch catalog only and does not clear journal custody; use /app-pilot journal abandon for a held attempt.`, "info");
   };
   const connectSession = async (ctx: any): Promise<void> => {
-    if (connected && connectedValid(ctx)) { ctx.ui.notify(`AppPilot is connected (${connected.session.apps.length} enabled apps). Use /app-pilot disconnect to revoke.`, "info"); return; }
+    if (connected && connectedValid(ctx)) {
+      // Repair the token registration if the runtime was replaced (stop/reload/model change).
+      try { getRuntime(ctx); } catch { /* the next action reports the runtime error */ }
+      ctx.ui.notify(`AppPilot is connected (${connected.session.apps.length} enabled apps). Use /app-pilot disconnect to revoke.`, "info");
+      return;
+    }
     if (connected) { connected = undefined; }
     if (process.platform !== "win32") { ctx.ui.notify("AppPilot connect refused (WINDOWS_X64_REQUIRED): AppPilot native control is Windows x64 only.", "warning"); return; }
     const helper = testDependencies?.helperPath ?? HELPER_PATH;
@@ -1333,11 +1367,15 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!config.ok) { ctx.ui.notify(`AppPilot connect refused [CONFIG_INVALID]: ${config.error}`, "warning"); return; }
     const catalog = config.config.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
     if (!catalog.entries.length) { ctx.ui.notify("AppPilot connect refused [NO_ENABLED_APPS]: run /app-pilot apps add first.", "warning"); return; }
+    const brokenEntry = catalog.entries.find((entry) => entry.identityKind === "win32"
+      ? !entry.executable || !existsSync(entry.executable)
+      : !entry.descriptor.packageFamily || !entry.descriptor.applicationUserModelId || !entry.packageIdentityDigest);
+    if (brokenEntry) { ctx.ui.notify(`AppPilot connect refused [CONNECT_CATALOG_ENTRY_INVALID]: ${brokenEntry.id} has a missing executable or incomplete package identity; run /app-pilot apps repair ${brokenEntry.id}.`, "warning"); return; }
     if (!ctx.model) { ctx.ui.notify("AppPilot connect refused [MODEL_UNAVAILABLE]: no active model is available.", "warning"); return; }
     const visionResult = await resolveConnectedVision(ctx.model, (provider) => ctx.modelRegistry.getApiKeyForProvider(provider));
     const vision = visionResult.ok ? visionResult.vision : undefined;
     const apps = catalog.entries.map((entry) => {
-      const base = { id: entry.id, displayName: entry.descriptor.appId, identityKind: entry.identityKind };
+      const base = { id: entry.id, displayName: entry.displayName ?? entry.descriptor.appId, identityKind: entry.identityKind };
       return entry.identityKind === "packaged"
         ? { ...base, packageFamily: entry.descriptor.packageFamily!, applicationUserModelId: entry.descriptor.applicationUserModelId!, packagePublisher: entry.descriptor.publisher!, packageIdentityDigest: entry.packageIdentityDigest! }
         : { ...base, executableDigest: entry.fileDigest! };
@@ -1407,7 +1445,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     }
     ctx.ui.notify(`AppPilot connected for ${apps.length} enabled app(s); no per-action consent will be requested. Use /app-pilot disconnect to revoke.`, "info");
   };
-  const disconnectSession = async (ctx: any, recoverOrphan = false): Promise<void> => {
+  const disconnectSession = async (ctx: any, recoverOrphan = false, options: Readonly<{ silent?: boolean; timeoutMs?: number }> = {}): Promise<void> => {
     const settingsPath = testDependencies?.settingsPaths?.global ?? appPilotSettingsPaths(path.resolve(ctx.cwd), agentDirFor()).global;
     const ownerIdentity = { startUtcTicks: windowsProcessStartTicks };
     const summarize = (restore: Awaited<ReturnType<typeof restoreConnectedSettings>>): string => {
@@ -1422,12 +1460,14 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     };
     if (!connected) {
       const scan = await listConnectedUndoManifests(settingsAgentDir());
-      const candidate = scan.valid[0];
-      if (!candidate) { ctx.ui.notify("AppPilot is not connected.", "info"); return; }
-      if (!await confirmHuman(ctx, "AppPilot disconnect", "A previous connect left undo settings. Restore them now?")) { ctx.ui.notify("AppPilot disconnect cancelled; nothing was changed.", "info"); return; }
-      const restore = await restoreConnectedSettings(candidate.path, "", { allowOrphan: true, requireDeadOwner: !recoverOrphan, ownerIdentity, settingsPath });
-      if (restore.status === "invalid" && restore.code === "OWNER_STILL_LIVE") { ctx.ui.notify("AppPilot disconnect refused [OWNER_STILL_LIVE]: the original Pi session still appears live; run /app-pilot disconnect --recover-orphan to override.", "warning"); return; }
-      ctx.ui.notify(`AppPilot disconnected. Session consent revoked; ${summarize(restore)}.`, restore.status === "changed" ? "warning" : "info");
+      const candidate = scan.valid.find((entry) => path.resolve(entry.manifest.settingsPath) === path.resolve(settingsPath)) ?? scan.valid[0];
+      if (!candidate) { if (!options.silent) ctx.ui.notify("AppPilot is not connected.", "info"); return; }
+      if (!options.silent && !await confirmHuman(ctx, "AppPilot disconnect", "A previous connect left undo settings. Restore them now?")) { ctx.ui.notify("AppPilot disconnect cancelled; nothing was changed.", "info"); return; }
+      const ownerTicks = candidate.manifest.ownerPid === process.pid && candidate.manifest.ownerStartUtcTicks !== undefined ? await windowsProcessStartTicks(process.pid).catch(() => undefined) : undefined;
+      const ownedByThisProcess = ownerTicks !== undefined && ownerTicks === candidate.manifest.ownerStartUtcTicks;
+      const restore = await restoreConnectedSettings(candidate.path, "", { allowOrphan: true, requireDeadOwner: !recoverOrphan && !ownedByThisProcess, ownerIdentity, settingsPath });
+      if (restore.status === "invalid" && restore.code === "OWNER_STILL_LIVE") { if (!options.silent) ctx.ui.notify("AppPilot disconnect refused [OWNER_STILL_LIVE]: the original Pi session still appears live; run /app-pilot disconnect --recover-orphan to override.", "warning"); return; }
+      if (!options.silent) ctx.ui.notify(`AppPilot disconnected. Session consent revoked; ${summarize(restore)}.`, restore.status === "changed" ? "warning" : "info");
       return;
     }
     const session = connected.session;
@@ -1435,12 +1475,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     task?.stop("disconnect");
     task = undefined; taskKey = undefined;
     try {
-      if (owner) { owner.revokeConnectedSession(sessionTokenRecord(connected.token)); await Promise.race([owner.stopAndDrain("shutdown"), new Promise<void>((resolve) => { const timer = setTimeout(resolve, 12_000); timer.unref?.(); })]); }
+      if (owner) { owner.revokeConnectedSession(sessionTokenRecord(connected.token)); await Promise.race([owner.stopAndDrain("shutdown"), new Promise<void>((resolve) => { const timer = setTimeout(resolve, options.timeoutMs ?? 12_000); timer.unref?.(); })]); }
     } catch { /* reported below */ }
     const restore = await restoreConnectedSettings(session.undoManifestPath, session.id, { ownerIdentity, settingsPath });
     connected = undefined;
     retire();
-    ctx.ui.notify(`AppPilot disconnected. Session consent revoked; ${summarize(restore)}.`, restore.status === "changed" ? "warning" : "info");
+    if (!options.silent) ctx.ui.notify(`AppPilot disconnected. Session consent revoked; ${summarize(restore)}.`, restore.status === "changed" ? "warning" : "info");
   };
   const stopConnectedTask = async (ctx: any): Promise<void> => {
     if (!connected) { retire(); provenance.revoke(); ctx.ui.notify("AppPilot stopped and revoked.", "info"); return; }
@@ -1448,7 +1488,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     await disarmConnectedShield(ctx);
     if (grant && runtime) runtime.revoke(grant.handle);
     grant = undefined; attachSelection = undefined;
-    ctx.ui.notify("AppPilot stopped the current task and revoked its plan/target grant; the connection remains. Prompt again to start a new plan, or /app-pilot disconnect.", "info");
+    clearConnectedTarget();
+    ctx.ui.notify("AppPilot stopped the current task and revoked its plan/target grant; the connection remains and the launched app is not closed. Prompt again to start a new plan, or /app-pilot disconnect.", "info");
   };
   const connectedStatus = async (ctx: any): Promise<void> => {
     const config = connectedConfig(ctx);
@@ -1464,6 +1505,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const parsed = parseAppPilotCommand(command);
       if (parsed.kind === "connect") { await connectSession(ctx); return; }
       if (parsed.kind === "disconnect") { await disconnectSession(ctx, parsed.recoverOrphan === true); return; }
+      if (parsed.kind === "authorize-hint") { ctx.ui.notify("AppPilot: /app-pilot authorize requires a JSON scope; use /app-pilot connect for the supported session flow.", "warning"); return; }
+      if (parsed.kind === "attach-hint") { ctx.ui.notify("AppPilot: /app-pilot attach requires a pid, for example /app-pilot attach 1234.", "warning"); return; }
       if (parsed.kind === "journal-abandon") { await journalAbandon(ctx, parsed.target); return; }
       if (parsed.kind === "journal-recover") { await journalRecover(ctx, parsed.target); return; }
       if (parsed.kind === "apps-repair") { await appsRepair(ctx, parsed.id); return; }
@@ -1510,8 +1553,17 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         const settings = testDependencies?.settingsPaths ?? appPilotSettingsPaths(path.resolve(ctx.cwd), path.resolve(getAgentDir()));
         try { const project: any = JSON.parse(await readFile(settings.project, "utf8")); if (project?.workflow?.appPilot?.launchCatalog !== undefined) { ctx.ui.notify("AppPilot apps add refused: a project settings override may not carry the launch catalog.", "warning"); return; } } catch { /* no project file */ }
         const current = currentConfig(ctx)?.value.launchCatalog ?? EMPTY_APP_PILOT_LAUNCH_CATALOG;
-        const discovered = testDependencies ? [] : await discoverPackagedLaunchCandidates().catch(() => { ctx.ui.notify("AppPilot apps add: packaged app discovery unavailable; classic candidates are still offered.", "warning"); return []; });
-        const knownCandidates = testDependencies ? [...(testDependencies.launchCandidates ?? [])] : [...resolveLaunchCandidates({ packages: discovered })];
+        let discovery: PackagedDiscoveryResult;
+        if (testDependencies?.packagedDiscovery) discovery = await testDependencies.packagedDiscovery();
+        else if (testDependencies) discovery = { candidates: [], truncated: false, rejected: 0, timedOut: false, status: "complete" };
+        else discovery = await discoverPackagedLaunchCandidates();
+        if (discovery.timedOut) ctx.ui.notify("AppPilot apps add: packaged app discovery timed out; classic candidates are still offered.", "warning");
+        else if (discovery.status === "unavailable") ctx.ui.notify("AppPilot apps add: packaged app discovery unavailable; classic candidates are still offered.", "warning");
+        else {
+          if (discovery.truncated) ctx.ui.notify("AppPilot apps add: packaged app discovery was truncated; not every installed app is listed.", "warning");
+          if (discovery.rejected) ctx.ui.notify(`AppPilot apps add: ${discovery.rejected} installed app(s) were rejected by the signature/publisher check.`, "warning");
+        }
+        const knownCandidates = testDependencies ? [...(testDependencies.launchCandidates ?? [])] : [...resolveLaunchCandidates({ packages: discovery.candidates })];
         const runningCandidates: LaunchCandidate[] = [];
         if (!testDependencies || testDependencies.attachProbe) {
           const inventory = await probeLocalTargets(testDependencies?.attachProbe).catch(() => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE" }));
@@ -1520,6 +1572,17 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
               if (runningCandidates.some((candidate) => candidate.id === target.appId) || knownCandidates.some((candidate) => candidate.id === target.appId)) continue;
               const resolved = await resolveTargetIdentity({ processId: target.processId, windowHandle: target.windowHandle }, targetProbe() ? { probe: targetProbe() } : {}).catch(() => ({ ok: false as const }));
               if (!resolved.ok) continue;
+              if (resolved.identity.identityKind === "packaged") {
+                const packaged = await (testDependencies?.launchPackagedProbe ?? probePackagedLaunchIdentity)({
+                  alias: path.basename(resolved.identity.executable),
+                  packageFullName: resolved.identity.packageFullName ?? "",
+                  packageFamily: resolved.identity.packageFamily ?? "",
+                  applicationUserModelId: resolved.identity.applicationUserModelId ?? "",
+                }).catch(() => undefined);
+                if (!packaged) continue;
+                runningCandidates.push({ ...packaged, id: target.appId, entryId: target.appId, appId: target.appId, displayName: `${target.appId} (running)` });
+                continue;
+              }
               runningCandidates.push({ id: target.appId, entryId: target.appId, appId: target.appId, displayName: `${target.appId} (running)`, executable: resolved.identity.executable });
             }
           }

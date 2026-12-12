@@ -687,10 +687,13 @@ test("beta custody acknowledgment keeps the old attempt held, allows only a fres
   const ack = await first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` });
   assert.equal(ack.acknowledged, true);
   const state = await first.inspect();
+  assert.equal(state.attempts.length, 1);
   assert.equal(state.attempts[0]!.status, "open");
   assert.ok(state.holds.some((hold) => hold.code === "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN"));
   assert.equal(state.custody, "held");
   assert.equal(state.admission.blocked, false, "an acknowledged hold is not an admission barrier");
+  const retained = await first.inspect();
+  assert.equal(retained.attempts.length, 1, "the acknowledged attempt stays as audit evidence");
   assert.equal(first.effectDecision(receipt).allowed, false);
   assert.equal(first.effectDecision(receipt).reason, "JOURNAL_ATTEMPT_ACKNOWLEDGED_UNKNOWN");
   await rejectsCode(first.acknowledgeUnknownAttempt({ run: receipt.run, attempt: receipt.attempt, expectedRecordDigest: receipt.digest, confirmation: `ACKNOWLEDGE UNKNOWN ${receipt.run}/${receipt.attempt}` }), "JOURNAL_ACKNOWLEDGEMENT_REPLAY");

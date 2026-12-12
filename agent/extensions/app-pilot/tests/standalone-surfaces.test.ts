@@ -13,7 +13,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -23,7 +23,8 @@ import { AppPilotExecutionJournal, createNodeJournalNativePort, type JournalNati
 import { AppPilotSessionRuntime } from "../runtime.ts";
 import { AppPilotStandaloneTaskService, canonicalEffectAction, type AppPilotStandaloneHostFacts } from "../standalone-task.ts";
 import { canonicalWindowsInputPayload } from "../windows-backend.ts";
-import { resolveLaunchCandidates, type LaunchCandidate, type LaunchFileIdentity } from "../launch-candidates.ts";
+import { buildLaunchCatalogEntry, resolveLaunchCandidates, type LaunchCandidate, type LaunchFileIdentity, type PackagedDiscoveryResult } from "../launch-candidates.ts";
+import { startupRefusalGuidance } from "../protocol.ts";
 import { resolveAppPilotLaunchCatalog } from "../launch-catalog.ts";
 
 const DIGEST = "b".repeat(64);
@@ -68,7 +69,7 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
 
 type Model = { provider: string; id: string; input: string[] };
 
-function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string }; enabled?: boolean; mode?: "beta" | "off"; hasUI?: boolean; journal?: boolean; journalNativePort?: JournalNativePort; launchCandidates?: readonly LaunchCandidate[]; launchProbe?: (executable: string) => Promise<LaunchFileIdentity>; launchCatalog?: any; launchIdentity?: any; launchProcess?: any }> = {}) {
+function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string }; enabled?: boolean; mode?: "beta" | "off"; hasUI?: boolean; journal?: boolean; journalNativePort?: JournalNativePort; launchCandidates?: readonly LaunchCandidate[]; launchProbe?: (executable: string) => Promise<LaunchFileIdentity>; launchPackagedProbe?: (alias: any) => Promise<LaunchCandidate | undefined>; packagedDiscovery?: () => Promise<PackagedDiscoveryResult>; launchCatalog?: any; launchIdentity?: any; launchProcess?: any }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-row3-fixture-"));
   const settingsPaths = { global: path.join(root, "agent", "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
   mkdirSync(path.dirname(settingsPaths.global), { recursive: true });
@@ -77,6 +78,7 @@ function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promis
   writeFileSync(settingsPaths.project, JSON.stringify({ workflow: { appPilot: { enabled: options.enabled ?? true } } }));
   const tools: Record<string, any> = {};
   const commands: Record<string, any> = {};
+  const events: Record<string, Function> = {};
   const model = options.model ?? { provider: "provider-a", id: "vision-a", input: ["text", "image"] };
   let branch = "branch-a";
   const ctx: any = {
@@ -102,12 +104,14 @@ function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promis
     ...(journalNativePort ? { journalNativePort } : {}),
     ...(options.launchCandidates ? { launchCandidates: options.launchCandidates } : {}),
     ...(options.launchProbe ? { launchProbe: options.launchProbe } : {}),
+    ...(options.launchPackagedProbe ? { launchPackagedProbe: options.launchPackagedProbe } : {}),
+    ...(options.packagedDiscovery ? { packagedDiscovery: options.packagedDiscovery } : {}),
     ...(options.launchCatalog ? { launchCatalog: options.launchCatalog } : {}),
     ...(options.launchIdentity ? { launchIdentity: options.launchIdentity } : {}),
     ...(options.launchProcess ? { launchProcess: options.launchProcess } : {}),
   });
-  extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on() {}, appendEntry() {} } as never);
-  return { root, tools, commands, ctx, setBranch(value: string) { branch = value; }, dispose() { rmSync(root, { recursive: true, force: true }); } };
+  extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on(name: string, callback: Function) { events[name] = callback; }, appendEntry() {} } as never);
+  return { root, tools, commands, events, ctx, setBranch(value: string) { branch = value; }, dispose() { rmSync(root, { recursive: true, force: true }); } };
 }
 
 const authorize = (scope: unknown) => `authorize ${JSON.stringify(scope)}`;
@@ -561,8 +565,8 @@ test("a registered packaged Notepad replaces the classic alias without a duplica
     exists: () => true,
     packages: [packaged],
   });
-  assert.deepEqual(candidates.map((candidate) => candidate.entryId), ["notepad", "notepad-win32", "mspaint-win32", "code"]);
-  assert.equal(candidates.filter((candidate) => candidate.appId === "notepad").length, 2, "both installed Notepad variants are offered");
+  assert.deepEqual(candidates.map((candidate) => candidate.entryId), ["notepad", "mspaint-win32", "code"]);
+  assert.equal(candidates.filter((candidate) => candidate.appId === "notepad").length, 1, "the packaged Notepad replaces the classic forwarder");
   assert.equal(candidates[0]!.identityKind, "packaged");
   assert.equal(candidates[0]!.executable, undefined);
 });
@@ -689,5 +693,103 @@ test("a failed single-instance launch refuses and app-directed selection attache
     assert.equal(selected.details.appId, "notepad");
     assert.equal(selectCalls, 0);
     assert.equal(host.ctx.ui.prompts.length, 1, "the existing-window target confirmation is the only dialog");
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("a baseline input conflict names the held-input remedy and other codes stay silent", () => {
+  assert.match(startupRefusalGuidance("BASELINE_INPUT_CONFLICT") ?? "", /release every held keyboard key and mouse button/u);
+  assert.equal(startupRefusalGuidance("GUARDIAN_EXITED"), undefined);
+});
+
+test("apps add offers a running packaged app as a packaged candidate with no executable path", async () => {
+  const record = {
+    processId: 600, processStartTime: "638000000000000000", processStartIso: "2026-12-07T00:00:00.000Z",
+    executable: "C:/Program Files/WindowsApps/Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe/Notepad.exe",
+    elevated: false, identityKind: "packaged",
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe",
+    packageFamily: "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+    applicationUserModelId: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+    packagePublisher: "CN=Microsoft Corporation",
+    windows: [{ windowHandle: "4001", x: 10, y: 10, width: 300, height: 200, dpiX: 96, dpiY: 96 }],
+  };
+  const packagedCandidate: LaunchCandidate = {
+    id: "notepad", entryId: "notepad", appId: "notepad", displayName: "Notepad", identityKind: "packaged",
+    packageFullName: record.packageFullName, packageFamily: record.packageFamily,
+    applicationUserModelId: record.applicationUserModelId, packagePublisher: record.packagePublisher,
+    packageIdentityDigest: "c".repeat(64), publisher: "CN=Microsoft Corporation", signer: "THUMB",
+  };
+  const host = setupExtension({ attachProbe: async () => [record], targetProbe: async () => [record], launchPackagedProbe: async () => packagedCandidate, select: (_question, labels) => labels[0] });
+  try {
+    await host.commands["app-pilot"].handler("apps add", host.ctx);
+    const settings = JSON.parse(readFileSync(path.join(host.root, "agent", "settings.json"), "utf8"));
+    const entry = settings.workflow.appPilot.launchCatalog.entries[0];
+    assert.equal(entry.identityKind, "packaged");
+    assert.equal(entry.executable, undefined);
+    assert.equal(JSON.stringify(entry).includes("WindowsApps"), false, "no install path is stored or shown");
+  } finally { host.dispose(); }
+});
+
+test("connect refuses a catalog entry whose executable is missing before any consent", async () => {
+  const missing = "C:\\NoSuchDir\\missing.exe";
+  const entry = {
+    id: "missing-app", revision: 1, identityKind: "win32" as const,
+    descriptor: { appId: "missing-app", kind: "registered-app" as const, executable: missing, args: [] },
+    executable: missing, fileDigest: "a".repeat(64),
+    signature: { mode: "authenticode" as const, publisher: "CN=Test", signer: "ABCDEF" },
+  };
+  const catalog = { version: 2, revision: 1, entries: [entry] };
+  const host = setupExtension();
+  try {
+    writeFileSync(path.join(host.root, "helper.exe"), "MZ");
+    writeFileSync(path.join(host.root, "agent", "settings.json"), JSON.stringify({ workflow: { appPilot: { version: 4, enabled: true, mode: "beta", launchCatalog: catalog } } }));
+    await host.commands["app-pilot"].handler("connect", host.ctx);
+    assert.equal(host.ctx.ui.prompts.length, 0, "no consent dialog is shown");
+    assert.match(host.ctx.ui.notices.at(-1), /CONNECT_CATALOG_ENTRY_INVALID/u);
+  } finally { host.dispose(); }
+});
+
+test("apps add reports packaged discovery timeout, truncation and rejection", async () => {
+  const cases: ReadonlyArray<readonly [PackagedDiscoveryResult, RegExp]> = [
+    [{ candidates: [], truncated: true, rejected: 0, timedOut: true, status: "timeout" }, /timed out/u],
+    [{ candidates: [], truncated: true, rejected: 0, timedOut: false, status: "truncated" }, /truncated/u],
+    [{ candidates: [], truncated: false, rejected: 3, timedOut: false, status: "complete" }, /3 installed app/u],
+  ];
+  for (const [result, expected] of cases) {
+    const host = setupExtension({ packagedDiscovery: async () => result });
+    try {
+      await host.commands["app-pilot"].handler("apps add", host.ctx);
+      assert.match(host.ctx.ui.notices.join("\n"), expected);
+    } finally { host.dispose(); }
+  }
+});
+
+test("connect survives stop: the token is re-registered and the stale target clears", async () => {
+  const f = launchCandidateFixture();
+  const digest = createHash("sha256").update(readFileSync(f.candidate.executable!)).digest("hex");
+  const entry = buildLaunchCatalogEntry(f.candidate, { fileDigest: digest, publisher: "CN=Test", signer: "THUMB" }, 1);
+  const record = {
+    processId: 700, processStartTime: "638000000000000000", processStartIso: "2026-12-07T00:00:00.000Z",
+    executable: f.candidate.executable, elevated: false,
+    windows: [{ windowHandle: "5001", x: 10, y: 10, width: 300, height: 200, dpiX: 96, dpiY: 96 }],
+  };
+  const host = setupExtension({ attachProbe: async () => [record], targetProbe: async () => [record] });
+  try {
+    writeFileSync(path.join(host.root, "helper.exe"), "MZ");
+    writeFileSync(path.join(host.root, "agent", "settings.json"), JSON.stringify({ workflow: { appPilot: { version: 4, enabled: true, mode: "beta", launchCatalog: { version: 2, revision: 1, entries: [entry] } } } }));
+    await host.commands["app-pilot"].handler("connect", host.ctx);
+    const first = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(first.details.status, "ok", first.content[0].text);
+    const promptsAfterConnect = host.ctx.ui.prompts.length;
+    const planned = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "type demo text", steps: [{ description: "observe then type", actions: ["observe", "type"], postcondition: "text entered" }] } }, undefined, undefined, host.ctx);
+    assert.equal(host.ctx.ui.prompts.length, promptsAfterConnect, "the connected session does not re-prompt for the plan");
+    assert.equal(JSON.parse(planned.content[0].text).approvals.includes("plan"), true);
+    await host.tools.app_pilot_stop.execute("stop", {}, undefined, undefined, host.ctx);
+    const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
+    assert.equal(JSON.parse(apps.content[0].text).activeTarget, null);
+    const second = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(second.details.status, "ok", second.content[0].text);
+    await host.events.session_shutdown({ reason: "quit" }, host.ctx);
+    assert.equal(host.ctx.ui.prompts.length, promptsAfterConnect, "shutdown adds no dialog");
+    assert.deepEqual(readdirSync(path.join(host.root, "agent", "runtime", "app-pilot", "connect-undo")), []);
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });

@@ -174,24 +174,35 @@ export type ConnectedAppIdentity = Readonly<{
   applicationUserModelId?: string;
   packageIdentityDigest?: string;
 }>;
-export type ConnectedAppMatch = Readonly<{ ok: true; app: AppPilotConnectedApp }> | Readonly<{ ok: false; code: "APP_NOT_ENABLED" | "APP_IDENTITY_MISMATCH" | "APP_PACKAGED_UNSUPPORTED"; message: string }>;
+export type ConnectedAppMatch = Readonly<{ ok: true; app: AppPilotConnectedApp }> | Readonly<{ ok: false; code: "APP_NOT_ENABLED" | "APP_IDENTITY_MISMATCH" | "APP_PACKAGED_UNSUPPORTED" | "APP_IDENTITY_AMBIGUOUS"; message: string }>;
 
 /** Match an app id plus its host-observed identity without leaking a path or accepting a sibling. */
 export function connectedAppMatch(session: AppPilotConnectedSession, appId: string, identity?: string | ConnectedAppIdentity): ConnectedAppMatch {
-  const app = session.apps.find((candidate) => candidate.id === appId);
-  if (!app) return Object.freeze({ ok: false as const, code: "APP_NOT_ENABLED" as const, message: "the selected app is not in the connected allowlist" });
-  if (identity === undefined) return Object.freeze({ ok: true as const, app });
-  const wanted = typeof identity === "string" ? { executableDigest: identity } : identity;
-  const kind = wanted.identityKind ?? (wanted.packageIdentityDigest || wanted.packageFamily || wanted.applicationUserModelId ? "packaged" : "win32");
-  const appKind = app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32");
-  if (kind !== appKind) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its packaged/classic identity does not" });
-  if (kind === "packaged") {
-    if (!wanted.packageFamily || !wanted.applicationUserModelId) return Object.freeze({ ok: false as const, code: "APP_PACKAGED_UNSUPPORTED" as const, message: "the packaged app identity could not be verified" });
-    if (app.packageFamily !== wanted.packageFamily || app.applicationUserModelId !== wanted.applicationUserModelId || (wanted.packageIdentityDigest !== undefined && app.packageIdentityDigest !== wanted.packageIdentityDigest)) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its package identity does not" });
-    return Object.freeze({ ok: true as const, app });
+  const wanted = identity === undefined ? undefined : typeof identity === "string" ? { executableDigest: identity } : identity;
+  const kind = wanted === undefined ? undefined : wanted.identityKind ?? (wanted.packageIdentityDigest || wanted.packageFamily || wanted.applicationUserModelId ? "packaged" : "win32");
+  if (wanted !== undefined && kind === "packaged" && (!wanted.packageFamily || !wanted.applicationUserModelId)) return Object.freeze({ ok: false as const, code: "APP_PACKAGED_UNSUPPORTED" as const, message: "the packaged app identity could not be verified" });
+  const matchesIdentity = (app: AppPilotConnectedApp): boolean => {
+    if (wanted === undefined) return true;
+    const appKind = app.identityKind ?? (app.packageIdentityDigest ? "packaged" : "win32");
+    if (kind !== appKind) return false;
+    if (kind === "packaged") return app.packageFamily === wanted.packageFamily && app.applicationUserModelId === wanted.applicationUserModelId && (wanted.packageIdentityDigest === undefined || app.packageIdentityDigest === wanted.packageIdentityDigest);
+    return wanted.executableDigest === undefined || app.executableDigest === wanted.executableDigest;
+  };
+  if (wanted !== undefined) {
+    const byId = session.apps.filter((candidate) => candidate.id === appId);
+    // A host-derived packaged id may be the AUMID while the catalog keeps a friendly id.
+    const hostDerived = kind === "packaged" && appId === wanted.applicationUserModelId;
+    if (byId.length === 0 && !hostDerived) return Object.freeze({ ok: false as const, code: "APP_NOT_ENABLED" as const, message: "the selected app is not in the connected allowlist" });
+    const exact = session.apps.filter(matchesIdentity);
+    if (exact.length === 1) return Object.freeze({ ok: true as const, app: exact[0]! });
+    if (exact.length > 1) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_AMBIGUOUS" as const, message: "more than one enabled app matches this identity" });
+    if (byId.length > 0) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its packaged/classic identity does not" });
+    return Object.freeze({ ok: false as const, code: "APP_NOT_ENABLED" as const, message: "the selected app is not in the connected allowlist" });
   }
-  if (wanted.executableDigest !== undefined && app.executableDigest !== wanted.executableDigest) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_MISMATCH" as const, message: "the app id matches but its executable identity does not" });
-  return Object.freeze({ ok: true as const, app });
+  const byId = session.apps.filter((candidate) => candidate.id === appId);
+  if (byId.length === 1) return Object.freeze({ ok: true as const, app: byId[0]! });
+  if (byId.length > 1) return Object.freeze({ ok: false as const, code: "APP_IDENTITY_AMBIGUOUS" as const, message: "more than one enabled app has this id" });
+  return Object.freeze({ ok: false as const, code: "APP_NOT_ENABLED" as const, message: "the selected app is not in the connected allowlist" });
 }
 
 /** Stable non-secret binding id for approval records and diagnostics. */
@@ -235,7 +246,9 @@ export type AppPilotCommand =
   | { kind: "journal-abandon"; target?: string }
   | { kind: "journal-recover"; target?: string }
   | { kind: "authorize"; json: string }
+  | { kind: "authorize-hint" }
   | { kind: "attach"; pid: number }
+  | { kind: "attach-hint" }
   | { kind: "evidence" }
   | { kind: "help" };
 
@@ -271,7 +284,9 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
     return target ? { kind: "journal-recover", target } : { kind: "journal-recover" };
   }
   if (text.startsWith("journal acknowledge ")) return { kind: "journal-acknowledge", rest: text.slice("journal acknowledge ".length).trim() };
+  if (text === "authorize") return { kind: "authorize-hint" };
   if (text.startsWith("authorize ")) return { kind: "authorize", json: text.slice("authorize ".length) };
+  if (text === "attach") return { kind: "attach-hint" };
   if (text.startsWith("attach ")) {
     const pid = Number(text.slice("attach ".length).trim());
     return Number.isSafeInteger(pid) && pid > 0 ? { kind: "attach", pid } : { kind: "help" };
@@ -280,4 +295,4 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
   return { kind: "help" };
 }
 
-export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|repair [id]|undo]|evidence. Advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>].";
+export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|repair [id]|undo]|evidence. connect is the primary flow; advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>].";

@@ -18,6 +18,7 @@ import {
 } from "../launch-catalog.ts";
 import { LaunchApprovalLedger, type LaunchRevisionPin } from "../launch-interlock.ts";
 import {
+  LaunchCreateUncertain,
   UNAVAILABLE_LAUNCH_IDENTITY_GUARD,
   UNAVAILABLE_LAUNCH_PROCESS_PORT,
   launchApprovedCatalogEntry,
@@ -111,7 +112,10 @@ function processPort(options: {
   createdExited?: boolean;
   proveStopped?: boolean;
   createThrows?: boolean;
+  createError?: Error;
   windowsError?: string;
+  running?: Readonly<{ processId: number; processStartUtcTicks: string; windowCount: number }>;
+  runningSequence?: readonly (Readonly<{ processId: number; processStartUtcTicks: string; windowCount: number }> | undefined)[];
 } = {}): { port: LaunchProcessPort; calls: RecordingProcess } {
   const created: Readonly<{ executable: string; args: readonly string[]; appId: string; shell?: unknown }>[] = [];
   const stops: (readonly [number, string])[] = [];
@@ -127,11 +131,13 @@ function processPort(options: {
     ...options.inspection,
   };
   const calls: RecordingProcess = { created, stops };
+  let runningCalls = 0;
   return {
     calls,
     port: {
       async create(request) {
         if (options.createThrows) throw new Error("spawn refused");
+        if (options.createError) throw options.createError;
         created.push(request);
         return { processId: PID, processStartUtcTicks: TICKS };
       },
@@ -142,9 +148,55 @@ function processPort(options: {
       },
       async stop(processId, ticks) { stops.push([processId, ticks] as const); },
       async proveStopped() { return options.proveStopped ?? true; },
+      async running() { if (!options.runningSequence) return options.running; return options.runningSequence[Math.min(runningCalls++, options.runningSequence.length - 1)]; },
     },
   };
 }
+
+test("a create that may have spawned carries its proved delivery across the port boundary", async () => {
+  for (const delivery of ["created-and-stopped", "created-cleanup-uncertain"] as const) {
+    const current = catalog();
+    const { ledger, receipt } = approval(current);
+    const { port } = processPort({ createError: new LaunchCreateUncertain(delivery) });
+    const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: port });
+    assert.equal(outcome.ok, false);
+    if (!outcome.ok) { assert.equal(outcome.code, "LAUNCH_CREATE_UNCERTAIN"); assert.equal(outcome.delivery, delivery); }
+  }
+});
+
+test("a classic launch that hands off to a running instance is stopped and reported for attach", async () => {
+  const current = catalog();
+  const first = approval(current);
+  const port = processPort({ createdExited: true, runningSequence: [undefined, { processId: 999, processStartUtcTicks: TICKS, windowCount: 1 }] });
+  const handoff = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: first.receipt, ledger: first.ledger, identity: identityGuard(), process: port.port });
+  assert.equal(handoff.ok, false);
+  if (!handoff.ok) assert.equal(handoff.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+  assert.deepEqual(port.calls.stops, [[PID, TICKS]]);
+
+  const second = approval(current);
+  const unproved = processPort({ createdExited: true, proveStopped: false, runningSequence: [undefined, { processId: 999, processStartUtcTicks: TICKS, windowCount: 1 }] });
+  const uncertain = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: second.receipt, ledger: second.ledger, identity: identityGuard(), process: unproved.port });
+  assert.equal(uncertain.ok, false);
+  if (!uncertain.ok) assert.equal(uncertain.code, "LAUNCH_CLEANUP_UNCERTAIN");
+});
+
+test("an already-running classic app is handed off for attach instead of relaunched", async () => {
+  const current = catalog();
+  const first = approval(current);
+  const withWindow = processPort({ running: { processId: 999, processStartUtcTicks: TICKS, windowCount: 1 } });
+  const handoff = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: first.receipt, ledger: first.ledger, identity: identityGuard(), process: withWindow.port });
+  assert.equal(handoff.ok, false);
+  if (!handoff.ok) assert.equal(handoff.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+  assert.equal(withWindow.calls.created.length, 0, "no second instance is created");
+  assert.equal(withWindow.calls.stops.length, 0, "the existing instance is never stopped");
+
+  const second = approval(current);
+  const noWindow = processPort({ running: { processId: 999, processStartUtcTicks: TICKS, windowCount: 0 } });
+  const refused = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: second.receipt, ledger: second.ledger, identity: identityGuard(), process: noWindow.port });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "LAUNCH_APP_RUNNING_NO_WINDOW");
+  assert.equal(noWindow.calls.created.length, 0);
+});
 
 const inventory = (targets: readonly unknown[]): LocalTargetInventoryPort => ({ async list() { return targets; } });
 const target = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({

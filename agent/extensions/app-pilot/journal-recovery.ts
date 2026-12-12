@@ -59,7 +59,7 @@ export function describeJournalHold(
       corrupt: false,
       recoverable: false,
       preEffect: false,
-      message: "previously acknowledged as unknown; start a fresh plan/grant",
+      message: "retained for audit; no action required; never replayed",
     });
   }
   if (!recoverable) {

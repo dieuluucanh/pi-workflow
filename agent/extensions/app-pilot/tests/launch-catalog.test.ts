@@ -260,3 +260,17 @@ test("approval bindings are exact, bounded and compare every identity field", ()
   assert.equal(sameLaunchApprovalBinding(binding, { ...binding, signer: "FFFF" }), false);
   assert.equal(sameLaunchApprovalBinding(binding, { ...binding, entryId: "other" }), false);
 });
+
+test("an optional displayName is validated, matched by request, and absent entries stay valid", () => {
+  const withName = catalogValue(rawCatalog([
+    entry({ id: "calculatorapp", displayName: "Calculator", descriptor: { appId: "calculatorapp", kind: "registered-app", executable: EXE, args: [] } }),
+  ]));
+  const resolved = resolveLaunchEntryForRequest(withName, "calculator");
+  assert.equal(resolved.ok, true);
+  if (resolved.ok) assert.equal(resolved.value.id, "calculatorapp");
+  const legacy = catalogValue();
+  assert.equal(legacy.entries[0]!.displayName, undefined);
+  assert.equal(resolveLaunchEntryForRequest(legacy, "ledger-app").ok, true);
+  const invalid = resolveAppPilotLaunchCatalog(rawCatalog([entry({ displayName: "Bad\nName" })]));
+  assert.equal(invalid.ok, false);
+});

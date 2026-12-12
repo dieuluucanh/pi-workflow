@@ -75,7 +75,7 @@ test("describeJournalHolds separates blocking, acknowledged and corrupt holds", 
   assert.deepEqual(described.map((entry) => entry.blocking), [true, false, true]);
   assert.equal(described[0]!.recoverable, true);
   assert.equal(described[1]!.recoverable, false);
-  assert.match(described[1]!.message, /previously acknowledged/u);
+  assert.match(described[1]!.message, /retained for audit/u);
   assert.equal(described[2]!.recoverable, false);
   assert.match(described[2]!.message, /unclassifiable|not recoverable/u);
 });

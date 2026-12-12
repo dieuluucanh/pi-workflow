@@ -368,7 +368,7 @@ export function sealAppPilotPlan(raw: unknown): AppPilotSealResult {
     if ((captureActions && !effects.includes("capture")) || (inputActions && !effects.includes("native-action"))) return contractRefusal("PLAN_CEILING_AMBIGUOUS", `step ${candidate.stepId} action ceiling exceeds its effect ceiling`);
     if ((effects.includes("capture") && !captureActions) || (effects.includes("native-action") && !inputActions)) return contractRefusal("PLAN_CEILING_AMBIGUOUS", `step ${candidate.stepId} effect ceiling lacks a matching bounded action`);
     if (!actions.some((action) => action === "observe" || action === "capture" || action === "click" || action === "type")) return contractRefusal("PLAN_STEP_NOT_VERIFIABLE", `step ${candidate.stepId} has no host-verifiable effect; combine wait/chord/close/detach with observe/capture/click/type`);
-    if (inputActions && !actions.includes("observe")) return contractRefusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${candidate.stepId} has a native input action without observe; observe must be in the same step`);
+    if (inputActions && !actions.includes("observe")) return contractRefusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${candidate.stepId} has a native input action without observe; observe must be in the same step (for example actions: ["observe","type"]); each native input needs its own fresh observe view`);
     steps.push(Object.freeze({ stepId: candidate.stepId, targetIntent: candidate.targetIntent, expectedPostconditions: Object.freeze(postconditions as string[]), actionCeiling: Object.freeze([...actions]), effectCeiling: Object.freeze([...effects]), timeCeilingMs: candidate.timeCeilingMs as number }));
   }
   const sums = steps.reduce((total, step) => total + step.timeCeilingMs, 0);

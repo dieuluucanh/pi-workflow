@@ -223,6 +223,9 @@ test("plan input refuses incompatible, ambiguous or unbounded proposals instead 
 test("a step with native input but no observe, and a step with no host-verifiable effect, are refused", () => {
   const baseStep = (planInput().steps as Array<Record<string, unknown>>)[0]!;
   assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["click"], effectCeiling: ["native-action"] }] }), "PLAN_STEP_VIEW_SOURCE_MISSING");
+  const missingView = sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["click"], effectCeiling: ["native-action"] }] });
+  assert.equal(missingView.ok, false);
+  if (!missingView.ok) assert.match(JSON.stringify(missingView), /observe.*type/u);
   assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["chord"], effectCeiling: ["native-action"] }] }), "PLAN_STEP_NOT_VERIFIABLE");
 });
 

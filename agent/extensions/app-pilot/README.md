@@ -2,6 +2,16 @@
 
 `@dieulc/app-pilot` is an independent Pi extension for future desktop interaction. It does not depend on Workflow or Electron; it can be loaded on its own. Its package identity is `@dieulc/app-pilot`, its command is `/app-pilot`, and its reserved tools use the `app_pilot_*` namespace.
 
+## End-to-end workflow hardening (2026-12-11)
+
+- **Packaged apps are first-class.** Packaged discovery is generic (bounded, signature/publisher checked) instead of a two-package allowlist; a packaged variant replaces the classic System32 forwarder for the same logical app. Discovery returns `{candidates, truncated, rejected, timedOut, status}` and both `apps add` and `apps repair` report caps, rejections and timeouts instead of silently degrading.
+- **Running instances are never relaunched.** A classic app that is already running returns `LAUNCH_HANDOFF_REQUIRES_ATTACH` (or `LAUNCH_APP_RUNNING_NO_WINDOW`) and `app_pilot_select_target` binds the existing window. The existing instance is never stopped.
+- **Packaged identity is probed, not guessed.** The target probe reports package full name/family/AUMID/publisher for packaged processes, with one cached family→publisher lookup; incomplete package facts are refused.
+- **The connected session survives a runtime replacement.** Re-registering the token after `stop`/reload means `app_pilot_select_target` keeps working without `/app-pilot disconnect`; the stale active target is cleared. `session_shutdown` silently disconnects and restores the connect-time settings for every reason (`quit|reload|new|resume|fork`).
+- **Guardian baseline is the real VK domain.** It scans `0x01..0xFE`; `0xFF` is not a key and can no longer abort guardian startup.
+- **Stop does not close apps.** `app_pilot_stop` revokes the plan/target grant and keeps the connection; closing a window is a planned native action that may lose unsaved work.
+- **Acknowledged journal attempts stay as audit evidence.** They are excluded from admission, visible in `journal status`, and never replayed; they no longer outrank a usable session in the next-action hint.
+
 ## Live-action repair (2026-12-11)
 
 - **Two supported flows.** (1) Plan mode → Workflow plan → Review → handoff → Direct Build or Orchestrator; the Workflow plan is the plan. (2) Interactive Build/Default/Orchestrator directly: after `/app-pilot connect` and target selection, `app_pilot_observe` → `app_pilot_input` works from the live grant without an AppPilot sealed plan. No per-target/input/capture prompt is shown after the displayed destination is accepted.

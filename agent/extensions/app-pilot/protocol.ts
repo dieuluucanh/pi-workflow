@@ -31,6 +31,12 @@ export function startupCodeOf(error: unknown, fallback = "HELPER_START_FAILED"):
   return known && STARTUP_CODE_RE.test(known) ? known : fallback;
 }
 
+/** Bounded human remedy for a native startup refusal code; never a path or payload. */
+export function startupRefusalGuidance(code: string | undefined): string | undefined {
+  if (code === "BASELINE_INPUT_CONFLICT") return "release every held keyboard key and mouse button (and stop other input-injection tools), then retry";
+  return undefined;
+}
+
 /** Attach the bounded startup facts the tool layer reports; the error itself stays unchanged. */
 export function markStartupFailure(error: unknown, ownership: StartupOwnership, code?: string, retryable?: boolean): Error {
   const value = error instanceof Error ? error : new ProtocolError(String(error));

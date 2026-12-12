@@ -70,6 +70,11 @@ test("packaged allowlist identities match by package family/AUMID and never leak
   const identity = { identityKind: "packaged" as const, packageFamily: packageApp.packageFamily, applicationUserModelId: packageApp.applicationUserModelId, packageIdentityDigest: packageApp.packageIdentityDigest };
   const match = connectedAppMatch(minted.session, "notepad", identity);
   assert.equal(match.ok, true);
+  const byAumid = connectedAppMatch(minted.session, packageApp.applicationUserModelId!, identity);
+  assert.equal(byAumid.ok, true, "a host-derived AUMID id still matches by full identity");
+  const aumidWithoutIdentity = connectedAppMatch(minted.session, packageApp.applicationUserModelId!);
+  assert.equal(aumidWithoutIdentity.ok, false);
+  if (!aumidWithoutIdentity.ok) assert.equal(aumidWithoutIdentity.code, "APP_NOT_ENABLED");
   const mismatch = connectedAppMatch(minted.session, "notepad", { ...identity, packageFamily: "Microsoft.Paint_8wekyb3d8bbwe" });
   assert.equal(mismatch.ok, false);
   if (!mismatch.ok) assert.equal(mismatch.code, "APP_IDENTITY_MISMATCH");
@@ -97,6 +102,8 @@ test("typed command parser keeps normal commands and advanced escape hatches exp
   assert.deepEqual(parseAppPilotCommand("apps repair"), { kind: "apps-repair" });
   assert.deepEqual(parseAppPilotCommand("apps repair notepad"), { kind: "apps-repair", id: "notepad" });
   assert.deepEqual(parseAppPilotCommand("attach 42"), { kind: "attach", pid: 42 });
+  assert.deepEqual(parseAppPilotCommand("authorize"), { kind: "authorize-hint" });
+  assert.deepEqual(parseAppPilotCommand("attach"), { kind: "attach-hint" });
   assert.deepEqual(parseAppPilotCommand("journal recover"), { kind: "journal-recover" });
   assert.deepEqual(parseAppPilotCommand("journal recover run-1/attempt-1"), { kind: "journal-recover", target: "run-1/attempt-1" });
   assert.deepEqual(parseAppPilotCommand("journal abandon"), { kind: "journal-abandon" });

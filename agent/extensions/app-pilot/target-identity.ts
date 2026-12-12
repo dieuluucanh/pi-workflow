@@ -141,7 +141,7 @@ const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/u;
 const PACKAGE_FULL_NAME = /^[A-Za-z0-9._~-]{1,256}$/u;
 const PACKAGE_FAMILY = /^[A-Za-z0-9._-]{3,128}$/u;
 const APPLICATION_USER_MODEL_ID = /^[A-Za-z0-9._!-]{1,256}$/u;
-const PACKAGE_PUBLISHER = /^[^\u0000-\u001f\u007f]{1,512}$/u;
+const PACKAGE_PUBLISHER = /^[^\x00-\x1f\x7f]{1,512}$/u;
 
 /** Domain-separated digest of only host-verified packaged-app facts. */
 export function packageIdentityDigest(packageFullName: string, packageFamily: string, applicationUserModelId: string, packagePublisher: string): string {
@@ -187,7 +187,14 @@ function parseProbeProcess(value: unknown): TargetProbeProcess | TargetIdentityR
     if (fault) return refusal(fault, fault === "TARGET_DPI_INVALID" ? "probe window DPI is outside 48..960" : "probe window bounds are invalid");
     windows.push(Object.freeze({ windowHandle: window.windowHandle as string, x: window.x as number, y: window.y as number, width: window.width as number, height: window.height as number, dpiX: window.dpiX as number, dpiY: window.dpiY as number }));
   }
-  return Object.freeze({ processId: record.processId as number, processStartTime: record.processStartTime as string, processStartIso: record.processStartIso, executable: record.executable, ...(typeof record.identityKind === "string" ? { identityKind: record.identityKind as "win32" | "packaged" } : {}), ...(typeof record.packageFullName === "string" ? { packageFullName: record.packageFullName } : {}), ...(typeof record.packageFamily === "string" ? { packageFamily: record.packageFamily } : {}), ...(typeof record.applicationUserModelId === "string" ? { applicationUserModelId: record.applicationUserModelId } : {}), ...(typeof record.packagePublisher === "string" ? { packagePublisher: record.packagePublisher } : {}), windows: Object.freeze(windows) });
+  const kind = record.identityKind;
+  if (kind !== undefined && kind !== "win32" && kind !== "packaged") return refusal("TARGET_PROBE_INVALID", "probe identityKind must be win32 or packaged");
+  const packageFields = [record.packageFullName, record.packageFamily, record.applicationUserModelId, record.packagePublisher];
+  if (packageFields.some((field) => field !== undefined && typeof field !== "string")) return refusal("TARGET_PROBE_INVALID", "probe package identity fields must be strings");
+  const packagePresent = packageFields.filter((field) => typeof field === "string" && field.length > 0).length;
+  if (kind === "packaged" && packagePresent !== 4) return refusal("TARGET_PROBE_INVALID", "probe packaged identity is incomplete");
+  if (kind !== "packaged" && packagePresent !== 0) return refusal("TARGET_PROBE_INVALID", "probe package identity fields require identityKind packaged");
+  return Object.freeze({ processId: record.processId as number, processStartTime: record.processStartTime as string, processStartIso: record.processStartIso, executable: record.executable, ...(kind === "packaged" || kind === "win32" ? { identityKind: kind } : {}), ...(kind === "packaged" ? { packageFullName: record.packageFullName as string, packageFamily: record.packageFamily as string, applicationUserModelId: record.applicationUserModelId as string, packagePublisher: record.packagePublisher as string } : {}), windows: Object.freeze(windows) });
 }
 
 /** Host-derived SHA-256 of the exact executable image; bounded and never executed. */
@@ -224,6 +231,19 @@ public static class AppPilotTargetProbe {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFullName(IntPtr process, ref uint length, System.Text.StringBuilder name);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFamilyName(IntPtr process, ref uint length, System.Text.StringBuilder name);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr process, ref uint length, System.Text.StringBuilder name);
+  /// <summary>Host-derived package identity (full name, family, AUMID); empty when unpackaged.</summary>
+  public static string[] PackageIdentity(IntPtr process) {
+    var full = new System.Text.StringBuilder(512); uint length = 512;
+    if (GetPackageFullName(process, ref length, full) != 0) return Array.Empty<string>();
+    var family = new System.Text.StringBuilder(512); length = 512;
+    if (GetPackageFamilyName(process, ref length, family) != 0) return Array.Empty<string>();
+    var aumid = new System.Text.StringBuilder(512); length = 512;
+    if (GetApplicationUserModelId(process, ref length, aumid) != 0) return Array.Empty<string>();
+    return new[] { full.ToString(), family.ToString(), aumid.ToString() };
+  }
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
   [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, out uint info, uint length, out uint returned);
   public static bool Elevated(uint pid) {
@@ -279,6 +299,8 @@ public static class AppPilotTargetProbe {
 '@
 }
 $records = New-Object System.Collections.Generic.List[object]
+$pkgByFamily = @{}
+foreach ($pkg in @(Get-AppxPackage -ErrorAction SilentlyContinue)) { $familyName = [string]$pkg.PackageFamilyName; if ($familyName -and -not $pkgByFamily.ContainsKey($familyName)) { $pkgByFamily[$familyName] = [string]$pkg.Publisher } }
 $processes = @()
 if ($env:APP_PILOT_PROBE_PID) { $processes = @(Get-Process -Id ([int]$env:APP_PILOT_PROBE_PID) -ErrorAction SilentlyContinue) }
 elseif ($env:APP_PILOT_PROBE_EXE) {
@@ -304,7 +326,13 @@ foreach ($p in $processes) {
     $windows += [pscustomobject]@{ windowHandle = [string]$f[0]; x = [int]$f[1]; y = [int]$f[2]; width = [int]$f[3]; height = [int]$f[4]; dpiX = [int]$f[5]; dpiY = [int]$f[5] }
   }
   $elevated = [AppPilotTargetProbe]::Elevated([uint32]$p.Id)
-  $records.Add([pscustomobject]@{ processId = [int]$p.Id; processStartTime = $start.Ticks.ToString(); processStartIso = $start.ToString('o'); executable = [string]$p.Path; elevated = $elevated; windows = @($windows) })
+  $row = [ordered]@{ processId = [int]$p.Id; processStartTime = $start.Ticks.ToString(); processStartIso = $start.ToString('o'); executable = [string]$p.Path; elevated = $elevated; windows = @($windows) }
+  $identity = [AppPilotTargetProbe]::PackageIdentity($p.Handle)
+  if ($identity.Count -eq 3) {
+    $publisher = $pkgByFamily[$identity[1]]
+    if ($publisher) { $row.identityKind = 'packaged'; $row.packageFullName = $identity[0]; $row.packageFamily = $identity[1]; $row.applicationUserModelId = $identity[2]; $row.packagePublisher = $publisher }
+  }
+  $records.Add([pscustomobject]$row)
 }
 $records.ToArray() | ConvertTo-Json -Depth 6 -Compress
 `;
@@ -339,7 +367,7 @@ export const probeTargetIdentityOnWindows: TargetIdentityProbe = async (query) =
  * supplies PID/start time/HWND/bounds/DPI and is validated. Every ambiguity or mismatch is a
  * refusal with a stable code, never a best-effort guess.
  */
-export type TargetAttachCandidate = Readonly<{ label: string; appId: string; kind: "win32"; processId: number; processStartUtcTicks: string; windowHandle: string; elevated: boolean }>;
+export type TargetAttachCandidate = Readonly<{ label: string; appId: string; kind: "win32" | "packaged"; processId: number; processStartUtcTicks: string; windowHandle: string; elevated: boolean; packageFamily?: string; applicationUserModelId?: string; packagePublisher?: string; packageIdentityDigest?: string; executableDigest?: string }>;
 
 /** Pure bounded mapping of probe records to the human-only attach inventory. No titles or content. */
 export function boundedAttachCandidates(records: readonly unknown[]): { ok: true; value: readonly TargetAttachCandidate[] } | TargetIdentityRefusal {
@@ -350,7 +378,7 @@ export function boundedAttachCandidates(records: readonly unknown[]): { ok: true
     if ((record as Record<string, unknown>).elevated !== false) return refusal("TARGET_ELEVATION_UNVERIFIED", "target elevation could not be verified; attach refused");
     for (const window of parsed.windows) {
       const appId = targetAppId({ executable: parsed.executable } as TargetIdentity);
-      candidates.push(Object.freeze({ label: `${appId} pid ${parsed.processId} hwnd ${window.windowHandle}`.slice(0, 200), appId, kind: "win32" as const, processId: parsed.processId, processStartUtcTicks: parsed.processStartTime, windowHandle: window.windowHandle, elevated: false }));
+      candidates.push(Object.freeze({ label: `${appId} pid ${parsed.processId} hwnd ${window.windowHandle}`.slice(0, 200), appId, kind: parsed.identityKind ?? "win32", processId: parsed.processId, processStartUtcTicks: parsed.processStartTime, windowHandle: window.windowHandle, elevated: false, ...(parsed.packageFamily ? { packageFamily: parsed.packageFamily } : {}), ...(parsed.applicationUserModelId ? { applicationUserModelId: parsed.applicationUserModelId } : {}), ...(parsed.packagePublisher ? { packagePublisher: parsed.packagePublisher } : {}) }));
       if (candidates.length > 64) return refusal("TARGET_PROBE_INVALID", "attach inventory exceeds its bound");
     }
   }
@@ -396,7 +424,7 @@ export function boundedInventoryCandidates(records: readonly unknown[]): { ok: t
       const identity = `${processId as number}|${processStart}|${handle}`;
       if (seen.has(identity)) continue;
       seen.add(identity);
-      candidates.push(Object.freeze({ label: `${appId} pid ${processId as number} hwnd ${handle}`.slice(0, 200), appId, kind: "win32" as const, processId: processId as number, processStartUtcTicks: processStart, windowHandle: handle, elevated: false }));
+      candidates.push(Object.freeze({ label: `${appId} pid ${processId as number} hwnd ${handle}`.slice(0, 200), appId, kind: row.identityKind === "packaged" ? "packaged" : "win32", processId: processId as number, processStartUtcTicks: processStart, windowHandle: handle, elevated: false, ...(row.identityKind === "packaged" && typeof row.packageFamily === "string" ? { packageFamily: row.packageFamily } : {}), ...(row.identityKind === "packaged" && typeof row.applicationUserModelId === "string" ? { applicationUserModelId: row.applicationUserModelId } : {}), ...(row.identityKind === "packaged" && typeof row.packagePublisher === "string" ? { packagePublisher: row.packagePublisher } : {}) }));
       if (candidates.length >= MAX_INVENTORY_CANDIDATES) return { ok: true as const, value: Object.freeze(candidates) };
     }
   }
@@ -444,15 +472,15 @@ export async function resolveTargetIdentity(query: TargetIdentityQuery, options:
   if (expected?.executable !== undefined && !samePath(process.executable, expected.executable)) return refusal("TARGET_EXECUTABLE_MISMATCH", "target executable path changed since the expected identity was recorded");
   if (expected?.processStartTime !== undefined && expected.processStartTime !== process.processStartTime) return refusal("TARGET_START_TIME_MISMATCH", "target process start time changed since the expected identity was recorded");
   let window: TargetProbeWindow;
-  if (exactHandle !== undefined) {
+  if (exactHandle === undefined) {
+    if (process.windows.length === 0) return refusal("TARGET_WINDOW_MISSING", "target has no visible top-level window");
+    if (process.windows.length !== 1) return refusal("TARGET_MULTIPLE_WINDOWS", `target has ${process.windows.length} visible top-level windows; supply one exact target`);
+    window = process.windows[0]!;
+  } else {
     const matches = process.windows.filter((candidate) => candidate.windowHandle === exactHandle);
     if (matches.length === 0) return refusal("TARGET_WINDOW_MISSING", "the selected window handle is gone; reattach explicitly instead of retargeting");
     if (matches.length > 1) return refusal("TARGET_MULTIPLE_WINDOWS", `target window handle is ambiguous: ${matches.length} records match`);
     window = matches[0]!;
-  } else {
-    if (process.windows.length === 0) return refusal("TARGET_WINDOW_MISSING", "target has no visible top-level window");
-    if (process.windows.length !== 1) return refusal("TARGET_MULTIPLE_WINDOWS", `target has ${process.windows.length} visible top-level windows; supply one exact target`);
-    window = process.windows[0]!;
   }
   const fault = boundsFault(window);
   if (fault) return refusal(fault, fault === "TARGET_DPI_INVALID" ? "target window DPI is outside 48..960" : "target window bounds are invalid");
@@ -577,7 +605,7 @@ export function capturePolicyFromIdentity(identity: TargetIdentity, regions?: re
 
 /** Derive the bounded authorize `appId` from the executable file name; never from app content. */
 export function targetAppId(identity: TargetIdentity): string {
-  const base = identity.identityKind === "packaged" && identity.applicationUserModelId ? identity.applicationUserModelId : path.basename(identity.executable).replace(/\.exe$/iu, "").toLowerCase();
+  const base = path.basename(identity.executable).replace(/\.exe$/iu, "").toLowerCase();
   const cleaned = base.replace(/[^a-z0-9._:-]/gu, "-").replace(/^[^a-z0-9]+/u, "").slice(0, 128);
   return cleaned.length ? cleaned : "target";
 }
@@ -595,7 +623,7 @@ export function buildAuthorizeScope(identity: TargetIdentity, options: TargetAut
   const appId = options.appId ?? targetAppId(target);
   if (!NAME.test(appId)) return refusal("TARGET_RECORD_INVALID", "authorize appId must be a bounded identifier");
   const data = options.data ?? AUTHORIZE_SCOPE_DEFAULTS.data;
-  if (!Array.isArray(data) || data.length < 1 || data.length > 16 || data.some((item) => typeof item !== "string" || !item.length || item.length > 128 || /[\u0000-\u001f\u007f]/u.test(item))) return refusal("TARGET_RECORD_INVALID", "authorize data requires 1..16 bounded non-control strings");
+  if (!Array.isArray(data) || data.length < 1 || data.length > 16 || data.some((item) => typeof item !== "string" || !item.length || item.length > 128 || /[\x00-\x1f\x7f]/u.test(item))) return refusal("TARGET_RECORD_INVALID", "authorize data requires 1..16 bounded non-control strings");
   const origins = options.origins ?? AUTHORIZE_SCOPE_DEFAULTS.origins;
   if (!Array.isArray(origins) || origins.some((origin) => {
     if (typeof origin !== "string") return true;

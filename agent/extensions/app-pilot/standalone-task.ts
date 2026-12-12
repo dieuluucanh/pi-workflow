@@ -395,7 +395,7 @@ export class AppPilotStandaloneTaskService {
     if (input.kind === "revision" && !this.#revisionPending) return refusal("APPROVAL_INVALID", "no material revision is pending approval");
     this.#invalidateSession();
     const target = this.#host.target();
-    if (!target) return refusal("TARGET_NOT_APPROVED", "no human-approved target/scope exists; select and confirm an exact target first");
+    if (!target) return refusal("TARGET_NOT_APPROVED", "no human-approved target/scope exists; select and confirm an exact target first (in a connected session, use app_pilot_launch or app_pilot_select_target)");
     const built = this.#buildBinding(target);
     if (!built.ok) return built;
     const activated = this.#approval.activate(built.value, this.#plan, this.#scopeDigest!);
