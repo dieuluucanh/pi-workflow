@@ -1,0 +1,278 @@
+/**
+ * Workflow Extension — pure resume-target resolution for the Director.
+ *
+ * `/director resume` has two jobs: release a live pause scope (handled by the
+ * tree-control ledger) and recover a row that stopped on a failure. This module
+ * answers only the second: which row/attempt/session should continue, and by
+ * which route (warm child, reopened session file, or a fresh admission on the
+ * same reviewed plan).
+ *
+ * It is pure and total: the caller owns custody, model reconciliation and the
+ * actual launch. An id that matches more than one row is refused, never guessed.
+ */
+
+import {
+  firstUnresolvedRow,
+  type DirectorAttempt,
+  type DirectorMilestone,
+  type DirectorRun,
+} from "./director-run.ts";
+
+export interface DirectorResumeLiveChild {
+  attemptId: string;
+  turnToken: string;
+  sessionId?: string;
+  nodeId?: string;
+  phase: string;
+}
+
+export interface DirectorResumeTreeEntry {
+  key: string;
+  sessionId?: string;
+  nodeId?: string;
+  ref?: string;
+}
+
+export interface DirectorResumeTargetInput {
+  /** Explicit session/node id from `/director resume <id>`. */
+  sessionId?: string;
+  /** The currently bound direct child, when one is retained. */
+  live?: DirectorResumeLiveChild;
+  /** Owned worktree nodes, for ids that live below the direct child. */
+  tree?: readonly DirectorResumeTreeEntry[];
+}
+
+export type DirectorResumeTarget =
+  | {
+      ok: true;
+      mode: "warm" | "reopen" | "readmit";
+      ref: string;
+      role: "planner" | "orchestrator";
+      attempt?: DirectorAttempt;
+      sessionId?: string;
+      sessionFile?: string;
+      nodeId?: string;
+      reason: string;
+    }
+  | { ok: false; code: string; reason: string };
+
+function terminalRun(run: DirectorRun): DirectorResumeTarget | undefined {
+  if (run.phase === "complete") {
+    return { ok: false, code: "director_run_complete", reason: "The run is complete; there is nothing to resume." };
+  }
+  if (run.phase === "incomplete") {
+    return {
+      ok: false,
+      code: "director_run_incomplete",
+      reason:
+        "This run closed with UNDONE work and is terminal. Start a separately authorized new Director run with a fresh reviewed admission.",
+    };
+  }
+  return undefined;
+}
+
+function roleFor(
+  row: DirectorMilestone,
+  attempt: DirectorAttempt | undefined,
+): "planner" | "orchestrator" {
+  if (attempt) return attempt.role;
+  if (row.status === "planner") return "planner";
+  if (
+    row.status === "orchestrator" ||
+    row.status === "approved" ||
+    row.status === "plan_ready"
+  ) {
+    return row.orchestratorAttempts > 0 || row.planPath !== undefined
+      ? "orchestrator"
+      : "planner";
+  }
+  return row.orchestratorAttempts > 0 ? "orchestrator" : "planner";
+}
+
+/** Session identity recorded on the row, newest source first. */
+function sessionIdentity(row: DirectorMilestone): {
+  sessionId?: string;
+  sessionFile?: string;
+  nodeId?: string;
+  attempt?: DirectorAttempt;
+} {
+  const attempt = [...row.attempts]
+    .reverse()
+    .find((candidate) => candidate.sessionId !== undefined);
+  const blocker = row.custodyBlocker;
+  return {
+    ...(row.pause?.sessionId ?? blocker?.childSessionId ?? attempt?.sessionId
+      ? {
+          sessionId:
+            row.pause?.sessionId ??
+            blocker?.childSessionId ??
+            attempt?.sessionId,
+        }
+      : {}),
+    ...(row.pause?.sessionFile ?? attempt?.sessionFile
+      ? { sessionFile: row.pause?.sessionFile ?? attempt?.sessionFile }
+      : {}),
+    ...(row.pause?.nodeId ?? blocker?.nodeId ?? attempt?.nodeId
+      ? {
+          nodeId:
+            row.pause?.nodeId ?? blocker?.nodeId ?? attempt?.nodeId,
+        }
+      : {}),
+    ...(attempt === undefined ? {} : { attempt }),
+  };
+}
+
+/** Every row ref an explicit id names, deduplicated. */
+function refsForId(
+  run: DirectorRun,
+  target: string,
+  tree: readonly DirectorResumeTreeEntry[],
+): string[] {
+  const refs = new Set<string>();
+  for (const row of run.rows) {
+    const matches =
+      row.pause?.sessionId === target ||
+      row.pause?.nodeId === target ||
+      row.custodyBlocker?.childSessionId === target ||
+      row.custodyBlocker?.nodeId === target ||
+      row.plannerNodeId === target ||
+      row.orchestratorNodeId === target ||
+      row.attempts.some(
+        (attempt) =>
+          attempt.sessionId === target || attempt.nodeId === target,
+      );
+    if (matches) refs.add(row.ref);
+  }
+  for (const entry of tree) {
+    if (
+      entry.ref !== undefined &&
+      (entry.key === target ||
+        entry.sessionId === target ||
+        entry.nodeId === target)
+    ) {
+      refs.add(entry.ref);
+    }
+  }
+  return [...refs];
+}
+
+/**
+ * Resolve one resume target. With no id it addresses the first unresolved row;
+ * with an id it must name exactly one row, and that row must still be the first
+ * unresolved one (milestones stay ordered).
+ */
+export function resolveDirectorResumeTarget(
+  run: DirectorRun,
+  input: DirectorResumeTargetInput = {},
+): DirectorResumeTarget {
+  const terminal = terminalRun(run);
+  if (terminal) return terminal;
+  const first = firstUnresolvedRow(run);
+  if (!first) {
+    return {
+      ok: false,
+      code: "no_open_milestone",
+      reason: "No open milestone can be resumed.",
+    };
+  }
+
+  let row = first;
+  if (input.sessionId !== undefined) {
+    const target = input.sessionId.trim();
+    if (!target) {
+      return { ok: false, code: "resume_target_unknown", reason: "An empty resume id is not a target." };
+    }
+    const refs = refsForId(run, target, input.tree ?? []);
+    if (refs.length === 0) {
+      return {
+        ok: false,
+        code: "resume_target_unknown",
+        reason: `No owned attempt, pause or worktree node matches ${target}.`,
+      };
+    }
+    if (refs.length > 1) {
+      return {
+        ok: false,
+        code: "resume_target_ambiguous",
+        reason: `${target} matches more than one milestone (${refs.join(", ")}); name the milestone ref instead.`,
+      };
+    }
+    const matched = run.rows.find((candidate) => candidate.ref === refs[0]);
+    if (!matched) {
+      return {
+        ok: false,
+        code: "resume_target_unknown",
+        reason: `No milestone record for ${target}.`,
+      };
+    }
+    if (matched.ref !== first.ref) {
+      return {
+        ok: false,
+        code: "resume_target_not_current",
+        reason: `Milestone ${matched.ref} is not the first unresolved milestone (${first.ref}); milestones stay ordered.`,
+      };
+    }
+    row = matched;
+  }
+
+  const identity = sessionIdentity(row);
+  const role = roleFor(row, identity.attempt);
+  const live = input.live;
+  const warm =
+    live !== undefined &&
+    identity.attempt !== undefined &&
+    live.attemptId === identity.attempt.attemptId &&
+    live.phase !== "disposed" &&
+    live.phase !== "idle";
+
+  if (warm) {
+    return {
+      ok: true,
+      mode: "warm",
+      ref: row.ref,
+      role,
+      attempt: identity.attempt,
+      ...(live?.sessionId ?? identity.sessionId
+        ? { sessionId: live?.sessionId ?? identity.sessionId }
+        : {}),
+      ...(identity.sessionFile ? { sessionFile: identity.sessionFile } : {}),
+      ...(live?.nodeId ?? identity.nodeId
+        ? { nodeId: live?.nodeId ?? identity.nodeId }
+        : {}),
+      reason: `Continue the retained ${role} child for milestone ${row.ref}.`,
+    };
+  }
+
+  if (identity.sessionFile !== undefined) {
+    return {
+      ok: true,
+      mode: "reopen",
+      ref: row.ref,
+      role,
+      ...(identity.attempt === undefined ? {} : { attempt: identity.attempt }),
+      ...(identity.sessionId === undefined
+        ? {}
+        : { sessionId: identity.sessionId }),
+      sessionFile: identity.sessionFile,
+      ...(identity.nodeId === undefined ? {} : { nodeId: identity.nodeId }),
+      reason: `Reopen the saved ${role} session for milestone ${row.ref}.`,
+    };
+  }
+
+  if (role === "orchestrator" && row.planPath === undefined) {
+    return {
+      ok: false,
+      code: "resume_plan_missing",
+      reason: `Milestone ${row.ref} has no reviewed plan to re-admit; run /director retry for a Planner attempt.`,
+    };
+  }
+  return {
+    ok: true,
+    mode: "readmit",
+    ref: row.ref,
+    role,
+    ...(identity.attempt === undefined ? {} : { attempt: identity.attempt }),
+    ...(identity.sessionId === undefined ? {} : { sessionId: identity.sessionId }),
+    reason: `Re-admit the ${role} for milestone ${row.ref} on its recorded plan.`,
+  };
+}

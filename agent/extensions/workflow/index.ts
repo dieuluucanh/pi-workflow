@@ -452,6 +452,9 @@ import {
   decideDirectorStall,
   settlementHasAcceptedRows,
 } from "./director-stall.ts";
+import {
+  classifyDirectorFailure,
+} from "./director-failure.ts";
 import { directorRecoveryState } from "./director-recovery.ts";
 import {
   providerIdleWarning,
@@ -470,6 +473,7 @@ import {
   failMilestone,
   firstUnresolvedRow,
   interruptRun,
+  pauseMilestone,
   planDelivered,
   recordAttemptOutcome,
   releaseProvisionalAttempt,
@@ -1897,7 +1901,28 @@ export default function workflowExtension(
             return;
           }
           if (outcome.kind === "rejected") {
-            directorChild?.markFailed(outcome.error);
+            // A refused prompt is a resumable failure: pause and keep the
+            // child instead of failing/disposing it. The settlement read below
+            // sees the paused phase and returns the resume text.
+            const classification = classifyDirectorFailure({
+              message: outcome.error,
+            });
+            pauseDirectorAfterFailure({
+              ref: input.ref,
+              reason: outcome.error,
+              kind: classification.kind,
+              attemptId: admission.attemptId,
+              turnToken: admission.turnToken,
+              ...(child.sessionId === undefined
+                ? {}
+                : { sessionId: child.sessionId }),
+              ...(child.sessionFile === undefined
+                ? {}
+                : { sessionFile: child.sessionFile }),
+              ...(directorChildNodeId === undefined
+                ? {}
+                : { nodeId: directorChildNodeId }),
+            });
           }
           if (outcome.kind === "aborted") {
             // A user pause owns its own settlement.
@@ -2192,6 +2217,95 @@ export default function workflowExtension(
     directorAutoStopNotified = undefined;
   }
 
+  /**
+   * A resumable failure is a PAUSE, not a disposal. Keep the warm child and
+   * the worktree node, record the exact attempt/session identity on the row,
+   * and let the operator switch profile/model and run /director resume.
+   *
+   * The failed turn has already settled, so `directorPauseSettled` is left
+   * false: resume drains and proves the stop before minting a new turn.
+   */
+  function pauseDirectorAfterFailure(input: {
+    ref: string;
+    reason: string;
+    kind: string;
+    attemptId: string;
+    turnToken?: string;
+    sessionId?: string;
+    sessionFile?: string;
+    nodeId?: string;
+  }): void {
+    const run = directorRun;
+    if (!run) return;
+    if (run.phase === "complete" || run.phase === "incomplete") return;
+    const state = directorChild?.state();
+    if (
+      state !== undefined &&
+      (state.phase === "starting" ||
+        state.phase === "running" ||
+        state.phase === "question_pending")
+    ) {
+      directorChild?.markRecoveryPaused(input.reason);
+    }
+    const failed = failMilestone(
+      run,
+      input.ref,
+      input.reason,
+      directorFailureReport({
+        ref: input.ref,
+        kind: state?.kind ?? "planner",
+        reason: input.reason,
+        code: input.kind,
+      }),
+    );
+    if (failed.ok) directorRun = failed.value;
+    if (directorRun) {
+      directorRun = recordAttemptOutcome(directorRun, input.ref, {
+        attemptId: input.attemptId,
+        outcome: "failed",
+      });
+    }
+    if (directorRun) {
+      const paused = pauseMilestone(directorRun, input.ref, {
+        source: "failure",
+        kind: input.kind,
+        reason: input.reason,
+        attemptId: input.attemptId,
+        ...(input.turnToken === undefined
+          ? {}
+          : { turnToken: input.turnToken }),
+        ...(input.sessionId === undefined
+          ? {}
+          : { sessionId: input.sessionId }),
+        ...(input.sessionFile === undefined
+          ? {}
+          : { sessionFile: input.sessionFile }),
+        ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+        at: Date.now(),
+      });
+      if (paused.ok) directorRun = paused.value;
+    }
+    directorContinuation?.cancel();
+    directorContinuation = undefined;
+    directorWakeEpoch += 1;
+    clearDirectorAutoStop();
+    directorPauseSettled = false;
+    persistState();
+    updateStatusIfBound();
+    const classification = classifyDirectorFailure({
+      message: input.reason,
+      code: input.kind,
+    });
+    try {
+      currentSessionCtx?.ui?.notify?.(
+        `Director paused for milestone ${input.ref}: ${input.reason}. ${classification.resumeHint}`,
+        "warning",
+      );
+    } catch {
+      /* notification only */
+    }
+  }
+
   /** Warn once when the host's provider bound is disabled or wider than the watch. */
   function maybeWarnProviderIdle(stallTimeoutMs: number): void {
     if (providerIdleWarned) return;
@@ -2228,10 +2342,33 @@ export default function workflowExtension(
       action: "retry",
       reason,
     });
+    const attemptId =
+      directorChild?.state().attemptId ??
+      directorRun?.rows.find((candidate) => candidate.ref === ref)
+        ?.currentAttemptId;
+    if (
+      attemptId !== undefined &&
+      directorRun !== undefined &&
+      directorRun.phase !== "complete" &&
+      directorRun.phase !== "incomplete"
+    ) {
+      const paused = pauseMilestone(directorRun, ref, {
+        source: "failure",
+        kind: "stalled",
+        reason,
+        attemptId,
+        at: Date.now(),
+      });
+      if (paused.ok) {
+        directorRun = paused.value;
+        persistState();
+        updateStatusIfBound();
+      }
+    }
     wakeDirectorWithDecision(
       ref,
-      `Milestone ${ref} stalled: ${reason}. Automatic recovery is exhausted. Run /director retry to authorize the next attempt.`,
-      "/director retry",
+      `Milestone ${ref} stalled: ${reason}. Automatic recovery is exhausted. Run /director resume to continue the saved child, or /director retry to reset the row.`,
+      "/director resume",
       { allowAfterStop: true },
     );
   }
@@ -22237,31 +22374,26 @@ export default function workflowExtension(
       code: string,
       reason: string,
     ): { ok: false; code: string; text: string; details?: unknown } => {
-      const failedPhase = controller.markFailed(reason);
-      const failed = failMilestone(
-        run,
+      // A resumable failure is a durable pause: keep the warm child/node and
+      // record the exact attempt identity instead of disposing custody.
+      pauseDirectorAfterFailure({
         ref,
         reason,
-        directorFailureReport({ ref, kind: state.kind, reason, code }),
-      );
-      if (failed.ok) directorRun = failed.value;
-      if (state.attemptId !== undefined) {
-        if (directorRun) {
-          directorRun = recordAttemptOutcome(directorRun, ref, {
-            attemptId: state.attemptId,
-            outcome: "failed",
-          });
-        }
-      }
-      persistState();
-      updateStatusIfBound();
-      // A failed settlement owns no further work: drain and release through the
-      // scoped coordinator, never by dropping the handle first.
-      void releaseDirectorCustody(ref, {
-        reason,
-        outcome: "failed",
+        kind: code,
+        attemptId: state.attemptId ?? row.currentAttemptId ?? "",
+        ...(state.turnToken === undefined
+          ? {}
+          : { turnToken: state.turnToken }),
+        ...(directorChildSession?.sessionId === undefined
+          ? {}
+          : { sessionId: directorChildSession.sessionId }),
+        ...(directorChildSession?.sessionFile === undefined
+          ? {}
+          : { sessionFile: directorChildSession.sessionFile }),
+        ...(directorChildNodeId === undefined
+          ? {}
+          : { nodeId: directorChildNodeId }),
       });
-      void failedPhase;
       const diagnostic = directorChildDiagnostic(ref);
       return {
         ok: false,

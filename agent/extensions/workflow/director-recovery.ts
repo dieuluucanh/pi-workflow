@@ -31,8 +31,10 @@ export interface DirectorRecoveryState {
   ref?: string;
   /** The durable failure reason or the auto-stop reason. */
   reason?: string;
-  /** The exact operator verb, e.g. `/director retry`. */
+  /** The exact operator verb, e.g. `/director resume <session-id>`. */
   nextAction?: string;
+  /** The newest recorded child session the verb can target. */
+  sessionId?: string;
 }
 
 /** Child phases that mean actual work is still in flight. */
@@ -78,6 +80,20 @@ export function directorRecoveryState(
       ? input.autoStop
       : undefined;
   if (live) return { blocked: false, ref: next.ref };
+  // A resumable record is any row-level pause, a released custody provenance,
+  // or an attempt that recorded its child session. All are already on the row.
+  const resumable =
+    next.pause !== undefined ||
+    next.custodyBlocker?.phase === "released" ||
+    next.attempts.some((attempt) => attempt.sessionId !== undefined);
+  const sessionId =
+    next.pause?.sessionId ??
+    (next.custodyBlocker?.phase === "released"
+      ? next.custodyBlocker.childSessionId
+      : undefined) ??
+    [...next.attempts]
+      .reverse()
+      .find((attempt) => attempt.sessionId !== undefined)?.sessionId;
   if (BLOCKED_ROW_STATUSES.has(next.status)) {
     return {
       blocked: true,
@@ -85,7 +101,12 @@ export function directorRecoveryState(
       reason:
         next.notes?.trim() ||
         "the last attempt did not produce a terminal report",
-      nextAction: stop ? operatorVerb(stop.action) : "/director retry",
+      ...(resumable && sessionId !== undefined ? { sessionId } : {}),
+      nextAction: stop
+        ? operatorVerb(stop.action)
+        : resumable
+          ? `/director resume${sessionId === undefined ? "" : ` ${sessionId}`}`
+          : "/director retry",
     };
   }
   if (stop) {

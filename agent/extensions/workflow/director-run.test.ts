@@ -20,9 +20,12 @@ import {
   retryDirectorRow,
   failMilestone,
   interruptRun,
+  pauseMilestone,
+  resumeMilestone,
   planDelivered,
   releaseProvisionalAttempt,
   restoreDirectorRun,
+  restoreDirectorRunOutcome,
   retryDirectorPreflight,
   type DirectorRunCaps,
 } from "./director-run.ts";
@@ -565,4 +568,103 @@ test("a Planner retry that produces a NEW plan is a first admission", () => {
   assert.equal(reuse.newPlan, true);
   assert.equal(reuse.samePlan, false);
   assert.equal(directorSamePlanProvenanceMissing(row), false);
+});
+
+test("attempt identity and a recovery pause round-trip through restore", () => {
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(bound.value, "1", {
+    attemptId: "a1",
+    turnToken: "a1.1",
+    sessionId: "wt-root-planner-abc123",
+    nodeId: "planner-abc123",
+    sessionFile: "/agent/worktrees/root/sessions/child.jsonl",
+    model: "p/m",
+  });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const paused = pauseMilestone(begun.value, "1", {
+    source: "failure",
+    kind: "quota",
+    reason: "weekly usage limit",
+    attemptId: "a1",
+    turnToken: "a1.1",
+    sessionId: "wt-root-planner-abc123",
+    sessionFile: "/agent/worktrees/root/sessions/child.jsonl",
+    at: 42,
+  });
+  assert.equal(paused.ok, true);
+  if (!paused.ok) return;
+  assert.equal(paused.value.phase, "paused");
+  assert.equal(paused.value.rows[0]?.status, "planner");
+  assert.equal(paused.value.rows[0]?.pause?.kind, "quota");
+  assert.equal(paused.value.rows[0]?.lastFailure?.at, 42);
+
+  const restored = restoreDirectorRunOutcome(paused.value);
+  assert.equal(restored.kind, "restored");
+  if (restored.kind !== "restored") return;
+  assert.equal(restored.run.phase, "paused");
+  const row = restored.run.rows[0];
+  assert.equal(row?.pause?.sessionId, "wt-root-planner-abc123");
+  assert.equal(row?.attempts[0]?.sessionId, "wt-root-planner-abc123");
+  assert.equal(row?.attempts[0]?.model, "p/m");
+});
+
+test("resumeMilestone clears live-only fields and mirrors the fresh turn token", () => {
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(bound.value, "1", {
+    attemptId: "a1",
+    turnToken: "a1.1",
+  });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const failed = failMilestone(begun.value, "1", "no report");
+  assert.equal(failed.ok, true);
+  if (!failed.ok) return;
+  const paused = pauseMilestone(failed.value, "1", {
+    source: "failure",
+    kind: "protocol",
+    reason: "no report",
+    attemptId: "a1",
+    at: 7,
+  });
+  assert.equal(paused.ok, true);
+  if (!paused.ok) return;
+  const resumed = resumeMilestone(paused.value, "1", {
+    role: "planner",
+    attemptId: "a1",
+    turnToken: "a1.2",
+  });
+  assert.equal(resumed.ok, true);
+  if (!resumed.ok) return;
+  const row = resumed.value.rows[0];
+  assert.equal(resumed.value.phase, "running");
+  assert.equal(row?.status, "planner");
+  assert.equal(row?.endedAt, undefined);
+  assert.equal(row?.waitingFor, undefined);
+  assert.equal(row?.openQuestion, undefined);
+  assert.equal(row?.pause, undefined);
+  assert.equal(row?.lastFailure?.kind, "protocol");
+  assert.equal(row?.currentTurnToken, "a1.2");
+  assert.equal(row?.attempts[0]?.turnToken, "a1.2");
+});
+
+test("restore drops over-long attempt identity instead of trusting it", () => {
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(bound.value, "1", { attemptId: "a1" });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const raw = JSON.parse(JSON.stringify(begun.value)) as {
+    rows: Array<{ attempts: Array<Record<string, unknown>> }>;
+  };
+  raw.rows[0]!.attempts[0]!.sessionFile = `/${'x'.repeat(3_000)}`;
+  const restored = restoreDirectorRunOutcome(raw);
+  assert.equal(restored.kind, "restored");
+  if (restored.kind !== "restored") return;
+  assert.equal(restored.run.rows[0]?.attempts[0]?.sessionFile, undefined);
 });

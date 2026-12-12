@@ -76,6 +76,48 @@ test("an in-memory auto-stop names the review verb", () => {
   assert.equal(state.nextAction, "/director review");
 });
 
+test("a recovery pause names /director resume with the recorded session", () => {
+  const base = run(
+    [
+      { status: "failed", notes: "weekly usage limit" },
+      { status: "pending" },
+    ],
+    "paused",
+  );
+  const withPause = {
+    ...base,
+    rows: base.rows.map((row, index) =>
+      index === 0
+        ? ({
+            ...row,
+            pause: {
+              source: "failure",
+              kind: "quota",
+              reason: "weekly usage limit",
+              attemptId: "a1",
+              sessionId: "wt-root-orchestrator-abc",
+              at: 1,
+            },
+            attempts: [
+              {
+                attemptId: "a1",
+                role: "orchestrator",
+                turnToken: "a1.1",
+                revision: 0,
+                sessionId: "wt-root-orchestrator-abc",
+                at: 1,
+              },
+            ],
+          } as never)
+        : row,
+    ),
+  };
+  const state = directorRecoveryState(withPause);
+  assert.equal(state.blocked, true);
+  assert.equal(state.sessionId, "wt-root-orchestrator-abc");
+  assert.equal(state.nextAction, "/director resume wt-root-orchestrator-abc");
+});
+
 test("a completed run is never blocked", () => {
   const state = directorRecoveryState(
     run([{ status: "accepted" }, { status: "skipped" }], "complete"),

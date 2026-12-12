@@ -357,6 +357,12 @@ export interface DirectorChildController {
   ): DirectorTransition;
   markStarted(): DirectorTransition;
   markPaused(): DirectorTransition;
+  /**
+   * A recovery pause after a resumable failure. Same legal phases as a user
+   * pause, retains the failure text, and markResumed continues it with a fresh
+   * turn token.
+   */
+  markRecoveryPaused(reason: string): DirectorTransition;
   markResumed(): DirectorTransition;
   markQuestion(questionId: string): DirectorTransition;
   markPlanReady(planHash: string): DirectorTransition;
@@ -493,6 +499,26 @@ export function createDirectorChildController(
         return refuse(`the child is ${state.phase}, not running`);
       }
       return accept({ ...state, phase: "paused" });
+    },
+
+    /**
+     * Keep a failed turn's child warm for an operator resume. It is a pause,
+     * not a settlement: the failure text stays for diagnostics and markResumed
+     * mints the next turn token exactly like a user pause.
+     */
+    markRecoveryPaused(reason) {
+      if (
+        state.phase !== "starting" &&
+        state.phase !== "running" &&
+        state.phase !== "question_pending"
+      ) {
+        return refuse(`the child is ${state.phase}, not running`);
+      }
+      return accept({
+        ...state,
+        phase: "paused",
+        failure: reason.slice(0, 2_000),
+      });
     },
 
     /** Resume must run before the awaited re-prompt so the timeout can fire. */

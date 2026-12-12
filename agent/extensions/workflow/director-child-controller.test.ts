@@ -211,6 +211,24 @@ test("controller: timeout and retry settle for retention", () => {
   assert.equal(c.state().settlement, "cancelled");
 });
 
+test("controller: a recovery pause keeps the failed child warm and resume mints a new token", () => {
+  let clock = 0;
+  const c = createDirectorChildController({ now: () => clock });
+  assert.equal(c.begin("orchestrator", "m1", { attemptId: "a1", turnToken: "a1.1" }).ok, true);
+  assert.equal(c.markStarted().ok, true);
+  const first = c.state().turnToken;
+  clock = 5;
+  assert.equal(c.markRecoveryPaused("weekly usage limit").ok, true);
+  assert.equal(c.state().phase, "paused");
+  assert.equal(c.state().failure, "weekly usage limit");
+  assert.equal(c.state().settlement, "none");
+  clock = 6;
+  assert.equal(c.markResumed().ok, true);
+  assert.equal(c.state().phase, "running");
+  assert.notEqual(c.state().turnToken, first);
+  assert.match(String(c.state().turnToken), /^a1\.2$/);
+});
+
 test("question batches and feedback rounds are unbounded observations", () => {
   let clock = 0;
   const c = createDirectorChildController({

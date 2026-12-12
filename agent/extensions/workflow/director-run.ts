@@ -85,6 +85,14 @@ export interface DirectorAttempt {
   turnToken: string;
   revision: number;
   outcome?: "reported" | "failed" | "aborted" | "timeout" | "waiting";
+  /** The in-process child session this attempt ran in (bounded identity). */
+  sessionId?: string;
+  nodeId?: string;
+  sessionFile?: string;
+  /** provider/model label at admission, for diagnostics after a switch. */
+  model?: string;
+  /** Classified failure (`quota`, `host_bundle_stale`, ...). */
+  failureKind?: string;
   at: number;
 }
 
@@ -170,6 +178,23 @@ export interface DirectorMilestone {
   commitOutcome?: DirectorCommitOutcome;
   openQuestion?: WorkflowQuestion;
   lastReport?: WorkflowReport;
+  /**
+   * Durable recovery pause: the row stopped on a resumable failure (or the
+   * operator paused it) while the run phase is `paused`. Cleared by resume;
+   * `lastFailure` stays as provenance.
+   */
+  pause?: {
+    source: "failure" | "operator";
+    kind: string;
+    reason: string;
+    attemptId: string;
+    turnToken?: string;
+    sessionId?: string;
+    sessionFile?: string;
+    nodeId?: string;
+    at: number;
+  };
+  lastFailure?: { kind: string; reason: string; at: number };
   notes?: string;
   startedAt?: number;
   endedAt?: number;
@@ -445,6 +470,99 @@ export function retryDirectorPreflight(
   };
 }
 
+/**
+ * Enter the durable recovery pause after a resumable failure. The row keeps
+ * its failure status/report; only the run phase changes, and the pause record
+ * carries the exact attempt/session identity resume needs.
+ */
+export function pauseMilestone(
+  run: DirectorRun,
+  ref: string,
+  pause: NonNullable<DirectorMilestone["pause"]>,
+): DirectorRunValidation<DirectorRun> {
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
+  if (run.phase === "complete" || run.phase === "incomplete") {
+    return { ok: false, reason: `the run is ${run.phase}` };
+  }
+  const kind = pause.kind.slice(0, 60);
+  const reason = pause.reason.slice(0, 500);
+  return {
+    ok: true,
+    value: {
+      ...update(run, ref, (current) => ({
+        ...current,
+        pause: { ...pause, kind, reason },
+        lastFailure: { kind, reason, at: pause.at },
+      })),
+      phase: "paused",
+      updatedAt: Date.now(),
+    },
+  };
+}
+
+/**
+ * Return one failed/paused row to its role after an operator resume. Clears
+ * the live-only fields a retry clears so the resumed turn's report settles as
+ * current, and mirrors the controller's fresh turn token when supplied.
+ */
+export function resumeMilestone(
+  run: DirectorRun,
+  ref: string,
+  input: {
+    role: "planner" | "orchestrator";
+    attemptId?: string;
+    turnToken?: string;
+  },
+): DirectorRunValidation<DirectorRun> {
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
+  if (row.status === "accepted" || row.status === "skipped") {
+    return { ok: false, reason: `milestone ${ref} is already ${row.status}` };
+  }
+  const resumedToken = input.turnToken;
+  return {
+    ok: true,
+    value: {
+      ...update(run, ref, (current) => {
+        const {
+          endedAt: _ended,
+          waitingFor: _waiting,
+          openQuestion: _open,
+          pause: _pause,
+          ...rest
+        } = current;
+        void _ended;
+        void _waiting;
+        void _open;
+        void _pause;
+        const attemptId = input.attemptId ?? current.currentAttemptId;
+        return {
+          ...rest,
+          status: input.role,
+          ...(attemptId === undefined ? {} : { currentAttemptId: attemptId }),
+          ...(resumedToken === undefined
+            ? {}
+            : { currentTurnToken: resumedToken }),
+          ...(resumedToken === undefined
+            ? {}
+            : {
+                attempts: current.attempts.map((attempt) =>
+                  attempt.attemptId === attemptId
+                    ? { ...attempt, turnToken: resumedToken }
+                    : attempt,
+                ),
+              }),
+          startedAt: current.startedAt ?? Date.now(),
+        };
+      }),
+      currentRef: ref,
+      phase: "running",
+      updatedAt: Date.now(),
+    },
+  };
+}
+
 export function currentMilestone(
   run: DirectorRun,
 ): DirectorMilestone | undefined {
@@ -480,7 +598,14 @@ export function isLiveTurnStatus(status: DirectorMilestoneStatus): boolean {
 export function beginPlanner(
   run: DirectorRun,
   ref: string,
-  input: { nodeId?: string; attemptId?: string; turnToken?: string } = {},
+  input: {
+    nodeId?: string;
+    attemptId?: string;
+    turnToken?: string;
+    sessionId?: string;
+    sessionFile?: string;
+    model?: string;
+  } = {},
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
@@ -501,6 +626,14 @@ export function beginPlanner(
           role: "planner",
           turnToken: input.turnToken ?? `${attemptId}.1`,
           revision: 0,
+          ...(input.sessionId === undefined
+            ? {}
+            : { sessionId: input.sessionId }),
+          ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+          ...(input.sessionFile === undefined
+            ? {}
+            : { sessionFile: input.sessionFile }),
+          ...(input.model === undefined ? {} : { model: input.model }),
           at: Date.now(),
         }),
         currentAttemptId: attemptId,
@@ -714,6 +847,9 @@ export function beginOrchestrator(
     turnToken?: string;
     /** The joined native run id, when the host already observed it. */
     nativeRunId?: string;
+    sessionId?: string;
+    sessionFile?: string;
+    model?: string;
   },
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
@@ -739,6 +875,14 @@ export function beginOrchestrator(
           role: "orchestrator",
           turnToken,
           revision: 0,
+          ...(input.sessionId === undefined
+            ? {}
+            : { sessionId: input.sessionId }),
+          ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+          ...(input.sessionFile === undefined
+            ? {}
+            : { sessionFile: input.sessionFile }),
+          ...(input.model === undefined ? {} : { model: input.model }),
           at: Date.now(),
         }),
         currentAttemptId: attemptId,
@@ -1267,11 +1411,21 @@ function restoreRow(
           : undefined;
       const turnToken = text(candidate.turnToken, 200);
       if (!attemptId || !role || !turnToken) continue;
+      const sessionId = text(candidate.sessionId, 200);
+      const nodeId = text(candidate.nodeId, 200);
+      const sessionFile = text(candidate.sessionFile, 2_000);
+      const model = text(candidate.model, 200);
+      const failureKind = text(candidate.failureKind, 60);
       attempts.push({
         attemptId,
         role,
         turnToken,
         revision: clampCount(candidate.revision),
+        ...(sessionId === undefined ? {} : { sessionId }),
+        ...(nodeId === undefined ? {} : { nodeId }),
+        ...(sessionFile === undefined ? {} : { sessionFile }),
+        ...(model === undefined ? {} : { model }),
+        ...(failureKind === undefined ? {} : { failureKind }),
         ...(candidate.outcome === "reported" ||
         candidate.outcome === "failed" ||
         candidate.outcome === "aborted" ||
@@ -1295,6 +1449,52 @@ function restoreRow(
     const hash = text(value.hash, 200);
     return path && hash ? { path, hash } : undefined;
   })();
+  const restoredPause: DirectorMilestone["pause"] | undefined = !legacy
+    ? ((): DirectorMilestone["pause"] | undefined => {
+        if (!row.pause || typeof row.pause !== "object") return undefined;
+        const value = row.pause as Record<string, unknown>;
+        const source =
+          value.source === "failure" || value.source === "operator"
+            ? value.source
+            : undefined;
+        const kind = text(value.kind, 60);
+        const reason = text(value.reason, 500);
+        const attemptId = id(value.attemptId) ?? text(value.attemptId, 200);
+        const at = finite(value.at);
+        if (!source || !kind || !reason || !attemptId || at === undefined) {
+          return undefined;
+        }
+        const turnToken = text(value.turnToken, 200);
+        const sessionId = text(value.sessionId, 200);
+        const sessionFile = text(value.sessionFile, 2_000);
+        const nodeId = text(value.nodeId, 200);
+        return {
+          source,
+          kind,
+          reason,
+          attemptId,
+          at,
+          ...(turnToken === undefined ? {} : { turnToken }),
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(sessionFile === undefined ? {} : { sessionFile }),
+          ...(nodeId === undefined ? {} : { nodeId }),
+        };
+      })()
+    : undefined;
+  const restoredLastFailure = !legacy
+    ? (() => {
+        if (!row.lastFailure || typeof row.lastFailure !== "object") {
+          return undefined;
+        }
+        const value = row.lastFailure as Record<string, unknown>;
+        const kind = text(value.kind, 60);
+        const reason = text(value.reason, 500);
+        const at = finite(value.at);
+        return kind && reason && at !== undefined
+          ? { kind, reason, at }
+          : undefined;
+      })()
+    : undefined;
   return {
     ok: true,
     row: {
@@ -1349,6 +1549,10 @@ function restoreRow(
         ? { waitingFor: row.waitingFor }
         : {}),
       ...(!legacy ? restoreCustodyBlocker(row.custodyBlocker) : {}),
+      ...(restoredPause === undefined ? {} : { pause: restoredPause }),
+      ...(restoredLastFailure === undefined
+        ? {}
+        : { lastFailure: restoredLastFailure }),
       ...(!legacy ? restoreRepoBaselines(row.repoBaselines) : {}),
       ...(!legacy && restoredReport !== undefined
         ? { lastReport: restoredReport }

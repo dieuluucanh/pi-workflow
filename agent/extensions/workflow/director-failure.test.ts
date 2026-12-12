@@ -14,6 +14,10 @@ import {
   dispatchPlannerChild,
 } from "./director-child-controller.ts";
 import type { CreateOrchestratorChildResult } from "./orchestrator-child-session.ts";
+import {
+  classifyDirectorFailure,
+  isStaleHostBundleError,
+} from "./director-failure.ts";
 
 const created: CreateOrchestratorChildResult = {
   ok: true,
@@ -94,4 +98,89 @@ test("an explicit timeout settles the child and retry is one more attempt", () =
   assert.equal(controller.state().phase, "starting");
   assert.equal(controller.state().attempts, 1);
   assert.equal(controller.state().settlement, "none");
+});
+
+// ---------------------------------------------------------------------------
+// Failure classification (director-failure.ts)
+// ---------------------------------------------------------------------------
+
+test("a weekly usage limit is quota, not a retryable rate limit", () => {
+  const result = classifyDirectorFailure({
+    message:
+      '429: {"message":"You\'ve reached your weekly usage limit for your plan. Your limit resets at 2026-12-14T13:48:27.819Z.","type":"rate_limit_error","code":"RATE_LIMITED"}',
+  });
+  assert.equal(result.kind, "quota");
+  assert.equal(result.retryable, false);
+  assert.equal(result.requiresRestart, false);
+  assert.match(result.resumeHint, /\/director resume/);
+});
+
+test("a bare 429 stays transient", () => {
+  const result = classifyDirectorFailure({ message: "429 Too Many Requests" });
+  assert.equal(result.kind, "transient");
+  assert.equal(result.retryable, true);
+});
+
+test("auth, model and context failures are typed", () => {
+  assert.equal(
+    classifyDirectorFailure({ message: "401 Unauthorized: invalid api key" })
+      .kind,
+    "auth",
+  );
+  assert.equal(
+    classifyDirectorFailure({ message: "model foo/bar not found" }).kind,
+    "model_missing",
+  );
+  assert.equal(
+    classifyDirectorFailure({ message: "context_length_exceeded" }).kind,
+    "context_overflow",
+  );
+});
+
+test("a stale host bundle requires a restart and names both chunks", () => {
+  const message =
+    "Cannot find module 'C:\\Users\\x\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\chunks\\openai-responses-AVMLOXIQ.js' imported from C:\\Users\\x\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\chunks\\chunk-6FED4JSS.js";
+  assert.equal(isStaleHostBundleError(message), true);
+  const result = classifyDirectorFailure({ message });
+  assert.equal(result.kind, "host_bundle_stale");
+  assert.equal(result.requiresRestart, true);
+  assert.equal(result.retryable, false);
+  assert.match(result.resumeHint, /Restart Pi/);
+  assert.match(result.operatorHint, /openai-responses-AVMLOXIQ\.js/);
+  assert.match(result.operatorHint, /chunk-6FED4JSS\.js/);
+});
+
+test("a missing non-host module is not a stale host bundle", () => {
+  assert.equal(
+    isStaleHostBundleError(
+      "Cannot find module './local-thing.js' imported from /app/index.js",
+    ),
+    false,
+  );
+});
+
+test("5xx and network errors are transient", () => {
+  assert.equal(
+    classifyDirectorFailure({ message: "503 Service Unavailable" }).kind,
+    "transient",
+  );
+  assert.equal(
+    classifyDirectorFailure({ message: "read ECONNRESET" }).kind,
+    "transient",
+  );
+});
+
+test("a typed settlement code classifies as protocol", () => {
+  const result = classifyDirectorFailure({
+    message: "the Planner settled without a current report",
+    code: "no_report",
+  });
+  assert.equal(result.kind, "protocol");
+  assert.equal(result.retryable, false);
+});
+
+test("a generic message is unknown but still bounded", () => {
+  const result = classifyDirectorFailure({ message: "something odd" });
+  assert.equal(result.kind, "unknown");
+  assert.equal(result.resumeHint.length > 0, true);
 });

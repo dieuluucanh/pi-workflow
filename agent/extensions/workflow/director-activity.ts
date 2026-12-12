@@ -132,8 +132,8 @@ export function directorActivity(
       };
     case "failed":
       return {
-        line: `Failed · /director retry or /director abort · ${STATUS_CMD}`,
-        compact: "Failed · /director retry",
+        line: `Failed · /director resume to continue · /director retry for a fresh attempt · ${STATUS_CMD}`,
+        compact: "Failed · /director resume|retry",
         busy: false,
         paused: false,
         esc: "pass",

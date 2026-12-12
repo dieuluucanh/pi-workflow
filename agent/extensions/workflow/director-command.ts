@@ -69,11 +69,11 @@ export const DIRECTOR_VERBS: readonly DirectorVerbSpec[] = [
   },
   {
     name: "resume",
-    usage: "/director resume [node-id]",
+    usage: "/director resume [session-id|node-id]",
     summary:
-      "Resume the Director-wide pause first; otherwise one named or single pause.",
+      "Continue a paused or failed child; with no id, the latest failed session.",
     group: "control",
-    args: "[node-id]",
+    args: "[session-id|node-id]",
   },
   {
     name: "review",
@@ -93,7 +93,8 @@ export const DIRECTOR_VERBS: readonly DirectorVerbSpec[] = [
   {
     name: "retry",
     usage: "/director retry",
-    summary: "Retry the current milestone under the normal recovery preflight.",
+    summary:
+      "Reset the current milestone under the recovery preflight (launches no child).",
     group: "control",
   },
   {
