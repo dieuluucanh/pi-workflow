@@ -7,14 +7,22 @@ import assert from "node:assert/strict";
 
 import { DIRECTOR_TOOLS, DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
-test("Director exposes all thirteen uniquely named tools", () => {
-  assert.equal(DIRECTOR_TOOL_NAMES.length, 13);
-  assert.equal(new Set(DIRECTOR_TOOL_NAMES).size, 13);
-  assert.equal(DIRECTOR_TOOLS.length, 13);
+test("Director exposes all fourteen uniquely named tools", () => {
+  assert.equal(DIRECTOR_TOOL_NAMES.length, 14);
+  assert.equal(new Set(DIRECTOR_TOOL_NAMES).size, 14);
+  assert.equal(DIRECTOR_TOOLS.length, 14);
   for (const tool of DIRECTOR_TOOLS) {
     assert.equal(tool.parameters.type, "object");
     assert.equal(tool.parameters.additionalProperties, false);
     assert.equal(typeof tool.description, "string");
+  }
+});
+
+test("the Director toolset has no profile or model switch", () => {
+  // A provider quota is operator-only: the Director may name it and resume
+  // after the switch, but it must never be able to switch itself.
+  for (const name of DIRECTOR_TOOL_NAMES) {
+    assert.doesNotMatch(name, /profile|model|role/);
   }
 });
 

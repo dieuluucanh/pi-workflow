@@ -93,6 +93,8 @@ export interface DirectorAttempt {
   model?: string;
   /** Classified failure (`quota`, `host_bundle_stale`, ...). */
   failureKind?: string;
+  /** Warm resumes spent on this attempt; one is the ceiling. */
+  resumes?: number;
   at: number;
 }
 
@@ -445,7 +447,12 @@ export function retryDirectorRow(
 export function retryDirectorPreflight(
   run: DirectorRun,
   ref: string,
-  input: { role: "planner" | "orchestrator"; preservePlan?: boolean },
+  input: {
+    role: "planner" | "orchestrator";
+    preservePlan?: boolean;
+    /** A retained plan_ready Planner can re-review the exact plan in place. */
+    reReviewAvailable?: boolean;
+  },
 ): DirectorRunValidation<{ role: "planner" | "orchestrator"; preservePlan: boolean }> {
   if (run.phase === "incomplete") {
     return {
@@ -460,14 +467,72 @@ export function retryDirectorPreflight(
     return { ok: false, reason: `milestone ${ref} is already ${row.status}` };
   }
   if (row.status === "plan_ready" && row.reviewVerdict === "failed") {
-    return {
-      ok: false,
-      reason: `review_retry_requires_review: milestone ${ref} needs director_review for the exact plan, not a new Planner attempt`,
-    };
+    if (input.reReviewAvailable === true) {
+      return {
+        ok: false,
+        reason: `review_re_review_available: milestone ${ref} can be re-reviewed in place with director_resume; a fresh Planner attempt would discard the reviewed plan`,
+      };
+    }
+    // No retained Planner is bound, so no re-review route exists: the explicit
+    // reset is the only escape. Never point at the roadmap-only review.
   }
   return {
     ok: true,
     value: { role: input.role, preservePlan: input.preservePlan === true },
+  };
+}
+
+/**
+ * Plan-preserving re-review. Keeps the exact plan identity, the failed verdict
+ * and its review record as authoritative history, records `previousPlan` and
+ * charges ONE re-review round. The attempt itself is appended by the Planner
+ * admission (`beginPlanner`), never here.
+ */
+export function readmitForReview(
+  run: DirectorRun,
+  ref: string,
+): DirectorRunValidation<DirectorRun> {
+  const row = run.rows.find((candidate) => candidate.ref === ref);
+  if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
+  if (row.status !== "plan_ready" || row.reviewVerdict !== "failed") {
+    return {
+      ok: false,
+      reason: `milestone ${ref} is ${row.status} with review ${
+        row.reviewVerdict ?? "missing"
+      }, not a failed review`,
+    };
+  }
+  const previousPlan =
+    row.planPath !== undefined && row.planHash !== undefined
+      ? { path: row.planPath, hash: row.planHash }
+      : row.previousPlan;
+  return {
+    ok: true,
+    value: {
+      ...update(run, ref, (current) => {
+        const {
+          endedAt: _ended,
+          waitingFor: _waiting,
+          openQuestion: _open,
+          pause: _pause,
+          ...rest
+        } = current;
+        void _ended;
+        void _waiting;
+        void _open;
+        void _pause;
+        return {
+          ...rest,
+          ...(previousPlan === undefined ? {} : { previousPlan }),
+          currentAttemptId: undefined,
+          currentTurnToken: undefined,
+          consumedTurnToken: undefined,
+          settlementCursor: undefined,
+        };
+      }),
+      currentRef: ref,
+      updatedAt: Date.now(),
+    },
   };
 }
 
@@ -522,6 +587,16 @@ export function resumeMilestone(
     return { ok: false, reason: `milestone ${ref} is already ${row.status}` };
   }
   const resumedToken = input.turnToken;
+  const resumedAttemptId = input.attemptId ?? row.currentAttemptId;
+  const resumedAttempt = row.attempts.find(
+    (attempt) => attempt.attemptId === resumedAttemptId,
+  );
+  if (resumedAttempt !== undefined && (resumedAttempt.resumes ?? 0) >= 1) {
+    return {
+      ok: false,
+      reason: `resume_limit: milestone ${ref} already resumed attempt ${resumedAttemptId}; use /director retry for a fresh attempt`,
+    };
+  }
   return {
     ok: true,
     value: {
@@ -545,15 +620,17 @@ export function resumeMilestone(
           ...(resumedToken === undefined
             ? {}
             : { currentTurnToken: resumedToken }),
-          ...(resumedToken === undefined
-            ? {}
-            : {
-                attempts: current.attempts.map((attempt) =>
-                  attempt.attemptId === attemptId
-                    ? { ...attempt, turnToken: resumedToken }
-                    : attempt,
-                ),
-              }),
+          attempts: current.attempts.map((attempt) =>
+            attempt.attemptId === attemptId
+              ? {
+                  ...attempt,
+                  resumes: (attempt.resumes ?? 0) + 1,
+                  ...(resumedToken === undefined
+                    ? {}
+                    : { turnToken: resumedToken }),
+                }
+              : attempt,
+          ),
           startedAt: current.startedAt ?? Date.now(),
         };
       }),
@@ -647,6 +724,19 @@ export function beginPlanner(
   };
 }
 
+/**
+ * Charge one re-review round. Called only after the re-review child turn was
+ * actually admitted: a refused admission never spends the budget (reviewer
+ * revision R1). The count is monotonic across plan-body changes because
+ * `planDelivered` preserves it while the row carries a failed verdict.
+ */
+export function chargeReReviewRound(run: DirectorRun, ref: string): DirectorRun {
+  return update(run, ref, (row) => ({
+    ...row,
+    reviewRetries: (row.reviewRetries ?? 0) + 1,
+  }));
+}
+
 /** Append one attempt to a bounded history. */
 function appendAttempt(
   attempts: readonly DirectorAttempt[],
@@ -688,6 +778,42 @@ export function recordAttemptOutcome(
   });
 }
 
+/**
+ * Fill a live attempt's recorded child identity without changing its outcome.
+ * Admission records what it knows (node/session/model); the session file only
+ * exists after the child boots. Never invents a value.
+ */
+export function recordAttemptIdentity(
+  run: DirectorRun,
+  ref: string,
+  input: {
+    attemptId: string;
+    sessionId?: string;
+    sessionFile?: string;
+    nodeId?: string;
+    model?: string;
+  },
+): DirectorRun {
+  return update(run, ref, (row) => ({
+    ...row,
+    attempts: row.attempts.map((attempt) =>
+      attempt.attemptId === input.attemptId
+        ? {
+            ...attempt,
+            ...(input.sessionId === undefined
+              ? {}
+              : { sessionId: input.sessionId }),
+            ...(input.sessionFile === undefined
+              ? {}
+              : { sessionFile: input.sessionFile }),
+            ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+            ...(input.model === undefined ? {} : { model: input.model }),
+          }
+        : attempt,
+    ),
+  }));
+}
+
 export function planDelivered(
   run: DirectorRun,
   ref: string,
@@ -719,6 +845,11 @@ export function planDelivered(
         (currentArtifactBody !== undefined &&
           nextArtifactBody !== undefined &&
           currentArtifactBody !== nextArtifactBody);
+      // A failed verdict means a re-review is in progress: its budget must not
+      // refresh just because the Planner changed the plan body (reviewer
+      // revision R1). A fresh retry clears the verdict first, so it still gets
+      // a clean cycle.
+      const keepReReviewBudget = current.reviewVerdict === "failed";
       const artifact = input.report?.reviewedPlanArtifact ??
         (identityChanged ? undefined : current.reviewedPlanArtifact);
       const review: DirectorReviewRecord = {
@@ -729,8 +860,14 @@ export function planDelivered(
         ...(input.report?.reviewModel?.source === undefined
           ? {}
           : { modelSource: input.report.reviewModel.source }),
-        attempt: identityChanged ? 0 : (current.reviewAttempts ?? 0),
-        retry: identityChanged ? 0 : (current.reviewRetries ?? 0),
+        attempt:
+          identityChanged && !keepReReviewBudget
+            ? 0
+            : (current.reviewAttempts ?? 0),
+        retry:
+          identityChanged && !keepReReviewBudget
+            ? 0
+            : (current.reviewRetries ?? 0),
         ...(artifact === undefined
           ? {}
           : {
@@ -757,8 +894,9 @@ export function planDelivered(
         ...(identityChanged
           ? {
               reviewedPlanArtifact: undefined,
-              reviewAttempts: 0,
-              reviewRetries: 0,
+              ...(keepReReviewBudget
+                ? {}
+                : { reviewAttempts: 0, reviewRetries: 0 }),
             }
           : {}),
         ...(artifact === undefined ? {} : { reviewedPlanArtifact: artifact }),
@@ -1434,6 +1572,9 @@ function restoreRow(
         candidate.outcome === "waiting"
           ? { outcome: candidate.outcome }
           : {}),
+        ...(clampCount(candidate.resumes) === 0
+          ? {}
+          : { resumes: clampCount(candidate.resumes) }),
         at: finite(candidate.at) ?? 0,
       });
     }

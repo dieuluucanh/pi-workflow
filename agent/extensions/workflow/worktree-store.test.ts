@@ -137,9 +137,17 @@ test("writeNode/readNode round-trips and findNodeBySessionId is unique", () => {
   const tmp = layout();
   try {
     ensureWorktreeRoot({ agentDir: tmp.agentDir, rootId: "root-1", cwd: tmp.cwd });
-    const node = child(tmp.cwd);
+    const node = child(tmp.cwd, {
+      failure: { kind: "provider", reason: "quota exhausted", at: 9 },
+    });
     writeNode(tmp.agentDir, "root-1", node);
-    assert.deepEqual(readNode(tmp.agentDir, "root-1", node.nodeId), node);
+    const restored = readNode(tmp.agentDir, "root-1", node.nodeId);
+    assert.deepEqual(restored, node);
+    assert.deepEqual(restored?.failure, {
+      kind: "provider",
+      reason: "quota exhausted",
+      at: 9,
+    });
     assert.deepEqual(
       findNodeBySessionId(tmp.agentDir, "root-1", node.sessionId),
       node,

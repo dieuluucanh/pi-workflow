@@ -1,3 +1,47 @@
+## Unreleased — Reload-safe Director recovery (2026-12-13)
+
+- **A persisted failed review is no longer a deadlock.** After a reload, a
+  `plan_ready` row with a failed verdict had no legal verb: `delegate-review`
+  and `feedback` needed the memory-only Planner, `retry`/`resume` refused with
+  `review_retry_requires_review`, `dispatch` pointed at `approve`, and `approve`
+  refuses a failed verdict. `director_resume` now re-admits the Planner on the
+  same plan identity (path, whole hash, body hash) through the shared
+  `admitPlannerTurn`, preserving the failed verdict as history in
+  `previousPlan`.
+- **One admission table.** `directorRecoveryAdmission`
+  (`director-recovery-admission.ts`) is the single authority for every
+  recovery verb; the tool runtime, slash verbs and situation brief consume it,
+  and every refusal names a code and the legal alternative.
+- **Session identity survives reload.** The newest attempt is authoritative
+  even when it recorded only `nodeId`; its session is resolved from the durable
+  worktree store at read time, never from an older attempt.
+- **Re-review budget is hard and monotonic.** Rounds spend the existing
+  `reviewMode.maxRevisions`, are charged only after the child turn is admitted,
+  and are not refreshed by a plan-body change while the verdict is failed.
+- **Status shows the budgets.** `/director status` prints the re-review count
+  against the cap, the active reviewer route/model and the row round cap; no
+  new policy block was added.
+
+## Unreleased — Director situation channel and failure recovery (2026-12-12)
+
+- **One situation brief per stuck row.** `director-recovery.ts` projects the
+expected cause, identity, remaining budget, legal actions and next expected
+report from the row's own records plus the published nested-node failure, and
+`renderSituationBrief` is shared by status, footer and the Director wake.
+- **A typed failure now wakes the Director.** The settle path records the stop
+as "no automatic repetition" and wakes the model with the brief (a paused run
+delivers the recorded decision; the send closure still checks the epoch,
+attempt and turn) instead of returning silently.
+- **The auto-stop is a repetition fence, not an authorization fence.** The
+model may use the recovery verbs the brief lists; quota remains operator-only
+for the profile switch, and the brief names the model and blocking session.
+- **New `director_resume` tool.** It continues the recorded child session on
+the active profile model, is bounded to one resume per attempt, and never
+inherits the host reopen/readmit path.
+- **Feedback is bounded** by `reviewMode.maxRevisions`.
+- **Worktree nodes persist a bounded failure** at terminal release, and the
+nested topology publishes it to ancestors that cannot run their own model.
+
 ## Unreleased — Director failure pause and session resume (2026-12-11)
 
 - **A resumable child failure is now a durable pause.** Quota/auth/model,

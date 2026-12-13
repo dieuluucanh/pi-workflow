@@ -46,6 +46,7 @@ import {
   sanitizeWorktreeId,
   validateWorktreePath,
   type WorktreeNodeActivity,
+  type WorktreeNodeFailure,
   type WorktreeNodeRecord,
   type WorktreeNodeRefs,
   type WorktreeNodeStatus,
@@ -111,8 +112,9 @@ export interface WorktreePrepared {
   sessionManager: (sdk: unknown, sessionId: string) => WorktreeSessionManager;
   /** Mark the node `running` once the child session exists. */
   finalize(sessionFile?: string): WorktreeNodeRecord;
-  /** Terminal, first-wins: `accepted` on accept/handoff, `failed`, `cancelled`. */
-  release(status: WorktreeTerminalStatus): void;
+  /** Terminal, first-wins: `accepted` on accept/handoff, `failed`, `cancelled`.
+   * A bounded failure summary is written in the same terminal write. */
+  release(status: WorktreeTerminalStatus, failure?: WorktreeNodeFailure): void;
 }
 
 export interface UpdateWorktreeNodeInput {
@@ -383,13 +385,17 @@ export function prepareChildSession(
     return writeNode(input.agentDir, rootId, next);
   };
 
-  const release = (status: WorktreeTerminalStatus): void => {
+  const release = (
+    status: WorktreeTerminalStatus,
+    failure?: WorktreeNodeFailure,
+  ): void => {
     if (!starting) return;
     const current = readNode(input.agentDir, rootId, nodeId) ?? starting;
     if (isTerminalStatus(current.status)) return;
     writeNode(input.agentDir, rootId, {
       ...current,
       status,
+      ...(failure === undefined ? {} : { failure }),
       updatedAt: Date.now(),
     });
   };
@@ -464,6 +470,7 @@ export function releaseWorktreeNode(input: {
   rootId: string;
   nodeId: string;
   status: WorktreeTerminalStatus;
+  failure?: WorktreeNodeFailure;
   now?: number;
 }): WorktreeNodeRecord | undefined {
   const rootId = sanitizeWorktreeId(input.rootId);
@@ -473,6 +480,7 @@ export function releaseWorktreeNode(input: {
   return writeNode(input.agentDir, rootId, {
     ...current,
     status: input.status,
+    ...(input.failure === undefined ? {} : { failure: input.failure }),
     updatedAt: input.now ?? Date.now(),
   });
 }

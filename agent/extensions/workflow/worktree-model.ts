@@ -32,6 +32,8 @@ export const WORKTREE_LIMITS = {
   maxActivityStepChars: 200,
   maxActivityModelChars: 200,
   maxRefChars: 200,
+  maxFailureKindChars: 60,
+  maxFailureReasonChars: 400,
 } as const;
 
 export type WorktreeRole =
@@ -106,6 +108,17 @@ export interface WorktreeNodeActivity {
   model?: string;
 }
 
+/**
+ * Bounded failure summary the owning layer writes on its own node so an
+ * ancestor can read the deepest cause even when its own model cannot run.
+ * Diagnostic only: it never grants identity, status or authority.
+ */
+export interface WorktreeNodeFailure {
+  kind: string;
+  reason: string;
+  at: number;
+}
+
 export interface WorktreeNodeRecord {
   version: typeof WORKTREE_SCHEMA_VERSION;
   rootId: string;
@@ -122,6 +135,7 @@ export interface WorktreeNodeRecord {
   parentSessionFile?: string;
   status: WorktreeNodeStatus;
   activity?: WorktreeNodeActivity;
+  failure?: WorktreeNodeFailure;
   refs?: WorktreeNodeRefs;
   createdAt: number;
   updatedAt: number;
@@ -277,6 +291,25 @@ function validateActivity(
   return { ok: true, value: activity };
 }
 
+function validateFailure(
+  raw: unknown,
+): WorktreeValidation<WorktreeNodeFailure | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (!isRecord(raw)) return fail("failure must be an object");
+  const kind = optionalText(raw, "kind", WORKTREE_LIMITS.maxFailureKindChars);
+  if (raw.kind !== undefined && kind === undefined) return fail("invalid failure.kind");
+  const reason = optionalText(raw, "reason", WORKTREE_LIMITS.maxFailureReasonChars);
+  if (raw.reason !== undefined && reason === undefined) {
+    return fail("invalid failure.reason");
+  }
+  const at = optionalFinite(raw, "at");
+  if (raw.at !== undefined && at === undefined) return fail("invalid failure.at");
+  // Diagnostic only: a malformed summary is dropped, never made fatal to the
+  // node's identity/status (which are validated separately and strictly).
+  if (kind === undefined || reason === undefined) return { ok: true, value: undefined };
+  return { ok: true, value: { kind, reason, at: at ?? 0 } };
+}
+
 /**
  * Validate one persisted node record. A malformed record is rejected as a
  * whole: a partial record must never grant a worktree identity.
@@ -352,6 +385,8 @@ export function validateNodeRecord(raw: unknown): WorktreeValidation<WorktreeNod
   }
   const activity = validateActivity(raw.activity);
   if (!activity.ok) return activity;
+  const failure = validateFailure(raw.failure);
+  if (!failure.ok) return failure;
   const refs = validateRefs(raw.refs);
   if (!refs.ok) return refs;
 
@@ -371,6 +406,7 @@ export function validateNodeRecord(raw: unknown): WorktreeValidation<WorktreeNod
       ...(parentSessionFile === undefined ? {} : { parentSessionFile }),
       status: status as WorktreeNodeStatus,
       ...(activity.value === undefined ? {} : { activity: activity.value }),
+      ...(failure.value === undefined ? {} : { failure: failure.value }),
       ...(refs.value === undefined ? {} : { refs: refs.value }),
       createdAt,
       updatedAt,

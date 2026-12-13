@@ -740,7 +740,16 @@ test("a failed settlement stops automatic repetition until the operator retries"
         (entry.content as { customType?: string } | undefined)?.customType ===
         "workflow-director-decision",
     );
-    assert.equal(wakes.length, 0, "a typed failure never wakes the model");
+    assert.equal(
+      wakes.length,
+      1,
+      "a typed failure wakes the Director with the recorded decision",
+    );
+    assert.equal(
+      (rootWorkflowState(fixture).directorRun as { phase?: string }).phase,
+      "paused",
+      "the delivered decision leaves the run paused (resumable)",
+    );
 
     const modelRetry = await callTool(fixture, "director_retry");
     assert.equal(modelRetry.details.code, "not_eligible");
@@ -1000,6 +1009,87 @@ test("hosted root and child are separate real factory closures", async () => {
       "the root closure must not own the nested Orchestrator run",
     );
   } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a reloaded failed plan re-admits the Planner for an in-place re-review", async () => {
+  const prompts: string[] = [];
+  let releaseChild: (() => void) | undefined;
+  const childGate = new Promise<void>((resolve) => {
+    releaseChild = resolve;
+  });
+  const fixture = writeDirectorRootFixture({
+    row: {
+      reviewVerdict: "failed",
+      reviewRetries: 0,
+      attempts: [
+        {
+          attemptId: "1-planner-1",
+          role: "planner",
+          turnToken: "1-planner-1.1",
+          revision: 0,
+          outcome: "reported",
+          nodeId: "planner-4ef194",
+          at: Date.now(),
+        },
+      ],
+    },
+    script: async (_child, text) => {
+      prompts.push(text);
+      // Stay parked so the row is inspected while the turn is still admitted.
+      await childGate;
+    },
+  });
+  try {
+    await bootRoot(fixture);
+    const seeded = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    const planPath = seeded?.planPath as string;
+    const planHashValue = seeded?.planHash as string;
+
+    const resumed = await callTool(fixture, "director_resume");
+    assert.equal(
+      resumed.details.code,
+      undefined,
+      `director_resume must admit a re-review: ${resumed.text}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(
+      fixture.hosted.children.length,
+      1,
+      "one Planner child was re-admitted",
+    );
+    assert.ok(
+      prompts.some((text) => text.includes("Re-review the exact persisted plan")),
+      "the child received the review-only kickoff",
+    );
+
+    const row = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(row?.status, "planner");
+    assert.equal(row?.plannerAttempts, 2, "exactly one new attempt");
+    assert.equal(row?.reviewRetries, 1, "the admitted round was charged once");
+    assert.equal(row?.planPath, planPath, "plan identity is preserved");
+    assert.equal(row?.planHash, planHashValue, "plan identity is preserved");
+    assert.equal(row?.reviewVerdict, "failed", "the failed verdict stays history");
+    assert.deepEqual(row?.previousPlan, { path: planPath, hash: planHashValue });
+    const attempts = row?.attempts as Array<{ role?: string }>;
+    assert.equal(
+      attempts.filter((attempt) => attempt.role === "planner").length,
+      2,
+    );
+    releaseChild?.();
+    await fixture.hosted.waitUntilIdle();
+  } finally {
+    releaseChild?.();
     fixture.cleanup();
   }
 });

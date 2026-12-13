@@ -23,6 +23,7 @@ export type DirectorToolName =
   | "director_status"
   | "director_review"
   | "director_delegate_review"
+  | "director_resume"
   | "director_retry"
   | "director_skip"
   | "director_abort"
@@ -162,6 +163,19 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
         ref: STRING("Milestone ref from director_status, e.g. 1."),
       },
       required: ["ref"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "director_resume",
+    description:
+      "Resume the failed or paused child session for a milestone instead of resetting it. Warm resume continues the recorded session on the current profile model; with no retained child it reopens or re-admits the recorded plan. One resume per attempt. Use director_status to see which session is blocking.",
+    parameters: {
+      type: "object",
+      properties: {
+        ref: STRING("Optional milestone ref; defaults to the current row."),
+        session: STRING("Optional recorded session or node id to resume."),
+      },
       additionalProperties: false,
     },
   },

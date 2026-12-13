@@ -11,8 +11,11 @@ import assert from "node:assert/strict";
 
 import { createDirectorRun } from "./director-run.ts";
 import {
+  directorLegalActions,
   directorRecoveryLine,
   directorRecoveryState,
+  renderSituationBrief,
+  situationBrief,
 } from "./director-recovery.ts";
 
 function run(
@@ -124,4 +127,44 @@ test("a completed run is never blocked", () => {
   );
   assert.equal(state.blocked, false);
   assert.equal(directorRecoveryLine(state), undefined);
+});
+
+test("the situation brief names the cause, the session and executable verbs", () => {
+  const base = run([{ status: "plan_ready" }]);
+  const row = {
+    ...base.rows[0]!,
+    reviewVerdict: "failed" as const,
+    review: {
+      verdict: "failed" as const,
+      source: "handoff" as const,
+      at: 1,
+      modelLabel: "opencode-go/subq-savant-1.4-free",
+      failure: {
+        kind: "provider" as const,
+        reason: "stream ended before a terminal response event",
+        at: 1,
+      },
+    },
+  };
+  const brief = situationBrief({ ...base, rows: [row] });
+  assert.ok(brief);
+  assert.equal(brief.ref, "1");
+  assert.equal(brief.model, "opencode-go/subq-savant-1.4-free");
+  assert.ok(
+    brief.legalActions.some((action) => action.verb === "director_retry"),
+  );
+  const text = renderSituationBrief(brief);
+  assert.match(text, /milestone 1/);
+  assert.match(text, /actions:/);
+});
+
+test("a paused run lists only runnable verbs", () => {
+  const base = run([{ status: "failed" }], "paused");
+  assert.deepEqual(
+    directorLegalActions(base.rows[0]!, {
+      paused: true,
+      hasSession: false,
+    }).map((action) => action.verb),
+    ["director_resume", "director_skip", "director_abort"],
+  );
 });

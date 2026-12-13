@@ -11,6 +11,7 @@ import {
   beginOrchestrator,
   beginPlanner,
   bindMilestones,
+  chargeReReviewRound,
   closeDirectorMilestone,
   createDirectorRun,
   directorCommandTransition,
@@ -23,6 +24,7 @@ import {
   pauseMilestone,
   resumeMilestone,
   planDelivered,
+  readmitForReview,
   releaseProvisionalAttempt,
   restoreDirectorRun,
   restoreDirectorRunOutcome,
@@ -428,9 +430,17 @@ test("retry preflight refuses a failed review but never an observed count", () =
   });
   assert.equal(failed.ok, true);
   if (!failed.ok) return;
-  const refused = retryDirectorPreflight(failed.value, "1", { role: "planner" });
+  const refused = retryDirectorPreflight(failed.value, "1", {
+    role: "planner",
+    reReviewAvailable: true,
+  });
   assert.equal(refused.ok, false);
-  assert.match(refused.reason, /review_retry_requires_review/);
+  assert.match(refused.reason, /review_re_review_available/);
+  // No retained Planner: the explicit reset is the only escape and is admitted.
+  assert.equal(
+    retryDirectorPreflight(failed.value, "1", { role: "planner" }).ok,
+    true,
+  );
 
   const rejectedReport = buildWorkflowReport({
     id: "rejected-review",
@@ -650,6 +660,16 @@ test("resumeMilestone clears live-only fields and mirrors the fresh turn token",
   assert.equal(row?.lastFailure?.kind, "protocol");
   assert.equal(row?.currentTurnToken, "a1.2");
   assert.equal(row?.attempts[0]?.turnToken, "a1.2");
+  assert.equal(row?.attempts[0]?.resumes, 1);
+  // One resume per attempt: a second resume of the same attempt is refused,
+  // so failure -> wake -> resume -> failure cannot loop for free.
+  const second = resumeMilestone(resumed.value, "1", {
+    role: "planner",
+    attemptId: "a1",
+    turnToken: "a1.3",
+  });
+  assert.equal(second.ok, false);
+  if (!second.ok) assert.match(second.reason, /resume_limit/);
 });
 
 test("restore drops over-long attempt identity instead of trusting it", () => {
@@ -667,4 +687,104 @@ test("restore drops over-long attempt identity instead of trusting it", () => {
   assert.equal(restored.kind, "restored");
   if (restored.kind !== "restored") return;
   assert.equal(restored.run.rows[0]?.attempts[0]?.sessionFile, undefined);
+});
+
+test("readmitForReview keeps the exact plan identity and the failed history", () => {
+  const bound = bindMilestones(run(), [{ text: "F0" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(bound.value, "1", { attemptId: "a1" });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const failed = planDelivered(begun.value, "1", {
+    planPath: "/p",
+    planHash: "whole",
+    planHashBody: "body",
+    reviewVerdict: "failed",
+    report: buildWorkflowReport({
+      id: "failed-1",
+      rootSessionId: "root",
+      childKey: "planner-1",
+      role: "planner",
+      kind: "plan_ready",
+      planPath: "/p",
+      planHash: "whole",
+      reviewVerdict: "failed",
+      summary: "ready",
+      createdAt: 2,
+    }),
+  });
+  assert.equal(failed.ok, true);
+  if (!failed.ok) return;
+  const readmitted = readmitForReview(failed.value, "1");
+  assert.equal(readmitted.ok, true);
+  if (!readmitted.ok) return;
+  const row = readmitted.value.rows[0]!;
+  assert.equal(row.status, "plan_ready");
+  assert.equal(row.planPath, "/p");
+  assert.equal(row.planHash, "whole");
+  assert.equal(row.planHashBody, "body");
+  assert.equal(row.reviewVerdict, "failed");
+  assert.equal(row.review?.verdict, "failed");
+  assert.deepEqual(row.previousPlan, { path: "/p", hash: "whole" });
+  // The attempt is appended only by the Planner admission, never here.
+  assert.equal(row.attempts.length, 1);
+  // And no round is charged by the re-admission itself.
+  assert.equal(row.reviewRetries, 0);
+});
+
+test("a re-review round is charged once and survives a plan body change", () => {
+  const bound = bindMilestones(run(), [{ text: "F0" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const begun = beginPlanner(bound.value, "1", { attemptId: "a1" });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const failed = planDelivered(begun.value, "1", {
+    planPath: "/p",
+    planHash: "whole",
+    planHashBody: "body",
+    reviewVerdict: "failed",
+  });
+  assert.equal(failed.ok, true);
+  if (!failed.ok) return;
+  const readmitted = readmitForReview(failed.value, "1");
+  assert.equal(readmitted.ok, true);
+  if (!readmitted.ok) return;
+  const charged = chargeReReviewRound(readmitted.value, "1");
+  assert.equal(charged.rows[0]?.reviewRetries, 1);
+
+  // The Planner changes the plan body and the review fails again: the budget
+  // is monotonic and must not refresh with the new identity.
+  const again = beginPlanner(charged, "1", { attemptId: "a2" });
+  assert.equal(again.ok, true);
+  if (!again.ok) return;
+  const redelivered = planDelivered(again.value, "1", {
+    planPath: "/p",
+    planHash: "whole-2",
+    planHashBody: "body-2",
+    reviewVerdict: "failed",
+  });
+  assert.equal(redelivered.ok, true);
+  if (!redelivered.ok) return;
+  assert.equal(redelivered.value.rows[0]?.reviewRetries, 1);
+  assert.equal(redelivered.value.rows[0]?.planHashBody, "body-2");
+
+  // A fresh retry clears the failed verdict, so its next plan gets a clean
+  // review cycle again (the explicit reset stays a separate choice).
+  const reset = retryDirectorRow(redelivered.value, "1", { role: "planner" });
+  assert.equal(reset.ok, true);
+  if (!reset.ok) return;
+  const fresh = beginPlanner(reset.value, "1", { attemptId: "a3" });
+  assert.equal(fresh.ok, true);
+  if (!fresh.ok) return;
+  const freshDelivered = planDelivered(fresh.value, "1", {
+    planPath: "/p",
+    planHash: "whole-3",
+    planHashBody: "body-3",
+    reviewVerdict: "failed",
+  });
+  assert.equal(freshDelivered.ok, true);
+  if (!freshDelivered.ok) return;
+  assert.equal(freshDelivered.value.rows[0]?.reviewRetries, 0);
 });

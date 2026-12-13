@@ -457,7 +457,16 @@ import {
   isStaleHostBundleError,
   staleHostBundleChunks,
 } from "./director-failure.ts";
-import { directorRecoveryState } from "./director-recovery.ts";
+import {
+  directorRecoveryState,
+  renderSituationBrief,
+  situationBrief,
+} from "./director-recovery.ts";
+import {
+  directorRecoveryAdmission,
+  type DirectorRecoveryAdmission,
+  type DirectorRecoveryVerb,
+} from "./director-recovery-admission.ts";
 import {
   providerIdleWarning,
   readProviderIdleTimeout,
@@ -466,6 +475,9 @@ import {
   approveMilestone,
   beginOrchestrator,
   beginPlanner,
+  chargeReReviewRound,
+  readmitForReview,
+  recordAttemptIdentity,
   closeDirectorMilestone,
   createDirectorRun,
   directorCommandTransition,
@@ -615,6 +627,7 @@ import {
   type NestedRunPortLease,
   type NestedRunChildHandle,
   type NestedRunNodeSnapshot,
+  type NestedRunFailure,
   type NestedRunRole,
   type NestedRunTopology,
   type NestedRunControlResult,
@@ -1717,14 +1730,16 @@ export default function workflowExtension(
     ref: string,
     text: string,
     nextAction?: string,
-    opts?: { allowAfterStop?: boolean },
+    opts?: { allowAfterStop?: boolean; allowPaused?: boolean },
   ): void {
-    // A paused run never receives an automatic wake. This is the first half of
-    // the fence; the send closure below re-checks the epoch and phase so an
-    // already-queued callback cannot start a root turn after the pause.
+    // A paused run never receives an automatic wake, EXCEPT the recorded
+    // failure decision for its own ref (allowPaused). The send closure below
+    // re-checks the epoch, attempt and turn so an already-queued callback
+    // cannot start a root turn for stale work.
     if (
-      directorChild?.state().phase === "paused" ||
-      directorRun?.phase === "paused"
+      opts?.allowPaused !== true &&
+      (directorChild?.state().phase === "paused" ||
+        directorRun?.phase === "paused")
     ) {
       return;
     }
@@ -1762,8 +1777,8 @@ export default function workflowExtension(
         if (
           !currentRow ||
           pauseEpoch !== directorWakeEpoch ||
-          current?.phase === "paused" ||
-          directorRun?.phase === "paused" ||
+          (opts?.allowPaused !== true &&
+            (current?.phase === "paused" || directorRun?.phase === "paused")) ||
           (expectedAttempt !== undefined && current?.attemptId !== expectedAttempt) ||
           (expectedTurn !== undefined && current?.turnToken !== expectedTurn)
         ) {
@@ -1981,9 +1996,10 @@ export default function workflowExtension(
           directorContinuation?.cancel();
           directorContinuation = undefined;
           if (!settled.ok) {
-            // A typed settlement failure stops automatic repetition: no wake,
-            // no automatic retry/audit. The row status and the diagnostic are
-            // durable; only the operator's host verb releases the fence.
+            // A typed settlement failure stops AUTOMATIC repetition but never
+            // the Director's own decision: record the stop, render the brief,
+            // then wake the Director (best-effort; a dead provider leaves the
+            // recorded state and the UI intact and the run resumable).
             stopDirectorAutomaticRepetition({
               ref: input.ref,
               action: "retry",
@@ -1991,6 +2007,20 @@ export default function workflowExtension(
               attemptId: admission.attemptId,
               turnToken: admission.turnToken,
             });
+            const brief = situationBrief((directorRun ?? { rows: [] }) as DirectorRun, {
+              ...(directorChild?.state().phase === undefined
+                ? {}
+                : { childPhase: directorChild.state().phase }),
+              ...(directorAutoStop === undefined
+                ? {}
+                : { autoStop: directorAutoStop }),
+            });
+            wakeDirectorWithDecision(
+              input.ref,
+              brief === undefined ? settled.text : renderSituationBrief(brief),
+              "director_resume, director_retry, director_skip, director_abort",
+              { allowAfterStop: true, allowPaused: true },
+            );
             return;
           }
           const settledRow = directorRun?.rows.find(
@@ -1998,9 +2028,14 @@ export default function workflowExtension(
           );
           if (settledRow?.status === "plan_ready") {
             if (settledRow.reviewVerdict === "failed") {
+              const retained =
+                directorChild !== undefined &&
+                directorChildSession !== undefined &&
+                directorChild.state().milestoneRef === input.ref &&
+                directorChild.state().phase === "plan_ready";
               stopDirectorAutomaticRepetition({
                 ref: input.ref,
-                action: "review",
+                action: retained ? "delegate-review" : "retry",
                 reason: "the handoff review failed for this exact plan",
                 attemptId: admission.attemptId,
                 turnToken: admission.turnToken,
@@ -2008,6 +2043,24 @@ export default function workflowExtension(
                   ? {}
                   : { artifactSha256: settledRow.reviewedPlanArtifact.sha256 }),
               });
+              const brief = situationBrief((directorRun ?? { rows: [] }) as DirectorRun, {
+                ...(directorChild?.state().phase === undefined
+                  ? {}
+                  : { childPhase: directorChild.state().phase }),
+                ...(directorAutoStop === undefined
+                  ? {}
+                  : { autoStop: directorAutoStop }),
+              });
+              wakeDirectorWithDecision(
+                input.ref,
+                brief === undefined
+                  ? "the handoff review failed for this exact plan"
+                  : renderSituationBrief(brief),
+                retained
+                  ? "director_delegate_review, director_retry, director_feedback, director_skip"
+                  : "director_retry, director_skip, director_abort",
+                { allowAfterStop: true, allowPaused: true },
+              );
               return;
             }
             const baseline = directorFeedbackBaseline;
@@ -2115,10 +2168,16 @@ export default function workflowExtension(
    * Memory-only stop for automatic repetition after a typed failure or an
    * unchanged plan. It is never persisted: a reload marks the run interrupted
    * and no live child survives, so the row's own failed/interrupted status and
-   * review verdict remain the durable evidence. Only the matching operator
-   * verb (/director retry or /director review) releases it.
+   * review verdict remain the durable evidence. It is a repetition fence, not
+   * an authorization fence: the Director's own deliberate recovery verb (or
+   * the operator's) releases it, and a recorded failure decision may wake a
+   * paused run.
    */
-  type DirectorAutoStopAction = "retry" | "review" | "feedback";
+  type DirectorAutoStopAction =
+    | "retry"
+    | "review"
+    | "delegate-review"
+    | "feedback";
   interface DirectorAutoStop {
     runId: string;
     ref: string;
@@ -2221,6 +2280,41 @@ export default function workflowExtension(
     if (ref !== undefined && directorAutoStop.ref !== ref) return;
     directorAutoStop = undefined;
     directorAutoStopNotified = undefined;
+  }
+
+  /**
+   * The one quota predicate: re-prompting the SAME exhausted model is
+   * pointless until the operator switches profile. The Director may name the
+   * model/session and resume after the switch, but it cannot switch itself.
+   */
+  function sameExhaustedModelRefusal(ref?: string): string | undefined {
+    const run = directorRun;
+    const row =
+      (ref === undefined
+        ? undefined
+        : run?.rows.find((candidate) => candidate.ref === ref)) ??
+      run?.rows.find(
+        (candidate) =>
+          candidate.status !== "accepted" && candidate.status !== "skipped",
+      );
+    if (!row) return undefined;
+    const kind = row.review?.failure?.kind ?? row.lastFailure?.kind;
+    if (kind !== "quota") return undefined;
+    const recorded = row.review?.modelLabel;
+    const owner = lastDirectorToolCtx ?? currentSessionCtx;
+    const current = owner?.model ?? owner?.modelRegistry?.current?.();
+    const currentLabel =
+      current === undefined ? undefined : `${current.provider}/${current.id}`;
+    if (
+      recorded !== undefined &&
+      currentLabel !== undefined &&
+      recorded !== currentLabel
+    ) {
+      return undefined;
+    }
+    return `Milestone ${row.ref}: the provider quota for ${
+      recorded ?? "the recorded model"
+    } is exhausted and the Director cannot switch profile. Ask the operator to run /profile, then director_resume.`;
   }
 
   /**
@@ -13884,6 +13978,29 @@ export default function workflowExtension(
         if (verb === "resume") {
           const target = parsed.kind === "verb" ? parsed.arg : undefined;
           if (!hasLiveTreeScopes()) {
+            const resumeRow =
+              target === undefined
+                ? directorRun === undefined
+                  ? undefined
+                  : firstUnresolvedRow(directorRun)
+                : directorRun?.rows.find(
+                    (candidate) =>
+                      candidate.ref === target ||
+                      candidate.pause?.sessionId === target ||
+                      candidate.custodyBlocker?.childSessionId === target ||
+                      candidate.attempts.some(
+                        (attempt) =>
+                          attempt.sessionId === target ||
+                          attempt.nodeId === target,
+                      ),
+                  );
+            if (resumeRow) {
+              const refusal = directorVerbRefusal(resumeRow.ref, "resume");
+              if (refusal) {
+                ctx.ui.notify(refusal.text, "warning");
+                return;
+              }
+            }
             const recovered = await resumeDirectorAfterFailure(
               target ? { target } : {},
             );
@@ -21134,6 +21251,7 @@ export default function workflowExtension(
    */
   async function resumeDirectorAfterFailure(
     input: { target?: string } = {},
+    origin: "host" | "model" = "host",
   ): Promise<
     | { ok: true; text: string; details?: unknown }
     | { ok: false; code: string; text: string; details?: unknown }
@@ -21160,6 +21278,26 @@ export default function workflowExtension(
               phase: live.phase,
             },
           }),
+      nodeIdentity: (nodeId: string) => {
+        try {
+          const node = readNode(
+            reviewAgentDir(),
+            currentReviewWorktreeRootId(),
+            nodeId,
+          );
+          if (node === undefined) return undefined;
+          return {
+            ...(node.sessionId === undefined
+              ? {}
+              : { sessionId: node.sessionId }),
+            ...(node.sessionFile === undefined
+              ? {}
+              : { sessionFile: node.sessionFile }),
+          };
+        } catch {
+          return undefined;
+        }
+      },
     });
     if (!target.ok) {
       return { ok: false, code: target.code, text: target.reason };
@@ -21231,6 +21369,47 @@ export default function workflowExtension(
         : { ok: false, code: launched.code, text: launched.text };
     }
 
+    if (target.mode === "re-review") {
+      // A profile switch is the unblock: the Planner child takes the active
+      // model, and the in-process review takes the active profile's reviewer
+      // route. Only the still-exhausted model is refused, and it names the
+      // switch.
+      const quota = sameExhaustedModelRefusal(target.ref);
+      if (quota !== undefined) {
+        return { ok: false, code: "operator_recovery_required", text: quota };
+      }
+      const readmitted = readmitForReview(run, target.ref);
+      if (!readmitted.ok) {
+        return { ok: false, code: "state", text: readmitted.reason };
+      }
+      directorRun = readmitted.value;
+      persistState();
+      updateStatusIfBound();
+      const admitted = await admitPlannerTurn({
+        ref: target.ref,
+        kind: "re-review",
+        kickoff: `Re-review the exact persisted plan ${
+          target.planPath ?? "recorded"
+        } (whole hash ${target.planHash ?? "recorded"}, body hash ${
+          target.planHashBody ?? target.planHash ?? "recorded"
+        }). Do not rewrite the plan body. Run /review, then report plan_ready with the same plan identity; the failed verdict stays as history.`,
+        ...(target.planPath === undefined
+          ? {}
+          : { planPathHint: target.planPath }),
+      });
+      if (!admitted.ok) {
+        return {
+          ok: false,
+          code: admitted.code ?? "admit_refused",
+          text: admitted.text,
+        };
+      }
+      return {
+        ok: true,
+        text: `Re-admitted milestone ${target.ref} for a re-review of the exact plan. ${admitted.text}${nestedNote}`,
+      };
+    }
+
     const row = run.rows.find((candidate) => candidate.ref === target.ref);
     const hasPlan =
       row?.planPath !== undefined && row?.planHash !== undefined;
@@ -21249,7 +21428,7 @@ export default function workflowExtension(
             : ""
         }`,
       },
-      "host",
+      origin,
     );
     if (!retried.ok) {
       return { ok: false, code: "retry_refused", text: retried.text };
@@ -22355,6 +22534,26 @@ export default function workflowExtension(
     lease: NestedRunPortLease,
   ): NestedRunTopology | undefined {
     const phase = nestedSelfPhase();
+    const selfNodeId = sessionLineage?.nodeId;
+    let selfFailure: NestedRunFailure | undefined;
+    if (selfNodeId !== undefined) {
+      try {
+        const node = readNode(
+          reviewAgentDir(),
+          currentReviewWorktreeRootId(),
+          selfNodeId,
+        );
+        if (node?.failure) {
+          selfFailure = {
+            kind: node.failure.kind,
+            reason: node.failure.reason,
+            at: node.failure.at,
+          };
+        }
+      } catch {
+        /* diagnostic only */
+      }
+    }
     const self: NestedRunNodeSnapshot = {
       sessionId: lease.sessionId,
       ...(sessionLineage?.nodeId === undefined
@@ -22365,6 +22564,7 @@ export default function workflowExtension(
       phase: phase.phase,
       active: phase.active,
       ...(phase.paused ? { paused: true } : {}),
+      ...(selfFailure === undefined ? {} : { failure: selfFailure }),
       sampledAt: Date.now(),
     };
     return {
@@ -23076,12 +23276,20 @@ export default function workflowExtension(
         text: `Milestone ${ref} does not exist. Use /director status to list milestones.`,
       };
     }
+    const admissionRefusal = directorVerbRefusal(ref, "delegate-review");
+    if (admissionRefusal) {
+      return { ok: false, ...admissionRefusal };
+    }
     if (row.status !== "plan_ready") {
       return {
         ok: false,
         code: "not_plan_ready",
         text: `Milestone ${ref} is ${row.status}, not plan_ready; only the current plan_ready Planner can be delegated to.`,
       };
+    }
+    const quota = sameExhaustedModelRefusal(ref);
+    if (quota !== undefined) {
+      return { ok: false, code: "operator_recovery_required", text: quota };
     }
     const controller = directorChild;
     const child = directorChildSession;
@@ -23100,11 +23308,11 @@ export default function workflowExtension(
         text: `The retained Planner is ${state.phase} for milestone ${state.milestoneRef ?? "-"}; only the current plan_ready Planner can be delegated to. Use /director retry for ${ref}.`,
       };
     }
-    if (directorStopApplies({ ref })) {
+    if (directorStopApplies({ ref }) && directorAutoStop?.action !== "delegate-review") {
       return {
         ok: false,
         code: "operator_recovery_required",
-        text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director review or /director retry.`,
+        text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; use director_resume, director_retry, director_delegate_review or director_skip.`,
       };
     }
 
@@ -23120,6 +23328,7 @@ export default function workflowExtension(
     const beforeFeedback = current.rows.find((candidate) => candidate.ref === ref);
     controller.feedback(); // plan_ready -> running; mints the new turn token
     consumeDirectorDecision();
+    clearDirectorAutoStop(ref);
     directorRun = {
       ...current,
       rows: current.rows.map((candidate) =>
@@ -23208,6 +23417,17 @@ export default function workflowExtension(
           text: "No open milestone can be retried.",
         };
       }
+      const quota = sameExhaustedModelRefusal(retryTarget.ref);
+      if (quota !== undefined) {
+        return { ok: false, code: "operator_recovery_required", text: quota };
+      }
+      const retryAdmission =
+        origin === "model"
+          ? directorVerbRefusal(retryTarget.ref, "retry")
+          : undefined;
+      if (retryAdmission) {
+        return { ok: false, ...retryAdmission };
+      }
       // Decide the transition BEFORE disposing anything: a refused retry must
       // leave the live child and its record untouched.
       const keepPlan =
@@ -23221,13 +23441,9 @@ export default function workflowExtension(
         (retryTarget.reviewVerdict === "approved" ||
           retryTarget.reviewVerdict === "off");
       const retryRole = keepPlan ? "orchestrator" : "planner";
-      if (origin === "model" && directorStopApplies({ ref: retryTarget.ref })) {
-        return {
-          ok: false,
-          code: "operator_recovery_required",
-          text: `Milestone ${retryTarget.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry (or /director review).`,
-        };
-      }
+      // The Director's own deliberate recovery is admitted even after an
+      // automatic-repetition stop: the stop fences AUTOMATIC repetition, not
+      // an explicit model decision. The admission clears it below.
       if (
         origin === "model" &&
         run.phase === "paused" &&
@@ -23242,12 +23458,17 @@ export default function workflowExtension(
       const preflight = retryDirectorPreflight(run, retryTarget.ref, {
         role: retryRole,
         preservePlan: keepPlan,
+        reReviewAvailable:
+          directorChild !== undefined &&
+          directorChildSession !== undefined &&
+          directorChild.state().milestoneRef === retryTarget.ref &&
+          directorChild.state().phase === "plan_ready",
       });
       if (!preflight.ok) {
         const code = preflight.reason.split(":")[0] ?? "retry_refused";
         return { ok: false, code, text: preflight.reason };
       }
-      if (origin === "host") clearDirectorAutoStop(retryTarget.ref);
+      clearDirectorAutoStop(retryTarget.ref);
       if (
         keepPlan &&
         (retryTarget.status === "failed" ||
@@ -23322,6 +23543,312 @@ export default function workflowExtension(
       };
   }
 
+  /**
+   * One admission read for a row, from the live state plus configuration.
+   * The tool runtime, the slash verbs and the situation brief all consume it,
+   * so no handler keeps a private guard.
+   */
+  function directorAdmissionFor(
+    ref: string,
+  ): DirectorRecoveryAdmission | undefined {
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === ref);
+    if (!run || !row) return undefined;
+    const newest = [...row.attempts].reverse();
+    const sessionId =
+      row.pause?.sessionId ??
+      row.custodyBlocker?.childSessionId ??
+      newest.find((attempt) => attempt.sessionId !== undefined)?.sessionId;
+    const nodeId =
+      row.pause?.nodeId ??
+      row.custodyBlocker?.nodeId ??
+      newest.find((attempt) => attempt.nodeId !== undefined)?.nodeId;
+    const cwd = (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ?? process.cwd();
+    return directorRecoveryAdmission(run, ref, {
+      ...(directorChild === undefined
+        ? {}
+        : { childPhase: directorChild.state().phase }),
+      maxRevisions: readReviewModeConfig(cwd, reviewAgentDir()).config
+        .maxRevisions,
+      quotaExhausted: sameExhaustedModelRefusal(ref) !== undefined,
+      paused: run.phase === "paused",
+      hasSession: sessionId !== undefined || nodeId !== undefined,
+    });
+  }
+
+  /** The table's refusal for one verb, or undefined when the verb may run. */
+  function directorVerbRefusal(
+    ref: string,
+    verb: DirectorRecoveryVerb,
+  ): { code: string; text: string } | undefined {
+    const refusal = directorAdmissionFor(ref)?.refused.find(
+      (entry) => entry.verb === verb,
+    );
+    return refusal === undefined
+      ? undefined
+      : { code: refusal.code, text: `${refusal.code}: ${refusal.reason}` };
+  }
+
+  /**
+   * Admit ONE Planner turn for a row. `director_dispatch` and the post-reload
+   * re-review route share this: the same child preparation, the same sole
+   * attempt append (`beginPlanner`), the same failure cleanup and launch.
+   */
+  async function admitPlannerTurn(input: {
+    ref: string;
+    kind: "dispatch" | "re-review";
+    /** Review-only kickoff; dispatch keeps the contract kickoff. */
+    kickoff?: string;
+    planPathHint?: string;
+    roadmapExcerpt?: string;
+  }): Promise<DirectorToolResult> {
+    const run = directorRun;
+    if (!run) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const row = run.rows.find((candidate) => candidate.ref === input.ref);
+    if (!row) {
+      return {
+        ok: false,
+        code: "state",
+        text: `Milestone ${input.ref} does not exist.`,
+      };
+    }
+    const preAttempts =
+      directorRun?.rows.find((candidate) => candidate.ref === row.ref)
+        ?.plannerAttempts ?? 0;
+    const owner = lastDirectorToolCtx ?? currentSessionCtx;
+    if (!owner) {
+      return { ok: false, code: "unavailable", text: "No live session context." };
+    }
+    const model = owner.model ?? owner.modelRegistry?.current?.();
+    if (!model) {
+      return {
+        ok: false,
+        code: "model",
+        text: "No current model is available for the Planner.",
+      };
+    }
+    const rootSessionId =
+      sessionLineage?.rootSessionId ??
+      owner.sessionManager?.getSessionId?.() ??
+      "director-root";
+    // One store root for the whole session tree: the same helper every other
+    // prepare site uses, so planner/orchestrator nodes and their
+    // reviewer/builder children cannot land in different directories.
+    const rootId = currentReviewWorktreeRootId();
+    const agentDirNow = reviewAgentDir();
+    const ownerSession = owner.sessionManager as
+      | { getSessionFile?: () => unknown; getSessionName?: () => unknown }
+      | undefined;
+    const readOwnerSession = (
+      fn: (() => unknown) | undefined,
+    ): string | undefined => {
+      if (typeof fn !== "function") return undefined;
+      try {
+        const value = fn.call(ownerSession);
+        return typeof value === "string" && value.length > 0
+          ? value
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const selfSessionFile = readOwnerSession(ownerSession?.getSessionFile);
+    const rootTitle = readOwnerSession(ownerSession?.getSessionName);
+    const persistNode = readWorktreeEnabled(
+      owner.cwd ?? process.cwd(),
+      agentDirNow,
+    ).enabled;
+    let prepared: ChildSessionPrepared;
+    try {
+      prepared = prepareChildSession({
+        agentDir: agentDirNow,
+        rootId,
+        cwd: owner.cwd ?? process.cwd(),
+        role: "planner",
+        title: `[wt] planner ${row.ref}`,
+        task: row.text,
+        refs: { milestoneRef: row.ref },
+        parentNodeId: "root",
+        ...(selfSessionFile === undefined
+          ? {}
+          : { parentSessionFile: selfSessionFile }),
+        ...(selfSessionFile === undefined
+          ? {}
+          : { rootSessionFile: selfSessionFile }),
+        ...(rootTitle === undefined ? {} : { rootTitle }),
+        persistNode,
+      });
+    } catch (error: unknown) {
+      return {
+        ok: false,
+        code: "worktree",
+        text: `The Planner session worktree could not be prepared: ${
+          error instanceof Error ? error.message : String(error)
+        }. Nothing was dispatched.`,
+      };
+    }
+    const dispatchAttemptId = `${row.ref}-planner-${preAttempts + 1}`;
+    const begun = beginPlanner(directorRun as DirectorRun, row.ref, {
+      ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+      attemptId: dispatchAttemptId,
+      sessionId: prepared.sessionId,
+      model: `${model.provider}/${model.id}`,
+    });
+    if (!begun.ok) {
+      prepared.release("failed");
+      return { ok: false, code: "state", text: begun.reason };
+    }
+    directorRun = {
+      ...begun.value,
+      // Admitting a turn is live execution: a restored `interrupted` run
+      // must not keep claiming it is stopped while a child owns the row.
+      phase: "running",
+      updatedAt: Date.now(),
+    };
+    persistState();
+    updateStatusIfBound();
+    const dispatched = await dispatchPlannerChild({
+      cwd: owner.cwd ?? process.cwd(),
+      agentDir: agentDirNow,
+      modelRef: {
+        provider: model.provider,
+        id: model.id,
+        ...(model.thinking ? { thinking: model.thinking } : {}),
+      },
+      findModel: (provider: string, id: string) =>
+        owner.modelRegistry?.find?.(provider, id),
+      selfExtensionPath: fileURLToPath(import.meta.url),
+      ...(parentToolSurface ? { parentToolSurface } : {}),
+      ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
+      providerRetries: readDirectorConfig(
+        owner.cwd ?? process.cwd(),
+        agentDirNow,
+      ).config.providerRetries,
+      rootSessionId,
+      parentSessionId: rootSessionId,
+      rootId,
+      ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+      runId: run.runId,
+      rowRef: row.ref,
+      attemptId: dispatchAttemptId,
+      sessionId: prepared.sessionId,
+      sessionManager: prepared.sessionManager,
+      milestoneRef: row.ref,
+      milestoneText: row.text,
+      roadmapPath: run.roadmapPath,
+      ...(input.roadmapExcerpt === undefined
+        ? {}
+        : { roadmapExcerpt: input.roadmapExcerpt }),
+      ...(input.planPathHint === undefined
+        ? {}
+        : { planPathHint: input.planPathHint }),
+      reviewRequired: run.reviewRequired ?? reviewEnabled(),
+      profile: activeProfileName ?? undefined,
+      questionsAsked: row.questions,
+    });
+    if (!dispatched.ok) {
+      prepared.release("failed");
+      // The reservation never prompted: restore the row's pre-launch status
+      // without refunding the recorded attempt id.
+      if (directorRun) {
+        directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+          attemptId: dispatchAttemptId,
+          role: "planner",
+          turnToken: `${dispatchAttemptId}.1`,
+        });
+        directorChild = undefined;
+        directorChildSession = undefined;
+        directorChildNodeId = undefined;
+        persistState();
+        updateStatusIfBound();
+      }
+      return { ok: false, code: dispatched.code, text: dispatched.error };
+    }
+    const childSession = dispatched.child.child;
+    if (!childSession) {
+      prepared.release("failed");
+      if (directorRun) {
+        directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+          attemptId: dispatchAttemptId,
+          role: "planner",
+          turnToken: `${dispatchAttemptId}.1`,
+        });
+        directorChild = undefined;
+        directorChildSession = undefined;
+        directorChildNodeId = undefined;
+        persistState();
+        updateStatusIfBound();
+      }
+      return {
+        ok: false,
+        code: "no_child",
+        text: "The Planner child was created without a session handle.",
+      };
+    }
+    prepared.finalize(childSession.sessionFile);
+    if (directorRun) {
+      directorRun = recordAttemptIdentity(directorRun, row.ref, {
+        attemptId: dispatchAttemptId,
+        sessionId: prepared.sessionId,
+        ...(childSession.sessionFile === undefined
+          ? {}
+          : { sessionFile: childSession.sessionFile }),
+        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        model: `${model.provider}/${model.id}`,
+      });
+    }
+    directorChildNodeId = prepared.nodeId;
+    directorChildSession = childSession as typeof directorChildSession;
+    // No wall-clock phase timeouts: a Planner that keeps working is bounded
+    // by the shared activity watch, never by a total attempt budget.
+    directorChild = createDirectorChildController();
+    directorChild.begin("planner", row.ref, {
+      attemptId: dispatchAttemptId,
+      turnToken: `${dispatchAttemptId}.1`,
+    });
+    directorChild.markStarted();
+    const admitted = launchDirectorChildTurn({
+      ref: row.ref,
+      text: input.kickoff ?? dispatched.kickoff,
+      warm: false,
+    });
+    if (!admitted.ok) {
+      prepared.release("failed");
+      directorChild.markFailed(admitted.text);
+      // The binding could not be written: this was never a real turn, so
+      // restore the row without refunding the recorded reservation.
+      if (directorRun) {
+        directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
+          attemptId: dispatchAttemptId,
+          role: "planner",
+          turnToken: `${dispatchAttemptId}.1`,
+        });
+      }
+      directorChild = undefined;
+      directorChildSession = undefined;
+      directorChildNodeId = undefined;
+      stopDirectorAutomaticRepetition({
+        ref: row.ref,
+        action: "retry",
+        reason: admitted.text,
+        attemptId: dispatchAttemptId,
+        turnToken: `${dispatchAttemptId}.1`,
+      });
+      persistState();
+      updateStatusIfBound();
+      return admitted;
+    }
+    // The round is only spent once the child turn exists (reviewer R1).
+    if (input.kind === "re-review" && directorRun) {
+      directorRun = chargeReReviewRound(directorRun, row.ref);
+      persistState();
+      updateStatusIfBound();
+    }
+    return { ok: true, text: admitted.text };
+  }
+
   const directorToolRuntime = createDirectorToolRuntime({
     eligibility: (name) => {
       if (workflowMode !== "director") {
@@ -23348,10 +23875,14 @@ export default function workflowExtension(
       // the run is held. Read-only inspection, scoped controls and the
       // verified abort/recovery path stay available (they are not tools).
       if (directorRun?.phase === "paused") {
-        const readOnly =
-          name === "director_status" || name === "director_steer";
-        if (!readOnly) {
-          return `The Director run is paused; ${name} is fenced until /director resume (read-only status and steer remain available).`;
+        const runnable =
+          name === "director_status" ||
+          name === "director_steer" ||
+          name === "director_resume" ||
+          name === "director_skip" ||
+          name === "director_abort";
+        if (!runnable) {
+          return `The Director run is paused; ${name} is fenced until /director resume (resume, skip, abort, status and steer remain available).`;
         }
       }
       return undefined;
@@ -23478,6 +24009,21 @@ export default function workflowExtension(
           ? ` · baseline ${preflight.result.head.slice(0, 8)}`
           : ` · baseline blocked (${preflight.result.code}): ${preflight.result.reason}`;
       }
+      // The budgets a re-review spends, from the existing configuration: the
+      // Review Mode revision cap, the active reviewer route/model and the
+      // Orchestrator row round cap. No new policy block is introduced.
+      const budgetLine = next
+        ? `\nBUDGET re-review ${next.reviewRetries ?? 0}/${
+            readReviewModeConfig(
+              statusOwner?.cwd ?? process.cwd(),
+              reviewAgentDir(),
+            ).config.maxRevisions
+          } · reviewer ${reviewModelLabel()} · row rounds planner ${
+            next.plannerAttempts
+          } + orchestrator ${next.orchestratorAttempts} (cap ${
+            orchestratorLimitsFor(statusOwner).config.maxAttemptsPerRow
+          })`
+        : "";
       const recovery = directorRecoveryState(run, {
         childPhase,
         ...(directorAutoStop === undefined
@@ -23508,7 +24054,7 @@ export default function workflowExtension(
           (directorAutoStop.ref === (next?.ref ?? directorRun?.currentRef))
             ? `\nAUTO-STOP for milestone ${directorAutoStop.ref} (${directorAutoStop.action}): ${directorAutoStop.reason} — the operator must run /director ${directorAutoStop.action === "review" ? "review" : "retry"}; nothing is retried automatically.`
             : ""
-        }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}\n${rows}${nextLine}${
+        }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}${budgetLine}\n${rows}${nextLine}${
           next ? `\n${directorReviewStatusLine(next)}` : ""
         }`,
       };
@@ -23534,11 +24080,12 @@ export default function workflowExtension(
         return { ok: false, code: "none", text: "Every milestone is settled." };
       }
       if (directorStopApplies({ ref: row.ref })) {
-        return {
-          ok: false,
-          code: "operator_recovery_required",
-          text: `Milestone ${row.ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry (or /director review).`,
-        };
+        // The stop fences automatic repetition, not an explicit decision.
+        clearDirectorAutoStop(row.ref);
+      }
+      const admissionRefusal = directorVerbRefusal(row.ref, "dispatch");
+      if (admissionRefusal) {
+        return { ok: false, ...admissionRefusal };
       }
       if (row.status === "plan_ready" || row.status === "approved") {
         return {
@@ -23565,214 +24112,7 @@ export default function workflowExtension(
           };
         }
       }
-      const preAttempts =
-        directorRun?.rows.find((candidate) => candidate.ref === row.ref)
-          ?.plannerAttempts ?? 0;
-      const owner = lastDirectorToolCtx ?? currentSessionCtx;
-      if (!owner) {
-        return { ok: false, code: "unavailable", text: "No live session context." };
-      }
-      const model = owner.model ?? owner.modelRegistry?.current?.();
-      if (!model) {
-        return {
-          ok: false,
-          code: "model",
-          text: "No current model is available for the Planner.",
-        };
-      }
-      const rootSessionId =
-        sessionLineage?.rootSessionId ??
-        owner.sessionManager?.getSessionId?.() ??
-        "director-root";
-      // One store root for the whole session tree: the same helper every other
-      // prepare site uses, so planner/orchestrator nodes and their
-      // reviewer/builder children cannot land in different directories.
-      const rootId = currentReviewWorktreeRootId();
-      const agentDirNow = reviewAgentDir();
-      const ownerSession = owner.sessionManager as
-        | { getSessionFile?: () => unknown; getSessionName?: () => unknown }
-        | undefined;
-      const readOwnerSession = (
-        fn: (() => unknown) | undefined,
-      ): string | undefined => {
-        if (typeof fn !== "function") return undefined;
-        try {
-          const value = fn.call(ownerSession);
-          return typeof value === "string" && value.length > 0
-            ? value
-            : undefined;
-        } catch {
-          return undefined;
-        }
-      };
-      const selfSessionFile = readOwnerSession(ownerSession?.getSessionFile);
-      const rootTitle = readOwnerSession(ownerSession?.getSessionName);
-      const persistNode = readWorktreeEnabled(
-        owner.cwd ?? process.cwd(),
-        agentDirNow,
-      ).enabled;
-      let prepared: ChildSessionPrepared;
-      try {
-        prepared = prepareChildSession({
-          agentDir: agentDirNow,
-          rootId,
-          cwd: owner.cwd ?? process.cwd(),
-          role: "planner",
-          title: `[wt] planner ${row.ref}`,
-          task: row.text,
-          refs: { milestoneRef: row.ref },
-          parentNodeId: "root",
-          ...(selfSessionFile === undefined
-            ? {}
-            : { parentSessionFile: selfSessionFile }),
-          ...(selfSessionFile === undefined
-            ? {}
-            : { rootSessionFile: selfSessionFile }),
-          ...(rootTitle === undefined ? {} : { rootTitle }),
-          persistNode,
-        });
-      } catch (error: unknown) {
-        return {
-          ok: false,
-          code: "worktree",
-          text: `The Planner session worktree could not be prepared: ${
-            error instanceof Error ? error.message : String(error)
-          }. Nothing was dispatched.`,
-        };
-      }
-      const dispatchAttemptId = `${row.ref}-planner-${preAttempts + 1}`;
-      const begun = beginPlanner(directorRun as DirectorRun, row.ref, {
-        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
-        attemptId: dispatchAttemptId,
-      });
-      if (!begun.ok) {
-        prepared.release("failed");
-        return { ok: false, code: "state", text: begun.reason };
-      }
-      directorRun = {
-        ...begun.value,
-        // Admitting a turn is live execution: a restored `interrupted` run
-        // must not keep claiming it is stopped while a child owns the row.
-        phase: "running",
-        updatedAt: Date.now(),
-      };
-      persistState();
-      updateStatusIfBound();
-      const dispatched = await dispatchPlannerChild({
-        cwd: owner.cwd ?? process.cwd(),
-        agentDir: agentDirNow,
-        modelRef: {
-          provider: model.provider,
-          id: model.id,
-          ...(model.thinking ? { thinking: model.thinking } : {}),
-        },
-        findModel: (provider: string, id: string) =>
-          owner.modelRegistry?.find?.(provider, id),
-        selfExtensionPath: fileURLToPath(import.meta.url),
-        ...(parentToolSurface ? { parentToolSurface } : {}),
-        ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
-        providerRetries: readDirectorConfig(
-          owner.cwd ?? process.cwd(),
-          agentDirNow,
-        ).config.providerRetries,
-        rootSessionId,
-        parentSessionId: rootSessionId,
-        rootId,
-        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
-        runId: run.runId,
-        rowRef: row.ref,
-        attemptId: dispatchAttemptId,
-        sessionId: prepared.sessionId,
-        sessionManager: prepared.sessionManager,
-        milestoneRef: row.ref,
-        milestoneText: row.text,
-        roadmapPath: run.roadmapPath,
-        reviewRequired: run.reviewRequired ?? reviewEnabled(),
-        profile: activeProfileName ?? undefined,
-        questionsAsked: row.questions,
-      });
-      if (!dispatched.ok) {
-        prepared.release("failed");
-        // The reservation never prompted: restore the row's pre-launch status
-        // without refunding the recorded attempt id.
-        if (directorRun) {
-          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
-            attemptId: dispatchAttemptId,
-            role: "planner",
-            turnToken: `${dispatchAttemptId}.1`,
-          });
-          directorChild = undefined;
-          directorChildSession = undefined;
-          directorChildNodeId = undefined;
-          persistState();
-          updateStatusIfBound();
-        }
-        return { ok: false, code: dispatched.code, text: dispatched.error };
-      }
-      const childSession = dispatched.child.child;
-      if (!childSession) {
-        prepared.release("failed");
-        if (directorRun) {
-          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
-            attemptId: dispatchAttemptId,
-            role: "planner",
-            turnToken: `${dispatchAttemptId}.1`,
-          });
-          directorChild = undefined;
-          directorChildSession = undefined;
-          directorChildNodeId = undefined;
-          persistState();
-          updateStatusIfBound();
-        }
-        return {
-          ok: false,
-          code: "no_child",
-          text: "The Planner child was created without a session handle.",
-        };
-      }
-      prepared.finalize(childSession.sessionFile);
-      directorChildNodeId = prepared.nodeId;
-      directorChildSession = childSession as typeof directorChildSession;
-      // No wall-clock phase timeouts: a Planner that keeps working is bounded
-      // by the shared activity watch, never by a total attempt budget.
-      directorChild = createDirectorChildController();
-      directorChild.begin("planner", row.ref, {
-        attemptId: dispatchAttemptId,
-        turnToken: `${dispatchAttemptId}.1`,
-      });
-      directorChild.markStarted();
-      const admitted = launchDirectorChildTurn({
-        ref: row.ref,
-        text: dispatched.kickoff,
-        warm: false,
-      });
-      if (!admitted.ok) {
-        prepared.release("failed");
-        directorChild.markFailed(admitted.text);
-        // The binding could not be written: this was never a real turn, so
-        // restore the row without refunding the recorded reservation.
-        if (directorRun) {
-          directorRun = releaseProvisionalAttempt(directorRun, row.ref, {
-            attemptId: dispatchAttemptId,
-            role: "planner",
-            turnToken: `${dispatchAttemptId}.1`,
-          });
-        }
-        directorChild = undefined;
-        directorChildSession = undefined;
-        directorChildNodeId = undefined;
-        stopDirectorAutomaticRepetition({
-          ref: row.ref,
-          action: "retry",
-          reason: admitted.text,
-          attemptId: dispatchAttemptId,
-          turnToken: `${dispatchAttemptId}.1`,
-        });
-        persistState();
-        updateStatusIfBound();
-        return admitted;
-      }
-      return { ok: true, text: admitted.text };
+      return admitPlannerTurn({ ref: row.ref, kind: "dispatch" });
     },
     answer: async (input) => {
       const run = directorRun;
@@ -23877,11 +24217,21 @@ export default function workflowExtension(
       }
       const ref = controller.state().milestoneRef;
       const row = run.rows.find((candidate) => candidate.ref === ref);
-      if (directorStopApplies({ ref })) {
+      const admissionRefusal = directorVerbRefusal(ref, "feedback");
+      if (admissionRefusal) {
+        return { ok: false, ...admissionRefusal };
+      }
+      const quota = sameExhaustedModelRefusal(ref);
+      if (quota !== undefined) {
+        return { ok: false, code: "operator_recovery_required", text: quota };
+      }
+      const maxFeedback =
+        readReviewModeConfig(reviewCwd(), reviewAgentDir()).config.maxRevisions;
+      if (row !== undefined && row.feedbackRounds >= maxFeedback) {
         return {
           ok: false,
-          code: "operator_recovery_required",
-          text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; the operator must run /director retry or /director review.`,
+          code: "feedback_cap",
+          text: `Milestone ${ref} reached the feedback budget (${row.feedbackRounds}/${maxFeedback}); use director_retry or director_skip.`,
         };
       }
       // The token that was just consumed is the OLD turn's; capture it BEFORE
@@ -23978,6 +24328,10 @@ export default function workflowExtension(
           text: "No milestone has a plan_ready plan. Run director_dispatch first.",
         };
       }
+      const admissionRefusal = directorVerbRefusal(row.ref, "approve");
+      if (admissionRefusal) {
+        return { ok: false, ...admissionRefusal };
+      }
       // Execution authority is the Reviewer's decision for THIS plan. A
       // missing/rejected/failed verdict is never executable, even in
       // roadmap-gate mode. The next action is verdict-shaped; a review proof is
@@ -23990,7 +24344,7 @@ export default function workflowExtension(
             code: "review_failed",
             text: `Milestone ${row.ref} review failed${
               failure ? ` (${failure.kind}: ${failure.reason})` : ""
-            }; nothing was dispatched. The operator can run /director review to retry the exact plan, or /director skip to close it UNDONE.`,
+            }; nothing was dispatched. Run director_delegate_review (retained Planner), director_retry (fresh Planner), director_feedback, or /director skip to close it UNDONE.`,
           };
         }
         if (row.reviewVerdict === "rejected") {
@@ -24279,6 +24633,7 @@ export default function workflowExtension(
         ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
         runId: run.runId,
         attemptId: dispatchAttemptId,
+        sessionId: prepared.sessionId,
       });
       if (!begun.ok) {
         prepared.release("failed");
@@ -24361,6 +24716,16 @@ export default function workflowExtension(
         };
       }
       prepared.finalize(childSession.sessionFile);
+      if (directorRun) {
+        directorRun = recordAttemptIdentity(directorRun, row.ref, {
+          attemptId: dispatchAttemptId,
+          sessionId: prepared.sessionId,
+          ...(childSession.sessionFile === undefined
+            ? {}
+            : { sessionFile: childSession.sessionFile }),
+          ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        });
+      }
       directorChildNodeId = prepared.nodeId;
       directorChildSession = childSession as typeof directorChildSession;
       // No wall-clock phase timeouts: an Orchestrator that keeps working is
@@ -24642,6 +25007,34 @@ export default function workflowExtension(
     },
     review: async () => runRoadmapReview(),
     delegateReview: async (input) => runDirectorDelegateReview(input.ref),
+    resume: async (input) => {
+      const quota = sameExhaustedModelRefusal(input.ref);
+      if (quota !== undefined) {
+        return { ok: false, code: "operator_recovery_required", text: quota };
+      }
+      const row =
+        input.ref === undefined
+          ? directorRun === undefined
+            ? undefined
+            : firstUnresolvedRow(directorRun)
+          : directorRun?.rows.find(
+              (candidate) => candidate.ref === input.ref,
+            );
+      if (row) {
+        const admissionRefusal = directorVerbRefusal(row.ref, "resume");
+        if (admissionRefusal) {
+          return { ok: false, ...admissionRefusal };
+        }
+      }
+      const target =
+        input.session ??
+        row?.pause?.sessionId ??
+        row?.custodyBlocker?.childSessionId;
+      return resumeDirectorAfterFailure(
+        target === undefined ? {} : { target },
+        "model",
+      );
+    },
     steer: async (input) => steerDirectorChild(input.text),
   });
   for (const spec of DIRECTOR_TOOLS) {

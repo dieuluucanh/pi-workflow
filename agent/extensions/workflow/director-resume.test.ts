@@ -225,3 +225,76 @@ test("the Director child model plan maps Planner to builder and names the role",
   if (missing.ok) return;
   assert.match(missing.error, /Planner model is required/);
 });
+
+test("the newest attempt wins even when only it recorded a node id", () => {
+  const target = resolveDirectorResumeTarget(
+    run([
+      {
+        status: "failed",
+        attempts: [
+          {
+            attemptId: "a1",
+            role: "planner",
+            turnToken: "a1.1",
+            revision: 0,
+            sessionId: "old-session",
+            sessionFile: "/agent/old.jsonl",
+            at: 1,
+          },
+          {
+            attemptId: "a2",
+            role: "planner",
+            turnToken: "a2.1",
+            revision: 0,
+            nodeId: "planner-new",
+            at: 2,
+          },
+        ],
+      },
+    ]),
+    {
+      nodeIdentity: (nodeId) =>
+        nodeId === "planner-new"
+          ? { sessionId: "new-session", sessionFile: "/agent/new.jsonl" }
+          : undefined,
+    },
+  );
+  assert.equal(target.ok, true);
+  if (!target.ok) return;
+  assert.equal(target.sessionId, "new-session");
+  assert.equal(target.sessionFile, "/agent/new.jsonl");
+  assert.equal(target.nodeId, "planner-new");
+});
+
+test("a persisted failed review resolves to re-review, never reopen", () => {
+  const target = resolveDirectorResumeTarget(
+    run([
+      {
+        status: "plan_ready",
+        reviewVerdict: "failed",
+        planPath: "/work/.pi/plans/f0.md",
+        planHash: "whole",
+        planHashBody: "body",
+        attempts: [
+          {
+            attemptId: "a1",
+            role: "planner",
+            turnToken: "a1.1",
+            revision: 0,
+            sessionId: "wt-root-planner-abc",
+            sessionFile: "/agent/worktrees/root/sessions/child.jsonl",
+            at: 1,
+          },
+        ],
+      },
+    ]),
+  );
+  assert.equal(target.ok, true);
+  if (!target.ok) return;
+  // A saved session file would normally mean reopen; the failed verdict wins.
+  assert.equal(target.mode, "re-review");
+  assert.equal(target.role, "planner");
+  assert.equal(target.planPath, "/work/.pi/plans/f0.md");
+  assert.equal(target.planHash, "whole");
+  assert.equal(target.planHashBody, "body");
+});

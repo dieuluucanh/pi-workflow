@@ -47,18 +47,29 @@ export interface DirectorResumeTargetInput {
   live?: DirectorResumeLiveChild;
   /** Owned worktree nodes, for ids that live below the direct child. */
   tree?: readonly DirectorResumeTreeEntry[];
+  /**
+   * Durable node lookup: a newest attempt may record only its node id. The
+   * caller maps that id to the stored session identity; never guessed here.
+   */
+  nodeIdentity?: (nodeId: string) =>
+    | { sessionId?: string; sessionFile?: string }
+    | undefined;
 }
 
 export type DirectorResumeTarget =
   | {
       ok: true;
-      mode: "warm" | "reopen" | "readmit";
+      mode: "warm" | "reopen" | "readmit" | "re-review";
       ref: string;
       role: "planner" | "orchestrator";
       attempt?: DirectorAttempt;
       sessionId?: string;
       sessionFile?: string;
       nodeId?: string;
+      /** Exact persisted plan identity for the re-review route. */
+      planPath?: string;
+      planHash?: string;
+      planHashBody?: string;
       reason: string;
     }
   | { ok: false; code: string; reason: string };
@@ -82,6 +93,11 @@ function roleFor(
   row: DirectorMilestone,
   attempt: DirectorAttempt | undefined,
 ): "planner" | "orchestrator" {
+  // A failed review is a Planner problem: the only producer of a new verdict
+  // is the Planner's own handoff review. Never route it to the Orchestrator.
+  if (row.status === "plan_ready" && row.reviewVerdict === "failed") {
+    return "planner";
+  }
   if (attempt) return attempt.role;
   if (row.status === "planner") return "planner";
   if (
@@ -96,35 +112,35 @@ function roleFor(
   return row.orchestratorAttempts > 0 ? "orchestrator" : "planner";
 }
 
-/** Session identity recorded on the row, newest source first. */
-function sessionIdentity(row: DirectorMilestone): {
+/** Session identity recorded on the row, newest attempt first. */
+function sessionIdentity(
+  row: DirectorMilestone,
+  nodeIdentity?: (nodeId: string) =>
+    | { sessionId?: string; sessionFile?: string }
+    | undefined,
+): {
   sessionId?: string;
   sessionFile?: string;
   nodeId?: string;
   attempt?: DirectorAttempt;
 } {
-  const attempt = [...row.attempts]
-    .reverse()
-    .find((candidate) => candidate.sessionId !== undefined);
+  // The NEWEST attempt is the authority, even when it recorded only a node id:
+  // an older attempt's session must never be resumed in its place.
+  const attempt = row.attempts[row.attempts.length - 1];
   const blocker = row.custodyBlocker;
+  const nodeId = row.pause?.nodeId ?? blocker?.nodeId ?? attempt?.nodeId;
+  const looked = nodeId === undefined ? undefined : nodeIdentity?.(nodeId);
+  const sessionId =
+    row.pause?.sessionId ??
+    blocker?.childSessionId ??
+    attempt?.sessionId ??
+    looked?.sessionId;
+  const sessionFile =
+    row.pause?.sessionFile ?? attempt?.sessionFile ?? looked?.sessionFile;
   return {
-    ...(row.pause?.sessionId ?? blocker?.childSessionId ?? attempt?.sessionId
-      ? {
-          sessionId:
-            row.pause?.sessionId ??
-            blocker?.childSessionId ??
-            attempt?.sessionId,
-        }
-      : {}),
-    ...(row.pause?.sessionFile ?? attempt?.sessionFile
-      ? { sessionFile: row.pause?.sessionFile ?? attempt?.sessionFile }
-      : {}),
-    ...(row.pause?.nodeId ?? blocker?.nodeId ?? attempt?.nodeId
-      ? {
-          nodeId:
-            row.pause?.nodeId ?? blocker?.nodeId ?? attempt?.nodeId,
-        }
-      : {}),
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(sessionFile === undefined ? {} : { sessionFile }),
+    ...(nodeId === undefined ? {} : { nodeId }),
     ...(attempt === undefined ? {} : { attempt }),
   };
 }
@@ -248,7 +264,7 @@ export function resolveDirectorResumeTarget(
     row = matched;
   }
 
-  const identity = sessionIdentity(row);
+  const identity = sessionIdentity(row, input.nodeIdentity);
   const role = roleFor(row, identity.attempt);
   const live = input.live;
   const warm =
@@ -273,6 +289,31 @@ export function resolveDirectorResumeTarget(
         ? { nodeId: live?.nodeId ?? identity.nodeId }
         : {}),
       reason: `Continue the retained ${role} child for milestone ${row.ref}.`,
+    };
+  }
+
+  // A failed verdict is never handled by reopen: reopen re-admits the plan and
+  // then calls approve, which refuses a failed verdict. Re-review wins.
+  if (row.status === "plan_ready" && row.reviewVerdict === "failed") {
+    return {
+      ok: true,
+      mode: "re-review",
+      ref: row.ref,
+      role: "planner",
+      ...(identity.attempt === undefined ? {} : { attempt: identity.attempt }),
+      ...(identity.sessionId === undefined
+        ? {}
+        : { sessionId: identity.sessionId }),
+      ...(identity.sessionFile === undefined
+        ? {}
+        : { sessionFile: identity.sessionFile }),
+      ...(identity.nodeId === undefined ? {} : { nodeId: identity.nodeId }),
+      ...(row.planPath === undefined ? {} : { planPath: row.planPath }),
+      ...(row.planHash === undefined ? {} : { planHash: row.planHash }),
+      ...(row.planHashBody === undefined
+        ? {}
+        : { planHashBody: row.planHashBody }),
+      reason: `Re-review the exact plan for milestone ${row.ref} after a failed review.`,
     };
   }
 

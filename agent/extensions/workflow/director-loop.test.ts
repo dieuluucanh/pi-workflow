@@ -55,6 +55,10 @@ function harness(over: Partial<DirectorToolPorts> = {}) {
       calls.push({ name: "delegateReview", args: input });
       return ok("delegated");
     },
+    resume: async (input) => {
+      calls.push({ name: "resume", args: input });
+      return ok("resumed");
+    },
     retry: async (input) => {
       calls.push({ name: "retry", args: input });
       return ok("retry");
@@ -76,7 +80,7 @@ function harness(over: Partial<DirectorToolPorts> = {}) {
   return { runtime: createDirectorToolRuntime(ports), calls };
 }
 
-test("the runtime exposes all thirteen Director tools", () => {
+test("the runtime exposes all fourteen Director tools", () => {
   const { runtime } = harness();
   assert.deepEqual([...runtime.names].sort(), [
     "director_abort",
@@ -86,6 +90,7 @@ test("the runtime exposes all thirteen Director tools", () => {
     "director_delegate_review",
     "director_dispatch",
     "director_feedback",
+    "director_resume",
     "director_retry",
     "director_review",
     "director_skip",

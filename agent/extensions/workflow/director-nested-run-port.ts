@@ -92,6 +92,12 @@ export type DirectorNestedRunReader = () =>
 /** Managed Workflow roles the Director tree may own. */
 export type NestedRunRole = "planner" | "orchestrator" | "builder" | "reviewer";
 
+export interface NestedRunFailure {
+  kind: string;
+  reason: string;
+  at: number;
+}
+
 /**
  * One node's owner-published phase. Disk status is history; this is the only
  * liveness claim, and it belongs to the instance that actually owns the
@@ -113,6 +119,8 @@ export interface NestedRunNodeSnapshot {
   paused?: boolean;
   /** Owning pause scope id, when this node is suspended by one. */
   pauseScope?: string;
+  /** Bounded failure summary the owner published for its parent. */
+  failure?: NestedRunFailure;
   sampledAt: number;
 }
 
@@ -507,6 +515,7 @@ export interface NestedRunTopologyNode {
   parentSessionId?: string;
   path: readonly string[];
   nodeId?: string;
+  failure?: NestedRunFailure;
   control?: NestedRunOwnerControl;
 }
 
@@ -534,6 +543,7 @@ export function readNestedRunTopologyTree(
       paused?: boolean;
       pauseScope?: string;
       parentSessionId?: string;
+      failure?: NestedRunFailure;
     },
     depth: number,
     path: readonly string[],
@@ -552,6 +562,7 @@ export function readNestedRunTopologyTree(
       active: node.active,
       ...(node.paused === true ? { paused: true } : {}),
       ...(node.pauseScope === undefined ? {} : { pauseScope: node.pauseScope }),
+      ...(node.failure === undefined ? {} : { failure: node.failure }),
       ...(parent === undefined ? {} : { parentSessionId: parent }),
       ...(node.nodeId === undefined ? {} : { nodeId: node.nodeId }),
       path: [...path],

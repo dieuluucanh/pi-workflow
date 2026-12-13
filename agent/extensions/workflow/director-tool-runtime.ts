@@ -123,6 +123,17 @@ export function validateDirectorToolInput(
       if (!ref) return { ok: false, error: "ref is required" };
       return { ok: true, value: { ref } };
     }
+    case "director_resume": {
+      const ref = nonEmpty(params.ref);
+      const session = nonEmpty(params.session);
+      return {
+        ok: true,
+        value: {
+          ...(ref === undefined ? {} : { ref }),
+          ...(session === undefined ? {} : { session }),
+        },
+      };
+    }
     case "director_dispatch":
     case "director_approve":
     case "director_status":
@@ -163,6 +174,7 @@ export interface DirectorToolPorts {
   status(): DirectorToolResult | Promise<DirectorToolResult>;
   review(): Promise<DirectorToolResult>;
   delegateReview(input: { ref: string }): Promise<DirectorToolResult>;
+  resume(input: { ref?: string; session?: string }): Promise<DirectorToolResult>;
   retry(input: { instructions?: string }): Promise<DirectorToolResult>;
   skip(input: { reason: string }): Promise<DirectorToolResult>;
   abort(input: { reason: string }): Promise<DirectorToolResult>;
@@ -221,6 +233,15 @@ export function createDirectorToolRuntime(
         case "director_delegate_review":
           return ports.delegateReview({
             ref: validated.value.ref as string,
+          });
+        case "director_resume":
+          return ports.resume({
+            ...(validated.value.ref === undefined
+              ? {}
+              : { ref: validated.value.ref as string }),
+            ...(validated.value.session === undefined
+              ? {}
+              : { session: validated.value.session as string }),
           });
         case "director_retry":
           return ports.retry({

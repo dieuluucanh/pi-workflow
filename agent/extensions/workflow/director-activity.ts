@@ -116,8 +116,8 @@ export function directorActivity(
       };
     case "plan_ready":
       return {
-        line: `Plan ready · /director review or /director retry · ${STATUS_CMD}`,
-        compact: "Plan ready · /director review|retry",
+        line: `Plan ready · /director delegate-review or /director retry · ${STATUS_CMD}`,
+        compact: "Plan ready · delegate-review|retry",
         busy: false,
         paused: false,
         esc: "swallow",

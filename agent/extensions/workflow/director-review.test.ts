@@ -54,7 +54,7 @@ test("renderers: wake/action/status are verdict-shaped and bounded", () => {
   assert.match(directorPlanReadyWake("approved"), /director_approve/);
   assert.match(
     directorPlanReadyWake("failed", { kind: "provider", reason: "429", at: 1 }),
-    /\/director review/,
+    /director_delegate_review/,
   );
   assert.match(directorPlanReadyWake("rejected"), /director_feedback/);
   assert.equal(
@@ -69,7 +69,7 @@ test("renderers: wake/action/status are verdict-shaped and bounded", () => {
     directorReviewNextAction(
       runWith({ reviewVerdict: "failed", reviewRetries: 1 }).rows[0],
     ),
-    /director_review/,
+    /director_delegate_review/,
   );
   const line = directorReviewStatusLine(
     runWith({

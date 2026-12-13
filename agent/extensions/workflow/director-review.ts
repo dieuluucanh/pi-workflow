@@ -273,7 +273,7 @@ export function directorReviewNextAction(
     return "director_approve";
   }
   if (row.reviewVerdict === "failed") {
-    return "director_review (operator) or /director skip";
+    return "director_delegate_review (retained Planner) or director_retry";
   }
   if (row.reviewVerdict === "rejected") {
     return "director_feedback (retained Planner) or director_retry";
@@ -292,7 +292,7 @@ export function directorPlanReadyWake(
   if (verdict === "failed") {
     return `Plan ready but the review failed${
       failure ? ` (${failure.kind}: ${failure.reason})` : ""
-    }. The operator must run /director review to retry the exact plan, or /director skip to close it UNDONE.`;
+    }. Run director_delegate_review for the exact plan, director_retry for a fresh Planner (it discards the reviewed plan identity, kept as previousPlan), or director_skip to close it UNDONE.`;
   }
   return "Plan ready with review changes. Call director_feedback (retained Planner) or director_retry.";
 }

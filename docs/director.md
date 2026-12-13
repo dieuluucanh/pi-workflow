@@ -8,6 +8,26 @@ loops. The Director is **not** a child session: the human's session is the
 Director root. Maximum worktree depth is 2
 (`root → planner → reviewer`, `root → orchestrator → builder`).
 
+## Roles and the recovery invariant
+
+| Layer | Decides | Escalates |
+|---|---|---|
+| Child (Planner/Builder) | its task, plan revisions, its tools | blockers, questions, failures with a report |
+| Orchestrator | rows, retry/skip/hold, child repair | milestone acceptance, cap exhaustion, plan-level changes |
+| Director | resume, retry, feedback, delegate-review, skip, abort | profile/model switch, Git, final acceptance proof |
+| Operator | profile/model, credentials, Git, final approval | - |
+
+The auto-stop after a typed failure is a **repetition fence**, not an
+authorization fence: it prevents the harness from running the same thing again
+automatically, but the Director's own deliberate recovery verb (or the
+operator's) releases it. A recorded failure decision may wake a paused run; the
+wake still checks the epoch, attempt and turn. The Director can never switch
+profile or model - that is the operator's action - but it names the exhausted
+model and blocking session and resumes the exact session once the operator has
+switched. Recovery is bounded by the existing `plan <> reviewer` and
+`orchestrator <> build` budgets, one resume per attempt and the feedback cap;
+no new timeout or watchdog is added.
+
 ## Entry and authoring
 
 - `/director` enters the **visible Director mode in its authoring phase**: the
@@ -274,12 +294,37 @@ recorded in this document and the Workflow CHANGELOG.
   dispatch/approve then refuse with `roadmap_changed`; the approved
   `roadmapHash`/`roadmapArtifact` are never rewritten and a fresh session is the
   recovery. `director_retry` preflights custody, the ordered open row, the
-  terminal phase,
-  the exact plan/review and the HEAD/index baseline before mutating, refuses a
-  failed review with `review_retry_requires_review`, and keeps a rejected
-  artifact as `previousPlan`. `/director resume` with no pause scope resumes the
+  terminal phase, the exact plan/review and the HEAD/index baseline before
+  mutating, routes a failed review through the admission table (in-place
+  re-review when a Planner can be re-admitted, otherwise an explicit plan
+  reset), and keeps a rejected artifact as `previousPlan`. `/director resume` with no pause scope resumes the
   first failed milestone instead of refusing (see "Resume after failure").
-- `/director pause` is the **Director-wide** pause: it suspends every active
+- **Reload-safe re-review: a persisted failed review is never a deadlock.**
+  The pure admission table `directorRecoveryAdmission`
+  (`director-recovery-admission.ts`) is the single authority for
+  resume/retry/feedback/delegate-review/dispatch/approve/skip/abort/review; the
+  tool runtime, the slash verbs and the situation brief all read it, and every
+  refusal carries a code and the legal alternative. `director_resume` re-admits
+  the Planner on the **same plan identity** (path, whole hash, body hash)
+  through the shared `admitPlannerTurn` (the Planner admission extracted from
+  `director_dispatch`), keeping the failed verdict and review as history in
+  `previousPlan`; it never rewrites the plan body and never approves it.
+  `director_review` stays roadmap-only and is never a child-plan hint.
+  Re-review rounds spend the existing `reviewMode.maxRevisions` budget (shown
+  with the active reviewer route/model and the row round cap in
+  `/director status`); a round is charged only after the child turn is
+  admitted, and the count is not refreshed by a plan-body change while the
+  verdict is failed. When the budget is spent, `director_skip`/`director_abort`
+  remain available.
+- **Persisted vs rebuilt across a reload.** Persisted in the run record: rows
+  and status, `planPath`/`planHash`/`planHashBody`, the review verdict and
+  record, `previousPlan`, attempts (session id/file, node id, model, outcome
+  when recorded), the recovery pause, counters and node ids. Rebuilt in memory:
+  the retained child handles, the auto-stop, the continuity coordinator and the
+  feedback baseline. A newest attempt that recorded only `nodeId` resolves its
+  session from the durable worktree store at read time; an older attempt's
+  session is never resumed in its place.
+
   owned session at every managed level (Planner→Reviewer, Orchestrator→Builder)
   bottom-up, then keeps each warm session. It records one memory-only `global`
   scope and the durable run phase `paused`; a `question_pending` pause keeps the
