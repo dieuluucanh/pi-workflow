@@ -221,3 +221,82 @@ test("a closed row has no recovery verb", () => {
   assert.deepEqual(table.admitted, []);
   assert.match(refusedText(table, "retry"), /row_closed/);
 });
+
+// A08: the table is TOTAL. Every verb is classified exactly once, for every
+// row state, and no verb is both admitted and refused.
+test("A08 every verb is classified exactly once in every row state", () => {
+  const statuses: Array<DirectorMilestone["status"]> = [
+    "pending",
+    "planner",
+    "plan_ready",
+    "approved",
+    "orchestrator",
+    "accepted",
+    "skipped",
+    "failed",
+    "interrupted",
+  ];
+  for (const status of statuses) {
+    for (const paused of [false, true]) {
+      for (const custodyUnconfirmed of [false, true]) {
+        const table = admission([{ status }], {
+          maxRevisions: 3,
+          paused,
+          custodyUnconfirmed,
+          hasSession: true,
+        });
+        const all = [...table.admitted, ...table.refused.map((e) => e.verb)];
+        // No duplicates across the two lists.
+        assert.equal(new Set(all).size, all.length, `${status}: duplicate verb`);
+        // Every known verb appears exactly once.
+        for (const verb of [
+          "resume",
+          "retry",
+          "feedback",
+          "delegate-review",
+          "dispatch",
+          "approve",
+          "skip",
+          "abort",
+          "review",
+        ]) {
+          assert.equal(
+            all.filter((entry) => entry === verb).length,
+            1,
+            `${status}/paused=${paused}/custody=${custodyUnconfirmed}: ${verb} not classified exactly once`,
+          );
+        }
+      }
+    }
+  }
+});
+
+// A08: custody is a precondition. A successor writer is never advertised while
+// the drain is unconfirmed, but closure and read-only review stay available.
+test("A08 unconfirmed custody refuses successor writers only", () => {
+  const table = admission([{ status: "pending" }], {
+    maxRevisions: 3,
+    custodyUnconfirmed: true,
+  });
+  assert.equal(table.admitted.includes("dispatch"), false);
+  assert.match(refusedText(table, "dispatch"), /custody_unconfirmed/);
+  assert.ok(table.admitted.includes("skip"));
+  assert.ok(table.admitted.includes("abort"));
+
+  const failed = admission([{ status: "failed" }], {
+    maxRevisions: 3,
+    hasSession: true,
+    custodyUnconfirmed: true,
+  });
+  assert.equal(failed.admitted.includes("resume"), false);
+  assert.match(refusedText(failed, "resume"), /custody_unconfirmed/);
+});
+
+// A08: an unknown milestone is a typed refusal, never an empty "anything goes".
+test("A08 an unknown milestone refuses rather than admits", () => {
+  const table = directorRecoveryAdmission(run([{ status: "pending" }]), "9", {
+    maxRevisions: 3,
+  });
+  assert.deepEqual(table.admitted, []);
+  assert.match(refusedText(table, "retry"), /milestone_unknown/);
+});

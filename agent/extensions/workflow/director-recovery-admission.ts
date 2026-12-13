@@ -47,7 +47,24 @@ export interface DirectorRecoveryAdmissionInput {
   paused?: boolean;
   /** A recorded session/node id exists for the row. */
   hasSession?: boolean;
+  /** Custody drain is unconfirmed: no verb may start a successor writer. */
+  custodyUnconfirmed?: boolean;
+  /** Who is asking. The model never gains operator-only authority. */
+  actor?: "model" | "operator" | "host";
 }
+
+/** Every verb the table must classify; missing is never admission. */
+export const DIRECTOR_RECOVERY_VERBS: readonly DirectorRecoveryVerb[] = [
+  "resume",
+  "retry",
+  "feedback",
+  "delegate-review",
+  "dispatch",
+  "approve",
+  "skip",
+  "abort",
+  "review",
+] as const;
 
 function rowOf(run: DirectorRun, ref: string): DirectorMilestone | undefined {
   return run.rows.find((candidate) => candidate.ref === ref);
@@ -58,6 +75,36 @@ function rowOf(run: DirectorRun, ref: string): DirectorMilestone | undefined {
  * and a reason; a caller must not widen one verb on its own.
  */
 export function directorRecoveryAdmission(
+  run: DirectorRun,
+  ref: string,
+  input: DirectorRecoveryAdmissionInput,
+): DirectorRecoveryAdmission {
+  const decision = decideDirectorRecoveryAdmission(run, ref, input);
+  // TOTality: classify every verb exactly once. A verb the table forgot is a
+  // typed refusal, never an implicit admission.
+  const admitted = [...new Set(decision.admitted)];
+  const refused = [...decision.refused];
+  for (const verb of DIRECTOR_RECOVERY_VERBS) {
+    if (admitted.includes(verb)) continue;
+    if (refused.some((entry) => entry.verb === verb)) continue;
+    refused.push({
+      verb,
+      code: "not_admitted",
+      reason: `No current admission rule admits ${verb} for milestone ${ref}; it is refused by default.`,
+    });
+  }
+  // A verb can never be both admitted and refused.
+  const admittedFinal = admitted.filter(
+    (verb) => !refused.some((entry) => entry.verb === verb),
+  );
+  for (const verb of admitted) {
+    if (admittedFinal.includes(verb)) continue;
+    // The refusal wins; never advertise a contradictory action.
+  }
+  return { ref, admitted: admittedFinal, refused };
+}
+
+function decideDirectorRecoveryAdmission(
   run: DirectorRun,
   ref: string,
   input: DirectorRecoveryAdmissionInput,
@@ -75,6 +122,16 @@ export function directorRecoveryAdmission(
     };
   }
   const childReady = input.childPhase === "plan_ready";
+  // Custody is a precondition, not a verb: no successor writer may start while
+  // a drain is unconfirmed. Read-only and closure verbs stay available.
+  const custody = input.custodyUnconfirmed === true;
+  const custodyRefuses = (verb: DirectorRecoveryVerb): boolean =>
+    custody && verb !== "skip" && verb !== "abort" && verb !== "review";
+  const custodyRefusalText = (verb: DirectorRecoveryVerb): DirectorRecoveryRefusal => ({
+    verb,
+    code: "custody_unconfirmed",
+    reason: `Custody for milestone ${ref} is unconfirmed; drain or record a verified release before ${verb}.`,
+  });
   // Roadmap review is never a child-plan recovery verb: no row state makes it
   // the legal action for a milestone.
   refused.push({
@@ -89,6 +146,10 @@ export function directorRecoveryAdmission(
       : Math.max(0, Math.floor(input.maxRevisions));
   const reReviews = row.reviewRetries ?? 0;
   const chargeable = (verb: DirectorRecoveryVerb): void => {
+    if (custodyRefuses(verb)) {
+      refused.push(custodyRefusalText(verb));
+      return;
+    }
     if (quota) {
       refused.push({
         verb,
@@ -177,12 +238,17 @@ export function directorRecoveryAdmission(
   }
 
   if (row.status === "pending") {
-    admitted.push("dispatch", "skip", "abort");
+    if (custodyRefuses("dispatch")) {
+      refused.push(custodyRefusalText("dispatch"));
+    } else {
+      admitted.push("dispatch");
+    }
+    admitted.push("skip", "abort");
     return { ref, admitted, refused };
   }
 
   if (row.status === "planner" || row.status === "orchestrator") {
-    if (input.hasSession === true) admitted.push("resume");
+    if (input.hasSession === true) chargeable("resume");
     else {
       refused.push({
         verb: "resume",
@@ -190,12 +256,17 @@ export function directorRecoveryAdmission(
         reason: `Milestone ${ref} has no recorded child session to resume; retry starts a fresh one.`,
       });
     }
+    refused.push({
+      verb: "dispatch",
+      code: "state",
+      reason: `Milestone ${ref} is ${row.status}; it is not dispatchable. Use director_retry or director_status.`,
+    });
     admitted.push("retry", "skip", "abort");
     return { ref, admitted, refused };
   }
 
   if (row.status === "failed" || row.status === "interrupted") {
-    if (input.hasSession === true) admitted.push("resume");
+    if (input.hasSession === true) chargeable("resume");
     else {
       refused.push({
         verb: "resume",
@@ -203,6 +274,11 @@ export function directorRecoveryAdmission(
         reason: `Milestone ${ref} has no recorded child session to resume; retry starts a fresh one.`,
       });
     }
+    refused.push({
+      verb: "dispatch",
+      code: "retry_required",
+      reason: `Milestone ${ref} is ${row.status}; director_dispatch no longer resets it implicitly. Use director_retry (or the operator's /director retry) to reset it under the normal preflight, or /director skip to close it UNDONE.`,
+    });
     admitted.push("retry", "skip", "abort");
     return { ref, admitted, refused };
   }

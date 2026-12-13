@@ -519,7 +519,13 @@ test("close clears the current ref so the next picker cannot revisit it", () => 
   assert.equal(closed.rows[0].status, "accepted");
   assert.equal(firstUnresolvedRow(closed)?.ref, "2");
   const all = closeDirectorMilestone(closed, "2", { status: "skipped" });
-  assert.equal(all.phase, "complete");
+  // A12: terminal is not delivered. Skipping the last milestone keeps its
+  // UNDONE history and closes the run incomplete.
+  assert.equal(all.phase, "incomplete");
+  const delivered = closeDirectorMilestone(closed, "2", {
+    status: "accepted",
+  });
+  assert.equal(delivered.phase, "complete");
 });
 
 // ── warm turns mint a new identity ────────────────────────────────

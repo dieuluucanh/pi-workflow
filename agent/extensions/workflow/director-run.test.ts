@@ -62,6 +62,15 @@ test("the root worktree status follows the run phase, not a paused child", () =>
     directorRootStatus({ runPhase: "complete", childPresent: true }),
     "running",
   );
+  // A skipped/aborted run is terminal too; it must not paint as running.
+  assert.equal(
+    directorRootStatus({ runPhase: "incomplete", childPresent: false }),
+    "reported",
+  );
+  assert.equal(
+    directorRootStatus({ runPhase: "interrupted", childPresent: false }),
+    "reported",
+  );
 });
 
 const caps: DirectorRunCaps = {
@@ -157,7 +166,7 @@ test("interrupt marks the current milestone and restore fails closed", () => {
   assert.equal(restoreDirectorRun({ ...interrupted, gate: "someday" }).ok, false);
 });
 
-test("closeDirectorMilestone accepts/skips and completes the run", () => {
+test("A12 closeDirectorMilestone: skipped work is terminal but never delivered", () => {
   const bound = bindMilestones(
     createDirectorRun({
       runId: "run-close",
@@ -186,7 +195,9 @@ test("closeDirectorMilestone accepts/skips and completes the run", () => {
   });
   assert.equal(skipped.rows[1]?.status, "skipped");
   assert.equal(skipped.rows[1]?.notes, "not needed");
-  assert.equal(skipped.phase, "complete");
+  // Terminal is not delivered: a skipped milestone keeps its UNDONE history
+  // and the run closes incomplete, never complete.
+  assert.equal(skipped.phase, "incomplete");
 });
 
 test("director command transitions resume/abort/skip", () => {

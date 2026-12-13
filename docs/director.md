@@ -475,3 +475,48 @@ hidden default, parse rejection, diagnostic or settings write is added.
   isolation — are recorded as NOT RUN in this change unless a separately
   authorized live run is performed. No install into a live profile and no
   package publication are part of this change.
+
+## Supervisor ownership and exact settlement (2026-12-13)
+
+The Director is being consolidated into one deterministic supervisor around
+one root-session logical record. The pure core lives in
+`director-supervisor.ts`; the runtime in `index.ts` executes its effects.
+
+| Fact | Authority | Never inferred from |
+|---|---|---|
+| Roadmap bytes, ordered milestones, gate | approval record + root run | prose, a filename |
+| Milestone stage, attempts, counters | root `DirectorRun` row | live handle, node label, TODO |
+| One admitted operation | supervisor record (attempt/turn/operation id) | "no refusal" |
+| One pending decision | row status + report + decision id | a sent message |
+| Live ownership / leases | runtime child + manager-stamped lease | stored `running` |
+| Native rows accepted | Orchestrator run record + `nativeProof` | a model summary |
+| Mutation custody | custody fence + verified drain | pause, missing handle |
+
+**Acceptance is exact.** `director_accept` requires a host-observed
+`nativeReceipt` on the row, the same native run id, the exact attempt/turn, a
+unique non-empty roster, every row `accepted`, and a report whose proof and
+roster match. A legacy `run_end` without a receipt is history, not authority.
+
+**Terminal is not delivered.** A run whose last milestone was skipped closes
+`incomplete`; only all-accepted closes `complete`. Root status reports terminal
+runs instead of painting them `running`.
+
+**Custody is a precondition.** Accept/skip/abort refuse to close or advance
+while the descendant drain is unconfirmed. Releases are joined by the exact
+owner key and node release is compare-and-delete, so a successor is never
+released or joined by an older cleanup.
+
+**One wake fence.** The initial wake and every nudge share the same
+eppoch/pause/stop/attempt/turn fence, with the durable row as the fallback when
+the live child is gone. A throwing send is a bounded failure; delivery
+exhaustion pauses the run on the exact row with a durable decision.
+
+**Restore is passive.** `session_start` and `session_tree` share one branch
+decoder: latest valid record wins, explicit clears win, an unreadable newest
+record is preserved and blocked, live runs are interrupted, and no side effect
+is launched. Cold resume re-admits; it never claims the saved session was
+reopened.
+
+Remaining manual/live checks (NOT RUN in this change): the disposable-terminal
+two-milestone happy path, real provider failure and reload recovery, and the
+Windows/POSIX path-alias matrix.

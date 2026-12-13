@@ -1,3 +1,29 @@
+## Unreleased — Supervisor hardening (2026-12-13)
+
+- **Exact native proof.** A `run_end` now carries the host-generated native
+  roster (`nativeProof`), and the parent cross-checks it against the roster it
+  sampled through the nested-run port. The comparison is persisted on the row
+  as `nativeReceipt`; acceptance re-validates it after reload. A self-attested
+  subset, a foreign run id, a duplicate ref or a skipped row is refused. Legacy
+  reports without a receipt stay readable history and cannot be accepted.
+- **Terminal is not delivered.** Closing the last milestone as `skipped` now
+  yields `incomplete`, not `complete`; the root status projection reports
+  terminal runs instead of painting them `running`.
+- **Custody is a precondition.** Accept, skip and abort no longer close or
+  advance the run when the descendant drain is unconfirmed; they keep the
+  fence and say so. The custody release map is keyed by the exact owner
+  (ref/attempt/turn/child), so a successor can never join or delete an older
+  release, and node release is compare-and-delete.
+- **One wake fence.** The initial Director wake and every bounded nudge share
+  one epoch/pause/stop/attempt/turn fence, with the durable row as the fallback
+  when the live child is gone. Throwing sends are bounded failures, and
+  delivery exhaustion is a durable paused decision, not a toast.
+- **One restore decoder.** `session_start` and `session_tree` now share the
+  same Director branch decode, worktree release and interruption rules.
+- **Supervisor core.** `director-supervisor.ts` is the pure, versioned owner
+  of one active operation, one pending decision and one hold, plus the single
+  acceptance and custody-release gates used by the runtime.
+
 ## Unreleased — Reload-safe Director recovery (2026-12-13)
 
 - **A persisted failed review is no longer a deadlock.** After a reload, a

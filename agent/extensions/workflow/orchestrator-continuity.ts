@@ -113,27 +113,43 @@ export function createOrchestratorContinuity(
     // timer still fires (a fake clock, a race, or a host rearm) must never
     // deliver a superseded decision.
     let owner: ContinuityTimer | undefined;
-    owner = schedule(() => {
-      if (!pending || owner === undefined || pending.timer !== owner) return;
-      pending.timer = undefined;
-      // A stale decision is never re-sent. A busy parent is not a lost wake:
-      // re-arm for the same decision without consuming a delivery attempt, so
-      // the nudge lands at the next supported idle boundary.
-      if (!options.isIdle()) {
+    try {
+      owner = schedule(() => {
+        if (!pending || owner === undefined || pending.timer !== owner) return;
+        pending.timer = undefined;
+        // A stale decision is never re-sent. A busy parent is not a lost wake:
+        // re-arm for the same decision without consuming a delivery attempt, so
+        // the nudge lands at the next supported idle boundary.
+        if (!options.isIdle()) {
+          arm();
+          return;
+        }
+        if (pending.attempts >= maxRetries) {
+          const key = pending.key;
+          const attempts = pending.attempts;
+          pending = undefined;
+          options.onExhausted?.(key, attempts);
+          return;
+        }
+        pending.attempts += 1;
+        // A throwing transport is one failed delivery, not a lost decision:
+        // the retry budget still bounds it and exhaustion stays actionable.
+        try {
+          options.send(pending.nudge);
+        } catch {
+          /* counted as a failed delivery */
+        }
         arm();
-        return;
-      }
-      if (pending.attempts >= maxRetries) {
-        const key = pending.key;
-        const attempts = pending.attempts;
-        pending = undefined;
-        options.onExhausted?.(key, attempts);
-        return;
-      }
-      pending.attempts += 1;
-      options.send(pending.nudge);
-      arm();
-    }, delayMs);
+      }, delayMs);
+    } catch {
+      // The scheduler itself failed: surface the SAME actionable exhaustion
+      // instead of leaving a pending decision with no timer.
+      const key = pending.key;
+      const attempts = pending.attempts;
+      pending = undefined;
+      options.onExhausted?.(key, attempts);
+      return;
+    }
     pending.timer = owner;
   };
 
@@ -155,7 +171,11 @@ export function createOrchestratorContinuity(
       };
       // Record the pending decision BEFORE sending so a send failure still
       // leaves a recoverable state; deliver the real report, not the nudge.
-      input.send();
+      try {
+        input.send();
+      } catch {
+        /* the pending decision and its bounded nudges remain */
+      }
       arm();
     },
 

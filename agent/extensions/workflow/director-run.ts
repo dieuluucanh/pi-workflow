@@ -67,8 +67,18 @@ export function directorRootStatus(input: {
   childPhase?: string;
 }): DirectorRootStatus {
   if (input.runPhase === "paused") return "paused";
+  // A terminal run is reported even with no live child. `incomplete` and
+  // `interrupted` are terminal too: painting them `running` claims work that
+  // does not exist.
+  if (
+    !input.childPresent &&
+    (input.runPhase === "complete" ||
+      input.runPhase === "incomplete" ||
+      input.runPhase === "interrupted")
+  ) {
+    return "reported";
+  }
   if (input.childPresent) return "running";
-  if (input.runPhase === "complete") return "reported";
   return "running";
 }
 
@@ -176,6 +186,22 @@ export interface DirectorMilestone {
     /** Operator identity/provenance when a human confirmed the release. */
     confirmedBy?: string;
     since: number;
+  };
+  /**
+   * Host-observed native terminal receipt for the current plan attempt.
+   *
+   * Written only when the parent sampled the retained Orchestrator's own
+   * roster and the child's terminal report agreed with it. Acceptance compares
+   * the report against THIS record; a legacy row without it is history and
+   * cannot be accepted as if it had proof.
+   */
+  nativeReceipt?: {
+    nativeRunId: string;
+    rows: Array<{ ref: string; status: string }>;
+    allAccepted: boolean;
+    attemptId: string;
+    turnToken: string;
+    sampledAt: number;
   };
   commitOutcome?: DirectorCommitOutcome;
   openQuestion?: WorkflowQuestion;
@@ -1204,13 +1230,16 @@ export function closeDirectorMilestone(
   const settled = rows.every(
     (row) => row.status === "accepted" || row.status === "skipped",
   );
+  const delivered = rows.every((row) => row.status === "accepted");
   return {
     ...run,
     rows,
     // The closed row is never the current target again; the next picker takes
     // the first unresolved row in approved order.
     currentRef: undefined,
-    phase: settled ? "complete" : "running",
+    // Terminal is not delivered: a skipped/aborted row keeps its UNDONE
+    // history and the run closes `incomplete`, never `complete`.
+    phase: settled ? (delivered ? "complete" : "incomplete") : "running",
     updatedAt: at,
   };
 }
@@ -1473,6 +1502,48 @@ function restoreReviewedPlanArtifact(
   };
 }
 
+function restoreNativeReceipt(
+  raw: unknown,
+): Pick<DirectorMilestone, "nativeReceipt"> | Record<string, never> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const value = raw as Record<string, unknown>;
+  const nativeRunId = text(value.nativeRunId, 96);
+  const attemptId = text(value.attemptId, 200);
+  const turnToken = text(value.turnToken, 200);
+  const sampledAt = finite(value.sampledAt);
+  const allAccepted = value.allAccepted === true;
+  if (!Array.isArray(value.rows)) return {};
+  if (value.rows.length === 0 || value.rows.length > 200) return {};
+  const rows: Array<{ ref: string; status: string }> = [];
+  for (const entry of value.rows) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return {};
+    const row = entry as Record<string, unknown>;
+    const ref = text(row.ref, 200);
+    const status = text(row.status, 40);
+    if (!ref || !status) return {};
+    rows.push({ ref, status });
+  }
+  if (
+    !nativeRunId ||
+    !attemptId ||
+    !turnToken ||
+    sampledAt === undefined ||
+    !allAccepted
+  ) {
+    return {};
+  }
+  return {
+    nativeReceipt: {
+      nativeRunId,
+      rows,
+      allAccepted,
+      attemptId,
+      turnToken,
+      sampledAt,
+    },
+  };
+}
+
 function restoreRow(
   row: Record<string, unknown>,
   legacy: boolean,
@@ -1691,6 +1762,7 @@ function restoreRow(
         ? { waitingFor: row.waitingFor }
         : {}),
       ...(!legacy ? restoreCustodyBlocker(row.custodyBlocker) : {}),
+      ...(!legacy ? restoreNativeReceipt(row.nativeReceipt) : {}),
       ...(restoredPause === undefined ? {} : { pause: restoredPause }),
       ...(restoredLastFailure === undefined
         ? {}

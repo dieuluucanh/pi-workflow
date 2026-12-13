@@ -65,6 +65,14 @@ export interface DirectorNestedRunState {
   activeWork?: boolean;
   /** True while a reported/accepted row still owes the parent a receipt. */
   owesReceipt?: boolean;
+  /**
+   * Host-observed native roster projection (bounded). Present only when the
+   * child owns an Orchestrator run; the parent uses it to cross-check the
+   * child's terminal proof instead of trusting a self-attested subset.
+   */
+  rows?: Array<{ ref: string; status: string }>;
+  /** True only when every native row is accepted by the child's own record. */
+  allAccepted?: boolean;
   identity: DirectorNestedOwnerIdentity;
 }
 

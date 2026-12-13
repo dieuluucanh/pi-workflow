@@ -19,6 +19,7 @@ import {
   parseWorkflowReport,
   parseDirectorCommitRequest,
   readChildLastAssistant,
+  validateNativeRunProof,
   validateQuestionAnswers,
   type WorkflowQuestion,
   type WorkflowReport,
@@ -230,4 +231,93 @@ test("readChildLastAssistant returns the newest assistant text", () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// A07: the report codec must not drop the exact-provenance fields the
+// acceptance portal reads.
+test("A07 report: native proof and reviewed artifact survive the codec", () => {
+  const nativeProof = {
+    nativeRunId: "native-run-1",
+    rows: [
+      { ref: "1", status: "accepted" },
+      { ref: "2", status: "accepted" },
+    ],
+    allAccepted: true,
+  };
+  const reviewedPlanArtifact = {
+    path: "/repo/.pi/plans/m1.md",
+    sha256: "a".repeat(64),
+    bodySha256: "b".repeat(64),
+  };
+  const parsed = parseWorkflowReport(
+    report({
+      rows: nativeProof.rows,
+      nativeProof,
+      reviewedPlanArtifact,
+    }),
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.deepEqual(parsed.value.nativeProof, nativeProof);
+  assert.deepEqual(parsed.value.reviewedPlanArtifact, reviewedPlanArtifact);
+});
+
+// A07: acceptance proof is exact: it must match the joined run, the observed
+// roster and the report roster, and every row must be accepted exactly once.
+test("A07 native proof: exact roster required, subset/duplicate/foreign refused", () => {
+  const proof = {
+    nativeRunId: "native-run-1",
+    rows: [
+      { ref: "1", status: "accepted" },
+      { ref: "2", status: "accepted" },
+    ],
+    allAccepted: true,
+  };
+  assert.equal(
+    validateNativeRunProof({
+      proof,
+      expectedRunId: "native-run-1",
+      observed: { nativeRunId: "native-run-1", rows: proof.rows, allAccepted: true },
+      reportRows: proof.rows,
+    }).ok,
+    true,
+  );
+  assert.equal(validateNativeRunProof({ proof: undefined }).ok, false);
+  assert.equal(
+    validateNativeRunProof({ proof, expectedRunId: "native-run-2" }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({
+      proof,
+      observed: { rows: [{ ref: "1", status: "accepted" }] },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({
+      proof: { ...proof, rows: [proof.rows[0]!, proof.rows[0]!] },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({
+      proof: {
+        ...proof,
+        rows: [
+          { ref: "1", status: "accepted" },
+          { ref: "2", status: "skipped" },
+        ],
+      },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({ proof: { ...proof, allAccepted: false } }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({ proof, reportRows: [proof.rows[0]!] }).ok,
+    false,
+  );
 });

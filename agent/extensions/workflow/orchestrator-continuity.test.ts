@@ -154,3 +154,49 @@ test("a busy parent keeps the decision and it lands at the next idle boundary", 
   h.fireLast();
   assert.deepEqual(h.sent, ["wake", "review row 1"]);
 });
+
+// A05: a throwing transport is one FAILED delivery, not a lost decision and
+// not a crashed timer callback. The bounded retries still run and exhaustion
+// remains actionable exactly once.
+test("a throwing send is bounded and still exhausts once", () => {
+  const exhausted: Array<{ key: ContinuityKey; attempts: number }> = [];
+  const timers: Array<{ run: () => void; cancelled: boolean }> = [];
+  const continuity = createOrchestratorContinuity({
+    send: () => {
+      throw new Error("transport down");
+    },
+    isIdle: () => true,
+    delayMs: 10,
+    maxRetries: 1,
+    schedule: (run) => {
+      const entry = { run, cancelled: false };
+      timers.push(entry);
+      return {
+        cancel: () => {
+          entry.cancelled = true;
+        },
+      };
+    },
+    onExhausted: (key, attempts) => exhausted.push({ key, attempts }),
+  });
+  assert.doesNotThrow(() =>
+    continuity.wake({
+      key: KEY,
+      fingerprint: "f1",
+      send: () => {
+        throw new Error("wake transport down");
+      },
+      nudge: "nudge",
+    }),
+  );
+  const fire = () => {
+    const timer = timers[timers.length - 1];
+    assert.ok(timer);
+    if (!timer.cancelled) timer.run();
+  };
+  assert.doesNotThrow(fire); // nudge attempt throws, but is bounded
+  assert.doesNotThrow(fire); // exhaustion
+  assert.equal(exhausted.length, 1);
+  assert.equal(exhausted[0]?.attempts, 1);
+  assert.equal(continuity.pending(), undefined);
+});

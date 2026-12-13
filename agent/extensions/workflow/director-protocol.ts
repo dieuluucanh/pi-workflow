@@ -137,11 +137,20 @@ export interface WorkflowReport {
    * on older bound v2 reports (readable history, not acceptance proof under
    * the P1 portal).
    */
-  nativeProof?: {
-    nativeRunId: string;
-    rows: Array<{ ref: string; status: string }>;
-    allAccepted: boolean;
-  };
+  nativeProof?: NativeRunProof;
+}
+
+/**
+ * Host-generated terminal projection of the native Orchestrator run.
+ *
+ * Written by the child host from its own run record, never from model prose.
+ * The parent compares it with the roster sampled through the nested run port
+ * and persists that comparison as the milestone row's `nativeReceipt`.
+ */
+export interface NativeRunProof {
+  nativeRunId: string;
+  rows: Array<{ ref: string; status: string }>;
+  allAccepted: boolean;
 }
 
 export type DirectorProtocolValidation<T> =
@@ -172,6 +181,37 @@ function id(value: unknown): string | undefined {
 
 function finite(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Parse one bounded row roster; absent stays absent, malformed fails. */
+function parseRoster(
+  raw: unknown,
+): DirectorProtocolValidation<Array<{ ref: string; status: string }>> | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) return { ok: false, reason: "invalid rows" };
+  if (raw.length > DIRECTOR_PROTOCOL_LIMITS.maxReportRows) {
+    return { ok: false, reason: "too many report rows" };
+  }
+  const rows: Array<{ ref: string; status: string }> = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) return { ok: false, reason: "invalid row" };
+    const ref = text(entry.ref, 200);
+    const status = text(entry.status, 40);
+    if (!ref || !status) return { ok: false, reason: "invalid row" };
+    rows.push({ ref, status });
+  }
+  return { ok: true, value: rows };
+}
+
+function sameRoster(
+  left: readonly { ref: string; status: string }[],
+  right: readonly { ref: string; status: string }[],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every(
+    (row, index) =>
+      row.ref === right[index]?.ref && row.status === right[index]?.status,
+  );
 }
 
 function parseOptions(raw: unknown): WorkflowQuestionOption[] | undefined {
@@ -486,20 +526,51 @@ export function parseWorkflowReport(
     }
     reviewModel = { label, ...(source === undefined ? {} : { source }) };
   }
-  let rows: Array<{ ref: string; status: string }> | undefined;
-  if (raw.rows !== undefined) {
-    if (!Array.isArray(raw.rows)) return { ok: false, reason: "invalid rows" };
-    if (raw.rows.length > DIRECTOR_PROTOCOL_LIMITS.maxReportRows) {
-      return { ok: false, reason: "too many report rows" };
+  const rows = parseRoster(raw.rows);
+  if (rows !== undefined && !rows.ok) return rows;
+  let reviewedPlanArtifact: WorkflowReport["reviewedPlanArtifact"];
+  if (raw.reviewedPlanArtifact !== undefined) {
+    if (!isRecord(raw.reviewedPlanArtifact)) {
+      return { ok: false, reason: "invalid reviewedPlanArtifact" };
     }
-    rows = [];
-    for (const entry of raw.rows) {
-      if (!isRecord(entry)) return { ok: false, reason: "invalid row" };
-      const ref = text(entry.ref, 200);
-      const status = text(entry.status, 40);
-      if (!ref || !status) return { ok: false, reason: "invalid row" };
-      rows.push({ ref, status });
+    const artifactPath = text(raw.reviewedPlanArtifact.path, 1_000);
+    const sha256 = text(raw.reviewedPlanArtifact.sha256, 200);
+    const bodySha256 =
+      raw.reviewedPlanArtifact.bodySha256 === undefined
+        ? undefined
+        : text(raw.reviewedPlanArtifact.bodySha256, 200);
+    if (
+      !artifactPath ||
+      !sha256 ||
+      (raw.reviewedPlanArtifact.bodySha256 !== undefined && !bodySha256)
+    ) {
+      return { ok: false, reason: "invalid reviewedPlanArtifact" };
     }
+    reviewedPlanArtifact = {
+      path: artifactPath,
+      sha256,
+      ...(bodySha256 === undefined ? {} : { bodySha256 }),
+    };
+  }
+  let nativeProof: NativeRunProof | undefined;
+  if (raw.nativeProof !== undefined) {
+    if (!isRecord(raw.nativeProof)) {
+      return { ok: false, reason: "invalid nativeProof" };
+    }
+    const nativeRunId = id(raw.nativeProof.nativeRunId);
+    const proofRows = parseRoster(raw.nativeProof.rows);
+    if (!nativeRunId || proofRows === undefined) {
+      return { ok: false, reason: "invalid nativeProof" };
+    }
+    if (!proofRows.ok) return proofRows;
+    if (typeof raw.nativeProof.allAccepted !== "boolean") {
+      return { ok: false, reason: "invalid nativeProof.allAccepted" };
+    }
+    nativeProof = {
+      nativeRunId,
+      rows: proofRows.value,
+      allAccepted: raw.nativeProof.allAccepted,
+    };
   }
   let commitRequests: DirectorCommitRequest[] | undefined;
   if (raw.commitRequests !== undefined) {
@@ -550,12 +621,14 @@ export function parseWorkflowReport(
       ...(reviewFailure === undefined ? {} : { reviewFailure }),
       ...(reviewModel === undefined ? {} : { reviewModel }),
       summary,
-      ...(rows === undefined ? {} : { rows }),
+      ...(rows === undefined ? {} : { rows: rows.value }),
       ...(commitRequests === undefined ? {} : { commitRequests }),
       createdAt,
       ...(attemptId === undefined ? {} : { attemptId }),
       ...(turnToken === undefined ? {} : { turnToken }),
       ...(revision === undefined ? {} : { revision }),
+      ...(reviewedPlanArtifact === undefined ? {} : { reviewedPlanArtifact }),
+      ...(nativeProof === undefined ? {} : { nativeProof }),
     },
   };
 }
@@ -624,6 +697,71 @@ export function reportRowsAllAccepted(report: WorkflowReport): boolean {
   return rows.every((row) => row.status === "accepted");
 }
 
+/**
+ * Validate a terminal native proof against every authority the parent has:
+ * the joined native run id, the roster it sampled through the nested port and
+ * the report's own roster. Missing or mismatched proof is refused; it is never
+ * inferred from prose or from a subset.
+ */
+export function validateNativeRunProof(input: {
+  proof: NativeRunProof | undefined;
+  expectedRunId?: string;
+  observed?: {
+    nativeRunId?: string;
+    rows?: Array<{ ref: string; status: string }>;
+    allAccepted?: boolean;
+  };
+  reportRows?: Array<{ ref: string; status: string }>;
+}): DirectorProtocolValidation<NativeRunProof> {
+  const proof = input.proof;
+  if (!proof) return { ok: false, reason: "native proof is missing" };
+  if (
+    input.expectedRunId !== undefined &&
+    proof.nativeRunId !== input.expectedRunId
+  ) {
+    return { ok: false, reason: "native proof belongs to another run" };
+  }
+  if (
+    input.observed?.nativeRunId !== undefined &&
+    proof.nativeRunId !== input.observed.nativeRunId
+  ) {
+    return { ok: false, reason: "native proof does not match the observed run" };
+  }
+  if (
+    input.observed?.rows !== undefined &&
+    !sameRoster(proof.rows, input.observed.rows)
+  ) {
+    return { ok: false, reason: "native proof does not match the observed roster" };
+  }
+  if (
+    input.observed?.allAccepted !== undefined &&
+    proof.allAccepted !== input.observed.allAccepted
+  ) {
+    return { ok: false, reason: "native proof contradicts the observed outcome" };
+  }
+  if (input.reportRows !== undefined && !sameRoster(proof.rows, input.reportRows)) {
+    return { ok: false, reason: "native proof does not match the report roster" };
+  }
+  if (proof.rows.length === 0) {
+    return { ok: false, reason: "native proof has no rows" };
+  }
+  const refs = new Set(proof.rows.map((row) => row.ref));
+  if (refs.size !== proof.rows.length) {
+    return { ok: false, reason: "native proof has duplicate rows" };
+  }
+  if (!proof.allAccepted) {
+    return { ok: false, reason: "native proof is not fully accepted" };
+  }
+  const undone = proof.rows.find((row) => row.status !== "accepted");
+  if (undone) {
+    return {
+      ok: false,
+      reason: `native proof row ${undone.ref} is ${undone.status}, not accepted`,
+    };
+  }
+  return { ok: true, value: proof };
+}
+
 /** The newest open question for one child, if any. */
 export function findOpenQuestion(
   entries: readonly unknown[],
@@ -676,6 +814,8 @@ export function buildWorkflowReport(input: {
   attemptId?: string;
   turnToken?: string;
   revision?: number;
+  reviewedPlanArtifact?: WorkflowReport["reviewedPlanArtifact"];
+  nativeProof?: NativeRunProof;
 }): WorkflowReport {
   const parsed = parseWorkflowReport({
     version: DIRECTOR_PROTOCOL_VERSION,

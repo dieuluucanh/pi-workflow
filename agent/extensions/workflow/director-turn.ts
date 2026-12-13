@@ -48,6 +48,14 @@ export interface DirectorTurnRuntime {
     outcome: ChildTurnOutcome,
     admission: DirectorTurnAdmission,
   ): Promise<void> | void;
+  /**
+   * A control-plane exception thrown by `onOutcome`. It is never swallowed:
+   * the caller records a typed failure and an actionable disposition.
+   */
+  onOutcomeError?(
+    error: unknown,
+    admission: DirectorTurnAdmission,
+  ): Promise<void> | void;
 }
 
 export interface LaunchDirectorTurnInput {
@@ -138,8 +146,14 @@ export function launchDirectorTurn(
   void handle.outcome.then(async (outcome) => {
     try {
       await input.runtime.onOutcome(outcome, admission);
-    } catch {
-      /* the caller owns failure reporting; never crash the launch path */
+    } catch (error: unknown) {
+      // A swallowed control-plane exception leaves a silent wait. Surface it
+      // to the caller's typed failure path instead of crashing the launch.
+      try {
+        await input.runtime.onOutcomeError?.(error, admission);
+      } catch {
+        /* the caller owns failure reporting; never crash the launch path */
+      }
     }
   });
   return { ok: true, handle };
@@ -301,7 +315,12 @@ export function observeDirectorSettlement(
       progressing = false;
     }
     if (progressing) watch.note();
-    sampling = setTimer(sample, sampleMs);
+    // A lost settle event must not lose a durable receipt: re-read the child
+    // branch on every bounded sample, not only when a descendant LOOKS active.
+    // The check is idempotent and the caller's attempt/turn fence rejects a
+    // stale result, so this can never settle a newer turn.
+    runCheck();
+    if (!finished) sampling = setTimer(sample, sampleMs);
   };
   sampling = setTimer(sample, sampleMs);
 

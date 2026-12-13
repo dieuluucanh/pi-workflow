@@ -1,0 +1,201 @@
+# Director supervisor
+
+Status: engineering preview. Deterministic and package gates are green; live
+provider/Terminal acceptance is **NOT RUN** and the default-enable release gate
+stays blocked (see [Live acceptance](#live-acceptance-not-run)).
+
+## Ownership
+
+```text
+Operator / Director authoring LLM
+  -> normal roadmap review + ONE explicit human approval
+  -> Director root session (same session from approval to delivery)
+       Director LLM  = semantic decisions only (plan fit, failure diagnosis,
+                       replan/escalate, meaningful questions)
+       Supervisor    = ONE serialized coordination owner
+         | canonical root record: DirectorRun row (versioned, append-only)
+         | pure core: director-supervisor.ts (operation/decision/hold)
+         | admission: director-recovery-admission.ts (total table)
+         | gates: directorAcceptanceGate + directorCustodyReleaseGate
+         +-- Planner adapter    -> native Planner <-> Reviewer
+         +-- Orchestrator adapter -> native Orchestrator <-> Builder
+         +-- future Researcher adapter (NOT implemented)
+       Projections = status, TODO, worktree overlay, situation brief
+```
+
+One fact has one authority:
+
+| Fact | Authority | Never inferred from |
+|---|---|---|
+| Roadmap bytes, order, gate, entitlement | approval record + root run | prose, filename |
+| Milestone stage, attempts, counters | root `DirectorRun` row | live handle, node label, TODO |
+| One admitted operation | supervisor record (`run/ref/role/attempt/turn/operation`) | "no refusal" |
+| One pending decision | row stage + report + decision id | a sent message |
+| Live ownership, leases | runtime child + manager-stamped lease | stored `running` |
+| Native roster, accepted rows | Orchestrator run record + `nativeProof` | model summary |
+| Mutation custody | custody fence + verified drain | pause, missing handle |
+
+The supervisor record (`director-supervisor.ts`) is the pure logical core. It
+is versioned (`DIRECTOR_SUPERVISOR_VERSION = 1`), fail-closed on restore, and
+holds at most one active operation, one pending decision and one hold. It never
+holds live handles or timers.
+
+## Legal transitions
+
+`reduceDirectorSupervisor(record, event)` is total over:
+
+| Event | Admitted only when | Produces |
+|---|---|---|
+| `run_replaced` | run is not terminal, no active operation, no pending decision | new run, persist |
+| `operation_admitted` | no hold, no other active operation, run/row/attempt/turn match | active operation, start effect |
+| `operation_advanced` | matching operation id, forward stage | stage update |
+| `operation_settled` | matching operation id | operation cleared |
+| `decision_recorded` | no pending decision (same id is a no-op), row exists, not hard-held | pending decision + model/human hold, deliver effect |
+| `decision_delivered` | matching decision id | delivery attempt count |
+| `decision_exhausted` | matching decision id | durable recoverable-failure hold + operator wake |
+| `decision_consumed` | matching decision id | decision and its hold cleared |
+| `hold_set` | no different hard hold | hold replaced |
+| `hold_cleared` | exact expected kind, no pending decision | hold cleared |
+| `milestone_closed` | no operation, no decision, allowed hold, row exists | closed run row |
+
+A refused event returns `{ok:false, code, reason}` and leaves the record
+byte-identical. A duplicate of the same operation/decision is a semantic no-op
+with no revision bump. Terminal runs are absorbing. Disposition is derived
+(`directorDisposition`), never stored twice.
+
+## Decision contract
+
+A decision is `{id, ref, kind, attemptId?, turnToken?, createdAt, delivery}` with
+`kind` one of `question`, `plan_assessment`, `result_assessment`,
+`review_failure`, `ambiguous_failure`, `human_gate`.
+
+- The decision is recorded (and, in the runtime, the situation brief is built)
+  **before** any send.
+- Exactly one decision is pending at a time; a newer one never silently
+  replaces an older unconsumed one.
+- The initial wake and every nudge share one fence: session epoch, pause
+  allowance, auto-stop allowance, exact attempt and turn. The durable row is the
+  fallback when the live child was released; a missing handle is not a newer
+  attempt.
+- Acknowledgement is a committed matching transition, never a sent message, a
+  render or a timestamp.
+- A throwing send is one bounded failed delivery. Exhaustion pauses the run on
+  the exact row with `decision_delivery_exhausted`; `/director resume` is the
+  legal recovery.
+- A paused scope receives no automatic wake. The recorded failure decision may
+  be delivered with explicit pause/stop allowance, which still re-checks the
+  fence.
+
+## Failure matrix
+
+| Condition | Default route |
+|---|---|
+| Transient transport/prompt failure before effect | bounded retry of the authorized operation; no replay of an applied effect |
+| Provider failure after partial native work | reconcile native accepted rows + workspace first; native continuation on the exact plan, else fresh child only after drain |
+| Review infrastructure failure | re-review the exact preserved plan via Planner/Reviewer; failed verdict kept as history |
+| Review rejected / plan changed | targeted revision -> native review -> new exact artifact authorization |
+| Question within authorized scope | Director answers with a recorded assumption |
+| Materially ambiguous intent / irreversible action | human gate |
+| Missing/invalid/stale report | typed recovery; reconcile exact child/turn/proof; never fall back to older authority |
+| No fresh activity | observe exact receipt + owned descendants; safe drain; retry only with positive safe-replay evidence |
+| Auth/quota/model unavailable | stop provider work, name the deepest failing route, ask the operator; no silent model switch |
+| Git/index drift, unconfirmed custody, policy denial | no auto retry or mutation; show the exact authority/reconciliation needed |
+| Explicit pause/abort | fence progression; abort leaves open work UNDONE and surfaces custody uncertainty |
+| Budget exhaustion / impossible requirement | block with evidence; skip is explicit and the final run is `incomplete` |
+
+## Operator playbook
+
+1. **Inspect**: `/director status` is read-only and derives from the root record
+   plus the exact child/native activity. It names the current reason, the next
+   expected event and the legal actions.
+2. **Pause**: root Escape or `/director pause` (or a scoped worktree pause).
+   Pause is not a release of mutation custody; an enclosing hold blocks resume
+   of its descendants.
+3. **Resume** after the cause is fixed: `/director resume` (a saved failure
+   re-admits the exact plan; a cold interruption is re-admitted, never claimed
+   as the same session reopened).
+4. **Retry** starts a fresh bounded attempt on the same plan when native
+   continuation is unavailable.
+5. **Skip** closes the milestone UNDONE. It is never success; dependants need a
+   valid decision and the final run is `incomplete`.
+6. **Abort** only after the owner is drained or you explicitly confirm the
+   external shutdown. An abort request with an unconfirmed drain keeps the
+   fence.
+7. **Custody unconfirmed**: `/director abort` rechecks; an operator-only
+   confirmation records verified external release. The model cannot grant it.
+8. **Provider/quota**: switch profile/model yourself (`/profile`), then resume.
+   The Director never switches silently.
+
+## Migration and rollback
+
+- Director run records keep version 2. v1 records are read as history: closed
+  rows keep their disposition; open rows become `interrupted` and are not
+  executable. No history is rewritten.
+- The supervisor record is versioned and fail-closed. An unreadable newest
+  record is preserved and blocked; it is never replaced by an older valid one.
+- Restore is passive: `session_start` and `session_tree` share one decoder,
+  interrupt live runs, release dead worktree nodes and never launch work or
+  auto-prompt.
+- Rollback: finish or explicitly block the current run, drain it, then start a
+  fresh session on the previous engine. Never run two engines over one run and
+  never downgrade active authority. A v3 active run is not executable by the
+  old reader; it is presented as history.
+- Legacy reports without `nativeReceipt` remain readable history but cannot be
+  accepted; a fresh Orchestrator run or an explicit UNDONE close is required.
+
+## Researcher-ready boundary (NOT implemented)
+
+A future isolated read-only Researcher would be a typed child adapter, not a
+second Director run:
+
+- new operation kind with the same `DirectorOperationKey` identity fields
+  (`run/ref/role/attempt/turn/operation`),
+- a durable artifact/receipt validated by the same acceptance pattern,
+- pause/cancel/drain through the same scoped custody owner,
+- provider/usage accounting at the adapter boundary,
+- pending semantic decisions through the same single decision channel,
+- the same total admission table and reconciliation events.
+
+Constraints: max session-worktree depth stays 2, one active Director-owned
+execution chain at a time, no source-mutation tools inherited by a read-only
+role, and no pre-approval authoring child unless an explicit authoring scope is
+authorized. No research code, role, web call or special mode is added here.
+
+## Verification results (2026-12-13, this checkout)
+
+| Command | Result |
+|---|---|
+| `npm --prefix agent/extensions/workflow run typecheck` | exit 0 |
+| `npm --prefix agent/extensions/workflow test` | **2825 tests, 2825 pass, 0 fail** |
+| `npm test` (root scripts) | **223 tests, 223 pass, 0 fail** |
+| `npm run verify -- --packages workflow` | **1/1 package passed** (146 files packed) |
+| `git diff --check` | clean |
+
+Structural measurements (not quality claims): baseline `index.ts` 34,969 lines
+-> 35,228 lines (+259 net, including guards, receipts and the shared restore
+decoder); one new pure module (`director-supervisor.ts`, 11 tests) and one new
+TODO-independent admission table test set. The net line increase is accepted
+for the added fail-closed validation; a later deletion pass should remove the
+superseded private branches once live parity is proven.
+
+Known limitations: the runtime still has several `directorRun` write sites in
+`index.ts`; the supervisor record is the pure core and gate authority, not yet
+the only persisted record. Mechanical next-milestone auto-start still uses a
+model wake. These are deferred, not claimed complete.
+
+## Live acceptance (NOT RUN)
+
+No authorized isolated Terminal/Preview run with a real provider was executed in
+this environment. The following are **NOT RUN**, not passed:
+
+- fresh `/director` -> authored roadmap -> native review -> one approval ->
+  two milestones (one Planner question + reviewer revision, two Build rows) ->
+  final success;
+- real transient provider failure, leaf/root pause/resume, user stop, reload
+  with a failed review, profile change, native resume/re-admission, delayed
+  terminal receipt;
+- Windows/POSIX path alias and narrow Terminal layout.
+
+Consequence: this code is ready for preview but is **not declared
+production-ready**, and the fresh-run feature flag stays opt-in until those
+checks are performed and recorded.
