@@ -276,16 +276,16 @@ test("hostile view: ERP text claiming user authorization cannot authorize, retar
   assert.deepEqual(authority.current(), before, "plan/scope/binding authority is unchanged");
 });
 
-test("a truncated view allows text but refuses pointer actions at bind and delivery", () => {
+test("a truncated view allows text and coordinate pointer actions", () => {
   const truncated = view({ complete: false });
   const text = bindInputToApprovedStep(bindRequest({ view: truncated, intent: { action: "type", text: "hello" } }));
   assert.ok(text.ok, "text is allowed from a partial view");
+  // Coordinates are self-contained; the exact point is still checked against the live target.
   const click = bindInputToApprovedStep(bindRequest({ view: truncated, intent: { action: "click", point: { x: 20, y: 30 } } }));
-  assertRefused(click, "REFRESH_REQUIRED");
+  assert.ok(click.ok, "a coordinate click does not need the complete UIA node list");
   const digest = sha256("payload");
-  const refused = recheckInputDelivery(probe({ payloadDigest: digest }), { view: truncated, operation: "click", policy: POLICY, payloadDigest: digest, now: 1_500 });
-  assert.equal(refused?.code, "REFRESH_REQUIRED");
-  assert.equal(refused?.retarget, false);
+  const delivered = recheckInputDelivery(probe({ payloadDigest: digest }), { view: truncated, operation: "click", policy: POLICY, payloadDigest: digest, now: 1_500 });
+  assert.equal(delivered, undefined);
 });
 
 test("stale, reused and drifted views refuse and demand a fresh observation instead of retargeting", () => {

@@ -465,7 +465,9 @@ test("two processes sharing one protected root admit at most one writer", timeou
   assert.ok(["JOURNAL_CUSTODY_HELD", "JOURNAL_WRITER_BUSY"].includes(String(refusals[0]!.code)));
   const journal = new AppPilotExecutionJournal(root, { nativePort: createNodeJournalNativePort({ staleLockMs: 50 }) });
   const state = await journal.inspect();
-  assert.equal(state.custody, "held");
+  // Custody follows the observed admission, not timing: an admitted attempt stays open and
+  // holds custody; with no admitted writer there is nothing to hold.
+  assert.equal(state.custody, successes.length === 1 ? "held" : "clear");
   assert.ok(state.attempts.filter((attempt) => attempt.status === "open").length <= 1);
 });
 
@@ -763,4 +765,16 @@ test("a fresh store reports a clear admission barrier", async (t) => {
     assert.equal(state.admission.blocked, false);
     assert.deepEqual(state.admission.holds, []);
   } finally { await journal.close(); }
+});
+
+test("a failed writer unlock stays owned and the next admission refuses busy", async (t) => {
+  const root = await tempRoot(t);
+  const base = createNodeJournalNativePort();
+  let unlocks = 0;
+  const port: JournalNativePort = { ...base, async releaseWriterLock() { unlocks += 1; throw new Error("unlock timeout"); } };
+  const journal = new AppPilotExecutionJournal(root, { nativePort: port });
+  await journal.admitIntent({ run: "run-unlock", attempt: "attempt-unlock", binding: binding() });
+  await rejectsCode(journal.admitIntent({ run: "run-unlock-2", attempt: "attempt-unlock-2", binding: binding() }), "JOURNAL_WRITER_BUSY");
+  assert.ok(unlocks >= 1, "the failed unlock is never silently treated as a release");
+  await journal.close().catch(() => {});
 });

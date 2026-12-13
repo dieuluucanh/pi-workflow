@@ -128,8 +128,17 @@ internal static class InputGuardianHost
         private void CheckDesktopAndBaseline()
         {
             CheckActiveDesktop();
-            var down = InputBaseline.ScanCodes().Where(vk => (GetAsyncKeyState(vk) & 0x8000) != 0);
-            if (InputBaseline.Conflict(down) is not null) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT");
+            // A held key is usually transient (the human is still releasing it). Wait a
+            // bounded two seconds, then name the exact held codes instead of failing blind.
+            int[] down;
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (true)
+            {
+                down = InputBaseline.ScanCodes().Where(vk => (GetAsyncKeyState(vk) & 0x8000) != 0).ToArray();
+                if (InputBaseline.Conflict(down) is null) break;
+                if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT: held " + string.Join(",", down.Select(vk => "0x" + vk.ToString("X2"))));
+                Thread.Sleep(50);
+            }
             _ledger.SetBaseline([]);
         }
 
@@ -205,7 +214,9 @@ internal static class InputGuardianHost
             }
             lock (_gate)
             {
-                if (injected && ours && !_cleanupReleaseMode && DateTime.UtcNow.Ticks > _armedUntilUtcTicks) { _conflict = true; _takeoverOrContextLost.TrySetResult(); return false; }
+                // A late event from our own injection after the short arm window is a
+                // retryable refusal, not a takeover: do not tear the guardian down.
+                if (injected && ours && !_cleanupReleaseMode && DateTime.UtcNow.Ticks > _armedUntilUtcTicks) return false;
                 if (_ledger.Observe(code, down, up, injected, ours)) { _conflict = true; _takeoverOrContextLost.TrySetResult(); }
             }
             return false;

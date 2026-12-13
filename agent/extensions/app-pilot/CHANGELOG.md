@@ -1,5 +1,13 @@
 # Changelog
 
+## End-to-end reliability follow-up (2026-12-12)
+
+- Launch truthfulness: a window-only probe separates "no window" from "probe failed"; a handoff to an existing instance is detected before cleanup on classic and packaged paths; packaged `proveStopped` is true when the process is already gone; packaged activation uncertainty is never reported as a proved no-create; classic start-ticks are retried.
+- Attach truthfulness: the probe reads the image path from the process handle, resolves a missing publisher with one cached family query (new `TARGET_PACKAGE_IDENTITY_INCOMPLETE`), PID-mode windows share inventory eligibility (tool windows skipped, real per-monitor `dpiY`), `select_target` resolves through catalog identity (never the picker while connected), and connect refuses a classic entry that is really an execution alias.
+- Session authority: a connected target is silently re-adopted after a runtime replacement; grant identity is part of the task binding; standing approvals expire and cannot outlive the target grant; `gateEffect` checks the live target; pre-effect failures no longer fence the grant; a model change suspends the session and `/app-pilot connect` resumes it on the same undo manifest.
+- Input: coordinate clicks are accepted on a fresh complete view (nodeId preferred; password/offscreen nodes refused), the approved window is raised through one bounded host-minted focus before input, guardian arm expiry is retryable instead of permanently losing the binding, a sent input with changed state stays delivered, and a held-key baseline waits briefly then names the held codes.
+- Observe returns up to 120 nodes within its text bound, and a truncated UIA view can still support coordinate actions.
+
 ## End-to-end workflow hardening (2026-12-11)
 
 - Guardian baseline scans exactly `0x01..0xFE` through `InputBaseline`; `0xFF` is never treated as a held key, and `GuardianLedger.Observe` ignores out-of-domain hook codes (no conflict, no throw). Native policy tests cover the range, `0xFF`, a real held key and ledger bounds.

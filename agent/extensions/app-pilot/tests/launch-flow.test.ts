@@ -21,6 +21,7 @@ import {
   LaunchCreateUncertain,
   UNAVAILABLE_LAUNCH_IDENTITY_GUARD,
   UNAVAILABLE_LAUNCH_PROCESS_PORT,
+  chooseLaunchWindow,
   launchApprovedCatalogEntry,
   requestLaunchApproval,
   selectAttachedTarget,
@@ -595,4 +596,93 @@ test("packaged activation uses the fixed package identity, never stops an existi
 
   const unproved = await run({ windows: [], proveStopped: false });
   assert.equal(unproved.outcome.ok === false ? unproved.outcome.delivery : "", "created-cleanup-uncertain");
+});
+
+test("a window-probe throw after a handoff is reported for attach, not cleaned up as a failure", async () => {
+  const current = catalog();
+  const { ledger, receipt } = approval(current);
+  const { port } = processPort({
+    windowsError: "LAUNCH_WINDOW_PROBE_FAILED: TARGET_PROBE_INVALID",
+    createdExited: true,
+    runningSequence: [undefined, { processId: 999, processStartUtcTicks: TICKS, windowCount: 1 }],
+  });
+  const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: port });
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) { assert.equal(outcome.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH"); assert.equal(outcome.delivery, "created-and-stopped"); }
+});
+
+test("a packaged handoff is reported for attach and activation uncertainty is never a proved no-create", async () => {
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const packagedEntry = {
+    id: "notepad", revision: 1, identityKind: "packaged",
+    descriptor: { appId: "notepad", kind: "registered-app", packageFamily: family, applicationUserModelId: aumid, publisher: PUBLISHER, args: [] },
+    packageIdentityDigest: sha("package-bytes"),
+    signature: { mode: "authenticode", publisher: PUBLISHER, signer: SIGNER },
+  };
+  const current = catalog({ version: 2, revision: 1, entries: [packagedEntry] });
+  const window: LaunchWindowRecord = { windowHandle: "123456", visible: true, processId: PID, processStartUtcTicks: TICKS };
+  const inspection: PackagedLaunchInspection = {
+    processId: PID, processStartUtcTicks: TICKS,
+    packageFullName: "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe", packageFamily: family, packagePublisher: PUBLISHER,
+    authenticode: { valid: true, publisher: PUBLISHER, signer: SIGNER }, sessionId: "session-1", contained: true, elevated: false,
+  };
+  async function run(options: { running?: Readonly<{ processId: number; processStartUtcTicks: string }>; inspectionMissing?: boolean; activateError?: string }) {
+    let runningCalls = 0;
+    const port: PackagedLaunchPort = {
+      async running() { runningCalls += 1; return runningCalls === 1 ? undefined : options.running; },
+      async activate() { if (options.activateError) throw new Error(options.activateError); return { processId: PID, processStartUtcTicks: TICKS }; },
+      async inspect() { return options.inspectionMissing ? undefined : inspection; },
+      async windows() { return [window]; },
+      async stop() {},
+      async proveStopped() { return true; },
+    };
+    const found = resolveLaunchCatalogEntry(current, "notepad");
+    if (!found.ok) throw new Error(found.error);
+    const ledger = new LaunchApprovalLedger();
+    const receipt = ledger.issue({ generation: 3, binding: launchApprovalBinding(found.value, current) }).receipt;
+    return launchApprovedCatalogEntry({ catalog: current, entryId: "notepad", approvalReceipt: receipt, ledger, identity: UNAVAILABLE_LAUNCH_IDENTITY_GUARD, process: UNAVAILABLE_LAUNCH_PROCESS_PORT, packaged: port, now: () => 9 });
+  }
+  const handoff = await run({ inspectionMissing: true, running: { processId: 777, processStartUtcTicks: TICKS } });
+  assert.equal(handoff.ok ? "ok" : handoff.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+  assert.equal(handoff.ok ? "" : handoff.delivery, "created-and-stopped");
+  const uncertain = await run({ activateError: "LAUNCH_CREATE_UNCERTAIN" });
+  assert.equal(uncertain.ok ? "ok" : uncertain.code, "LAUNCH_CREATE_UNCERTAIN");
+  assert.equal(uncertain.ok ? "" : uncertain.delivery, "created-cleanup-uncertain");
+});
+
+test("a classic create that exits before start ticks reports a handoff when the app is running", async () => {
+  const current = catalog();
+  const { ledger, receipt } = approval(current);
+  const { port } = processPort({
+    createError: new LaunchCreateUncertain("created-and-stopped"),
+    runningSequence: [undefined, { processId: 999, processStartUtcTicks: TICKS, windowCount: 1 }],
+  });
+  const outcome = await launchApprovedCatalogEntry({ catalog: current, entryId: "ledger-app", approvalReceipt: receipt, ledger, identity: identityGuard(), process: port });
+  assert.equal(outcome.ok, false);
+  if (!outcome.ok) {
+    assert.equal(outcome.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+    assert.equal(outcome.delivery, "created-and-stopped");
+  }
+});
+
+test("launch window selection uses the exact identity predicate and a deterministic tie-break", () => {
+  const current = catalog();
+  const approved = entry(current);
+  const created = { processId: PID, processStartUtcTicks: TICKS };
+  const base: LaunchWindowRecord = { windowHandle: "123456", visible: true, processId: PID, processStartUtcTicks: TICKS };
+  assert.equal(chooseLaunchWindow(approved, created, [{ ...base, executable: "C:\\Other\\other.exe" }]).ok, false, "a different image never proves the approved entry");
+  assert.equal(chooseLaunchWindow(approved, created, [{ ...base, executable: EXE }]).ok, true);
+  const ambiguous = chooseLaunchWindow(approved, created, [
+    { ...base, windowHandle: "1", processId: 111, executable: EXE },
+    { ...base, windowHandle: "2", processId: 222, executable: EXE },
+  ]);
+  assert.equal(ambiguous.ok, false);
+  if (!ambiguous.ok) assert.equal(ambiguous.code, "LAUNCH_WINDOW_AMBIGUOUS");
+  const createdOwned = chooseLaunchWindow(approved, created, [
+    { ...base, windowHandle: "1", processId: 111, executable: EXE },
+    { ...base, windowHandle: "2", executable: EXE },
+  ]);
+  assert.equal(createdOwned.ok, true);
+  if (createdOwned.ok) assert.equal(createdOwned.value.windowHandle, "2", "the created lifetime wins the tie-break");
 });

@@ -41,12 +41,17 @@ internal sealed class PrivateGuardianBinding : IGuardianInputBinding, IWorkerGua
         return true;
     }
 
-    private static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
+    private static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
     public bool IsReady => _ready && GuardianCurrent();
     public ulong VerifiedTag => IsReady ? _tag : 0;
     public bool Arm(InputRequest request)
     {
-        if (!IsReady || _armedSequence == 0 || _utcNow() > _armedUntilUtc || request.Operation != _armedAction || request.Frame.FrameId != _armedFrame) return LoseBinding();
+        // An expired arm window is retryable: the guardian is still alive and a fresh
+        // sequence can arm again. Only a lost guardian/identity or a mismatched request
+        // permanently loses the binding.
+        if (!IsReady || _armedSequence == 0) return LoseBinding();
+        if (_utcNow() > _armedUntilUtc) { Disarm(); return false; }
+        if (request.Operation != _armedAction || request.Frame.FrameId != _armedFrame) return LoseBinding();
         _armedSequence = 0; _armedGrantSequence = 0; _armedAction = ""; _armedFrame = ""; _armedDigest = "";
         return true;
     }

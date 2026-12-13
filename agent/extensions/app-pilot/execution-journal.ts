@@ -505,8 +505,10 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
       proc.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-1024); });
       proc.once("error", (error: Error) => failPending(new JournalError("JOURNAL_NATIVE_PORT_UNAVAILABLE", `journal host failed to start: ${error.message.slice(0, 120)}`)));
       proc.once("exit", onExit);
-      const hello = await send(proc, "hello", {});
-      if (hello.ok !== true || hello.protocol !== HOST_PROTOCOL) { proc.kill(); child = undefined; starting = undefined; throw new JournalError("JOURNAL_NATIVE_PORT_UNAVAILABLE", "journal host protocol mismatch"); }
+      let hello: HostResponse;
+      try { hello = await send(proc, "hello", {}); }
+      catch (error) { proc.kill(); child = undefined; throw error; }
+      if (hello.ok !== true || hello.protocol !== HOST_PROTOCOL) { proc.kill(); child = undefined; throw new JournalError("JOURNAL_NATIVE_PORT_UNAVAILABLE", "journal host protocol mismatch"); }
       return proc;
     })();
     try { return await starting; } finally { starting = undefined; }
@@ -536,7 +538,11 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
       ownerAclVerified: false,
     }),
     async acquireWriterLock(lockPath: string): Promise<JournalLockHandle> {
-      if (locked) throw new JournalError("JOURNAL_WRITER_BUSY", "this journal host already owns the writer lock");
+      if (locked) {
+        // Reconcile a previous unlock that did not complete; never assume it succeeded.
+        try { await call("unlock", {}); locked = false; }
+        catch { throw new JournalError("JOURNAL_WRITER_BUSY", "this journal host still owns the writer lock"); }
+      }
       try { await call("lock", { path: lockPath }); }
       catch (error) { if (error instanceof JournalHostRefusal && (error.code === "WRITER_BUSY" || error.code === "LOCK_ALREADY_HELD")) throw new JournalError("JOURNAL_WRITER_BUSY", "another process holds the protected store writer lock"); failure(error, "JOURNAL_NATIVE_PORT_UNAVAILABLE"); }
       locked = true;
@@ -544,8 +550,13 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
     },
     async releaseWriterLock(): Promise<void> {
       if (!locked) return;
-      locked = false;
-      await call("unlock", {}).catch((error: unknown) => { if (!(error instanceof JournalHostRefusal)) throw error; });
+      // Keep ownership recorded until the host confirms the unlock: a failed RPC means the
+      // LockFileEx lease may still be held, and pretending otherwise wedges every later writer.
+      try { await call("unlock", {}); locked = false; }
+      catch (error) {
+        if (error instanceof JournalHostRefusal) throw new JournalError("JOURNAL_WRITER_BUSY", "the protected store writer lock could not be released");
+        throw error;
+      }
     },
     async createExclusive(filePath: string): Promise<JournalFileHandle> {
       try {
@@ -630,7 +641,8 @@ export function createWin32JournalNativePort(options: JournalWin32PortOptions): 
       closed = true;
       if (!child) return;
       const proc = child;
-      await send(proc, "shutdown", {}).catch(() => {});
+      // Bound the shutdown request: a wedged host must not delay the kill path.
+      await Promise.race([send(proc, "shutdown", {}).catch(() => {}), new Promise<void>((resolve) => { const timer = setTimeout(resolve, 250); timer.unref?.(); })]);
       proc.stdin.end();
       await new Promise<void>((resolve) => { const timer = setTimeout(() => { proc.kill(); resolve(); }, 1_000); proc.once("exit", () => { clearTimeout(timer); resolve(); }); });
       child = undefined;

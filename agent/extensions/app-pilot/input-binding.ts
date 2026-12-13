@@ -197,7 +197,6 @@ const VIEW_KEYS = new Set(["viewId", "surface", "surfaceId", "surfaceGeneration"
 const POLICY_KEYS = new Set(["allowedSurfaces", "browserOrigin", "backend", "guardian", "maxViewAgeMs", "maxViewAuthorizationAgeMs"]);
 
 const digestOf = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
-const TRUNCATED_VIEW_POINTER_ACTIONS: ReadonlySet<HumanInputAction> = new Set(["move", "click", "doubleClick", "rightClick", "drag", "scroll"]);
 
 /** The exact one-use input confirmation string for a proposal: step + payload digest, nothing else. */
 export function inputExactAction(proposal: Pick<AppPilotInputProposal, "planRevisionKey" | "stepId" | "payloadDigest">): string {
@@ -269,7 +268,6 @@ export function bindInputToApprovedStep(raw: AppPilotInputBindRequest): AppPilot
   if (!step.effectCeiling.includes("native-action")) return refusal("EFFECT_OUTSIDE_STEP", "the approved step does not allow a native action");
   const operation = raw.intent.action;
   if (!step.actionCeiling.includes(operation)) return refusal("OPERATION_OUTSIDE_STEP", `the approved step does not allow ${operation}`);
-  if (raw.view.complete !== true && TRUNCATED_VIEW_POINTER_ACTIONS.has(operation)) return refusal("REFRESH_REQUIRED", `the model-seen view is incomplete; take a fresh complete observation before ${operation}`, true);
 
   // The immutable binding target is the only target this attempt can touch.
   if (raw.view.appId !== raw.binding.target.appId || raw.view.targetId !== raw.binding.target.targetId || raw.view.processId !== raw.binding.target.processId || raw.view.processStartTime !== raw.binding.target.processStartTime) {
@@ -363,7 +361,6 @@ export function recheckInputDelivery(probe: unknown, expected: AppPilotInputRech
   if (p.surface === "edge-browser" && expected.policy.browserOrigin !== null && p.origin !== expected.policy.browserOrigin) return refusal("ORIGIN_OUTSIDE_SCOPE", "the observed origin is not the approved loopback ERP origin", true);
   if (p.surface === "edge-browser" && (p.containment !== "proven" || expected.view.containment !== "proven")) return refusal("EDGE_CONTAINMENT_UNPROVEN", "the Edge containment proof is absent at delivery", true);
   if (p.modal !== "none" && p.modal !== "approved-target") return refusal("MODAL_STATE_CHANGED", "an unapproved or unknown modal is present at delivery");
-  if (expected.view.complete !== true && TRUNCATED_VIEW_POINTER_ACTIONS.has(expected.operation)) return refusal("REFRESH_REQUIRED", `the model-seen view is incomplete; take a fresh complete observation before ${expected.operation}`, true);
   if (!p.foreground && expected.operation !== "focus" && expected.operation !== "detach") return refusal("FOCUS_DRIFT", "the approved target lost foreground focus before delivery");
   if (!validRect(p.contentRect) || !sameRect(p.contentRect, expected.view.contentRect)) return refusal("GEOMETRY_DRIFT", "the target content rectangle changed after the proposal", true);
   if (p.dpiX !== expected.view.dpiX || p.dpiY !== expected.view.dpiY) return refusal("DPI_DRIFT", "the target DPI changed after the proposal", true);

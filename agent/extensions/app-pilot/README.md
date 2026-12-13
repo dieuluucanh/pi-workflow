@@ -2,6 +2,14 @@
 
 `@dieulc/app-pilot` is an independent Pi extension for future desktop interaction. It does not depend on Workflow or Electron; it can be loaded on its own. Its package identity is `@dieulc/app-pilot`, its command is `/app-pilot`, and its reserved tools use the `app_pilot_*` namespace.
 
+## End-to-end reliability follow-up (2026-12-12)
+
+- A launch that hands off to an already-running instance reports `LAUNCH_HANDOFF_REQUIRES_ATTACH` instead of a false create failure, on both classic and packaged paths; the existing instance is never stopped.
+- `/connect` is the only consent. Target re-adoption after a runtime replacement is silent, standing approvals cannot outlive the target grant, and a model change suspends the session until `/app-pilot connect` resumes it on the same undo manifest.
+- A click may use a UIA `nodeId` or coordinates inside the approved content area; the approved window is raised by one bounded focus first. A delivered input with an unverifiable read-back is reported as delivered, and a guardian arm expiry is retryable.
+- `select_target` matches catalog identity, not just the executable name. Packaged identity resolves even when the publisher map misses (or refuses with `TARGET_PACKAGE_IDENTITY_INCOMPLETE`).
+- Capture stays metadata-only. Visual grounding uses the guarded-vision `describe` route with a bounded layout question; a suggested point is advisory and is re-validated against the approved bounds before any click.
+
 ## End-to-end workflow hardening (2026-12-11)
 
 - **Packaged apps are first-class.** Packaged discovery is generic (bounded, signature/publisher checked) instead of a two-package allowlist; a packaged variant replaces the classic System32 forwarder for the same logical app. Discovery returns `{candidates, truncated, rejected, timedOut, status}` and both `apps add` and `apps repair` report caps, rejections and timeouts instead of silently degrading.

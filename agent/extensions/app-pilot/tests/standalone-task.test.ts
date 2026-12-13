@@ -43,7 +43,7 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
   };
 }
 
-function setup(confirm: () => Promise<boolean> = async () => true, target = TARGET, destination = DESTINATION, beta?: { mode: "off" | "beta"; approval: "session" | "per-action"; sessionMinutes: number; sessionActions: number }) {
+function setup(confirm: () => Promise<boolean> = async () => true, target = TARGET, destination = DESTINATION, beta?: { mode: "off" | "beta"; approval: "session" | "per-action"; sessionMinutes: number; sessionActions: number }, targetLive?: () => boolean) {
   let now = 1_000;
   const prompts: any[] = [];
   const host: AppPilotStandaloneHostFacts = {
@@ -55,6 +55,7 @@ function setup(confirm: () => Promise<boolean> = async () => true, target = TARG
     role: "standalone",
     destination,
     target: () => target,
+    ...(targetLive ? { targetLive } : {}),
   };
   const service = new AppPilotStandaloneTaskService(host, async (prompt) => { prompts.push(prompt); return confirm(); }, () => now);
   return { service, prompts, advance(ms: number) { now += ms; } };
@@ -501,4 +502,20 @@ test("beta session approval cannot confirm a scope/target change and is inactive
   assert.equal((await nonBeta.service.approve({ kind: "plan" })).ok, true);
   assert.equal(nonBeta.service.startStep("step-open").ok, true);
   assert.equal(nonBeta.service.sessionApprovalStatus().active, false, "session approval only exists in explicit beta mode");
+});
+
+test("a live target change after plan approval refuses with TARGET_APPROVAL_STALE", async () => {
+  let live = true;
+  const fixture = setup(async () => true, TARGET, DESTINATION, undefined, () => live);
+  const proposed = fixture.service.propose(planInput());
+  assert.equal(proposed.ok, true);
+  assert.equal((await fixture.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await fixture.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(fixture.service.startStep("step-open").ok, true);
+  const allowed = fixture.service.gateEffect({ effect: "capture", operation: "observe", stepId: "step-open" });
+  assert.equal(allowed.ok, true);
+  live = false;
+  const stale = fixture.service.gateEffect({ effect: "capture", operation: "observe", stepId: "step-open" });
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.code, "TARGET_APPROVAL_STALE");
 });

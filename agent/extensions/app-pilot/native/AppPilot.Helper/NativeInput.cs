@@ -191,8 +191,11 @@ internal sealed class NativeInput
             }
             else
             {
-                try { ValidateObservedTarget(request.Frame, request); Demand(request); var state = _postcondition.Verify(request, prepared); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
-                catch { delivery = new(InputDelivery.Uncertain, "POST_INPUT_STATE_UNCERTAIN"); }
+                // SendInput accepted the batch, so delivery is already a fact. A later UI
+                // state change (a dialog opened, foreground moved) is not an uncertain
+                // delivery and must never fence the runtime.
+                try { var state = _postcondition.Verify(request, prepared); delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED", state); }
+                catch { delivery = new(InputDelivery.Delivered, "INPUT_DELIVERED_STATE_CHANGED", PostconditionState.Unverified); }
             }
             return Finish(delivery);
 

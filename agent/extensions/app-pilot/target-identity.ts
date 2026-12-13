@@ -102,6 +102,7 @@ export type TargetIdentityRefusalCode =
   | "TARGET_PROBE_UNAVAILABLE"
   | "TARGET_PROBE_FAILED"
   | "TARGET_PROBE_INVALID"
+  | "TARGET_PACKAGE_IDENTITY_INCOMPLETE"
   | "TARGET_ELEVATION_UNVERIFIED"
   | "TARGET_NOT_FOUND"
   | "TARGET_AMBIGUOUS"
@@ -192,6 +193,7 @@ function parseProbeProcess(value: unknown): TargetProbeProcess | TargetIdentityR
   const packageFields = [record.packageFullName, record.packageFamily, record.applicationUserModelId, record.packagePublisher];
   if (packageFields.some((field) => field !== undefined && typeof field !== "string")) return refusal("TARGET_PROBE_INVALID", "probe package identity fields must be strings");
   const packagePresent = packageFields.filter((field) => typeof field === "string" && field.length > 0).length;
+  if (kind === "packaged" && packagePresent === 3 && record.packagePublisher === "") return refusal("TARGET_PACKAGE_IDENTITY_INCOMPLETE", "probe packaged identity has no resolvable publisher");
   if (kind === "packaged" && packagePresent !== 4) return refusal("TARGET_PROBE_INVALID", "probe packaged identity is incomplete");
   if (kind !== "packaged" && packagePresent !== 0) return refusal("TARGET_PROBE_INVALID", "probe package identity fields require identityKind packaged");
   return Object.freeze({ processId: record.processId as number, processStartTime: record.processStartTime as string, processStartIso: record.processStartIso, executable: record.executable, ...(kind === "packaged" || kind === "win32" ? { identityKind: kind } : {}), ...(kind === "packaged" ? { packageFullName: record.packageFullName as string, packageFamily: record.packageFamily as string, applicationUserModelId: record.applicationUserModelId as string, packagePublisher: record.packagePublisher as string } : {}), windows: Object.freeze(windows) });
@@ -225,6 +227,17 @@ public static class AppPilotTargetProbe {
   [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr hWnd);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int index);
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+  [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int dpiType, out uint dpiX, out uint dpiY);
+  /// <summary>Per-monitor DPI, falling back to the window DPI only when the monitor query is unavailable.</summary>
+  public static uint[] WindowDpi(IntPtr hWnd) {
+    uint x, y; IntPtr monitor = MonitorFromWindow(hWnd, 2);
+    if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, 0, out x, out y) == 0) return new[] { x, y };
+    uint dpi = GetDpiForWindow(hWnd); return new[] { dpi, dpi };
+  }
+  /// <summary>Tool windows are never a main content surface.</summary>
+  public static bool ToolWindow(IntPtr hWnd) { return (GetWindowLong(hWnd, -20) & 0x80) != 0; }
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
   delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
@@ -234,6 +247,13 @@ public static class AppPilotTargetProbe {
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFullName(IntPtr process, ref uint length, System.Text.StringBuilder name);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFamilyName(IntPtr process, ref uint length, System.Text.StringBuilder name);
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr process, ref uint length, System.Text.StringBuilder name);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+  static extern bool QueryFullProcessImageName(IntPtr process, uint flags, System.Text.StringBuilder exeName, ref uint size);
+  /// <summary>Image path read from the process handle; never the unreadable $_.Path.</summary>
+  public static string ImagePath(IntPtr process) {
+    var exe = new System.Text.StringBuilder(1024); uint size = 1024;
+    return QueryFullProcessImageName(process, 0, exe, ref size) ? exe.ToString() : "";
+  }
   /// <summary>Host-derived package identity (full name, family, AUMID); empty when unpackaged.</summary>
   public static string[] PackageIdentity(IntPtr process) {
     var full = new System.Text.StringBuilder(512); uint length = 512;
@@ -270,15 +290,15 @@ public static class AppPilotTargetProbe {
     EnumWindows((h, l) => {
       uint pid; GetWindowThreadProcessId(h, out pid);
       if (pid != target || !IsWindowVisible(h)) return true;
-      if (GetWindow(h, 4) != IntPtr.Zero) return true;
+      if (GetWindow(h, 4) != IntPtr.Zero || ToolWindow(h)) return true;
       if (GetWindowTextLength(h) <= 0 || IsIconic(h)) return true;
       int cloaked; if (DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked != 0) return true;
       RECT r; if (!GetWindowRect(h, out r)) return true;
       int width = r.Right - r.Left, height = r.Bottom - r.Top;
       if (width <= 0 || height <= 0) return true;
-      uint dpi = GetDpiForWindow(h);
-      if (dpi < 48 || dpi > 960) return true;
-      rows.Add(string.Join(",", new string[] { h.ToInt64().ToString(), r.Left.ToString(), r.Top.ToString(), width.ToString(), height.ToString(), dpi.ToString() }));
+      uint[] dpi = WindowDpi(h);
+      if (dpi[0] < 48 || dpi[0] > 960 || dpi[1] < 48 || dpi[1] > 960) return true;
+      rows.Add(string.Join(",", new string[] { h.ToInt64().ToString(), r.Left.ToString(), r.Top.ToString(), width.ToString(), height.ToString(), dpi[0].ToString(), dpi[1].ToString() }));
       return true;
     }, IntPtr.Zero);
     return rows.ToArray();
@@ -288,9 +308,15 @@ public static class AppPilotTargetProbe {
     EnumWindows((h, l) => {
       uint pid; GetWindowThreadProcessId(h, out pid);
       if (pid != target || !IsWindowVisible(h)) return true;
+      if (GetWindow(h, 4) != IntPtr.Zero || ToolWindow(h)) return true;
+      if (GetWindowTextLength(h) <= 0 || IsIconic(h)) return true;
+      int cloaked; if (DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked != 0) return true;
       RECT r; if (!GetWindowRect(h, out r)) return true;
-      uint dpi = GetDpiForWindow(h);
-      rows.Add(string.Join(",", new string[] { h.ToInt64().ToString(), r.Left.ToString(), r.Top.ToString(), (r.Right - r.Left).ToString(), (r.Bottom - r.Top).ToString(), dpi.ToString() }));
+      int width = r.Right - r.Left, height = r.Bottom - r.Top;
+      if (width <= 0 || height <= 0) return true;
+      uint[] dpi = WindowDpi(h);
+      if (dpi[0] < 48 || dpi[0] > 960 || dpi[1] < 48 || dpi[1] > 960) return true;
+      rows.Add(string.Join(",", new string[] { h.ToInt64().ToString(), r.Left.ToString(), r.Top.ToString(), width.ToString(), height.ToString(), dpi[0].ToString(), dpi[1].ToString() }));
       return true;
     }, IntPtr.Zero);
     return rows.ToArray();
@@ -305,14 +331,15 @@ $processes = @()
 if ($env:APP_PILOT_PROBE_PID) { $processes = @(Get-Process -Id ([int]$env:APP_PILOT_PROBE_PID) -ErrorAction SilentlyContinue) }
 elseif ($env:APP_PILOT_PROBE_EXE) {
   $target = [string]$env:APP_PILOT_PROBE_EXE
-  $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $candidate = $null; try { $candidate = $_.Path } catch { $candidate = $null }; $candidate -and [string]::Equals($candidate, $target, [StringComparison]::OrdinalIgnoreCase) })
+  $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $candidate = [AppPilotTargetProbe]::ImagePath($_.Handle); $candidate -and [string]::Equals($candidate, $target, [StringComparison]::OrdinalIgnoreCase) })
 }
 elseif ($env:APP_PILOT_PROBE_ALL) {
   $visible = @([AppPilotTargetProbe]::VisiblePids())
   $excluded = @('node.exe','pi.exe','pi-desktop.exe','windowsterminal.exe','conhost.exe','cmd.exe','powershell.exe','pwsh.exe')
   $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
     if (-not ($visible -contains [uint32]$_.Id)) { return $false }
-    $name = $null; try { $name = [System.IO.Path]::GetFileName($_.Path) } catch { $name = $null }
+    $image = [AppPilotTargetProbe]::ImagePath($_.Handle); if (-not $image) { return $false }
+    $name = [System.IO.Path]::GetFileName($image)
     if (-not $name -or ($excluded -contains $name.ToLowerInvariant())) { return $false }
     return -not [AppPilotTargetProbe]::Elevated([uint32]$_.Id)
   })
@@ -323,14 +350,20 @@ foreach ($p in $processes) {
   $rows = if ($env:APP_PILOT_PROBE_ALL) { [AppPilotTargetProbe]::EligibleWindows([uint32]$p.Id) } else { [AppPilotTargetProbe]::Windows([uint32]$p.Id) }
   foreach ($row in $rows) {
     $f = $row -split ','
-    $windows += [pscustomobject]@{ windowHandle = [string]$f[0]; x = [int]$f[1]; y = [int]$f[2]; width = [int]$f[3]; height = [int]$f[4]; dpiX = [int]$f[5]; dpiY = [int]$f[5] }
+    $windows += [pscustomobject]@{ windowHandle = [string]$f[0]; x = [int]$f[1]; y = [int]$f[2]; width = [int]$f[3]; height = [int]$f[4]; dpiX = [int]$f[5]; dpiY = [int]$f[6] }
   }
   $elevated = [AppPilotTargetProbe]::Elevated([uint32]$p.Id)
-  $row = [ordered]@{ processId = [int]$p.Id; processStartTime = $start.Ticks.ToString(); processStartIso = $start.ToString('o'); executable = [string]$p.Path; elevated = $elevated; windows = @($windows) }
+  $imagePath = [AppPilotTargetProbe]::ImagePath($p.Handle)
+  if (-not $imagePath) { continue }
+  $row = [ordered]@{ processId = [int]$p.Id; processStartTime = $start.Ticks.ToString(); processStartIso = $start.ToString('o'); executable = [string]$imagePath; elevated = $elevated; windows = @($windows) }
   $identity = [AppPilotTargetProbe]::PackageIdentity($p.Handle)
   if ($identity.Count -eq 3) {
     $publisher = $pkgByFamily[$identity[1]]
-    if ($publisher) { $row.identityKind = 'packaged'; $row.packageFullName = $identity[0]; $row.packageFamily = $identity[1]; $row.applicationUserModelId = $identity[2]; $row.packagePublisher = $publisher }
+    if (-not $publisher) {
+      $pkg = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -eq $identity[1] }) | Select-Object -First 1
+      if ($pkg) { $publisher = [string]$pkg.Publisher; $pkgByFamily[$identity[1]] = $publisher }
+    }
+    $row.identityKind = 'packaged'; $row.packageFullName = $identity[0]; $row.packageFamily = $identity[1]; $row.applicationUserModelId = $identity[2]; $row.packagePublisher = if ($publisher) { $publisher } else { '' }
   }
   $records.Add([pscustomobject]$row)
 }
@@ -390,6 +423,27 @@ export async function probeAttachCandidates(query: TargetProbeQuery, probe: Targ
   let records: readonly unknown[];
   try { records = await probe(query); } catch { return refusal("TARGET_PROBE_UNAVAILABLE", "the bounded local target probe is unavailable"); }
   return boundedAttachCandidates(records);
+}
+
+/** One process's parsed windows, or an empty list when the process is already gone. */
+export type ProcessWindowProbe = Readonly<{ processStartTime: string; executable: string; identityKind?: "win32" | "packaged"; packageFamily?: string; applicationUserModelId?: string; windows: readonly TargetProbeWindow[] }>;
+/**
+ * Window-only probe for one live pid. Unlike `probeAttachCandidates` it does not refuse when the
+ * process owns no eligible window: a launcher that exited, a window owned by another process and
+ * a genuinely window-less app are different facts the launch flow must classify itself.
+ * Only malformed probe output or an unavailable probe is a refusal.
+ */
+export async function probeWindowsForProcess(processId: number, probe: TargetIdentityProbe = probeTargetIdentityOnWindows): Promise<{ ok: true; value: ProcessWindowProbe } | TargetIdentityRefusal> {
+  if (!safeInt(processId, 1, 0x7fffffff)) return refusal("TARGET_PROCESS_ID_INVALID", "target PID must be a positive safe integer");
+  let records: readonly unknown[];
+  try { records = await probe({ processId }); } catch { return refusal("TARGET_PROBE_UNAVAILABLE", "the bounded local target probe is unavailable"); }
+  if (!Array.isArray(records)) return refusal("TARGET_PROBE_INVALID", "target identity probe did not return a record list");
+  const matching = records.filter((candidate) => candidate && typeof candidate === "object" && !Array.isArray(candidate) && (candidate as Record<string, unknown>).processId === processId);
+  if (matching.length === 0) return { ok: true as const, value: Object.freeze({ processStartTime: "", executable: "", windows: Object.freeze([]) }) };
+  if (matching.length !== 1) return refusal("TARGET_AMBIGUOUS", `target is ambiguous: ${matching.length} processes match`);
+  const parsed = parseProbeProcess(matching[0]);
+  if ("ok" in parsed) return parsed;
+  return { ok: true as const, value: Object.freeze({ processStartTime: parsed.processStartTime, executable: parsed.executable, ...(parsed.identityKind ? { identityKind: parsed.identityKind } : {}), ...(parsed.packageFamily ? { packageFamily: parsed.packageFamily } : {}), ...(parsed.applicationUserModelId ? { applicationUserModelId: parsed.applicationUserModelId } : {}), windows: parsed.windows }) };
 }
 
 const MAX_INVENTORY_CANDIDATES = 64;

@@ -355,3 +355,24 @@ The one-line matrix package-list exclusion in `.github/workflows/verify.yml` is
   foreground/no owned modal; pointer points must hit the target. Capture stays strict.
 - The connected session enforces its hard action cap; invalid sessions still fall back to
   per-action human consent, a convenience downgrade rather than a silent grant.
+
+## End-to-end reliability follow-up (2026-12-12)
+
+This pass fixes the remaining false failures in the connected workflow without weakening the
+exact-target, masked-capture or journal invariants:
+
+- Launch/attach: zero-window and probe-failure facts are separated; a handoff is detected before
+  cleanup; packaged stop proofs treat an already-exited process as stopped; window resolution uses
+  the exact packaged/classic identity predicate with a deterministic created-process tie-break.
+- Identity: the probe reads the image path from the process handle, resolves a missing publisher
+  with one cached family query, and refuses incomplete packaged facts by name. PID-mode windows use
+  the inventory eligibility rules. `select_target` resolves through the catalog, and a connected
+  session never opens the picker.
+- Authority: `/connect` covers target and plan; a lost target grant is silently re-adopted inside
+  the session; grant identity is part of the task binding; approvals expire and are checked by
+  `gateEffect`; only uncertain native delivery fences; a model change suspends and resumes on the
+  same manifest.
+- Input: coordinate clicks, bounded automatic focus, retryable guardian arm expiry, truthful
+  delivered-vs-verified semantics and a recoverable baseline conflict.
+- Pixels still never enter AppPilot tool output. Grounding goes only to the guarded-vision
+  destination, and the main model receives bounded text.

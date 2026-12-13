@@ -17,6 +17,7 @@ import {
   capturePolicyFromIdentity,
   readExecutableDigest,
   probeLocalTargets,
+  probeWindowsForProcess,
   packageIdentityDigest,
   resolveTargetIdentity,
   targetAppId,
@@ -344,4 +345,17 @@ test("resolves the selected HWND exactly on a multi-window process", async () =>
   assert.equal(codes(await resolveTargetIdentity({ processId: 4242, windowHandle: "3001" }, { probe: probeOf(duplicate) })), "TARGET_MULTIPLE_WINDOWS");
   // A reused handle after a process restart keeps its own start-time refusal.
   assert.equal(codes(await resolveTargetIdentity({ processId: 4242, windowHandle: "2002", expected: { processStartTime: "638000000000000001" } }, { probe: probeOf(twoWindows) })), "TARGET_START_TIME_MISMATCH");
+});
+
+test("the window-only probe separates no-window, exited and malformed facts", async () => {
+  const windowless = await probeWindowsForProcess(4242, async () => [{ ...rawProcess(), windows: [] }]);
+  assert.equal(windowless.ok, true);
+  if (windowless.ok) { assert.deepEqual(windowless.value.windows, []); assert.equal(windowless.value.processStartTime, TICKS); }
+  const gone = await probeWindowsForProcess(4242, async () => []);
+  assert.equal(gone.ok, true);
+  if (gone.ok) { assert.deepEqual(gone.value.windows, []); assert.equal(gone.value.processStartTime, ""); }
+  const malformed = await probeWindowsForProcess(4242, async () => [{ ...rawProcess(), windows: [{ windowHandle: "0" }] }]);
+  assert.equal(malformed.ok, false);
+  const unavailable = await probeWindowsForProcess(4242, async () => { throw new Error("probe down"); });
+  assert.equal(unavailable.ok, false);
 });

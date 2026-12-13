@@ -13,7 +13,7 @@ internal sealed record GuardianControl([property: JsonPropertyName("version")] i
     [property: JsonPropertyName("targetProcessId")] int? TargetProcessId = null,
     [property: JsonPropertyName("targetProcessStartUtcTicks")] string? TargetProcessStartUtcTicks = null)
 {
-    internal static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
+    internal static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
     internal static GuardianControl Parse(byte[] bytes)
     {
         var c = NativeWire.Read<GuardianControl>(bytes, depth: 4);

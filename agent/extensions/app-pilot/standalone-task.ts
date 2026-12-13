@@ -86,6 +86,8 @@ export type AppPilotStandaloneHostFacts = Readonly<{
   destination: Readonly<{ provider: string; model: string; origin: string | null }>;
   /** Resolves the currently human-approved target, or undefined when no human target grant exists. */
   target(): AppPilotStandaloneTarget | undefined;
+  /** Live check: the exact target grant and runtime that grounded this plan are still current. */
+  targetLive?(): boolean;
 }>;
 
 export type AppPilotSimplePlanStep = Readonly<{ description: string; actions: readonly string[]; postcondition?: string }>;
@@ -283,6 +285,8 @@ export class AppPilotStandaloneTaskService {
   #revisionPending = false;
   #planApproved = false;
   #scopeApproved = false;
+  /** Earliest standing plan/scope approval expiry; re-checked before any step or effect. */
+  #approvalExpiresAt: number | undefined;
   /** One-use confirmations bind the human handle and the exact canonical action consumed later. */
   readonly #sensitive = new Map<AppPilotApprovalKind, Readonly<{ handle: AppPilotApprovalHandle; exactAction: string; operation: string }>>();
   /** Host-recorded postconditions bound to one exact receipt/step; a model claim is never accepted. */
@@ -402,6 +406,8 @@ export class AppPilotStandaloneTaskService {
     if (!activated.ok) return refusal(activated.code, activated.message);
     const decision = await this.#approval.requestHumanApproval({ kind: input.kind, binding: built.value, plan: this.#plan, scopeDigest: this.#scopeDigest!, ...(input.lifetimeMs ? { lifetimeMs: input.lifetimeMs } : {}) });
     if (!decision.approved) return refusal(decision.reason, "the actual human did not approve this exact plan/scope; no grant was taken");
+    const recordExpiry = this.#now() + (input.lifetimeMs ?? 15 * 60_000);
+    this.#approvalExpiresAt = this.#approvalExpiresAt === undefined ? recordExpiry : Math.min(this.#approvalExpiresAt, recordExpiry);
     if (input.kind === "scope") this.#scopeApproved = true;
     if (input.kind === "plan") this.#planApproved = true;
     if (input.kind === "revision") { this.#revisionPending = false; this.#planApproved = true; this.#scopeApproved = true; }
@@ -420,6 +426,8 @@ export class AppPilotStandaloneTaskService {
   startStep(stepId?: string): AppPilotStandaloneResult<AppPilotPlanProgress> {
     if (!this.#plan || !this.#progress) return refusal("PLAN_MISSING", "no sealed plan exists");
     if (!this.#planApproved || !this.#scopeApproved) return refusal("APPROVAL_REQUIRED", "plan and scope approval are required before a step can start");
+    if (!this.#approvalLive()) return refusal("APPROVAL_EXPIRED", "the plan/scope approval expired; approve the sealed plan again");
+    if (!this.#targetLive()) return refusal("TARGET_APPROVAL_STALE", "the target grant or runtime changed; select the exact target again");
     if (this.#progress.status === "approved") {
       const next = transitionAppPilotPlanStatus(this.#progress, this.#plan, "running", this.#now());
       if (!next.ok) return refusal(next.code, next.message);
@@ -449,8 +457,12 @@ export class AppPilotStandaloneTaskService {
     const recorded = this.#postconditions.get(stepId);
     const step = this.#plan.steps.find((candidate) => candidate.stepId === stepId);
     const captureOnly = !!step && step.effectCeiling.length === 1 && step.effectCeiling[0] === "capture" && step.actionCeiling.every((action) => action === "observe" || action === "capture");
-    const accepted = !!recorded && recorded.stepId === stepId && this.#receipts.some((receipt) => receipt.receiptId === recorded.receiptId) && (recorded.state === "verified" || (recorded.state === "delivered" && captureOnly));
-    if (!accepted) return refusal("POSTCONDITION_UNVERIFIED", captureOnly ? "this capture-only step needs a host-recorded delivered observation/capture or verified postcondition; receipt and postcondition stay separate" : "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
+    // Text entry cannot always be read back (custom-drawn controls). A delivered keystroke
+    // batch may complete a type/chord-only step as unverified; a click or a mixed step still
+    // needs the host-verified postcondition.
+    const inputOnly = !!step && step.actionCeiling.every((action) => action === "type" || action === "chord" || action === "wait" || action === "observe");
+    const accepted = !!recorded && recorded.stepId === stepId && this.#receipts.some((receipt) => receipt.receiptId === recorded.receiptId) && (recorded.state === "verified" || (recorded.state === "delivered" && (captureOnly || inputOnly)));
+    if (!accepted) return refusal("POSTCONDITION_UNVERIFIED", captureOnly || inputOnly ? "this step needs a host-recorded delivered or verified postcondition; receipt and postcondition stay separate" : "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
     this.#postconditions.delete(stepId);
     this.#invalidateSession();
     const completed = completeAppPilotPlanStep(this.#progress, this.#plan, stepId, this.#now());
@@ -473,6 +485,8 @@ export class AppPilotStandaloneTaskService {
    */
   gateEffect(input: AppPilotStandaloneEffectProposal): AppPilotStandaloneResult<Readonly<{ receipt: AppPilotEffectReceipt | null; legacy: boolean }>> {
     if (!this.#plan) return ok(Object.freeze({ receipt: null, legacy: true }));
+    if (!this.#approvalLive()) return refusal("APPROVAL_EXPIRED", "the plan/scope approval expired; approve the sealed plan again");
+    if (!this.#targetLive()) return refusal("TARGET_APPROVAL_STALE", "the target grant or runtime changed; select the exact target again");
     if (!this.#progress || this.#phase !== "running" && this.#progress.status !== "running") return refusal("PLAN_NOT_RUNNING", "a plan exists but is not running; the effect is blocked");
     const checked = this.#checkEffectInsideStep(input);
     if (checked) return checked;
@@ -694,9 +708,17 @@ export class AppPilotStandaloneTaskService {
     });
   }
 
-  #approvalExpiry(): number | null {
-    // The authority exposes no raw expiry; the binding lifetime is bounded by the host's grant.
-    return null;
+  #targetLive(): boolean { return this.#host.targetLive ? this.#host.targetLive() : true; }
+
+  #approvalExpiry(): number | null { return this.#approvalExpiresAt ?? null; }
+
+  /** A standing approval past its recorded expiry is no longer authority; clear it once. */
+  #approvalLive(): boolean {
+    if (this.#approvalExpiresAt === undefined || this.#now() < this.#approvalExpiresAt) return true;
+    this.#planApproved = false;
+    this.#scopeApproved = false;
+    this.#approvalExpiresAt = undefined;
+    return false;
   }
 
   #replacePlan(plan: AppPilotSealedPlan): void {

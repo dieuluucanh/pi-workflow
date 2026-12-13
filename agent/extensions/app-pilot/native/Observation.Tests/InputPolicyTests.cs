@@ -90,6 +90,7 @@ internal static class InputPolicyTests
         if (verifiedReadback.Postcondition != PostconditionState.Verified) throw new Exception("host read-back verified state was not returned");
         var failedReadback = new NativeInput(new Permit(), new FakePlatform(Entry()), new FakeGuardian(), new FakePostcondition(PostconditionState.Failed)).Execute(new("click", Frame(), 0, 30));
         if (failedReadback.Postcondition != PostconditionState.Failed) throw new Exception("host read-back failed state was not returned");
+        if (failedReadback.Delivery != InputDelivery.Delivered) throw new Exception("a sent input with changed state must stay delivered, never uncertain");
         Console.WriteLine("PASS: native input carries a separate host postcondition state; delivery and read-back are not conflated");
 
         var platform = new FakePlatform(Entry());

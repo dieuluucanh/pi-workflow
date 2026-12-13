@@ -230,6 +230,33 @@ export interface LaunchWindowRecord {
   readonly visible: boolean;
   readonly processId: number;
   readonly processStartUtcTicks: string;
+  /** Host-probed identity of the window-owning process; optional for injected test ports. */
+  readonly executable?: string;
+  readonly packageFamily?: string;
+  readonly applicationUserModelId?: string;
+}
+
+/**
+ * Pick the one window that proves the approved app identity. The exact predicate is:
+ * packaged -> same package family and AUMID; classic -> same canonical executable path.
+ * A record without identity fields may only prove itself when it is the created lifetime.
+ * Tie-break: the created process's own window wins; otherwise the result is ambiguous.
+ */
+export function chooseLaunchWindow(entry: AppPilotLaunchCatalogEntry, created: Readonly<{ processId: number; processStartUtcTicks: string }>, windows: readonly LaunchWindowRecord[]): { ok: true; value: LaunchWindowRecord } | { ok: false; code: "LAUNCH_WINDOW_NOT_FOUND" | "LAUNCH_WINDOW_AMBIGUOUS"; error: string } {
+  const sameLifetime = windows.filter((window) => typeof window.windowHandle === "string" && window.processStartUtcTicks === created.processStartUtcTicks);
+  const identity = sameLifetime.filter((window) => {
+    if (entry.identityKind === "packaged") {
+      if (window.packageFamily === undefined && window.applicationUserModelId === undefined) return window.processId === created.processId;
+      return window.packageFamily === entry.descriptor.packageFamily && window.applicationUserModelId === entry.descriptor.applicationUserModelId;
+    }
+    if (window.executable === undefined) return window.processId === created.processId;
+    return entry.executable !== undefined && normalizeLaunchExecutable(window.executable) === normalizeLaunchExecutable(entry.executable);
+  });
+  if (identity.length === 0) return { ok: false, code: "LAUNCH_WINDOW_NOT_FOUND", error: "no eligible visible window proves the approved app identity" };
+  if (identity.length === 1) return { ok: true, value: identity[0]! };
+  const createdOwned = identity.filter((window) => window.processId === created.processId);
+  if (createdOwned.length === 1) return { ok: true, value: createdOwned[0]! };
+  return { ok: false, code: "LAUNCH_WINDOW_AMBIGUOUS", error: `more than one eligible window proves the approved identity (${identity.slice(0, 8).map((window) => `pid ${window.processId} hwnd ${window.windowHandle}`).join("; ")})` };
 }
 
 export interface LaunchProcessPort {
@@ -430,7 +457,12 @@ async function launchPackagedApprovedCatalogEntry(input: {
   }
   let created: Readonly<{ processId: number; processStartUtcTicks: string }>;
   try { created = await input.packaged.activate(entry); }
-  catch (error) { return { ok: false, code: "LAUNCH_CREATE_FAILED", error: error instanceof Error ? error.message : "packaged activation failed", delivery: "not-created" }; }
+  catch (error) {
+    const message = error instanceof Error ? error.message : "packaged activation failed";
+    // A COM activation that may have run is never downgraded to a proved no-create.
+    if (message === "LAUNCH_CREATE_FAILED" || message.startsWith("LAUNCH_CREATE_FAILED:")) return { ok: false, code: "LAUNCH_CREATE_FAILED", error: message, delivery: "not-created" };
+    return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery: "created-cleanup-uncertain" };
+  }
   if (!Number.isSafeInteger(created?.processId) || created.processId < 1 || typeof created.processStartUtcTicks !== "string" || !TICKS.test(created.processStartUtcTicks) || created.processStartUtcTicks === "0") {
     return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: "packaged activation returned no bounded process lifetime identity", delivery: "created-cleanup-uncertain" };
   }
@@ -444,7 +476,9 @@ async function launchPackagedApprovedCatalogEntry(input: {
   };
   const inspection = await input.packaged.inspect(entry, created.processId).catch(() => undefined);
   if (!inspection || inspection.processStartUtcTicks !== created.processStartUtcTicks || inspection.processId !== created.processId) {
+    const handoff = await input.packaged.running(entry).catch(() => undefined);
     const delivery = await cleanup();
+    if (handoff && handoff.processId !== created.processId && delivery === "created-and-stopped") return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; attach with app_pilot_select_target`, delivery };
     return { ok: false, code: "LAUNCH_CORROBORATION_FAILED", error: "the activated package process cannot be corroborated", delivery };
   }
   if (inspection.aliasForwarder) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_ALIAS_FORWARDER", error: "activation resolved through the classic alias/forwarder instead of the approved package identity", delivery }; }
@@ -454,9 +488,21 @@ async function launchPackagedApprovedCatalogEntry(input: {
   }
   let windows: readonly LaunchWindowRecord[];
   try { windows = await input.packaged.windows(created.processId); }
-  catch (error) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_PROBE_FAILED", error: error instanceof Error ? error.message : "the created window inventory could not be probed", delivery }; }
-  const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
-  if (matching.length === 0) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_NOT_FOUND", error: "the activated package owns no eligible visible window", delivery }; }
+  catch (error) {
+    const handoff = await input.packaged.running(entry).catch(() => undefined);
+    const delivery = await cleanup();
+    if (handoff && handoff.processId !== created.processId && delivery === "created-and-stopped") return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; attach with app_pilot_select_target`, delivery };
+    return { ok: false, code: "LAUNCH_WINDOW_PROBE_FAILED", error: error instanceof Error ? error.message : "the created window inventory could not be probed", delivery };
+  }
+  const chosen = chooseLaunchWindow(entry, created, windows);
+  if (!chosen.ok && chosen.code === "LAUNCH_WINDOW_AMBIGUOUS") { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_AMBIGUOUS", error: chosen.error, delivery }; }
+  const matching = chosen.ok ? [chosen.value] : [];
+  if (matching.length === 0) {
+    const handoff = await input.packaged.running(entry).catch(() => undefined);
+    const delivery = await cleanup();
+    if (handoff && handoff.processId !== created.processId && delivery === "created-and-stopped") return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; attach with app_pilot_select_target`, delivery };
+    return { ok: false, code: "LAUNCH_WINDOW_NOT_FOUND", error: "the activated package owns no eligible visible window", delivery };
+  }
   if (matching.length > 1) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_AMBIGUOUS", error: "the activated package owns more than one eligible visible window", delivery }; }
   if (!matching[0]!.visible || !/^[1-9][0-9]{0,19}$/u.test(matching[0]!.windowHandle)) { const delivery = await cleanup(); return { ok: false, code: "LAUNCH_WINDOW_INVALID", error: "the single owned window is not a valid visible window handle", delivery }; }
   return {
@@ -590,6 +636,8 @@ export async function launchApprovedCatalogEntry(input: {
       return { ok: false, code: "LAUNCH_CREATE_FAILED", error: message, delivery: "not-created" };
     }
     const delivery = error instanceof LaunchCreateUncertain ? error.delivery : "created-cleanup-uncertain";
+    const running = input.process.running ? await input.process.running(entry).catch(() => undefined) : undefined;
+    if (running && delivery === "created-and-stopped") return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; attach with app_pilot_select_target`, delivery };
     return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery };
   }
   if (!created || !Number.isSafeInteger(created.processId) || created.processId < 1 || typeof created.processStartUtcTicks !== "string" || !TICKS.test(created.processStartUtcTicks) || created.processStartUtcTicks === "0") {
@@ -600,10 +648,12 @@ export async function launchApprovedCatalogEntry(input: {
 
   try {
     const handoffOutcome = async (createdExited: boolean): Promise<LaunchOutcome | undefined> => {
-      if (!createdExited) return undefined;
       const packagedAfter = packagedVariant && input.packaged ? await input.packaged.running(packagedVariant).catch(() => undefined) : undefined;
       const classicAfter = !packagedAfter && input.process.running ? await input.process.running(entry).catch(() => undefined) : undefined;
-      if (!packagedAfter && !classicAfter) return undefined;
+      const running = packagedAfter ?? classicAfter;
+      if (!running) return undefined;
+      // A live created process that is itself the running instance is not a handoff.
+      if (!createdExited && running.processId === created.processId) return undefined;
       const stopped = await stopOwnedLaunch({ process: input.process, processId: created.processId, processStartUtcTicks: created.processStartUtcTicks }).catch(() => undefined);
       if (!stopped || !stopped.ok) return { ok: false, code: "LAUNCH_CLEANUP_UNCERTAIN", error: "the launch handed off to an existing instance and the created lifetime stop is not proved", delivery: "created-cleanup-uncertain" };
       return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; run /app-pilot apps repair ${entry.id} or attach with app_pilot_select_target`, delivery: "created-and-stopped" };
@@ -631,10 +681,15 @@ export async function launchApprovedCatalogEntry(input: {
     try {
       windows = await input.process.windows(created.processId);
     } catch (error) {
+      const createdStill = await input.process.inspect(created.processId).catch(() => undefined);
+      const handoff = await handoffOutcome(!createdStill || createdStill.processStartUtcTicks !== created.processStartUtcTicks);
+      if (handoff) return handoff;
       const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created });
       return { ok: false, code: "LAUNCH_WINDOW_PROBE_FAILED", error: error instanceof Error ? error.message : "the created window inventory could not be probed", delivery };
     }
-    const matching = windows.filter((window) => window.processId === created.processId && window.processStartUtcTicks === created.processStartUtcTicks);
+    const chosen = chooseLaunchWindow(entry, created, windows);
+    if (!chosen.ok && chosen.code === "LAUNCH_WINDOW_AMBIGUOUS") { const delivery = await cleanupCreatedLaunch({ process: input.process, entry, created }); return { ok: false, code: "LAUNCH_WINDOW_AMBIGUOUS", error: chosen.error, delivery }; }
+    const matching = chosen.ok ? [chosen.value] : [];
     if (matching.length === 0) {
       const createdStill = await input.process.inspect(created.processId).catch(() => undefined);
       const handoff = await handoffOutcome(!createdStill || createdStill.processStartUtcTicks !== created.processStartUtcTicks);

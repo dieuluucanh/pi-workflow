@@ -249,7 +249,7 @@ test("the entry publishes an async release that awaits the helper drain", () => 
   // A stop, a model switch, and retire all drop the live scope.
   assert.match(source, /app_pilot_stop[\s\S]*?unpublishHostLiveScope/);
   assert.match(source, /model_select[\s\S]*?unpublishHostLiveScope/);
-  assert.match(source, /const retire = \(\) => \{[\s\S]*?unpublishHostLiveScope/);
+  assert.match(source, /const retire = \([^)]*\) => \{[\s\S]*?unpublishHostLiveScope/);
 });
 
 test("the extension source keeps no Workflow import", () => {

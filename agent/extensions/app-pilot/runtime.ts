@@ -3,7 +3,7 @@ import path from "node:path";
 import { AppPilotConsentAuthority, createAppPilotRoleCeiling, narrowChildConsentRequest, type ConfirmedGrantApproval, type ConsentPrompt, type ConsentRequest, type ConsentScope, type HumanCapturePolicy, type LiveRoleCeiling } from "./consent.ts";
 import { createAppPilotProviderGate, runGuardedAppPilotEffect, type AppPilotIdentityKind, type AppPilotLiveContext } from "./enforcement.ts";
 import { APP_PILOT_CONTRACT_VERSION, type AppPilotTaskIdentity } from "./contracts.ts";
-import { AppPilotClient, NativeInputNotDispatched, type HelperOptions } from "./protocol.ts";
+import { AppPilotClient, NativeInputNotDispatched, markStartupFailure, type HelperOptions } from "./protocol.ts";
 import { decodeDiscovery, decodeCapture, decodeInputFrameProbe, NATIVE_PRIVACY_COVERAGE, type ExactObservedTarget, type Response as NativeWireResponse } from "./native-wire.ts";
 import { randomBytes } from "node:crypto";
 import type { NativeGrantWire } from "./native-grant-wire.ts";
@@ -43,8 +43,8 @@ export type RuntimeHost = {
 };
 type Snapshot = { sessionId: string; cwd: string; model: string; provider: string; branch: string | null; epoch: string; generation: string };
 export type AppPilotGuardedAdapter = Readonly<{
-  run<T>(context: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object, prepare: () => Promise<T>, act: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
-  authorize(context: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object): Promise<{ allowed: boolean; reason: string }>;
+  run<T>(context: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: NonNullable<AppPilotLiveContext["handle"]>, prepare: () => Promise<T>, act: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
+  authorize(context: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: NonNullable<AppPilotLiveContext["handle"]>): Promise<{ allowed: boolean; reason: string }>;
 }>;
 
 /** Runtime owner is created only by the extension host, never from tool/model identity fields. */
@@ -138,13 +138,13 @@ export class AppPilotSessionRuntime {
         if (stage === "preflight" || stage === "journal-admission" || stage === "operation") this.#workerStage = undefined;
       },
       preflight: async (descriptor) => {
-        if (!this.#helperBinding || descriptor.path !== this.#helperBinding.path) throw new Error("AppPilot helper binding changed");
+        if (!this.#helperBinding || descriptor.path !== this.#helperBinding.path) throw markStartupFailure(new Error("AppPilot helper binding changed"), "no-spawn");
         this.#helperBinding.executable = this.#helperBinding.spawnProcess ? descriptor.path : (await this.#backend.resolveAssets(descriptor.path)).executable;
       },
       start: (descriptor) => {
         const binding = this.#helperBinding;
-        if (!binding || descriptor.path !== binding.path) throw new Error("AppPilot helper binding changed");
-        if (!binding.executable) throw new Error("AppPilot helper preflight did not resolve an executable");
+        if (!binding || descriptor.path !== binding.path) throw markStartupFailure(new Error("AppPilot helper binding changed"), "no-spawn");
+        if (!binding.executable) throw markStartupFailure(new Error("AppPilot helper preflight did not resolve an executable"), "no-spawn");
         return AppPilotClient.start({ executable: binding.executable, sessionId: this.identity.sessionId, ...(binding.spawnProcess ? { spawnProcess: binding.spawnProcess } : {}), ...(binding.platform ? { platform: binding.platform } : {}), ...(binding.arch ? { arch: binding.arch } : {}), ...(binding.cleanupGuardian ? { cleanupGuardian: binding.cleanupGuardian } : {}), onGuardianStop: () => this.invalidate(), onStage: (stage) => { this.#workerStage = stage; this.#startupStage = stage; } });
       },
       initialize: async (client) => {
@@ -158,13 +158,13 @@ export class AppPilotSessionRuntime {
     this.registerStopHook(() => this.#evidence.cleanup());
     const gate = createAppPilotProviderGate(this.authority);
     const liveContext = (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">): AppPilotLiveContext => ({ ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "" });
-    const check = async (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object) => {
+    const check = async (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: NonNullable<AppPilotLiveContext["handle"]>) => {
       if (!this.isCurrent()) return { allowed: false, reason: "STALE_RUNTIME_IDENTITY" };
       return gate({ ...liveContext(input), handle });
     };
     this.adapter = Object.freeze({
       authorize: check,
-      run: async <T>(input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: object, prepare: () => Promise<T>, act: (prepared: T, sequence: number) => Promise<void>, chunks = 1) => {
+      run: async <T>(input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: NonNullable<AppPilotLiveContext["handle"]>, prepare: () => Promise<T>, act: (prepared: T, sequence: number) => Promise<void>, chunks = 1) => {
         if (!this.#handles.has(handle)) return { allowed: false, reason: "UNKNOWN_RUNTIME_HANDLE" };
         return this.#lifecycle.runOwned(() => runGuardedAppPilotEffect(() => check(input, handle), liveContext(input), prepare, act, chunks));
       },
@@ -225,7 +225,7 @@ export class AppPilotSessionRuntime {
     return privacyMapAllows(this.#privacyMaps.get(captureId), current);
   }
   privacyMapFor(captureId: string): ApprovedPrivacyMap | undefined { return this.#privacyMaps.get(captureId); }
-  async readEvidence(captureId: string, handle: object, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }> {
+  async readEvidence(captureId: string, handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }> {
     if (!this.isCurrent()) throw new Error("STALE_RUNTIME_IDENTITY");
     const context = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
     const allowed = await this.authority.authorize(handle, context);
@@ -290,7 +290,7 @@ export class AppPilotSessionRuntime {
    *  (NO_LIVE_GRANT), while a genuinely new fenced or never-started pipeline with no consultable dead grant
    *  still fails closed as STALE_RUNTIME_IDENTITY. This only reports a reason; it never revives authority. */
   /** Probes a (normally dead) grant only to recover its refusal reason; effect/operation never authorize anything here. */
-  async retiredReason(handle: object | undefined, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation"> & Partial<Pick<AppPilotLiveContext, "effect" | "operation">>): Promise<string> {
+  async retiredReason(handle: NonNullable<AppPilotLiveContext["handle"]> | undefined, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation"> & Partial<Pick<AppPilotLiveContext, "effect" | "operation">>): Promise<string> {
     if (!handle || typeof handle !== "object") return "STALE_RUNTIME_IDENTITY";
     // The probe reports only NO_LIVE_GRANT vs STALE_RUNTIME_IDENTITY; a live grant can never survive this fence.
     const probe = await this.authority.authorize(handle, { ...input, effect: input.effect ?? "capture", operation: input.operation ?? "capture", task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "" }).catch(() => undefined);
@@ -670,6 +670,19 @@ export class AppPilotSessionRuntime {
     if (!probe) { this.invalidate(); return { allowed: false, reason: "INVALID_INPUT_FRAME_REPLY" }; }
     return { allowed: true, reason: admitted.code, probe };
   }
+  /**
+   * Raise the exact approved window before an input that requires foreground. It mints a
+   * host-owned probe frame (never the model's one-use view), then dispatches one bounded
+   * focus action under the same live grant. No app content is read and no text/point is sent.
+   */
+  async focusTarget(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ ok: boolean; reason: string }> {
+    if (!this.isCurrent()) return { ok: false, reason: "STALE_RUNTIME_IDENTITY" };
+    const probe = await this.admitNativeProbe(handle, { ...input, effect: "capture", operation: "observe" }, "app-pilot-focus-probe");
+    if (!probe.allowed || !probe.probe) return { ok: false, reason: probe.reason || "FOCUS_PROBE_DENIED" };
+    if (probe.probe.foreground) return { ok: true, reason: "ALREADY_FOREGROUND" };
+    const outcome = await this.admitNativeInput(handle, { ...input, effect: "native-action", operation: "focus" }, "app-pilot-focus", probe.probe.target, { action: "focus" });
+    return { ok: outcome.allowed && outcome.delivery === "delivered", reason: outcome.reason || (outcome.allowed ? "FOCUSED" : "FOCUS_NOT_CONFIRMED") };
+  }
   registerStopHook(hook: () => void | Promise<void>): () => void { return this.#lifecycle.registerCleanup(hook); }
   /** Strict, memoized shutdown owned by the task lifecycle. */
   stopAndDrain(reason: TaskCustodyOutcome = "shutdown"): Promise<void> {
@@ -718,14 +731,16 @@ export type AppPilotNativeInputExpectation = Readonly<{
   payloadDigest: string;
 }>;
 export type AppPilotNodeCapabilityFactory = Readonly<{
-  observeNative(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, deliver: (observation: unknown) => Promise<unknown>, signal?: AbortSignal): Promise<{ allowed: boolean; reason: string; delivered?: unknown }>;
+  observeNative(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, deliver: (observation: unknown) => Promise<unknown>, signal?: AbortSignal): Promise<{ allowed: boolean; reason: string; delivered?: unknown }>;
   /** Non-pixel authenticated discovery over the existing guardian-bound worker; no capture or disclosure. */
-  observeUi(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string): Promise<{ allowed: boolean; reason: string; discovery?: unknown }>;
-  observe<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
-  disclose<T>(handle: object, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
-  act<T>(handle: object, operation: AppPilotLiveContext["operation"], target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, perform: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
+  observeUi(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string): Promise<{ allowed: boolean; reason: string; discovery?: unknown }>;
+  observe<T>(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
+  disclose<T>(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, deliver: (prepared: T) => Promise<void>): Promise<{ allowed: boolean; reason: string }>;
+  act<T>(handle: NonNullable<AppPilotLiveContext["handle"]>, operation: AppPilotLiveContext["operation"], target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, prepare: () => Promise<T>, perform: (prepared: T, sequence: number) => Promise<void>, chunks?: number): Promise<{ allowed: boolean; reason: string }>;
+  /** Raise the exact approved window before an input that requires foreground. */
+  focusTarget?(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ ok: boolean; reason: string }>;
   actNative(handle: NonNullable<AppPilotLiveContext["handle"]>, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">, frame: string, intent: InputIntent, expected?: AppPilotNativeInputExpectation): Promise<NativeInputOutcome>;
-  lookupEvidence(handle: object, captureId: string, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }>;
+  lookupEvidence(handle: NonNullable<AppPilotLiveContext["handle"]>, captureId: string, target: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ metadata: EvidenceMetadata; bytes: Buffer }>;
   parentSafeReference(metadata: EvidenceMetadata): Readonly<{ captureId: string; sha256: string; frameId: string; observedFrameId: string; actionId: string; outcome: EvidenceMetadata["outcome"]; width: number; height: number; bounds: EvidenceMetadata["bounds"]; createdAt: number }>;
 }>;
 
@@ -785,6 +800,7 @@ async function probeWithHandoffWait(
 /** Concrete Node composition for provider boundaries; effect classes are selected here, not from model claims. */
 export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRuntime): AppPilotNodeCapabilityFactory {
   return Object.freeze({
+    focusTarget: (handle, target) => runtime.focusTarget(handle, target),
     observeNative: (handle, target, frame, deliver, signal) => runtime.runOwnedForLifecycle<{ allowed: boolean; reason: string; delivered?: unknown }>(async () => {
       const context = { ...target, effect: "capture" as const, operation: "capture" as const };
       const allowed = async () => {

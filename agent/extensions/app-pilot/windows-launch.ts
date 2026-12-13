@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 import { probeLaunchFile } from "./launch-candidates.ts";
 import type { AppPilotLaunchCatalogEntry, LaunchObservedIdentity } from "./launch-catalog.ts";
 import { LaunchCreateUncertain, type LaunchIdentityGuard, type LaunchProcessInspection, type LaunchProcessPort, type LaunchWindowRecord, type PackagedLaunchInspection, type PackagedLaunchPort } from "./launch-flow.ts";
-import { probeAttachCandidates, probeTargetIdentityOnWindows } from "./target-identity.ts";
+import { probeTargetIdentityOnWindows, probeWindowsForProcess } from "./target-identity.ts";
 
 const execFileAsync = promisify(execFile);
 const POWERSHELL = process.env.SystemRoot
@@ -148,7 +148,14 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       const child = spawn(request.executable, [...request.args], { shell: false, windowsHide: false, detached: false, stdio: "ignore" });
       const processId = child.pid;
       if (!processId) { child.kill(); throw new Error("LAUNCH_CREATE_FAILED"); }
-      const ticks = await processStartTicks(processId);
+      const ticks = await (async (): Promise<string | undefined> => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt > 0) await new Promise<void>((resolve) => { setTimeout(resolve, 100); });
+          const value = await processStartTicks(processId);
+          if (value) return value;
+        }
+        return undefined;
+      })();
       if (!ticks) {
         let delivery: "created-and-stopped" | "created-cleanup-uncertain" = "created-cleanup-uncertain";
         try {
@@ -172,14 +179,13 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       const deadline = Date.now() + WINDOW_WAIT_MS;
       let probeFailure: string | undefined;
       for (;;) {
-        const probed = await probeAttachCandidates({ processId }).catch((error: unknown) => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE", message: error instanceof Error ? error.message : "probe failed" }));
-        if (probed.ok && probed.value.length) {
-          return Object.freeze(probed.value.map((candidate) => Object.freeze({ windowHandle: candidate.windowHandle, visible: true, processId: candidate.processId, processStartUtcTicks: candidate.processStartUtcTicks })));
+        const probed = await probeWindowsForProcess(processId).catch((error: unknown) => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE", message: error instanceof Error ? error.message : "probe failed" }));
+        if (probed.ok && probed.value.windows.length) {
+          return Object.freeze(probed.value.windows.map((window) => Object.freeze({ windowHandle: window.windowHandle, visible: true, processId, processStartUtcTicks: probed.value.processStartTime, ...(probed.value.executable ? { executable: probed.value.executable } : {}), ...(probed.value.packageFamily ? { packageFamily: probed.value.packageFamily } : {}), ...(probed.value.applicationUserModelId ? { applicationUserModelId: probed.value.applicationUserModelId } : {}) })));
         }
         if (!probed.ok) probeFailure = probed.code;
         if (Date.now() >= deadline) {
-          // A refused probe is not the same fact as an app that has no window; the
-          // launch flow must not report the latter as an exited/absent window.
+          // A malformed/unavailable probe is not the same fact as an app with no window.
           if (probeFailure) throw new Error(`LAUNCH_WINDOW_PROBE_FAILED: ${probeFailure}`);
           return Object.freeze([]);
         }
@@ -195,14 +201,19 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       if (!entry.executable) return undefined;
       let records: readonly unknown[];
       try { records = await probeTargetIdentityOnWindows({ executable: entry.executable }); } catch { return undefined; }
+      // One app may own several processes (Electron/Office). Aggregate their windows instead
+      // of letting a window-less sibling hide the instance that owns the real window.
+      let first: Readonly<{ processId: number; processStartUtcTicks: string }> | undefined;
+      let windowCount = 0;
       for (const record of Array.isArray(records) ? records : []) {
         if (!record || typeof record !== "object") continue;
         const row = record as Record<string, unknown>;
         if (!Number.isSafeInteger(row.processId) || (row.processId as number) < 1) continue;
         if (typeof row.processStartTime !== "string" || !/^[1-9][0-9]{0,19}$/u.test(row.processStartTime)) continue;
-        return Object.freeze({ processId: row.processId as number, processStartUtcTicks: row.processStartTime, windowCount: Array.isArray(row.windows) ? row.windows.length : 0 });
+        if (!first) first = { processId: row.processId as number, processStartUtcTicks: row.processStartTime };
+        windowCount += Array.isArray(row.windows) ? row.windows.length : 0;
       }
-      return undefined;
+      return first ? Object.freeze({ ...first, windowCount }) : undefined;
     },
     async proveStopped(processId: number, processStartUtcTicks: string) {
       const current = await inspectProcess(processId);
@@ -291,16 +302,19 @@ export function parseInspectQuery(text: string, processId: number, entry: AppPil
 }
 
 /** Pure, package-free process re-inspection for stop/proveStopped. */
-async function inspectPackagedProcess(processId: number): Promise<Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }>> {
+async function inspectPackagedProcess(processId: number): Promise<Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }> | undefined> {
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    `$p = Get-Process -Id ${processId} -ErrorAction Stop`,
+    `$p = Get-Process -Id ${processId} -ErrorAction SilentlyContinue`,
+    "if (-not $p) { return }",
     "$path = $p.Path",
     "if ([string]::IsNullOrWhiteSpace($path)) { throw 'LAUNCH_PACKAGE_QUERY_FAILED' }",
     "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $path } | ConvertTo-Json -Compress",
   ].join("; ");
   try {
-    const parsed = parseInspectProcessQuery(await runPowerShell(script), processId);
+    const text = await runPowerShell(script);
+    if (!String(text).trim()) return undefined;
+    const parsed = parseInspectProcessQuery(text, processId);
     if (!parsed) throw new Error("LAUNCH_PACKAGE_QUERY_FAILED");
     return parsed;
   } catch {
@@ -319,16 +333,16 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
         "$ErrorActionPreference = 'Stop'",
         PACKAGE_IDENTITY_PINVOKE,
         `$aumid = '${escapePowerShell(aumid)}'`,
-        "$found = $null",
+        "$found = @()",
         "foreach ($p in @(Get-Process)) {",
         "  try {",
         "    $sb = [System.Text.StringBuilder]::new(256)",
         "    $len = [uint32]256",
         "    $hr = [AppPilotProcessIdentity]::GetApplicationUserModelId($p.Handle, [ref]$len, $sb)",
-        "    if ($hr -eq 0 -and $sb.ToString() -ieq $aumid) { $found = $p; break }",
+        "    if ($hr -eq 0 -and $sb.ToString() -ieq $aumid) { $found += $p }",
         "  } catch { }",
         "}",
-        "if ($found) { [pscustomobject]@{ processId = $found.Id; ticks = [string]$found.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress }",
+        "if ($found.Count -gt 0) { $p = $found | Sort-Object StartTime | Select-Object -First 1; [pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; instances = $found.Count } | ConvertTo-Json -Compress }",
       ].join("; ");
       let text: string;
       try { text = await runPowerShell(script); } catch { throw Object.assign(new Error("LAUNCH_PACKAGE_QUERY_FAILED"), { code: "LAUNCH_PACKAGE_QUERY_FAILED" }); }
@@ -377,8 +391,8 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
       const deadline = Date.now() + WINDOW_WAIT_MS;
       let probeFailure: string | undefined;
       for (;;) {
-        const probed = await probeAttachCandidates({ processId }).catch((error: unknown) => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE", message: error instanceof Error ? error.message : "probe failed" }));
-        if (probed.ok && probed.value.length) return Object.freeze(probed.value.map((candidate) => Object.freeze({ windowHandle: candidate.windowHandle, visible: true, processId: candidate.processId, processStartUtcTicks: candidate.processStartUtcTicks })));
+        const probed = await probeWindowsForProcess(processId).catch((error: unknown) => ({ ok: false as const, code: "TARGET_PROBE_UNAVAILABLE", message: error instanceof Error ? error.message : "probe failed" }));
+        if (probed.ok && probed.value.windows.length) return Object.freeze(probed.value.windows.map((window) => Object.freeze({ windowHandle: window.windowHandle, visible: true, processId, processStartUtcTicks: probed.value.processStartTime, ...(probed.value.executable ? { executable: probed.value.executable } : {}), ...(probed.value.packageFamily ? { packageFamily: probed.value.packageFamily } : {}), ...(probed.value.applicationUserModelId ? { applicationUserModelId: probed.value.applicationUserModelId } : {}) })));
         if (!probed.ok) probeFailure = probed.code;
         if (Date.now() >= deadline) { if (probeFailure) throw new Error(`LAUNCH_WINDOW_PROBE_FAILED: ${probeFailure}`); return Object.freeze([]); }
         await new Promise<void>((resolve) => { setTimeout(resolve, POLL_MS); });
@@ -387,8 +401,9 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
     async stop(processId: number, processStartUtcTicks: string) {
       let current: Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }> | undefined;
       try { current = await inspectPackagedProcess(processId); } catch { return; }
-      if (current && current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
-      if (current) process.kill(processId);
+      if (!current) return;
+      if (current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
+      process.kill(processId);
     },
     async proveStopped(processId: number, processStartUtcTicks: string) {
       try {
