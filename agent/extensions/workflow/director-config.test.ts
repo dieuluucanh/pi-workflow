@@ -133,3 +133,70 @@ test("providerRetries defaults to one and is clamped to 0..2", () => {
     fs.rmSync(tmp.root, { recursive: true, force: true });
   }
 });
+
+test("engine selector: absent defaults to legacy, both values are valid", () => {
+  const tmp = layout();
+  try {
+    const absent = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(absent.config.engine, "legacy");
+    assert.equal(absent.engineSelector.state, "absent");
+    assert.equal(absent.engineSelector.effective, "legacy");
+
+    writeSettings(directorConfigPaths(tmp.cwd, tmp.agentDir).global, {
+      engine: "supervisor",
+    });
+    const optIn = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(optIn.config.engine, "supervisor");
+    assert.equal(optIn.engineSelector.state, "valid");
+    assert.equal(optIn.engineSelector.raw, "supervisor");
+    assert.equal(optIn.diagnostics.length, 0);
+
+    // Project settings keep the existing precedence over global.
+    writeSettings(directorConfigPaths(tmp.cwd, tmp.agentDir).project, {
+      engine: "legacy",
+    });
+    assert.equal(readDirectorConfig(tmp.cwd, tmp.agentDir).config.engine, "legacy");
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("engine selector: invalid value falls back once and never selects supervisor", () => {
+  const tmp = layout();
+  try {
+    writeSettings(directorConfigPaths(tmp.cwd, tmp.agentDir).global, {
+      engine: "parallel",
+    });
+    const resolved = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(resolved.config.engine, "legacy");
+    assert.equal(resolved.engineSelector.state, "invalid");
+    assert.equal(resolved.engineSelector.raw, "parallel");
+    assert.equal(
+      resolved.diagnostics.filter((line) => line.includes("engine")).length,
+      1,
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("engine selector: an unreadable settings file is not 'absent'", () => {
+  const tmp = layout();
+  try {
+    fs.writeFileSync(
+      directorConfigPaths(tmp.cwd, tmp.agentDir).project,
+      "{ not json",
+      "utf8",
+    );
+    const resolved = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(resolved.config.engine, "legacy");
+    assert.equal(resolved.engineSelector.state, "unreadable");
+    assert.equal(
+      resolved.diagnostics.filter((line) => line.includes("engine") || line.includes("could not be read"))
+        .length,
+      1,
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});

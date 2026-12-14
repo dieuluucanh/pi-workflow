@@ -698,6 +698,36 @@ export function reportRowsAllAccepted(report: WorkflowReport): boolean {
 }
 
 /**
+ * Identity of one terminal report the Orchestrator writes for its native run.
+ * Dedupe is by this exact identity, never by a run-id prefix: a prior
+ * `failed` backstop must not hide a later valid recovered `run_end`, and a
+ * late duplicate from an old turn is not mistaken for the current one.
+ */
+export interface TerminalReportIdentity {
+  runId: string;
+  kind: "run_end" | "failed";
+  attemptId?: string;
+  turnToken?: string;
+  revision?: number;
+}
+
+/** True only when the exact same terminal receipt was already written. */
+export function isDuplicateTerminalReport(
+  existing: readonly TerminalReportIdentity[],
+  next: TerminalReportIdentity,
+): boolean {
+  return existing.some(
+    (entry) =>
+      entry.runId === next.runId &&
+      entry.attemptId === next.attemptId &&
+      entry.turnToken === next.turnToken &&
+      entry.revision === next.revision &&
+      (entry.kind === "run_end" ||
+        (entry.kind === "failed" && next.kind === "failed")),
+  );
+}
+
+/**
  * Validate a terminal native proof against every authority the parent has:
  * the joined native run id, the roster it sampled through the nested port and
  * the report's own roster. Missing or mismatched proof is refused; it is never
@@ -705,41 +735,37 @@ export function reportRowsAllAccepted(report: WorkflowReport): boolean {
  */
 export function validateNativeRunProof(input: {
   proof: NativeRunProof | undefined;
-  expectedRunId?: string;
-  observed?: {
-    nativeRunId?: string;
-    rows?: Array<{ ref: string; status: string }>;
-    allAccepted?: boolean;
+  /** Exact joined native run identity. Absence is a refusal, not a wildcard. */
+  expectedRunId: string;
+  /** Independently read native state. Absence is a tracking failure. */
+  observed: {
+    nativeRunId: string;
+    rows: Array<{ ref: string; status: string }>;
+    allAccepted: boolean;
   };
-  reportRows?: Array<{ ref: string; status: string }>;
+  reportRows: Array<{ ref: string; status: string }>;
 }): DirectorProtocolValidation<NativeRunProof> {
   const proof = input.proof;
   if (!proof) return { ok: false, reason: "native proof is missing" };
-  if (
-    input.expectedRunId !== undefined &&
-    proof.nativeRunId !== input.expectedRunId
-  ) {
+  if (!input.expectedRunId) {
+    return { ok: false, reason: "no joined native run identity" };
+  }
+  if (proof.nativeRunId !== input.expectedRunId) {
     return { ok: false, reason: "native proof belongs to another run" };
   }
-  if (
-    input.observed?.nativeRunId !== undefined &&
-    proof.nativeRunId !== input.observed.nativeRunId
-  ) {
+  if (proof.nativeRunId !== input.observed.nativeRunId) {
     return { ok: false, reason: "native proof does not match the observed run" };
   }
-  if (
-    input.observed?.rows !== undefined &&
-    !sameRoster(proof.rows, input.observed.rows)
-  ) {
+  if (!sameRoster(proof.rows, input.observed.rows)) {
     return { ok: false, reason: "native proof does not match the observed roster" };
   }
-  if (
-    input.observed?.allAccepted !== undefined &&
-    proof.allAccepted !== input.observed.allAccepted
-  ) {
+  if (proof.allAccepted !== input.observed.allAccepted) {
     return { ok: false, reason: "native proof contradicts the observed outcome" };
   }
-  if (input.reportRows !== undefined && !sameRoster(proof.rows, input.reportRows)) {
+  if (input.observed.rows.length === 0) {
+    return { ok: false, reason: "the observed native roster is empty" };
+  }
+  if (!sameRoster(proof.rows, input.reportRows)) {
     return { ok: false, reason: "native proof does not match the report roster" };
   }
   if (proof.rows.length === 0) {

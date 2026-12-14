@@ -404,6 +404,13 @@ export function situationBrief(
       : { quotaExhausted: input.quotaExhausted }),
     paused,
     hasSession: sessionId !== undefined,
+    // The brief is model-facing, and it must not advertise a verb the
+    // runtime refuses under the same facts (C07): unresolved custody fences
+    // every successor writer and a model skip.
+    actor: "model",
+    custodyUnconfirmed:
+      row.custodyBlocker !== undefined &&
+      row.custodyBlocker.phase !== "released",
   });
   const legalActions = recoveryRelevant
     ? mergeAdmissionActions(baseActions, admission)

@@ -20,6 +20,7 @@ import {
   parseDirectorCommitRequest,
   readChildLastAssistant,
   validateNativeRunProof,
+  isDuplicateTerminalReport,
   validateQuestionAnswers,
   type WorkflowQuestion,
   type WorkflowReport,
@@ -273,35 +274,67 @@ test("A07 native proof: exact roster required, subset/duplicate/foreign refused"
     ],
     allAccepted: true,
   };
+  const observed = {
+    nativeRunId: "native-run-1",
+    rows: proof.rows,
+    allAccepted: true,
+  };
+  const base = {
+    proof,
+    expectedRunId: "native-run-1",
+    observed,
+    reportRows: proof.rows,
+  };
+  assert.equal(validateNativeRunProof(base).ok, true);
+  // Missing proof, joined identity, observation or report roster all refuse:
+  // absence is never a wildcard.
+  assert.equal(validateNativeRunProof({ ...base, proof: undefined }).ok, false);
   assert.equal(
-    validateNativeRunProof({
-      proof,
-      expectedRunId: "native-run-1",
-      observed: { nativeRunId: "native-run-1", rows: proof.rows, allAccepted: true },
-      reportRows: proof.rows,
-    }).ok,
-    true,
+    validateNativeRunProof({ ...base, expectedRunId: "native-run-2" }).ok,
+    false,
   );
-  assert.equal(validateNativeRunProof({ proof: undefined }).ok, false);
   assert.equal(
-    validateNativeRunProof({ proof, expectedRunId: "native-run-2" }).ok,
+    validateNativeRunProof({ ...base, expectedRunId: "" }).ok,
     false,
   );
   assert.equal(
     validateNativeRunProof({
-      proof,
-      observed: { rows: [{ ref: "1", status: "accepted" }] },
+      ...base,
+      observed: { ...observed, nativeRunId: "other" },
     }).ok,
     false,
   );
   assert.equal(
     validateNativeRunProof({
+      ...base,
+      observed: { ...observed, rows: [{ ref: "1", status: "accepted" }] },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({
+      ...base,
+      observed: { ...observed, allAccepted: false },
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({
+      ...base,
+      reportRows: [{ ref: "1", status: "accepted" }],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    validateNativeRunProof({
+      ...base,
       proof: { ...proof, rows: [proof.rows[0]!, proof.rows[0]!] },
     }).ok,
     false,
   );
   assert.equal(
     validateNativeRunProof({
+      ...base,
       proof: {
         ...proof,
         rows: [
@@ -313,11 +346,52 @@ test("A07 native proof: exact roster required, subset/duplicate/foreign refused"
     false,
   );
   assert.equal(
-    validateNativeRunProof({ proof: { ...proof, allAccepted: false } }).ok,
+    validateNativeRunProof({ ...base, proof: { ...proof, allAccepted: false } })
+      .ok,
     false,
   );
+});
+
+test("C10 terminal report dedupe is by exact receipt identity", () => {
+  const failed = {
+    runId: "run-1",
+    kind: "failed" as const,
+    attemptId: "a-1",
+    turnToken: "t-1",
+    revision: 3,
+  };
+  // An exact repeat of the same failed backstop is a duplicate.
+  assert.equal(isDuplicateTerminalReport([failed], failed), true);
+  // A recovered run_end for the SAME attempt/turn is NOT hidden.
   assert.equal(
-    validateNativeRunProof({ proof, reportRows: [proof.rows[0]!] }).ok,
+    isDuplicateTerminalReport([failed], { ...failed, kind: "run_end" }),
+    false,
+  );
+  // Once the run_end is durable, any repeat is a duplicate.
+  assert.equal(
+    isDuplicateTerminalReport(
+      [failed, { ...failed, kind: "run_end" }],
+      { ...failed, kind: "run_end" },
+    ),
+    true,
+  );
+  // A late duplicate from an OLD turn (different revision) is a different
+  // identity and cannot be mistaken for the current receipt.
+  assert.equal(
+    isDuplicateTerminalReport([{ ...failed, kind: "run_end" }], {
+      ...failed,
+      kind: "run_end",
+      revision: 4,
+    }),
+    false,
+  );
+  // The same report id from another run never suppresses this run.
+  assert.equal(
+    isDuplicateTerminalReport([{ ...failed, kind: "run_end" }], {
+      ...failed,
+      kind: "run_end",
+      runId: "run-2",
+    }),
     false,
   );
 });

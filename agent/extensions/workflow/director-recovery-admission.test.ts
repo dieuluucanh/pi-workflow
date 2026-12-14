@@ -47,6 +47,7 @@ function admission(
   rows: Array<Partial<DirectorMilestone>>,
   input: Parameters<typeof directorRecoveryAdmission>[2] = {
     maxRevisions: 3,
+    actor: "model",
   },
 ): DirectorRecoveryAdmission {
   return directorRecoveryAdmission(run(rows), "1", input);
@@ -89,7 +90,7 @@ test("the incident shape admits resume for an in-place re-review", () => {
         ],
       },
     ],
-    { maxRevisions: 3, hasSession: true },
+    { maxRevisions: 3, hasSession: true, actor: "model" },
   );
   assert.ok(table.admitted.includes("resume"));
   // No retained Planner: delegate-review and feedback name the resume route.
@@ -110,7 +111,7 @@ test("a retained Planner admits delegate-review and feedback", () => {
         feedbackRounds: 1,
       },
     ],
-    { maxRevisions: 3, childPhase: "plan_ready" },
+    { maxRevisions: 3, childPhase: "plan_ready", actor: "model" },
   );
   assert.ok(table.admitted.includes("delegate-review"));
   assert.ok(table.admitted.includes("feedback"));
@@ -125,7 +126,7 @@ test("the re-review budget is the existing revision cap and names skip/abort", (
         reviewRetries: 3,
       },
     ],
-    { maxRevisions: 3 },
+    { maxRevisions: 3, actor: "model" },
   );
   assert.equal(table.admitted.includes("resume"), false);
   assert.match(refusedText(table, "resume"), /review_budget_spent/);
@@ -153,6 +154,7 @@ test("a failed row with no recorded session is told to retry, not resume", () =>
   const withSession = admission([{ status: "failed" }], {
     maxRevisions: 3,
     hasSession: true,
+    actor: "model",
   });
   assert.ok(withSession.admitted.includes("resume"));
 });
@@ -161,6 +163,7 @@ test("a paused run lists only runnable verbs", () => {
   const table = admission([{ status: "failed" }], {
     maxRevisions: 3,
     paused: true,
+    actor: "model",
   });
   assert.deepEqual(table.admitted, ["resume", "skip", "abort"]);
   for (const verb of ["retry", "feedback", "delegate-review", "dispatch", "approve"]) {
@@ -171,7 +174,7 @@ test("a paused run lists only runnable verbs", () => {
 test("an exhausted quota refuses recovery and names the profile switch", () => {
   const table = admission(
     [{ status: "plan_ready", reviewVerdict: "failed" }],
-    { maxRevisions: 3, quotaExhausted: true },
+    { maxRevisions: 3, quotaExhausted: true, actor: "model" },
   );
   assert.equal(table.admitted.includes("resume"), false);
   assert.match(refusedText(table, "resume"), /operator_recovery_required/);
@@ -203,6 +206,7 @@ test("no open row state has zero legal actions", () => {
             maxRevisions: 3,
             ...(childPhase === undefined ? {} : { childPhase }),
             hasSession,
+            actor: "model",
           });
           assert.ok(
             table.admitted.length > 0,
@@ -240,6 +244,7 @@ test("A08 every verb is classified exactly once in every row state", () => {
     for (const paused of [false, true]) {
       for (const custodyUnconfirmed of [false, true]) {
         const table = admission([{ status }], {
+          actor: "model",
           maxRevisions: 3,
           paused,
           custodyUnconfirmed,
@@ -277,16 +282,26 @@ test("A08 unconfirmed custody refuses successor writers only", () => {
   const table = admission([{ status: "pending" }], {
     maxRevisions: 3,
     custodyUnconfirmed: true,
+    actor: "model",
   });
   assert.equal(table.admitted.includes("dispatch"), false);
   assert.match(refusedText(table, "dispatch"), /custody_unconfirmed/);
-  assert.ok(table.admitted.includes("skip"));
+  // A skip under unresolved custody is an explicit operator decision.
+  assert.equal(table.admitted.includes("skip"), false);
+  assert.match(refusedText(table, "skip"), /custody_unconfirmed/);
   assert.ok(table.admitted.includes("abort"));
+  const operator = admission([{ status: "pending" }], {
+    maxRevisions: 3,
+    custodyUnconfirmed: true,
+    actor: "operator",
+  });
+  assert.ok(operator.admitted.includes("skip"));
 
   const failed = admission([{ status: "failed" }], {
     maxRevisions: 3,
     hasSession: true,
     custodyUnconfirmed: true,
+    actor: "model",
   });
   assert.equal(failed.admitted.includes("resume"), false);
   assert.match(refusedText(failed, "resume"), /custody_unconfirmed/);
@@ -296,6 +311,7 @@ test("A08 unconfirmed custody refuses successor writers only", () => {
 test("A08 an unknown milestone refuses rather than admits", () => {
   const table = directorRecoveryAdmission(run([{ status: "pending" }]), "9", {
     maxRevisions: 3,
+    actor: "model",
   });
   assert.deepEqual(table.admitted, []);
   assert.match(refusedText(table, "retry"), /milestone_unknown/);

@@ -950,3 +950,40 @@ test("profile editor: Director tab precedes Planner and Default stays last", asy
     await b.cleanup();
   }
 });
+
+test("handoff: engine=supervisor pins the run and persists the v3 envelope", async () => {
+  const b = await boot({ hasUI: true, customAnswer: approveAnswer() });
+  try {
+    fs.mkdirSync(path.join(b.cwd, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(b.cwd, ".pi", "settings.json"),
+      JSON.stringify({ workflow: { director: { engine: "supervisor" } } }),
+      "utf8",
+    );
+    const planPath = path.join(
+      b.cwd,
+      ".pi",
+      "plans",
+      `${getUtcDateTimePrefix()}-director-roadmap.md`,
+    );
+    await approveRoadmap(b, planPath);
+    assert.equal(persistedMode(b.pi), "director");
+    const entry = [...b.pi.entries]
+      .reverse()
+      .find((item) => item.type === "workflow");
+    const envelope = (entry?.data as { directorRun?: any })?.directorRun;
+    assert.equal(envelope?.version, 3, "the canonical envelope is persisted");
+    assert.equal(envelope?.engine, "supervisor");
+    assert.match(String(envelope?.record?.run?.runId), /^director-/);
+    assert.equal(envelope?.record?.run?.phase, "ready");
+    // The legacy mechanical start prompt is not sent over the Supervisor lane.
+    assert.equal(
+      followUps(b.pi).some((send) =>
+        String(send.content).includes("Call director_start"),
+      ),
+      false,
+    );
+  } finally {
+    await b.cleanup();
+  }
+});

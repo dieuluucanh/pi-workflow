@@ -742,6 +742,12 @@ export function beginPlanner(
         }),
         currentAttemptId: attemptId,
         currentTurnToken: input.turnToken ?? `${attemptId}.1`,
+        // A new attempt is a new child (and a new branch): the previous
+        // child's settlement cursor and consumed turn identify entries that do
+        // not exist here, and a colliding entry id would silently hide this
+        // attempt's own report.
+        settlementCursor: undefined,
+        consumedTurnToken: undefined,
         ...(input.nodeId === undefined ? {} : { plannerNodeId: input.nodeId }),
         startedAt: current.startedAt ?? Date.now(),
       })),
@@ -1052,6 +1058,10 @@ export function beginOrchestrator(
         }),
         currentAttemptId: attemptId,
         currentTurnToken: turnToken,
+        // New attempt, new child branch: never inherit the Planner's (or an
+        // older Orchestrator's) settlement cursor.
+        settlementCursor: undefined,
+        consumedTurnToken: undefined,
         ...(input.nodeId === undefined
           ? {}
           : { orchestratorNodeId: input.nodeId }),
@@ -1532,6 +1542,12 @@ function restoreNativeReceipt(
   ) {
     return {};
   }
+  // A terminal receipt must be internally consistent: unique refs and every
+  // row accepted. A tampered/incoherent receipt is dropped, so the row is
+  // readable history but can never authorize acceptance after restore.
+  const refs = new Set(rows.map((row) => row.ref));
+  if (refs.size !== rows.length) return {};
+  if (rows.some((row) => row.status !== "accepted")) return {};
   return {
     nativeReceipt: {
       nativeRunId,

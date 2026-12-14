@@ -25,9 +25,18 @@ export const DIRECTOR_SETTINGS_KEY = "director";
 
 export type DirectorGate = "roadmap" | "milestone";
 
+/**
+ * Which Director coordination engine a FRESH run uses. It is pinned to the
+ * run at authorization and never swapped mid-run. The default stays on the
+ * hardened legacy lane until live parity is accepted.
+ */
+export type DirectorEngine = "legacy" | "supervisor";
+
 export interface DirectorConfig {
   /** `roadmap` = one human approval up front; `milestone` = per Plan N. */
   gate: DirectorGate;
+  /** Fresh-run engine. An absent/invalid setting never selects Supervisor. */
+  engine: DirectorEngine;
   maxMilestones: number;
   /**
    * Silence window for a Director child turn. This is NOT a total attempt
@@ -41,6 +50,7 @@ export interface DirectorConfig {
 
 export const DEFAULT_DIRECTOR_CONFIG: DirectorConfig = {
   gate: "roadmap",
+  engine: "legacy",
   maxMilestones: 12,
   stallTimeoutMs: DEFAULT_STALL_TIMEOUT_MS,
   providerRetries: 1,
@@ -63,6 +73,18 @@ export function directorConfigPaths(
 
 export type DirectorConfigSource = "global" | "project";
 
+/**
+ * How the engine selector was resolved. `unreadable` means a settings file
+ * exists but could not be read/parsed; it is distinct from `absent`.
+ */
+export interface DirectorEngineSelector {
+  state: "absent" | "valid" | "invalid" | "unreadable";
+  /** The raw value when one was present (even invalid). */
+  raw?: unknown;
+  /** The effective fresh-run engine (never `supervisor` by accident). */
+  effective: DirectorEngine;
+}
+
 export interface ResolvedDirectorConfig {
   config: DirectorConfig;
   sources: {
@@ -70,6 +92,8 @@ export interface ResolvedDirectorConfig {
     project: boolean;
   };
   diagnostics: string[];
+  /** Selector validity, separate from the effective value. */
+  engineSelector: DirectorEngineSelector;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -134,6 +158,38 @@ export function readDirectorConfig(
     ...(project?.value ?? {}),
   };
   const diagnostics: string[] = [];
+  // A file that exists but did not parse is unreadable, not absent. This is
+  // reported so a bound Supervisor run can block instead of falling back.
+  const settingsUnreadable =
+    (global === undefined && fs.existsSync(paths.global)) ||
+    (project === undefined && fs.existsSync(paths.project));
+  let engine: DirectorEngine = DEFAULT_DIRECTOR_CONFIG.engine;
+  let engineSelector: DirectorEngineSelector = settingsUnreadable
+    ? { state: "unreadable", effective: engine }
+    : { state: "absent", effective: engine };
+  if (merged.engine !== undefined) {
+    if (merged.engine === "legacy" || merged.engine === "supervisor") {
+      engine = merged.engine;
+      engineSelector = {
+        state: "valid",
+        raw: merged.engine,
+        effective: engine,
+      };
+    } else {
+      diagnostics.push(
+        `${DIRECTOR_SETTINGS_KEY}.engine must be "legacy" or "supervisor"; using "legacy".`,
+      );
+      engineSelector = {
+        state: "invalid",
+        raw: merged.engine,
+        effective: engine,
+      };
+    }
+  } else if (settingsUnreadable) {
+    diagnostics.push(
+      `${DIRECTOR_SETTINGS_KEY} settings could not be read; using the legacy Director engine.`,
+    );
+  }
   let gate: DirectorGate = DEFAULT_DIRECTOR_CONFIG.gate;
   if (merged.gate !== undefined) {
     if (merged.gate === "roadmap" || merged.gate === "milestone") {
@@ -147,6 +203,7 @@ export function readDirectorConfig(
   return {
     config: {
       gate,
+      engine,
       maxMilestones: numberField(
         merged,
         "maxMilestones",
@@ -177,5 +234,6 @@ export function readDirectorConfig(
       project: project?.present === true,
     },
     diagnostics,
+    engineSelector,
   };
 }

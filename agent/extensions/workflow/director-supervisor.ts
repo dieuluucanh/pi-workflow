@@ -18,6 +18,7 @@ import {
 } from "./director-protocol.ts";
 import {
   closeDirectorMilestone,
+  directorCommandTransition,
   restoreDirectorRunOutcome,
   type DirectorMilestone,
   type DirectorRun,
@@ -75,9 +76,15 @@ export interface DirectorPendingDecision {
   attemptId?: string;
   turnToken?: string;
   createdAt: number;
+  /** Exact legal responses for this decision; a response outside it is refused. */
+  responses?: string[];
+  /** Identity of the evidence/artifact revision the decision was minted for. */
+  evidenceRevision?: string;
   delivery: {
     attempts: number;
     state: "pending" | "sent" | "exhausted" | "consumed";
+    /** Durable identity of the last delivery attempt (idempotent retries). */
+    lastAttemptId?: string;
   };
 }
 
@@ -114,17 +121,26 @@ export type DirectorDisposition =
   | "active"
   | "succeeded"
   | "incomplete"
+  | "interrupted"
   | "aborted";
 
-/** Derived, never stored: the run phase is the only terminal authority. */
+/**
+ * Derived, never stored. A recoverable interruption is NOT an abort: the run
+ * keeps its authority and can be resumed; only an explicit abort is final.
+ */
 export function directorDisposition(
   record: DirectorSupervisorRecord,
 ): DirectorDisposition {
-  if (record.hold?.kind === "interrupted") return "aborted";
   if (record.run.phase === "complete") return "succeeded";
   if (record.run.phase === "incomplete") return "incomplete";
-  if (record.run.phase === "interrupted") return "aborted";
+  if (record.run.phase === "interrupted") return "interrupted";
+  if (record.hold?.kind === "interrupted") return "interrupted";
   return "active";
+}
+
+/** Terminal run phases are absorbing: no event may mutate them in place. */
+function terminalPhase(phase: DirectorRun["phase"]): boolean {
+  return phase === "complete" || phase === "incomplete" || phase === "interrupted";
 }
 
 export interface DirectorSupervisorEffect {
@@ -154,20 +170,67 @@ export type DirectorSupervisorEvent =
   | { type: "operation_settled"; operationId: string; at: number }
   | {
       type: "decision_recorded";
-      decision: Omit<DirectorPendingDecision, "delivery">;
+      decision: Omit<DirectorPendingDecision, "delivery" | "responses"> & {
+        responses?: string[];
+      };
       at: number;
     }
-  | { type: "decision_delivered"; decisionId: string; at: number }
+  | {
+      type: "decision_delivered";
+      decisionId: string;
+      /** Durable identity of this delivery attempt (not a timestamp). */
+      attemptId: string;
+      at: number;
+    }
   | { type: "decision_exhausted"; decisionId: string; at: number }
-  | { type: "decision_consumed"; decisionId: string; at: number }
+  | {
+      type: "decision_consumed";
+      decisionId: string;
+      /** Actor that produced the committed response. */
+      actor: "model" | "operator";
+      /** The exact response; refused when it is not one of the recorded ones. */
+      response?: string;
+      at: number;
+    }
+  | {
+      type: "decision_rearmed";
+      decisionId: string;
+      /** Only an explicit operator recovery may reset spent deliveries. */
+      authorizedBy: "operator";
+      reason: string;
+      at: number;
+    }
   | { type: "hold_set"; hold: DirectorHold; at: number }
   | { type: "hold_cleared"; expected: DirectorHold["kind"]; at: number }
+  | {
+      type: "run_aborted";
+      reason: string;
+      at: number;
+    }
+  | {
+      type: "run_finalized";
+      /** Derived from the ledger; a skipped milestone can never be complete. */
+      outcome: "complete" | "incomplete";
+      at: number;
+    }
   | {
       type: "milestone_closed";
       ref: string;
       status: "accepted" | "skipped";
       report?: WorkflowReport;
       notes?: string;
+      /**
+       * Host-observed closure facts. They are inputs from the runtime gates
+       * (`directorAcceptanceGate`, `directorCustodyReleaseGate`), never a
+       * caller's opinion: the reducer re-checks the ledger it owns.
+       */
+      custody: {
+        drained: boolean;
+        /** Owner that was verified released; must match run/ref/attempt. */
+        verifiedOwner?: string;
+      };
+      /** The semantic decision that authorized this closure, when required. */
+      decisionId?: string;
       at: number;
     };
 
@@ -181,14 +244,19 @@ export type DirectorSupervisorTransition =
     }
   | { ok: false; code: string; reason: string };
 
+/**
+ * Every accepted mutation is persisted FIRST. The `persist` effect is
+ * structural, not a convention: a changed transition always begins with it,
+ * so no runnable effect can precede the durable commit.
+ */
 function changed(
   record: DirectorSupervisorRecord,
-  effects: DirectorSupervisorEffect[] = [{ kind: "persist" }],
+  effects: Array<Omit<DirectorSupervisorEffect, "kind"> & { kind: DirectorSupervisorEffect["kind"] }> = [],
 ): DirectorSupervisorTransition {
   return {
     ok: true,
     record: { ...record, revision: record.revision + 1 },
-    effects,
+    effects: [{ kind: "persist" }, ...effects],
     changed: true,
   };
 }
@@ -221,17 +289,16 @@ export function reduceDirectorSupervisor(
   record: DirectorSupervisorRecord,
   event: DirectorSupervisorEvent,
 ): DirectorSupervisorTransition {
+  // Terminal success, incomplete and abort are absorbing for EVERY mutating
+  // event. History is never rewritten in place; a new run is a new record.
+  if (terminalPhase(record.run.phase)) {
+    return refusal(
+      "run_terminal",
+      `the run is ${record.run.phase}; no mutation is admitted on a terminal run`,
+    );
+  }
   switch (event.type) {
     case "run_replaced": {
-      const terminal = (phase: DirectorRun["phase"]): boolean =>
-        phase === "complete" || phase === "incomplete" || phase === "interrupted";
-      if (terminal(record.run.phase)) {
-        // Terminal states are absorbing: history is never replaced in place.
-        return refusal(
-          "run_terminal",
-          `the run is ${record.run.phase}; start a new authorized run instead of replacing it`,
-        );
-      }
       if (record.activeOperation) {
         return refusal(
           "operation_active",
@@ -246,6 +313,24 @@ export function reduceDirectorSupervisor(
       }
       if (event.run.runId === record.run.runId) {
         if (event.run === record.run) return unchanged(record);
+        return refusal(
+          "same_run",
+          "the same run is already bound; use a typed transition, not a snapshot replacement",
+        );
+      }
+      // A different roadmap/run is a fresh authorization, never a silent
+      // replacement of work that already has evidence or progress.
+      const hasProgress = record.run.rows.some(
+        (row) =>
+          row.status === "accepted" ||
+          row.status === "skipped" ||
+          (row.attempts?.length ?? 0) > 0,
+      );
+      if (hasProgress) {
+        return refusal(
+          "run_has_progress",
+          "the bound run has attempts or closed rows; start a fresh authorized run instead",
+        );
       }
       return changed({ ...record, run: event.run });
     }
@@ -304,6 +389,22 @@ export function reduceDirectorSupervisor(
       return changed(
         {
           ...record,
+          // The record owns the operation identity: the embedded ledger is
+          // stamped from the exact admitted key, never by a second writer.
+          run: {
+            ...record.run,
+            rows: record.run.rows.map((candidate) =>
+              candidate.ref === row.ref
+                ? {
+                    ...candidate,
+                    currentAttemptId: event.key.attemptId,
+                    currentTurnToken: event.key.turnToken,
+                    waitingFor: undefined,
+                  }
+                : candidate,
+            ),
+            updatedAt: event.at,
+          },
           activeOperation: {
             key: event.key,
             stage: "admitted",
@@ -370,8 +471,22 @@ export function reduceDirectorSupervisor(
           `milestone ${event.decision.ref} does not exist`,
         );
       }
+      const responses = event.decision.responses ?? [];
+      if (
+        responses.length > 20 ||
+        responses.some(
+          (response) => typeof response !== "string" || response.length === 0,
+        ) ||
+        new Set(responses).size !== responses.length
+      ) {
+        return refusal(
+          "invalid_responses",
+          "the legal responses must be distinct, nonempty and bounded",
+        );
+      }
       const decision: DirectorPendingDecision = {
         ...event.decision,
+        responses,
         delivery: { attempts: 0, state: "pending" },
       };
       return changed(
@@ -394,7 +509,15 @@ export function reduceDirectorSupervisor(
       if (!decision || decision.id !== event.decisionId) {
         return refusal("stale_decision", "no matching pending decision");
       }
-      if (decision.delivery.state === "sent") return unchanged(record);
+      if (decision.delivery.state === "exhausted") {
+        return refusal(
+          "delivery_exhausted",
+          `decision ${decision.id} exhausted its bounded deliveries; an explicit rearm is required`,
+        );
+      }
+      if (decision.delivery.lastAttemptId === event.attemptId) {
+        return unchanged(record);
+      }
       return changed({
         ...record,
         pendingDecision: {
@@ -402,6 +525,7 @@ export function reduceDirectorSupervisor(
           delivery: {
             attempts: decision.delivery.attempts + 1,
             state: "sent",
+            lastAttemptId: event.attemptId,
           },
         },
       });
@@ -429,10 +553,7 @@ export function reduceDirectorSupervisor(
               : { attemptId: decision.attemptId }),
           },
         },
-        [
-          { kind: "wake_operator", reason: "decision_delivery_exhausted" },
-          { kind: "persist" },
-        ],
+        [{ kind: "wake_operator", reason: "decision_delivery_exhausted" }],
       );
     }
     case "decision_consumed": {
@@ -441,19 +562,78 @@ export function reduceDirectorSupervisor(
       if (decision.id !== event.decisionId) {
         return refusal("stale_decision", "no matching pending decision");
       }
+      if (decision.kind === "human_gate" && event.actor !== "operator") {
+        return refusal(
+          "actor_not_authorized",
+          "a human gate is answered by the operator, not the model",
+        );
+      }
+      if (decision.delivery.state === "consumed") return unchanged(record);
+      const recordedResponses = decision.responses ?? [];
+      if (
+        event.response !== undefined &&
+        !recordedResponses.includes(event.response)
+      ) {
+        return refusal(
+          "invalid_response",
+          `response ${event.response} is not one of the recorded responses for decision ${decision.id}`,
+        );
+      }
+      if (
+        recordedResponses.length > 0 &&
+        event.response === undefined &&
+        event.actor === "model"
+      ) {
+        return refusal(
+          "response_required",
+          `decision ${decision.id} requires one of: ${recordedResponses.join(", ")}`,
+        );
+      }
       const { pendingDecision: _decision, ...rest } = record;
       void _decision;
-      return changed(
-        {
-          ...rest,
-          ...(rest.hold?.kind === "model_decision" ||
-          rest.hold?.kind === "human_gate"
-            ? {}
-            : rest.hold === undefined
-              ? {}
-              : { hold: rest.hold }),
+      // Only the hold OWNED by this exact decision is cleared. An independent
+      // operator/scope hold survives, and a mismatched hold is never cleared.
+      const ownedHold =
+        rest.hold?.kind === "model_decision" ||
+        rest.hold?.kind === "human_gate"
+          ? rest.hold.decisionId === decision.id
+          : false;
+      const { hold: _hold, ...withoutHold } = rest;
+      void _hold;
+      return changed(ownedHold ? withoutHold : rest);
+    }
+    case "decision_rearmed": {
+      const decision = record.pendingDecision;
+      if (!decision || decision.id !== event.decisionId) {
+        return refusal("stale_decision", "no matching pending decision");
+      }
+      if (event.authorizedBy !== "operator" || event.reason.trim().length === 0) {
+        return refusal(
+          "actor_not_authorized",
+          "rearming spent deliveries requires an explicit operator reason",
+        );
+      }
+      if (decision.delivery.state !== "exhausted") {
+        return refusal(
+          "not_exhausted",
+          "only an exhausted decision can be rearmed",
+        );
+      }
+      return changed({
+        ...record,
+        pendingDecision: {
+          ...decision,
+          delivery: {
+            attempts: decision.delivery.attempts,
+            state: "pending",
+          },
         },
-      );
+        hold: {
+          kind:
+            decision.kind === "human_gate" ? "human_gate" : "model_decision",
+          decisionId: decision.id,
+        },
+      });
     }
     case "hold_set": {
       if (
@@ -487,6 +667,69 @@ export function reduceDirectorSupervisor(
       void _hold;
       return changed(rest);
     }
+    case "run_aborted": {
+      // Abort is a terminal transition owned by the same record: open rows
+      // become interrupted UNDONE, the operation and decision channel end,
+      // and the hold records why. It is not a run replacement.
+      const transition = directorCommandTransition(record.run, "abort");
+      if (!transition.ok) {
+        return refusal("state", transition.reason);
+      }
+      const { activeOperation: _operation, pendingDecision: _decision, ...rest } =
+        record;
+      void _operation;
+      void _decision;
+      return changed({
+        ...rest,
+        run: transition.value,
+        hold: {
+          kind: "interrupted",
+          reason: event.reason.trim() || "aborted by the operator",
+        },
+      });
+    }
+    case "run_finalized": {
+      if (record.activeOperation) {
+        return refusal(
+          "operation_active",
+          "the operation must settle before the run can be finalized",
+        );
+      }
+      if (record.pendingDecision) {
+        return refusal(
+          "decision_pending",
+          "the pending decision must be consumed before the run can be finalized",
+        );
+      }
+      const open = record.run.rows.filter(
+        (row) => row.status !== "accepted" && row.status !== "skipped",
+      );
+      if (open.length > 0) {
+        return refusal(
+          "milestones_open",
+          `milestone ${open[0]?.ref ?? "?"} is still unresolved`,
+        );
+      }
+      const derived = record.run.rows.every((row) => row.status === "accepted")
+        ? "complete"
+        : "incomplete";
+      if (event.outcome !== derived) {
+        return refusal(
+          "outcome_mismatch",
+          `the ledger derives ${derived}, not ${event.outcome}`,
+        );
+      }
+      if (record.run.phase === derived) return unchanged(record);
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          phase: derived,
+          currentRef: undefined,
+          updatedAt: event.at,
+        },
+      });
+    }
     case "milestone_closed": {
       if (record.activeOperation) {
         return refusal(
@@ -513,6 +756,80 @@ export function reduceDirectorSupervisor(
         return refusal(
           "unknown_milestone",
           `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}; a closed row is never rewritten`,
+        );
+      }
+      // Out-of-order closure: an earlier unresolved milestone is never
+      // bypassed by closing a later one.
+      const index = record.run.rows.findIndex((candidate) => candidate.ref === row.ref);
+      const earlier = record.run.rows
+        .slice(0, index)
+        .find(
+          (candidate) =>
+            candidate.status !== "accepted" && candidate.status !== "skipped",
+        );
+      if (earlier) {
+        return refusal(
+          "out_of_order",
+          `milestone ${earlier.ref} is still unresolved before ${row.ref}`,
+        );
+      }
+      // Verified custody is a fact the runtime gate must supply; a missing or
+      // unverified release never closes a milestone.
+      if (!event.custody.drained) {
+        return refusal(
+          "custody_unconfirmed",
+          "the mutation custody of this milestone is not verified released",
+        );
+      }
+      const expectedOwner = `${record.run.runId}/${row.ref}/${row.currentAttemptId ?? "-"}/${row.currentTurnToken ?? "-"}`;
+      if (event.custody.verifiedOwner !== expectedOwner) {
+        return refusal(
+          "custody_owner_mismatch",
+          `the verified release ${String(event.custody.verifiedOwner)} is not the current owner ${expectedOwner}`,
+        );
+      }
+      if (event.status === "accepted") {
+        // Acceptance requires the exact native evidence, not a settled
+        // operation and not the model's claim.
+        const receipt = row.nativeReceipt;
+        if (
+          receipt === undefined ||
+          !receipt.allAccepted ||
+          receipt.attemptId !== row.currentAttemptId ||
+          receipt.turnToken !== row.currentTurnToken ||
+          (row.nativeOrchestratorRunId !== undefined &&
+            row.nativeOrchestratorRunId !== receipt.nativeRunId) ||
+          receipt.rows.length === 0 ||
+          receipt.rows.some((entry) => entry.status !== "accepted")
+        ) {
+          return refusal(
+            "native_proof_missing",
+            `milestone ${row.ref} has no exact, fully accepted native receipt for the current attempt/turn`,
+          );
+        }
+        if (row.status !== "orchestrator" && row.status !== "plan_ready") {
+          return refusal(
+            "not_eligible",
+            `milestone ${row.ref} is ${row.status}, not an eligible stage`,
+          );
+        }
+        if (
+          event.decisionId !== undefined &&
+          record.run.rows.find((candidate) => candidate.ref === row.ref) ===
+            undefined
+        ) {
+          return refusal("unknown_milestone", "no decision subject");
+        }
+      } else if (event.status === "skipped" && event.decisionId === undefined) {
+        return refusal(
+          "skip_not_authorized",
+          "a skip is an explicit decision, never an implicit close",
         );
       }
       const closed = closeDirectorMilestone(record.run, event.ref, {
@@ -584,42 +901,79 @@ export function restoreDirectorSupervisor(
     revision,
     run: restoredRun.run,
   };
+  const unreadable = (reason: string): DirectorSupervisorRestoreOutcome => ({
+    kind: "unreadable",
+    reason,
+  });
+  const isFiniteCount = (candidate: unknown): candidate is number =>
+    typeof candidate === "number" &&
+    Number.isInteger(candidate) &&
+    candidate >= 0;
+
   const operation = value.activeOperation;
-  if (operation && typeof operation === "object" && !Array.isArray(operation)) {
+  if (operation !== undefined) {
+    if (!operation || typeof operation !== "object" || Array.isArray(operation)) {
+      return unreadable("activeOperation is present but not an object");
+    }
     const candidate = operation as Record<string, unknown>;
     const key = candidate.key as Record<string, unknown> | undefined;
     const stage = candidate.stage;
-    const admittedAt = candidate.admittedAt;
-    const updatedAt = candidate.updatedAt;
     if (
-      key &&
-      typeof key.runId === "string" &&
-      typeof key.milestoneRef === "string" &&
-      (key.role === "planner" || key.role === "orchestrator") &&
-      typeof key.attemptId === "string" &&
-      typeof key.turnToken === "string" &&
-      typeof key.operationId === "string" &&
-      (stage === "admitted" || stage === "prompted" || stage === "observed") &&
-      typeof admittedAt === "number" &&
-      typeof updatedAt === "number"
+      !key ||
+      typeof key.runId !== "string" ||
+      key.runId.length === 0 ||
+      typeof key.milestoneRef !== "string" ||
+      key.milestoneRef.length === 0 ||
+      (key.role !== "planner" && key.role !== "orchestrator") ||
+      typeof key.attemptId !== "string" ||
+      key.attemptId.length === 0 ||
+      typeof key.turnToken !== "string" ||
+      key.turnToken.length === 0 ||
+      typeof key.operationId !== "string" ||
+      key.operationId.length === 0 ||
+      (stage !== "admitted" && stage !== "prompted" && stage !== "observed") ||
+      !isFiniteCount(candidate.admittedAt) ||
+      !isFiniteCount(candidate.updatedAt)
     ) {
-      record.activeOperation = {
-        key: {
-          runId: key.runId,
-          milestoneRef: key.milestoneRef,
-          role: key.role,
-          attemptId: key.attemptId,
-          turnToken: key.turnToken,
-          operationId: key.operationId,
-        },
-        stage,
-        admittedAt,
-        updatedAt,
-      };
+      return unreadable("activeOperation is malformed");
     }
+    if (key.runId !== restoredRun.run.runId) {
+      return unreadable("activeOperation belongs to another run");
+    }
+    const row = restoredRun.run.rows.find(
+      (entry) => entry.ref === key.milestoneRef,
+    );
+    if (!row) {
+      return unreadable("activeOperation names an unknown milestone");
+    }
+    if (
+      (row.currentAttemptId !== undefined &&
+        row.currentAttemptId !== key.attemptId) ||
+      (row.currentTurnToken !== undefined &&
+        row.currentTurnToken !== key.turnToken)
+    ) {
+      return unreadable("activeOperation is not bound to the row attempt/turn");
+    }
+    record.activeOperation = {
+      key: {
+        runId: key.runId as string,
+        milestoneRef: key.milestoneRef as string,
+        role: key.role as "planner" | "orchestrator",
+        attemptId: key.attemptId as string,
+        turnToken: key.turnToken as string,
+        operationId: key.operationId as string,
+      },
+      stage,
+      admittedAt: candidate.admittedAt,
+      updatedAt: candidate.updatedAt,
+    };
   }
+
   const decision = value.pendingDecision;
-  if (decision && typeof decision === "object" && !Array.isArray(decision)) {
+  if (decision !== undefined) {
+    if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
+      return unreadable("pendingDecision is present but not an object");
+    }
     const candidate = decision as Record<string, unknown>;
     const delivery = candidate.delivery as Record<string, unknown> | undefined;
     const kinds: readonly DirectorDecisionKind[] = [
@@ -631,40 +985,98 @@ export function restoreDirectorSupervisor(
       "human_gate",
     ];
     if (
-      typeof candidate.id === "string" &&
-      typeof candidate.ref === "string" &&
-      (kinds as readonly unknown[]).includes(candidate.kind) &&
-      typeof candidate.createdAt === "number" &&
-      delivery &&
-      typeof delivery.attempts === "number" &&
-      (delivery.state === "pending" ||
-        delivery.state === "sent" ||
-        delivery.state === "exhausted" ||
-        delivery.state === "consumed")
+      typeof candidate.id !== "string" ||
+      candidate.id.length === 0 ||
+      typeof candidate.ref !== "string" ||
+      candidate.ref.length === 0 ||
+      !(kinds as readonly unknown[]).includes(candidate.kind) ||
+      !isFiniteCount(candidate.createdAt) ||
+      (candidate.attemptId !== undefined &&
+        typeof candidate.attemptId !== "string") ||
+      (candidate.turnToken !== undefined &&
+        typeof candidate.turnToken !== "string") ||
+      !delivery ||
+      !isFiniteCount(delivery.attempts) ||
+      (delivery.lastAttemptId !== undefined &&
+        typeof delivery.lastAttemptId !== "string") ||
+      (delivery.state !== "pending" &&
+        delivery.state !== "sent" &&
+        delivery.state !== "exhausted" &&
+        delivery.state !== "consumed")
     ) {
-      record.pendingDecision = {
-        id: candidate.id,
-        ref: candidate.ref,
-        kind: candidate.kind as DirectorDecisionKind,
-        createdAt: candidate.createdAt,
-        ...(typeof candidate.attemptId === "string"
-          ? { attemptId: candidate.attemptId }
-          : {}),
-        ...(typeof candidate.turnToken === "string"
-          ? { turnToken: candidate.turnToken }
-          : {}),
-        delivery: { attempts: delivery.attempts, state: delivery.state },
-      };
+      return unreadable("pendingDecision is malformed");
     }
+    const row = restoredRun.run.rows.find(
+      (entry) => entry.ref === candidate.ref,
+    );
+    if (!row) return unreadable("pendingDecision names an unknown milestone");
+    if (
+      (row.currentAttemptId !== undefined &&
+        candidate.attemptId !== undefined &&
+        row.currentAttemptId !== candidate.attemptId) ||
+      (row.currentTurnToken !== undefined &&
+        candidate.turnToken !== undefined &&
+        row.currentTurnToken !== candidate.turnToken)
+    ) {
+      return unreadable("pendingDecision is not bound to the row attempt/turn");
+    }
+    if (
+      delivery.state === "sent" &&
+      delivery.attempts === 0
+    ) {
+      return unreadable("a sent decision has no delivery attempt");
+    }
+    const responses = candidate.responses;
+    if (
+      responses !== undefined &&
+      (!Array.isArray(responses) ||
+        responses.length > 20 ||
+        responses.some(
+          (entry) => typeof entry !== "string" || entry.length === 0,
+        ) ||
+        new Set(responses).size !== responses.length)
+    ) {
+      return unreadable("pendingDecision responses are malformed");
+    }
+    if (
+      candidate.evidenceRevision !== undefined &&
+      typeof candidate.evidenceRevision !== "string"
+    ) {
+      return unreadable("pendingDecision evidenceRevision is malformed");
+    }
+    record.pendingDecision = {
+      id: candidate.id,
+      ref: candidate.ref,
+      kind: candidate.kind as DirectorDecisionKind,
+      createdAt: candidate.createdAt,
+      responses: Array.isArray(responses) ? (responses as string[]) : [],
+      ...(typeof candidate.evidenceRevision === "string"
+        ? { evidenceRevision: candidate.evidenceRevision }
+        : {}),
+      ...(typeof candidate.attemptId === "string"
+        ? { attemptId: candidate.attemptId }
+        : {}),
+      ...(typeof candidate.turnToken === "string"
+        ? { turnToken: candidate.turnToken }
+        : {}),
+      delivery: {
+        attempts: delivery.attempts as number,
+        state: delivery.state as "pending" | "sent" | "exhausted" | "consumed",
+        ...(typeof delivery.lastAttemptId === "string"
+          ? { lastAttemptId: delivery.lastAttemptId }
+          : {}),
+      },
+    };
   }
+
   const hold = value.hold;
-  if (hold && typeof hold === "object" && !Array.isArray(hold)) {
+  if (hold !== undefined) {
+    if (!hold || typeof hold !== "object" || Array.isArray(hold)) {
+      return unreadable("hold is present but not an object");
+    }
     const candidate = hold as Record<string, unknown>;
     const kind = candidate.kind;
-    if (
-      kind === "operator_pause" &&
-      typeof candidate.reason === "string"
-    ) {
+    if (kind === "operator_pause" && typeof candidate.reason === "string") {
       record.hold = {
         kind,
         reason: candidate.reason,
@@ -689,10 +1101,7 @@ export function restoreDirectorSupervisor(
           ? { attemptId: candidate.attemptId }
           : {}),
       };
-    } else if (
-      kind === "operator_blocked" &&
-      typeof candidate.reason === "string"
-    ) {
+    } else if (kind === "operator_blocked" && typeof candidate.reason === "string") {
       record.hold = {
         kind,
         reason: candidate.reason,
@@ -700,7 +1109,33 @@ export function restoreDirectorSupervisor(
       };
     } else if (kind === "interrupted" && typeof candidate.reason === "string") {
       record.hold = { kind, reason: candidate.reason };
+    } else {
+      return unreadable("hold is malformed");
     }
+  }
+
+  // Cross-field invariants: a decision and the hold it owns move together,
+  // and a record never restores two competing owners.
+  if (record.hold?.kind === "model_decision" || record.hold?.kind === "human_gate") {
+    const owned = record.hold.decisionId;
+    if (!record.pendingDecision || record.pendingDecision.id !== owned) {
+      return unreadable("a decision hold has no matching pending decision");
+    }
+    if (
+      record.pendingDecision.delivery.state === "consumed" ||
+      record.pendingDecision.delivery.state === "exhausted"
+    ) {
+      return unreadable("a decision hold owns a consumed/exhausted decision");
+    }
+  }
+  if (record.pendingDecision && record.hold === undefined) {
+    return unreadable("a pending decision has no owning hold");
+  }
+  if (
+    record.activeOperation &&
+    (record.hold !== undefined || record.pendingDecision !== undefined)
+  ) {
+    return unreadable("an active operation coexists with a hold or decision");
   }
   return { kind: "restored", record, legacy: restoredRun.legacy };
 }
@@ -778,6 +1213,31 @@ export function directorAcceptanceGate(input: {
       reason: `the native receipt for milestone ${row.ref} is not bound to the current attempt/turn/run`,
     };
   }
+  // The receipt is the persisted product of the independent observation made
+  // when it was minted (index.ts joins the native run and roster). Re-validate
+  // its integrity here, and demand that the report carries the SAME complete
+  // roster: comparing the report to a receipt built from that same report is
+  // not independent evidence, so a receipt-less report never reaches here.
+  const receiptRefs = new Set(receipt.rows.map((entry) => entry.ref));
+  if (
+    receipt.rows.length === 0 ||
+    receiptRefs.size !== receipt.rows.length ||
+    !receipt.allAccepted ||
+    receipt.rows.some((entry) => entry.status !== "accepted")
+  ) {
+    return {
+      ok: false,
+      code: "native_proof_invalid",
+      reason: `the native receipt for milestone ${row.ref} is not a complete accepted roster`,
+    };
+  }
+  if (report.rows === undefined) {
+    return {
+      ok: false,
+      code: "not_ready",
+      reason: `the terminal report for milestone ${row.ref} carries no row roster to compare with the receipt`,
+    };
+  }
   const exact = validateNativeRunProof({
     proof: report.nativeProof,
     expectedRunId: receipt.nativeRunId,
@@ -786,7 +1246,7 @@ export function directorAcceptanceGate(input: {
       rows: receipt.rows,
       allAccepted: receipt.allAccepted,
     },
-    ...(report.rows === undefined ? {} : { reportRows: report.rows }),
+    reportRows: report.rows,
   });
   if (!exact.ok) {
     return {

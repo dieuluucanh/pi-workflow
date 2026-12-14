@@ -140,6 +140,15 @@ A decision is `{id, ref, kind, attemptId?, turnToken?, createdAt, delivery}` wit
   fresh session on the previous engine. Never run two engines over one run and
   never downgrade active authority. A v3 active run is not executable by the
   old reader; it is presented as history.
+- Engine selection is opt-in: `workflow.director.engine` resolves as
+  `"legacy" | "supervisor"` with the usual defaults < global < project
+  precedence. Absent, invalid or unreadable settings select the hardened legacy
+  lane for a FRESH run and emit one selector diagnostic; they never select the
+  Supervisor and never create authorization. An already-bound Supervisor run
+  keeps its engine: a changed selector governs fresh runs only, and invalid
+  settings on a bound run block progression with a typed recovery reason
+  instead of falling back or throwing. The engine is pinned at authorization
+  and is never swapped mid-run.
 - Legacy reports without `nativeReceipt` remain readable history but cannot be
   accepted; a fresh Orchestrator run or an explicit UNDONE close is required.
 
@@ -164,7 +173,7 @@ authorized. No research code, role, web call or special mode is added here.
 ## Verification results (2026-12-13, this checkout)
 
 | Command | Result |
-|---|---|
+| --- | --- |
 | `npm --prefix agent/extensions/workflow run typecheck` | exit 0 |
 | `npm --prefix agent/extensions/workflow test` | **2825 tests, 2825 pass, 0 fail** |
 | `npm test` (root scripts) | **223 tests, 223 pass, 0 fail** |
@@ -174,14 +183,13 @@ authorized. No research code, role, web call or special mode is added here.
 Structural measurements (not quality claims): baseline `index.ts` 34,969 lines
 -> 35,228 lines (+259 net, including guards, receipts and the shared restore
 decoder); one new pure module (`director-supervisor.ts`, 11 tests) and one new
-TODO-independent admission table test set. The net line increase is accepted
-for the added fail-closed validation; a later deletion pass should remove the
-superseded private branches once live parity is proven.
+TODO-independent admission table test set. *Superseded on 2026-12-14: see the
+current structural state and verification below.*
 
-Known limitations: the runtime still has several `directorRun` write sites in
-`index.ts`; the supervisor record is the pure core and gate authority, not yet
-the only persisted record. Mechanical next-milestone auto-start still uses a
-model wake. These are deferred, not claimed complete.
+Known limitations *(as of 2026-12-13; superseded by the 2026-12-14 record
+below)*: the runtime still had several `directorRun` write sites in `index.ts`;
+the supervisor record was the pure core and gate authority, not yet the only
+persisted record; mechanical next-milestone auto-start still used a model wake.
 
 ## Live acceptance (NOT RUN)
 
@@ -199,3 +207,39 @@ this environment. The following are **NOT RUN**, not passed:
 Consequence: this code is ready for preview but is **not declared
 production-ready**, and the fresh-run feature flag stays opt-in until those
 checks are performed and recorded.
+
+## Verification results (2026-12-14, this checkout)
+
+| Command | Result |
+| --- | --- |
+| `npm --prefix agent/extensions/workflow run typecheck` | exit 0 |
+| `npm --prefix agent/extensions/workflow run check:policy` | 104/104 checks passed |
+| `npm --prefix agent/extensions/workflow run check:read-policy` | all read/folder policy checks passed |
+| `npm --prefix agent/extensions/workflow test` | **2874 tests, 2874 pass, 0 fail, 0 skipped** |
+| `npm test` (root scripts) | **223 tests, 223 pass, 0 fail** |
+| `npm run verify -- --packages workflow` | **1/1 package passed** (151 files packed) |
+| `git diff --check` | clean (one LF→CRLF advisory on a new test file) |
+
+Current structural state (measured, not a quality claim): `index.ts` is 36,147
+lines; the only `directorRun =` assignments are the ONE writer helper
+(`commitDirectorRun`, 66 call sites) and the serialized runtime store; there
+are 14 `supervisorApply` call sites and 30 `directorEngineBound` gates. The 11
+`wakeDirectorWithDecision` call sites are inert on a Supervisor-bound run
+unless the committed delivery effect sets `supervisorDelivery`, so no legacy
+wake/retry path executes the same run and there is no second scheduler behind
+the flag. The legacy lane remains as the isolated rollback lane; it is not
+deleted while live parity is unproven.
+
+Row 8 evidence (deterministic factory, not live): a two-milestone trace drives
+`director_start` → host-admitted Planner → real v2 `plan_ready` → recorded
+`plan_assessment` → `director_approve` → Orchestrator through its own native
+tools to an accepted run → terminal `run_end` joined with an independently
+observed roster → persisted receipt → `director_accept` → second milestone →
+`complete`, with zero mechanical Director verbs. The trace exposed and fixed a
+real cross-child bug: a successor child inherited the previous child's
+settlement cursor, which could hide its own terminal report by entry-id
+collision; a new attempt now starts at the beginning of its own branch.
+
+Status of the engineering handoff: **ENGINEERING COMPLETE (opt-in candidate) /
+LIVE ACCEPTANCE BLOCKED / NOT PRODUCTION READY**. The operator checklist above
+is unchanged and NOT RUN.

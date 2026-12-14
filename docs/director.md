@@ -158,6 +158,17 @@ An old settings file that still contains those keys is inert: the reader reads
 only known keys, emits no new diagnostic and writes nothing. The change is
 recorded in this document and the Workflow CHANGELOG.
 
+**Engine selector (opt-in).** `workflow.director.engine` is `"legacy"`
+(default, hardened) or `"supervisor"`. The usual defaults < global < project
+precedence applies; an absent, invalid or unreadable value selects the legacy
+lane for a fresh run and never creates authorization. The engine is pinned when
+a run is authorized: changing the setting affects fresh runs only, and an
+already-bound Supervisor run keeps its engine (invalid settings there block
+progression with a typed reason instead of falling back). Roll back by finishing
+or explicitly blocking the run, draining it, then starting a fresh session on
+the previous engine; never downgrade active authority and never run two engines
+over one run.
+
 - **Successful interactions are unlimited.** A Planner may take as many question
   batches and warm feedback rounds as the work needs; the root may launch
   further Planners/Orchestrators and re-audit the exact artifact without a

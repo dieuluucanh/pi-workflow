@@ -882,8 +882,28 @@ export interface FakePi {
   emit(event: string, payload?: unknown, ctx?: unknown): Promise<unknown[]>;
 }
 
-export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
+/**
+ * A scripted append outcome. `before` throws without recording the entry (the
+ * durable write never happened). `after` records the entry in memory and then
+ * throws: this models the SDK's uncertain outcome, where memory rolls back but
+ * the file may already hold the line. `torn` records the entry but reports a
+ * write failure, so a reader may see it while the writer believes it failed.
+ */
+export type AppendEntryFault = "before" | "after" | "torn";
+
+export interface FakePiOptions {
+  activeTools?: string[];
+  /** Called for every append; the call index starts at 0. */
+  appendEntryFault?: (
+    type: string,
+    data: unknown,
+    index: number,
+  ) => AppendEntryFault | undefined;
+}
+
+export function makeFakePi(over: FakePiOptions = {}): FakePi {
   const handlers = new Map<string, EventHandler[]>();
+  let appendCount = 0;
   const busHandlers = new Map<string, Array<(payload: unknown) => unknown>>();
   const commands: FakePi["commands"] = {};
   const shortcuts: FakePi["shortcuts"] = {};
@@ -921,7 +941,16 @@ export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
     registerMessageRenderer() {},
     registerMarkdownTransformer() {},
     appendEntry(type, data) {
+      const index = appendCount;
+      appendCount += 1;
+      const fault = over.appendEntryFault?.(type, data, index);
+      if (fault === "before") {
+        throw new Error(`scripted append failure before write (${type})`);
+      }
       entries.push({ type, data });
+      if (fault === "after" || fault === "torn") {
+        throw new Error(`scripted append failure after write (${type})`);
+      }
     },
     getActiveTools() {
       return [...pi.activeTools];

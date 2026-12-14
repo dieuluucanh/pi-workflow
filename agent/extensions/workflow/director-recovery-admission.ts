@@ -122,11 +122,30 @@ function decideDirectorRecoveryAdmission(
     };
   }
   const childReady = input.childPhase === "plan_ready";
-  // Custody is a precondition, not a verb: no successor writer may start while
-  // a drain is unconfirmed. Read-only and closure verbs stay available.
+  // Actor authority is consumed, not decorative: an unspecified actor gets no
+  // verb, and a skip under unresolved custody is operator-only.
+  const actor = input.actor;
+  if (actor !== "model" && actor !== "operator" && actor !== "host") {
+    return {
+      ref,
+      admitted: [],
+      refused: DIRECTOR_RECOVERY_VERBS.map((verb) => ({
+        verb,
+        code: "actor_required",
+        reason: `No explicit actor was supplied for ${verb} on milestone ${ref}; authority is never assumed.`,
+      })),
+    };
+  }
+  // Custody is a precondition, not a verb: no successor writer or closure may
+  // run while a drain is unconfirmed. Requesting a stop (abort) stays
+  // available; a skip is an explicit operator decision only.
   const custody = input.custodyUnconfirmed === true;
-  const custodyRefuses = (verb: DirectorRecoveryVerb): boolean =>
-    custody && verb !== "skip" && verb !== "abort" && verb !== "review";
+  const custodyRefuses = (verb: DirectorRecoveryVerb): boolean => {
+    if (!custody) return false;
+    if (verb === "abort") return false;
+    if (verb === "skip") return actor !== "operator";
+    return true;
+  };
   const custodyRefusalText = (verb: DirectorRecoveryVerb): DirectorRecoveryRefusal => ({
     verb,
     code: "custody_unconfirmed",
@@ -164,8 +183,12 @@ function decideDirectorRecoveryAdmission(
 
   if (input.paused === true) {
     // Only verbs that can actually run while paused: resume clears it, skip
-    // and abort close it. Nothing else is offered.
-    admitted.push("resume", "skip", "abort");
+    // and abort close it. Resume is still subject to quota/custody.
+    chargeable("resume");
+    for (const verb of ["skip", "abort"] as const) {
+      if (custodyRefuses(verb)) refused.push(custodyRefusalText(verb));
+      else admitted.push(verb);
+    }
     for (const verb of ["retry", "feedback", "delegate-review", "dispatch", "approve"] as const) {
       refused.push({
         verb,
@@ -224,7 +247,7 @@ function decideDirectorRecoveryAdmission(
 
   if (row.status === "plan_ready" || row.status === "approved") {
     if (row.reviewVerdict === "approved" || row.reviewVerdict === "off") {
-      admitted.push("approve");
+      chargeable("approve");
     } else {
       refused.push({
         verb: "approve",
@@ -243,7 +266,10 @@ function decideDirectorRecoveryAdmission(
     } else {
       admitted.push("dispatch");
     }
-    admitted.push("skip", "abort");
+    for (const verb of ["skip", "abort"] as const) {
+      if (custodyRefuses(verb)) refused.push(custodyRefusalText(verb));
+      else admitted.push(verb);
+    }
     return { ref, admitted, refused };
   }
 
@@ -261,7 +287,11 @@ function decideDirectorRecoveryAdmission(
       code: "state",
       reason: `Milestone ${ref} is ${row.status}; it is not dispatchable. Use director_retry or director_status.`,
     });
-    admitted.push("retry", "skip", "abort");
+    chargeable("retry");
+    for (const verb of ["skip", "abort"] as const) {
+      if (custodyRefuses(verb)) refused.push(custodyRefusalText(verb));
+      else admitted.push(verb);
+    }
     return { ref, admitted, refused };
   }
 
@@ -279,7 +309,11 @@ function decideDirectorRecoveryAdmission(
       code: "retry_required",
       reason: `Milestone ${ref} is ${row.status}; director_dispatch no longer resets it implicitly. Use director_retry (or the operator's /director retry) to reset it under the normal preflight, or /director skip to close it UNDONE.`,
     });
-    admitted.push("retry", "skip", "abort");
+    chargeable("retry");
+    for (const verb of ["skip", "abort"] as const) {
+      if (custodyRefuses(verb)) refused.push(custodyRefusalText(verb));
+      else admitted.push(verb);
+    }
     return { ref, admitted, refused };
   }
 

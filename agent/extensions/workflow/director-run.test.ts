@@ -799,3 +799,42 @@ test("a re-review round is charged once and survives a plan body change", () => 
   if (!freshDelivered.ok) return;
   assert.equal(freshDelivered.value.rows[0]?.reviewRetries, 0);
 });
+
+test("a successor attempt never inherits the previous child's settlement cursor", () => {
+  // The cursor is a CHILD-BRANCH entry id. A new Planner/Orchestrator child has
+  // its own branch, where the same id can name a different (or the very)
+  // entry: reusing it silently hides this attempt's own report.
+  const bound = bindMilestones(run(), [{ text: "One" }], caps);
+  assert.equal(bound.ok, true);
+  if (!bound.ok) return;
+  const planner = beginPlanner(bound.value, "1");
+  assert.equal(planner.ok, true);
+  if (!planner.ok) return;
+  const withCursor: typeof planner.value = {
+    ...planner.value,
+    rows: planner.value.rows.map((row) => ({
+      ...row,
+      settlementCursor: "e-4",
+      consumedTurnToken: "1-planner-1.1",
+    })),
+  };
+  const delivered = planDelivered(withCursor, "1", {
+    planPath: "/p",
+    planHash: "h",
+    reviewVerdict: "approved",
+  });
+  assert.equal(delivered.ok, true);
+  if (!delivered.ok) return;
+  const approved = approveMilestone(delivered.value, "1");
+  assert.equal(approved.ok, true);
+  if (!approved.ok) return;
+  const orchestrator = beginOrchestrator(approved.value, "1", {});
+  assert.equal(orchestrator.ok, true);
+  if (!orchestrator.ok) return;
+  assert.equal(
+    orchestrator.value.rows[0]?.settlementCursor,
+    undefined,
+    "the Orchestrator starts at the beginning of its own branch",
+  );
+  assert.equal(orchestrator.value.rows[0]?.consumedTurnToken, undefined);
+});
