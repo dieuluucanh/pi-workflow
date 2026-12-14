@@ -193,7 +193,7 @@ test("controller: three barren boundaries pause at the third", () => {
   );
 });
 
-test("controller: the hard continuation cap and elapsed budget stop", () => {
+test("controller: an explicit operator budget stops, not a default cap", () => {
   const c = createBuildContinuationController({
     ...BUILD_CONTINUATION_LIMITS,
     maxContinuations: 2,
@@ -205,7 +205,7 @@ test("controller: the hard continuation cap and elapsed budget stop", () => {
   sig = "b";
   assert.equal(c.decide(scope({ doneSignature: sig }), facts({ nowMs: 2 })).action, "continue");
   const capped = c.decide(scope({ doneSignature: "c" }), facts({ nowMs: 3 }));
-  assert.equal((capped as { reason: string }).reason, "continuation-cap");
+  assert.equal((capped as { reason: string }).reason, "budget-exhausted");
 
   const slow = createBuildContinuationController({
     ...BUILD_CONTINUATION_LIMITS,
@@ -214,7 +214,7 @@ test("controller: the hard continuation cap and elapsed budget stop", () => {
   slow.arm(scope(), 0);
   assert.equal(
     (slow.decide(scope(), facts({ nowMs: 500 })) as { reason: string }).reason,
-    "elapsed-budget",
+    "budget-exhausted",
   );
 });
 
@@ -300,4 +300,81 @@ test("text: pause notices name the reason and the remaining work", () => {
   assert.match(notice, /Direct Build paused — context-budget/);
   assert.match(notice, /9 done, 7 open/);
   assert.match(notice, /\/compact/);
+});
+
+test("controller: 45 productive boundaries across 90+ minutes never stop", () => {
+  const c = createBuildContinuationController();
+  c.arm(scope(), 0);
+  const productive = (nowMs: number) =>
+    facts({
+      nowMs,
+      evidence: {
+        rowRef: "3",
+        meaningful: true,
+        reasons: ["implementation"],
+        accepted: ["content:src/a.ts"],
+        repeated: [],
+        blocked: [],
+        unknown: [],
+      },
+    });
+  // 45 boundaries, three minutes apart: far beyond the old 90-minute stop.
+  for (let i = 1; i <= 45; i += 1) {
+    const decision = c.decide(scope(), productive(i * 3 * 60_000));
+    assert.equal(decision.action, "continue", `boundary ${i}`);
+  }
+  assert.equal(c.counters().continuations, 45);
+  assert.equal(c.counters().noProgress, 0);
+});
+
+test("controller: evidence-free boundaries stay barren even if captions move", () => {
+  const c = createBuildContinuationController();
+  c.arm(scope(), 0);
+  const barren = () =>
+    facts({
+      evidence: {
+        rowRef: "3",
+        meaningful: false,
+        reasons: [],
+        accepted: [],
+        repeated: [],
+        blocked: [],
+        unknown: [],
+      },
+    });
+  // A changed DONE caption and a lower open count (cancellation) are not work.
+  assert.equal(
+    c.decide(scope({ doneSignature: "edited caption", remainingRows: 5 }), barren()).action,
+    "continue",
+  );
+  assert.equal(
+    c.decide(scope({ doneSignature: "edited again", remainingRows: 4 }), barren()).action,
+    "continue",
+  );
+  const third = c.decide(scope({ remainingRows: 3 }), barren());
+  assert.equal(third.action, "stop");
+  assert.equal((third as { reason: string }).reason, "no-progress-cap");
+});
+
+test("completion: cancelled required work is incomplete, not success", () => {
+  const c = createBuildContinuationController();
+  const cancelledScope = scope({ totalRows: 3, remainingRows: 0, cancelledRows: 1 });
+  c.arm(cancelledScope, 0);
+  const decision = c.completion(cancelledScope, {
+    aborted: false,
+    outcome: "completed",
+  });
+  assert.equal(decision.settled, false);
+  assert.equal(decision.reason, "cancelled-work");
+  assert.equal(decision.cancelled, 1);
+});
+
+test("controller: a stop reason survives disarm for truthful reporting", () => {
+  const c = createBuildContinuationController();
+  c.arm(scope(), 0);
+  c.disarm("no-progress-cap");
+  assert.equal(c.lastStopReason(), "no-progress-cap");
+  // A new arm clears the retained reason.
+  c.arm(scope(), 0);
+  assert.equal(c.lastStopReason(), null);
 });

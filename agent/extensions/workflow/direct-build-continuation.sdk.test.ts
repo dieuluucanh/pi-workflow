@@ -29,6 +29,7 @@ import {
 import {
   fauxAssistantMessage,
   fauxProvider,
+  fauxToolCall,
 } from "@earendil-works/pi-ai/compat";
 
 import { tmpProject } from "./test-support.ts";
@@ -159,3 +160,402 @@ test(
   },
 );
 
+
+/**
+ * Incident regression: real work inside ONE open row, across several normal
+ * assistant stops, must not be classified as stagnation. The durable-only
+ * counter in the pinned controller saw an unchanged DONE set and paused on the
+ * third boundary, forcing a human nudge. Native write/bash calls and their
+ * real fixture effects are the evidence path here.
+ */
+test(
+  "real SDK: productive work inside one open row keeps the same run going",
+  { timeout: 120_000 },
+  async () => {
+    const { cwd, agentDir, root } = tmpProject();
+    const sessionDir = path.join(root, "sessions");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const planPath = path.join(cwd, ".pi", "plans", "fixture-plan.md");
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(planPath, "# Plan: fixture\n\n## Steps\n\n1. alpha\n2. beta\n3. gamma\n4. delta\n");
+    const target = path.join(cwd, "value.txt");
+    fs.writeFileSync(target, "0\n");
+    fs.writeFileSync(path.join(cwd, "check.mjs"), "process.exit(0);\n");
+
+    const previousAgent = process.env.PI_CODING_AGENT_DIR;
+    const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
+
+    const workflowExtension = (await import("./index.ts")).default;
+    const faux = fauxProvider();
+    const modelRuntime = await ModelRuntime.create();
+    modelRuntime.registerNativeProvider(faux.provider);
+
+    const stop = (text: string) => fauxAssistantMessage(text);
+    const call = (name: string, args: Record<string, unknown>) =>
+      fauxAssistantMessage([fauxToolCall(name, args as any)]);
+    // The request right after the third consecutive unchanged-DONE boundary.
+    const requestsAfterThirdBoundary: any[] = [];
+    faux.setResponses([
+      stop("Row one done. [DONE:1]"),
+      stop("Row two done. [DONE:2]"),
+      call("read", { path: target }),
+      call("write", { path: target, content: "1\n" }),
+      stop("slice 1 complete"),
+      call("read", { path: target }),
+      call("write", { path: target, content: "2\n" }),
+      call("bash", { command: "node check.mjs" }),
+      stop("slice 2 complete"),
+      call("read", { path: target }),
+      call("write", { path: target, content: "3\n" }),
+      call("bash", { command: "node check.mjs" }),
+      stop("slice 3 complete"),
+      (context: any) => {
+        requestsAfterThirdBoundary.push(context.messages);
+        return call("read", { path: target });
+      },
+      call("write", { path: target, content: "4\n" }),
+      call("bash", { command: "node check.mjs" }),
+      stop("slice 4 complete"),
+      stop("Row three done. [DONE:3]"),
+      stop("Row four done. [DONE:4]"),
+      stop("all work complete"),
+    ]);
+
+    const rows = ["alpha row", "beta row", "gamma row", "delta row"];
+    const sessionManager = SessionManager.inMemory(cwd);
+    sessionManager.appendCustomEntry("workflow", {
+      mode: "build",
+      enabled: false,
+      executing: true,
+      todos: rows.map((text, index) => ({
+        step: index + 1,
+        text,
+        completed: false,
+        status: "pending",
+        ref: String(index + 1),
+        label: String(index + 1),
+        source: "agent",
+      })),
+      todoRevision: 1,
+      planFile: planPath,
+    });
+
+    const resourceLoader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      extensionFactories: [
+        (pi) => workflowExtension(pi as never, { isTerminalHost: () => false }),
+      ],
+    });
+    await resourceLoader.reload();
+
+    const settingsManager = SettingsManager.inMemory(
+      { compaction: { enabled: false }, retry: { enabled: false } },
+      { projectTrusted: true },
+    );
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime,
+      model: faux.getModel(),
+      resourceLoader,
+      sessionManager,
+      settingsManager,
+      tools: ["read", "write", "bash"],
+    });
+
+    try {
+      await session.bindExtensions({ mode: "print" });
+      const before = faux.state.callCount;
+      // One real human resume: the only nudge in this trace.
+      await session.prompt("continue the current TODO list");
+      const requests = faux.state.callCount - before;
+
+      // The writes really executed before any assertion about continuation.
+      assert.notEqual(
+        fs.readFileSync(target, "utf8"),
+        "0\n",
+        "native writes executed in the fixture",
+      );
+      assert.ok(
+        requests >= 17,
+        `one resume carried the run through every productive boundary (requests: ${requests})`,
+      );
+      assert.equal(
+        requestsAfterThirdBoundary.length,
+        1,
+        "the request after the third unchanged-DONE boundary happened",
+      );
+      const continuedRequest = JSON.stringify(requestsAfterThirdBoundary[0]);
+      assert.match(
+        continuedRequest,
+        /DIRECT BUILD CONTINUATION/,
+        "the next provider request carries the continuation instruction",
+      );
+
+      const branch = session.sessionManager.getBranch() as any[];
+      const workflowEntries = branch.filter(
+        (entry) => entry.type === "custom" && entry.customType === "workflow",
+      );
+      const last = workflowEntries[workflowEntries.length - 1] as any;
+      const todos = Array.isArray(last?.data?.todos) ? last.data.todos : [];
+      assert.equal(todos.length, 4, "the approved roster survived");
+      assert.equal(
+        todos.filter((item: any) => item.completed === true).length,
+        4,
+        "every row finished without a second human prompt",
+      );
+    } finally {
+      session.dispose();
+      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgent;
+      if (previousSessions === undefined)
+        delete process.env.PI_CODING_AGENT_SESSION_DIR;
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
+    }
+  },
+);
+
+/**
+ * Explicit verification binding: a row-scoped check in the approved Markdown
+ * plan cannot be evaded by `[DONE:n]` prose, and a receipt goes stale when a
+ * later relevant change lands. Only the current, successful invocation counts.
+ */
+test(
+  "real SDK: an explicit plan check gates its row and a stale receipt does not",
+  { timeout: 120_000 },
+  async () => {
+    const { cwd, agentDir, root } = tmpProject();
+    const sessionDir = path.join(root, "sessions");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const planPath = path.join(cwd, ".pi", "plans", "fixture-plan.md");
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(
+      planPath,
+      "# Plan: fixture\n\n## Steps\n\n1. alpha\n2. beta\n\n## Verification\n\n### Row 2\n\n- `node check.mjs`\n",
+    );
+    const target = path.join(cwd, "value.txt");
+    fs.writeFileSync(target, "0\n");
+    fs.writeFileSync(path.join(cwd, "check.mjs"), "process.exit(0);\n");
+
+    const previousAgent = process.env.PI_CODING_AGENT_DIR;
+    const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
+
+    const workflowExtension = (await import("./index.ts")).default;
+    const faux = fauxProvider();
+    const modelRuntime = await ModelRuntime.create();
+    modelRuntime.registerNativeProvider(faux.provider);
+    const stop = (text: string) => fauxAssistantMessage(text);
+    const call = (name: string, args: Record<string, unknown>) =>
+      fauxAssistantMessage([fauxToolCall(name, args as any)]);
+    faux.setResponses([
+      stop("Row one done. [DONE:1]"),
+      stop("Row two done. [DONE:2]"), // premature: no check yet
+      call("bash", { command: "node check.mjs" }),
+      call("write", { path: target, content: "changed\n" }), // makes it stale
+      stop("Row two done again. [DONE:2]"),
+      call("bash", { command: "node check.mjs" }),
+      stop("Row two verified. [DONE:2]"),
+      stop("all work complete"),
+    ]);
+
+    const sessionManager = SessionManager.inMemory(cwd);
+    sessionManager.appendCustomEntry("workflow", {
+      mode: "build",
+      enabled: false,
+      executing: true,
+      todos: ["alpha row", "beta row"].map((text, index) => ({
+        step: index + 1,
+        text,
+        completed: false,
+        status: "pending",
+        ref: String(index + 1),
+        label: String(index + 1),
+        source: "agent",
+      })),
+      todoRevision: 1,
+      planFile: planPath,
+    });
+
+    const resourceLoader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      extensionFactories: [
+        (pi) => workflowExtension(pi as never, { isTerminalHost: () => false }),
+      ],
+    });
+    await resourceLoader.reload();
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime,
+      model: faux.getModel(),
+      resourceLoader,
+      sessionManager,
+      settingsManager: SettingsManager.inMemory(
+        { compaction: { enabled: false }, retry: { enabled: false } },
+        { projectTrusted: true },
+      ),
+      tools: ["read", "write", "bash"],
+    });
+
+    try {
+      await session.bindExtensions({ mode: "print" });
+      await session.prompt("continue the current TODO list");
+      const branch = session.sessionManager.getBranch() as any[];
+      const blocks = branch.filter(
+        (entry) =>
+          entry.type === "custom" &&
+          entry.customType === "workflow-build-verification-block",
+      );
+      assert.ok(blocks.length >= 2, "premature and stale closures were reverted");
+      const workflowEntries = branch.filter(
+        (entry) => entry.type === "custom" && entry.customType === "workflow",
+      );
+      const last = workflowEntries[workflowEntries.length - 1] as any;
+      const todos = Array.isArray(last?.data?.todos) ? last.data.todos : [];
+      assert.equal(
+        todos.filter((item: any) => item.completed === true).length,
+        2,
+        "the row closed only after the current check passed",
+      );
+      assert.equal(fs.readFileSync(target, "utf8"), "changed\n");
+    } finally {
+      session.dispose();
+      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgent;
+      if (previousSessions === undefined)
+        delete process.env.PI_CODING_AGENT_SESSION_DIR;
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
+    }
+  },
+);
+
+/**
+ * A valid draft is not an accepted continuation: a later boundary handler can
+ * veto it and the host then makes no further provider request. The persisted
+ * draft and the diagnostic must keep those states distinct.
+ */
+test(
+  "real SDK: a host-vetoed continuation draft starts no request",
+  { timeout: 90_000 },
+  async () => {
+    const { cwd, agentDir, root } = tmpProject();
+    const sessionDir = path.join(root, "sessions");
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const planPath = path.join(cwd, ".pi", "plans", "fixture-plan.md");
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(planPath, "# Plan: fixture\n\n## Steps\n\n1. alpha\n");
+
+    const previousAgent = process.env.PI_CODING_AGENT_DIR;
+    const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
+
+    const workflowExtension = (await import("./index.ts")).default;
+    const faux = fauxProvider();
+    const modelRuntime = await ModelRuntime.create();
+    modelRuntime.registerNativeProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage("made a change without closing the row"),
+      fauxAssistantMessage("must never be requested"),
+    ]);
+
+    const sessionManager = SessionManager.inMemory(cwd);
+    sessionManager.appendCustomEntry("workflow", {
+      mode: "build",
+      enabled: false,
+      executing: true,
+      todos: [
+        {
+          step: 1,
+          text: "alpha row",
+          completed: false,
+          status: "pending",
+          ref: "1",
+          label: "1",
+          source: "agent",
+        },
+      ],
+      todoRevision: 1,
+      planFile: planPath,
+    });
+
+    const resourceLoader = new DefaultResourceLoader({
+      cwd,
+      agentDir,
+      extensionFactories: [
+        (pi) => workflowExtension(pi as never, { isTerminalHost: () => false }),
+        // Registered after Workflow: the host's last override wins.
+        (pi) =>
+          pi.on("agent_before_settle", async () => ({ continue: false })),
+      ],
+    });
+    await resourceLoader.reload();
+    const { session } = await createAgentSession({
+      cwd,
+      agentDir,
+      modelRuntime,
+      model: faux.getModel(),
+      resourceLoader,
+      sessionManager,
+      settingsManager: SettingsManager.inMemory(
+        { compaction: { enabled: false }, retry: { enabled: false } },
+        { projectTrusted: true },
+      ),
+      tools: ["read"],
+    });
+
+    try {
+      await session.bindExtensions({ mode: "print" });
+      const before = faux.state.callCount;
+      await session.prompt("continue the current TODO list");
+      assert.equal(
+        faux.state.callCount - before,
+        1,
+        "the veto prevented the extra provider request",
+      );
+      const branch = session.sessionManager.getBranch() as any[];
+      const drafts = branch.filter(
+        (entry) =>
+          entry.type === "custom_message" &&
+          entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
+      );
+      assert.equal(drafts.length, 1, "the proposed draft is still persisted");
+      const boundaries = branch.filter(
+        (entry) =>
+          entry.type === "custom" &&
+          entry.customType === "workflow-build-boundary",
+      );
+      const proposed = boundaries.filter(
+        (entry: any) => entry.data?.proposed === true,
+      );
+      assert.equal(proposed.length, 1);
+      assert.equal(proposed[0].data.observed, false);
+      assert.equal(
+        boundaries.some(
+          (entry: any) =>
+            entry.data?.phase === "continuation-observed",
+        ),
+        false,
+        "no request means no observed continuation",
+      );
+      const settled = boundaries.find(
+        (entry: any) => entry.data?.phase === "settled",
+      ) as any;
+      assert.equal(settled.data.nextRequest, "proposed-not-observed");
+      assert.equal(settled.data.settlement, "open-work");
+    } finally {
+      session.dispose();
+      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgent;
+      if (previousSessions === undefined)
+        delete process.env.PI_CODING_AGENT_SESSION_DIR;
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
+    }
+  },
+);

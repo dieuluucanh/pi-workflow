@@ -19,7 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes as nodeRandomBytes } from "node:crypto";
+import { createHash, randomBytes as nodeRandomBytes } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type {
@@ -104,6 +104,22 @@ import {
   type BuildScopeSnapshot,
   type BuildStopReason,
 } from "./direct-build-continuation.ts";
+import {
+  createProgressLedger,
+  type EvidenceObservation,
+  type ProgressRecord,
+} from "./direct-build-progress.ts";
+import {
+  describeOpenVerification,
+  normalizeVerificationCommand,
+  parseVerificationPlan,
+  planWideOutstanding,
+  rowVerificationBlockers,
+  summarizeVerification,
+  type VerificationObligation,
+  type VerificationReceipt,
+  type VerificationWaiver,
+} from "./direct-build-verification.ts";
 import {
   WORKFLOW_ROLE_ENV,
   describeCommandPolicy,
@@ -10794,6 +10810,42 @@ export default function workflowExtension(
   let buildArmedPlanPath: string | null = null;
   let buildPauseNoticeShown = false;
   /**
+   * Row-local evidence for the armed scope (host facts only, bounded). The
+   * ledger remembers recent identities so no-ops, repeated unchanged checks
+   * and A/B/A churn cannot renew the run forever.
+   */
+  const buildProgress = createProgressLedger();
+  interface PendingEvidenceCall {
+    toolName: string;
+    input: any;
+  }
+  let buildEvidenceCalls: Map<string, PendingEvidenceCall> | null = null;
+  let buildEvidenceObserved: EvidenceObservation[] = [];
+  let buildEvidenceBlocked: string[] = [];
+  let buildEvidenceUnknown: string[] = [];
+  let buildEvidenceDoneIds = new Set<string>();
+  let buildEvidenceRowRef: string | null = null;
+  let lastBuildProgress: ProgressRecord | null = null;
+  let lastBoundaryStopReason: BuildStopReason | null = null;
+  let lastBoundaryStop: string | null = null;
+  let lastBoundaryOutcome: "completed" | "aborted" | "error" = "completed";
+  /**
+   * Explicit verification bound to the approved plan and the current
+   * workspace revision. Null means no unambiguous gates (ordinary TODO
+   * semantics are unchanged).
+   */
+  let buildVerification: {
+    obligations: VerificationObligation[];
+    waivers: VerificationWaiver[];
+    receipts: VerificationReceipt[];
+    blocked: Set<string>;
+  } | null = null;
+  /** Bounded identity of observed implementation changes (not Git refs). */
+  let buildWorkspaceRevision = "r0";
+  let buildRevisionSeq = 0;
+  /** True after a draft was proposed; the next agent_start confirms a request. */
+  let pendingContinuationObservation = false;
+  /**
    * True while the NEXT user run is the human resume request that armed the
    * scope. That run must keep the arm; any other user prompt supersedes it.
    */
@@ -10816,6 +10868,9 @@ export default function workflowExtension(
       (item) => !isDone(item) && itemStatus(item) !== "cancelled",
     );
     const doneItems = todos.items.filter((item) => isDone(item));
+    const cancelledItems = todos.items.filter(
+      (item) => !isDone(item) && itemStatus(item) === "cancelled",
+    );
     return {
       mode: workflowMode,
       owner: todos.owner,
@@ -10824,10 +10879,13 @@ export default function workflowExtension(
       remainingRows: todos.items.filter(
         (item) => !isDone(item) && itemStatus(item) !== "cancelled",
       ).length,
+      cancelledRows: cancelledItems.length,
       firstOpenRef: firstOpen ? todoRef(firstOpen) : null,
       doneSignature: doneItems
         .map((item) => `${todoRef(item)}:${itemStatus(item)}:${item.text}`)
         .join("|"),
+      doneIds: doneItems.map((item) => todoRef(item)),
+      outstandingVerification: outstandingVerificationCount(),
       sessionRef: sessionRefFor(),
       generation: modeSessionGeneration,
     };
@@ -10842,6 +10900,21 @@ export default function workflowExtension(
     const scope = buildScopeSnapshot();
     if (scope.owner !== "ordinary") return false;
     buildArmedPlanPath = planPath;
+    buildProgress.beginRow(scope.firstOpenRef);
+    buildEvidenceCalls = new Map();
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
+    buildEvidenceDoneIds = new Set(scope.doneIds ?? []);
+    buildEvidenceRowRef = scope.firstOpenRef;
+    buildWorkspaceRevision = "r0";
+    buildRevisionSeq = 0;
+    buildVerification = null;
+    bindBuildVerification(planPath);
+    lastBuildProgress = null;
+    lastBoundaryStopReason = null;
+    lastBoundaryStop = null;
+    lastBoundaryOutcome = "completed";
     buildContinuation.arm({ ...scope, planPath }, Date.now());
     buildPauseNoticeShown = false;
     return true;
@@ -10851,6 +10924,10 @@ export default function workflowExtension(
     buildContinuation.disarm(reason);
     buildArmedPlanPath = null;
     buildPauseNoticeShown = false;
+    buildEvidenceCalls = null;
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
     // A published setup is finished with the run; pending/blocked authority is
     // cleared by the explicit lifecycle paths, never by a bare disarm.
     if (executionKickoffTicket?.state === "initialized") {
@@ -10897,6 +10974,169 @@ export default function workflowExtension(
     } catch {
       return false;
     }
+  }
+
+  const EVIDENCE_MAX_BYTES = 1_000_000;
+
+  /**
+   * Bounded, policy-safe content identity for one file. Returns null when the
+   * path is outside the workspace, sensitive/excluded, symlinked, not a regular
+   * file, too large, or the read policy would need to ask. Observation never
+   * prompts and never borrows a write grant.
+   */
+  function safeEvidenceRead(
+    filePath: string,
+    cwd: string,
+    ctx: any,
+  ): { rel: string; bytes: Buffer } | null {
+    try {
+      const trusted = ctx?.isProjectTrusted?.() === true;
+      const readResolved = readReadPolicyConfig(cwd, getAgentDir(), { trusted });
+      const folderResolved = readFolderPolicyConfig(cwd, getAgentDir(), { trusted });
+      const absolute = path.resolve(cwd, filePath);
+      const stat = fs.lstatSync(absolute);
+      if (!stat.isFile() || stat.isSymbolicLink()) return null;
+      if (stat.size > EVIDENCE_MAX_BYTES) return null;
+      const real = fs.realpathSync.native(absolute);
+      const root = fs.realpathSync.native(cwd);
+      const rel = path.relative(root, real);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+      if (
+        rel
+          .split(path.sep)
+          .some((part) => part === "node_modules" || part === ".git")
+      ) {
+        return null;
+      }
+      const evaluation = evaluateFolderTargets([{ path: absolute, kind: "file" }], {
+        config: folderResolved.config,
+        grants: readResolved.config.allowedPaths,
+        cwd,
+        lockedRoots: folderResolved.locked?.roots,
+        action: "read",
+      });
+      if (
+        evaluation.sensitive.length > 0 ||
+        evaluation.excluded.length > 0 ||
+        evaluation.outside.length > 0 ||
+        evaluation.uncertain.length > 0
+      ) {
+        return null;
+      }
+      if (matchSensitivePath(absolute, folderResolved.config, cwd).sensitive) {
+        return null;
+      }
+      const decision = decideReadGate({
+        sensitive: false,
+        excluded: false,
+        outside: false,
+        outsideAction: folderResolved.config.outside,
+        granted: false,
+        uncertain: false,
+        shell: readResolved.config.shell,
+      });
+      if (decision !== "allow") return null;
+      return { rel: rel.split(path.sep).join("/"), bytes: fs.readFileSync(real) };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function safeEvidenceDigest(
+    filePath: string,
+    cwd: string,
+    ctx: any,
+  ): { rel: string; digest: string } | null {
+    const read = safeEvidenceRead(filePath, cwd, ctx);
+    if (!read) return null;
+    return {
+      rel: read.rel,
+      digest: createHash("sha256").update(read.bytes).digest("hex"),
+    };
+  }
+
+  /** Turn the run's observed tool facts into one bounded progress record. */
+  function consumeBuildEvidence(): ProgressRecord {
+    const scope = buildScopeSnapshot();
+    const doneIds = new Set(scope.doneIds ?? []);
+    const newlyCompleted = [...doneIds].filter(
+      (id) => !buildEvidenceDoneIds.has(id),
+    );
+    buildEvidenceDoneIds = doneIds;
+    const record = buildProgress.observe({
+      rowRef: scope.firstOpenRef ?? buildEvidenceRowRef,
+      completedIds: newlyCompleted,
+      evidence: buildEvidenceObserved,
+      blocked: buildEvidenceBlocked,
+      unknown: buildEvidenceUnknown,
+    });
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
+    buildEvidenceCalls = new Map();
+    buildEvidenceRowRef = scope.firstOpenRef;
+    return record;
+  }
+
+  /** Bind explicit gates from the approved plan body (read under policy). */
+  function bindBuildVerification(planPath: string | null): void {
+    if (!planPath) return;
+    try {
+      const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+      const read = safeEvidenceRead(planPath, cwd, currentSessionCtx);
+      if (!read) return;
+      const parsed = parseVerificationPlan(read.bytes.toString("utf8"));
+      if (parsed.obligations.length === 0) return;
+      buildVerification = {
+        obligations: parsed.obligations,
+        waivers: parsed.waivers,
+        receipts: [],
+        blocked: new Set(),
+      };
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  function verificationSummary() {
+    if (!buildVerification) return null;
+    return summarizeVerification({
+      obligations: buildVerification.obligations,
+      receipts: buildVerification.receipts,
+      currentRevision: buildWorkspaceRevision,
+      blockedIds: buildVerification.blocked,
+      waivers: buildVerification.waivers,
+    });
+  }
+
+  /** Failed, blocked and not-yet-run gates all keep the plan open. */
+  function outstandingVerificationCount(): number {
+    const summary = verificationSummary();
+    if (!summary) return 0;
+    return summary.outstanding + summary.failed + summary.blocked;
+  }
+
+  function rowGateBlockers(rowRef: string): VerificationObligation[] {
+    if (!buildVerification) return [];
+    return rowVerificationBlockers({
+      rowRef,
+      obligations: buildVerification.obligations,
+      receipts: buildVerification.receipts,
+      currentRevision: buildWorkspaceRevision,
+      blockedIds: buildVerification.blocked,
+      waivers: buildVerification.waivers,
+    });
+  }
+
+  function planWideGateBlockers(): VerificationObligation[] {
+    if (!buildVerification) return [];
+    return planWideOutstanding({
+      obligations: buildVerification.obligations,
+      receipts: buildVerification.receipts,
+      currentRevision: buildWorkspaceRevision,
+      blockedIds: buildVerification.blocked,
+      waivers: buildVerification.waivers,
+    });
   }
 
   /** One visible pause per armed run; never starts a turn. */
@@ -21147,8 +21387,75 @@ export default function workflowExtension(
     }
   }
 
+  function recordEvidenceToolCall(event: any, ctx: any): void {
+    if (!buildEvidenceCalls) return undefined;
+    const callId = String((event as any)?.toolCallId ?? "");
+    if (!callId) return undefined;
+    const toolName = String((event as any)?.toolName ?? "");
+    if (!["write", "edit", "read", "bash", "powershell"].includes(toolName)) {
+      return undefined;
+    }
+    buildEvidenceCalls.set(callId, {
+      toolName,
+      input: (event as any)?.input ?? {},
+    });
+  }
+
+  function guardBoundTodoMutation(event: any): { block: true; reason: string } | undefined {
+    if (!buildVerification || !buildContinuation.isArmed()) return undefined;
+    if (String((event as any)?.toolName ?? "") !== "workflow_todo") return undefined;
+    const input: any = (event as any)?.input ?? {};
+    const action = String(input.action ?? "");
+    const blocked: string[] = [];
+    if (action === "done" || action === "toggle" || action === "cancel") {
+      if (input.step !== undefined && input.step !== null) {
+        const ref = String(input.step);
+        const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+        if (item && !isDone(item)) {
+          for (const obligation of rowGateBlockers(ref)) {
+            blocked.push(`${ref}:${obligation.id} \`${obligation.command}\``);
+          }
+        }
+      }
+    } else if (action === "update" && Array.isArray(input.todos)) {
+      for (const item of todos.items) {
+        const ref = todoRef(item);
+        if (isDone(item) || rowGateBlockers(ref).length === 0) continue;
+        const row = input.todos.find(
+          (candidate: any) =>
+            candidate && (String(candidate.ref) === ref || candidate.id === item.id),
+        );
+        if (
+          !row ||
+          row.status === "cancelled" ||
+          row.completed === true ||
+          row.status === "completed"
+        ) {
+          blocked.push(`${ref}:verification-required`);
+        }
+      }
+    } else if (action === "clear") {
+      const bound = todos.items.some(
+        (item) => !isDone(item) && rowGateBlockers(todoRef(item)).length > 0,
+      );
+      if (bound) blocked.push("list:verification-required");
+    } else {
+      return undefined;
+    }
+    if (blocked.length === 0) return undefined;
+    return {
+      block: true,
+      reason:
+        `Verification for the approved plan is not satisfied at the current workspace revision: ${blocked.join(", ")}. ` +
+        "Run the exact declared command(s), fix any failure, and retry. Do not cancel, clear or rewrite bound rows to evade the gate; independent rows remain available.",
+    } as any;
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     const cwd = (ctx as ExtensionContext).cwd;
+    const boundTodoRefusal = guardBoundTodoMutation(event);
+    if (boundTodoRefusal) return boundTodoRefusal as any;
+    recordEvidenceToolCall(event, ctx);
     // ── Child row contract execution gate ── Defence in depth: a child may not
     // call a tool its row contract forbids, even if the tool was subsequently
     // reactivated or reached through a subagent. This only ever denies; the
@@ -22195,17 +22502,44 @@ export default function workflowExtension(
     // True settlement is the only place completion may be claimed.
     if (buildContinuation.isArmed()) {
       const scope = buildScopeSnapshot();
+      const outcome: "completed" | "aborted" | "error" = aborted
+        ? "aborted"
+        : lastBoundaryOutcome;
+      const completion = buildContinuation.completion(scope, {
+        aborted,
+        outcome,
+      });
+      appendBuildBoundaryDiagnostic("settled", {
+        outcome,
+        settlement: completion.reason,
+        settled: completion.settled,
+        done: completion.done,
+        remaining: completion.remaining,
+        cancelled: completion.cancelled,
+        nextRequest: pendingContinuationObservation
+          ? "proposed-not-observed"
+          : "none",
+      });
+      pendingContinuationObservation = false;
       if (aborted) {
         disarmBuildContinuation("aborted");
-      } else {
-        const completion = buildContinuation.completion(scope, {
-          aborted: false,
-          outcome: "completed",
-        });
-        if (completion.settled) {
-          emitBuildCompletionCard(settledCtx ?? currentSessionCtx);
-        }
+      } else if (completion.settled) {
+        emitBuildCompletionCard(settledCtx ?? currentSessionCtx);
         disarmBuildContinuation();
+      } else {
+        // Truthful terminal report: never a silent idle state.
+        try {
+          (settledCtx ?? currentSessionCtx)?.ui?.notify?.(
+            `Direct Build stopped incomplete (${completion.reason}). ` +
+              `${completion.done} done, ${completion.remaining} open, ${completion.cancelled} cancelled. ` +
+              `Next: ${scope.firstOpenRef ?? "finish the plan's remaining verification"}. ` +
+              "Send a new Build prompt to resume.",
+            "warning",
+          );
+        } catch (_e) {
+          void _e;
+        }
+        disarmBuildContinuation(lastBoundaryStopReason ?? null);
       }
     }
     // A kickoff that ended without publishing its initial batch keeps the
@@ -22564,6 +22898,170 @@ export default function workflowExtension(
     }
   });
 
+  /** Persist one bounded, redacted boundary record (no commands or output). */
+  function appendBuildBoundaryDiagnostic(
+    phase: string,
+    extra: Record<string, unknown> = {},
+  ): void {
+    try {
+      const scope = buildScopeSnapshot();
+      pi.appendEntry("workflow-build-boundary", {
+        phase,
+        session: scope.sessionRef,
+        generation: scope.generation,
+        plan: scope.planPath,
+        revision: (todos as any).revision ?? null,
+        total: scope.totalRows,
+        open: scope.remainingRows,
+        cancelled: scope.cancelledRows ?? 0,
+        activeRef: scope.firstOpenRef,
+        lastStop: lastBoundaryStopReason ?? lastBoundaryStop,
+        evidence: lastBuildProgress
+          ? {
+              meaningful: lastBuildProgress.meaningful,
+              reasons: lastBuildProgress.reasons,
+              accepted: lastBuildProgress.accepted.length,
+              repeated: lastBuildProgress.repeated.length,
+              blocked: lastBuildProgress.blocked.length,
+              unknown: lastBuildProgress.unknown.length,
+            }
+          : null,
+        counters: buildContinuation.counters(),
+        ...extra,
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  // ── Direct Build evidence: admitted calls only, deduplicated at finalize ──
+  //
+  // Registered after the policy gates and the redaction handler, so a refused
+  // call is never seen as work and a redacted result can never be a pass.
+
+
+  pi.on("tool_result", async (event, ctx) => {
+    if (!buildEvidenceCalls) return undefined;
+    const callId = String((event as any)?.toolCallId ?? "");
+    if (!callId) return undefined;
+    const pending = buildEvidenceCalls.get(callId);
+    if (!pending) {
+      // A result we never saw admitted (foreign/stale): never progress.
+      buildEvidenceUnknown.push("unmatched-tool-result");
+      return undefined;
+    }
+    buildEvidenceCalls.delete(callId);
+    const ev = event as any;
+    if (ev?.isError) {
+      buildEvidenceBlocked.push(`${pending.toolName}:error`);
+      return undefined;
+    }
+    const cwd = (ctx as any)?.cwd ?? process.cwd();
+    if (pending.toolName === "write" || pending.toolName === "edit") {
+      const target =
+        typeof pending.input?.path === "string" ? pending.input.path : null;
+      const after = target ? safeEvidenceDigest(target, cwd, ctx) : null;
+      if (!after) {
+        buildEvidenceUnknown.push("unreadable-write-target");
+        return undefined;
+      }
+      buildEvidenceObserved.push({
+        kind: "content",
+        key: after.rel,
+        state: after.digest,
+      });
+      // A real observed change advances the bounded workspace revision, so
+      // an earlier check receipt becomes stale instead of authorizing later.
+      buildRevisionSeq += 1;
+      buildWorkspaceRevision = createHash("sha256")
+        .update(
+          `${buildWorkspaceRevision}:${after.rel}:${after.digest}:${buildRevisionSeq}`,
+        )
+        .digest("hex")
+        .slice(0, 16);
+      return undefined;
+    }
+    if (pending.toolName === "read") {
+      const target =
+        typeof pending.input?.path === "string" ? pending.input.path : null;
+      const after = target ? safeEvidenceDigest(target, cwd, ctx) : null;
+      if (after) {
+        buildEvidenceObserved.push({
+          kind: "discovery",
+          key: after.rel,
+          state: after.digest,
+        });
+      }
+      return undefined;
+    }
+    // shell: authoritative structured exit status only; text is not a pass.
+    const exit = ev?.structuredContent?.exit_code;
+    const command = String(pending.input?.command ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const obligation = buildVerification
+      ? buildVerification.obligations.find(
+          (candidate) => candidate.command === normalizeVerificationCommand(command),
+        )
+      : undefined;
+    if (typeof exit !== "number") {
+      // Missing status or redacted structuredContent: unobservable, never a pass.
+      buildEvidenceUnknown.push("missing-exit-status");
+      if (obligation) buildVerification!.blocked.add(obligation.id);
+      return undefined;
+    }
+    if (!command) {
+      buildEvidenceUnknown.push("missing-command");
+      return undefined;
+    }
+    buildEvidenceObserved.push({
+      kind: "check",
+      key: command.slice(0, 300),
+      state: exit === 0 ? "pass" : `fail:${exit}`,
+    });
+    if (obligation) {
+      buildVerification!.receipts.push({
+        obligationId: obligation.id,
+        invocationId: callId,
+        exitCode: exit,
+        passed: exit === 0,
+        workspaceRevision: buildWorkspaceRevision,
+      });
+      buildVerification!.blocked.delete(obligation.id);
+      if (exit !== 0) {
+        buildVerification!.blocked.delete(obligation.id);
+      }
+    }
+    return undefined;
+  });
+
+  // Calls that skip tool_result (blocked, invalid args, abort) are finalized
+  // here; they are recorded as blocked, never as work.
+  pi.on("tool_execution_end", async (event) => {
+    if (!buildEvidenceCalls) return;
+    const callId = String((event as any)?.toolCallId ?? "");
+    const pending = callId ? buildEvidenceCalls.get(callId) : undefined;
+    if (!pending) return;
+    buildEvidenceCalls.delete(callId);
+    buildEvidenceBlocked.push(`${pending.toolName}:finalized-without-result`);
+  });
+
+  // A proposed continuation is only "observed" when the host actually starts
+  // the next request; a committed draft alone is not acceptance.
+  pi.on("agent_start", async () => {
+    if (!pendingContinuationObservation) return;
+    pendingContinuationObservation = false;
+    appendBuildBoundaryDiagnostic("continuation-observed", {
+      proposed: true,
+      observed: true,
+    });
+  });
+
+  // Explicit verification gates cannot be evaded through the TODO mutation
+  // tool: rows bound to an unsatisfied check stay open, and the roster cannot
+  // be cancelled or cleared out from under them. Independent rows still work.
+
+
   // ── Direct Build: one bounded continuation at the actionable boundary ──
   //
   // `agent_end` fires before retries/compaction/queued work; this boundary is
@@ -22583,11 +23081,15 @@ export default function workflowExtension(
       .reverse()
       .find((m) => m && m.role === "assistant");
     const usage = readContextUsage(ctx);
+    const outcome = ((event as any)?.outcome ?? "completed") as
+      | "completed"
+      | "aborted"
+      | "error";
+    lastBoundaryOutcome = outcome;
+    const progress = consumeBuildEvidence();
+    lastBuildProgress = progress;
     const decision = buildContinuation.decide(scope, {
-      outcome: ((event as any)?.outcome ?? "completed") as
-        | "completed"
-        | "aborted"
-        | "error",
+      outcome,
       stopReason:
         typeof lastAssistant?.stopReason === "string"
           ? lastAssistant.stopReason
@@ -22600,19 +23102,49 @@ export default function workflowExtension(
       contextLimitTokens: usage.limit,
       nowMs: Date.now(),
       pausedReason: buildContinuation.pausedReason(),
+      evidence: progress,
     });
     if (decision.action !== "continue") {
       if (decision.action === "stop") {
+        lastBoundaryStopReason = decision.reason;
+        appendBuildBoundaryDiagnostic("boundary", {
+          decision: "stop",
+          reason: decision.reason,
+        });
         pauseBuildContinuation(ctx, decision.reason);
+      } else {
+        lastBoundaryStop = decision.reason;
+        appendBuildBoundaryDiagnostic("boundary", {
+          decision: "yield",
+          reason: decision.reason,
+        });
       }
       return undefined;
     }
+    appendBuildBoundaryDiagnostic("boundary", {
+      decision: "continue",
+      reason: decision.reason,
+      progressed: decision.progressed,
+      nextRef: decision.firstOpenRef,
+      proposed: true,
+      observed: false,
+    });
+    pendingContinuationObservation = true;
+    lastBoundaryStopReason = null;
+    lastBoundaryStop = null;
     const draft = buildContinuationDraft({
       planPath: scope.planPath,
       remainingRows: decision.remaining,
       firstOpenRef: decision.firstOpenRef,
       recover: decision.reason === "recover",
       lastReason: buildContinuation.pausedReason(),
+      verification:
+        describeOpenVerification([
+          ...(decision.firstOpenRef
+            ? rowGateBlockers(decision.firstOpenRef)
+            : []),
+          ...planWideGateBlockers(),
+        ]) || null,
     });
     return {
       entries: [
@@ -22796,6 +23328,30 @@ export default function workflowExtension(
         if (!rowTagCompletionAllowed(row, before, itemStatus(item))) {
           setTodoStatus(item, before ?? "pending");
           marked = Math.max(0, marked - 1);
+        }
+      }
+    }
+    // Direct Build: a row-bound verification gate cannot be evaded by prose.
+    // Revert any new completion of a bound row whose check is not passed.
+    if (buildContinuation.isArmed() && buildVerification) {
+      for (const item of todos.items) {
+        const ref = todoRef(item);
+        const before = beforeTagStatuses.get(ref);
+        if (!isDone(item)) continue;
+        if (before === "completed") continue;
+        const blockers = rowGateBlockers(ref);
+        if (blockers.length === 0) continue;
+        setTodoStatus(item, (before as any) ?? "pending");
+        marked = Math.max(0, marked - 1);
+        try {
+          pi.appendEntry("workflow-build-verification-block", {
+            at: Date.now(),
+            row: ref,
+            obligations: blockers.map((obligation) => obligation.id),
+            disposition: "blocked",
+          });
+        } catch (_e) {
+          void _e;
         }
       }
     }
