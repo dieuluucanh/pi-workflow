@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "enabled": true,
+  "clockKind": "fake",
+  "dropped": 0,
+  "open": 0,
+  "events": [
+    {
+      "spanId": "s1",
+      "phase": "child.bootstrap",
+      "outcome": "ok",
+      "startedAt": 1000,
+      "endedAt": 1050,
+      "ms": 50,
+      "exclusiveMs": 50,
+      "count": 1
+    },
+    {
+      "spanId": "s2",
+      "phase": "child.initial",
+      "outcome": "ok",
+      "startedAt": 1100,
+      "endedAt": 1400,
+      "ms": 300,
+      "exclusiveMs": 180,
+      "count": 1,
+      "refs": {
+        "runId": "run-fixture",
+        "rowRef": "row-1",
+        "attemptId": "a1",
+        "generation": 1
+      }
+    },
+    {
+      "spanId": "s3",
+      "parentSpanId": "s2",
+      "phase": "provider.request",
+      "outcome": "ok",
+      "startedAt": 1120,
+      "endedAt": 1180,
+      "ms": 60,
+      "exclusiveMs": 60,
+      "count": 1
+    },
+    {
+      "spanId": "s4",
+      "parentSpanId": "s2",
+      "phase": "tool.call",
+      "outcome": "ok",
+      "startedAt": 1200,
+      "endedAt": 1260,
+      "ms": 60,
+      "exclusiveMs": 60,
+      "count": 1
+    },
+    {
+      "spanId": "s5",
+      "phase": "check.required",
+      "outcome": "ok",
+      "startedAt": 1300,
+      "endedAt": 1330,
+      "ms": 30,
+      "exclusiveMs": 30,
+      "count": 1
+    },
+    {
+      "spanId": "s6",
+      "phase": "check.repeat",
+      "outcome": "ok",
+      "startedAt": 1400,
+      "endedAt": 1410,
+      "ms": 10,
+      "exclusiveMs": 10,
+      "count": 1,
+      "reason": "unchanged-state"
+    },
+    {
+      "spanId": "s7",
+      "phase": "snapshot.append",
+      "outcome": "ok",
+      "startedAt": 1500,
+      "endedAt": 1510,
+      "ms": 10,
+      "exclusiveMs": 10,
+      "count": 1,
+      "bytes": 4096
+    },
+    {
+      "spanId": "s8",
+      "phase": "parent.wake",
+      "outcome": "ok",
+      "startedAt": 1600,
+      "endedAt": 1602,
+      "ms": 2,
+      "exclusiveMs": 2,
+      "count": 1
+    },
+    {
+      "spanId": "s9",
+      "phase": "run.outcome",
+      "outcome": "ok",
+      "startedAt": 1700,
+      "endedAt": 1700,
+      "ms": 0,
+      "exclusiveMs": 0,
+      "count": 1
+    }
+  ]
+}

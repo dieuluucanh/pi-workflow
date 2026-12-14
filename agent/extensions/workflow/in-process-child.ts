@@ -19,6 +19,7 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderSeedResult } from "./review-providers.ts";
 import { seedChildRuntimeProviders } from "./review-providers.ts";
+import type { PerfRecorder } from "./orchestrator-perf.ts";
 import {
   childModelLabel,
   type ChildContextUsage,
@@ -81,6 +82,12 @@ export interface InProcessChildSession {
   currentModel?(): ChildModelRef | undefined;
   /** Current context usage and cumulative tokens, when the SDK reports them. */
   stats?(): ChildRuntimeStats | undefined;
+  /**
+   * Public-API proof that the exact original kickoff entry is still in the
+   * active branch with no compaction/summary after it. Usage is NOT returned:
+   * `stats().context` stays the single usage surface.
+   */
+  contextProof?(): ChildContextProof;
   /**
    * Switch the live session's model (and thinking) WITHOUT aborting it.
    * Auth happens inside the session's own runtime; a model already resolved
@@ -177,6 +184,11 @@ export interface CreateInProcessChildSessionOptions {
   /** Exact initial tool selection (built-in + custom names). Omit for host defaults. */
   tools?: string[];
   customTools?: unknown[];
+  /**
+   * Optional, default-off performance recorder. Only the bootstrap span is
+   * recorded here; the caller owns the recorder and its gate.
+   */
+  perf?: PerfRecorder;
   /** Names that MUST be active after creation; a missing one fails the child. */
   requiredTools?: string[];
 
@@ -552,12 +564,96 @@ interface RawChildSession {
   thinkingLevel?: unknown;
   getSessionStats?: () => unknown;
   getContextUsage?: () => unknown;
+  sessionManager?: { getBranch?: () => unknown };
   modelRuntime?: { getModel?: (provider: string, id: string) => unknown };
   setModel?: (
     model: unknown,
     options?: { persist?: boolean },
   ) => Promise<void> | void;
   setThinkingLevel?: (level: string, options?: { persist?: boolean }) => void;
+}
+
+export type ChildContextProofReason =
+  | "ok"
+  | "unsupported"
+  | "no-kickoff"
+  | "compacted";
+
+export interface ChildContextProof {
+  proved: boolean;
+  reason: ChildContextProofReason;
+  branchLeafId?: string;
+}
+
+function contextEntryText(entry: unknown): string {
+  if (!entry || typeof entry !== "object") return "";
+  const record = entry as Record<string, unknown>;
+  const message = record.message as Record<string, unknown> | undefined;
+  const content = message?.content ?? record.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        const part = block as Record<string, unknown> | undefined;
+        return typeof part?.text === "string" ? part.text : "";
+      })
+      .join("\n");
+  }
+  return "";
+}
+
+function isCompactionEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const record = entry as Record<string, unknown>;
+  const type = typeof record.type === "string" ? record.type : "";
+  if (type === "compaction" || type === "summary") return true;
+  if (record.compacted === true) return true;
+  const message = record.message as Record<string, unknown> | undefined;
+  return message?.type === "compaction";
+}
+
+/**
+ * Prove, only over public session APIs, that the active branch still carries
+ * the exact kickoff entry and no compaction/summary follows it. A missing API,
+ * a missing entry or a disqualifying entry is a typed refusal, never a guess.
+ */
+function proveChildContext(
+  s: RawChildSession,
+  kickoff: string | undefined,
+): ChildContextProof {
+  const manager = s.sessionManager;
+  if (!manager || typeof manager.getBranch !== "function") {
+    return { proved: false, reason: "unsupported" };
+  }
+  if (!kickoff) return { proved: false, reason: "no-kickoff" };
+  let branch: unknown;
+  try {
+    branch = manager.getBranch();
+  } catch {
+    return { proved: false, reason: "unsupported" };
+  }
+  if (!Array.isArray(branch)) return { proved: false, reason: "unsupported" };
+  const kickoffIndex = branch.findIndex((entry) =>
+    contextEntryText(entry).includes(kickoff),
+  );
+  if (kickoffIndex < 0) return { proved: false, reason: "no-kickoff" };
+  for (let index = kickoffIndex + 1; index < branch.length; index += 1) {
+    if (isCompactionEntry(branch[index])) {
+      return { proved: false, reason: "compacted" };
+    }
+  }
+  const last = branch[branch.length - 1] as Record<string, unknown> | undefined;
+  const leaf =
+    typeof last?.id === "string"
+      ? last.id
+      : typeof last?.entryId === "string"
+        ? last.entryId
+        : undefined;
+  return {
+    proved: true,
+    reason: "ok",
+    ...(leaf ? { branchLeafId: leaf } : {}),
+  };
 }
 
 /** The model the raw session is running, or undefined when not exposed. */
@@ -720,6 +816,8 @@ export function wrapAgentSession(
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
+  /** The exact first prompt (the kickoff entry) this child received. */
+  let firstPrompt: string | undefined;
   const unsubscribers: Array<() => void> = [];
   return {
     sessionId,
@@ -742,6 +840,7 @@ export function wrapAgentSession(
     },
     async prompt(text) {
       if (disposed) return;
+      if (firstPrompt === undefined) firstPrompt = text;
       if (s.isStreaming) await s.prompt(text, { streamingBehavior: "steer" });
       else await s.prompt(text);
     },
@@ -761,6 +860,10 @@ export function wrapAgentSession(
     },
     currentModel() {
       return disposed ? undefined : readRawChildModel(s);
+    },
+    contextProof(): ChildContextProof {
+      if (disposed) return { proved: false, reason: "unsupported" };
+      return proveChildContext(s, firstPrompt);
     },
     stats(): ChildRuntimeStats | undefined {
       if (disposed) return undefined;
@@ -830,6 +933,8 @@ export function wrapAgentSession(
 export async function createInProcessChildSession(
   options: CreateInProcessChildSessionOptions,
 ): Promise<CreateInProcessChildSessionResult> {
+  const perfBootstrap = options.perf?.begin("child.bootstrap");
+  let bootstrapOk = false;
   const modelLabel = `${options.modelRef.provider}/${options.modelRef.id}`;
   const loadSdk =
     options.loadSdk ??
@@ -1135,6 +1240,7 @@ export async function createInProcessChildSession(
       /* ignore: the caller can still validate the session/tools */
     }
 
+    bootstrapOk = true;
     return {
       ok: true,
       modelLabel,
@@ -1164,5 +1270,7 @@ export async function createInProcessChildSession(
       modelLabel,
       error: e instanceof Error ? e.message : String(e),
     };
+  } finally {
+    perfBootstrap?.end(bootstrapOk ? "ok" : "failed");
   }
 }

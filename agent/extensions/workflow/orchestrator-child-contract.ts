@@ -63,6 +63,8 @@ export function emptyOrchestratorChildContract(): OrchestratorChildContract {
   };
 }
 
+import type { OrchestratorAcceptanceItem } from "./orchestrator-run.ts";
+
 /** One run row as the child receives it; the parent's instruction is separate. */
 export interface ChildRow {
   ref: string;
@@ -71,6 +73,12 @@ export interface ChildRow {
   workspace?: { id: string; root: string };
   /** Structured row-contract restrictions, rendered before any prose. */
   hardConstraints?: readonly string[];
+  /**
+   * The row's exact bound acceptance items. Type-only import: this module stays
+   * runtime-import-free, and the items are the canonical decoded shape
+   * (`normalizeAcceptanceCriteria`), never a second vocabulary.
+   */
+  acceptance?: readonly OrchestratorAcceptanceItem[];
 }
 
 export interface OrchestratorChildContext {
@@ -234,6 +242,60 @@ export function childContractKey(contract: OrchestratorChildContract): string {
     forbiddenTools: forbidden,
     noShell: isNoShellContract(contract),
     commitPolicy: contract.commitPolicy ?? "inherit",
+  });
+}
+
+/**
+ * A short, stable digest (FNV-1a). The packet key must stay bounded and must
+ * never carry prompt, command or file text, so digests replace whole strings.
+ */
+function stableDigest(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+export interface ChildPacketKeyInput {
+  contract: OrchestratorChildContract;
+  /**
+   * Optional: the dispatch admission itself bumps the revision, so the
+   * admission-stable key compares the checklist and instruction digests; the
+   * pure function still accepts a revision for callers that hold a fixed one.
+   */
+  rowRevision?: number;
+  attemptId: string;
+  workspace?: { id: string; root: string };
+  acceptance?: readonly OrchestratorAcceptanceItem[];
+  instruction: string;
+}
+
+/**
+ * DERIVED packet identity: no new run field and no schema change.
+ *
+ * `buildKickoffForRow` rebuilds the packet on every dispatch and repair, so
+ * there is no stored prompt to invalidate. This key proves that a RETAINED
+ * child/attempt was created under the same contract, row revision, acceptance
+ * checklist and instruction; a mismatch refuses reuse instead of presenting
+ * stale evidence.
+ */
+export function childPacketKey(input: ChildPacketKeyInput): string {
+  const acceptance = (input.acceptance ?? []).map((item) => ({
+    id: item.id,
+    text: item.text,
+    check: item.check ?? null,
+  }));
+  return JSON.stringify({
+    contract: childContractKey(input.contract),
+    rowRevision: input.rowRevision ?? null,
+    attemptId: input.attemptId,
+    workspace: input.workspace
+      ? { id: input.workspace.id, root: input.workspace.root }
+      : null,
+    acceptance: stableDigest(JSON.stringify(acceptance)),
+    instruction: stableDigest(input.instruction),
   });
 }
 
@@ -602,6 +664,11 @@ export interface OrchestratorChildKickoffInput {
   row: ChildRow;
   /** Concrete failure from the previous attempt, for a repair round. */
   repair?: string;
+  /**
+   * A warm re-prompt of the SAME child/attempt chain. Its task-local TODO list
+   * is retained, so the protocol must not tell the child to create one.
+   */
+  warm?: boolean;
 }
 
 /**
@@ -618,6 +685,7 @@ export type OrchestratorKickoffSectionName =
   | "identity"
   | "row"
   | "instruction"
+  | "rowAcceptance"
   | "workspace"
   | "protocol"
   | "repair";
@@ -748,6 +816,23 @@ export function buildOrchestratorChildKickoff(
       text: ["## Parent instructions", instruction].join("\n"),
     });
   }
+  const acceptanceItems = row.acceptance ?? [];
+  if (acceptanceItems.length > 0) {
+    parts.push({
+      name: "rowAcceptance",
+      text: [
+        "## Row acceptance",
+        "The parent evaluates these criteria from host evidence. Keep them in scope and do not invent a command for a criterion that is not `command`.",
+        ...acceptanceItems.map((item) => {
+          // The kind comes from the canonical check; no check means the parent
+          // reviews it. `item.state` is durable row state, not this attempt's
+          // evidence, so it is deliberately never rendered.
+          const kind = item.check ? item.check.kind : "parent review only";
+          return `- ${item.id} (${kind}): ${item.text}`;
+        }),
+      ].join("\n"),
+    });
+  }
   if (context.workspace) {
     parts.push({
       name: "workspace",
@@ -764,10 +849,15 @@ export function buildOrchestratorChildKickoff(
   );
   const protocolLines = [
     "## Protocol",
-    "1. Create your task-local TODO list now with `workflow_todo` — one item per real sub-step. Mutations are refused until it exists.",
+    input.warm === true
+      ? "1. Your task-local TODO list is RETAINED from the previous round: continue it, keep one item in progress and do not recreate or clear it."
+      : "1. Create your task-local TODO list now with `workflow_todo` — one item per real sub-step. Mutations are refused until it exists.",
     "2. Work the list in order. Mark a step completed immediately; keep one in progress.",
-    "3. Run the verification the row or the plan names, then say exactly what you ran and what it printed.",
-    "4. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
+    acceptanceItems.length > 0
+      ? "3. Run THIS ROW's machine checks — the `command` items under `## Row acceptance` — after the mutation that could change them, once per unchanged relevant state, and report the exact command with its real exit. A `path`, `coverage` or parent-review item is not yours to turn into a command; supply evidence for it instead."
+      : "3. Run the verification the row names, then say exactly what you ran and what it printed.",
+    "4. The plan's final `## Verification` belongs to the parent unless this row names it. Do not run unrelated plan-wide commands.",
+    "5. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
   ];
   if ((context.commitPolicy ?? "inherit") === "never") {
     protocolLines.push(
@@ -778,7 +868,7 @@ export function buildOrchestratorChildKickoff(
   if (noShell) {
     protocolLines.push(
       "",
-      "This row is shell-quarantined: `bash`, `powershell` and `explore` are unavailable and any such call is refused at the execution gate. Do the work with read/edit/write/grep/find/ls and report the limitation honestly.",
+      "This row is shell-quarantined: `bash`, `powershell` and `explore` are unavailable and any such call is refused at the execution gate. Do the work with read/edit/write/grep/find/ls and report the limitation honestly. A `command` check therefore cannot be run by you: say so instead of claiming it passed.",
     );
   }
   if (forbidden.length > 0) {

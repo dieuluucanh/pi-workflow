@@ -18,6 +18,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createPerfRecorderFromEnv,
+  exportPerfDocument,
+  type PerfRecorder,
+} from "./orchestrator-perf.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes as nodeRandomBytes } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -368,7 +373,19 @@ import {
   rowFeasibilityRefusal,
 } from "./orchestrator-admission.ts";
 import {
+  branchIdentity,
+  shouldAppendSnapshot,
+  snapshotKey,
+  type SnapshotEqualityBase,
+} from "./orchestrator-snapshot.ts";
+import {
+  CHILD_CONTINUATION_CUSTOM_TYPE,
+  decideChildContinuation,
+  type ChildContinuationBoundary,
+} from "./orchestrator-child-continuation.ts";
+import {
   createAcceptanceService,
+  describeOutstandingRequiredChecks,
   evaluateAcceptanceCriteria,
   type AcceptanceTodoBinding,
 } from "./orchestrator-accept.ts";
@@ -416,6 +433,7 @@ import {
   MAX_REPAIR_CHARS,
   buildOrchestratorChildKickoff,
   childContractKey,
+  childPacketKey,
   childContractFromContext,
   emptyOrchestratorChildContract,
   findUnstructuredNoShellDirective,
@@ -1106,6 +1124,8 @@ export interface WorkflowExtensionDeps {
   plannotatorRequestTimeoutMs?: number;
   /** Test seam: how long a reload recovery status query waits. */
   plannotatorRecoveryTimeoutMs?: number;
+  /** Test seam: an already-built recorder (production reads the env gate). */
+  perfRecorder?: PerfRecorder;
   /**
    * Test seam: whether this host is terminal Pi (an interactive TUI with no
    * idle working row). Default: `isTerminalPiHost(process.stdout.isTTY, …)`.
@@ -1136,6 +1156,40 @@ export default function workflowExtension(
   // Per-instance: a second Workflow instance (the in-process Orchestrator
   // child) must never share or clear the parent's tracked subagents.
   const activeSubagents: ActiveSubagents = new Set();
+  // Operator diagnostic, default OFF. The gate is a process environment
+  // variable, never a persisted setting, and nothing here runs unless it is
+  // set: an ordinary session records nothing and writes no file.
+  const perfRecorder =
+    deps.perfRecorder ??
+    createPerfRecorderFromEnv(process.env, {
+      clock: { kind: "real", now: () => Date.now() },
+    });
+  /**
+   * Derived packet identity per attempt. In-memory only (no run-schema field):
+   * the warm child is in-process, so a reload has no child to reuse anyway.
+   */
+  const packetKeysByAttempt = new Map<string, string>();
+  /**
+   * Last SUCCESSFULLY appended durable snapshot (exact canonical payload +
+   * branch identity). Advanced only after the append returns without throwing.
+   */
+  let lastSnapshotBase: SnapshotEqualityBase | undefined;
+  /** Best-effort bounded export. Fail-open: a diagnostic never breaks a run. */
+  function exportPerfRecorder(): void {
+    if (!perfRecorder.enabled) return;
+    try {
+      const dir = path.join(process.cwd(), ".pi", "tmp-orchestrator-perf");
+      fs.mkdirSync(dir, { recursive: true });
+      const name = `recorder-${orchestratorRun?.runId ?? "unbound"}.json`;
+      fs.writeFileSync(
+        path.join(dir, name),
+        exportPerfDocument(perfRecorder.snapshot()),
+        "utf8",
+      );
+    } catch {
+      /* fail open: a diagnostic must never break the workflow */
+    }
+  }
   // Review Mode streams the reviewer's output into the main transcript as
   // display-only entries. Registering once here keeps /reload idempotent.
   registerReviewEntryRenderers(pi);
@@ -8872,7 +8926,7 @@ export default function workflowExtension(
 
   function persistState() {
     syncLegacyFlags();
-    pi.appendEntry("workflow", {
+    const payload = {
       // Canonical field plus the legacy booleans older readers expect.
       ...encodeWorkflowMode(workflowMode, orchestratorChildView),
       todos: todos.items,
@@ -8948,7 +9002,36 @@ export default function workflowExtension(
         noteIds: planRevisionNotes.map((note) => note.id),
         responses: planRevisionResponses,
       },
-    } as any);
+    } as any;
+    // ONE canonical serialization per persist: it is the equality key and the
+    // byte count (no second full-history scan). An unchanged payload on the
+    // same branch skips the append; UI/contributions are NEVER skipped.
+    const perfSerializeStartedAt = perfRecorder.enabled ? Date.now() : 0;
+    const key = snapshotKey(payload);
+    if (perfRecorder.enabled) {
+      perfRecorder.record("snapshot.serialize", {
+        durationMs: Math.max(0, Date.now() - perfSerializeStartedAt),
+        bytes: key.length,
+      });
+    }
+    const identity = branchIdentity(
+      (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [],
+    );
+    if (shouldAppendSnapshot(lastSnapshotBase, identity, key)) {
+      const perfAppendStartedAt = perfRecorder.enabled ? Date.now() : 0;
+      pi.appendEntry("workflow", payload);
+      if (perfRecorder.enabled) {
+        perfRecorder.record("snapshot.append", {
+          durationMs: Math.max(0, Date.now() - perfAppendStartedAt),
+          bytes: key.length,
+          count: 1,
+          ...(orchestratorRun ? { refs: { runId: orchestratorRun.runId } } : {}),
+        });
+      }
+      // Advance ONLY after a successful append; a throw leaves the base stale,
+      // so the next persist retries instead of suppressing it.
+      lastSnapshotBase = { key, identity };
+    }
     lastPersistedPlanFile = currentPlanFile;
     publishContributions();
   }
@@ -16294,6 +16377,27 @@ export default function workflowExtension(
         },
       },
     );
+    if (started.ok) {
+      const updatedRow = orchestratorRun
+        ? runRow(orchestratorRun, row.ref)
+        : undefined;
+      if (updatedRow) {
+        packetKeysByAttempt.set(
+          attemptId,
+          childPacketKey({
+            contract: effectiveContract,
+            attemptId,
+            ...(workspace ? { workspace } : {}),
+            acceptance: updatedRow.acceptance?.items ?? [],
+            instruction:
+              latestAttempt(updatedRow)?.instruction ??
+              updatedRow.instruction ??
+              updatedRow.text ??
+              "",
+          }),
+        );
+      }
+    }
     if (!started.ok) {
       orchestratorPendingInstruction = undefined;
       if (installedClaim && todoChildLaunchClaim === installedClaim) {
@@ -16611,6 +16715,26 @@ export default function workflowExtension(
         ok: false,
         code: "contract",
         text: `Row ${ref}'s row contract (tools/restrictions) changed after the child was created, so the warm session cannot be reused with different permissions. Use orchestrator_retry for a fresh, re-filtered child. Nothing was continued.`,
+      };
+    }
+    const packetWorkspace = workspaceForRow(run, row);
+    const heldPacketKey = packetKeysByAttempt.get(state.attemptId ?? "");
+    const expectedPacketKey = childPacketKey({
+      contract: declared.contract,
+      attemptId: state.attemptId ?? "",
+      ...(packetWorkspace ? { workspace: packetWorkspace } : {}),
+      acceptance: row.acceptance?.items ?? [],
+      instruction:
+        latestAttempt(row)?.instruction ??
+        row.instruction ??
+        row.text ??
+        "",
+    });
+    if (heldPacketKey !== undefined && heldPacketKey !== expectedPacketKey) {
+      return {
+        ok: false,
+        code: "stale",
+        text: `Row ${ref}'s bound acceptance, workspace or instruction changed after the retained child was created, so its packet cannot be reused. Use orchestrator_retry for a fresh, re-filtered child. Nothing was continued.`,
       };
     }
     const continuePolicy = resolveOrchestratorChildToolPolicy({
@@ -17699,18 +17823,43 @@ export default function workflowExtension(
     continueWork: async (input) => continueOrchestratorRow(input),
     abort: async (input) => abortOrchestratorRow(input.reason),
     accept: async (input) => {
+      const perfAccept = perfRecorder.begin("parent.accept");
       const outcome = await orchestratorAcceptance.accept(input);
       if (!outcome.ok) {
+        perfAccept?.end("failed");
         return { ok: false as const, code: outcome.code, text: outcome.text };
       }
+      const perfCommit = perfRecorder.begin("parent.commit");
       const commitNote = await autoCommitAcceptedRow({
         rowRef: input.rowRef,
         attemptId: input.expectedAttemptId,
       });
+      perfCommit?.end("ok");
+      perfAccept?.end("ok");
+      exportPerfRecorder();
+      // A bounded next action is INFORMATION for the parent. It never
+      // dispatches anything: the parent still calls the next tool itself.
+      const nextAction = (() => {
+        const run = orchestratorRun;
+        if (!run) return "none: no run is bound";
+        if (isTerminalRunPhase(run.phase)) {
+          return run.phase === "incomplete"
+            ? "none: the run ended incomplete — report the accepted, undone and not-run items"
+            : `none: the run is ${run.phase}`;
+        }
+        const settled = settledRunRefs();
+        const pending = nextPendingRow(run, (ref) => settled.has(ref));
+        if (!pending) {
+          return "run the plan's final verification, then finish the run";
+        }
+        return pending.hold
+          ? `recheck held row ${pending.ref} with orchestrator_resume_row, then dispatch it`
+          : `dispatch row ${pending.ref}`;
+      })();
       return {
         ok: true as const,
-        text: commitNote ? `${outcome.text} ${commitNote}` : outcome.text,
-        details: outcome.details,
+        text: `${commitNote ? `${outcome.text} ${commitNote}` : outcome.text} Next: ${nextAction}.`,
+        details: { ...outcome.details, next: nextAction },
       };
     },
     release: async (input) => releaseOrchestratorRow(input),
@@ -18440,8 +18589,15 @@ export default function workflowExtension(
           }
         }
         // Always create safety snapshot before destructive checkout
+        const perfSnapshotStartedAt = perfRecorder.enabled ? Date.now() : 0;
         try {
           await createSafetySnapshot(pi as any, cwd);
+          if (perfRecorder.enabled) {
+            perfRecorder.record("snapshot.append", {
+              durationMs: Math.max(0, Date.now() - perfSnapshotStartedAt),
+              count: 1,
+            });
+          }
         } catch (_e) {
           void _e;
         }
@@ -21387,7 +21543,7 @@ export default function workflowExtension(
     }
   }
 
-  function recordEvidenceToolCall(event: any, ctx: any): void {
+  function recordEvidenceToolCall(event: any, _ctx: any): void {
     if (!buildEvidenceCalls) return undefined;
     const callId = String((event as any)?.toolCallId ?? "");
     if (!callId) return undefined;
@@ -22443,12 +22599,19 @@ export default function workflowExtension(
     try {
       if (!isGitRepoSync(cwd) && !(await isGitRepo(pi as any, cwd))) return;
       const header = lastPromptHeader ?? "checkpoint";
+      const perfCheckpointStartedAt = perfRecorder.enabled ? Date.now() : 0;
       const res = await createCheckpoint(
         pi as any,
         cwd,
         currentEntryId,
         header,
       );
+      if (perfRecorder.enabled) {
+        perfRecorder.record("evidence.checkpoint", {
+          durationMs: Math.max(0, Date.now() - perfCheckpointStartedAt),
+          count: 1,
+        });
+      }
       if (res.ref) {
         checkpoints.set(currentEntryId, res.ref);
         try {
@@ -22622,13 +22785,27 @@ export default function workflowExtension(
         if (!sel || String(sel).startsWith("No")) return;
       }
       try {
+        const perfSafetyStartedAt = perfRecorder.enabled ? Date.now() : 0;
         await createSafetySnapshot(pi as any, cwd);
+        if (perfRecorder.enabled) {
+          perfRecorder.record("snapshot.append", {
+            durationMs: Math.max(0, Date.now() - perfSafetyStartedAt),
+            count: 1,
+          });
+        }
       } catch (_e) {
         void _e;
       }
+      const perfRestoreStartedAt = perfRecorder.enabled ? Date.now() : 0;
       const res = await restoreCode(pi as any, cwd, ref, {
         signal: (event as any).signal,
       } as any);
+      if (perfRecorder.enabled) {
+        perfRecorder.record("snapshot.restore", {
+          durationMs: Math.max(0, Date.now() - perfRestoreStartedAt),
+          count: 1,
+        });
+      }
       if (res.restored) {
         (ctx as any).ui?.notify?.(
           `Files restored to ${shortId(targetId)}`,
@@ -23062,6 +23239,92 @@ export default function workflowExtension(
   // be cancelled or cleared out from under them. Independent rows still work.
 
 
+  // ── Delegated child continuation (one attempt, one boundary) ──
+  //
+  // This runs in the CHILD's own extension instance. It reuses only the tested
+  // progress/TODO facts and returns the same `{ message, continue: true }`
+  // shape the top-level arm already uses; it never accepts a row, never
+  // fabricates a report and never reuses a live child across rows.
+  const childContinuation = {
+    attemptId: undefined as string | undefined,
+    generation: 0,
+    used: 0,
+    boundary: undefined as ChildContinuationBoundary | undefined,
+  };
+
+  function decideChildContinuationAtBoundary(
+    event: unknown,
+    ctx: ExtensionContext,
+  ):
+    | { action: "continue"; text: string }
+    | { action: "stop"; reason: string } {
+    const context = inProcessChildContext;
+    if (!context) return { action: "stop", reason: "unsupported" };
+    if (childContinuation.attemptId !== context.attemptId) {
+      childContinuation.attemptId = context.attemptId;
+      childContinuation.generation += 1;
+      childContinuation.used = 0;
+      childContinuation.boundary = undefined;
+    }
+    const items = todos.items;
+    const open = items.filter(
+      (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+    );
+    const completed = items.filter((item) => isDone(item)).length;
+    const hostContext: any = (event as any)?.context ?? {};
+    const usage = readContextUsage(ctx);
+    const pendingMessages = Array.isArray(hostContext.pendingMessages)
+      ? hostContext.pendingMessages.length > 0
+      : hasPendingHostMessages(ctx);
+    const outcome = (event as any)?.outcome ?? "completed";
+    const decision = decideChildContinuation({
+      identity: {
+        runId: context.runId,
+        rowRef: context.ref,
+        attemptId: context.attemptId,
+        generation: childContinuation.generation,
+        contractKey: childContractKey(childContractFromContext(context)),
+        root: context.workspace?.root ?? process.cwd(),
+      },
+      todos: {
+        total: items.length,
+        completed,
+        open: open.map((item) => ({
+          ...(item.ref ? { ref: item.ref } : {}),
+          text: item.text,
+        })),
+        digest: JSON.stringify(
+          items.map((item) => [
+            item.ref ?? item.step,
+            item.text,
+            itemStatus(item),
+          ]),
+        ),
+      },
+      ...(childContinuation.boundary
+        ? { lastBoundary: childContinuation.boundary }
+        : {}),
+      continuationsUsed: childContinuation.used,
+      blockers: {
+        userStopped: outcome === "aborted",
+        policyRefusal: Boolean(shellGuardRuntime?.quarantineInfo?.()),
+        pendingMessages,
+        contextLimited:
+          usage.tokens !== null &&
+          typeof usage.limit === "number" &&
+          usage.limit > 0 &&
+          usage.tokens >= usage.limit * 0.95,
+        modelBlocked: outcome === "error",
+      },
+    });
+    if (decision.action === "continue") {
+      childContinuation.used += 1;
+      childContinuation.boundary = decision.boundary;
+      return { action: "continue", text: decision.text };
+    }
+    return { action: "stop", reason: decision.reason };
+  }
+
   // ── Direct Build: one bounded continuation at the actionable boundary ──
   //
   // `agent_end` fires before retries/compaction/queued work; this boundary is
@@ -23069,6 +23332,21 @@ export default function workflowExtension(
   // `event.entries`): Pi commits returned entries even when it declines the
   // continuation.
   pi.on("agent_before_settle", async (event, ctx) => {
+    // A delegated child continues ITS OWN attempt when authorized open work
+    // remains with demonstrated progress. Every other case falls through to
+    // the ordinary settlement path (the parent still decides the row).
+    if (inProcessChildContext) {
+      const childDecision = decideChildContinuationAtBoundary(event, ctx);
+      if (childDecision.action !== "continue") return undefined;
+      return {
+        message: {
+          customType: CHILD_CONTINUATION_CUSTOM_TYPE,
+          content: childDecision.text,
+          display: false,
+        },
+        continue: true,
+      } as any;
+    }
     if (!buildContinuation.isArmed()) return undefined;
     // A live actionable boundary is itself the positive capability evidence
     // for this run; a declared-unsupported adapter never reaches this point.
@@ -23178,6 +23456,14 @@ export default function workflowExtension(
         m?.customType === BUILD_CONTINUE_CUSTOM_TYPE ? index : last,
       -1,
     );
+    // One live Orchestrator mission: the newest before_agent_start injection.
+    // Keeping the LAST entry (not none) means a turn without a fresh mission
+    // still carries the most recent one; its BTW notes are already inside it.
+    const lastOrchestratorMissionIndex = messages.reduce(
+      (last, m, index) =>
+        m?.customType === ORCHESTRATOR_CONTEXT_ENTRY ? index : last,
+      -1,
+    );
     const setupPhase = buildSetupPhase();
     // Drop stale workflow context injections; a fresh one is appended below.
     const filtered = messages.filter((m: any, index: number) => {
@@ -23191,7 +23477,9 @@ export default function workflowExtension(
       if (m.customType === "workflow-build-context") return false;
       if (m.customType === "workflow-todo-context") return false;
       if (m.customType === "workflow-plan-context") return isPlan;
-      if (m.customType === ORCHESTRATOR_CONTEXT_ENTRY) return isOrchestrator;
+      if (m.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
+        return isOrchestrator && index === lastOrchestratorMissionIndex;
+      }
       if (isPlan) return true;
       if (m.role !== "user") return true;
       const c = m.content;
@@ -24599,6 +24887,8 @@ export default function workflowExtension(
     workspace?: { id: string; root: string };
     instruction?: string;
     repair?: string;
+    /** Warm re-prompt of the same child chain: retain its TODO list. */
+    warm?: boolean;
     /** Effective contract for this admission (defaults to the persisted row). */
     contract?: OrchestratorChildContract;
   }): string {
@@ -24642,8 +24932,12 @@ export default function workflowExtension(
         instruction,
         ...(input.workspace ? { workspace: input.workspace } : {}),
         ...(hardConstraints.length > 0 ? { hardConstraints } : {}),
+        ...(input.row.acceptance
+          ? { acceptance: input.row.acceptance.items }
+          : {}),
       },
       ...(input.repair ? { repair: input.repair } : {}),
+      ...(input.warm === true ? { warm: true } : {}),
     });
   }
 
@@ -24725,6 +25019,26 @@ export default function workflowExtension(
       desiredModel: () => builderModelPlan(),
       timeoutMs: orchestratorLimitsFor(ctx).config.childTimeoutMs,
       continueGraceMs: orchestratorLimitsFor(ctx).config.continueGraceMs,
+      perf: perfRecorder,
+      deadlineAdvisory: () => {
+        const run = orchestratorRun;
+        const childState = orchestratorChild?.state();
+        const row =
+          run && childState?.ref ? runRow(run, childState.ref) : undefined;
+        if (!row) return undefined;
+        const attempt = childState?.attemptId
+          ? row.attempts.find(
+              (candidate) => candidate.attemptId === childState.attemptId,
+            )
+          : undefined;
+        const outstanding = describeOutstandingRequiredChecks({
+          items: row.acceptance?.items ?? [],
+          evidence: attempt?.evidence,
+        });
+        return outstanding
+          ? `${outstanding} A check that is still running is not a failure; do not replace a broad required check with a narrower one.`
+          : undefined;
+      },
       create: async (input) => {
         const { run, row } = runContext(input);
         if (!run || !row) return { ok: false, error: "the run row is missing" };
@@ -24776,6 +25090,7 @@ export default function workflowExtension(
           parentProviders: findParentProviderSurface(currentSessionCtx),
           selfExtensionPath: selfPath,
           parentToolSurface,
+          perf: perfRecorder,
           ...(orchestratorChildUi
             ? { uiContext: orchestratorChildUi.uiContext }
             : {}),
@@ -24826,6 +25141,7 @@ export default function workflowExtension(
           instruction: pending ?? row.instruction ?? row.text,
           ...(workspace ? { workspace } : {}),
           ...(input.repair ? { repair: input.repair } : {}),
+          ...(input.warm === true ? { warm: true } : {}),
         });
       },
       onOps: (ops) => {
@@ -25129,6 +25445,9 @@ export default function workflowExtension(
     report: string,
     outcome: "settled" | "failed" | "aborted" = "settled",
   ): void {
+    const perfWake = perfRecorder.begin("parent.wake", {
+      refs: { rowRef: ref },
+    });
     // Only a SUCCESSFULLY recorded settle is followed by the warm `reported`
     // phase. A failure/abort report releases the child, so its wake must not
     // advertise orchestrator_continue.
@@ -25187,6 +25506,8 @@ export default function workflowExtension(
         },
         nudge: `[ORCHESTRATOR CONTINUITY — row ${ref}] The recorded ${outcome} report still needs your next permitted action (accept, a bounded warm repair, or record the row undone). Read orchestrator_status and act; do not wait for the user.`,
       });
+      perfWake?.end("ok");
+      exportPerfRecorder();
       return;
     }
     try {
@@ -25201,6 +25522,8 @@ export default function workflowExtension(
     } catch {
       /* display-only */
     }
+    perfWake?.end(outcome === "settled" ? "ok" : "failed");
+    exportPerfRecorder();
   }
 
   /**
@@ -25527,8 +25850,24 @@ export default function workflowExtension(
           state?.ref && run ? runRow(run, state.ref) : undefined;
         if (
           state?.phase === "paused" &&
+          run &&
           row &&
-          state.contractKey !== childContractKey(row.contract)
+          (state.contractKey !== childContractKey(row.contract) ||
+            (packetKeysByAttempt.get(state.attemptId ?? "") !== undefined &&
+              packetKeysByAttempt.get(state.attemptId ?? "") !==
+                childPacketKey({
+                  contract: row.contract,
+                  attemptId: state.attemptId ?? "",
+                  ...(workspaceForRow(run, row)
+                    ? { workspace: workspaceForRow(run, row) }
+                    : {}),
+                  acceptance: row.acceptance?.items ?? [],
+                  instruction:
+                    latestAttempt(row)?.instruction ??
+                    row.instruction ??
+                    row.text ??
+                    "",
+                })))
         ) {
           try {
             (currentSessionCtx as any)?.ui?.notify?.(

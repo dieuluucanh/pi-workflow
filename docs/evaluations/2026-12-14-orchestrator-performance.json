@@ -1,0 +1,213 @@
+{
+  "label": "current-dev + Direct Build fix",
+  "source": ".evidence/orchestrator-perf/baseline-34bc880.json",
+  "evaluation": {
+    "version": 1,
+    "clockKind": "real",
+    "enabled": true,
+    "totals": {
+      "events": 23,
+      "dropped": 0,
+      "open": 0,
+      "unknownDuration": 0
+    },
+    "phases": [
+      {
+        "phase": "child.initial",
+        "count": 1,
+        "known": 1,
+        "unknown": 0,
+        "totalMs": 8,
+        "exclusiveMs": 8,
+        "p50Ms": 8,
+        "p90Ms": 8,
+        "bytes": null
+      },
+      {
+        "phase": "child.repair",
+        "count": 1,
+        "known": 1,
+        "unknown": 0,
+        "totalMs": 3,
+        "exclusiveMs": 3,
+        "p50Ms": 3,
+        "p90Ms": 3,
+        "bytes": null
+      },
+      {
+        "phase": "child.report",
+        "count": 2,
+        "known": 2,
+        "unknown": 0,
+        "totalMs": 0,
+        "exclusiveMs": 0,
+        "p50Ms": 0,
+        "p90Ms": 0,
+        "bytes": null
+      },
+      {
+        "phase": "tool.call",
+        "count": 4,
+        "known": 4,
+        "unknown": 0,
+        "totalMs": 2,
+        "exclusiveMs": 2,
+        "p50Ms": 0,
+        "p90Ms": 1,
+        "bytes": null
+      },
+      {
+        "phase": "snapshot.append",
+        "count": 6,
+        "known": 6,
+        "unknown": 0,
+        "totalMs": 0,
+        "exclusiveMs": 0,
+        "p50Ms": 0,
+        "p90Ms": 0,
+        "bytes": null
+      },
+      {
+        "phase": "stats.read",
+        "count": 5,
+        "known": 5,
+        "unknown": 0,
+        "totalMs": 0,
+        "exclusiveMs": 0,
+        "p50Ms": 0,
+        "p90Ms": 0,
+        "bytes": null
+      },
+      {
+        "phase": "parent.wake",
+        "count": 2,
+        "known": 2,
+        "unknown": 0,
+        "totalMs": 0,
+        "exclusiveMs": 0,
+        "p50Ms": 0,
+        "p90Ms": 0,
+        "bytes": null
+      },
+      {
+        "phase": "run.outcome",
+        "count": 2,
+        "known": 2,
+        "unknown": 0,
+        "totalMs": 0,
+        "exclusiveMs": 0,
+        "p50Ms": 0,
+        "p90Ms": 0,
+        "bytes": null
+      }
+    ],
+    "stages": [
+      {
+        "stage": "dispatch",
+        "count": 1,
+        "known": 1,
+        "unknown": 0,
+        "exclusiveMs": 8
+      },
+      {
+        "stage": "repair",
+        "count": 1,
+        "known": 1,
+        "unknown": 0,
+        "exclusiveMs": 3
+      },
+      {
+        "stage": "report",
+        "count": 2,
+        "known": 2,
+        "unknown": 0,
+        "exclusiveMs": 0
+      },
+      {
+        "stage": "tools",
+        "count": 4,
+        "known": 4,
+        "unknown": 0,
+        "exclusiveMs": 2
+      },
+      {
+        "stage": "snapshots",
+        "count": 6,
+        "known": 6,
+        "unknown": 0,
+        "exclusiveMs": 0
+      },
+      {
+        "stage": "stats",
+        "count": 5,
+        "known": 5,
+        "unknown": 0,
+        "exclusiveMs": 0
+      },
+      {
+        "stage": "parent",
+        "count": 2,
+        "known": 2,
+        "unknown": 0,
+        "exclusiveMs": 0
+      },
+      {
+        "stage": "outcome",
+        "count": 2,
+        "known": 2,
+        "unknown": 0,
+        "exclusiveMs": 0
+      }
+    ],
+    "outcomes": {
+      "ok": 5,
+      "failed": 1,
+      "timeout": 0,
+      "cancelled": 0,
+      "unknown": 17
+    },
+    "reasons": {
+      "budget": 0,
+      "timeout": 0,
+      "cap": 0,
+      "policy": 0,
+      "unsupported": 0,
+      "stale": 0,
+      "no-progress": 0,
+      "paused": 0,
+      "aborted": 0,
+      "provider-error": 0,
+      "tool-error": 0,
+      "check-failed": 0,
+      "check-masked": 0,
+      "unchanged-state": 0,
+      "unknown": 0
+    },
+    "activeChildIntervals": {
+      "count": 2,
+      "ms": 11
+    },
+    "firstPassSuccess": 0,
+    "repeatedCheckSignatures": 0,
+    "dataQuality": [
+      "observed spans are wall-clock intervals, not proven provider compute"
+    ]
+  },
+  "comparison": {
+    "status": "NOT RUN",
+    "reason": "no authorized real-recorder export; the offline comparison had no real input",
+    "firstPassTarget": "unverified (<= 1.5x median / <= 2x p90 needs an authorized live evaluation)"
+  },
+  "disposition": {
+    "baselineCaptured": true,
+    "engineeringCorrectness": "complete for the implemented rows (typecheck + full workflow/root suites)",
+    "conditionalChanges": "row 25 deferred below the >=5% gate; rows 23-24 real-provider evidence NOT RUN",
+    "realProviderLatencyQuality": "NOT RUN",
+    "rolloutOrPort": "not permitted without the operator gates; no port performed"
+  },
+  "notRun": [
+    "real-provider latency/quality evidence",
+    "matched Direct Build vs Orchestrator live comparison",
+    "feature/session-worktree port"
+  ]
+}

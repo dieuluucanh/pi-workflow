@@ -18,6 +18,7 @@ import test from "node:test";
 
 import {
   createAcceptanceService,
+  describeOutstandingRequiredChecks,
   evaluateAcceptanceCriteria,
   type AcceptancePorts,
   type AcceptanceRequest,
@@ -851,4 +852,74 @@ test("accept: a held row is refused before the retained child is released", asyn
   assert.equal(outcome.code, "row_held");
   assert.deepEqual(h.state.releases, [], "a precondition refusal must not release the child");
   assert.equal(h.state.commits.length, 0);
+});
+
+// ── Outstanding required checks (plan row 15) ────────────────────────
+
+test("outstanding checks: a masked invocation never satisfies the criterion", () => {
+  const line = describeOutstandingRequiredChecks({
+    items: [
+      {
+        id: "tests",
+        text: "npm test passes",
+        state: "pending",
+        check: { kind: "command", match: "npm test", exitCode: 0 },
+      },
+      { id: "review", text: "Parent reviews", state: "pending" },
+    ],
+    evidence: attemptEvidence({
+      changedPaths: [],
+      commands: [
+        {
+          id: "c1",
+          tool: "bash",
+          command: "npm test | tail",
+          status: "exit",
+          exitCode: 0,
+          observedAt: 11,
+          redacted: false,
+          commandTruncated: false,
+        },
+      ],
+    }),
+  });
+  assert.match(line ?? "", /tests \(command\)/);
+  assert.doesNotMatch(line ?? "", /review/);
+});
+
+test("outstanding checks: none when the only machine check is satisfied", () => {
+  const line = describeOutstandingRequiredChecks({
+    items: [
+      {
+        id: "tests",
+        text: "npm test passes",
+        state: "pending",
+        check: { kind: "command", match: "npm test", exitCode: 0 },
+      },
+      { id: "review", text: "Parent reviews", state: "pending" },
+    ],
+    evidence: attemptEvidence({
+      changedPaths: [],
+      commands: [
+        {
+          id: "c1",
+          tool: "bash",
+          command: "npm test",
+          status: "exit",
+          exitCode: 0,
+          observedAt: 13,
+          redacted: false,
+          commandTruncated: false,
+        },
+      ],
+    }),
+  });
+  assert.equal(line, undefined);
+});
+
+test("outstanding checks: no checklist is undefined", () => {
+  assert.equal(
+    describeOutstandingRequiredChecks({ items: [], evidence: undefined }),
+    undefined,
+  );
 });

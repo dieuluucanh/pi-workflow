@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 
 import {
   createOrchestratorChildController,
+  formatDeadlineNudge,
   type ChildSettledInput,
   type CreateChildInput,
   type OrchestratorChildOp,
@@ -498,7 +499,7 @@ test("controller: a hung settle report fails, releases and never wedges settling
   assert.equal(fake.calls.disposes, 1);
 });
 
-test("controller: stats are not republished when nothing changed", async () => {
+test("controller: stats reads are bounded and the final read is not skipped", async () => {
   let reads = 0;
   const fake = makeChild({
     model: { provider: "open", id: "m" },
@@ -516,15 +517,32 @@ test("controller: stats are not republished when nothing changed", async () => {
     create: async () => ({ ok: true, child: fake.child, modelLabel: "open/m" }),
   });
   await controller.start(BASE);
+  const readsAfterStart = reads;
+  assert.ok(readsAfterStart >= 1, "start takes one read");
   const before = states.length;
-  fake.emit({ type: "entry_appended", entry: { type: "message" } });
-  fake.emit({ type: "entry_appended", entry: { type: "message" } });
-  fake.emit({ type: "entry_appended", entry: { type: "message" } });
-  assert.ok(reads >= 3, "the child is probed on each boundary");
+  // A burst of entries used to probe O(entries) stats on every event.
+  for (let index = 0; index < 20; index += 1) {
+    fake.emit({ type: "entry_appended", entry: { type: "message" } });
+  }
+  fake.emit({ type: "message_end", message: {} });
+  assert.equal(
+    reads,
+    readsAfterStart,
+    "entry/message events are not a stats boundary",
+  );
   assert.equal(
     states.length - before,
     0,
     "an unchanged stats snapshot is not republished",
+  );
+  // A completed turn reads once; settlement takes the final exact read.
+  fake.emit({ type: "agent_end", messages: [] });
+  assert.equal(reads, readsAfterStart + 1, "agent_end probes once");
+  fake.emit({ type: "agent_settled" });
+  assert.equal(
+    reads,
+    readsAfterStart + 2,
+    "settlement takes the final exact read",
   );
 });
 
@@ -2048,4 +2066,26 @@ test("controller: stop and abort release a reported child once and keep the repo
   assert.equal(aborted.controller.state().continueUntil, undefined);
   assert.equal(aborted.child.disposeCalls, 1, "released exactly once");
   assert.equal(aborted.settled(), 1, "abort never rewrites the landed report");
+});
+
+// ── Deadline nudge composition (plan row 15) ─────────────────────────
+
+test("deadline nudge names the outstanding check and never fails a quiet child", () => {
+  const text = formatDeadlineNudge({
+    leftSeconds: 30,
+    activeSeconds: 120,
+    progressAgeSeconds: 12,
+    advisory: "Outstanding required check(s): tests (command).",
+  });
+  assert.match(text, /Outstanding required check\(s\): tests \(command\)/);
+  assert.match(text, /last observed progress 12s ago/);
+  assert.match(text, /is NOT a failure/);
+  assert.match(text, /do not replace a broad required check/);
+  assert.match(text, /do not start another broad suite/i);
+});
+
+test("deadline nudge states unknown progress instead of inventing one", () => {
+  const text = formatDeadlineNudge({ leftSeconds: 10, activeSeconds: 5 });
+  assert.match(text, /no progress observed yet/);
+  assert.doesNotMatch(text, /Outstanding required check/);
 });

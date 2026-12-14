@@ -15,7 +15,8 @@
     "gallery": "node scripts/check-gallery.mjs",
     "test:terminal-orchestrator": "node scripts/terminal-orchestrator-acceptance.mjs",
   "eval:refinement": "node scripts/eval-prompt-refinement.mjs",
-    "test": "node --test scripts/check-gallery.test.mjs scripts/status.test.mjs scripts/release.test.mjs scripts/release-gate.test.mjs scripts/verify-packages.test.mjs scripts/audit-orchestrator-loops.test.mjs"
+  "eval:orchestrator-performance": "node --experimental-transform-types scripts/eval-orchestrator-performance.mjs",
+    "test": "node --test scripts/check-gallery.test.mjs scripts/status.test.mjs scripts/release.test.mjs scripts/release-gate.test.mjs scripts/verify-packages.test.mjs scripts/audit-orchestrator-loops.test.mjs scripts/eval-orchestrator-performance.test.mjs"
   },
   "repository": {
     "type": "git",
