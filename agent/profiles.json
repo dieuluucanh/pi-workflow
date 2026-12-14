@@ -181,18 +181,18 @@
           "thinking": "xhigh"
         },
         "explorer": {
-          "provider": "command-code",
-          "id": "deepseek/deepseek-v4.1-flash",
+          "provider": "opencode-go",
+          "id": "subq-savant-1.4-free",
           "thinking": "low"
         },
         "builder": {
-          "provider": "command-code",
-          "id": "deepseek/deepseek-v4.1-flash",
+          "provider": "opencode-go",
+          "id": "subq-savant-1.4-free",
           "thinking": "high"
         },
         "reviewer": {
-          "provider": "command-code",
-          "id": "deepseek/deepseek-v4.1-flash",
+          "provider": "opencode-go",
+          "id": "subq-savant-1.4-free",
           "thinking": "max"
         },
         "orchestrator": {
