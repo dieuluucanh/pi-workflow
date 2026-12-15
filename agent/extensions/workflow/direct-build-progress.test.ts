@@ -48,22 +48,36 @@ test("progress: A/B/A oscillation and a revert are not net-new work", () => {
 
 test("progress: unchanged green checks do not renew; a changed outcome does", () => {
   const ledger = createProgressLedger();
-  const check = (state: string) =>
+  const check = (state: string, inputRevision: string) =>
     ledger.observe({
       rowRef: "3",
-      evidence: [{ kind: "check", key: "npm test", state }],
+      evidence: [
+        { kind: "check", key: "npm test", state, inputRevision },
+      ],
     });
-  assert.equal(check("pass").meaningful, true);
-  assert.equal(check("pass").meaningful, false, "same green is repeated");
-  assert.equal(check("fail:1").meaningful, true, "new failure is diagnosis");
-  assert.equal(check("pass").meaningful, true, "repair verified");
+  assert.equal(check("pass", "r1").meaningful, true);
+  assert.equal(
+    check("pass", "r1").meaningful,
+    false,
+    "same green is repeated",
+  );
+  assert.equal(
+    check("fail:1", "r1").meaningful,
+    true,
+    "new failure is diagnosis",
+  );
+  assert.equal(
+    check("pass", "r2").meaningful,
+    true,
+    "repair verified after a new revision",
+  );
 });
 
 test("progress: a real content change makes a rerun of the same check fresh", () => {
   const ledger = createProgressLedger();
   ledger.observe({
     rowRef: "3",
-    evidence: [{ kind: "check", key: "npm test", state: "pass" }],
+    evidence: [{ kind: "check", key: "npm test", state: "pass", inputRevision: "r1" }],
   });
   ledger.observe({
     rowRef: "3",
@@ -71,9 +85,71 @@ test("progress: a real content change makes a rerun of the same check fresh", ()
   });
   const rerun = ledger.observe({
     rowRef: "3",
-    evidence: [{ kind: "check", key: "npm test", state: "pass" }],
+    evidence: [{ kind: "check", key: "npm test", state: "pass", inputRevision: "r2" }],
   });
   assert.equal(rerun.meaningful, true);
+});
+
+test("progress: no arbitrary per-path content-state cap across boundaries", () => {
+  const ledger = createProgressLedger();
+  for (let i = 0; i < 12; i += 1) {
+    const record = ledger.observe({
+      rowRef: "3",
+      evidence: [{ kind: "content", key: "src/a.ts", state: `h${i}` }],
+    });
+    assert.equal(record.meaningful, true, `edit ${i}`);
+    assert.deepEqual(record.reasons, ["implementation"]);
+  }
+});
+
+test("progress: same exit code with different output is new diagnosis; unchanged output is repeated", () => {
+  const ledger = createProgressLedger();
+  const run = (outcomeDigest: string) =>
+    ledger.observe({
+      rowRef: "3",
+      evidence: [
+        { kind: "check", key: "npm test", state: "fail:1", outcomeDigest, inputRevision: "r1" },
+      ],
+    });
+  assert.equal(run("d1").meaningful, true);
+  assert.equal(run("d1").meaningful, false, "unchanged diagnostic output is repeated");
+  assert.equal(run("d2").meaningful, true, "different output with the same exit is new diagnosis");
+});
+
+test("progress: the same pass at the same revision is repeated; docs are documentation not implementation", () => {
+  const ledger = createProgressLedger();
+  const pass = (inputRevision: string) =>
+    ledger.observe({
+      rowRef: "3",
+      evidence: [{ kind: "check", key: "npm test", state: "pass", inputRevision }],
+    });
+  assert.equal(pass("r1").meaningful, true);
+  assert.equal(pass("r1").meaningful, false);
+  const docs = ledger.observe({
+    rowRef: "3",
+    evidence: [{ kind: "documentation", key: "docs/notes.md", state: "h1" }],
+  });
+  assert.deepEqual(docs.reasons, ["documentation"]);
+});
+
+test("progress: two rows editing the same path both earn implementation; 10 rows same check pass", () => {
+  const ledger = createProgressLedger();
+  for (const row of ["1", "2"]) {
+    const record = ledger.observe({
+      rowRef: row,
+      evidence: [{ kind: "content", key: "src/a.ts", state: `h-${row}` }],
+    });
+    assert.equal(record.meaningful, true, `row ${row} edit`);
+    assert.deepEqual(record.reasons, ["implementation"]);
+  }
+  for (let row = 1; row <= 10; row += 1) {
+    const record = ledger.observe({
+      rowRef: String(row),
+      evidence: [{ kind: "check", key: "npm test", state: "pass", inputRevision: "r1" }],
+    });
+    assert.equal(record.meaningful, true, `row ${row} check`);
+    assert.deepEqual(record.reasons, ["verification"]);
+  }
 });
 
 test("progress: only a newly accepted stable row id is row completion", () => {

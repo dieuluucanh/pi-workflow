@@ -111,12 +111,12 @@ import {
 } from "./direct-build-continuation.ts";
 import {
   createProgressLedger,
+  isDocumentationPath,
   type EvidenceObservation,
   type ProgressRecord,
 } from "./direct-build-progress.ts";
 import {
   describeOpenVerification,
-  normalizeVerificationCommand,
   parseVerificationPlan,
   planWideOutstanding,
   rowVerificationBlockers,
@@ -125,6 +125,12 @@ import {
   type VerificationReceipt,
   type VerificationWaiver,
 } from "./direct-build-verification.ts";
+import {
+  classifyShellMutation,
+  matchVerificationCommand,
+  normalizeCommandOutput,
+} from "./direct-build-shell.ts";
+import { planPathsFromText } from "./plan-path-from-text.ts";
 import {
   WORKFLOW_ROLE_ENV,
   describeCommandPolicy,
@@ -2268,6 +2274,41 @@ export default function workflowExtension(
     if (completeOrchestratorRunIfSettled()) {
       persistState();
       updateStatusIfBound();
+    }
+    // Same-run list publication consumes a pending human Build authorization
+    // exactly once, when it still belongs to this session/generation/scope.
+    if (
+      workflowMode === "build" &&
+      !inProcessChildContext &&
+      pendingBuildAuthorization &&
+      !pendingBuildAuthorization.consumed &&
+      !buildContinuation.isArmed()
+    ) {
+      const auth = pendingBuildAuthorization;
+      const openRows = todos.items.some(
+        (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+      );
+      const sameScope =
+        auth.sessionRef === sessionRefFor() &&
+        auth.generation === modeSessionGeneration &&
+        auth.todoOwner === todos.owner;
+      if (!sameScope) {
+        pendingBuildAuthorization = null;
+        pendingAuthPromptDigest = null;
+      } else if (openRows) {
+        auth.consumed = true;
+        const planPath =
+          auth.planPath ?? todos.planPath ?? currentPlanFile ?? null;
+        const conflict =
+          planPath !== null &&
+          typeof todos.planPath === "string" &&
+          path.resolve(planPath) !== path.resolve(todos.planPath);
+        if (!conflict) {
+          startBuildArm("list-publication", planPath, "");
+        }
+        pendingBuildAuthorization = null;
+        pendingAuthPromptDigest = null;
+      }
     }
   }
 
@@ -10933,6 +10974,16 @@ export default function workflowExtension(
    * scope. That run must keep the arm; any other user prompt supersedes it.
    */
   let resumeArmPending = false;
+  interface PendingBuildAuthorization {
+    promptDigest: string;
+    planPath: string | null;
+    sessionRef: string;
+    generation: number;
+    todoOwner: string;
+    consumed: boolean;
+  }
+  let pendingBuildAuthorization: PendingBuildAuthorization | null = null;
+  let pendingAuthPromptDigest: string | null = null;
 
   /**
    * Why the plan reached Build. Derived from the recorded approval/route — not
@@ -10947,6 +10998,7 @@ export default function workflowExtension(
   }
 
   function buildScopeSnapshot(): BuildScopeSnapshot {
+    const verification = verificationSummary();
     const firstOpen = todos.items.find(
       (item) => !isDone(item) && itemStatus(item) !== "cancelled",
     );
@@ -10968,7 +11020,11 @@ export default function workflowExtension(
         .map((item) => `${todoRef(item)}:${itemStatus(item)}:${item.text}`)
         .join("|"),
       doneIds: doneItems.map((item) => todoRef(item)),
-      outstandingVerification: outstandingVerificationCount(),
+      outstandingVerification: verification
+        ? verification.outstanding + verification.failed + verification.blocked
+        : 0,
+      passedObligationIds: verification?.passedIds ?? [],
+      openObligationIds: verification?.openIds ?? [],
       sessionRef: sessionRefFor(),
       generation: modeSessionGeneration,
     };
@@ -11003,6 +11059,28 @@ export default function workflowExtension(
     return true;
   }
 
+  /** Arm and record the one human-authorization entry (both triggers). */
+  function startBuildArm(
+    trigger: "human-resume" | "list-publication",
+    planPath: string | null,
+    text: string,
+  ): boolean {
+    if (!armBuildContinuation(planPath)) return false;
+    if (trigger === "human-resume") resumeArmPending = true;
+    try {
+      pi.appendEntry("workflow-build-continuation", {
+        at: Date.now(),
+        trigger,
+        remaining: buildScopeSnapshot().remainingRows,
+        planPath,
+        text: String(text ?? "").slice(0, 500),
+      });
+    } catch (_e) {
+      void _e;
+    }
+    return true;
+  }
+
   function disarmBuildContinuation(reason: BuildStopReason | null = null): void {
     buildContinuation.disarm(reason);
     buildArmedPlanPath = null;
@@ -11011,6 +11089,9 @@ export default function workflowExtension(
     buildEvidenceObserved = [];
     buildEvidenceBlocked = [];
     buildEvidenceUnknown = [];
+    buildVerification = null;
+    buildWorkspaceRevision = "r0";
+    buildRevisionSeq = 0;
     // A published setup is finished with the run; pending/blocked authority is
     // cleared by the explicit lifecycle paths, never by a bare disarm.
     if (executionKickoffTicket?.state === "initialized") {
@@ -11121,6 +11202,7 @@ export default function workflowExtension(
       if (decision !== "allow") return null;
       return { rel: rel.split(path.sep).join("/"), bytes: fs.readFileSync(real) };
     } catch (_e) {
+      void _e;
       return null;
     }
   }
@@ -11193,12 +11275,6 @@ export default function workflowExtension(
   }
 
   /** Failed, blocked and not-yet-run gates all keep the plan open. */
-  function outstandingVerificationCount(): number {
-    const summary = verificationSummary();
-    if (!summary) return 0;
-    return summary.outstanding + summary.failed + summary.blocked;
-  }
-
   function rowGateBlockers(rowRef: string): VerificationObligation[] {
     if (!buildVerification) return [];
     return rowVerificationBlockers({
@@ -11229,6 +11305,17 @@ export default function workflowExtension(
   ): void {
     const scope = buildScopeSnapshot();
     const detail = buildContinuation.pausedReason();
+    const summary = verificationSummary();
+    const openAll = [
+      ...(scope.firstOpenRef ? rowGateBlockers(scope.firstOpenRef) : []),
+      ...planWideGateBlockers(),
+    ];
+    const verification = openAll.length
+      ? describeOpenVerification(openAll, {
+          dispositions: summary?.dispositions,
+          totalOpen: summary?.open.length,
+        })
+      : null;
     disarmBuildContinuation(reason);
     if (buildPauseNoticeShown) return;
     if (
@@ -11250,6 +11337,7 @@ export default function workflowExtension(
           remaining: scope.remainingRows,
           firstOpenRef: scope.firstOpenRef,
           detail,
+          verification,
         }),
         "warning",
       );
@@ -18781,33 +18869,85 @@ export default function workflowExtension(
     }
     // Direct Build resume: a real human request to keep the current list going
     // arms the bounded in-run continuation for the NEXT run. Extension/
-    // steering inputs never arm it, and mode entry alone never does.
+    // steering inputs never arm it, and mode entry alone never does. The
+    // authorization is bound to the prompt, plan, TODO owner, session and
+    // generation and is consumed exactly once.
     if (
       event.source !== "extension" &&
       event.streamingBehavior === undefined &&
       workflowMode === "build" &&
-      !inProcessChildContext &&
-      !buildContinuation.isArmed()
+      !inProcessChildContext
     ) {
-      const intent = detectBuildContinuationIntent(String(event.text ?? ""));
-      if (intent === "resume") {
-        const scope = buildScopeSnapshot();
-        if (
-          scope.owner === "ordinary" &&
-          scope.remainingRows > 0 &&
-          armBuildContinuation(scope.planPath)
-        ) {
-          resumeArmPending = true;
-          try {
-            pi.appendEntry("workflow-build-continuation", {
-              at: Date.now(),
-              trigger: "human-resume",
-              remaining: scope.remainingRows,
-              planPath: scope.planPath,
-              text: String(event.text ?? "").slice(0, 500),
-            });
-          } catch (_e) {
-            void _e;
+      const text = String(event.text ?? "");
+      const promptDigest = createHash("sha256")
+        .update(text)
+        .digest("hex")
+        .slice(0, 16);
+      if (pendingBuildAuthorization && pendingAuthPromptDigest !== promptDigest) {
+        pendingBuildAuthorization = null;
+        pendingAuthPromptDigest = null;
+      }
+      if (!buildContinuation.isArmed()) {
+        const intent = detectBuildContinuationIntent(text);
+        if (intent === "resume") {
+          const scope = buildScopeSnapshot();
+          const cwd = (_ctx as any)?.cwd ?? process.cwd();
+          const resolution = planPathsFromText(text, cwd);
+          const existingPlan = todos.planPath ?? buildArmedPlanPath ?? null;
+          const conflict =
+            resolution.ambiguous ||
+            (existingPlan !== null &&
+              resolution.paths.length > 0 &&
+              resolution.paths.every(
+                (p) => path.resolve(p) !== path.resolve(existingPlan),
+              ));
+          if (scope.owner !== "ordinary") {
+            // Only the top-level ordinary list can be armed.
+          } else if (conflict) {
+            notifyWorkflow(
+              "Ignoring a conflicting or ambiguous plan binding; no execution authorization was recorded.",
+              "warning",
+            );
+            pendingBuildAuthorization = null;
+            pendingAuthPromptDigest = null;
+          } else {
+            const planPath =
+              resolution.paths[0] ?? existingPlan ?? scope.planPath ?? null;
+            if (planPath && !todos.planPath) {
+              todos.planPath = planPath;
+              if (!currentPlanFile) currentPlanFile = planPath;
+            }
+            // Actual work now comes from THIS request's plan, never a previous
+            // run's verification state.
+            let verificationWork = false;
+            if (planPath) {
+              const read = safeEvidenceRead(
+                planPath,
+                cwd,
+                (currentSessionCtx as any) ?? (_ctx as any),
+              );
+              if (read) {
+                const parsed = parseVerificationPlan(read.bytes.toString("utf8"));
+                verificationWork = parsed.obligations.length > 0;
+              }
+            }
+            const actualWork = scope.remainingRows > 0 || verificationWork;
+            if (actualWork) {
+              if (startBuildArm("human-resume", planPath ?? null, text)) {
+                pendingBuildAuthorization = null;
+                pendingAuthPromptDigest = null;
+              }
+            } else {
+              pendingBuildAuthorization = {
+                promptDigest,
+                planPath: planPath ?? null,
+                sessionRef: sessionRefFor(),
+                generation: modeSessionGeneration,
+                todoOwner: scope.owner,
+                consumed: false,
+              };
+              pendingAuthPromptDigest = promptDigest;
+            }
           }
         }
       }
@@ -20535,10 +20675,12 @@ export default function workflowExtension(
       if (!name) continue;
       const classification = classifyWriteCall(name, call.args, config);
       if (!classification.mutating) continue;
-      // The plan directory stays writable in every mode.
+      // The plan directory stays writable in every mode, except the plan that
+      // is currently bound to this Build run (its approval must be preserved).
       if (
         classification.paths.length > 0 &&
-        classification.paths.every((p) => isPlanWritePath(p, cwd))
+        classification.paths.every((p) => isPlanWritePath(p, cwd)) &&
+        !classification.paths.some((p) => isBoundPlanPath(p, cwd))
       ) {
         continue;
       }
@@ -20645,10 +20787,12 @@ export default function workflowExtension(
       if (!classification.mutating) return undefined;
 
       // The workflow's own plan directory stays writable in every mode — a
-      // session that leaves Plan mode mid-flow must not be stranded.
+      // session that leaves Plan mode mid-flow must not be stranded. The
+      // currently bound Build plan is the one exception.
       if (
         classification.paths.length > 0 &&
-        classification.paths.every((p) => isPlanWritePath(p, cwd))
+        classification.paths.every((p) => isPlanWritePath(p, cwd)) &&
+        !classification.paths.some((p) => isBoundPlanPath(p, cwd))
       ) {
         return undefined;
       }
@@ -21476,6 +21620,17 @@ export default function workflowExtension(
    * exception too: a session opened inside an excluded folder must not write
    * plan files there. Returns the block object, or undefined when allowed.
    */
+  function isBoundPlanPath(p: string, cwd: string): boolean {
+    const bound = buildArmedPlanPath ?? todos.planPath ?? currentPlanFile ?? null;
+    if (!bound) return false;
+    try {
+      return path.resolve(cwd, p) === path.resolve(cwd, bound);
+    } catch (_e) {
+      void _e;
+      return false;
+    }
+  }
+
   function planWriteDenial(
     target: string,
     ctx: any,
@@ -21541,6 +21696,14 @@ export default function workflowExtension(
     } catch {
       /* evidence capture must never change the gate decision */
     }
+  }
+
+  function bumpBuildWorkspaceRevision(tag: string): void {
+    buildRevisionSeq += 1;
+    buildWorkspaceRevision = createHash("sha256")
+      .update(`${buildWorkspaceRevision}:${tag}:${buildRevisionSeq}`)
+      .digest("hex")
+      .slice(0, 16);
   }
 
   function recordEvidenceToolCall(event: any, _ctx: any): void {
@@ -21611,6 +21774,23 @@ export default function workflowExtension(
     const cwd = (ctx as ExtensionContext).cwd;
     const boundTodoRefusal = guardBoundTodoMutation(event);
     if (boundTodoRefusal) return boundTodoRefusal as any;
+    // The approved plan is immutable during Build; the plan-directory
+    // exemption below is narrowed for the bound plan only.
+    if (
+      workflowMode === "build" &&
+      (event.toolName === "edit" || event.toolName === "write")
+    ) {
+      const target = String(
+        (event.input as any)?.path ?? (event.input as any)?.file_path ?? "",
+      );
+      if (target && isBoundPlanPath(target, cwd)) {
+        return {
+          block: true,
+          reason:
+            "The approved plan is immutable during Build. Ask the human to edit and re-approve the plan before continuing.",
+        } as any;
+      }
+    }
     recordEvidenceToolCall(event, ctx);
     // ── Child row contract execution gate ── Defence in depth: a child may not
     // call a tool its row contract forbids, even if the tool was subsequently
@@ -22676,6 +22856,8 @@ export default function workflowExtension(
         outcome,
         settlement: completion.reason,
         settled: completion.settled,
+        implementationComplete: completion.implementationComplete,
+        verified: completion.verified,
         done: completion.done,
         remaining: completion.remaining,
         cancelled: completion.cancelled,
@@ -22690,11 +22872,27 @@ export default function workflowExtension(
         emitBuildCompletionCard(settledCtx ?? currentSessionCtx);
         disarmBuildContinuation();
       } else {
-        // Truthful terminal report: never a silent idle state.
+        // Truthful terminal report: never a silent idle state. Implementation
+        // completion and verified completion are reported separately.
         try {
+          const summary = verificationSummary();
+          const openAll = [
+            ...(scope.firstOpenRef ? rowGateBlockers(scope.firstOpenRef) : []),
+            ...planWideGateBlockers(),
+          ];
+          const verificationText = openAll.length
+            ? describeOpenVerification(openAll, {
+                dispositions: summary?.dispositions,
+                totalOpen: summary?.open.length,
+              })
+            : null;
+          const head = completion.implementationComplete
+            ? "Direct Build implementation complete — verification outstanding"
+            : "Direct Build stopped incomplete";
           (settledCtx ?? currentSessionCtx)?.ui?.notify?.(
-            `Direct Build stopped incomplete (${completion.reason}). ` +
+            `${head} (${completion.reason}). ` +
               `${completion.done} done, ${completion.remaining} open, ${completion.cancelled} cancelled. ` +
+              (verificationText ? `Verification still open: ${verificationText}. ` : "") +
               `Next: ${scope.firstOpenRef ?? "finish the plan's remaining verification"}. ` +
               "Send a new Build prompt to resume.",
             "warning",
@@ -22730,6 +22928,9 @@ export default function workflowExtension(
     // dropped here — nothing that runs next inherits them.
     commitAuthorization = null;
     pendingCommitFlow = null;
+    pendingBuildAuthorization = null;
+    pendingAuthPromptDigest = null;
+    resumeArmPending = false;
     // A write denial is remembered for the REST OF THE RUN, so a later retry
     // of the same target is auto-denied instead of asking again. The run is
     // over → the next run asks again.
@@ -22852,8 +23053,18 @@ export default function workflowExtension(
       if (resumeArmPending) {
         // This run IS the resume request that armed the scope.
         resumeArmPending = false;
+      } else if (
+        pendingBuildAuthorization &&
+        pendingAuthPromptDigest === pendingBuildAuthorization.promptDigest &&
+        pendingBuildAuthorization.sessionRef === sessionRefFor() &&
+        pendingBuildAuthorization.generation === modeSessionGeneration
+      ) {
+        // Keep the pending authorization created by the input for this run;
+        // it is consumed by the same-run list publication (or at settle).
       } else {
         // Any other user prompt supersedes the armed scope.
+        pendingBuildAuthorization = null;
+        pendingAuthPromptDigest = null;
         disarmBuildContinuation();
       }
     }
@@ -23082,11 +23293,22 @@ export default function workflowExtension(
   ): void {
     try {
       const scope = buildScopeSnapshot();
+      const summary = verificationSummary();
+      const implementationComplete =
+        scope.totalRows > 0 &&
+        scope.remainingRows <= 0 &&
+        (scope.cancelledRows ?? 0) === 0;
+      const verified =
+        implementationComplete && (scope.outstandingVerification ?? 0) === 0;
       pi.appendEntry("workflow-build-boundary", {
         phase,
         session: scope.sessionRef,
         generation: scope.generation,
         plan: scope.planPath,
+        passedIds: summary?.passedIds ?? [],
+        openIds: summary?.openIds ?? [],
+        implementationComplete,
+        verified,
         revision: (todos as any).revision ?? null,
         total: scope.totalRows,
         open: scope.remainingRows,
@@ -23129,36 +23351,42 @@ export default function workflowExtension(
     }
     buildEvidenceCalls.delete(callId);
     const ev = event as any;
-    if (ev?.isError) {
-      buildEvidenceBlocked.push(`${pending.toolName}:error`);
-      return undefined;
-    }
     const cwd = (ctx as any)?.cwd ?? process.cwd();
     if (pending.toolName === "write" || pending.toolName === "edit") {
+      if (ev?.isError) {
+        buildEvidenceBlocked.push(`${pending.toolName}:error`);
+        return undefined;
+      }
       const target =
         typeof pending.input?.path === "string" ? pending.input.path : null;
       const after = target ? safeEvidenceDigest(target, cwd, ctx) : null;
       if (!after) {
         buildEvidenceUnknown.push("unreadable-write-target");
+        // Conservative: an unreadable in-workspace write still may have changed it.
+        if (target) {
+          const abs = path.resolve(cwd, target);
+          const rel = path.relative(cwd, abs);
+          if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+            bumpBuildWorkspaceRevision(`write-unknown:${rel}`);
+          }
+        }
         return undefined;
       }
       buildEvidenceObserved.push({
-        kind: "content",
+        kind: isDocumentationPath(after.rel) ? "documentation" : "content",
         key: after.rel,
         state: after.digest,
       });
-      // A real observed change advances the bounded workspace revision, so
-      // an earlier check receipt becomes stale instead of authorizing later.
-      buildRevisionSeq += 1;
-      buildWorkspaceRevision = createHash("sha256")
-        .update(
-          `${buildWorkspaceRevision}:${after.rel}:${after.digest}:${buildRevisionSeq}`,
-        )
-        .digest("hex")
-        .slice(0, 16);
+      // Every in-workspace write/edit advances the bounded workspace revision
+      // (no documentation exemption), so earlier receipts become stale.
+      bumpBuildWorkspaceRevision(`${after.rel}:${after.digest}`);
       return undefined;
     }
     if (pending.toolName === "read") {
+      if (ev?.isError) {
+        buildEvidenceBlocked.push("read:error");
+        return undefined;
+      }
       const target =
         typeof pending.input?.path === "string" ? pending.input.path : null;
       const after = target ? safeEvidenceDigest(target, cwd, ctx) : null;
@@ -23171,44 +23399,145 @@ export default function workflowExtension(
       }
       return undefined;
     }
-    // shell: authoritative structured exit status only; text is not a pass.
-    const exit = ev?.structuredContent?.exit_code;
-    const command = String(pending.input?.command ?? "")
-      .replace(/\s+/g, " ")
-      .trim();
-    const obligation = buildVerification
-      ? buildVerification.obligations.find(
-          (candidate) => candidate.command === normalizeVerificationCommand(command),
-        )
-      : undefined;
-    if (typeof exit !== "number") {
-      // Missing status or redacted structuredContent: unobservable, never a pass.
-      buildEvidenceUnknown.push("missing-exit-status");
-      if (obligation) buildVerification!.blocked.add(obligation.id);
+    if (pending.toolName !== "bash" && pending.toolName !== "powershell") {
       return undefined;
     }
+    // shell: authoritative structured exit status only; text is not a pass.
+    // Pi sets isError on non-zero exit, so this branch must not early-return
+    // on isError: a failed check records a failed receipt.
+    const exit = ev?.structuredContent?.exit_code;
+    const command = String(pending.input?.command ?? "").trim();
     if (!command) {
       buildEvidenceUnknown.push("missing-command");
       return undefined;
     }
-    buildEvidenceObserved.push({
-      kind: "check",
-      key: command.slice(0, 300),
-      state: exit === 0 ? "pass" : `fail:${exit}`,
-    });
-    if (obligation) {
+    const normalizedForLedger = command.replace(/\s+/g, " ").slice(0, 300);
+    const match = buildVerification
+      ? matchVerificationCommand(command, buildVerification.obligations, { cwd })
+      : null;
+
+    if (match && match.matched) {
+      const matched = buildVerification!.obligations.find(
+        (candidate) => candidate.id === match.obligation.id,
+      );
+      if (!matched) return undefined;
+      if (matched.requiresDisposableEnv && !match.disposableEnv) {
+        buildVerification!.blocked.add(matched.id);
+        buildEvidenceBlocked.push(`${matched.id}:non-disposable-environment`);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: matched.id,
+            command: matched.command,
+            blocked: "non-disposable-environment",
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+        return undefined;
+      }
+      if (typeof exit !== "number") {
+        // Missing status or redacted structuredContent: unobservable, never a pass.
+        buildEvidenceUnknown.push("missing-exit-status");
+        buildVerification!.blocked.add(matched.id);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: matched.id,
+            command: matched.command,
+            blocked: "missing-exit-status",
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+        return undefined;
+      }
+      const outputText = String(ev?.structuredContent?.output ?? "");
+      const outputDigest = normalizeCommandOutput(outputText);
       buildVerification!.receipts.push({
-        obligationId: obligation.id,
+        obligationId: matched.id,
         invocationId: callId,
+        command: matched.command,
         exitCode: exit,
         passed: exit === 0,
+        outputDigest,
         workspaceRevision: buildWorkspaceRevision,
+        environmentDisposable: match.disposableEnv,
+        cwd,
       });
-      buildVerification!.blocked.delete(obligation.id);
-      if (exit !== 0) {
-        buildVerification!.blocked.delete(obligation.id);
+      buildVerification!.blocked.delete(matched.id);
+      // A matched obligation's own execution never bumps the revision after
+      // stamping: its receipt stays valid at the current revision. A check
+      // that really mutates the workspace is not detected (no before/after
+      // fingerprint); the next independent mutation stales it.
+      buildEvidenceObserved.push({
+        kind: "check",
+        key: matched.id,
+        state: exit === 0 ? "pass" : `fail:${exit}`,
+        outcomeDigest: outputDigest,
+        inputRevision: buildWorkspaceRevision,
+      } as EvidenceObservation);
+      try {
+        pi.appendEntry("workflow-build-verification-receipt", {
+          obligationId: matched.id,
+          command: matched.command,
+          exitCode: exit,
+          passed: exit === 0,
+          outputDigest: outputDigest.slice(0, 16),
+          workspaceRevision: buildWorkspaceRevision,
+          environmentDisposable: match.disposableEnv,
+          at: Date.now(),
+        });
+      } catch (_e) {
+        void _e;
+      }
+      return undefined;
+    }
+
+    // Shape/wrong-cwd failure that targeted a known obligation: record it as
+    // blocked (masked), never as a pass/fail receipt.
+    if (buildVerification && match && !match.matched && match.obligation) {
+      const target = buildVerification.obligations.find(
+        (candidate) => candidate.id === match.obligation!.id,
+      );
+      if (target) {
+        buildVerification.blocked.add(target.id);
+        const reason =
+          match.reason === "wrong-cwd" ? "wrong-cwd" : "masked-exit-status";
+        buildEvidenceBlocked.push(`${target.id}:${reason}`);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: target.id,
+            command: target.command,
+            blocked: match.reason === "wrong-cwd" ? "wrong-cwd" : "shape",
+            masked: match.reason === "shape",
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
       }
     }
+
+    if (typeof exit !== "number") {
+      buildEvidenceUnknown.push("missing-exit-status");
+      return undefined;
+    }
+    const outputText = String(ev?.structuredContent?.output ?? "");
+    const outputDigest = normalizeCommandOutput(outputText);
+    // Non-matched shell command: a conservative may-write advances the
+    // revision after the result, so a later snapshot stales receipts.
+    const mutation = classifyShellMutation(command, cwd);
+    if (mutation.mayWriteWorkspace) {
+      bumpBuildWorkspaceRevision(`shell:${command.slice(0, 80)}`);
+    }
+    buildEvidenceObserved.push({
+      kind: "check",
+      key: normalizedForLedger,
+      state: exit === 0 ? "pass" : `fail:${exit}`,
+      outcomeDigest: outputDigest,
+      inputRevision: buildWorkspaceRevision,
+    } as EvidenceObservation);
     return undefined;
   });
 

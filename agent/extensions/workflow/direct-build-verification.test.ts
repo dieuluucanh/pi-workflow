@@ -92,6 +92,7 @@ test("verification: a plan without the section has no gates", () => {
   assert.deepEqual(parseVerificationPlan("# Plan\n\n## Steps\n\n1. do it\n"), {
     obligations: [],
     waivers: [],
+    setup: [],
   });
 });
 
@@ -162,5 +163,66 @@ test("verification: the summary counts real dispositions and lists open gates", 
   assert.equal(summary.waived, 1);
   assert.equal(summary.outstanding, 1);
   assert.deepEqual(summary.open.map((o) => o.id), ["v2"]);
+  assert.deepEqual(summary.passedIds, ["v1"]);
+  assert.deepEqual(summary.openIds, ["v2"]);
+  assert.equal(summary.dispositions.v1, "passed");
+  assert.equal(summary.dispositions.v3, "waived");
   assert.match(describeOpenVerification(summary.open), /v2/);
+});
+
+test("verification: setup commands are not gates", () => {
+  const plan = [
+    "## Verification",
+    "",
+    "```bash",
+    "mkdir -p .pi/tmp-fixture",
+    "cp a.txt b.txt",
+    "npm test",
+    "```",
+  ].join("\n");
+  const parsed = parseVerificationPlan(plan);
+  assert.deepEqual(parsed.obligations.map((o) => o.command), ["npm test"]);
+  assert.deepEqual(parsed.setup, ["mkdir -p .pi/tmp-fixture", "cp a.txt b.txt"]);
+});
+
+test("verification: the disposable marker and the bounded prose fallback mark only named commands", () => {
+  const markerPlan = [
+    "## Verification",
+    "",
+    "- `npm run check:policy`",
+    "- `npm test`",
+    "",
+    "- REQUIRES-DISPOSABLE-ENV: `check:policy`",
+  ].join("\n");
+  const marked = parseVerificationPlan(markerPlan);
+  assert.equal(marked.obligations[0].requiresDisposableEnv, true);
+  assert.equal(marked.obligations[1].requiresDisposableEnv, undefined);
+
+  const prosePlan = [
+    "## Verification",
+    "",
+    "- `npm run check:policy`",
+    "- `npm run check:read-policy`",
+    "- `npm test`",
+    "",
+    "`check:policy` / `check:read-policy` may write global settings: run them only with disposable policy settings.",
+  ].join("\n");
+  const prose = parseVerificationPlan(prosePlan);
+  assert.equal(prose.obligations[0].requiresDisposableEnv, true);
+  assert.equal(prose.obligations[1].requiresDisposableEnv, true);
+  assert.equal(prose.obligations[2].requiresDisposableEnv, undefined);
+});
+
+test("verification: describeOpenVerification never silently hides obligations after six", () => {
+  const obligations = Array.from({ length: 8 }, (_, i) => ({
+    id: `v${i + 1}`,
+    command: `npm run check${i + 1}`,
+    rowRefs: [] as string[],
+    source: "verification",
+  }));
+  const text = describeOpenVerification(obligations);
+  assert.match(text, /v8/);
+  assert.doesNotMatch(text, /v9/);
+  const limited = describeOpenVerification(obligations, { limit: 3, totalOpen: 8 });
+  assert.match(limited, /\+5 more, 8 open/);
 });

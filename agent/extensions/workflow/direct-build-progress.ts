@@ -11,27 +11,40 @@
  *   - verifiedCompletion an accepted stable TODO id closed,
  *   - blocked/unknown   no usable evidence (never counted as progress).
  *
- * It is deliberately small and bounded: no filesystem, no host, no timers and
- * no execution. `index.ts` observes real tool facts and feeds them here; the
- * ledger only remembers a bounded recent history so no-ops, repeated unchanged
- * checks and A/B/A oscillation cannot renew the run forever.
+ * It detects repeated content states, multi-step cycles, repeated equivalent
+ * command outcomes (exit code + normalized output digest) and unchanged
+ * diagnostic evidence. There is no per-path content-state count cap and no
+ * per-command run cap: bounded memory only. Documentation content is reported
+ * as `documentation` (progress for open docs rows, not implementation for
+ * verification recovery); the classification is NOT used for receipt
+ * invalidation. `index.ts` owns the host facts and feeds them here.
  */
 
-export type EvidenceKind = "content" | "check" | "diagnosis" | "discovery";
+export type EvidenceKind =
+  | "content"
+  | "documentation"
+  | "check"
+  | "diagnosis"
+  | "discovery";
 
 /** One host-observed fact, already normalised by the caller. */
 export interface EvidenceObservation {
   kind: EvidenceKind;
   /**
-   * Stable identity within the row: a workspace-relative path for content,
-   * the normalised command for a check, a diagnostic code, a read path.
+   * Stable identity within the row: a workspace-relative path for content, an
+   * obligation id or normalized command for a check, a diagnostic code, a read
+   * path.
    */
   key: string;
   /**
-   * Versioned state: content digest, check outcome (`pass`/`fail`), diagnostic
-   * signature. The same key with the same state is never new evidence.
+   * Versioned state: content digest, check outcome (`pass`/`fail:<n>`),
+   * diagnostic signature.
    */
   state: string;
+  /** Normalized digest of the command output (for check/diagnosis identity). */
+  outcomeDigest?: string;
+  /** Workspace revision when the check ran (for pass freshness). */
+  inputRevision?: string;
 }
 
 export interface ProgressInput {
@@ -49,6 +62,7 @@ export interface ProgressInput {
 export type ProgressReason =
   | "row-completed"
   | "implementation"
+  | "documentation"
   | "verification"
   | "diagnosis"
   | "discovery";
@@ -69,7 +83,7 @@ export interface ProgressRecord {
 export interface ProgressLedgerLimits {
   /** Paths remembered for one row. */
   maxPaths: number;
-  /** Recent content states per path (oscillation detection). */
+  /** Recent content states per path (bounded memory for path bookkeeping). */
   pathHistory: number;
   /** Total evidence identities remembered per row. */
   maxIdentities: number;
@@ -97,6 +111,19 @@ export interface ProgressLedger {
   };
 }
 
+const DOC_EXTENSIONS = /\.(md|mdx|markdown|rst|adoc)$/i;
+
+/**
+ * Documentation classification for PROGRESS reporting only. Never use this to
+ * exempt a write from receipt invalidation.
+ */
+export function isDocumentationPath(relPath: string): boolean {
+  const rel = String(relPath ?? "").replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!rel) return false;
+  if (/(^|\/)(docs?|documentation|notes)\//i.test(rel)) return true;
+  return DOC_EXTENSIONS.test(rel);
+}
+
 export function createProgressLedger(
   limits: Partial<ProgressLedgerLimits> = {},
 ): ProgressLedger {
@@ -105,12 +132,8 @@ export function createProgressLedger(
   let identities = new Set<string>();
   const identityOrder: string[] = [];
   const pathHistory = new Map<string, string[]>();
-  const checkStates = new Map<string, string>();
+  const boundarySignatures: string[] = [];
   let discovery = 0;
-  // Bumped when the workspace changes: an identical check outcome on new
-  // inputs is fresh evidence, the same outcome on unchanged inputs is not.
-  let checkEpoch = 0;
-  let checkSeq = 0;
 
   function beginRow(next: string | null): void {
     if (next === rowRef) return;
@@ -118,9 +141,8 @@ export function createProgressLedger(
     identities = new Set();
     identityOrder.length = 0;
     pathHistory.clear();
-    checkStates.clear();
+    boundarySignatures.length = 0;
     discovery = 0;
-    checkEpoch = 0;
   }
 
   function remember(identity: string): boolean {
@@ -134,12 +156,8 @@ export function createProgressLedger(
     return true;
   }
 
-  function rememberPath(key: string, state: string): boolean {
+  function notePath(key: string, state: string): void {
     const ring = pathHistory.get(key) ?? [];
-    // Same state as the last write: no-op.
-    if (ring.length > 0 && ring[ring.length - 1] === state) return false;
-    // A state seen earlier in this row: A/B/A or a revert, not net-new work.
-    if (ring.includes(state)) return false;
     ring.push(state);
     if (ring.length > resolved.pathHistory) ring.shift();
     pathHistory.delete(key);
@@ -149,10 +167,6 @@ export function createProgressLedger(
       if (oldest === undefined) break;
       pathHistory.delete(oldest);
     }
-    // The workspace changed: a later rerun of the same check is fresh again.
-    checkStates.clear();
-    checkEpoch += 1;
-    return true;
   }
 
   return {
@@ -172,31 +186,55 @@ export function createProgressLedger(
         accepted.push(`row:${id}`);
       }
 
-      for (const evidence of input.evidence ?? []) {
+      const evidenceList = input.evidence ?? [];
+      // Boundary-level cycle detection over content/documentation states.
+      const contentItems = evidenceList.filter(
+        (e) => e.kind === "content" || e.kind === "documentation",
+      );
+      let cycleRepeated = false;
+      if (contentItems.length > 0) {
+        const signature = contentItems
+          .map((e) => `${String(e.key ?? "").slice(0, 300)}=${String(e.state ?? "").slice(0, 200)}`)
+          .sort()
+          .join("|");
+        if (boundarySignatures.includes(signature)) {
+          cycleRepeated = true;
+        } else {
+          boundarySignatures.push(signature);
+          if (boundarySignatures.length > 16) boundarySignatures.shift();
+        }
+      }
+
+      for (const evidence of evidenceList) {
         const key = String(evidence.key ?? "").slice(0, 300);
         const state = String(evidence.state ?? "").slice(0, 200);
         if (!key || !state) continue;
-        if (evidence.kind === "content") {
-          if (!rememberPath(key, state)) {
+        if (evidence.kind === "content" || evidence.kind === "documentation") {
+          const identity = `${evidence.kind}:${key}:${state}`;
+          if (cycleRepeated || identities.has(identity)) {
             repeated.push(`content:${key}`);
             continue;
           }
-          if (remember(`content:${key}:${state}`)) {
-            reasons.add("implementation");
+          notePath(key, state);
+          if (remember(identity)) {
+            const reason: ProgressReason =
+              evidence.kind === "documentation" ? "documentation" : "implementation";
+            reasons.add(reason);
             accepted.push(`content:${key}`);
           }
         } else if (evidence.kind === "check") {
-          const previous = checkStates.get(key);
-          checkStates.set(key, state);
-          if (previous === state) {
+          const isPass = state === "pass";
+          const digest = String(evidence.outcomeDigest ?? "no-digest").slice(0, 200);
+          const revision = String(evidence.inputRevision ?? "no-revision").slice(0, 100);
+          const identity = isPass
+            ? `check:pass:${key}:${revision}`
+            : `check:diag:${key}:${state}:${digest}`;
+          if (!remember(identity)) {
             repeated.push(`check:${key}`);
             continue;
           }
-          checkSeq += 1;
-          if (remember(`check:${key}:${state}:${checkEpoch}:${checkSeq}`)) {
-            reasons.add(state === "pass" ? "verification" : "diagnosis");
-            accepted.push(`check:${key}:${state}`);
-          }
+          reasons.add(isPass ? "verification" : "diagnosis");
+          accepted.push(isPass ? `check:${key}:pass` : `check:${key}:${state}`);
         } else if (evidence.kind === "diagnosis") {
           if (remember(`diagnosis:${key}:${state}`)) {
             reasons.add("diagnosis");

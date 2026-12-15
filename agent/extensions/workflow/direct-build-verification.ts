@@ -2,10 +2,19 @@
  * Workflow Extension — Direct Build explicit verification binding (pure).
  *
  * Only unambiguous required checks in the approved Markdown plan become
- * obligations. There is no plan DSL: fenced command blocks and inline-code
- * bullets under `## Verification` (optionally scoped by a `### Row <n>` heading
- * or a `Row <n>:` bullet prefix) are the supported forms. Prose, examples,
- * optional suggestions and placeholders are advisory and never gates.
+ * obligations. There is no mandatory plan DSL: fenced command blocks and
+ * inline-code bullets under `## Verification` (optionally scoped by a
+ * `### Row <n>` heading or a `Row <n>:` bullet prefix) are the supported
+ * forms. Prose, examples, optional suggestions and placeholders are advisory
+ * and never gates. Setup-only commands (mkdir, cp, cd, echo, printf, export,
+ * set, touch, mktemp) are kept in `VerificationPlan.setup` and are not gates.
+ *
+ * A disposable-environment requirement can be declared explicitly with a
+ * `REQUIRES-DISPOSABLE-ENV: \`<command-or-script>\`` bullet (modeled on the
+ * existing `WAIVED:` precedent). As a documented bounded fallback, a
+ * Verification-section prose paragraph containing "disposable" and an
+ * imperative ("only"/"must"/"run") also marks the backticked script names it
+ * names. Plans with neither are not disposable-gated.
  *
  * A receipt is bound to the exact command, invocation and a bounded workspace
  * revision: a later relevant change makes it stale, and a stale, missing,
@@ -29,6 +38,8 @@ export interface VerificationObligation {
   rowRefs: string[];
   /** Bounded origin for diagnostics. */
   source: string;
+  /** True when the plan requires a disposable agent/home environment. */
+  requiresDisposableEnv?: boolean;
 }
 
 export interface VerificationWaiver {
@@ -39,16 +50,26 @@ export interface VerificationWaiver {
 export interface VerificationPlan {
   obligations: VerificationObligation[];
   waivers: VerificationWaiver[];
+  /** Setup-only commands (not gates) found in the Verification section. */
+  setup: string[];
 }
 
 export interface VerificationReceipt {
   obligationId: string;
   /** Tool-call identity: one receipt per actual invocation. */
   invocationId: string;
+  /** Normalized obligation command that was executed. */
+  command?: string;
   exitCode: number;
   passed: boolean;
+  /** Bounded sha256 digest of the normalized command output. */
+  outputDigest?: string;
   /** Bounded workspace revision observed when the command ran. */
   workspaceRevision: string;
+  /** Whether the invocation carried a disposable agent/home environment. */
+  environmentDisposable?: boolean;
+  /** Canonical workspace root the command ran against. */
+  cwd?: string;
 }
 
 export interface VerificationSummary {
@@ -59,6 +80,12 @@ export interface VerificationSummary {
   outstanding: number;
   /** Non-passed obligations, in plan order. */
   open: VerificationObligation[];
+  /** Ids of obligations whose current disposition is `passed`. */
+  passedIds: string[];
+  /** Ids of non-passed obligations, in plan order. */
+  openIds: string[];
+  /** Per-obligation disposition for the current summary. */
+  dispositions: Record<string, VerificationDisposition>;
 }
 
 /** Normalise a command line for identity matching (never for execution). */
@@ -67,6 +94,31 @@ export function normalizeVerificationCommand(text: string): string {
     .trim()
     .replace(/^\$\s+/, "")
     .replace(/\s+/g, " ");
+}
+
+const SETUP_COMMANDS = new Set([
+  "mkdir",
+  "cp",
+  "cd",
+  "echo",
+  "printf",
+  "export",
+  "set",
+  "touch",
+  "mktemp",
+]);
+
+function firstToken(command: string): string {
+  const m = /^([^\s]+)/.exec(command.trim());
+  return m ? m[1] : "";
+}
+
+function isSetupCommand(command: string): boolean {
+  const token = firstToken(command);
+  if (!token) return false;
+  // Strip path prefixes such as `/usr/bin/mkdir`.
+  const base = token.split(/[\\/]/).pop() ?? token;
+  return SETUP_COMMANDS.has(base.toLowerCase());
 }
 
 function isAdvisory(command: string): boolean {
@@ -79,19 +131,36 @@ function isAdvisory(command: string): boolean {
   return false;
 }
 
+function matchesRequirementToken(command: string, token: string): boolean {
+  const normalized = token.trim().replace(/^`+|`+$/g, "").trim();
+  if (!normalized) return false;
+  if (command === normalized) return true;
+  // Match a script name or a command suffix as a whole token sequence.
+  if (command.includes(normalized)) {
+    const idx = command.indexOf(normalized);
+    const before = idx === 0 ? "" : command[idx - 1];
+    const afterIdx = idx + normalized.length;
+    const after = afterIdx >= command.length ? "" : command[afterIdx];
+    if ((before === "" || /\s/.test(before)) && (after === "" || /\s/.test(after))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Parse only explicit required checks. A section without `## Verification`
  * yields no obligations, which preserves ordinary TODO semantics.
  */
 export function parseVerificationPlan(planBody: string): VerificationPlan {
   if (typeof planBody !== "string" || planBody.length === 0) {
-    return { obligations: [], waivers: [] };
+    return { obligations: [], waivers: [], setup: [] };
   }
   const lines = planBody.replace(/\r\n?/g, "\n").split("\n");
   const heading = lines.findIndex((line) =>
     /^##\s+Verification\s*$/i.test(line.trim()),
   );
-  if (heading < 0) return { obligations: [], waivers: [] };
+  if (heading < 0) return { obligations: [], waivers: [], setup: [] };
 
   const section: string[] = [];
   for (let i = heading + 1; i < lines.length; i += 1) {
@@ -102,7 +171,10 @@ export function parseVerificationPlan(planBody: string): VerificationPlan {
 
   const obligations: VerificationObligation[] = [];
   const waivers: VerificationWaiver[] = [];
+  const setup: string[] = [];
+  const requiredDisposable: string[] = [];
   const seen = new Set<string>();
+  const seenSetup = new Set<string>();
   let rowRefs: string[] = [];
   let inFence = false;
   let fenceMarker = "";
@@ -110,6 +182,13 @@ export function parseVerificationPlan(planBody: string): VerificationPlan {
   const add = (raw: string): void => {
     const command = normalizeVerificationCommand(raw);
     if (isAdvisory(command)) return;
+    if (isSetupCommand(command)) {
+      if (!seenSetup.has(command)) {
+        seenSetup.add(command);
+        setup.push(command);
+      }
+      return;
+    }
     const key = `${rowRefs.join(",")}|${command}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -160,6 +239,14 @@ export function parseVerificationPlan(planBody: string): VerificationPlan {
       continue;
     }
 
+    const disposableMarker =
+      /^(?:[-*]\s*)?REQUIRES-DISPOSABLE-ENV:\s*`?([^`]+?)`?\s*$/i.exec(line);
+    if (disposableMarker) {
+      const token = disposableMarker[1].trim();
+      if (token) requiredDisposable.push(token);
+      continue;
+    }
+
     if (inFence) {
       add(line);
       continue;
@@ -174,7 +261,69 @@ export function parseVerificationPlan(planBody: string): VerificationPlan {
     rowRefs = previous;
   }
 
-  return { obligations, waivers };
+  // Bounded prose fallback: a paragraph that explicitly says "disposable"
+  // together with an imperative and backticked script names marks those
+  // obligations, so the incident's prose-only plan remains disposable-gated.
+  const prose: string[] = [];
+  {
+    let fenceOpen = false;
+    let marker = "";
+    for (const raw of section) {
+      const line = raw.trim();
+      const fence = /^(```+|~~~+)/.exec(line);
+      if (fence) {
+        if (!fenceOpen) {
+          fenceOpen = true;
+          marker = fence[1][0];
+        } else if (line.startsWith(marker)) {
+          fenceOpen = false;
+        }
+        continue;
+      }
+      if (fenceOpen) continue;
+      if (!line) {
+        prose.push("");
+        continue;
+      }
+      prose.push(line);
+    }
+  }
+  const paragraphs: string[] = [];
+  let current: string[] = [];
+  for (const line of prose) {
+    if (!line) {
+      if (current.length > 0) {
+        paragraphs.push(current.join(" "));
+        current = [];
+      }
+      continue;
+    }
+    if (/^###/.test(line)) {
+      if (current.length > 0) {
+        paragraphs.push(current.join(" "));
+        current = [];
+      }
+      continue;
+    }
+    current.push(line);
+  }
+  if (current.length > 0) paragraphs.push(current.join(" "));
+  for (const paragraph of paragraphs) {
+    if (!/\bdisposable\b/i.test(paragraph)) continue;
+    if (!/\b(only|must|run)\b/i.test(paragraph)) continue;
+    const tokens = [...paragraph.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    for (const token of tokens) {
+      if (!requiredDisposable.includes(token)) requiredDisposable.push(token);
+    }
+  }
+
+  for (const obligation of obligations) {
+    if (requiredDisposable.some((token) => matchesRequirementToken(obligation.command, token))) {
+      obligation.requiresDisposableEnv = true;
+    }
+  }
+
+  return { obligations, waivers, setup };
 }
 
 /** Convenience wrapper for callers that only need the gates. */
@@ -234,6 +383,9 @@ export function summarizeVerification(input: {
     waived: 0,
     outstanding: 0,
     open: [],
+    passedIds: [],
+    openIds: [],
+    dispositions: {},
   };
   for (const obligation of input.obligations) {
     const disposition = dispositionFor(
@@ -243,13 +395,18 @@ export function summarizeVerification(input: {
       blockedIds,
       waivers,
     );
-    if (disposition === "passed") summary.passed += 1;
-    else if (disposition === "waived") summary.waived += 1;
-    else {
+    summary.dispositions[obligation.id] = disposition;
+    if (disposition === "passed") {
+      summary.passed += 1;
+      summary.passedIds.push(obligation.id);
+    } else if (disposition === "waived") {
+      summary.waived += 1;
+    } else {
       if (disposition === "failed") summary.failed += 1;
       else if (disposition === "blocked") summary.blocked += 1;
       else summary.outstanding += 1;
       summary.open.push(obligation);
+      summary.openIds.push(obligation.id);
     }
   }
   return summary;
@@ -305,10 +462,25 @@ export function planWideOutstanding(input: {
 /** One bounded human/model line per non-passed obligation. */
 export function describeOpenVerification(
   obligations: VerificationObligation[],
+  options?: {
+    dispositions?: Record<string, VerificationDisposition>;
+    totalOpen?: number;
+    limit?: number;
+  },
 ): string {
   if (obligations.length === 0) return "";
-  return obligations
-    .slice(0, 6)
-    .map((o) => `${o.id} (\`${o.command}\`)`)
+  const limit = options?.limit ?? 12;
+  const total = Math.max(options?.totalOpen ?? obligations.length, obligations.length);
+  const shown = obligations.slice(0, limit);
+  const rendered = shown
+    .map((o) => {
+      const disposition = options?.dispositions?.[o.id];
+      return `${o.id} (\`${o.command}\`${disposition ? ` — ${disposition}` : ""})`;
+    })
     .join(", ");
+  const remaining = Math.max(total - shown.length, obligations.length - shown.length);
+  if (remaining > 0) {
+    return `${rendered} (+${remaining} more, ${total} open)`;
+  }
+  return rendered;
 }

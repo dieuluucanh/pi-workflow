@@ -378,3 +378,180 @@ test("controller: a stop reason survives disarm for truthful reporting", () => {
   c.arm(scope(), 0);
   assert.equal(c.lastStopReason(), null);
 });
+
+// ── obligation-aware verification recovery ───────────────────────────
+
+test("controller: stagnant verification-only boundaries stop on the third with verification-stalled", () => {
+  const c = createBuildContinuationController();
+  const s = scope({
+    remainingRows: 0,
+    firstOpenRef: null,
+    outstandingVerification: 1,
+    passedObligationIds: [],
+    openObligationIds: ["v1"],
+  });
+  c.arm(s, 0);
+  const stagnant = (i: number) =>
+    facts({
+      nowMs: 10 + i,
+      evidence: {
+        rowRef: null,
+        meaningful: true,
+        reasons: ["verification"],
+        accepted: [],
+        repeated: [],
+        blocked: [],
+        unknown: [],
+      },
+    });
+  assert.equal(c.decide(s, stagnant(0)).action, "continue");
+  assert.equal(c.decide(s, stagnant(1)).action, "continue");
+  const third = c.decide(s, stagnant(2));
+  assert.equal(third.action, "stop");
+  assert.equal((third as { reason: string }).reason, "verification-stalled");
+});
+
+test("controller: genuine implementation and diagnostic progress continue past the recovery limit", () => {
+  const c = createBuildContinuationController();
+  const s = scope({
+    remainingRows: 0,
+    firstOpenRef: null,
+    outstandingVerification: 1,
+    passedObligationIds: [],
+    openObligationIds: ["v1"],
+  });
+  c.arm(s, 0);
+  const evidence = (reason: "implementation" | "diagnosis") =>
+    facts({
+      evidence: {
+        rowRef: "3",
+        meaningful: true,
+        reasons: [reason],
+        accepted: [],
+        repeated: [],
+        blocked: [],
+        unknown: [],
+      },
+    });
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(c.decide(s, evidence("implementation")).action, "continue");
+  }
+  for (let i = 0; i < 5; i += 1) {
+    assert.equal(c.decide(s, evidence("diagnosis")).action, "continue");
+  }
+});
+
+test("controller: losing and regaining the same pass at the same epoch does not renew recovery", () => {
+  const c = createBuildContinuationController({
+    ...BUILD_CONTINUATION_LIMITS,
+    maxVerificationRecovery: 2,
+  });
+  const base = { remainingRows: 0, firstOpenRef: null, outstandingVerification: 1 };
+  const open = scope({ ...base, passedObligationIds: [], openObligationIds: ["v1"] });
+  const passed = scope({ ...base, passedObligationIds: ["v1"], openObligationIds: [] });
+  c.arm(open, 0);
+  const stagnant = facts({
+    evidence: {
+      rowRef: null,
+      meaningful: true,
+      reasons: ["verification"],
+      accepted: [],
+      repeated: [],
+      blocked: [],
+      unknown: [],
+    },
+  });
+  // first pass credits and clears the counter
+  assert.equal(c.decide(passed, stagnant).action, "continue");
+  // lost once (used = 1)
+  assert.equal(c.decide(open, stagnant).action, "continue");
+  // regained at the same epoch (no reset), then lost again -> used = 2 -> stop
+  assert.equal(c.decide(passed, stagnant).action, "continue");
+  const stopped = c.decide(open, stagnant);
+  assert.equal(stopped.action, "stop");
+  assert.equal((stopped as { reason: string }).reason, "verification-stalled");
+});
+
+test("controller: a pass after genuine implementation work resets the recovery counter", () => {
+  const c = createBuildContinuationController({
+    ...BUILD_CONTINUATION_LIMITS,
+    maxVerificationRecovery: 2,
+  });
+  const open = scope({
+    remainingRows: 0,
+    firstOpenRef: null,
+    outstandingVerification: 1,
+    passedObligationIds: [],
+    openObligationIds: ["v1"],
+  });
+  c.arm(open, 0);
+  const stagnant = facts({
+    evidence: {
+      rowRef: null,
+      meaningful: true,
+      reasons: ["verification"],
+      accepted: [],
+      repeated: [],
+      blocked: [],
+      unknown: [],
+    },
+  });
+  const work = facts({
+    evidence: {
+      rowRef: "3",
+      meaningful: true,
+      reasons: ["implementation"],
+      accepted: [],
+      repeated: [],
+      blocked: [],
+      unknown: [],
+    },
+  });
+  assert.equal(c.decide(open, stagnant).action, "continue"); // used 1
+  assert.equal(c.decide(open, work).action, "continue"); // genuine -> used 0
+  assert.equal(c.decide(open, stagnant).action, "continue"); // used 1
+  const second = c.decide(open, stagnant); // used 2 -> stop
+  assert.equal(second.action, "stop");
+  assert.equal((second as { reason: string }).reason, "verification-stalled");
+});
+
+test("completion: distinguishes implementation completion from verified completion", () => {
+  const c = createBuildContinuationController();
+  const implementationDone = c.completion(
+    scope({ totalRows: 2, remainingRows: 0, outstandingVerification: 1 }),
+    { aborted: false, outcome: "completed" },
+  );
+  assert.equal(implementationDone.settled, false);
+  assert.equal(implementationDone.reason, "verification-outstanding");
+  assert.equal(implementationDone.implementationComplete, true);
+  assert.equal(implementationDone.verified, false);
+  const verified = c.completion(
+    scope({ totalRows: 2, remainingRows: 0, outstandingVerification: 0 }),
+    { aborted: false, outcome: "completed" },
+  );
+  assert.equal(verified.settled, true);
+  assert.equal(verified.implementationComplete, true);
+  assert.equal(verified.verified, true);
+});
+
+test("intent: whole-utterance go-ahead consent arms; proposals never authorize", () => {
+  for (const text of [
+    "pls go ahead",
+    "go ahead.",
+    "please proceed",
+    "keep going",
+    "carry on",
+    "do it",
+  ]) {
+    assert.equal(detectBuildContinuationIntent(text), "resume", text);
+  }
+  for (const text of [
+    "pls propose TODO list first",
+    "draft the plan",
+    "show me the TODO list",
+    "please do it after you finish the report",
+    "I will do it later",
+  ]) {
+    assert.equal(detectBuildContinuationIntent(text), null, text);
+  }
+});

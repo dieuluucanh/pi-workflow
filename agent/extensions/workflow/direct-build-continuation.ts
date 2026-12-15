@@ -57,6 +57,11 @@ export const BUILD_CONTINUATION_LIMITS = Object.freeze({
   /** Consecutive barren boundaries tolerated before pausing (two recoveries). */
   maxNoProgressContinuations: 2,
   /**
+   * Bounded obligation-aware recovery: consecutive verification-only boundaries
+   * without genuine implementation/diagnostic progress tolerated per obligation.
+   */
+  maxVerificationRecovery: 3,
+  /**
    * Tokens kept free for the next request. Cached input still occupies the
    * window, so it counts. When usage is unknown we treat it as inadequate.
    */
@@ -78,6 +83,12 @@ const NEGATED =
 const QUESTION_START =
   /^(what|why|how|when|where|which|who|is|are|can|could|should|would|does|did|do)\b/i;
 const QUOTED = /(^["'`“”‘’])|(["'`“”])(continue|resume|finish|complete|carry on)\b/i;
+/** Closed whole-utterance consent (after the quoted/negated/question filters). */
+const APPROVAL_UTTERANCE =
+  /^(?:pls |please )?(?:go ahead|proceed|carry on|keep going|do it)[.!]?$/i;
+/** A request to propose/draft/show a list or plan is never execution consent. */
+const PROPOSE_ONLY =
+  /\b(propose|draft|suggest|show|display|write|create)\b[^.?!]{0,40}\b(todo|todos|todo list|plan)\b/i;
 
 /**
  * Classify a human input as consent to keep the *current* Build list going.
@@ -94,7 +105,9 @@ export function detectBuildContinuationIntent(text: string): BuildContinuationIn
   if (QUOTED.test(raw)) return null;
   if (NEGATED.test(raw)) return null;
   if (/\?/.test(raw)) return null;
+  if (APPROVAL_UTTERANCE.test(raw)) return "resume";
   if (QUESTION_START.test(raw)) return null;
+  if (PROPOSE_ONLY.test(raw) && !CONTINUE_VERB.test(raw)) return null;
   if (ONE_STEP_ONLY.test(raw)) {
     // "only the next step" is explicit scope narrowing, not list consent.
     return "one-step";
@@ -128,6 +141,10 @@ export interface BuildScopeSnapshot {
   cancelledRows?: number;
   /** Explicit plan checks still failed/blocked/not run at this revision. */
   outstandingVerification?: number;
+  /** Ids of obligations whose current disposition is passed (optional). */
+  passedObligationIds?: string[];
+  /** Ids of non-passed obligations (optional). */
+  openObligationIds?: string[];
   /** Stable identity of the DONE set (ref + text), for progress detection. */
   doneSignature: string;
   /** Stable ids of completed rows: set membership, not counts or captions. */
@@ -173,6 +190,7 @@ export type BuildStopReason =
   | "length"
   | "paused-by-model"
   | "no-progress-cap"
+  | "verification-stalled"
   | "budget-exhausted"
   | "context-budget"
   | "scope-changed";
@@ -204,6 +222,10 @@ export interface CompletionDecision {
   done: number;
   remaining: number;
   cancelled: number;
+  /** All rows are done (no open/cancelled rows); verification may still be open. */
+  implementationComplete: boolean;
+  /** Implementation complete and every required plan check passed/waived. */
+  verified: boolean;
 }
 
 interface ControllerState {
@@ -224,6 +246,13 @@ interface ControllerState {
    */
   retainedStopReason: BuildStopReason | null;
   lastProgressed: boolean;
+  /** Per-obligation bounded recovery state (cleared by reset). */
+  verificationRecovery: Map<
+    string,
+    { used: number; everPassed: boolean; lastCreditEpoch: number }
+  >;
+  /** Genuine implementation epoch (incremented on non-doc work/row close). */
+  workEpoch: number;
 }
 
 /**
@@ -238,6 +267,7 @@ export function createBuildContinuationController(
     maxContinuations: number;
     maxElapsedMs: number;
     maxNoProgressContinuations: number;
+    maxVerificationRecovery: number;
     reserveTokens: number;
   } = BUILD_CONTINUATION_LIMITS,
 ) {
@@ -255,6 +285,8 @@ export function createBuildContinuationController(
     lastStopReason: null,
     retainedStopReason: null,
     lastProgressed: false,
+    verificationRecovery: new Map(),
+    workEpoch: 0,
   };
 
   function reset(): void {
@@ -270,6 +302,8 @@ export function createBuildContinuationController(
     state.pausedReason = null;
     state.lastStopReason = null;
     state.lastProgressed = false;
+    state.verificationRecovery = new Map();
+    state.workEpoch = 0;
   }
 
   return {
@@ -405,6 +439,59 @@ export function createBuildContinuationController(
         state.noProgress += 1;
       }
 
+      // ── Obligation-aware bounded verification recovery ────────────────
+      // Only evaluated when the implementation rows are complete. Genuine
+      // implementation/diagnostic progress remains eligible; a stagnant
+      // obligation advances its own recovery counter, and losing/regaining a
+      // pass at the same work epoch does not reset it.
+      const passedIds = new Set(scope.passedObligationIds ?? []);
+      const openIds = (scope.openObligationIds ?? []).filter(
+        (id) => !passedIds.has(id),
+      );
+      const reasons = new Set(facts.evidence?.reasons ?? []);
+      const implementationProgress =
+        durableProgress ||
+        reasons.has("implementation") ||
+        reasons.has("row-completed");
+      const genuineProgress =
+        implementationProgress || reasons.has("diagnosis");
+      if (implementationProgress) state.workEpoch += 1;
+      for (const id of passedIds) {
+        const entry = state.verificationRecovery.get(id) ?? {
+          used: 0,
+          everPassed: false,
+          lastCreditEpoch: -1,
+        };
+        if (!entry.everPassed || state.workEpoch > entry.lastCreditEpoch) {
+          entry.used = 0;
+          entry.everPassed = true;
+          entry.lastCreditEpoch = state.workEpoch;
+        }
+        state.verificationRecovery.set(id, entry);
+      }
+      if (remaining <= 0 && openIds.length > 0) {
+        for (const id of openIds) {
+          const entry = state.verificationRecovery.get(id) ?? {
+            used: 0,
+            everPassed: false,
+            lastCreditEpoch: -1,
+          };
+          if (genuineProgress) entry.used = 0;
+          else entry.used += 1;
+          state.verificationRecovery.set(id, entry);
+        }
+        if (!genuineProgress) {
+          const stalled = openIds.every((id) => {
+            const entry = state.verificationRecovery.get(id);
+            return (entry?.used ?? 0) >= limits.maxVerificationRecovery;
+          });
+          if (stalled) {
+            state.lastStopReason = "verification-stalled";
+            return { action: "stop", reason: "verification-stalled", remaining };
+          }
+        }
+      }
+
       if (state.noProgress > limits.maxNoProgressContinuations) {
         state.lastStopReason = "no-progress-cap";
         return { action: "stop", reason: "no-progress-cap", remaining };
@@ -451,27 +538,91 @@ export function createBuildContinuationController(
         scope.totalRows - scope.remainingRows - (scope.cancelledRows ?? 0),
       );
       const cancelled = scope.cancelledRows ?? 0;
+      const verificationOutstanding = (scope.outstandingVerification ?? 0) > 0;
+      const implementationComplete =
+        scope.totalRows > 0 && scope.remainingRows <= 0 && cancelled === 0;
+      const verified =
+        implementationComplete &&
+        !verificationOutstanding &&
+        !facts.aborted &&
+        facts.outcome === "completed";
       if (facts.aborted || facts.outcome === "aborted") {
-        return { settled: false, reason: "aborted", done, remaining: scope.remainingRows, cancelled };
+        return {
+          settled: false,
+          reason: "aborted",
+          done,
+          remaining: scope.remainingRows,
+          cancelled,
+          implementationComplete,
+          verified: false,
+        };
       }
       if (facts.outcome === "error") {
-        return { settled: false, reason: "error", done, remaining: scope.remainingRows, cancelled };
+        return {
+          settled: false,
+          reason: "error",
+          done,
+          remaining: scope.remainingRows,
+          cancelled,
+          implementationComplete,
+          verified: false,
+        };
       }
       if (scope.totalRows === 0) {
-        return { settled: false, reason: "empty-list", done: 0, remaining: 0, cancelled };
+        return {
+          settled: false,
+          reason: "empty-list",
+          done: 0,
+          remaining: 0,
+          cancelled,
+          implementationComplete: false,
+          verified: false,
+        };
       }
       if (scope.remainingRows > 0) {
-        return { settled: false, reason: "open-work", done, remaining: scope.remainingRows, cancelled };
+        return {
+          settled: false,
+          reason: "open-work",
+          done,
+          remaining: scope.remainingRows,
+          cancelled,
+          implementationComplete: false,
+          verified: false,
+        };
       }
       if ((scope.outstandingVerification ?? 0) > 0) {
         // All rows are recorded but a required check is not passed: incomplete.
-        return { settled: false, reason: "verification-outstanding", done, remaining: 0, cancelled };
+        return {
+          settled: false,
+          reason: "verification-outstanding",
+          done,
+          remaining: 0,
+          cancelled,
+          implementationComplete,
+          verified: false,
+        };
       }
       if (cancelled > 0) {
         // Cancelled required work is incomplete, never a green completion.
-        return { settled: false, reason: "cancelled-work", done, remaining: 0, cancelled };
+        return {
+          settled: false,
+          reason: "cancelled-work",
+          done,
+          remaining: 0,
+          cancelled,
+          implementationComplete: false,
+          verified: false,
+        };
       }
-      return { settled: true, reason: "completed", done, remaining: 0, cancelled: 0 };
+      return {
+        settled: true,
+        reason: "completed",
+        done,
+        remaining: 0,
+        cancelled: 0,
+        implementationComplete,
+        verified,
+      };
     },
   };
 }
@@ -539,10 +690,18 @@ export function buildPauseNotice(input: {
   remaining: number;
   firstOpenRef: string | null;
   detail: string | null;
+  /** Bounded open-plan-check text; used for verification-stalled. */
+  verification?: string | null;
 }): string {
   const first = input.firstOpenRef ? ` Next: ${input.firstOpenRef}.` : "";
   const detail = input.detail ? ` ${input.detail}` : "";
   const head = `Direct Build paused — ${input.reason}. ${input.done} done, ${input.remaining} open.${first}${detail}`;
+  if (input.reason === "verification-stalled") {
+    const verification = input.verification
+      ? ` Verification still open: ${input.verification}.`
+      : "";
+    return `${head}${verification} Implementation is complete, but verification is outstanding. Run the named checks manually, fix the environment, or add an approved WAIVED: line to the plan and re-approve; then send a new Build prompt.`;
+  }
   if (input.reason === "context-budget") {
     return `${head} Compact the session (/compact) or continue with a new Build prompt.`;
   }
