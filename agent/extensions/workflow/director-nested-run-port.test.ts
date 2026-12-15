@@ -328,3 +328,31 @@ test("control is claimed only while the exact lease is usable", () => {
   assert.equal(claimNestedRunControl(lease), undefined);
   assert.equal(publishNestedRunControl(lease, control), false);
 });
+
+test("a leaf abort stops only the leaf; the root keeps its custody", async () => {
+  const root = reserveNestedRunPort("root-1");
+  const leafLease = reserveNestedRunPort("leaf-1");
+  let leafAborts = 0;
+  let rootAborts = 0;
+  publishNestedRunControl(root, {
+    abort: async () => {
+      rootAborts += 1;
+      return { ok: true as const, status: "aborted" as const };
+    },
+  });
+  publishNestedRunControl(leafLease, {
+    abort: async () => {
+      leafAborts += 1;
+      return { ok: true as const, status: "aborted" as const };
+    },
+  });
+  const leaf = claimNestedRunControl(leafLease);
+  assert.ok(leaf?.abort);
+  const result = await leaf.abort!();
+  assert.deepEqual(result, { ok: true, status: "aborted" });
+  assert.equal(leafAborts, 1, "the leaf stopped exactly once");
+  assert.equal(rootAborts, 0, "the leaf abort never aborts the root");
+  assert.equal(hasNestedRunControl(root), true, "the root keeps its custody");
+  revokeNestedRunPort(leafLease);
+  revokeNestedRunPort(root);
+});

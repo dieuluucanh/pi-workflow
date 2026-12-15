@@ -118,6 +118,17 @@ export interface HandoffQuestionInput {
    * row is added.
    */
   directorRoadmap?: boolean;
+  /**
+   * The ordered roster proposed beside this exact plan body, when authored.
+   * Approving the pair approves BOTH the Markdown and this roster.
+   */
+  roster?: {
+    count: number;
+    rosterSha256: string;
+    bodyHash: string;
+    /** The ordered milestones, so the human sees the complete pair. */
+    milestones: readonly { text: string; notes?: string }[];
+  };
 }
 
 function normalize(value: string): string {
@@ -195,6 +206,24 @@ export function buildHandoffQuestion(
     lines.push(`Review: ${input.verdict.trim()}${count}`);
   }
   lines.push("The plan is printed above in the transcript — scroll up to read it.");
+  if (input.roster !== undefined) {
+    const listed = input.roster.milestones.slice(0, 20);
+    lines.push(
+      `Roster: ${input.roster.count} milestone(s), identity ${input.roster.rosterSha256.slice(
+        0,
+        12,
+      )} beside body ${input.roster.bodyHash}. Approving approves BOTH the plan and this roster.`,
+      ...listed.map(
+        (entry, position) =>
+          `${position + 1}. ${entry.text}${
+            entry.notes === undefined ? "" : ` — ${entry.notes}`
+          }`,
+      ),
+      ...(input.roster.milestones.length > listed.length
+        ? [`… and ${input.roster.milestones.length - listed.length} more`]
+        : []),
+    );
+  }
   if (typeof input.revisionNote === "string" && input.revisionNote.trim()) {
     lines.push(input.revisionNote.trim());
   }

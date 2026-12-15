@@ -60,8 +60,10 @@ test(
       fauxAssistantMessage("nothing further"),
     ]);
 
-    // A restored Build session: two open rows, an attached plan.
-    const sessionManager = SessionManager.inMemory(cwd);
+    // A restored Build session: two open rows, an attached plan. This is a
+    // REAL file-backed manager in the disposable session directory (not
+    // SessionManager.inMemory), so append read-back and reopen are exercised.
+    const sessionManager = SessionManager.create(cwd, sessionDir);
     sessionManager.appendCustomEntry("workflow", {
       mode: "build",
       enabled: false,
@@ -147,6 +149,23 @@ test(
         todos.filter((item: any) => item.completed === true).length,
         2,
         "the continuation finished the remaining rows in the same run",
+      );
+
+      // Reopen the SAME file-backed session through the public SDK entry and
+      // read the durable entries back: the append is on disk, not memory-only.
+      const sessionFile = sessionManager.getSessionFile();
+      assert.ok(sessionFile, "the file-backed manager has a session file");
+      assert.ok(fs.existsSync(sessionFile), "the session file exists on disk");
+      const reopened = SessionManager.open(sessionFile);
+      const reopenedWorkflow = (reopened.getBranch() as any[]).filter(
+        (entry) =>
+          entry.type === "custom" && entry.customType === "workflow",
+      );
+      const reopenedLast = reopenedWorkflow[reopenedWorkflow.length - 1] as any;
+      assert.deepEqual(
+        reopenedLast?.data?.todos,
+        JSON.parse(JSON.stringify(last?.data?.todos)),
+        "the reopened session reads back the exact appended workflow state",
       );
     } finally {
       session.dispose();

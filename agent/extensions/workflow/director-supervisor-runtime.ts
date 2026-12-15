@@ -15,6 +15,7 @@
 
 import {
   reduceDirectorSupervisor,
+  restoreDirectorSupervisor,
   type DirectorSupervisorEffect,
   type DirectorSupervisorEvent,
   type DirectorSupervisorRecord,
@@ -69,6 +70,13 @@ export interface DirectorSupervisorRuntime {
   commitSync(event: DirectorSupervisorEvent): DirectorSupervisorDispatchResult;
   /** Immutable observation; never a mutable alias of the authority. */
   snapshot(): DirectorSupervisorRecord | undefined;
+  /**
+   * Fence this runtime at a session/branch/mode boundary. Later events are
+   * refused (`runtime_disposed`) and no effect of this generation can run; the
+   * persisted authority is untouched and a fresh runtime is created from it.
+   * Ordinary descendant appends and revisions never dispose the runtime.
+   */
+  dispose(): void;
 }
 
 export interface CreateDirectorSupervisorRuntimeOptions {
@@ -81,6 +89,13 @@ export interface CreateDirectorSupervisorRuntimeOptions {
     error: unknown,
     record: DirectorSupervisorRecord,
   ) => void;
+  /**
+   * True while this runtime still belongs to the live session/branch. Once the
+   * session is replaced, the tree moves or the mode exits, a stale runtime must
+   * neither reduce an event nor run an effect. Ordinary revisions and
+   * descendant appends keep it current.
+   */
+  isCurrent?: () => boolean;
 }
 
 function deepFreeze<T>(value: T): T {
@@ -93,23 +108,87 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/** Structural equality over plain JSON data (record fields are JSON-safe). */
+function sameRecord(
+  left: DirectorSupervisorRecord,
+  right: DirectorSupervisorRecord,
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 export function createDirectorSupervisorRuntime(
   options: CreateDirectorSupervisorRuntimeOptions,
 ): DirectorSupervisorRuntime {
   let record = options.initial;
-  // One serialization tail: no lock is held across a child turn, because the
-  // effects are awaited by the dispatching caller only after the commit.
+  let disposed = false;
+  // One serialization tail for mutations: no lock is held across a child
+  // turn, because the effects are awaited by the dispatching caller only
+  // after the commit.
   let tail: Promise<unknown> = Promise.resolve();
+  // One mailbox for effects. `dispatch` awaits its own effects; `commitSync`
+  // cannot, so it enqueues them here. Either way no effect of a later commit
+  // can run before an earlier commit's effects, and a synchronous effect keeps
+  // its commit/effect pair atomic.
+  let effectTail: Promise<void> = Promise.resolve();
+  // Queued plus running effects. A synchronous commit drains inline only when
+  // the mailbox is empty; otherwise it queues behind the earlier effects.
+  let effectPending = 0;
 
-  function applyNow(
-    event: DirectorSupervisorEvent,
-  ):
-    | {
-        result: DirectorSupervisorDispatchResult;
-        effects: DirectorSupervisorEffect[];
-      }
-    | { result: DirectorSupervisorDispatchResult; effects: [] } {
+  function enqueueEffects(
+    effects: DirectorSupervisorEffect[],
+    committed: DirectorSupervisorRecord,
+    inline: boolean,
+  ): Promise<void> {
+    if (effects.length === 0) return Promise.resolve();
+    if (inline && effectPending === 0) {
+      effectPending += 1;
+      const task = runEffects(effects, committed);
+      return task.finally(() => {
+        effectPending -= 1;
+      });
+    }
+    effectPending += 1;
+    const task = effectTail.then(() => runEffects(effects, committed));
+    effectTail = task
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        effectPending -= 1;
+      });
+    return task;
+  }
+
+  function applyNow(event: DirectorSupervisorEvent): {
+    result: DirectorSupervisorDispatchResult;
+    effects: DirectorSupervisorEffect[];
+    committed?: DirectorSupervisorRecord;
+  } {
     const current = record;
+    if (disposed) {
+      return {
+        result: {
+          ok: false,
+          stage: "transition",
+          code: "runtime_disposed",
+          reason: "this Supervisor runtime belongs to an earlier session/branch",
+        },
+        effects: [],
+      };
+    }
+    if (options.isCurrent !== undefined && !options.isCurrent()) {
+      return {
+        result: {
+          ok: false,
+          stage: "transition",
+          code: "stale_generation",
+          reason:
+            "the session or branch changed; this runtime may not mutate the new one",
+        },
+        effects: [],
+      };
+    }
     if (!current) {
       return {
         result: {
@@ -142,18 +221,34 @@ export function createDirectorSupervisorRuntime(
         effects: [],
       };
     }
+    // SHARED INVARIANT: a record the restore decoder rejects is never made
+    // durable. The reducer and the reload path must agree on every committed
+    // state (the F12 class of bugs).
+    const representable = restoreDirectorSupervisor(transition.record);
+    if (representable.kind !== "restored") {
+      return {
+        result: {
+          ok: false,
+          stage: "transition",
+          code: "state_unrepresentable",
+          reason:
+            representable.kind === "unreadable"
+              ? representable.reason
+              : "the transition produced no restorable record",
+        },
+        effects: [],
+      };
+    }
     // DURABLE COMMIT FIRST. Nothing runs if this does not succeed.
     try {
       options.store.append(transition.record);
     } catch (error) {
       // An uncertain append is reconciled by read-back, never replayed
-      // blindly: adopt the persisted record only if it is exactly the one we
-      // tried to write.
+      // blindly: adopt the persisted record only if it is EXACTLY the record
+      // we tried to write. Revision equality alone is not identity: another
+      // writer's record at the same revision must never become our authority.
       const observed = options.store.observe?.();
-      if (
-        observed === undefined ||
-        observed.revision !== transition.record.revision
-      ) {
+      if (observed === undefined || !sameRecord(observed, transition.record)) {
         return {
           result: {
             ok: false,
@@ -174,18 +269,35 @@ export function createDirectorSupervisorRuntime(
     return {
       result: { ok: true, changed: true, revision: record.revision },
       effects: transition.effects.filter((effect) => effect.kind !== "persist"),
+      committed: record,
     };
   }
 
-  async function runEffects(effects: DirectorSupervisorEffect[]): Promise<void> {
-    // Effects run AFTER the commit, outside the mutation section. A throwing
-    // effect never rolls back the durable intent; it is reported and the
-    // record stays at the committed revision for reconciliation.
+  async function runEffects(
+    effects: DirectorSupervisorEffect[],
+    committed: DirectorSupervisorRecord,
+  ): Promise<void> {
+    // Effects run AFTER the commit, outside the mutation section, against the
+    // IMMUTABLE snapshot of the transition that produced them: a later commit
+    // can never change what an earlier effect observes. A throwing effect
+    // never rolls back the durable intent; it is reported and the record
+    // stays at the committed revision for reconciliation.
     for (const effect of effects) {
+      if (disposed) return;
+      if (options.isCurrent !== undefined && !options.isCurrent()) return;
       try {
-        await options.execute(effect, record as DirectorSupervisorRecord);
+        const outcome = options.execute(effect, committed);
+        // Only a real promise yields the stack. A synchronous effect keeps the
+        // mutation/effect section atomic: no other dispatch can interleave
+        // between a commit and its synchronous effects.
+        if (
+          outcome !== undefined &&
+          typeof (outcome as Promise<void>).then === "function"
+        ) {
+          await outcome;
+        }
       } catch (error) {
-        options.onEffectError?.(effect, error, record as DirectorSupervisorRecord);
+        options.onEffectError?.(effect, error, committed);
       }
     }
   }
@@ -193,9 +305,9 @@ export function createDirectorSupervisorRuntime(
   async function dispatchNow(
     event: DirectorSupervisorEvent,
   ): Promise<DirectorSupervisorDispatchResult> {
-    const { result, effects } = applyNow(event);
-    await runEffects(effects);
-    return result;
+    const applied = applyNow(event);
+    await enqueueEffects(applied.effects, applied.committed ?? record!, false);
+    return applied.result;
   }
 
   return {
@@ -208,14 +320,19 @@ export function createDirectorSupervisorRuntime(
       return task;
     },
     commitSync(event) {
-      const { result, effects } = applyNow(event);
-      // The caller cannot await here; effects are scheduled after the commit
-      // and their errors stay typed instead of escaping the caller's turn.
-      void runEffects(effects);
-      return result;
+      const applied = applyNow(event);
+      // The caller cannot await here; effects enter the SAME mailbox as an
+      // async dispatch's effects and their errors stay typed instead of
+      // escaping the caller's turn. They still observe the immutable
+      // committed snapshot of their own transition.
+      void enqueueEffects(applied.effects, applied.committed ?? record!, true);
+      return applied.result;
     },
     snapshot() {
       return record;
+    },
+    dispose() {
+      disposed = true;
     },
   };
 }

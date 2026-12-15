@@ -590,3 +590,140 @@ test("codec: a destination-less approval is still rejected (no synthesized conse
     "an approved record without a destination is corrupt, origin or not",
   );
 });
+
+import { attachDirectorRoster } from "./handoff-routing.ts";
+
+test("a roster is carried beside the exact plan body", () => {
+  const created = createHandoffDecision({
+    planPath: "/p/plan.md",
+    planHash: "h",
+    sessionRef: "s",
+    reviewCycleId: 0,
+    source: "manual",
+    presenter: "native",
+    reviewOwned: false,
+    now: 1,
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const attached = attachDirectorRoster(
+    created.decision,
+    [{ text: "M1" }, { text: "M2" }],
+    "# roadmap",
+    { maxMilestones: 4 },
+  );
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  const parsed = parseHandoffDecision(attached.decision);
+  assert.equal(parsed?.roster?.count, 2);
+  assert.ok(parsed?.roster?.bodyHash);
+  // A malformed PRESENT roster rejects the whole decision.
+  assert.equal(
+    parseHandoffDecision({
+      ...attached.decision,
+      roster: {
+        version: 1,
+        rosterSha256: "a".repeat(64),
+        bodyHash: "b".repeat(64),
+        count: 9,
+        milestones: [],
+      },
+    }),
+    undefined,
+  );
+});
+
+import { planHash } from "./utils.ts";
+
+test("approval refuses a roster that no longer matches the shown plan", () => {
+  const created = createHandoffDecision({
+    planPath: "/p/plan.md",
+    planHash: planHash("# roadmap"),
+    sessionRef: "s",
+    reviewCycleId: 0,
+    source: "manual",
+    presenter: "native",
+    reviewOwned: false,
+    now: 1,
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const attached = attachDirectorRoster(
+    created.decision,
+    [{ text: "M1" }, { text: "M2" }],
+    "# roadmap",
+    { maxMilestones: 4 },
+  );
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  const parsed = parseHandoffDecision(attached.decision);
+  assert.ok(parsed);
+  // The exact pair approves.
+  assert.equal(approveHandoffPlan(parsed, { now: 2, via: "native" }).ok, true);
+  // A roster-only revision (same body) is refused.
+  const tampered = {
+    ...parsed,
+    roster: { ...parsed.roster!, count: 9 },
+  };
+  assert.equal(
+    approveHandoffPlan(tampered, { now: 2, via: "native" }).ok,
+    false,
+  );
+  // A body-only revision is refused too.
+  assert.equal(
+    approveHandoffPlan(parsed, {
+      now: 2,
+      via: "native",
+      planHash: "different",
+    }).ok,
+    false,
+  );
+});
+
+import { directorRosterEntitled } from "./handoff-routing.ts";
+
+test("a roster is entitled only to its exact body and reviewed identity", () => {
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: false,
+      roster: undefined,
+    }),
+    false,
+  );
+  // Unreviewed body: the human gate is the authority, the pair is still shown.
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: false,
+      roster: { bodyHash: "b", rosterSha256: "r" },
+    }),
+    true,
+  );
+  // Reviewed body: a roster that was not the reviewed one is not entitled.
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: true,
+      roster: { bodyHash: "b", rosterSha256: "r" },
+    }),
+    false,
+  );
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: true,
+      roster: { bodyHash: "b", rosterSha256: "r", reviewedSha256: "r" },
+    }),
+    true,
+  );
+  // A roster from another body never travels.
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: false,
+      roster: { bodyHash: "c", rosterSha256: "r" },
+    }),
+    false,
+  );
+});

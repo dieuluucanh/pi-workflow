@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { nextDirectorProgression } from "./director-progression.ts";
+import { classifyDirectorFailure } from "./director-failure.ts";
 import {
   createDirectorSupervisorRecord,
   type DirectorSupervisorRecord,
@@ -124,6 +125,59 @@ test("a failed milestone asks for a result decision", () => {
   );
 });
 
+test("a transient failure is retryable and a partial native run asks for a decision, never a blind relaunch", () => {
+  // A transient provider/network failure is the one class that may be retried.
+  const transient = classifyDirectorFailure({
+    message: "503 Service Unavailable",
+  });
+  assert.equal(transient.kind, "transient");
+  assert.equal(transient.retryable, true);
+
+  // A partial native run: the child turn is over but its roster is not fully
+  // accepted. It owes a semantic result decision, not another admission.
+  const partial = record({
+    status: "orchestrator",
+    currentAttemptId: "1-orchestrator-1",
+    currentTurnToken: "1-orchestrator-1.1",
+    nativeOrchestratorRunId: "native-1",
+    nativeReceipt: {
+      nativeRunId: "native-1",
+      rows: [
+        { ref: "1", status: "accepted" },
+        { ref: "2", status: "disposed" },
+      ],
+      allAccepted: false,
+      attemptId: "1-orchestrator-1",
+      turnToken: "1-orchestrator-1.1",
+      sampledAt: 5,
+    },
+  });
+  const step = nextDirectorProgression(partial);
+  assert.deepEqual(step, { kind: "request_result_decision", ref: "1" });
+  assert.notEqual(
+    step.kind,
+    "admit_orchestrator",
+    "a partial run is never relaunched blindly",
+  );
+
+  // The same admitted identity cannot launch a second time while the
+  // assessment is pending.
+  const pending = {
+    ...partial,
+    pendingDecision: {
+      id: "d-partial",
+      ref: "1",
+      kind: "result_assessment" as const,
+      createdAt: 6,
+      delivery: { attempts: 0, state: "pending" as const },
+    },
+  };
+  assert.deepEqual(nextDirectorProgression(pending), {
+    kind: "none",
+    reason: "decision d-partial is pending",
+  });
+});
+
 test("all milestones settled finalizes the run and never claims complete with skipped work", () => {
   const base = record();
   const accepted = {
@@ -152,6 +206,40 @@ test("all milestones settled finalizes the run and never claims complete with sk
   });
 });
 
+test("an empty roster is a typed blocker, never a successful finalization", () => {
+  const base = record();
+  assert.deepEqual(
+    nextDirectorProgression({ ...base, run: { ...base.run, rows: [] } }),
+    { kind: "blocked", reason: "no milestone roster is bound" },
+  );
+});
+
+test("a settled Orchestrator row with a native receipt requests a result decision", () => {
+  const settled = record({
+    status: "orchestrator",
+    currentAttemptId: "1-orchestrator-1",
+    currentTurnToken: "1-orchestrator-1.1",
+    nativeOrchestratorRunId: "native-1",
+    nativeReceipt: {
+      nativeRunId: "native-1",
+      rows: [{ ref: "1", status: "accepted" }],
+      allAccepted: true,
+      attemptId: "1-orchestrator-1",
+      turnToken: "1-orchestrator-1.1",
+      sampledAt: 5,
+    },
+  });
+  assert.deepEqual(nextDirectorProgression(settled), {
+    kind: "request_result_decision",
+    ref: "1",
+  });
+  // A terminal receipt with no operation must never be an unexplained idle.
+  assert.notEqual(
+    nextDirectorProgression(settled).kind,
+    "none",
+  );
+});
+
 test("after the first milestone is accepted the host admits the second Planner", () => {
   const base = record();
   const firstClosed = {
@@ -167,4 +255,89 @@ test("after the first milestone is accepted the host admits the second Planner",
     kind: "admit_planner",
     ref: "2",
   });
+});
+
+test("a paused run never progresses", () => {
+  const base = record();
+  assert.deepEqual(
+    nextDirectorProgression({ ...base, run: { ...base.run, phase: "paused" } }),
+    { kind: "none", reason: "the run is paused" },
+  );
+});
+
+test("a fully settled roster finalizes with the ledger-derived outcome", () => {
+  const base = record();
+  const accepted = {
+    ...base,
+    run: {
+      ...base.run,
+      rows: base.run.rows.map((row) => ({ ...row, status: "accepted" as const })),
+    },
+  };
+  assert.deepEqual(nextDirectorProgression(accepted), {
+    kind: "finalize",
+    outcome: "complete",
+  });
+  const skipped = {
+    ...accepted,
+    run: {
+      ...accepted.run,
+      rows: accepted.run.rows.map((row, index) =>
+        index === 0 ? { ...row, status: "skipped" as const } : row,
+      ),
+    },
+  };
+  assert.deepEqual(nextDirectorProgression(skipped), {
+    kind: "finalize",
+    outcome: "incomplete",
+  });
+});
+
+test("an empty roster is a blocker, never a successful finalization", () => {
+  const base = record();
+  assert.deepEqual(
+    nextDirectorProgression({ ...base, run: { ...base.run, rows: [] } }),
+    { kind: "blocked", reason: "no milestone roster is bound" },
+  );
+});
+
+test("a skipped row advances to its successor, never straight to completion", () => {
+  const base = record();
+  const firstSkipped = {
+    ...base,
+    run: {
+      ...base.run,
+      rows: base.run.rows.map((row, index) =>
+        index === 0 ? { ...row, status: "skipped" as const } : row,
+      ),
+    },
+  };
+  assert.deepEqual(nextDirectorProgression(firstSkipped), {
+    kind: "admit_planner",
+    ref: "2",
+  });
+});
+
+test("a partial native result still asks exactly one result decision", () => {
+  const row = record({
+    status: "orchestrator",
+    currentAttemptId: "1-orchestrator-1",
+    currentTurnToken: "1-orchestrator-1.1",
+    nativeOrchestratorRunId: "native-1",
+    nativeReceipt: {
+      nativeRunId: "native-1",
+      rows: [
+        { ref: "1", status: "accepted" },
+        { ref: "2", status: "failed" },
+      ],
+      allAccepted: false,
+      attemptId: "1-orchestrator-1",
+      turnToken: "1-orchestrator-1.1",
+      sampledAt: 5,
+    },
+  });
+  const first = nextDirectorProgression(row);
+  assert.deepEqual(first, { kind: "request_result_decision", ref: "1" });
+  // A duplicate observation is the same single decision, never a second one.
+  assert.deepEqual(nextDirectorProgression(row), first);
 });

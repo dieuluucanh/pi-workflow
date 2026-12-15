@@ -12,6 +12,7 @@ import test from "node:test";
 import { createDirectorSupervisorRuntime } from "./director-supervisor-runtime.ts";
 import {
   createDirectorSupervisorRecord,
+  restoreDirectorSupervisor,
   type DirectorSupervisorEffect,
   type DirectorSupervisorRecord,
 } from "./director-supervisor.ts";
@@ -75,6 +76,65 @@ test("commit happens before the effect runs", async () => {
   assert.equal(result.ok, true);
   assert.deepEqual(order, ["commit", "effect:start_operation"]);
   assert.equal(runtime.snapshot()?.revision, 1);
+});
+
+test("a throwing effect is reported once and never retried or hidden", async () => {
+  const executed: string[] = [];
+  const reported: Array<{
+    effect: DirectorSupervisorEffect;
+    error: unknown;
+    committed: DirectorSupervisorRecord;
+  }> = [];
+  const runtime = createDirectorSupervisorRuntime({
+    initial: record(),
+    store: { append: () => {} },
+    execute: (effect) => {
+      executed.push(effect.kind);
+      if (effect.kind === "start_operation") throw new Error("launch refused");
+    },
+    onEffectError: (effect, error, committed) => {
+      reported.push({ effect, error, committed });
+    },
+  });
+  const first = await runtime.dispatch({
+    type: "operation_admitted",
+    key,
+    at: 1,
+  });
+  // The commit is durable: the effect failure never rolls it back.
+  assert.equal(first.ok, true);
+  assert.equal(runtime.snapshot()?.revision, 1);
+  assert.deepEqual(executed, ["start_operation"]);
+  assert.equal(reported.length, 1);
+  assert.equal(reported[0]?.effect.kind, "start_operation");
+  assert.match(
+    reported[0]?.error instanceof Error ? reported[0].error.message : "",
+    /launch refused/,
+  );
+  // The reported snapshot is the immutable committed record of that transition.
+  assert.equal(reported[0]?.committed.revision, 1);
+  assert.equal(reported[0]?.committed.activeOperation?.key.operationId, "op-1");
+  // The failed effect is never retried.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(executed, ["start_operation"]);
+
+  // The mailbox is not stuck: the next committed transition still runs.
+  const settled = await runtime.dispatch({
+    type: "operation_settled",
+    operationId: "op-1",
+    at: 2,
+  });
+  assert.equal(settled.ok, true);
+  const second = await runtime.dispatch({
+    type: "operation_admitted",
+    key: { ...key, operationId: "op-2" },
+    at: 3,
+  });
+  assert.equal(second.ok, true);
+  assert.deepEqual(executed, ["start_operation", "start_operation"]);
+  // Exactly one typed report per committed effect: no retry, no duplicate.
+  assert.equal(reported.length, 2);
+  assert.equal(reported[1]?.committed.revision, 3);
 });
 
 test("a failed commit advances nothing and runs no effect", async () => {
@@ -222,9 +282,21 @@ test("a throwing effect keeps the committed intent for reconciliation", async ()
   // The durable admission is kept: the operation must be reconciled, not
   // forgotten or replayed as if it never happened.
   assert.equal(runtime.snapshot()?.activeOperation?.stage, "admitted");
+  // The typed failure reaches the reconciler once and the intent stays
+  // restorable: it is never silently dropped.
+  assert.equal(failures.length, 1);
+  assert.equal(restoreDirectorSupervisor(runtime.snapshot()!).kind, "restored");
+  // A repeat of the same admission is idempotent: no second launch effect.
+  const repeat = await runtime.dispatch({
+    type: "operation_admitted",
+    key,
+    at: 2,
+  });
+  assert.equal(repeat.ok, true);
+  assert.deepEqual(failures, ["start_operation"], "no second launch");
 });
 
-test("commitSync commits durably before scheduling its effects", () => {
+test("commitSync commits durably and drains its effect inline when idle", () => {
   const order: string[] = [];
   const runtime = createDirectorSupervisorRuntime({
     initial: record(),
@@ -244,9 +316,8 @@ test("commitSync commits durably before scheduling its effects", () => {
   });
   assert.equal(result.ok, true);
   assert.equal(runtime.snapshot()?.activeOperation?.key.operationId, "op-1");
-  // The commit is synchronous and precedes every effect.
-  assert.deepEqual(order.slice(0, 1), ["commit:1"]);
-  assert.ok(order.includes("effect:start_operation"));
+  // An idle mailbox drains inline: the commit still precedes its effect.
+  assert.deepEqual(order, ["commit:1", "effect:start_operation"]);
 });
 
 test("commitSync refuses a stale event without touching the record", () => {
@@ -270,4 +341,202 @@ test("commitSync refuses a stale event without touching the record", () => {
   assert.equal(result.ok, false);
   assert.deepEqual(commits, []);
   assert.equal(runtime.snapshot(), before);
+});
+
+test("a disposed runtime refuses every later event and keeps the authority", async () => {
+  const commits: number[] = [];
+  const effects: string[] = [];
+  const runtime = createDirectorSupervisorRuntime({
+    initial: record(),
+    store: { append: (next) => commits.push(next.revision) },
+    execute: (effect) => {
+      effects.push(effect.kind);
+    },
+  });
+  runtime.dispose();
+  const dispatched = await runtime.dispatch({
+    type: "operation_admitted",
+    key,
+    at: 1,
+  });
+  assert.equal(dispatched.ok, false);
+  if (!dispatched.ok) assert.equal(dispatched.code, "runtime_disposed");
+  const synced = runtime.commitSync({
+    type: "operation_admitted",
+    key,
+    at: 1,
+  });
+  assert.equal(synced.ok, false);
+  assert.deepEqual(commits, []);
+  assert.deepEqual(effects, []);
+  assert.equal(runtime.snapshot()?.revision, 0);
+});
+
+test("a stale generation neither reduces nor runs an effect", async () => {
+  let current = true;
+  const commits: number[] = [];
+  const effects: string[] = [];
+  const runtime = createDirectorSupervisorRuntime({
+    initial: record(),
+    isCurrent: () => current,
+    store: { append: (next) => commits.push(next.revision) },
+    execute: (effect) => {
+      effects.push(effect.kind);
+    },
+  });
+  current = false;
+  const result = await runtime.dispatch({
+    type: "operation_admitted",
+    key,
+    at: 1,
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.code, "stale_generation");
+  assert.deepEqual(commits, []);
+  assert.deepEqual(effects, []);
+  assert.equal(runtime.snapshot()?.revision, 0);
+});
+
+test("commitSync effects join the same mailbox as an in-flight dispatch", async () => {
+  const order: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const runtime = createDirectorSupervisorRuntime({
+    initial: record(),
+    store: { append: () => {} },
+    execute: async (effect) => {
+      if (effect.kind === "start_operation") {
+        order.push("A:start");
+        await gate;
+        order.push("A:end");
+        return;
+      }
+      order.push(`B:${effect.kind}`);
+    },
+  });
+  const admitted = runtime.dispatch({ type: "operation_admitted", key, at: 1 });
+  // Wait until the gated effect owns the mailbox.
+  while (order.length === 0) await Promise.resolve();
+  const settled = runtime.commitSync({
+    type: "operation_settled",
+    operationId: "op-1",
+    at: 2,
+  });
+  assert.equal(settled.ok, true);
+  const decided = runtime.commitSync({
+    type: "decision_recorded",
+    decision: {
+      id: "d-mailbox",
+      ref: "1",
+      kind: "result_assessment",
+      createdAt: 3,
+      responses: ["accept", "skip"],
+    },
+    at: 3,
+  });
+  assert.equal(decided.ok, true);
+  // The later commit's effect waits: it never runs inside the earlier effect.
+  assert.deepEqual(order, ["A:start"]);
+  release();
+  await admitted;
+  // Let the queued mailbox drain.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(order, ["A:start", "A:end", "B:deliver_decision"]);
+});
+
+test("an effect that commits synchronously queues its effect after itself", async () => {
+  const order: string[] = [];
+  const runtime = createDirectorSupervisorRuntime({
+    initial: record(),
+    store: { append: () => {} },
+    execute: (effect) => {
+      if (effect.kind !== "start_operation") {
+        order.push(`B:${effect.kind}`);
+        return;
+      }
+      order.push("A:start");
+      const settled = runtime.commitSync({
+        type: "operation_settled",
+        operationId: "op-1",
+        at: 2,
+      });
+      assert.equal(settled.ok, true);
+      const decided = runtime.commitSync({
+        type: "decision_recorded",
+        decision: {
+          id: "d-reentrant",
+          ref: "1",
+          kind: "result_assessment",
+          createdAt: 3,
+          responses: ["accept", "skip"],
+        },
+        at: 3,
+      });
+      assert.equal(decided.ok, true);
+      // The reentrant commit must not run its effect nested in this one.
+      assert.deepEqual(order, ["A:start"]);
+      order.push("A:end");
+    },
+  });
+  const result = await runtime.dispatch({ type: "operation_admitted", key, at: 1 });
+  assert.equal(result.ok, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(order, ["A:start", "A:end", "B:deliver_decision"]);
+});
+
+test("a recreated runtime never aliases the earlier committed snapshot", async () => {
+  const first = createDirectorSupervisorRuntime({
+    initial: record(),
+    store: { append: () => {} },
+    execute: () => {},
+  });
+  const admitted = await first.dispatch({
+    type: "operation_admitted",
+    key,
+    at: 1,
+  });
+  assert.equal(admitted.ok, true);
+  const snapshot = first.snapshot()!;
+  assert.equal(Object.isFrozen(snapshot), true);
+  const before = JSON.stringify(snapshot);
+  const second = createDirectorSupervisorRuntime({
+    initial: snapshot,
+    store: { append: () => {} },
+    execute: () => {},
+  });
+  const advanced = await second.dispatch({
+    type: "operation_advanced",
+    operationId: "op-1",
+    stage: "observed",
+    at: 2,
+  });
+  assert.equal(advanced.ok, true);
+  // The earlier runtime's authority is unchanged: no shared mutable object.
+  assert.equal(JSON.stringify(first.snapshot()), before);
+  assert.equal(first.snapshot()?.revision, 1);
+});
+
+test("an effect receives the frozen committed authority, never an alias", async () => {
+  let seen: DirectorSupervisorRecord | undefined;
+  const runtime = createDirectorSupervisorRuntime({
+    initial: record(),
+    store: { append: () => {} },
+    execute: (_effect, committed) => {
+      seen = committed;
+      assert.equal(Object.isFrozen(committed), true);
+      assert.throws(() => {
+        (committed as { revision: number }).revision = 99;
+      }, TypeError);
+    },
+  });
+  const result = await runtime.dispatch({
+    type: "operation_admitted",
+    key,
+    at: 1,
+  });
+  assert.equal(result.ok, true);
+  assert.equal(seen?.revision, 1);
+  assert.equal(runtime.snapshot()?.revision, 1);
 });

@@ -531,3 +531,18 @@ reopened.
 Remaining manual/live checks (NOT RUN in this change): the disposable-terminal
 two-milestone happy path, real provider failure and reload recovery, and the
 Windows/POSIX path-alias matrix.
+
+## Supervisor architecture guard (2026-12-14)
+
+The Supervisor lane is one authority, one serialized queue and one decision
+channel. `directorRun` is a derived view; the canonical record is
+`directorSupervisorRecord`, persisted only through the runtime store. Host
+progression is the only Supervisor scheduler; the legacy wake/auto-stop chain
+is fenced and retained as the isolated rollback lane.
+
+Legacy auto-stop producers are still reachable on the Supervisor lane (they
+only affect displayed recovery state); they were not removed because the
+positive/negative parity traces are not complete. The architecture guard
+`agent/extensions/workflow/supervisor-architecture.test.ts` pins the four
+invariants. Details and the full writer/dependency inventory:
+`docs/verification-2026-12-14-supervisor-architecture.md`.

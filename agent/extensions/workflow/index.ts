@@ -468,6 +468,11 @@ import {
   type DirectorSupervisorEvent,
 } from "./director-supervisor.ts";
 import {
+  directorDecisionAllows,
+  directorDecisionResponses,
+  directorDecisionSurface,
+} from "./director-decide.ts";
+import {
   createDirectorSupervisorRuntime,
   type DirectorSupervisorDispatchResult,
   type DirectorSupervisorRuntime,
@@ -476,6 +481,12 @@ import {
   classifyDirectorAuthority,
   encodeDirectorSupervisorEnvelope,
 } from "./director-authority.ts";
+import {
+  isManagerAncestor,
+  observeSupervisorAuthority,
+  readManagerLeaf,
+  verifySupervisorAppend,
+} from "./director-supervisor-store.ts";
 import {
   decideDirectorStall,
   settlementHasAcceptedRows,
@@ -573,7 +584,14 @@ import {
   shouldDeliverAutomaticWake,
   type TreePauseResult,
 } from "./director-tree-control.ts";
-import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
+import {
+  bindRoadmapMilestones,
+  canonicalRosterIdentity,
+  DIRECTOR_EXECUTION_PROMPT,
+  orderRosterAgainstBody,
+  startDirectorRun,
+  validateRosterProposal,
+} from "./director-start.ts";
 import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
 import {
   evaluateGitPreflight,
@@ -756,9 +774,11 @@ import {
 } from "./handoff-config.ts";
 import {
   approveHandoffPlan,
+  attachDirectorRoster,
   beginHandoffRoute,
   consumeHandoffRoute,
   createHandoffDecision,
+  directorRosterEntitled,
   dismissHandoffDecision,
   handoffDecisionMatches,
   isAwaitingExecution,
@@ -1413,6 +1433,16 @@ export interface WorkflowExtensionDeps {
     delayMs?: number;
     schedule?: (run: () => void, delayMs: number) => { cancel(): void };
   };
+
+  /**
+   * Test seam: the Director settlement observer clock. Production keeps the
+   * default 30 s sample and real timers; a deterministic test advances a fake
+   * clock to reconcile a dropped settle instead of sleeping.
+   */
+  directorSettlement?: {
+    sampleMs?: number;
+    setTimer?: (run: () => void, ms: number) => { cancel(): void };
+  };
 }
 
 export default function workflowExtension(
@@ -1449,6 +1479,20 @@ export default function workflowExtension(
     string,
     () => { ok: boolean; text?: string; error?: string }
   >();
+  /**
+   * The ordered roster proposed beside the roadmap during Director authoring.
+   * It is a proposal only: the human gate binds the exact pair.
+   */
+  let directorRosterProposal:
+    | {
+        milestones: Array<{ text: string; notes?: string }>;
+        bodyHash: string;
+        rosterSha256: string;
+        count: number;
+        /** The roster identity the roadmap review actually entitled. */
+        reviewedSha256?: string;
+      }
+    | undefined;
   /**
    * Delivery payloads for committed semantic decisions, keyed by decision id.
    * The record owns the decision; this registry owns only how to present it.
@@ -1494,25 +1538,100 @@ export default function workflowExtension(
       }
       return;
     }
-    // The canonical record is the only authority: a mutation is a new durable
-    // revision committed through the ONE store, never an in-memory-only write.
-    const candidate = { ...record, revision: record.revision + 1, run: next };
-    try {
-      persistState({
-        directorRun: encodeDirectorSupervisorEnvelope(candidate),
-      });
-    } catch {
-      // A failed commit changes nothing in memory.
-      return;
-    }
-    directorSupervisorRecord = candidate;
-    // The serialized runtime must never reduce on a stale record.
-    directorSupervisorRuntime = undefined;
-    directorRun = next;
+    // HARD REFUSAL: on the Supervisor lane every authority mutation is a typed
+    // transition. A legacy run replacement is never written to this record.
   }
 
   /** True while a persisted Director entry is being adopted on load/branch. */
   let directorHydrating = false;
+
+  /**
+   * Fence the current runtime at a session/branch boundary. A disposed runtime
+   * refuses later events and runs no further effect of its generation; the
+   * persisted record stays authoritative and a fresh runtime is created from
+   * it lazily. Ordinary revisions never call this.
+   */
+  function disposeDirectorSupervisorRuntime(): void {
+    directorSupervisorRuntime?.dispose();
+    directorSupervisorRuntime = undefined;
+  }
+
+  /**
+   * Bumped on a session replacement, branch move or mode exit. A runtime from
+   * an earlier generation may not mutate the new one, even before it is
+   * disposed.
+   */
+  let directorRuntimeGeneration = 0;
+  function advanceDirectorRuntimeGeneration(): void {
+    directorRuntimeGeneration += 1;
+    disposeDirectorSupervisorRuntime();
+  }
+
+  /**
+   * Identity of one in-process Supervisor runtime: the session/file lineage
+   * it was created in and the branch anchor it was loaded from. A runtime may
+   * mutate only while this identity is current; ordinary descendant appends
+   * and revisions do not change it.
+   */
+  interface DirectorRuntimeScope {
+    generation: number;
+    manager: any;
+    sessionId?: string;
+    sessionFile?: string;
+    anchorId: string | null;
+  }
+
+  function directorSessionManager(): any {
+    return (currentSessionCtx as any)?.sessionManager;
+  }
+
+  function captureDirectorRuntimeScope(
+    generation: number,
+  ): DirectorRuntimeScope {
+    const manager = directorSessionManager();
+    return {
+      generation,
+      manager,
+      sessionId:
+        typeof manager?.getSessionId === "function"
+          ? manager.getSessionId()
+          : undefined,
+      sessionFile:
+        typeof manager?.getSessionFile === "function"
+          ? manager.getSessionFile()
+          : undefined,
+      anchorId: readManagerLeaf(manager) ?? null,
+    };
+  }
+
+  function isDirectorRuntimeScopeCurrent(
+    scope: DirectorRuntimeScope,
+  ): boolean {
+    if (directorRuntimeGeneration !== scope.generation) return false;
+    const live = directorSessionManager();
+    if (
+      scope.manager !== undefined &&
+      live !== undefined &&
+      live !== scope.manager
+    ) {
+      return false;
+    }
+    if (
+      scope.sessionId !== undefined &&
+      typeof live?.getSessionId === "function" &&
+      live.getSessionId() !== scope.sessionId
+    ) {
+      return false;
+    }
+    if (
+      scope.sessionFile !== undefined &&
+      typeof live?.getSessionFile === "function" &&
+      live.getSessionFile() !== scope.sessionFile
+    ) {
+      return false;
+    }
+    return true;
+  }
 
   /**
    * The lane's ONE mutation entry. Its store commits the canonical record
@@ -1523,50 +1642,98 @@ export default function workflowExtension(
     const record = directorSupervisorRecord;
     if (!record) return undefined;
     if (directorSupervisorRuntime) return directorSupervisorRuntime;
+    const scope = captureDirectorRuntimeScope(directorRuntimeGeneration);
     directorSupervisorRuntime = createDirectorSupervisorRuntime({
       initial: record,
+      isCurrent: () => isDirectorRuntimeScopeCurrent(scope),
       store: {
         append: (next) => {
-          persistState({
-            directorRun: encodeDirectorSupervisorEnvelope(next),
-          });
+          const manager = scope.manager;
+          const before = readManagerLeaf(manager);
+          // A runtime loaded from one branch may never write onto another one:
+          // the anchor is the leaf this runtime was created from, so a rewind
+          // or a foreign branch switch refuses before any bytes are written.
+          if (!isManagerAncestor(manager, scope.anchorId, before ?? null)) {
+            throw new Error(
+              "the Supervisor runtime anchor is not on the selected branch",
+            );
+          }
+          const envelope = encodeDirectorSupervisorEnvelope(next);
+          persistState({ directorRun: envelope });
+          const after = readManagerLeaf(manager);
+          if (
+            manager !== undefined &&
+            before !== undefined &&
+            after !== undefined &&
+            after !== null &&
+            typeof manager?.getEntry === "function"
+          ) {
+            const verified = verifySupervisorAppend(manager, after, envelope);
+            if (verified.kind !== "confirmed") {
+              throw new Error(
+                `Supervisor authority append is ${verified.kind}: ${verified.reason}`,
+              );
+            }
+          }
           directorSupervisorRecord = next;
           directorRun = next.run;
         },
+        // Trusted read-back of the selected branch (with an exact-equality
+        // guard in the runtime) so an uncertain append is never adopted by
+        // revision alone and never replayed blindly.
+        observe: () =>
+          observeSupervisorAuthority(scope.manager, scope.sessionFile),
       },
-      execute: (effect) => {
-        // The committed record drives the effect. A prepared launch is a live
-        // handle owned by the registry; the record owns its identity.
+      onEffectError: (effect, error) => {
+        // One typed failure path: the durable intent is kept and surfaced for
+        // reconciliation; it is never silently swallowed or replayed.
+        try {
+          (lastDirectorToolCtx as any)?.ui?.notify?.(
+            `Director ${effect.kind} could not run (${error instanceof Error ? error.message : String(error)}). The committed intent is kept; reconcile from /director status.`,
+            "warning",
+          );
+        } catch (_e) {
+          void _e;
+        }
+      },
+      execute: (effect, committed) => {
+        // The IMMUTABLE committed snapshot drives the effect, never the
+        // mutable current record: a later commit may change the authority
+        // while an earlier effect is still waiting in the mailbox. A prepared
+        // launch is a live handle owned by the registry; the record owns its
+        // identity.
         if (effect.kind === "start_operation" && effect.operationId) {
           const launch = directorPreparedLaunches.get(effect.operationId);
           if (launch) launch();
         }
         if (effect.kind === "deliver_decision" && effect.decisionId) {
           const delivery = directorDecisionDeliveries.get(effect.decisionId);
-          const decision = directorSupervisorRecord?.pendingDecision;
+          const decision = committed.pendingDecision;
           if (
             delivery &&
             decision?.id === effect.decisionId &&
             decision.delivery.state !== "exhausted"
           ) {
-            const queued = wakeDirectorWithDecision(
-              delivery.ref,
-              delivery.text,
-              delivery.action,
-              { supervisorDelivery: true, allowPaused: true },
-            );
-            if (queued) {
-              // A queued wake is one durable DELIVERY ATTEMPT, not an ACK.
-              // The matching response consumes the decision; repeated
-              // attempts are idempotent by their stable attempt id.
-              supervisorApply({
-                type: "decision_delivered",
-                decisionId: effect.decisionId,
-                attemptId: `${effect.decisionId}:${
-                  decision.delivery.attempts + 1
-                }`,
-                at: Date.now(),
-              });
+            // Commit the attempt and its budget BEFORE the send: a crash
+            // between the two can never make the same attempt free again.
+            // A queued wake is one durable DELIVERY ATTEMPT, not an ACK: the
+            // matching response consumes the decision, and repeated attempts
+            // are idempotent by their stable attempt id.
+            const recorded = supervisorApply({
+              type: "decision_delivered",
+              decisionId: effect.decisionId,
+              attemptId: `${effect.decisionId}:${
+                decision.delivery.attempts + 1
+              }`,
+              at: Date.now(),
+            });
+            if (recorded !== undefined && recorded.ok && recorded.changed) {
+              wakeDirectorWithDecision(
+                delivery.ref,
+                delivery.text,
+                delivery.action,
+                { supervisorDelivery: true, allowPaused: true },
+              );
             }
           }
         }
@@ -1606,15 +1773,33 @@ export default function workflowExtension(
    * verb; it never makes a human decision on the model's behalf.
    */
   let directorProgressing = false;
+  // A signal that arrives during a tick is a RECHECK, never a dropped event.
+  let directorProgressPending = false;
   async function directorProgressNext(): Promise<void> {
     if (directorEngineBound !== "supervisor") return;
-    if (directorProgressing) return;
+    if (directorProgressing) {
+      directorProgressPending = true;
+      return;
+    }
     const record = directorSupervisorRecord;
     if (!record) return;
     const progression = nextDirectorProgression(record);
     if (progression.kind === "none") return;
     directorProgressing = true;
     try {
+      if (progression.kind === "blocked") {
+        // A state with no owned work, decision or scheduled recovery is never
+        // idle-and-fine: surface one exact blocker the operator can act on.
+        if (record.hold === undefined) {
+          supervisorApply({
+            type: "hold_set",
+            hold: { kind: "operator_blocked", reason: progression.reason },
+            at: Date.now(),
+          });
+          updateStatusIfBound();
+        }
+        return;
+      }
       if (progression.kind === "admit_planner") {
         await admitPlannerTurn({ ref: progression.ref, kind: "dispatch" });
         return;
@@ -1637,8 +1822,6 @@ export default function workflowExtension(
           ref: progression.ref,
           kind: "plan_assessment",
           text: `The plan for milestone ${progression.ref} is ready with review verdict ${row?.reviewVerdict ?? "missing"}. Assess it against the milestone; approve the exact reviewed plan, ask for a targeted revision, or close the milestone UNDONE.`,
-          action: "director_approve, director_feedback, director_skip",
-          responses: ["approve", "revise", "skip"],
           ...(row?.reviewedPlanArtifact?.sha256 === undefined
             ? {}
             : { evidenceRevision: row.reviewedPlanArtifact.sha256 }),
@@ -1654,8 +1837,7 @@ export default function workflowExtension(
           ref: progression.ref,
           kind: "result_assessment",
           text: `Milestone ${progression.ref} is ${row?.status ?? "settled"}. Judge the recorded evidence: accept a fully accepted native result, retry on the same approved plan, or close the milestone UNDONE.`,
-          action: "director_accept, director_retry, director_skip",
-          responses: ["accept", "retry", "skip"],
+
           ...(receipt === undefined
             ? {}
             : {
@@ -1674,13 +1856,22 @@ export default function workflowExtension(
       }
     } finally {
       directorProgressing = false;
+      if (directorProgressPending) {
+        directorProgressPending = false;
+        scheduleDirectorProgress();
+      }
     }
   }
 
   /** Schedule one progression after the current synchronous handler ends. */
+  let directorProgressScheduled = false;
   function scheduleDirectorProgress(): void {
     if (directorEngineBound !== "supervisor") return;
+    // Every signal in this burst coalesces into ONE drain.
+    if (directorProgressScheduled) return;
+    directorProgressScheduled = true;
     queueMicrotask(() => {
+      directorProgressScheduled = false;
       void directorProgressNext();
     });
   }
@@ -1709,10 +1900,13 @@ export default function workflowExtension(
       attemptId,
       turnToken,
     );
+    // The table advertises the tool surface; a caller may still narrow it.
+    const action =
+      input.action ?? directorDecisionSurface(input.kind).tools.join(", ");
     directorDecisionDeliveries.set(id, {
       ref: input.ref,
       text: input.text,
-      ...(input.action === undefined ? {} : { action: input.action }),
+      ...(action.length === 0 ? {} : { action }),
     });
     const recorded = supervisorApply({
       type: "decision_recorded",
@@ -1722,7 +1916,7 @@ export default function workflowExtension(
         kind: input.kind,
         ...(attemptId === undefined ? {} : { attemptId }),
         ...(turnToken === undefined ? {} : { turnToken }),
-        ...(input.responses === undefined ? {} : { responses: input.responses }),
+        responses: input.responses ?? [...directorDecisionResponses(input.kind)],
         ...(input.evidenceRevision === undefined
           ? {}
           : { evidenceRevision: input.evidenceRevision }),
@@ -1740,9 +1934,37 @@ export default function workflowExtension(
     kind: DirectorDecisionKind,
     actor: "model" | "operator" = "model",
     response?: string,
+    expected?: {
+      decisionId?: string;
+      ref?: string;
+      attemptId?: string;
+      turnToken?: string;
+      evidenceRevision?: string;
+    },
   ): boolean {
     const decision = directorSupervisorRecord?.pendingDecision;
     if (!decision || decision.kind !== kind) return false;
+    // Exact scope: never "respond to whatever is pending". Supplied fields
+    // must match the durable decision; omitted fields stay unconstrained.
+    if (
+      (expected?.decisionId !== undefined &&
+        expected.decisionId !== decision.id) ||
+      (expected?.ref !== undefined && expected.ref !== decision.ref) ||
+      (expected?.attemptId !== undefined &&
+        expected.attemptId !== decision.attemptId) ||
+      (expected?.turnToken !== undefined &&
+        expected.turnToken !== decision.turnToken) ||
+      (expected?.evidenceRevision !== undefined &&
+        expected.evidenceRevision !== decision.evidenceRevision)
+    ) {
+      return false;
+    }
+    // The actor is checked even when no response is supplied: a model never
+    // consumes a human gate, and an unknown actor never consumes anything.
+    if (!directorDecisionSurface(kind).actors.includes(actor)) return false;
+    if (response !== undefined && !directorDecisionAllows(kind, actor, response)) {
+      return false;
+    }
     const consumed = supervisorApply({
       type: "decision_consumed",
       decisionId: decision.id,
@@ -2585,6 +2807,12 @@ export default function workflowExtension(
               },
               stallTimeoutMs,
               shellMaxTimeoutSeconds,
+              ...(deps.directorSettlement?.sampleMs === undefined
+                ? {}
+                : { sampleMs: deps.directorSettlement.sampleMs }),
+              ...(deps.directorSettlement?.setTimer === undefined
+                ? {}
+                : { setTimer: deps.directorSettlement.setTimer }),
               isProgressing: () => directorHasActiveDescendant(),
               check: () => {
                 const again = settleDirectorChildRecord(input.ref);
@@ -2741,8 +2969,7 @@ export default function workflowExtension(
                 ref: input.ref,
                 kind: "plan_assessment",
                 text: settled.text,
-                action: "director_approve, director_feedback, director_skip",
-                responses: ["approve", "revise", "skip"],
+
                 ...(settledRow.reviewedPlanArtifact?.sha256 === undefined
                   ? {}
                   : { evidenceRevision: settledRow.reviewedPlanArtifact.sha256 }),
@@ -2754,8 +2981,7 @@ export default function workflowExtension(
                 text: rowForDecision.openQuestion.questions
                   .map((question) => question.question)
                   .join("\n"),
-                action: "director_answer",
-                responses: ["answer"],
+
               });
             }
             return;
@@ -3066,30 +3292,22 @@ export default function workflowExtension(
     ) {
       directorChild?.markRecoveryPaused(input.reason);
     }
-    const failed = failMilestone(
-      run,
-      input.ref,
-      input.reason,
-      directorFailureReport({
+    const failureReport = directorFailureReport({
+      ref: input.ref,
+      kind: state?.kind ?? "planner",
+      reason: input.reason,
+      code: input.kind,
+    });
+    if (directorEngineBound === "supervisor") {
+      // One typed transition: failure, attempt outcome and pause are atomic,
+      // and no legacy run mutation bypasses the canonical record.
+      supervisorApply({
+        type: "milestone_paused",
         ref: input.ref,
-        kind: state?.kind ?? "planner",
-        reason: input.reason,
-        code: input.kind,
-      }),
-    );
-    if (failed.ok) commitDirectorRun(failed.value);
-    if (directorRun) {
-      commitDirectorRun(recordAttemptOutcome(directorRun, input.ref, {
         attemptId: input.attemptId,
-        outcome: "failed",
-      }));
-    }
-    if (directorRun) {
-      const paused = pauseMilestone(directorRun, input.ref, {
-        source: "failure",
-        kind: input.kind,
         reason: input.reason,
-        attemptId: input.attemptId,
+        failureKind: input.kind,
+        report: failureReport,
         ...(input.turnToken === undefined
           ? {}
           : { turnToken: input.turnToken }),
@@ -3102,7 +3320,35 @@ export default function workflowExtension(
         ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
         at: Date.now(),
       });
-      if (paused.ok) commitDirectorRun(paused.value);
+    } else {
+      const failed = failMilestone(run, input.ref, input.reason, failureReport);
+      if (failed.ok) commitDirectorRun(failed.value);
+      if (directorRun) {
+        commitDirectorRun(recordAttemptOutcome(directorRun, input.ref, {
+          attemptId: input.attemptId,
+          outcome: "failed",
+        }));
+      }
+      if (directorRun) {
+        const paused = pauseMilestone(directorRun, input.ref, {
+          source: "failure",
+          kind: input.kind,
+          reason: input.reason,
+          attemptId: input.attemptId,
+          ...(input.turnToken === undefined
+            ? {}
+            : { turnToken: input.turnToken }),
+          ...(input.sessionId === undefined
+            ? {}
+            : { sessionId: input.sessionId }),
+          ...(input.sessionFile === undefined
+            ? {}
+            : { sessionFile: input.sessionFile }),
+          ...(input.nodeId === undefined ? {} : { nodeId: input.nodeId }),
+          at: Date.now(),
+        });
+        if (paused.ok) commitDirectorRun(paused.value);
+      }
     }
     directorContinuation?.cancel();
     directorContinuation = undefined;
@@ -3171,17 +3417,32 @@ export default function workflowExtension(
       directorRun.phase !== "complete" &&
       directorRun.phase !== "incomplete"
     ) {
-      const paused = pauseMilestone(directorRun, ref, {
-        source: "failure",
-        kind: "stalled",
-        reason,
-        attemptId,
-        at: Date.now(),
-      });
-      if (paused.ok) {
-        commitDirectorRun(paused.value);
+      if (directorEngineBound === "supervisor") {
+        // A stall stop is a PAUSE, not a failure outcome: the typed transition
+        // records the exact pause and ends the interrupted operation.
+        supervisorApply({
+          type: "milestone_pause_recorded",
+          ref,
+          attemptId,
+          reason,
+          failureKind: "stalled",
+          at: Date.now(),
+        });
         persistState();
         updateStatusIfBound();
+      } else {
+        const paused = pauseMilestone(directorRun, ref, {
+          source: "failure",
+          kind: "stalled",
+          reason,
+          attemptId,
+          at: Date.now(),
+        });
+        if (paused.ok) {
+          commitDirectorRun(paused.value);
+          persistState();
+          updateStatusIfBound();
+        }
       }
     }
     wakeDirectorWithDecision(
@@ -3214,23 +3475,32 @@ export default function workflowExtension(
     const run = directorRun;
     if (!run) return;
     const progress = directorSettlementHasProgress(ref);
-    const failed = failMilestone(
-      run,
+    const failureReport = directorFailureReport({
       ref,
+      kind: live.kind,
       reason,
-      directorFailureReport({
+      code: "stalled",
+    });
+    if (directorEngineBound === "supervisor") {
+      // ONE typed transition: the row failure and the attempt outcome are
+      // atomic in the canonical record.
+      supervisorApply({
+        type: "milestone_failed",
         ref,
-        kind: live.kind,
         reason,
-        code: "stalled",
-      }),
-    );
-    if (failed.ok) commitDirectorRun(failed.value);
-    if (directorRun) {
-      commitDirectorRun(recordAttemptOutcome(directorRun, ref, {
+        report: failureReport,
         attemptId: admission.attemptId,
-        outcome: "failed",
-      }));
+        at: Date.now(),
+      });
+    } else {
+      const failed = failMilestone(run, ref, reason, failureReport);
+      if (failed.ok) commitDirectorRun(failed.value);
+      if (directorRun) {
+        commitDirectorRun(recordAttemptOutcome(directorRun, ref, {
+          attemptId: admission.attemptId,
+          outcome: "failed",
+        }));
+      }
     }
     persistState();
     updateStatusIfBound();
@@ -5946,6 +6216,7 @@ export default function workflowExtension(
     );
   }
 
+  // pi-lens-ignore: complexity
   function prepareReviewWorktree(): WorktreePrepared {
     const cwd = reviewCwd();
     const agentDir = reviewAgentDir();
@@ -6101,7 +6372,7 @@ export default function workflowExtension(
         patch: {
           status,
           activity: {
-            ...(current.activity ?? {}),
+            ...current.activity,
             tool: "director",
             step: `${settled}/${total} milestones`,
             ...(total > 0 ? { todos: { done: settled, total } } : {}),
@@ -7268,6 +7539,8 @@ export default function workflowExtension(
     trigger?: ReviewTrigger;
     /** Exact bound artifact for a root-owned Director re-review. */
     planPathOverride?: string;
+    /** The ordered roster proposed beside the plan, shown to the Reviewer. */
+    rosterContext?: string;
   }): Promise<ReviewExecutionResult> {
     const { planText, round, previousFindings, ctx, signal, resumed } = opts;
     const trigger: ReviewTrigger = opts.trigger ?? "manual";
@@ -7366,6 +7639,9 @@ export default function workflowExtension(
         round,
         previousFindings,
         ...(priorRound === undefined ? {} : { priorRound }),
+        ...(opts.rosterContext === undefined
+          ? {}
+          : { rosterContext: opts.rosterContext }),
         signal: controller.signal,
         ...(resumed === true ? { resumed: true } : {}),
       });
@@ -12004,7 +12280,7 @@ export default function workflowExtension(
       toolsBeforePlanMode = pi.getActiveTools();
     pi.setActiveTools(
       authoring
-        ? planModeTools(toolsBeforePlanMode)
+        ? [...planModeTools(toolsBeforePlanMode), "director_propose_roster"]
         : directorModeTools(toolsBeforePlanMode),
     );
     try {
@@ -13438,6 +13714,16 @@ export default function workflowExtension(
         revisionCount,
         ...(revisionNote !== undefined ? { revisionNote } : {}),
         ...(directorAuthoringNow() ? { directorRoadmap: true } : {}),
+        ...(pendingHandoffDecision?.roster === undefined
+          ? {}
+          : {
+              roster: {
+                count: pendingHandoffDecision.roster.count,
+                rosterSha256: pendingHandoffDecision.roster.rosterSha256,
+                bodyHash: pendingHandoffDecision.roster.bodyHash,
+                milestones: pendingHandoffDecision.roster.milestones,
+              },
+            }),
       });
       result = await ctx.ui.custom<QuestionnaireResult | null>(
         (tui, theme, _kb, done) =>
@@ -14700,6 +14986,34 @@ export default function workflowExtension(
         }
         if (verb === "resume") {
           const target = parsed.kind === "verb" ? parsed.arg : undefined;
+          // A passively restored Supervisor row that already settled with a
+          // native receipt has no child session to resume: the host owns the
+          // next step (the result assessment). Progression reads the committed
+          // record, so it is scheduled instead of refused by the row-level
+          // resume verb.
+          if (
+            directorEngineBound === "supervisor" &&
+            target === undefined &&
+            directorSupervisorRecord !== undefined &&
+            directorSupervisorRecord.pendingDecision === undefined &&
+            directorSupervisorRecord.activeOperation === undefined &&
+            directorChild === undefined &&
+            directorChildSession === undefined &&
+            // Read the committed Supervisor record, never the interrupted
+            // derived view of the legacy projection. The hydrated record may
+            // present the settled row as interrupted while keeping its exact
+            // native receipt: the receipt is what owes the assessment.
+            directorSupervisorRecord.run.rows.some(
+              (candidate) => candidate.nativeReceipt !== undefined,
+            )
+          ) {
+            scheduleDirectorProgress();
+            ctx.ui.notify(
+              "Host progression was scheduled from the restored Supervisor record.",
+              "info",
+            );
+            return;
+          }
           if (!hasLiveTreeScopes()) {
             const resumeRow =
               target === undefined
@@ -21449,6 +21763,25 @@ export default function workflowExtension(
         : { confirmedBy: input.confirmedBy.slice(0, 200) }),
       since: existing?.since ?? Date.now(),
     };
+    if (directorEngineBound === "supervisor") {
+      const applied = supervisorApply({
+        type: "custody_blocker_updated",
+        ref,
+        blocker,
+        ...(existingActive
+          ? {
+              expected: {
+                attemptId: existing.attemptId,
+                turnToken: existing.turnToken,
+                childSessionId: existing.childSessionId,
+              },
+            }
+          : {}),
+        at: Date.now(),
+      });
+      if (applied !== undefined && applied.ok) updateStatusIfBound();
+      return;
+    }
     commitDirectorRun({
       ...run,
       rows: run.rows.map((candidate) =>
@@ -21484,13 +21817,27 @@ export default function workflowExtension(
     if (!row || !blocker) return false;
     // Compare-and-set over the COMPLETE owner binding. A partial expectation
     // (notably `{}`) never matches: an omitted field is not a wildcard.
-    if (
-      blocker.attemptId !== expected.attemptId ||
-      blocker.turnToken !== expected.turnToken ||
-      blocker.childSessionId !== expected.childSessionId ||
-      (expected.nodeId !== undefined && blocker.nodeId !== expected.nodeId)
-    ) {
-      return false;
+    if (directorEngineBound === "supervisor") {
+      const applied = supervisorApply({
+        type: "custody_blocker_released",
+        ref,
+        expected: {
+          attemptId: expected.attemptId,
+          turnToken: expected.turnToken,
+          childSessionId: expected.childSessionId,
+          ...(expected.nodeId === undefined
+            ? {}
+            : { nodeId: expected.nodeId }),
+        },
+        ...(provenance?.confirmedBy === undefined
+          ? {}
+          : { confirmedBy: provenance.confirmedBy }),
+        ...(provenance?.reason === undefined
+          ? {}
+          : { reason: provenance.reason }),
+        at: Date.now(),
+      });
+      return applied !== undefined && applied.ok;
     }
     commitDirectorRun({
       ...run,
@@ -23620,10 +23967,20 @@ export default function workflowExtension(
       if (row.openQuestion?.id === record.question.id) {
         // The same question is already open: a duplicate, not new progress.
         const token = record.question.turnToken;
-        patchDirectorRow(ref, {
-          ...(cursor === undefined ? {} : { settlementCursor: cursor }),
-          ...(token === undefined ? {} : { consumedTurnToken: token }),
-        });
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "settlement_cursor_recorded",
+            ref,
+            ...(cursor === undefined ? {} : { cursor }),
+            ...(token === undefined ? {} : { consumedTurnToken: token }),
+            at: Date.now(),
+          });
+        } else {
+          patchDirectorRow(ref, {
+            ...(cursor === undefined ? {} : { settlementCursor: cursor }),
+            ...(token === undefined ? {} : { consumedTurnToken: token }),
+          });
+        }
         persistState();
         updateStatusIfBound();
         return {
@@ -23635,24 +23992,52 @@ export default function workflowExtension(
       if (!marked.ok) {
         return { ok: false, code: "state", text: marked.error };
       }
-      commitDirectorRun({
-        ...(directorRun as DirectorRun),
-        rows: (directorRun as DirectorRun).rows.map((candidate) =>
-          candidate.ref === ref
-            ? {
-                ...candidate,
-                status: "planner" as const,
-                questions: candidate.questions + 1,
-                openQuestion: record.question,
-                waitingFor: undefined,
-                ...(cursor === undefined ? {} : { settlementCursor: cursor }),
-              }
-            : candidate,
-        ),
-        currentRef: ref,
-        phase: "running",
-        updatedAt: Date.now(),
-      });
+      if (directorEngineBound === "supervisor") {
+        // ONE typed transition: the exact question, the row status, the
+        // question count, the settlement cursor and the end of the operation
+        // that produced it are atomic in the canonical record.
+        const opened = supervisorApply({
+          type: "question_opened",
+          ref,
+          question: record.question,
+          ...(cursor === undefined ? {} : { cursor }),
+          at: Date.now(),
+        });
+        if (opened === undefined || !opened.ok) {
+          // Nothing durable was written: roll the controller back so a
+          // retry can settle the same question instead of a phantom turn.
+          controller.reopenQuestion(record.question.id);
+          return {
+            ok: false,
+            code: opened === undefined ? "state" : opened.code,
+            text:
+              opened === undefined
+                ? "No Supervisor runtime is bound."
+                : opened.reason,
+          };
+        }
+      } else {
+        commitDirectorRun({
+          ...(directorRun as DirectorRun),
+          rows: (directorRun as DirectorRun).rows.map((candidate) =>
+            candidate.ref === ref
+              ? {
+                  ...candidate,
+                  status: "planner" as const,
+                  questions: candidate.questions + 1,
+                  openQuestion: record.question,
+                  waitingFor: undefined,
+                  ...(cursor === undefined
+                    ? {}
+                    : { settlementCursor: cursor }),
+                }
+              : candidate,
+          ),
+          currentRef: ref,
+          phase: "running",
+          updatedAt: Date.now(),
+        });
+      }
       persistState();
       updateStatusIfBound();
       return {
@@ -23690,26 +24075,57 @@ export default function workflowExtension(
           text: `The plan report could not be recorded: ${delivered.reason}`,
         };
       }
-      commitDirectorRun({
-        ...delivered.value,
-        rows: delivered.value.rows.map((candidate) =>
-          candidate.ref === ref
-            ? {
-                ...candidate,
-                waitingFor: undefined,
-                ...(cursor === undefined ? {} : { settlementCursor: cursor }),
-                ...(state.attemptId === undefined
-                  ? {}
-                  : { consumedTurnToken: state.turnToken }),
-              }
-            : candidate,
-        ),
-        updatedAt: Date.now(),
-      });
-      commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
-        attemptId: state.attemptId ?? "",
-        outcome: "reported",
-      }));
+      if (directorEngineBound === "supervisor") {
+        // ONE typed transition: the delivered plan, the settlement cursor,
+        // the consumed turn and the reported outcome are atomic in the
+        // canonical record; no second run replacement.
+        supervisorApply({
+          type: "plan_delivered",
+          ref,
+          input: {
+            planPath: record.report.planPath ?? "",
+            planHash: record.report.planHash ?? "",
+            ...(record.report.planHashBody === undefined
+              ? {}
+              : { planHashBody: record.report.planHashBody }),
+            reviewVerdict:
+              record.report.reviewVerdict ??
+              ((directorRun?.reviewRequired ?? reviewEnabled())
+                ? "rejected"
+                : "off"),
+            report: record.report,
+          },
+          ...(state.attemptId === undefined
+            ? {}
+            : { attemptId: state.attemptId }),
+          ...(state.turnToken === undefined
+            ? {}
+            : { consumedTurnToken: state.turnToken }),
+          ...(cursor === undefined ? {} : { cursor }),
+          at: Date.now(),
+        });
+      } else {
+        commitDirectorRun({
+          ...delivered.value,
+          rows: delivered.value.rows.map((candidate) =>
+            candidate.ref === ref
+              ? {
+                  ...candidate,
+                  waitingFor: undefined,
+                  ...(cursor === undefined ? {} : { settlementCursor: cursor }),
+                  ...(state.attemptId === undefined
+                    ? {}
+                    : { consumedTurnToken: state.turnToken }),
+                }
+              : candidate,
+          ),
+          updatedAt: Date.now(),
+        });
+        commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
+          attemptId: state.attemptId ?? "",
+          outcome: "reported",
+        }));
+      }
       persistState();
       updateStatusIfBound();
       return {
@@ -23795,36 +24211,64 @@ export default function workflowExtension(
           `The terminal report for milestone ${ref} has no bound attempt/turn.`,
         );
       }
-      commitDirectorRun({
-        ...ended.value,
-        rows: ended.value.rows.map((candidate) =>
-          candidate.ref === ref
-            ? {
-                ...candidate,
-                waitingFor: undefined,
-                nativeReceipt: {
-                  nativeRunId: proof.value.nativeRunId,
-                  rows: proof.value.rows,
-                  allAccepted: proof.value.allAccepted,
-                  attemptId: receiptAttempt,
-                  turnToken: receiptTurn,
-                  sampledAt: Date.now(),
-                },
-                ...(cursor === undefined
-                  ? {}
-                  : { settlementCursor: cursor }),
-                ...(state.attemptId === undefined
-                  ? {}
-                  : { consumedTurnToken: state.turnToken }),
-              }
-            : candidate,
-        ),
-        updatedAt: Date.now(),
-      });
-      commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
-        attemptId: state.attemptId ?? "",
-        outcome: "reported",
-      }));
+      if (directorEngineBound === "supervisor") {
+        // ONE typed transition: the validated native receipt, the settlement
+        // cursor, the consumed turn and the reported outcome are atomic.
+        const currentRow = directorSupervisorRecord?.run.rows.find(
+          (candidate) => candidate.ref === ref,
+        );
+        const receiptOwner = state.attemptId ?? currentRow?.currentAttemptId;
+        supervisorApply({
+          type: "native_receipt_recorded",
+          ref,
+          receipt: {
+            nativeRunId: proof.value.nativeRunId,
+            rows: proof.value.rows,
+            allAccepted: proof.value.allAccepted,
+            attemptId: receiptAttempt,
+            turnToken: receiptTurn,
+            sampledAt: Date.now(),
+          },
+          report: record.report,
+          ...(receiptOwner === undefined ? {} : { attemptId: receiptOwner }),
+          ...(state.attemptId === undefined || state.turnToken === undefined
+            ? {}
+            : { consumedTurnToken: state.turnToken }),
+          ...(cursor === undefined ? {} : { cursor }),
+          at: Date.now(),
+        });
+      } else {
+        commitDirectorRun({
+          ...ended.value,
+          rows: ended.value.rows.map((candidate) =>
+            candidate.ref === ref
+              ? {
+                  ...candidate,
+                  waitingFor: undefined,
+                  nativeReceipt: {
+                    nativeRunId: proof.value.nativeRunId,
+                    rows: proof.value.rows,
+                    allAccepted: proof.value.allAccepted,
+                    attemptId: receiptAttempt,
+                    turnToken: receiptTurn,
+                    sampledAt: Date.now(),
+                  },
+                  ...(cursor === undefined
+                    ? {}
+                    : { settlementCursor: cursor }),
+                  ...(state.attemptId === undefined
+                    ? {}
+                    : { consumedTurnToken: state.turnToken }),
+                }
+              : candidate,
+          ),
+          updatedAt: Date.now(),
+        });
+        commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
+          attemptId: state.attemptId ?? "",
+          outcome: "reported",
+        }));
+      }
       persistState();
       updateStatusIfBound();
       return {
@@ -23842,17 +24286,30 @@ export default function workflowExtension(
         state.kind === "planner"
           ? "the Planner reported failed"
           : "the Orchestrator reported failed";
-      const failed = failMilestone(
-        directorRun as DirectorRun,
-        ref,
-        reason,
-        record.report,
-      );
-      if (failed.ok) commitDirectorRun(failed.value);
-      commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
-        attemptId: state.attemptId ?? "",
-        outcome: "failed",
-      }));
+      if (directorEngineBound === "supervisor") {
+        supervisorApply({
+          type: "milestone_failed",
+          ref,
+          reason,
+          report: record.report,
+          ...(state.attemptId === undefined
+            ? {}
+            : { attemptId: state.attemptId }),
+          at: Date.now(),
+        });
+      } else {
+        const failed = failMilestone(
+          directorRun as DirectorRun,
+          ref,
+          reason,
+          record.report,
+        );
+        if (failed.ok) commitDirectorRun(failed.value);
+        commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
+          attemptId: state.attemptId ?? "",
+          outcome: "failed",
+        }));
+      }
       persistState();
       updateStatusIfBound();
       releaseDirectorChildNode("failed");
@@ -23888,25 +24345,40 @@ export default function workflowExtension(
         nested.identity.turnToken === expectedTurn);
     if (state.kind === "orchestrator") {
       if (nested !== undefined && identityMatches && nested.pendingWork) {
-        commitDirectorRun({
-          ...(directorRun as DirectorRun),
-          rows: (directorRun as DirectorRun).rows.map((candidate) =>
-            candidate.ref === ref
-              ? {
-                  ...candidate,
-                  waitingFor: "nested Build work",
-                  ...(nested.nativeRunId === undefined
-                    ? {}
-                    : { nativeOrchestratorRunId: nested.nativeRunId }),
-                }
-              : candidate,
-          ),
-          updatedAt: Date.now(),
-        });
-        commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
-          attemptId: state.attemptId ?? "",
-          outcome: "waiting",
-        }));
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "waiting_observed",
+            ref,
+            waitingFor: "nested Build work",
+            ...(nested.nativeRunId === undefined
+              ? {}
+              : { nativeRunId: nested.nativeRunId }),
+            ...(state.attemptId === undefined
+              ? {}
+              : { attemptId: state.attemptId }),
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun({
+            ...(directorRun as DirectorRun),
+            rows: (directorRun as DirectorRun).rows.map((candidate) =>
+              candidate.ref === ref
+                ? {
+                    ...candidate,
+                    waitingFor: "nested Build work",
+                    ...(nested.nativeRunId === undefined
+                      ? {}
+                      : { nativeOrchestratorRunId: nested.nativeRunId }),
+                  }
+                : candidate,
+            ),
+            updatedAt: Date.now(),
+          });
+          commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
+            attemptId: state.attemptId ?? "",
+            outcome: "waiting",
+          }));
+        }
         persistState();
         updateStatusIfBound();
         return {
@@ -24001,6 +24473,20 @@ export default function workflowExtension(
     }
 
     const beforeBytes = exactArtifactHash(planText);
+    // The review entitles the exact (body, roster) pair observed at its start.
+    const rosterBeforeReview = directorRosterProposal?.rosterSha256;
+    const rosterContext =
+      directorRosterProposal === undefined
+        ? undefined
+        : [
+            `Ordered roster (${directorRosterProposal.count} milestone(s), identity ${directorRosterProposal.rosterSha256}, body ${directorRosterProposal.bodyHash}):`,
+            ...directorRosterProposal.milestones.map(
+              (entry, position) =>
+                `${position + 1}. ${entry.text}${
+                  entry.notes === undefined ? "" : ` — ${entry.notes}`
+                }`,
+            ),
+          ].join("\n");
     const saved = {
       currentPlanFile,
       lastPlanWritePath,
@@ -24026,6 +24512,7 @@ export default function workflowExtension(
         ctx: owner,
         trigger: "director",
         planPathOverride: canonical.path,
+        ...(rosterContext === undefined ? {} : { rosterContext }),
       });
       if (result.outcome === "paused") {
         return {
@@ -24048,6 +24535,23 @@ export default function workflowExtension(
           ok: false,
           code: "review_failed",
           text: result.reason ?? "The roadmap review failed without a verdict.",
+        };
+      }
+      if (directorRosterProposal?.rosterSha256 !== rosterBeforeReview) {
+        // A roster revision during the round is not covered by this review:
+        // the entitlement belongs to the pair that was actually reviewed.
+        return {
+          ok: false,
+          code: "roster_changed",
+          text: "The milestone roster changed while the roadmap was under review; the review does not entitle the new pair. Review again.",
+        };
+      }
+      if (directorRosterProposal !== undefined) {
+        // Pin the reviewed pair: a later roster-only revision no longer
+        // matches this entitlement.
+        directorRosterProposal = {
+          ...directorRosterProposal,
+          reviewedSha256: directorRosterProposal.rosterSha256,
         };
       }
 
@@ -24377,42 +24881,66 @@ export default function workflowExtension(
         return { ok: false, code: "state", text: retried.reason };
       }
       const retriedRun = retried.value;
-      commitDirectorRun(retriedRun);
-      if (
-        !keepPlan &&
-        typeof retryTarget.planPath === "string" &&
-        typeof retryTarget.planHash === "string"
-      ) {
-        commitDirectorRun({
-          ...retriedRun,
-          rows: retriedRun.rows.map((candidate) =>
-            candidate.ref === retryTarget.ref
-              ? {
-                  ...candidate,
-                  previousPlan: {
-                    path: retryTarget.planPath as string,
-                    hash: retryTarget.planHash as string,
-                  },
-                }
-              : candidate,
-          ),
+      if (directorEngineBound === "supervisor") {
+        // ONE typed transition: the row reset, the preserved previous plan and
+        // the retry note are committed together in the canonical record.
+        const previousPlan =
+          !keepPlan &&
+          typeof retryTarget.planPath === "string" &&
+          typeof retryTarget.planHash === "string"
+            ? { path: retryTarget.planPath, hash: retryTarget.planHash }
+            : undefined;
+        const notes =
+          input.instructions !== undefined && retriedRun.currentRef !== undefined
+            ? `retry: ${input.instructions}`.slice(0, 2_000)
+            : undefined;
+        supervisorApply({
+          type: "attempt_reset",
+          ref: retryTarget.ref,
+          role: retryRole,
+          preservePlan: keepPlan,
+          ...(previousPlan === undefined ? {} : { previousPlan }),
+          ...(notes === undefined ? {} : { notes }),
+          at: Date.now(),
         });
+      } else {
+        commitDirectorRun(retriedRun);
+        if (
+          !keepPlan &&
+          typeof retryTarget.planPath === "string" &&
+          typeof retryTarget.planHash === "string"
+        ) {
+          commitDirectorRun({
+            ...retriedRun,
+            rows: retriedRun.rows.map((candidate) =>
+              candidate.ref === retryTarget.ref
+                ? {
+                    ...candidate,
+                    previousPlan: {
+                      path: retryTarget.planPath as string,
+                      hash: retryTarget.planHash as string,
+                    },
+                  }
+                : candidate,
+            ),
+          });
+        }
+        if (input.instructions !== undefined && retriedRun.currentRef) {
+          const ref = retriedRun.currentRef;
+          commitDirectorRun({
+            ...retriedRun,
+            rows: retriedRun.rows.map((row) =>
+              row.ref === ref
+                ? {
+                    ...row,
+                    notes: `retry: ${input.instructions}`.slice(0, 2_000),
+                  }
+                : row,
+            ),
+          });
+        }
       }
       syncDirectorTodos();
-      if (input.instructions !== undefined && retriedRun.currentRef) {
-        const ref = retriedRun.currentRef;
-        commitDirectorRun({
-          ...retriedRun,
-          rows: retriedRun.rows.map((row) =>
-            row.ref === ref
-              ? {
-                  ...row,
-                  notes: `retry: ${input.instructions}`.slice(0, 2_000),
-                }
-              : row,
-          ),
-        });
-      }
       persistState();
       updateStatusIfBound();
       return {
@@ -24476,7 +25004,11 @@ export default function workflowExtension(
       verb !== "abort" &&
       verb !== "dispatch" &&
       verb !== "approve" &&
-      verb !== "resume"
+      verb !== "resume" &&
+      // Sending targeted notes to the retained Planner is a semantic response
+      // to the plan decision, like approve: the Supervisor feedback branch owns
+      // its typed transition, and the admission table still gates the state.
+      verb !== "feedback"
     ) {
       return {
         code: "supervisor_lifecycle_unavailable",
@@ -24602,15 +25134,41 @@ export default function workflowExtension(
       prepared.release("failed");
       return { ok: false, code: "state", text: begun.reason };
     }
-    commitDirectorRun({
-      ...begun.value,
-      // Admitting a turn is live execution: a restored `interrupted` run
-      // must not keep claiming it is stopped while a child owns the row.
-      phase: "running",
-      updatedAt: Date.now(),
-    });
-    persistState();
-    updateStatusIfBound();
+    if (directorEngineBound === "supervisor") {
+      // ONE canonical transition: the attempt/turn/status reservation and the
+      // running phase are committed through the reducer, not a second writer.
+      const applied = supervisorApply({
+        type: "planner_turn_begun",
+        ref: row.ref,
+        input: {
+          ...(prepared.nodeId === undefined
+            ? {}
+            : { nodeId: prepared.nodeId }),
+          attemptId: dispatchAttemptId,
+          sessionId: prepared.sessionId,
+          model: `${model.provider}/${model.id}`,
+        },
+        at: Date.now(),
+      });
+      if (applied === undefined || !applied.ok) {
+        prepared.release("failed");
+        return {
+          ok: false,
+          code: applied?.code ?? "no_record",
+          text: applied?.reason ?? "The Planner turn could not be recorded.",
+        };
+      }
+    } else {
+      commitDirectorRun({
+        ...begun.value,
+        // Admitting a turn is live execution: a restored `interrupted` run
+        // must not keep claiming it is stopped while a child owns the row.
+        phase: "running",
+        updatedAt: Date.now(),
+      });
+      persistState();
+      updateStatusIfBound();
+    }
     const dispatched = await dispatchPlannerChild({
       cwd: owner.cwd ?? process.cwd(),
       agentDir: agentDirNow,
@@ -24655,11 +25213,22 @@ export default function workflowExtension(
       // The reservation never prompted: restore the row's pre-launch status
       // without refunding the recorded attempt id.
       if (directorRun) {
-        commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
-          attemptId: dispatchAttemptId,
-          role: "planner",
-          turnToken: `${dispatchAttemptId}.1`,
-        }));
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "provisional_attempt_released",
+            ref: row.ref,
+            attemptId: dispatchAttemptId,
+            role: 'planner',
+            turnToken: `${dispatchAttemptId}.1`,
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+          }));
+        }
         directorChild = undefined;
         directorChildSession = undefined;
         directorChildNodeId = undefined;
@@ -24672,11 +25241,22 @@ export default function workflowExtension(
     if (!childSession) {
       prepared.release("failed");
       if (directorRun) {
-        commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
-          attemptId: dispatchAttemptId,
-          role: "planner",
-          turnToken: `${dispatchAttemptId}.1`,
-        }));
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "provisional_attempt_released",
+            ref: row.ref,
+            attemptId: dispatchAttemptId,
+            role: 'planner',
+            turnToken: `${dispatchAttemptId}.1`,
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+          }));
+        }
         directorChild = undefined;
         directorChildSession = undefined;
         directorChildNodeId = undefined;
@@ -24690,7 +25270,20 @@ export default function workflowExtension(
       };
     }
     prepared.finalize(childSession.sessionFile);
-    if (directorRun) {
+    if (directorEngineBound === "supervisor") {
+      supervisorApply({
+        type: "attempt_identity_recorded",
+        ref: row.ref,
+        attemptId: dispatchAttemptId,
+        sessionId: prepared.sessionId,
+        ...(childSession.sessionFile === undefined
+          ? {}
+          : { sessionFile: childSession.sessionFile }),
+        ...(prepared.nodeId === undefined ? {} : { nodeId: prepared.nodeId }),
+        model: `${model.provider}/${model.id}`,
+        at: Date.now(),
+      });
+    } else if (directorRun) {
       commitDirectorRun(recordAttemptIdentity(directorRun, row.ref, {
         attemptId: dispatchAttemptId,
         sessionId: prepared.sessionId,
@@ -24722,11 +25315,22 @@ export default function workflowExtension(
       // The binding could not be written: this was never a real turn, so
       // restore the row without refunding the recorded reservation.
       if (directorRun) {
-        commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
-          attemptId: dispatchAttemptId,
-          role: "planner",
-          turnToken: `${dispatchAttemptId}.1`,
-        }));
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "provisional_attempt_released",
+            ref: row.ref,
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+          }));
+        }
       }
       directorChild = undefined;
       directorChildSession = undefined;
@@ -24744,7 +25348,15 @@ export default function workflowExtension(
     }
     // The round is only spent once the child turn exists (reviewer R1).
     if (input.kind === "re-review" && directorRun) {
-      commitDirectorRun(chargeReReviewRound(directorRun, row.ref));
+      if (directorEngineBound === "supervisor") {
+        supervisorApply({
+          type: "re_review_round_charged",
+          ref: row.ref,
+          at: Date.now(),
+        });
+      } else {
+        commitDirectorRun(chargeReReviewRound(directorRun, row.ref));
+      }
       persistState();
       updateStatusIfBound();
     }
@@ -24789,7 +25401,7 @@ export default function workflowExtension(
       }
       return undefined;
     },
-    start: async ({ milestones }) => {
+    start: async ({ milestones, rosterBodyHash }) => {
       const run = directorRun;
       if (!run) {
         return { ok: false, code: "no_run", text: "No approved roadmap is bound." };
@@ -24811,24 +25423,69 @@ export default function workflowExtension(
         lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
         getAgentDir(),
       ).config;
+      // Consume an authoring proposal only when it belongs to this exact
+      // roadmap body; a material roster change must be re-proposed.
+      const proposed =
+        directorRosterProposal !== undefined &&
+        directorRosterProposal.bodyHash === planHash(roadmapText)
+          ? directorRosterProposal
+          : undefined;
+      if (
+        proposed !== undefined &&
+        canonicalRosterIdentity(milestones).sha256 !== proposed.rosterSha256
+      ) {
+        return {
+          ok: false,
+          code: "roster_changed",
+          text: "The milestone roster changed since it was proposed beside this roadmap; propose the exact pair again before starting.",
+        };
+      }
       const started = startDirectorRun({
         run,
         roadmapText,
         milestones,
         caps: { maxMilestones: cfg.maxMilestones },
         reviewRequired: reviewEnabled(),
+        ...(typeof rosterBodyHash === "string"
+          ? { rosterBodyHash }
+          : proposed === undefined
+            ? {}
+            : { rosterBodyHash: proposed.bodyHash }),
       });
       if (!started.ok) {
         return { ok: false, code: "start_refused", text: started.reason };
       }
-      commitDirectorRun({
-        ...started.value,
-        // Exact whole-roadmap provenance bound to the human-approved artifact.
-        roadmapArtifact: {
-          path: run.roadmapPath,
-          sha256: exactArtifactHash(roadmapText),
-        },
-      });
+      if (directorEngineBound === "supervisor") {
+        // The approved roster is bound as ONE typed transition: the record
+        // owns the rows, the exact roadmap artifact and the attempt identity.
+        const bound = supervisorApply({
+          type: "roster_bound",
+          run: started.value,
+          roadmapArtifact: {
+            path: run.roadmapPath,
+            sha256: exactArtifactHash(roadmapText),
+          },
+          at: Date.now(),
+        });
+        if (bound === undefined || !bound.ok) {
+          return {
+            ok: false,
+            code: bound?.code ?? "no_record",
+            text: `The roster binding was refused (${bound?.code ?? "no_record"}); nothing was started.`,
+          };
+        }
+      } else {
+        commitDirectorRun({
+          ...started.value,
+          // Exact whole-roadmap provenance bound to the human-approved artifact.
+          roadmapArtifact: {
+            path: run.roadmapPath,
+            sha256: exactArtifactHash(roadmapText),
+          },
+        });
+      }
+      // The proposal was consumed by this exact start.
+      directorRosterProposal = undefined;
       // Bind the parent TODO list to the milestone rows. The milestone ref is
       // the stable binding the acceptance gate validates; omitted Plan rows are
       // replaced, and the Director TODO guard refuses later manual rebinding.
@@ -24893,6 +25550,24 @@ export default function workflowExtension(
       const attemptLine = next?.currentAttemptId
         ? ` · attempt ${next.currentAttemptId}`
         : "";
+      // The SAME table the record and the delivery use: status never re-lists
+      // the legal actors/actions/tools by hand.
+      const pendingDecision = directorSupervisorRecord?.pendingDecision;
+      const decisionLine =
+        pendingDecision === undefined
+          ? ""
+          : (() => {
+              const surface = directorDecisionSurface(pendingDecision.kind);
+              return `\nDECISION ${pendingDecision.kind} for milestone ${pendingDecision.ref}: ${surface.actors.join(
+                "/",
+              )} may respond ${surface.actions.join(", ")} via ${surface.tools.join(
+                ", ",
+              )}${
+                pendingDecision.delivery.state === "exhausted"
+                  ? " (delivery EXHAUSTED: /director resume rearms)"
+                  : ""
+              }`;
+            })();
       const custody = directorCustodyBlockerFor();
       const custodyLine = custody
         ? `\nCUSTODY ${custody.blocker.phase.toUpperCase()} for milestone ${custody.ref} (${custody.blocker.childSessionId}): ${custody.blocker.reason} — run /director abort to recheck or record verified release. Write/dispatch/acceptance stay fenced.`
@@ -24953,7 +25628,7 @@ export default function workflowExtension(
           directorChildNodeId === undefined
             ? ""
             : ` · node ${directorChildNodeId}`
-        }${custodyLine}${recoveryLine}${providerWarning === undefined ? "" : `\nPROVIDER ${providerWarning}`}${
+        }${custodyLine}${recoveryLine}${decisionLine}${providerWarning === undefined ? "" : `\nPROVIDER ${providerWarning}`}${
           directorAutoStop !== undefined &&
           (directorAutoStop.ref === (next?.ref ?? directorRun?.currentRef))
             ? `\nAUTO-STOP for milestone ${directorAutoStop.ref} (${directorAutoStop.action}): ${directorAutoStop.reason} — the operator must run /director ${directorAutoStop.action === "review" ? "review" : "retry"}; nothing is retried automatically.`
@@ -25058,7 +25733,12 @@ export default function workflowExtension(
       if (
         directorEngineBound === "supervisor" &&
         directorSupervisorRecord?.pendingDecision !== undefined &&
-        !consumeSupervisorDecision("question", "model", "answer")
+        !consumeSupervisorDecision("question", "model", "answer", {
+          ref,
+          ...(consumedToken === undefined
+            ? {}
+            : { turnToken: consumedToken }),
+        })
       ) {
         return {
           ok: false,
@@ -25071,23 +25751,36 @@ export default function workflowExtension(
       // Consume the question durably BEFORE the answer prompt: the child branch
       // already holds it behind the cursor, so a turn that ends with no new
       // report can never re-open the answered question.
-      commitDirectorRun({
-        ...(directorRun as DirectorRun),
-        rows: (directorRun as DirectorRun).rows.map((candidate) =>
-          candidate.ref === ref
-            ? {
-                ...candidate,
-                openQuestion: undefined,
-                waitingFor: undefined,
-                ...(consumedToken === undefined
-                  ? {}
-                  : { consumedTurnToken: consumedToken }),
-                status: "planner" as const,
-              }
-            : candidate,
-        ),
-        updatedAt: Date.now(),
-      });
+      if (directorEngineBound === "supervisor") {
+        // The consumed turn is durable on the row, so the warm successor is
+        // admitted as the NEXT turn of the same attempt, never a stale one.
+        supervisorApply({
+          type: "settlement_cursor_recorded",
+          ref,
+          ...(consumedToken === undefined
+            ? {}
+            : { consumedTurnToken: consumedToken }),
+          at: Date.now(),
+        });
+      } else {
+        commitDirectorRun({
+          ...(directorRun as DirectorRun),
+          rows: (directorRun as DirectorRun).rows.map((candidate) =>
+            candidate.ref === ref
+              ? {
+                  ...candidate,
+                  openQuestion: undefined,
+                  waitingFor: undefined,
+                  ...(consumedToken === undefined
+                    ? {}
+                    : { consumedTurnToken: consumedToken }),
+                  status: "planner" as const,
+                }
+              : candidate,
+          ),
+          updatedAt: Date.now(),
+        });
+      }
       persistState();
       const launched = launchDirectorChildTurn({
         ref,
@@ -25167,7 +25860,57 @@ export default function workflowExtension(
             : { planHashBody: row.planHashBody }),
         };
       }
-      controller.feedback();
+      if (directorEngineBound === "supervisor") {
+        const pending = directorSupervisorRecord?.pendingDecision;
+        if (pending !== undefined && pending.kind !== "plan_assessment") {
+          return {
+            ok: false,
+            code: "decision_mismatch",
+            text: "A different semantic decision is pending; answer that exact decision before feedback.",
+          };
+        }
+        controller.feedback();
+        // ONE typed transition FIRST: the row reset and the exact plan
+        // decision consume are atomic, and it clears the decision hold that
+        // would refuse a new warm operation. A refused transition reopens the
+        // plan and leaves the decision untouched.
+        const applied = supervisorApply({
+          type: "plan_feedback_applied",
+          ref,
+          ...(pending === undefined
+            ? {}
+            : {
+                decisionId: pending.id,
+                response: "revise",
+                decisionActor: "model" as const,
+              }),
+          ...(consumedToken === undefined
+            ? {}
+            : { consumedTurnToken: consumedToken }),
+          at: Date.now(),
+        });
+        if (applied === undefined || !applied.ok) {
+          if (beforePlanHash !== undefined) {
+            controller.reopenPlan(beforePlanHash);
+          }
+          return {
+            ok: false,
+            code: applied?.code ?? "no_record",
+            text: applied?.reason ?? "The feedback transition was refused.",
+          };
+        }
+        consumeDirectorDecision();
+        persistState();
+        updateStatusIfBound();
+        // The warm turn is admitted after the decision was consumed. A launch
+        // refusal is surfaced, never silent; the reset row stays recoverable
+        // through director_retry.
+        return launchDirectorChildTurn({
+          ref,
+          text: `[Director feedback]\n${input.notes}`,
+          warm: true,
+        });
+      }
       consumeDirectorDecision();
       // A feedback round invalidates the previously delivered plan authority:
       // the row returns to `planner` (so the next plan_ready can be recorded)
@@ -25349,23 +26092,36 @@ export default function workflowExtension(
         };
       }
       if (!reuse.samePlan && row.reviewedPlanArtifact === undefined) {
-        commitDirectorRun({
-          ...(directorRun as DirectorRun),
-          rows: (directorRun as DirectorRun).rows.map((candidate) =>
-            candidate.ref === row.ref
-              ? {
-                  ...candidate,
-                  reviewedPlanArtifact: {
-                    path: resolvedPlan,
-                    sha256: exactSha256,
-                    bodySha256,
-                  },
-                }
-              : candidate,
-          ),
-          updatedAt: Date.now(),
-        });
-        persistState();
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "reviewed_artifact_bound",
+            ref: row.ref,
+            artifact: {
+              path: resolvedPlan,
+              sha256: exactSha256,
+              bodySha256,
+            },
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun({
+            ...(directorRun as DirectorRun),
+            rows: (directorRun as DirectorRun).rows.map((candidate) =>
+              candidate.ref === row.ref
+                ? {
+                    ...candidate,
+                    reviewedPlanArtifact: {
+                      path: resolvedPlan,
+                      sha256: exactSha256,
+                      bodySha256,
+                    },
+                  }
+                : candidate,
+            ),
+            updatedAt: Date.now(),
+          });
+          persistState();
+        }
       }
       const owner = lastDirectorToolCtx ?? currentSessionCtx;
       if (!owner) {
@@ -25416,19 +26172,28 @@ export default function workflowExtension(
           head: preflight.result.head,
           indexFingerprint: preflight.result.indexFingerprint,
         };
-        commitDirectorRun({
-          ...(directorRun as DirectorRun),
-          rows: (directorRun as DirectorRun).rows.map((candidate) =>
-            candidate.ref === row.ref
-              ? {
-                  ...candidate,
-                  repoBaselines: [frozenBaseline],
-                }
-              : candidate,
-          ),
-          updatedAt: Date.now(),
-        });
-        persistState();
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "repo_baseline_recorded",
+            ref: row.ref,
+            baseline: frozenBaseline,
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun({
+            ...(directorRun as DirectorRun),
+            rows: (directorRun as DirectorRun).rows.map((candidate) =>
+              candidate.ref === row.ref
+                ? {
+                    ...candidate,
+                    repoBaselines: [frozenBaseline],
+                  }
+                : candidate,
+            ),
+            updatedAt: Date.now(),
+          });
+          persistState();
+        }
       }
       if (run.gate === "milestone") {
         if (typeof owner.ui?.select !== "function") {
@@ -25443,6 +26208,21 @@ export default function workflowExtension(
           ["Approve", "Deny"],
         );
         if (choice !== "Approve") {
+          if (directorEngineBound === "supervisor") {
+            // A human deny is a durable fact: park the run on an operator hold
+            // so progression never silently re-presents the same gate. The
+            // operator can then skip, abort or approve explicitly.
+            supervisorApply({
+              type: "hold_set",
+              hold: {
+                kind: "operator_pause",
+                reason: `Milestone ${row.ref} gate was denied by the operator; approve, skip or abort explicitly.`,
+                ref: row.ref,
+              },
+              at: Date.now(),
+            });
+            updateStatusIfBound();
+          }
           return {
             ok: false,
             code: "denied",
@@ -25481,18 +26261,40 @@ export default function workflowExtension(
       if (!approved.ok) {
         return { ok: false, code: "state", text: approved.reason };
       }
-      if (
-        directorEngineBound === "supervisor" &&
-        directorSupervisorRecord?.pendingDecision !== undefined &&
-        !consumeSupervisorDecision("plan_assessment", "model", "approve")
-      ) {
-        return {
-          ok: false,
-          code: "decision_mismatch",
-          text: "A different semantic decision is pending; answer that exact decision before approving.",
-        };
+      if (directorEngineBound === "supervisor") {
+        // ONE canonical approval: the exact pending plan decision is consumed
+        // in the same transition that approves the row. A failed commit never
+        // loses the decision.
+        const pending = directorSupervisorRecord?.pendingDecision;
+        if (pending !== undefined && pending.kind !== "plan_assessment") {
+          return {
+            ok: false,
+            code: "decision_mismatch",
+            text: "A different semantic decision is pending; answer that exact decision before approving.",
+          };
+        }
+        const applied = supervisorApply({
+          type: "plan_approved",
+          ref: row.ref,
+          ...(pending === undefined
+            ? {}
+            : {
+                decisionId: pending.id,
+                response: "approve",
+                decisionActor: "model" as const,
+              }),
+          at: Date.now(),
+        });
+        if (applied === undefined || !applied.ok) {
+          return {
+            ok: false,
+            code: applied?.code ?? "no_record",
+            text: `The approval transition was refused (${applied?.code ?? "no_record"}); nothing was approved.`,
+          };
+        }
+      } else {
+        commitDirectorRun(approved.value);
       }
-      commitDirectorRun(approved.value);
       consumeDirectorDecision();
       const preAttempts =
         approved.value.rows.find((candidate) => candidate.ref === row.ref)
@@ -25565,12 +26367,31 @@ export default function workflowExtension(
         prepared.release("failed");
         return { ok: false, code: "state", text: begun.reason };
       }
-      commitDirectorRun({
-        ...begun.value,
-        phase: "running",
-        updatedAt: Date.now(),
-      });
-      persistState();
+      if (directorEngineBound === "supervisor") {
+        // The record owns the row/attempt identity: one typed transition, no
+        // direct run replacement. The operation admission below stamps the
+        // same attempt/turn onto the active operation.
+        supervisorApply({
+          type: "orchestrator_turn_begun",
+          ref: row.ref,
+          input: {
+            ...(prepared.nodeId === undefined
+              ? {}
+              : { nodeId: prepared.nodeId }),
+            runId: run.runId,
+            attemptId: dispatchAttemptId,
+            sessionId: prepared.sessionId,
+          },
+          at: Date.now(),
+        });
+      } else {
+        commitDirectorRun({
+          ...begun.value,
+          phase: "running",
+          updatedAt: Date.now(),
+        });
+        persistState();
+      }
       updateStatusIfBound();
       const dispatched = await dispatchOrchestratorChild({
         cwd: owner.cwd ?? process.cwd(),
@@ -25607,11 +26428,22 @@ export default function workflowExtension(
       if (!dispatched.ok) {
         prepared.release("failed");
         if (directorRun) {
-          commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
-            attemptId: dispatchAttemptId,
-            role: "orchestrator",
-            turnToken: `${dispatchAttemptId}.1`,
-          }));
+          if (directorEngineBound === "supervisor") {
+            supervisorApply({
+              type: "provisional_attempt_released",
+              ref: row.ref,
+              attemptId: dispatchAttemptId,
+              role: 'orchestrator',
+              turnToken: `${dispatchAttemptId}.1`,
+              at: Date.now(),
+            });
+          } else {
+            commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
+              attemptId: dispatchAttemptId,
+              role: "orchestrator",
+              turnToken: `${dispatchAttemptId}.1`,
+            }));
+          }
           directorChild = undefined;
           directorChildSession = undefined;
           directorChildNodeId = undefined;
@@ -25624,11 +26456,22 @@ export default function workflowExtension(
       if (!childSession) {
         prepared.release("failed");
         if (directorRun) {
-          commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
-            attemptId: dispatchAttemptId,
-            role: "orchestrator",
-            turnToken: `${dispatchAttemptId}.1`,
-          }));
+          if (directorEngineBound === "supervisor") {
+            supervisorApply({
+              type: "provisional_attempt_released",
+              ref: row.ref,
+              attemptId: dispatchAttemptId,
+              role: 'orchestrator',
+              turnToken: `${dispatchAttemptId}.1`,
+              at: Date.now(),
+            });
+          } else {
+            commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
+              attemptId: dispatchAttemptId,
+              role: "orchestrator",
+              turnToken: `${dispatchAttemptId}.1`,
+            }));
+          }
           directorChild = undefined;
           directorChildSession = undefined;
           directorChildNodeId = undefined;
@@ -25642,7 +26485,21 @@ export default function workflowExtension(
         };
       }
       prepared.finalize(childSession.sessionFile);
-      if (directorRun) {
+      if (directorEngineBound === "supervisor") {
+        supervisorApply({
+          type: "attempt_identity_recorded",
+          ref: row.ref,
+          attemptId: dispatchAttemptId,
+          sessionId: prepared.sessionId,
+          ...(childSession.sessionFile === undefined
+            ? {}
+            : { sessionFile: childSession.sessionFile }),
+          ...(prepared.nodeId === undefined
+            ? {}
+            : { nodeId: prepared.nodeId }),
+          at: Date.now(),
+        });
+      } else if (directorRun) {
         commitDirectorRun(recordAttemptIdentity(directorRun, row.ref, {
           attemptId: dispatchAttemptId,
           sessionId: prepared.sessionId,
@@ -25671,11 +26528,22 @@ export default function workflowExtension(
         prepared.release("failed");
         directorChild.markFailed(admitted.text);
         if (directorRun) {
-          commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
-            attemptId: dispatchAttemptId,
-            role: "orchestrator",
-            turnToken: `${dispatchAttemptId}.1`,
-          }));
+          if (directorEngineBound === "supervisor") {
+            supervisorApply({
+              type: "provisional_attempt_released",
+              ref: row.ref,
+              attemptId: dispatchAttemptId,
+              role: 'orchestrator',
+              turnToken: `${dispatchAttemptId}.1`,
+              at: Date.now(),
+            });
+          } else {
+            commitDirectorRun(releaseProvisionalAttempt(directorRun, row.ref, {
+              attemptId: dispatchAttemptId,
+              role: "orchestrator",
+              turnToken: `${dispatchAttemptId}.1`,
+            }));
+          }
         }
         directorChild = undefined;
         directorChildSession = undefined;
@@ -25850,24 +26718,22 @@ export default function workflowExtension(
               },
             }),
       });
-      // A pending result decision is consumed exactly, by this acceptance.
-      // Any OTHER pending decision must be answered first; an absent decision
-      // (for example a restored row) does not invent one.
+      // A pending result decision is consumed ATOMICALLY by the closure
+      // transition below. Any OTHER pending decision must be answered first;
+      // an absent decision (for example a restored row) does not invent one.
       const pendingResultDecision =
         directorEngineBound === "supervisor"
           ? directorSupervisorRecord?.pendingDecision
           : undefined;
-      if (pendingResultDecision !== undefined) {
-        if (
-          pendingResultDecision.kind !== "result_assessment" ||
-          !consumeSupervisorDecision("result_assessment", "model", "accept")
-        ) {
-          return {
-            ok: false,
-            code: "decision_mismatch",
-            text: "A different semantic decision is pending; answer that exact decision before accepting.",
-          };
-        }
+      if (
+        pendingResultDecision !== undefined &&
+        pendingResultDecision.kind !== "result_assessment"
+      ) {
+        return {
+          ok: false,
+          code: "decision_mismatch",
+          text: "A different semantic decision is pending; answer that exact decision before accepting.",
+        };
       }
       if (directorEngineBound === "supervisor") {
         // ONE canonical closure: the record owns the acceptance, the exact
@@ -25885,7 +26751,11 @@ export default function workflowExtension(
           },
           ...(pendingResultDecision === undefined
             ? {}
-            : { decisionId: pendingResultDecision.id }),
+            : {
+                decisionId: pendingResultDecision.id,
+                response: "accept",
+                decisionActor: "model" as const,
+              }),
           at: Date.now(),
         });
         if (closed === undefined || !closed.ok) {
@@ -25935,6 +26805,13 @@ export default function workflowExtension(
           text: "No open milestone can be skipped.",
         };
       }
+      // The exact owner at skip time: a custody release must not silently
+      // re-verify a different successor.
+      const identityBeforeSkip = {
+        runId: run.runId,
+        attemptId: row.currentAttemptId,
+        turnToken: row.currentTurnToken,
+      };
       const release = await releaseDirectorCustody(row.ref, {
         reason: `director skip: ${input.reason}`,
         outcome: "cancelled",
@@ -25956,14 +26833,91 @@ export default function workflowExtension(
           text: `The Director run changed while custody was releasing for milestone ${row.ref}; nothing was skipped. Re-read director_status.`,
         };
       }
+      // The exact owner captured before the await must still own the row: a
+      // successor attempt never inherits this skip's verified release.
+      const ownerAfterRelease = directorRun?.rows.find(
+        (candidate) => candidate.ref === row.ref,
+      );
+      if (
+        ownerAfterRelease !== undefined &&
+        (ownerAfterRelease.currentAttemptId !== identityBeforeSkip.attemptId ||
+          ownerAfterRelease.currentTurnToken !== identityBeforeSkip.turnToken)
+      ) {
+        return {
+          ok: false,
+          code: "custody_owner_changed",
+          text: `The owner of milestone ${row.ref} changed while custody was releasing; nothing was skipped. Re-read director_status.`,
+        };
+      }
       const next = closeDirectorMilestone((directorRun ?? run) as DirectorRun, row.ref, {
         status: "skipped",
         notes: input.reason,
       });
-      commitDirectorRun(next);
+      const pendingSkipDecision =
+        directorEngineBound === "supervisor"
+          ? directorSupervisorRecord?.pendingDecision
+          : undefined;
+      if (
+        directorEngineBound === "supervisor" &&
+        pendingSkipDecision !== undefined
+      ) {
+        // ONE canonical closure: the exact pending decision is consumed in the
+        // same transition that closes the row. No decision is stranded and a
+        // refused close changes nothing.
+        const applied = supervisorApply({
+          type: "milestone_closed",
+          ref: row.ref,
+          status: "skipped",
+          notes: input.reason,
+          custody: {
+            drained: release.drained,
+            verifiedOwner: `${identityBeforeSkip.runId}/${row.ref}/${
+              identityBeforeSkip.attemptId ?? "-"
+            }/${identityBeforeSkip.turnToken ?? "-"}`,
+          },
+          decisionId: pendingSkipDecision.id,
+          response: "skip",
+          decisionActor: "model",
+          at: Date.now(),
+        });
+        if (applied === undefined || !applied.ok) {
+          return {
+            ok: false,
+            code: applied?.code ?? "no_record",
+            text: `The skip transition was refused (${applied?.code ?? "no_record"}); nothing was skipped.`,
+          };
+        }
+      } else if (directorEngineBound === "supervisor") {
+        // The last legacy close bypass: a skip with no pending decision is
+        // still the ONE canonical closure transition, never a run replacement.
+        const applied = supervisorApply({
+          type: "milestone_closed",
+          ref: row.ref,
+          status: "skipped",
+          notes: input.reason,
+          custody: {
+            drained: release.drained,
+            verifiedOwner: `${identityBeforeSkip.runId}/${row.ref}/${
+              identityBeforeSkip.attemptId ?? "-"
+            }/${identityBeforeSkip.turnToken ?? "-"}`,
+          },
+          at: Date.now(),
+        });
+        if (applied === undefined || !applied.ok) {
+          return {
+            ok: false,
+            code: applied?.code ?? "no_record",
+            text: `The skip transition was refused (${applied?.code ?? "no_record"}); nothing was skipped.`,
+          };
+        }
+      } else {
+        commitDirectorRun(next);
+      }
       clearDirectorAutoStop(row.ref);
       consumeDirectorDecision();
       syncDirectorTodos();
+      // The run advanced past this row: let the host admit the successor.
+      if (directorEngineBound === "supervisor") scheduleDirectorProgress();
       persistState();
       updateStatusIfBound();
       return {
@@ -26002,22 +26956,21 @@ export default function workflowExtension(
             text: "No Supervisor record is bound; nothing was aborted.",
           };
         }
-        // A restored interrupted run is already terminal: clear the intent
-        // without mutating its record. An active run goes through the ONE
-        // transition boundary, which commits before anything else.
-        if (directorSupervisorRecord?.run.phase !== "interrupted") {
-          const dispatched = await runtime.dispatch({
-            type: "run_aborted",
-            reason: input.reason || "operator abort",
-            at: Date.now(),
-          });
-          if (!dispatched.ok) {
-            return {
-              ok: false,
-              code: dispatched.code,
-              text: `${dispatched.reason} The run was not changed.`,
-            };
-          }
+        // An interrupted run is recoverable, not a terminal no-op: an
+        // explicit abort still clears its stranded operation/decision. An
+        // active run goes through the ONE transition boundary, which commits
+        // before anything else.
+        const dispatched = await runtime.dispatch({
+          type: "run_aborted",
+          reason: input.reason || "operator abort",
+          at: Date.now(),
+        });
+        if (!dispatched.ok) {
+          return {
+            ok: false,
+            code: dispatched.code,
+            text: `${dispatched.reason} The run was not changed.`,
+          };
         }
         directorIntent = false;
         consumeDirectorDecision();
@@ -26053,6 +27006,65 @@ export default function workflowExtension(
       const quota = sameExhaustedModelRefusal(input.ref);
       if (quota !== undefined) {
         return { ok: false, code: "operator_recovery_required", text: quota };
+      }
+      if (directorEngineBound === "supervisor") {
+        let rec = directorSupervisorRecord;
+        // A passively restored live run keeps its persisted bytes: the
+        // explicit operator resume records the interruption first, then lifts
+        // it through the same typed channel. No ledger write happens on load.
+        // Only the DERIVED interrupted view of a passively restored live run
+        // needs the recorded interruption: after the first explicit resume the
+        // view is live again, so a second resume must fall through to the
+        // exhausted-decision rearm instead of re-interrupting the run.
+        if (
+          rec !== undefined &&
+          directorRun?.phase === "interrupted" &&
+          directorChild === undefined &&
+          directorChildSession === undefined
+        ) {
+          const recorded = supervisorApply({
+            type: "run_interruption_recorded",
+            reason: "operator resume after a passive restore",
+            at: Date.now(),
+          });
+          if (recorded !== undefined && !recorded.ok) {
+            return { ok: false, code: recorded.code, text: recorded.reason };
+          }
+          rec = directorSupervisorRecord;
+        }
+        // An explicit operator resume is the ONLY legal rearm: it lifts a
+        // restored interruption and re-delivers an exhausted decision with its
+        // preserved budget history instead of routing to a generic retry.
+        if (
+          rec?.run.phase === "interrupted" ||
+          rec?.hold?.kind === "interrupted"
+        ) {
+          const lifted = supervisorApply({
+            type: "run_resumed",
+            authorizedBy: "operator",
+            reason: "operator resume",
+            at: Date.now(),
+          });
+          if (lifted !== undefined && !lifted.ok) {
+            return { ok: false, code: lifted.code, text: lifted.reason };
+          }
+        } else if (rec?.pendingDecision?.delivery.state === "exhausted") {
+          const rearmed = supervisorApply({
+            type: "decision_rearmed",
+            decisionId: rec.pendingDecision.id,
+            authorizedBy: "operator",
+            reason: "operator resume",
+            at: Date.now(),
+          });
+          if (rearmed !== undefined && !rearmed.ok) {
+            return { ok: false, code: rearmed.code, text: rearmed.reason };
+          }
+          scheduleDirectorProgress();
+          return {
+            ok: true,
+            text: `Decision ${rec.pendingDecision.id} was rearmed for one more delivery (spent attempts are preserved).`,
+          };
+        }
       }
       const row =
         input.ref === undefined
@@ -26109,6 +27121,125 @@ export default function workflowExtension(
       },
     });
   }
+
+  // Authoring proposal surface: it stores an ordered roster beside the roadmap
+  // being written. It has no execution authority; the human gate binds the
+  // exact Markdown+roster pair later.
+  pi.registerTool({
+    name: "director_propose_roster",
+    label: "Director roster",
+    description:
+      "Propose the ordered milestone roster beside the roadmap you are authoring (Director authoring only). It carries no execution authority; the human approves the exact Markdown+roster pair.",
+    parameters: Type.Object({
+      milestones: Type.Array(
+        Type.Object({
+          text: Type.String({
+            description: "Milestone text quoted from the roadmap.",
+          }),
+          notes: Type.Optional(Type.String()),
+        }),
+        { minItems: 1 },
+      ),
+    }),
+    async execute(
+      _id: string,
+      params: Record<string, unknown>,
+      _signal: unknown,
+      _onUpdate: unknown,
+      ctx: any,
+    ): Promise<{
+      content: Array<{ type: "text"; text: string }>;
+      details: {
+        ok: boolean;
+        code?: string;
+        count?: number;
+        rosterSha256?: string;
+        bodyHash?: string;
+      };
+    }> {
+      lastDirectorToolCtx = ctx;
+      if (workflowMode !== "director" || directorRun !== undefined) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "director_propose_roster is available only while authoring a Director roadmap.",
+            },
+          ],
+          details: { ok: false, code: "not_authoring" },
+        };
+      }
+      const planPath = currentPlanFile;
+      let body = "";
+      if (planPath) {
+        try {
+          body = fs.readFileSync(planPath, "utf8");
+        } catch {
+          body = "";
+        }
+      }
+      if (!body) {
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: "Write the roadmap plan first; the roster is validated against its exact body.",
+            },
+          ],
+          details: { ok: false, code: "no_plan" },
+        };
+      }
+      const raw = params.milestones;
+      const proposal = Array.isArray(raw)
+        ? raw.map((entry: any) => ({
+            text: typeof entry?.text === "string" ? entry.text : "",
+            ...(typeof entry?.notes === "string" ? { notes: entry.notes } : {}),
+          }))
+        : [];
+      const validated = validateRosterProposal(proposal, { maxMilestones: 50 });
+      if (!validated.ok) {
+        return {
+          content: [
+            { type: "text" as const, text: `Roster refused: ${validated.reason}.` },
+          ],
+          details: { ok: false, code: "invalid_roster" },
+        };
+      }
+      const ordered = orderRosterAgainstBody(body, proposal);
+      if (!ordered.ok) {
+        return {
+          content: [
+            { type: "text" as const, text: `Roster refused: ${ordered.reason}.` },
+          ],
+          details: { ok: false, code: "invalid_roster" },
+        };
+      }
+      const bodyHash = planHash(body);
+      directorRosterProposal = {
+        milestones: ordered.value,
+        bodyHash,
+        rosterSha256: validated.identity.sha256,
+        count: validated.identity.count,
+      };
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: `Roster proposed: ${validated.identity.count} milestone(s), identity ${validated.identity.sha256.slice(
+              0,
+              12,
+            )} beside body ${bodyHash}. It carries no execution authority until the human approves the pair.`,
+          },
+        ],
+        details: {
+          ok: true,
+          count: validated.identity.count,
+          rosterSha256: validated.identity.sha256,
+          bodyHash,
+        },
+      };
+    },
+  });
 
   // ── Explore tool (parallel subagents) ────────────────────────────
 
@@ -27213,22 +28344,34 @@ export default function workflowExtension(
    */
   function applyDirectorBranchEntry(
     decoded: ReturnType<typeof decodeWorkflowEntry>,
-    options: { releaseWorktreeNodes: boolean },
+    options: { releaseWorktreeNodes: boolean; rawData?: Record<string, unknown> },
   ): { interrupted: boolean } {
     if (decoded === undefined) return { interrupted: false };
+    // The generic codec drops a present-but-malformed `directorRun` (a scalar
+    // or an array) to `undefined`. Classify the RAW value instead: a present
+    // unreadable value must BLOCK, never fall back to an older run.
+    const rawData = options.rawData;
+    const rawPresent =
+      rawData !== undefined &&
+      Object.prototype.hasOwnProperty.call(rawData, "directorRun");
+    const rawDirectorRun = rawPresent ? rawData!.directorRun : undefined;
     if (typeof decoded.directorIntent === "boolean") {
       directorIntent = decoded.directorIntent;
     }
-    if (decoded.directorRunCleared === true) {
+    if (decoded.directorRunCleared === true || rawDirectorRun === null) {
       // An explicit null is a durable clear, not "field absent".
       commitDirectorRun(undefined);
       directorSupervisorRecord = undefined;
       directorEngineBound = undefined;
-      directorSupervisorRuntime = undefined;
+      disposeDirectorSupervisorRuntime();
       return { interrupted: false };
     }
-    if (decoded.directorRun === undefined) return { interrupted: false };
-    const authority = classifyDirectorAuthority(decoded.directorRun);
+    if (!rawPresent && decoded.directorRun === undefined) {
+      return { interrupted: false };
+    }
+    const authority = classifyDirectorAuthority(
+      rawPresent ? rawDirectorRun : decoded.directorRun,
+    );
     if (authority.kind === "unreadable") {
       commitDirectorRun(undefined);
       directorSupervisorRecord = undefined;
@@ -27260,7 +28403,7 @@ export default function workflowExtension(
       }
       directorSupervisorRecord = restored.record;
       directorEngineBound = "supervisor";
-      directorSupervisorRuntime = undefined;
+      disposeDirectorSupervisorRuntime();
       restoredRun = restored.record.run;
     } else if (authority.kind === "legacy") {
       const restored = restoreDirectorRunOutcome(authority.raw);
@@ -27283,20 +28426,27 @@ export default function workflowExtension(
     } else {
       return { interrupted: false };
     }
-    commitDirectorRun(restoredRun);
     directorRunUnreadable = undefined;
     let interrupted = false;
-    if (restoredRun.phase === "running" || restoredRun.phase === "paused") {
-      const interruptedRun = interruptRun(restoredRun);
-      commitDirectorRun(interruptedRun);
-      if (directorSupervisorRecord) {
-        directorSupervisorRecord = {
-          ...directorSupervisorRecord,
-          run: interruptedRun,
-        };
+    if (directorEngineBound === "supervisor") {
+      // PASSIVE hydration: adopt the persisted authority exactly and never
+      // rewrite the ledger on load. A live phase is presented as an
+      // interrupted DERIVED view; the record keeps its bytes, operation and
+      // custody until an explicit operator resume records a transition.
+      directorRun = restoredRun;
+      if (restoredRun.phase === "running" || restoredRun.phase === "paused") {
+        directorRun = interruptRun(restoredRun);
+        directorIntent = false;
+        interrupted = true;
       }
-      directorIntent = false;
-      interrupted = true;
+    } else {
+      commitDirectorRun(restoredRun);
+      if (restoredRun.phase === "running" || restoredRun.phase === "paused") {
+        const interruptedRun = interruptRun(restoredRun);
+        commitDirectorRun(interruptedRun);
+        directorIntent = false;
+        interrupted = true;
+      }
     }
     if (options.releaseWorktreeNodes) {
       const rootId = currentReviewWorktreeRootId();
@@ -27329,6 +28479,8 @@ export default function workflowExtension(
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
     modeSessionGeneration += 1;
+    // A runtime from the previous session may never mutate this one.
+    advanceDirectorRuntimeGeneration();
     // A new session lifetime owns no child TODO presentation of its own.
     todoChildLaunchClaim = undefined;
     clearKickoffAuthority();
@@ -27652,6 +28804,7 @@ export default function workflowExtension(
             try {
               applyDirectorBranchEntry(decoded, {
                 releaseWorktreeNodes: true,
+                rawData: d as Record<string, unknown>,
               });
             } finally {
               directorHydrating = false;
@@ -28337,6 +29490,8 @@ export default function workflowExtension(
     todoChildBranchGeneration += 1;
     todoChildLaunchClaim = undefined;
     custodyFence.invalidate();
+    // A rewind changes the branch: the previous runtime generation is fenced.
+    advanceDirectorRuntimeGeneration();
     // A rewind is a branch boundary for Director too: no run, intent or
     // unreadable diagnostic from the old branch may survive into the new one.
     directorIntent = false;
@@ -28396,6 +29551,7 @@ export default function workflowExtension(
           try {
             interruptedOnBranch = applyDirectorBranchEntry(decodedTree, {
               releaseWorktreeNodes: true,
+              rawData: e.data as Record<string, unknown>,
             }).interrupted;
           } finally {
             directorHydrating = false;
@@ -31373,17 +32529,32 @@ export default function workflowExtension(
           run.phase !== "complete" &&
           run.phase !== "incomplete"
         ) {
-          const paused = pauseMilestone(run, row.ref, {
-            source: "failure",
-            kind: "host_bundle_stale",
-            reason: errorMessage,
-            attemptId,
-            at: Date.now(),
-          });
-          if (paused.ok) {
-            commitDirectorRun(paused.value);
+          if (directorEngineBound === "supervisor") {
+            // A stale host bundle is a host precondition, not a milestone
+            // failure: record the pause through the canonical record.
+            supervisorApply({
+              type: "milestone_pause_recorded",
+              ref: row.ref,
+              attemptId,
+              reason: errorMessage,
+              failureKind: "host_bundle_stale",
+              at: Date.now(),
+            });
             persistState();
             updateStatusIfBound();
+          } else {
+            const paused = pauseMilestone(run, row.ref, {
+              source: "failure",
+              kind: "host_bundle_stale",
+              reason: errorMessage,
+              attemptId,
+              at: Date.now(),
+            });
+            if (paused.ok) {
+              commitDirectorRun(paused.value);
+              persistState();
+              updateStatusIfBound();
+            }
           }
         }
       }
@@ -32290,6 +33461,31 @@ export default function workflowExtension(
       pendingHandoffDecision = undefined;
       return undefined;
     }
+    // A Director authoring roster travels only with the exact plan body it
+    // was proposed beside; a mismatch drops it instead of guessing.
+    const bodyHash = planHash(input.planText);
+    const bodyReviewed = lastReviewedPlanHash === bodyHash;
+    const proposal =
+      input.directorOrigin === true &&
+      directorRosterEntitled({
+        bodyHash,
+        bodyReviewed,
+        roster: directorRosterProposal,
+      })
+        ? directorRosterProposal
+        : undefined;
+    if (proposal !== undefined) {
+      const attached = attachDirectorRoster(
+        created.decision,
+        proposal.milestones,
+        input.planText,
+        { maxMilestones: 50 },
+      );
+      pendingHandoffDecision = attached.ok
+        ? attached.decision
+        : created.decision;
+      return pendingHandoffDecision;
+    }
     pendingHandoffDecision = created.decision;
     return created.decision;
   }
@@ -32630,6 +33826,18 @@ export default function workflowExtension(
       }
       const admission = admitModeTransitionNow("director");
       if (!admission.ok) return { ok: false as const, reason: admission.reason };
+      const resolvedConfig = readDirectorConfig(ctx.cwd, getAgentDir());
+      const cfg = resolvedConfig.config;
+      const boundEngine =
+        resolvedConfig.engineSelector.state === "valid" ? cfg.engine : "legacy";
+      if (boundEngine === "supervisor" && live.roster === undefined) {
+        // A missing pair never starts execution: no run, no rows, no prompt.
+        return {
+          ok: false as const,
+          reason:
+            "the approved roadmap has no bound milestone roster; present the exact plan+roster pair",
+        };
+      }
       const began = beginHandoffRoute(live, {
         now: Date.now(),
         destination: "director",
@@ -32637,8 +33845,6 @@ export default function workflowExtension(
       });
       if (!began.ok) return { ok: false as const, reason: began.error };
       commitHandoffDecision(began.decision);
-      const resolvedConfig = readDirectorConfig(ctx.cwd, getAgentDir());
-      const cfg = resolvedConfig.config;
       const run = createDirectorRun({
         runId: `director-${Date.now().toString(36)}`,
         roadmapPath: began.decision.planPath,
@@ -32648,18 +33854,53 @@ export default function workflowExtension(
       commitDirectorRun(run);
       // Pin the engine to this fresh authorized run. A run never switches and
       // a Supervisor failure never falls back to legacy.
-      directorEngineBound =
-        resolvedConfig.engineSelector.state === "valid"
-          ? cfg.engine
-          : "legacy";
+      directorEngineBound = boundEngine;
       directorSupervisorRecord =
         directorEngineBound === "supervisor"
           ? createDirectorSupervisorRecord(run)
           : undefined;
       directorIntent = false;
+      // The host binds the exact approved pair and admits the first Planner:
+      // there is no post-approval `director_start` model call. A roadmap with
+      // no authored roster keeps the explicit start path.
+      const approvedRoster = began.decision.roster;
+      if (
+        directorEngineBound === "supervisor" &&
+        approvedRoster !== undefined
+      ) {
+        const bound = bindRoadmapMilestones(
+          run,
+          planText,
+          approvedRoster.milestones,
+        );
+        if (!bound.ok) {
+          return { ok: false as const, reason: bound.reason };
+        }
+        const applied = supervisorApply({
+          type: "roster_bound",
+          run: bound.value,
+          roadmapArtifact: {
+            path: began.decision.planPath,
+            sha256: exactArtifactHash(planText),
+          },
+          at: Date.now(),
+        });
+        if (applied === undefined || !applied.ok) {
+          return {
+            ok: false as const,
+            reason: applied?.reason ?? "the approved roster could not be bound",
+          };
+        }
+      }
       currentPlanFile = began.decision.planPath;
       // Already queued: apply the execution phase without re-queueing.
       await applyModeTarget("director", ctx, { quiet: true });
+      if (
+        directorEngineBound === "supervisor" &&
+        approvedRoster !== undefined
+      ) {
+        scheduleDirectorProgress();
+      }
       persistState();
       return { ok: true as const, runId: run.runId, decision: began.decision };
     });

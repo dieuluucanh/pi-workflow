@@ -6,6 +6,8 @@
  * execution prompt is prose the mode adds; the tools remain the only actions.
  */
 
+import { createHash } from "node:crypto";
+
 import { planHash, stripReviewAppendix } from "./utils.ts";
 import {
   bindMilestones,
@@ -22,6 +24,11 @@ export interface DirectorStartInput {
   caps: Pick<DirectorRunCaps, "maxMilestones">;
   /** Run-level review entitlement captured once at start. */
   reviewRequired?: boolean;
+  /**
+   * Body identity the roster was proposed beside at the human gate, when the
+   * proposal came from an approved handoff pair. A mismatch never binds.
+   */
+  rosterBodyHash?: string;
 }
 
 /** Whitespace/line-ending normalization only: words and punctuation survive. */
@@ -33,6 +40,88 @@ function normalizeMilestoneText(value: string): string {
     .trim();
 }
 
+export interface DirectorRosterIdentity {
+  version: 1;
+  count: number;
+  /** sha256 over the ordered, normalized material fields. */
+  sha256: string;
+}
+
+/**
+ * Canonical identity of a proposed roster. Order is material and every
+ * material field participates: a reorder always mints a new identity, while a
+ * cosmetic whitespace/line-ending edit does not.
+ */
+export function canonicalRosterIdentity(
+  roster: readonly { text: string; notes?: string }[],
+): DirectorRosterIdentity {
+  const canonical = roster.map((entry) => [
+    normalizeMilestoneText(entry.text),
+    normalizeMilestoneText(entry.notes ?? ""),
+  ]);
+  const sha256 = createHash("sha256")
+    .update(JSON.stringify({ version: 1, roster: canonical }))
+    .digest("hex");
+  return { version: 1, count: roster.length, sha256 };
+}
+
+/**
+ * Validate a structured roster proposal before it can be presented for
+ * approval. Nonempty, bounded, unique and intrinsically ordered; the roadmap
+ * quote/position check is `bindRoadmapMilestones`' job (this is not a heading
+ * parser).
+ */
+/** Bounded material fields: a roster entry is a quote, not a plan copy. */
+const MAX_ROSTER_TEXT = 4_000;
+const MAX_ROSTER_NOTES = 2_000;
+
+export function validateRosterProposal(
+  roster: readonly { text: string; notes?: string }[],
+  caps: Pick<DirectorRunCaps, "maxMilestones">,
+):
+  | { ok: true; identity: DirectorRosterIdentity }
+  | { ok: false; reason: string } {
+  if (roster.length === 0) {
+    return { ok: false, reason: "at least one milestone is required" };
+  }
+  if (roster.length > caps.maxMilestones) {
+    return {
+      ok: false,
+      reason: `at most ${caps.maxMilestones} milestones are allowed`,
+    };
+  }
+  const seen = new Set<string>();
+  for (const [index, entry] of roster.entries()) {
+    const text = normalizeMilestoneText(entry.text);
+    if (!text) {
+      return {
+        ok: false,
+        reason: `milestone ${index + 1} has no valid text`,
+      };
+    }
+    if (seen.has(text)) {
+      return {
+        ok: false,
+        reason: `milestone ${index + 1} repeats an earlier milestone identity`,
+      };
+    }
+    if (text.length > MAX_ROSTER_TEXT) {
+      return {
+        ok: false,
+        reason: `milestone ${index + 1} text exceeds ${MAX_ROSTER_TEXT} characters`,
+      };
+    }
+    if ((entry.notes ?? "").length > MAX_ROSTER_NOTES) {
+      return {
+        ok: false,
+        reason: `milestone ${index + 1} notes exceed ${MAX_ROSTER_NOTES} characters`,
+      };
+    }
+    seen.add(text);
+  }
+  return { ok: true, identity: canonicalRosterIdentity(roster) };
+}
+
 /**
  * Bind the model's milestone proposals to the human-approved roadmap body.
  *
@@ -42,13 +131,20 @@ function normalizeMilestoneText(value: string): string {
  * its canonical position. Repeated copies of the same text (summary, detail,
  * acceptance) are the same milestone, not a second row.
  */
-export function bindRoadmapMilestones(
-  run: DirectorRun,
+/**
+ * Order a structured roster against the free-form body it quotes.
+ *
+ * Each proposal must quote the body; the first eligible occurrence at or after
+ * the previous one is its canonical position. Repeated copies of the same text
+ * are the same milestone, not a second row. No heading is parsed and no schema
+ * is introduced: this is the same rule the binder has always used.
+ */
+export function orderRosterAgainstBody(
   roadmapText: string,
   milestones: readonly { text: string; notes?: string }[],
-): DirectorRunValidation<DirectorRun> {
+): DirectorRunValidation<Array<{ text: string; notes?: string }>> {
   const body = normalizeMilestoneText(roadmapText);
-  if (!body) return { ok: false, reason: "the approved roadmap body is empty" };
+  if (!body) return { ok: false, reason: "the roadmap body is empty" };
   if (milestones.length === 0) {
     return { ok: false, reason: "at least one milestone is required" };
   }
@@ -63,7 +159,7 @@ export function bindRoadmapMilestones(
     if (seen.has(excerpt)) {
       return {
         ok: false,
-        reason: `milestone ${index + 1} repeats an earlier milestone identity; quote a distinct, longer span of the approved roadmap`,
+        reason: `milestone ${index + 1} repeats an earlier milestone identity; quote a distinct, longer span of the roadmap`,
       };
     }
     const start = body.indexOf(excerpt, searchFrom);
@@ -73,7 +169,7 @@ export function bindRoadmapMilestones(
         ok: false,
         reason:
           anywhere < 0
-            ? `milestone ${index + 1} is not quoted from the approved roadmap body`
+            ? `milestone ${index + 1} is not quoted from the roadmap body`
             : `milestone ${index + 1} reverses the roadmap order; quote it in the approved order`,
       };
     }
@@ -89,14 +185,25 @@ export function bindRoadmapMilestones(
   }
   // Refs come from canonical source positions, never the model's array order.
   const ordered = [...spans].sort((a, b) => a.start - b.start);
-  return bindMilestones(
-    run,
-    ordered.map((span) => ({
+  return {
+    ok: true,
+    value: ordered.map((span) => ({
       text: span.text,
       ...(span.notes === undefined ? {} : { notes: span.notes }),
     })),
-    { maxMilestones: run.rows.length === 0 ? 50 : 50 },
-  );
+  };
+}
+
+export function bindRoadmapMilestones(
+  run: DirectorRun,
+  roadmapText: string,
+  milestones: readonly { text: string; notes?: string }[],
+): DirectorRunValidation<DirectorRun> {
+  const ordered = orderRosterAgainstBody(roadmapText, milestones);
+  if (!ordered.ok) return ordered;
+  return bindMilestones(run, ordered.value, {
+    maxMilestones: run.rows.length === 0 ? 50 : 50,
+  });
 }
 
 export function startDirectorRun(
@@ -112,6 +219,21 @@ export function startDirectorRun(
         "the roadmap changed after the human approved it; present the handoff again before binding milestones",
     };
   }
+  // The roster is bound to the exact bytes the human approved: a roster from a
+  // different body identity never binds, even when the milestone quotes match.
+  if (
+    input.rosterBodyHash !== undefined &&
+    input.rosterBodyHash !== planHash(input.roadmapText)
+  ) {
+    return {
+      ok: false,
+      reason:
+        "the roster was proposed beside a different roadmap body; present the pair again",
+    };
+  }
+  // The structured proposal is validated before it can be presented or bound.
+  const proposal = validateRosterProposal(input.milestones, input.caps);
+  if (!proposal.ok) return proposal;
   const bound = bindRoadmapMilestones(
     input.run,
     input.roadmapText,

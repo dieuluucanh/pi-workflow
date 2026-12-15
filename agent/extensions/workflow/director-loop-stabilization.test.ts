@@ -321,6 +321,41 @@ test("retained observation re-checks across turns and settles once", () => {
   assert.equal(settled, 1);
 });
 
+test("a dropped settle still reconciles from the bounded sample, exactly once", () => {
+  const fake = fakeChild();
+  const sched = manualScheduler();
+  let checks = 0;
+  let settled = 0;
+  let terminal = false;
+  observeDirectorSettlement({
+    child: fake.child,
+    attempt: { attemptId: "1-orchestrator-6", turnToken: "1-orchestrator-6.1" },
+    stallTimeoutMs: 600_000,
+    isProgressing: () => false,
+    check: () => {
+      checks += 1;
+      return terminal
+        ? { waiting: false, text: "terminal receipt" }
+        : { waiting: true, text: "still working" };
+    },
+    onSettled: () => {
+      settled += 1;
+    },
+    now: sched.now,
+    setTimer: sched.setTimer,
+    sampleMs: 1_000,
+  });
+  // The outer settle/wake event is dropped: no agent_settled is ever emitted.
+  sched.advance(1_000);
+  assert.equal(checks, 2, "the initial check plus one sample re-read the branch");
+  terminal = true;
+  sched.advance(1_000);
+  assert.equal(settled, 1, "the sample settled on the durable receipt");
+  sched.advance(600_000);
+  assert.equal(settled, 1, "exactly one settlement, never a duplicate");
+  assert.equal(checks, 3, "no further check runs after settlement");
+});
+
 function manualScheduler() {
   let t = 0;
   let seq = 0;

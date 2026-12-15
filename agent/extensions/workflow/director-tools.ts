@@ -64,6 +64,11 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
           items: MILESTONE,
           minItems: 1,
         },
+        rosterBodyHash: {
+          type: "string",
+          description:
+            "Optional body identity the roster was proposed beside at the human gate; when supplied it must equal the approved roadmap hash.",
+        },
       },
       required: ["milestones"],
       additionalProperties: false,

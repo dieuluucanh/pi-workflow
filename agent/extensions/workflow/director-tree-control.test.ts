@@ -415,6 +415,31 @@ test("the Director-wide scope owns the root identity", () => {
   assert.equal(nodeHeldByAny(state, ["root"])?.kind, "global");
 });
 
+test("a stale scope id from a released generation is refused and holds nothing", () => {
+  const state = createTreeControlState();
+  const first = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "build-1",
+    nodeKeys: ["build-1"],
+  });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  const staleId = first.scope.scopeId;
+  assert.equal(nodeHeldBy(state, "build-1")?.scopeId, staleId);
+  releaseTreeScopes(state, [first.scope]);
+  // The released scope is gone; its old id reconciles nothing and holds no node.
+  assert.equal(reconcileTreeScope(state, staleId, { nodes: [] }), false);
+  assert.equal(nodeHeldBy(state, "build-1"), undefined);
+  // A new pause gets a new generation id: it never aliases the released one.
+  const second = acquireTreeScope(state, {
+    kind: "leaf",
+    anchor: "build-1",
+    nodeKeys: ["build-1"],
+  });
+  assert.equal(second.ok, true);
+  if (second.ok) assert.notEqual(second.scope.scopeId, staleId);
+});
+
 test("an automatic wake is withheld while paused or after a newer epoch", () => {
   assert.equal(
     shouldDeliverAutomaticWake({

@@ -13,6 +13,7 @@ import type { DirectorMilestone } from "./director-run.ts";
 
 export type DirectorProgression =
   | { kind: "none"; reason: string }
+  | { kind: "blocked"; reason: string }
   | { kind: "admit_planner"; ref: string }
   | { kind: "admit_orchestrator"; ref: string }
   | { kind: "await_human_gate"; ref: string }
@@ -36,7 +37,9 @@ export function nextDirectorProgression(
   if (
     phase === "complete" ||
     phase === "incomplete" ||
-    phase === "interrupted"
+    phase === "interrupted" ||
+    // A pause is not a drain and not an invitation to admit new work.
+    phase === "paused"
   ) {
     return { kind: "none", reason: `the run is ${phase}` };
   }
@@ -57,6 +60,12 @@ export function nextDirectorProgression(
   }
   const row = firstUnresolvedMilestone(record);
   if (!row) {
+    // An empty roster is never a successful run: the approved milestones were
+    // not bound (an older preview record or a lost binding). It is a typed
+    // blocker the host surfaces, not an idle state and not `complete`.
+    if (record.run.rows.length === 0) {
+      return { kind: "blocked", reason: "no milestone roster is bound" };
+    }
     // Every milestone is settled but the run was never finalized (for example
     // a restored record whose last closure was not persisted as terminal).
     // Finalization is explicit, and its outcome is derived from the ledger:
@@ -83,6 +92,20 @@ export function nextDirectorProgression(
   }
   if (row.status === "failed" || row.status === "interrupted") {
     return { kind: "request_result_decision", ref: row.ref };
+  }
+  if (row.status === "orchestrator") {
+    // The native child turn is over (no active operation owns it). A settled
+    // Orchestrator row owes a semantic result assessment before anything can
+    // close or succeed it: a model turn ending is not native completion, and
+    // a dropped outer settle/wake must still reconcile to exactly one.
+    const receipt = row.nativeReceipt;
+    if (receipt !== undefined) {
+      return { kind: "request_result_decision", ref: row.ref };
+    }
+    return {
+      kind: "blocked",
+      reason: `milestone ${row.ref} is orchestrated but has no recorded native receipt`,
+    };
   }
   // A live Planner/Orchestrator row is owned by its operation; anything else
   // is not a mechanical step.

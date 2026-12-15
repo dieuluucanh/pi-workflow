@@ -14,19 +14,31 @@
 
 import {
   validateNativeRunProof,
+  type WorkflowQuestion,
   type WorkflowReport,
 } from "./director-protocol.ts";
 import {
+  approveMilestone,
+  beginOrchestrator,
+  beginPlanner,
+  chargeReReviewRound,
   closeDirectorMilestone,
   directorCommandTransition,
+  failMilestone,
+  interruptRun,
+  pauseMilestone,
+  planDelivered,
+  recordAttemptIdentity,
+  recordAttemptOutcome,
+  releaseProvisionalAttempt,
+  retryDirectorRow,
+  runEnded,
   restoreDirectorRunOutcome,
   type DirectorMilestone,
   type DirectorRun,
 } from "./director-run.ts";
 
 export const DIRECTOR_SUPERVISOR_VERSION = 1 as const;
-/** Bounded operation identity retained in one record. */
-export const DIRECTOR_SUPERVISOR_MAX_DECISIONS = 1;
 
 /** Correlation identity for one executable Director operation. */
 export interface DirectorOperationKey {
@@ -104,7 +116,7 @@ export type DirectorHold =
       attemptId?: string;
     }
   | { kind: "operator_blocked"; reason: string; ref?: string }
-  | { kind: "interrupted"; reason: string };
+  | { kind: "interrupted"; reason: string; aborted?: true };
 
 /** The one canonical logical record for a Director root. */
 export interface DirectorSupervisorRecord {
@@ -203,6 +215,245 @@ export type DirectorSupervisorEvent =
   | { type: "hold_set"; hold: DirectorHold; at: number }
   | { type: "hold_cleared"; expected: DirectorHold["kind"]; at: number }
   | {
+      type: "plan_approved";
+      ref: string;
+      /** The exact pending decision, consumed atomically with the approval. */
+      decisionId?: string;
+      response?: string;
+      decisionActor?: "model" | "operator";
+      at: number;
+    }
+  | {
+      type: "provisional_attempt_released";
+      ref: string;
+      attemptId: string;
+      role: "planner" | "orchestrator";
+      turnToken: string;
+      at: number;
+    }
+  | {
+      type: "planner_turn_begun";
+      ref: string;
+      input: {
+        nodeId?: string;
+        attemptId?: string;
+        turnToken?: string;
+        sessionId?: string;
+        sessionFile?: string;
+        model?: string;
+      };
+      at: number;
+    }
+  | {
+      type: "orchestrator_turn_begun";
+      ref: string;
+      input: {
+        nodeId?: string;
+        runId?: string;
+        attemptId?: string;
+        turnToken?: string;
+        nativeRunId?: string;
+        sessionId?: string;
+        sessionFile?: string;
+        model?: string;
+      };
+      at: number;
+    }
+  | {
+      type: "roster_bound";
+      run: DirectorRun;
+      roadmapArtifact: { path: string; sha256: string };
+      at: number;
+    }
+  | {
+      type: "reviewed_artifact_bound";
+      ref: string;
+      artifact: { path: string; sha256: string; bodySha256: string };
+      at: number;
+    }
+  | {
+      type: "custody_blocker_updated";
+      ref: string;
+      blocker: NonNullable<DirectorMilestone["custodyBlocker"]>;
+      /** The ACTIVE fence this write replaces, when one exists. */
+      expected?: {
+        attemptId: string;
+        turnToken: string;
+        childSessionId: string;
+      };
+      at: number;
+    }
+  | {
+      type: "custody_blocker_released";
+      ref: string;
+      expected: {
+        attemptId: string;
+        turnToken: string;
+        childSessionId: string;
+        nodeId?: string;
+      };
+      confirmedBy?: string;
+      reason?: string;
+      at: number;
+    }
+  | {
+      type: "re_review_round_charged";
+      ref: string;
+      at: number;
+    }
+  | {
+      type: "attempt_outcome_recorded";
+      ref: string;
+      attemptId: string;
+      outcome: "reported" | "failed" | "aborted" | "timeout" | "waiting";
+      at: number;
+    }
+  | {
+      /** An explicit operator/model retry of one row through the ledger. */
+      type: "attempt_reset";
+      ref: string;
+      role: "planner" | "orchestrator";
+      preservePlan: boolean;
+      previousPlan?: { path: string; hash: string };
+      notes?: string;
+      at: number;
+    }
+  | {
+      type: "repo_baseline_recorded";
+      ref: string;
+      baseline: { root: string; head: string; indexFingerprint: string };
+      at: number;
+    }
+  | {
+      type: "attempt_identity_recorded";
+      ref: string;
+      attemptId: string;
+      sessionId?: string;
+      sessionFile?: string;
+      nodeId?: string;
+      model?: string;
+      at: number;
+    }
+  | {
+      type: "milestone_paused";
+      ref: string;
+      attemptId: string;
+      reason: string;
+      failureKind: string;
+      report?: WorkflowReport;
+      turnToken?: string;
+      sessionId?: string;
+      sessionFile?: string;
+      nodeId?: string;
+      at: number;
+    }
+  | {
+      /** A pause that is not a failure (host precondition, stall stop). */
+      type: "milestone_pause_recorded";
+      ref: string;
+      attemptId: string;
+      reason: string;
+      failureKind: string;
+      turnToken?: string;
+      sessionId?: string;
+      sessionFile?: string;
+      nodeId?: string;
+      at: number;
+    }
+  | {
+      /** The exact entry/turn already observed for this attempt. */
+      type: "settlement_cursor_recorded";
+      ref: string;
+      cursor?: string;
+      consumedTurnToken?: string;
+      at: number;
+    }
+  | {
+      /**
+       * A validated Planner question settlement. It opens the exact question
+       * on the row and ends the operation that produced it in ONE transition,
+       * so the row and the operation can never disagree.
+       */
+      type: "question_opened";
+      ref: string;
+      question: WorkflowQuestion;
+      cursor?: string;
+      at: number;
+    }
+  | {
+      /** The independently validated native terminal receipt for a row. */
+      type: "native_receipt_recorded";
+      ref: string;
+      receipt: NonNullable<DirectorMilestone["nativeReceipt"]>;
+      /** The validated terminal report recorded on the row. */
+      report?: WorkflowReport;
+      attemptId?: string;
+      consumedTurnToken?: string;
+      cursor?: string;
+      at: number;
+    }
+  | {
+      /** A retained Orchestrator still owns nested work for this row. */
+      type: "waiting_observed";
+      ref: string;
+      waitingFor: string;
+      nativeRunId?: string;
+      attemptId?: string;
+      at: number;
+    }
+  | {
+      /** A failed native turn that does not pause the run by itself. */
+      type: "milestone_failed";
+      ref: string;
+      reason: string;
+      report?: WorkflowReport;
+      attemptId?: string;
+      at: number;
+    }
+  | {
+      /** A native Planner plan_ready report delivered for this attempt. */
+      type: "plan_delivered";
+      ref: string;
+      input: {
+        planPath: string;
+        planHash: string;
+        planHashBody?: string;
+        reviewVerdict: NonNullable<DirectorMilestone["reviewVerdict"]>;
+        report?: WorkflowReport;
+      };
+      attemptId?: string;
+      consumedTurnToken?: string;
+      cursor?: string;
+      at: number;
+    }
+  | {
+      /**
+       * Record the interruption of a passively restored live run. Explicit
+       * operator recovery only; it keeps the operation, decision, evidence
+       * and custody intact so resume can reconcile them.
+       */
+      type: "run_interruption_recorded";
+      reason: string;
+      at: number;
+    }
+  | {
+      /** One admitted feedback round: row reset + exact decision consume. */
+      type: "plan_feedback_applied";
+      ref: string;
+      decisionId?: string;
+      response?: string;
+      decisionActor?: "model" | "operator";
+      consumedTurnToken?: string;
+      at: number;
+    }
+  | {
+      type: "run_resumed";
+      /** Only an explicit operator recovery may lift an interruption. */
+      authorizedBy: "operator";
+      reason: string;
+      at: number;
+    }
+  | {
       type: "run_aborted";
       reason: string;
       at: number;
@@ -231,6 +482,10 @@ export type DirectorSupervisorEvent =
       };
       /** The semantic decision that authorized this closure, when required. */
       decisionId?: string;
+      /** The exact advertised response, consumed atomically with the close. */
+      response?: string;
+      /** Who produced the response; a human gate is operator-only. */
+      decisionActor?: "model" | "operator";
       at: number;
     };
 
@@ -291,13 +546,902 @@ export function reduceDirectorSupervisor(
 ): DirectorSupervisorTransition {
   // Terminal success, incomplete and abort are absorbing for EVERY mutating
   // event. History is never rewritten in place; a new run is a new record.
-  if (terminalPhase(record.run.phase)) {
+  // A recoverable interruption is the one exception: an explicit operator
+  // resume is a typed transition that lifts it without replaying side effects.
+  if (
+    terminalPhase(record.run.phase) &&
+    event.type !== "run_resumed" &&
+    // An explicit abort is the one event that may still finalize an
+    // interrupted run: it clears the stranded operation/decision and keeps
+    // the interruption hold truthful. It never resurrects the run.
+    event.type !== "run_aborted"
+  ) {
     return refusal(
       "run_terminal",
       `the run is ${record.run.phase}; no mutation is admitted on a terminal run`,
     );
   }
   switch (event.type) {
+    case "plan_approved": {
+      if (record.activeOperation) {
+        return refusal(
+          "operation_active",
+          `operation ${record.activeOperation.key.operationId} is still active`,
+        );
+      }
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}`,
+        );
+      }
+      const pending = record.pendingDecision;
+      if (pending !== undefined) {
+        if (event.decisionId !== pending.id) {
+          return refusal(
+            "decision_mismatch",
+            `decision ${pending.id} is pending; ${String(event.decisionId)} cannot authorize this approval`,
+          );
+        }
+        if (pending.kind !== "plan_assessment") {
+          return refusal(
+            "decision_mismatch",
+            `approval requires a plan assessment, not ${pending.kind}`,
+          );
+        }
+        const responses = pending.responses ?? [];
+        if (responses.length > 0 && event.response === undefined) {
+          return refusal(
+            "response_required",
+            `decision ${pending.id} requires one of: ${responses.join(", ")}`,
+          );
+        }
+        if (
+          event.response !== undefined &&
+          !responses.includes(event.response)
+        ) {
+          return refusal(
+            "invalid_response",
+            `response ${event.response} is not one of the recorded responses for decision ${pending.id}`,
+          );
+        }
+      }
+      const approved = approveMilestone(record.run, event.ref);
+      if (!approved.ok) return refusal("state", approved.reason);
+      if (pending === undefined) {
+        return changed({ ...record, run: approved.value });
+      }
+      const { pendingDecision: _pending, hold: _hold, ...base } = record;
+      void _pending;
+      void _hold;
+      return changed({ ...base, run: approved.value });
+    }
+    case "provisional_attempt_released": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.currentAttemptId !== event.attemptId) {
+        return refusal(
+          "stale_attempt",
+          `milestone ${row.ref} is bound to attempt ${row.currentAttemptId ?? "-"}`,
+        );
+      }
+      return changed({
+        ...record,
+        run: releaseProvisionalAttempt(record.run, event.ref, {
+          attemptId: event.attemptId,
+          role: event.role,
+          turnToken: event.turnToken,
+        }),
+      });
+    }
+    case "planner_turn_begun": {
+      if (record.activeOperation) {
+        return refusal(
+          "operation_active",
+          `operation ${record.activeOperation.key.operationId} is still active`,
+        );
+      }
+      const begun = beginPlanner(record.run, event.ref, event.input);
+      if (!begun.ok) return refusal("state", begun.reason);
+      // Admitting a turn is live execution: a restored `interrupted` run must
+      // not keep claiming it is stopped while a child owns the row. The
+      // operator resume is the only way an interrupted record gets here.
+      return changed({
+        ...record,
+        run: { ...begun.value, phase: "running", updatedAt: event.at },
+      });
+    }
+    case "orchestrator_turn_begun": {
+      if (record.activeOperation) {
+        return refusal(
+          "operation_active",
+          `operation ${record.activeOperation.key.operationId} is still active`,
+        );
+      }
+      const begun = beginOrchestrator(record.run, event.ref, event.input);
+      if (!begun.ok) return refusal("state", begun.reason);
+      return changed({
+        ...record,
+        run: { ...begun.value, phase: "running", updatedAt: event.at },
+      });
+    }
+    case "roster_bound": {
+      if (record.activeOperation || record.pendingDecision) {
+        return refusal(
+          "run_owned",
+          "an operation or decision owns the run; the roster cannot be rebound",
+        );
+      }
+      if (record.run.rows.length > 0) {
+        return refusal(
+          "roster_already_bound",
+          "the run already has a milestone roster",
+        );
+      }
+      if (event.run.runId !== record.run.runId) {
+        return refusal("stale_run", "the roster belongs to another run");
+      }
+      if (event.run.rows.length === 0) {
+        return refusal("empty_roster", "an approved roster is never empty");
+      }
+      if (event.roadmapArtifact.path !== record.run.roadmapPath) {
+        return refusal(
+          "artifact_mismatch",
+          "the artifact path is not this run's approved roadmap",
+        );
+      }
+      return changed({
+        ...record,
+        run: {
+          ...event.run,
+          roadmapArtifact: event.roadmapArtifact,
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "reviewed_artifact_bound": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.reviewedPlanArtifact !== undefined) {
+        if (
+          row.reviewedPlanArtifact.sha256 === event.artifact.sha256 &&
+          row.reviewedPlanArtifact.bodySha256 === event.artifact.bodySha256
+        ) {
+          return unchanged(record);
+        }
+        return refusal(
+          "artifact_already_bound",
+          `milestone ${row.ref} is already bound to a different reviewed artifact`,
+        );
+      }
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          rows: record.run.rows.map((candidate) =>
+            candidate.ref === event.ref
+              ? { ...candidate, reviewedPlanArtifact: event.artifact }
+              : candidate,
+          ),
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "custody_blocker_updated": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      const existing = row.custodyBlocker;
+      const existingActive =
+        existing !== undefined && existing.phase !== "released";
+      // A different ACTIVE fence is never overwritten: only its exact owner
+      // may move it, and a stale caller is refused instead of silently lost.
+      if (existingActive) {
+        if (
+          event.expected === undefined ||
+          existing.attemptId !== event.expected.attemptId ||
+          existing.turnToken !== event.expected.turnToken ||
+          existing.childSessionId !== event.expected.childSessionId
+        ) {
+          return refusal(
+            "custody_owner_mismatch",
+            `the custody fence of milestone ${event.ref} is owned by another attempt/turn/child`,
+          );
+        }
+      } else if (event.expected !== undefined) {
+        return refusal(
+          "custody_owner_mismatch",
+          `milestone ${event.ref} has no active custody fence to replace`,
+        );
+      }
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          rows: record.run.rows.map((candidate) =>
+            candidate.ref === event.ref
+              ? { ...candidate, custodyBlocker: event.blocker }
+              : candidate,
+          ),
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "custody_blocker_released": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      const blocker = row?.custodyBlocker;
+      if (!row || !blocker) {
+        return refusal(
+          "no_custody_blocker",
+          `milestone ${event.ref} has no custody blocker to release`,
+        );
+      }
+      // Compare-and-set over the COMPLETE owner binding. A partial expectation
+      // (notably `{}`) never matches: an omitted field is not a wildcard.
+      if (
+        blocker.attemptId !== event.expected.attemptId ||
+        blocker.turnToken !== event.expected.turnToken ||
+        blocker.childSessionId !== event.expected.childSessionId ||
+        (event.expected.nodeId !== undefined &&
+          blocker.nodeId !== event.expected.nodeId)
+      ) {
+        return refusal(
+          "custody_owner_mismatch",
+          `the custody blocker of milestone ${event.ref} is owned by another attempt/turn/child`,
+        );
+      }
+      if (blocker.phase === "released") return unchanged(record);
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          rows: record.run.rows.map((candidate) =>
+            candidate.ref === event.ref && candidate.custodyBlocker
+              ? {
+                  ...candidate,
+                  custodyBlocker: {
+                    ...candidate.custodyBlocker,
+                    phase: "released" as const,
+                    reason: (
+                      event.reason ?? candidate.custodyBlocker.reason
+                    ).slice(0, 500),
+                    ...(event.confirmedBy === undefined
+                      ? {}
+                      : { confirmedBy: event.confirmedBy.slice(0, 200) }),
+                  },
+                }
+              : candidate,
+          ),
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "re_review_round_charged": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      return changed({
+        ...record,
+        run: chargeReReviewRound(record.run, event.ref),
+      });
+    }
+    case "attempt_reset": {
+      const retried = retryDirectorRow(record.run, event.ref, {
+        role: event.role,
+        preservePlan: event.preservePlan,
+      });
+      if (!retried.ok) return refusal("state", retried.reason);
+      // A retry ends whatever operation the dead child left behind.
+      const { activeOperation: _operation, ...base } = record;
+      void _operation;
+      const run: DirectorRun = {
+        ...retried.value,
+        rows: retried.value.rows.map((candidate) =>
+          candidate.ref === event.ref
+            ? {
+                ...candidate,
+                ...(event.previousPlan === undefined
+                  ? {}
+                  : { previousPlan: event.previousPlan }),
+                ...(event.notes === undefined
+                  ? {}
+                  : { notes: event.notes }),
+              }
+            : candidate,
+        ),
+        updatedAt: event.at,
+      };
+      return changed({ ...base, run });
+    }
+    case "attempt_outcome_recorded": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (
+        !row.attempts.some((attempt) => attempt.attemptId === event.attemptId)
+      ) {
+        return refusal(
+          "stale_attempt",
+          `attempt ${event.attemptId} does not belong to milestone ${event.ref}`,
+        );
+      }
+      return changed({
+        ...record,
+        run: recordAttemptOutcome(record.run, event.ref, {
+          attemptId: event.attemptId,
+          outcome: event.outcome,
+          at: event.at,
+        }),
+      });
+    }
+    case "repo_baseline_recorded": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          rows: record.run.rows.map((candidate) =>
+            candidate.ref === event.ref
+              ? { ...candidate, repoBaselines: [event.baseline] }
+              : candidate,
+          ),
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "attempt_identity_recorded": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.currentAttemptId !== event.attemptId) {
+        return refusal(
+          "stale_attempt",
+          `milestone ${row.ref} is bound to attempt ${row.currentAttemptId ?? "-"}, not ${event.attemptId}`,
+        );
+      }
+      return changed({
+        ...record,
+        run: recordAttemptIdentity(record.run, event.ref, {
+          attemptId: event.attemptId,
+          ...(event.sessionId === undefined
+            ? {}
+            : { sessionId: event.sessionId }),
+          ...(event.sessionFile === undefined
+            ? {}
+            : { sessionFile: event.sessionFile }),
+          ...(event.nodeId === undefined ? {} : { nodeId: event.nodeId }),
+          ...(event.model === undefined ? {} : { model: event.model }),
+        }),
+      });
+    }
+    case "milestone_paused": {
+      const active = record.activeOperation;
+      if (active && active.key.milestoneRef !== event.ref) {
+        return refusal(
+          "operation_active",
+          `operation ${active.key.operationId} owns another milestone`,
+        );
+      }
+      // A failed turn ends its own operation in the same transition.
+      const base =
+        active === undefined
+          ? record
+          : (() => {
+              const { activeOperation: _operation, ...rest } = record;
+              void _operation;
+              return rest;
+            })();
+      const failed = failMilestone(
+        base.run,
+        event.ref,
+        event.reason,
+        event.report,
+      );
+      if (!failed.ok) return refusal("state", failed.reason);
+      const recorded = recordAttemptOutcome(failed.value, event.ref, {
+        attemptId: event.attemptId,
+        outcome: "failed",
+      });
+      const paused = pauseMilestone(recorded, event.ref, {
+        source: "failure",
+        kind: event.failureKind,
+        reason: event.reason,
+        attemptId: event.attemptId,
+        ...(event.turnToken === undefined
+          ? {}
+          : { turnToken: event.turnToken }),
+        ...(event.sessionId === undefined
+          ? {}
+          : { sessionId: event.sessionId }),
+        ...(event.sessionFile === undefined
+          ? {}
+          : { sessionFile: event.sessionFile }),
+        ...(event.nodeId === undefined ? {} : { nodeId: event.nodeId }),
+        at: event.at,
+      });
+      if (!paused.ok) return refusal("state", paused.reason);
+      return changed({ ...base, run: paused.value });
+    }
+    case "native_receipt_recorded": {
+      let base = record.run;
+      if (event.report !== undefined) {
+        const ended = runEnded(base, event.ref, event.report);
+        if (!ended.ok) return refusal("state", ended.reason);
+        base = ended.value;
+      }
+      const row = base.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}`,
+        );
+      }
+      const patched: DirectorRun = {
+        ...base,
+        rows: base.rows.map((candidate) =>
+          candidate.ref === event.ref
+            ? {
+                ...candidate,
+                waitingFor: undefined,
+                nativeReceipt: event.receipt,
+                ...(event.cursor === undefined
+                  ? {}
+                  : { settlementCursor: event.cursor }),
+                ...(event.consumedTurnToken === undefined
+                  ? {}
+                  : { consumedTurnToken: event.consumedTurnToken }),
+              }
+            : candidate,
+        ),
+        updatedAt: event.at,
+      };
+      const run =
+        event.attemptId === undefined
+          ? patched
+          : recordAttemptOutcome(patched, event.ref, {
+              attemptId: event.attemptId,
+              outcome: "reported",
+            });
+      return changed({ ...record, run });
+    }
+    case "waiting_observed": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      const patched: DirectorRun = {
+        ...record.run,
+        rows: record.run.rows.map((candidate) =>
+          candidate.ref === event.ref
+            ? {
+                ...candidate,
+                waitingFor: event.waitingFor,
+                ...(event.nativeRunId === undefined
+                  ? {}
+                  : { nativeOrchestratorRunId: event.nativeRunId }),
+              }
+            : candidate,
+        ),
+        updatedAt: event.at,
+      };
+      const run =
+        event.attemptId === undefined
+          ? patched
+          : recordAttemptOutcome(patched, event.ref, {
+              attemptId: event.attemptId,
+              outcome: "waiting",
+            });
+      return changed({ ...record, run });
+    }
+    case "milestone_failed": {
+      const active = record.activeOperation;
+      if (active && active.key.milestoneRef !== event.ref) {
+        return refusal(
+          "operation_active",
+          `operation ${active.key.operationId} owns another milestone`,
+        );
+      }
+      // A failed turn ends its own operation in the same transition.
+      const base =
+        active === undefined
+          ? record
+          : (() => {
+              const { activeOperation: _operation, ...rest } = record;
+              void _operation;
+              return rest;
+            })();
+      const failed = failMilestone(
+        base.run,
+        event.ref,
+        event.reason,
+        event.report,
+      );
+      if (!failed.ok) return refusal("state", failed.reason);
+      const run =
+        event.attemptId === undefined
+          ? failed.value
+          : recordAttemptOutcome(failed.value, event.ref, {
+              attemptId: event.attemptId,
+              outcome: "failed",
+            });
+      return changed({ ...base, run });
+    }
+    case "plan_delivered": {
+      const delivered = planDelivered(record.run, event.ref, event.input);
+      if (!delivered.ok) return refusal("state", delivered.reason);
+      const patched: DirectorRun = {
+        ...delivered.value,
+        rows: delivered.value.rows.map((candidate) =>
+          candidate.ref === event.ref
+            ? {
+                ...candidate,
+                waitingFor: undefined,
+                ...(event.cursor === undefined
+                  ? {}
+                  : { settlementCursor: event.cursor }),
+                ...(event.consumedTurnToken === undefined
+                  ? {}
+                  : { consumedTurnToken: event.consumedTurnToken }),
+              }
+            : candidate,
+        ),
+        updatedAt: event.at,
+      };
+      const run =
+        event.attemptId === undefined
+          ? patched
+          : recordAttemptOutcome(patched, event.ref, {
+              attemptId: event.attemptId,
+              outcome: "reported",
+            });
+      return changed({ ...record, run });
+    }
+    case "settlement_cursor_recorded": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      const cursor = event.cursor ?? row.settlementCursor;
+      const consumed = event.consumedTurnToken ?? row.consumedTurnToken;
+      if (
+        cursor === row.settlementCursor &&
+        consumed === row.consumedTurnToken
+      ) {
+        return unchanged(record);
+      }
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          rows: record.run.rows.map((candidate) =>
+            candidate.ref === event.ref
+              ? {
+                  ...candidate,
+                  ...(cursor === undefined
+                    ? {}
+                    : { settlementCursor: cursor }),
+                  ...(consumed === undefined
+                    ? {}
+                    : { consumedTurnToken: consumed }),
+                }
+              : candidate,
+          ),
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "question_opened": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}`,
+        );
+      }
+      const operation = record.activeOperation;
+      if (operation && operation.key.milestoneRef !== event.ref) {
+        return refusal(
+          "operation_active",
+          `operation ${operation.key.operationId} owns another milestone`,
+        );
+      }
+      if (record.pendingDecision) {
+        return refusal(
+          "decision_pending",
+          `decision ${record.pendingDecision.id} is still pending`,
+        );
+      }
+      // Opening the question ends the operation that produced it: the next
+      // host step is the semantic question decision, not a second settlement.
+      const { activeOperation: _operation, ...rest } = record;
+      void _operation;
+      return changed({
+        ...rest,
+        run: {
+          ...record.run,
+          rows: record.run.rows.map((candidate) =>
+            candidate.ref === event.ref
+              ? {
+                  ...candidate,
+                  status: "planner" as const,
+                  questions: candidate.questions + 1,
+                  openQuestion: event.question,
+                  waitingFor: undefined,
+                  ...(event.cursor === undefined
+                    ? {}
+                    : { settlementCursor: event.cursor }),
+                }
+              : candidate,
+          ),
+          currentRef: event.ref,
+          phase: "running" as const,
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "milestone_pause_recorded": {
+      const active = record.activeOperation;
+      if (active && active.key.milestoneRef !== event.ref) {
+        return refusal(
+          "operation_active",
+          `operation ${active.key.operationId} owns another milestone`,
+        );
+      }
+      // A pause is not a failure: the row keeps its status and no attempt
+      // outcome is invented. The operation this pause interrupts is ended.
+      const base =
+        active === undefined
+          ? record
+          : (() => {
+              const { activeOperation: _operation, ...rest } = record;
+              void _operation;
+              return rest;
+            })();
+      const paused = pauseMilestone(base.run, event.ref, {
+        source: "failure",
+        kind: event.failureKind,
+        reason: event.reason,
+        attemptId: event.attemptId,
+        ...(event.turnToken === undefined
+          ? {}
+          : { turnToken: event.turnToken }),
+        ...(event.sessionId === undefined
+          ? {}
+          : { sessionId: event.sessionId }),
+        ...(event.sessionFile === undefined
+          ? {}
+          : { sessionFile: event.sessionFile }),
+        ...(event.nodeId === undefined ? {} : { nodeId: event.nodeId }),
+        at: event.at,
+      });
+      if (!paused.ok) return refusal("state", paused.reason);
+      return changed({ ...base, run: paused.value });
+    }
+    case "run_interruption_recorded": {
+      if (record.run.phase !== "running" && record.run.phase !== "paused") {
+        return refusal(
+          "not_live",
+          "the run is not live; there is nothing to interrupt",
+        );
+      }
+      // Never clear the operation, the pending decision or custody: resume
+      // reconciles them, and an interruption is not an abort. No hold is set:
+      // an active operation may not coexist with a hold (restore invariant),
+      // and the interrupted PHASE already marks the run as recoverable.
+      return changed({
+        ...record,
+        run: interruptRun(record.run),
+      });
+    }
+    case "plan_feedback_applied": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}`,
+        );
+      }
+      const pending = record.pendingDecision;
+      if (pending !== undefined) {
+        if (event.decisionId !== pending.id) {
+          return refusal(
+            "decision_mismatch",
+            `decision ${pending.id} is pending; ${String(event.decisionId)} cannot authorize feedback`,
+          );
+        }
+        if (pending.kind !== "plan_assessment") {
+          return refusal(
+            "decision_mismatch",
+            `feedback requires a plan assessment, not ${pending.kind}`,
+          );
+        }
+        const responses = pending.responses ?? [];
+        if (
+          responses.length > 0 &&
+          (event.response === undefined || !responses.includes(event.response))
+        ) {
+          return refusal(
+            "invalid_response",
+            `response ${String(event.response)} is not one of: ${responses.join(", ")}`,
+          );
+        }
+      }
+      // The decision is consumed in the SAME transition as the reset.
+      const { pendingDecision: _decision, ...withoutDecision } = record;
+      void _decision;
+      const holdOwned =
+        pending !== undefined &&
+        (record.hold?.kind === "model_decision" ||
+          record.hold?.kind === "human_gate") &&
+        record.hold.decisionId === pending.id;
+      const base = holdOwned
+        ? (() => {
+            const { hold: _hold, ...rest } = withoutDecision;
+            void _hold;
+            return rest;
+          })()
+        : withoutDecision;
+      return changed({
+        ...base,
+        run: {
+          ...base.run,
+          rows: base.run.rows.map((candidate) =>
+            candidate.ref === event.ref
+              ? {
+                  ...candidate,
+                  status: "planner" as const,
+                  feedbackRounds: candidate.feedbackRounds + 1,
+                  planPath: undefined,
+                  planHash: undefined,
+                  planHashBody: undefined,
+                  reviewVerdict: undefined,
+                  reviewedPlanArtifact: undefined,
+                  review: undefined,
+                  lastReport: undefined,
+                  waitingFor: undefined,
+                  ...(event.consumedTurnToken === undefined
+                    ? {}
+                    : { consumedTurnToken: event.consumedTurnToken }),
+                }
+              : candidate,
+          ),
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "run_resumed": {
+      if (event.authorizedBy !== "operator" || event.reason.trim().length === 0) {
+        return refusal(
+          "actor_not_authorized",
+          "lifting an interruption requires an explicit operator reason",
+        );
+      }
+      // An abort is a terminal decision: resume is for a recoverable
+      // interruption (a reload), never for bringing an aborted run back.
+      if (record.hold?.kind === "interrupted" && record.hold.aborted === true) {
+        return refusal(
+          "run_aborted",
+          "the run was aborted; start a separately authorized new run instead of resuming it",
+        );
+      }
+      const interruptedPhase = record.run.phase === "interrupted";
+      const interruptedHold = record.hold?.kind === "interrupted";
+      if (!interruptedPhase && !interruptedHold) {
+        return refusal(
+          "not_interrupted",
+          "the run is not interrupted; there is nothing to resume",
+        );
+      }
+      const { hold: _hold, ...withoutHold } = record;
+      void _hold;
+      return changed(
+        {
+          ...(interruptedHold ? withoutHold : record),
+          run: { ...record.run, phase: "running", updatedAt: event.at },
+        },
+        [
+          ...(record.pendingDecision === undefined
+            ? []
+            : [
+                {
+                  kind: "deliver_decision" as const,
+                  decisionId: record.pendingDecision.id,
+                },
+              ]),
+        ],
+      );
+    }
     case "run_replaced": {
       if (record.activeOperation) {
         return refusal(
@@ -375,10 +1519,20 @@ export function reduceDirectorSupervisor(
         row.currentTurnToken !== undefined &&
         row.currentTurnToken !== event.key.turnToken
       ) {
-        return refusal(
-          "stale_turn",
-          `milestone ${row.ref} is bound to turn ${row.currentTurnToken}`,
-        );
+        // A warm successor on the SAME attempt is admitted only after the
+        // previous turn was explicitly consumed: the fence then moves to the
+        // new turn instead of refusing it as stale. Any other mismatch is
+        // still a stale turn.
+        const warmSuccessor =
+          row.currentAttemptId === event.key.attemptId &&
+          row.consumedTurnToken !== undefined &&
+          row.consumedTurnToken === row.currentTurnToken;
+        if (!warmSuccessor) {
+          return refusal(
+            "stale_turn",
+            `milestone ${row.ref} is bound to turn ${row.currentTurnToken}`,
+          );
+        }
       }
       if (row.status === "accepted" || row.status === "skipped") {
         return refusal(
@@ -442,10 +1596,14 @@ export function reduceDirectorSupervisor(
       return changed(rest);
     }
     case "decision_recorded": {
-      if (record.activeOperation?.stage === "admitted") {
+      // One owner at a time: a decision may not be recorded while ANY
+      // operation is active (admitted, prompted or observed), because the
+      // restore validator refuses an operation coexisting with a decision.
+      // A reachable record must always be restorable.
+      if (record.activeOperation) {
         return refusal(
-          "operation_unobserved",
-          "the admitted operation has not been observed yet",
+          "operation_active",
+          `operation ${record.activeOperation.key.operationId} is still active`,
         );
       }
       const existing = record.pendingDecision;
@@ -600,7 +1758,23 @@ export function reduceDirectorSupervisor(
           : false;
       const { hold: _hold, ...withoutHold } = rest;
       void _hold;
-      return changed(ownedHold ? withoutHold : rest);
+      const base = ownedHold ? withoutHold : rest;
+      if (decision.kind !== "question") return changed(base);
+      // Consuming a question decision closes that exact question on its row:
+      // a stale open question must never be re-presented after the answer.
+      return changed({
+        ...base,
+        run: {
+          ...base.run,
+          rows: base.run.rows.map((candidate) => {
+            if (candidate.ref !== decision.ref) return candidate;
+            const { openQuestion: _open, ...row } = candidate;
+            void _open;
+            return row;
+          }),
+          updatedAt: event.at,
+        },
+      });
     }
     case "decision_rearmed": {
       const decision = record.pendingDecision;
@@ -619,21 +1793,26 @@ export function reduceDirectorSupervisor(
           "only an exhausted decision can be rearmed",
         );
       }
-      return changed({
-        ...record,
-        pendingDecision: {
-          ...decision,
-          delivery: {
-            attempts: decision.delivery.attempts,
-            state: "pending",
+      return changed(
+        {
+          ...record,
+          pendingDecision: {
+            ...decision,
+            delivery: {
+              attempts: decision.delivery.attempts,
+              state: "pending",
+            },
+          },
+          hold: {
+            kind:
+              decision.kind === "human_gate" ? "human_gate" : "model_decision",
+            decisionId: decision.id,
           },
         },
-        hold: {
-          kind:
-            decision.kind === "human_gate" ? "human_gate" : "model_decision",
-          decisionId: decision.id,
-        },
-      });
+        // A rearm is only useful if it actually schedules one more delivery;
+        // the spent budget history is preserved, never reset.
+        [{ kind: "deliver_decision", decisionId: decision.id }],
+      );
     }
     case "hold_set": {
       if (
@@ -672,7 +1851,7 @@ export function reduceDirectorSupervisor(
       // become interrupted UNDONE, the operation and decision channel end,
       // and the hold records why. It is not a run replacement.
       const transition = directorCommandTransition(record.run, "abort");
-      if (!transition.ok) {
+      if (!transition.ok && record.run.phase !== "interrupted") {
         return refusal("state", transition.reason);
       }
       const { activeOperation: _operation, pendingDecision: _decision, ...rest } =
@@ -681,10 +1860,11 @@ export function reduceDirectorSupervisor(
       void _decision;
       return changed({
         ...rest,
-        run: transition.value,
+        run: transition.ok ? transition.value : record.run,
         hold: {
           kind: "interrupted",
           reason: event.reason.trim() || "aborted by the operator",
+          aborted: true,
         },
       });
     }
@@ -737,15 +1917,68 @@ export function reduceDirectorSupervisor(
           "the operation must settle before the milestone can close",
         );
       }
-      if (record.pendingDecision) {
-        return refusal(
-          "decision_pending",
-          "the pending decision must be consumed before the milestone can close",
-        );
+      // A pending semantic decision is consumed ATOMICALLY with the close:
+      // the exact decision id, an advertised response and an authorized actor
+      // are required, and a failed close never loses the decision.
+      const pending = record.pendingDecision;
+      if (pending !== undefined) {
+        if (event.decisionId !== pending.id) {
+          return refusal(
+            "decision_mismatch",
+            `decision ${pending.id} is pending; ${String(event.decisionId)} cannot authorize this close`,
+          );
+        }
+        if (
+          event.status === "accepted" &&
+          pending.kind !== "result_assessment"
+        ) {
+          return refusal(
+            "decision_mismatch",
+            `acceptance requires a result assessment, not ${pending.kind}`,
+          );
+        }
+        if (
+          event.status === "skipped" &&
+          pending.kind !== "result_assessment" &&
+          pending.kind !== "plan_assessment"
+        ) {
+          return refusal(
+            "decision_mismatch",
+            `a skip requires a plan or result assessment, not ${pending.kind}`,
+          );
+        }
+        if (pending.kind === "human_gate" && event.decisionActor !== "operator") {
+          return refusal(
+            "actor_not_authorized",
+            "a human gate is answered by the operator, not the model",
+          );
+        }
+        const responses = pending.responses ?? [];
+        if (responses.length > 0 && event.response === undefined) {
+          return refusal(
+            "response_required",
+            `decision ${pending.id} requires one of: ${responses.join(", ")}`,
+          );
+        }
+        if (
+          event.response !== undefined &&
+          !responses.includes(event.response)
+        ) {
+          return refusal(
+            "invalid_response",
+            `response ${event.response} is not one of the recorded responses for decision ${pending.id}`,
+          );
+        }
       }
+      const holdOwnedByPending =
+        pending !== undefined &&
+        (record.hold?.kind === "model_decision" ||
+          record.hold?.kind === "human_gate") &&
+        record.hold.decisionId === pending.id;
       if (
         record.hold !== undefined &&
-        record.hold.kind !== "operator_pause"
+        record.hold.kind !== "operator_pause" &&
+        !holdOwnedByPending
       ) {
         return refusal("held", `progression is held by ${record.hold.kind}`);
       }
@@ -813,7 +2046,7 @@ export function reduceDirectorSupervisor(
             `milestone ${row.ref} has no exact, fully accepted native receipt for the current attempt/turn`,
           );
         }
-        if (row.status !== "orchestrator" && row.status !== "plan_ready") {
+        if (row.status !== "orchestrator") {
           return refusal(
             "not_eligible",
             `milestone ${row.ref} is ${row.status}, not an eligible stage`,
@@ -838,7 +2071,13 @@ export function reduceDirectorSupervisor(
         ...(event.notes === undefined ? {} : { notes: event.notes }),
         now: event.at,
       });
-      return changed({ ...record, run: closed });
+      if (pending === undefined) return changed({ ...record, run: closed });
+      // The decision and the hold it owns leave in the SAME transition as the
+      // close: no partial failure can consume one without the other.
+      const { pendingDecision: _pending, hold: _hold, ...base } = record;
+      void _pending;
+      void _hold;
+      return changed({ ...base, run: closed });
     }
     default: {
       const exhaustive: never = event;
@@ -1108,7 +2347,11 @@ export function restoreDirectorSupervisor(
         ...(typeof candidate.ref === "string" ? { ref: candidate.ref } : {}),
       };
     } else if (kind === "interrupted" && typeof candidate.reason === "string") {
-      record.hold = { kind, reason: candidate.reason };
+      record.hold = {
+        kind,
+        reason: candidate.reason,
+        ...(candidate.aborted === true ? { aborted: true as const } : {}),
+      };
     } else {
       return unreadable("hold is malformed");
     }

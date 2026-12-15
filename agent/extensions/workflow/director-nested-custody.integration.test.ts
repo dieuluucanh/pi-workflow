@@ -25,6 +25,7 @@ import workflowExtension from "./index.ts";
 import { createOrchestratorBuildChild } from "./orchestrator-child-session.ts";
 import {
   buildWorkflowReport,
+  WORKFLOW_QUESTION_ENTRY,
   WORKFLOW_REPORT_ENTRY,
 } from "./director-protocol.ts";
 import { readNewestTurnBinding } from "./session-lineage.ts";
@@ -494,8 +495,16 @@ function writeDirectorRootFixture(input: {
 
 async function bootRoot(
   fixture: DirectorRoot,
-  continuity?: { delayMs?: number; schedule?: (run: () => void, delayMs: number) => { cancel(): void } },
+  options?: {
+    delayMs?: number;
+    schedule?: (run: () => void, delayMs: number) => { cancel(): void };
+    settlement?: {
+      sampleMs?: number;
+      setTimer?: (run: () => void, ms: number) => { cancel(): void };
+    };
+  },
 ): Promise<void> {
+  const { settlement, ...continuity } = options ?? {};
   await workflowExtension(fixture.pi as never, {
     parentToolSurface: supportedParentToolSurface() as never,
     isTerminalHost: () => true,
@@ -503,9 +512,39 @@ async function bootRoot(
     plannotatorRecoveryTimeoutMs: 20,
     // Exercise the deterministic Director continuity seam: no test waits 30 s.
     directorContinuity: { delayMs: 10, ...continuity },
+    ...(settlement === undefined ? {} : { directorSettlement: settlement }),
     loadSdk: async () => fixture.hosted.sdk as never,
   });
   await fixture.pi.emit("session_start", { reason: "startup" }, fixture.ctx);
+}
+
+/** Deterministic timer queue for the settlement observer seam. */
+function manualScheduler() {
+  let t = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  return {
+    now: () => t,
+    advance(ms: number) {
+      const target = t + ms;
+      for (let guard = 0; guard < 1_000; guard += 1) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.at <= target)
+          .sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        const [id, timer] = due;
+        timers.delete(id);
+        t = timer.at;
+        timer.run();
+      }
+      t = target;
+    },
+    setTimer(run: () => void, ms: number) {
+      const id = ++seq;
+      timers.set(id, { at: t + Math.max(1, ms), run });
+      return { cancel: () => timers.delete(id) };
+    },
+  };
 }
 
 async function callTool(
@@ -783,6 +822,101 @@ test("an abort drains the retained child and clears the custody blocker", async 
   }
 });
 
+test("root abort: no successor write after the abort and no resurrection on resume", async () => {
+  // The Orchestrator dispatches Build work and stays retained (waiting), so
+  // the root abort happens while a child is live.
+  const fixture = writeDirectorRootFixture({
+    script: async (child) => {
+      await callChildTool(child, "orchestrator_start", {
+        title: "nested",
+        planPath: childPlanPath(child),
+        steps: ["row one"],
+      });
+      await callChildTool(child, "orchestrator_dispatch", {
+        rowRef: "1",
+        instructions: "Do row one.",
+      });
+    },
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 4,
+        run: { ...fixture.run, phase: "ready" },
+      },
+    };
+    await bootRoot(fixture);
+    const approved = await callTool(fixture, "director_approve");
+    assert.equal(approved.details.code, undefined, approved.text);
+    await fixture.hosted.waitUntilIdle();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const aborted = await callTool(fixture, "director_abort", {
+      reason: "operator abort",
+    });
+    assert.match(aborted.text, /abort/i);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const envelope = () =>
+      rootWorkflowState(fixture).directorRun as {
+        version?: number;
+        record?: {
+          revision?: number;
+          run?: { phase?: string };
+          activeOperation?: unknown;
+        };
+      };
+    const afterAbort = envelope();
+    assert.equal(afterAbort.version, 3);
+    assert.equal(
+      afterAbort.record?.run?.phase,
+      "interrupted",
+      "the aborted root is truthfully interrupted",
+    );
+    const revisionAfterAbort = afterAbort.record?.revision;
+    assert.equal(typeof revisionAfterAbort, "number");
+    assert.equal(
+      afterAbort.record?.activeOperation,
+      undefined,
+      "the abort settles its operation",
+    );
+
+    // Negative: nothing writes a successor after the terminal abort.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(
+      envelope().record?.revision,
+      revisionAfterAbort,
+      "no successor write after the abort",
+    );
+
+    // Negative: an operator resume never resurrects the aborted run.
+    const childrenBefore = fixture.hosted.children.length;
+    await (fixture.pi.commands.director.handler(
+      "resume",
+      fixture.ctx,
+    ) as Promise<void>);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(
+      fixture.hosted.children.length,
+      childrenBefore,
+      "resume launches nothing after an abort",
+    );
+    assert.equal(
+      envelope().record?.run?.phase,
+      afterAbort.record?.run?.phase,
+      "resume never resurrects the aborted run",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("director_dispatch no longer resets a failed row implicitly", async () => {
   const fixture = writeDirectorRootFixture({
     row: { status: "failed", notes: "prior failure" },
@@ -797,6 +931,82 @@ test("director_dispatch no longer resets a failed row implicitly", async () => {
     const row = (state.directorRun as { rows?: Array<Record<string, unknown>> })
       ?.rows?.[0];
     assert.equal(row?.status, "failed", "the row was not implicitly reset");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("plan step 3.2: a transient child failure is retryable and never relaunches the same identity", async () => {
+  let turns = 0;
+  const fixture = writeDirectorRootFixture({
+    script: async (child) => {
+      turns += 1;
+      // A rejected prompt, not a settled turn: the outer settle is dropped.
+      child.settleMode = "suppress";
+      throw new Error("503 Service Unavailable");
+    },
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 4,
+        run: { ...fixture.run, phase: "ready" },
+      },
+    };
+    await bootRoot(fixture);
+    const approved = await callTool(fixture, "director_approve");
+    assert.equal(approved.details.code, undefined, approved.text);
+    await fixture.hosted.waitUntilIdle();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await ticks();
+
+    const record = (rootWorkflowState(fixture).directorRun as {
+      record?: {
+        run?: { phase?: string; rows?: Array<Record<string, unknown>> };
+        hold?: { kind?: string; failureKind?: string };
+        pendingDecision?: { kind?: string };
+      };
+    }).record;
+    const row = record?.run?.rows?.[0];
+    // A transient provider failure pauses the run with a retryable class.
+    assert.equal(record?.run?.phase, "paused");
+    assert.equal(
+      (row?.pause as { kind?: string } | undefined)?.kind,
+      "transient",
+    );
+    assert.equal(
+      (row?.lastFailure as { kind?: string } | undefined)?.kind,
+      "transient",
+    );
+    assert.notEqual(row?.status, "accepted");
+    assert.equal(
+      fixture.hosted.children.filter((child) => childRole(child) === "orchestrator")
+        .length,
+      1,
+      "exactly one launch for the admitted identity",
+    );
+    const launches = fixture.hosted.children.length;
+    await ticks();
+    assert.equal(
+      fixture.hosted.children.length,
+      launches,
+      "a transient failure never relaunches automatically",
+    );
+    assert.equal(turns, 1, "the failing turn ran once");
+
+    // Retryable: the operator retry verb is admitted for the transient class.
+    const retried = await callTool(fixture, "director_retry");
+    assert.notEqual(
+      retried.details.code,
+      "not_admitted",
+      `transient failures are retryable: ${retried.text}`,
+    );
   } finally {
     fixture.cleanup();
   }
@@ -970,6 +1180,30 @@ test("unresolved custody wins over provenance for an old-2/2 row", async () => {
     assert.equal(row?.status, "failed", "custody refusal mutates nothing");
     assert.equal(row?.orchestratorAttempts, 2);
     assert.equal(fixture.hosted.children.length, 0);
+
+    // Plan step 3.11: while custody is unconfirmed no successor writer runs
+    // and no closure is admitted; the blocker stays surfaced.
+    const skipped = await callTool(fixture, "director_skip", {
+      reason: "operator wants to close it",
+    });
+    assert.equal(
+      skipped.details.code,
+      "custody_release_unconfirmed",
+      skipped.text,
+    );
+    const stillOpen = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<Record<string, unknown>>;
+      }
+    )?.rows?.[0];
+    assert.equal(
+      stillOpen?.status,
+      "failed",
+      "an unconfirmed drain never closes the row",
+    );
+    assert.equal(fixture.hosted.children.length, 0, "no successor is admitted");
+    const status = await callTool(fixture, "director_status");
+    assert.match(status.text, /CUSTODY|unconfirmed/i);
   } finally {
     fixture.cleanup();
   }
@@ -1027,6 +1261,11 @@ test("changed exact bytes refuse a same-plan recovery", async () => {
     )?.rows?.[0];
     assert.equal(row?.status, "failed");
     assert.equal(row?.orchestratorAttempts, 2);
+    assert.equal(
+      fixture.hosted.children.length,
+      0,
+      "no launch from the drifted artifact",
+    );
   } finally {
     fixture.cleanup();
   }
@@ -1052,6 +1291,11 @@ test("a moved Git baseline refuses a same-plan recovery", async () => {
     )?.rows?.[0];
     assert.equal(row?.status, "failed");
     assert.equal(row?.orchestratorAttempts, 2);
+    assert.equal(
+      fixture.hosted.children.length,
+      0,
+      "no launch from the moved baseline",
+    );
   } finally {
     fixture.cleanup();
   }
@@ -1482,6 +1726,103 @@ test("a failed Supervisor commit runs no effect and keeps the old authority", as
   }
 });
 
+test("an after-write Supervisor append failure launches nothing", async () => {
+  // The fake records the entry in memory and then reports the write failed.
+  // Production has no trusted read-back, so the runtime must fail closed:
+  // no launch effect, no in-memory advance, a typed refusal to the caller.
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    piOptions: {
+      appendEntryFault: (_type, data) => {
+        const envelope = (
+          data as {
+            directorRun?: {
+              version?: number;
+              record?: { activeOperation?: unknown };
+            };
+          }
+        )?.directorRun;
+        return envelope?.version === 3 &&
+          envelope.record?.activeOperation !== undefined
+          ? "after"
+          : undefined;
+      },
+    },
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 0,
+        run: { ...fixture.run, phase: "ready", rows: [] },
+      },
+    };
+    await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+    const started = await callTool(fixture, "director_start", {
+      milestones: [{ text: "Quoted milestone one." }],
+    });
+    assert.equal(started.details.code, undefined, started.text);
+    const deadline = Date.now() + 1_000;
+    while (fixture.hosted.children.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await ticks();
+    // A prepared child handle may exist, but the committed launch effect is
+    // the only thing allowed to prompt it.
+    assert.equal(
+      fixture.hosted.children.filter((child) => child.pi.sent.length > 0).length,
+      0,
+      "an unconfirmed commit never runs its launch effect",
+    );
+    // The ambiguous write is never replayed: exactly one Supervisor envelope
+    // carrying the admitted operation was appended (the fault fires after
+    // that one write); later successful appends cannot retry it.
+    const envelopes = fixture.pi.entries
+      .map(
+        (entry) =>
+          (
+            entry.data as {
+              directorRun?: {
+                version?: number;
+                record?: { revision?: number; activeOperation?: unknown };
+              };
+            }
+          )?.directorRun,
+      )
+      .filter((envelope) => envelope?.version === 3);
+    const ambiguous = envelopes.filter(
+      (envelope) => envelope?.record?.activeOperation !== undefined,
+    );
+    assert.equal(ambiguous.length, 1, "the ambiguous append is not retried");
+    // Fail closed: the unconfirmed write never becomes the in-memory authority.
+    const authority = (
+      rootWorkflowState(fixture).directorRun as {
+        record?: { revision?: number; activeOperation?: unknown };
+      }
+    ).record;
+    assert.equal(
+      authority?.activeOperation,
+      undefined,
+      "no operation is admitted from an unconfirmed write",
+    );
+    // Revision equality is not identity: a later legal transition may reuse
+    // the same revision number, so the proof is that the unconfirmed record
+    // (with its active operation) never became the authority.
+    assert.notDeepEqual(
+      authority,
+      ambiguous[0]?.record,
+      "the unconfirmed record is never adopted",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("host progression admits the first Planner with no mechanical model verb", async () => {
   const fixture = writeDirectorRootFixture({ script: async () => {} });
   try {
@@ -1562,6 +1903,43 @@ function childTurnBinding(child: HostedChild): {
 }
 
 /**
+ * Script a Planner question bound to the admitted turn (the same v2 record
+ * shape the production questionnaire tool appends).
+ */
+function appendPlannerQuestion(
+  child: HostedChild,
+  input: { id: string; text: string },
+): void {
+  const admitted = childTurnBinding(child);
+  const question = {
+    version: 2,
+    id: input.id,
+    rootSessionId: admitted.rootSessionId,
+    childKey: admitted.childKey,
+    role: "planner",
+    ...(admitted.milestoneRef === undefined
+      ? {}
+      : { milestoneRef: admitted.milestoneRef }),
+    questions: [
+      {
+        question: input.text,
+        header: "Decision",
+        options: [{ label: "keep" }, { label: "change" }],
+      },
+    ],
+    status: "open",
+    createdAt: Date.now(),
+    attemptId: admitted.attemptId,
+    turnToken: admitted.turnToken,
+  };
+  const manager = child.ctx.sessionManager as {
+    appendCustomEntry?: (type: string, data?: unknown) => unknown;
+  };
+  assert.equal(typeof manager.appendCustomEntry, "function");
+  manager.appendCustomEntry!(WORKFLOW_QUESTION_ENTRY, question);
+}
+
+/**
  * Script a terminal Planner report bound to the admitted turn. This is the
  * test's stand-in for the Planner's own model turn: it writes the same v2
  * record the production Planner writes, on the child's real branch.
@@ -1570,7 +1948,7 @@ function appendPlannerPlanReport(
   child: HostedChild,
   input: {
     planPath: string;
-    reviewVerdict?: "approved" | "rejected" | "off";
+    reviewVerdict?: "approved" | "rejected" | "off" | "failed";
     /** Deliberately wrong identity, for the stale/foreign matrix cases. */
     overrides?: { attemptId?: string; turnToken?: string; childKey?: string };
   },
@@ -1647,41 +2025,44 @@ async function ticks(): Promise<void> {
 async function driveOrchestratorToAcceptedRun(
   child: HostedChild,
   buildChild: ReturnType<typeof makeFakeOrchestratorChildFactory>,
+  rowRefs: string[] = ["1"],
 ): Promise<void> {
   const started = await callChildTool(child, "orchestrator_start", {
     title: "nested",
     planPath: childPlanPath(child),
-    steps: ["row one"],
+    steps: rowRefs.map((ref) => `row ${ref}`),
   });
   assert.match(started.text, /created with/, started.text);
-  const dispatched = await callChildTool(child, "orchestrator_dispatch", {
-    rowRef: "1",
-    instructions: "Do row one.",
-  });
-  assert.equal(dispatched.details.code, undefined, dispatched.text);
-  const build = buildChild.created.at(-1);
-  assert.ok(build, "the Orchestrator dispatched a Build child");
-  build.emit({
-    type: "tool_execution_end",
-    toolCallId: "edit-1",
-    toolName: "edit",
-    args: { path: "src/row-work.ts" },
-    durationMs: 1,
-    isError: false,
-  });
-  build.settle("The authored slice is complete.");
-  await ticks();
-  const run = childOrchestratorRun(child);
-  const row = run.rows[0]!;
-  const attempt = row.attempts.at(-1)!;
-  const accepted = await callChildTool(child, "orchestrator_accept", {
-    rowRef: "1",
-    expectedRunId: run.runId,
-    expectedAttemptId: attempt.attemptId,
-    expectedRevision: row.revision,
-    evidenceSummary: "read the report and the retained attempt evidence",
-  });
-  assert.equal(accepted.details.code, undefined, accepted.text);
+  for (const rowRef of rowRefs) {
+    const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+      rowRef,
+      instructions: `Do row ${rowRef}.`,
+    });
+    assert.equal(dispatched.details.code, undefined, dispatched.text);
+    const build = buildChild.created.at(-1);
+    assert.ok(build, `the Orchestrator dispatched a Build child for row ${rowRef}`);
+    build.emit({
+      type: "tool_execution_end",
+      toolCallId: `edit-${rowRef}`,
+      toolName: "edit",
+      args: { path: `src/row-${rowRef}.ts` },
+      durationMs: 1,
+      isError: false,
+    });
+    build.settle(`The authored slice for row ${rowRef} is complete.`);
+    await ticks();
+    const run = childOrchestratorRun(child);
+    const row = run.rows.find((candidate) => candidate.ref === rowRef)!;
+    const attempt = row.attempts.at(-1)!;
+    const accepted = await callChildTool(child, "orchestrator_accept", {
+      rowRef,
+      expectedRunId: run.runId,
+      expectedAttemptId: attempt.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "read the report and the retained attempt evidence",
+    });
+    assert.equal(accepted.details.code, undefined, accepted.text);
+  }
   assert.equal(
     childOrchestratorRun(child).phase,
     "completed",
@@ -1689,13 +2070,173 @@ async function driveOrchestratorToAcceptedRun(
   );
 }
 
+test("plan step 3.1: a dropped settle reconciles from the bounded sample exactly once", async () => {
+  const sched = manualScheduler();
+  const buildChild = makeFakeOrchestratorChildFactory({
+    settleOnPrompt: false,
+    todos: [{ text: "row one", status: "completed" }],
+  });
+  const turns = new Map<HostedChild, number>();
+  let scriptedPlanPath = "";
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      if (childRole(child) === "planner") {
+        appendPlannerPlanReport(child, { planPath: scriptedPlanPath });
+        return;
+      }
+      if (childRole(child) !== "orchestrator") return;
+      const turn = (turns.get(child) ?? 0) + 1;
+      turns.set(child, turn);
+      if (turn === 1) {
+        await callChildTool(child, "orchestrator_start", {
+          title: "nested",
+          planPath: childPlanPath(child),
+          steps: ["row one"],
+        });
+        const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+          rowRef: "1",
+          instructions: "Do row one.",
+        });
+        assert.equal(dispatched.details.code, undefined, dispatched.text);
+        return;
+      }
+      // The nested run is terminal now. Finish the acceptance and DROP the
+      // outer settle: only the bounded sample can reconcile it.
+      const run = childOrchestratorRun(child);
+      const row = run.rows.find((candidate) => candidate.ref === "1")!;
+      const attempt = row.attempts.at(-1)!;
+      const accepted = await callChildTool(child, "orchestrator_accept", {
+        rowRef: "1",
+        expectedRunId: run.runId,
+        expectedAttemptId: attempt.attemptId,
+        expectedRevision: row.revision,
+        evidenceSummary: "reviewed the retained attempt evidence",
+      });
+      assert.equal(accepted.details.code, undefined, accepted.text);
+      child.settleMode = "suppress";
+    },
+  });
+  scriptedPlanPath = fixture.planPath;
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 0,
+        run: { ...fixture.run, phase: "ready", rows: [] },
+      },
+    };
+    await bootRoot(fixture, {
+      settlement: { sampleMs: 1_000, setTimer: sched.setTimer },
+    });
+    const started = await callTool(fixture, "director_start", {
+      milestones: [{ text: "Quoted milestone one." }],
+    });
+    assert.equal(started.details.code, undefined, started.text);
+    const deadline = Date.now() + 3_000;
+    while (fixture.hosted.children.length < 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    const approved = await callTool(fixture, "director_approve");
+    assert.equal(approved.details.code, undefined, approved.text);
+    while (fixture.hosted.children.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(
+      fixture.hosted.children.filter((child) => childRole(child) === "orchestrator")
+        .length,
+      1,
+      "the Orchestrator is admitted once",
+    );
+
+    // The Build child completes, then the Orchestrator is woken for its
+    // second turn (the same follow-up the nested-run controller sends).
+    const build = buildChild.created.at(-1);
+    assert.ok(build, "the Orchestrator dispatched one Build child");
+    build.emit({
+      type: "tool_execution_end",
+      toolCallId: "edit-1",
+      toolName: "edit",
+      args: { path: "src/row-1.ts" },
+      durationMs: 1,
+      isError: false,
+    });
+    build.settle("The authored slice is complete.");
+    await ticks();
+    const orchestratorChild = fixture.hosted.children.find(
+      (child) => childRole(child) === "orchestrator",
+    )!;
+    await (
+      orchestratorChild.raw as { followUp: (text: string) => Promise<void> }
+    ).followUp("The Build row settled; finish the native run.");
+    await ticks();
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(turns.get(orchestratorChild), 2, "the Orchestrator woke once");
+
+    // The outer settle was dropped. The bounded sample re-reads the branch.
+    sched.advance(1_000);
+    await ticks();
+    const record = () =>
+      (rootWorkflowState(fixture).directorRun as {
+        record?: {
+          run?: { rows?: Array<Record<string, unknown>> };
+          pendingDecision?: { id?: string; kind?: string };
+        };
+      }).record;
+    assert.equal(
+      typeof (record()?.run?.rows?.[0]?.nativeReceipt as { nativeRunId?: unknown } | undefined)
+        ?.nativeRunId,
+      "string",
+      "the sample records the exact native receipt",
+    );
+    assert.equal(
+      record()?.pendingDecision?.kind,
+      "result_assessment",
+      "exactly one result assessment is requested",
+    );
+    const decisionId = record()?.pendingDecision?.id;
+
+    // Further samples never duplicate the decision or relaunch the child.
+    sched.advance(1_000);
+    sched.advance(1_000);
+    await ticks();
+    assert.equal(
+      record()?.pendingDecision?.id,
+      decisionId,
+      "the decision is not duplicated",
+    );
+    assert.equal(
+      fixture.hosted.children.filter((child) => childRole(child) === "orchestrator")
+        .length,
+      1,
+      "no second Orchestrator launch",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("two-milestone trace: host progression drives both milestones with no mechanical verb", async () => {
   // The script runs after the fixture exists, so it reads the seeded plan path
   // through this binding rather than closing over an uninitialized value.
   let scriptedPlanPath = "";
+  const plannerPrompts = new Map<HostedChild, number>();
   const buildChild = makeFakeOrchestratorChildFactory({
     settleOnPrompt: false,
-    todos: [{ text: "row work", status: "completed" }],
+    todos: [
+      { text: "row one", status: "completed" },
+      { text: "row two", status: "completed" },
+    ],
     summary: "The authored slice is complete.",
   });
   const fixture = writeDirectorRootFixture({
@@ -1703,15 +2244,50 @@ test("two-milestone trace: host progression drives both milestones with no mecha
     script: async (child) => {
       const role = childRole(child);
       if (role === "planner") {
-        appendPlannerPlanReport(child, { planPath: scriptedPlanPath });
+        const turn = (plannerPrompts.get(child) ?? 0) + 1;
+        plannerPrompts.set(child, turn);
+        const milestone = childTurnBinding(child).milestoneRef;
+        if (milestone === "1" && turn === 1) {
+          appendPlannerQuestion(child, {
+            id: "question-m1-1",
+            text: "Which storage should milestone one use?",
+          });
+          return;
+        }
+        if (milestone === "1" && turn === 3) {
+          // The targeted revision changes the artifact, so the fresh review
+          // verdict must be bound to different exact bytes.
+          fs.appendFileSync(
+            scriptedPlanPath,
+            "\n## Revision\n\nTightened acceptance criteria.\n",
+            "utf8",
+          );
+        }
+        appendPlannerPlanReport(child, {
+          planPath: scriptedPlanPath,
+          // The first M1 delivery failed review, so the Director's targeted
+          // notes are a legal semantic revision rather than a stale approval.
+          ...(milestone === "1" && turn === 2
+            ? { reviewVerdict: "failed" as const }
+            : {}),
+        });
         return;
       }
       if (role === "orchestrator") {
-        await driveOrchestratorToAcceptedRun(child, buildChild);
+        await driveOrchestratorToAcceptedRun(child, buildChild, ["1", "2"]);
       }
     },
   });
   scriptedPlanPath = fixture.planPath;
+  const humanGatePrompts: unknown[] = [];
+  (
+    fixture.ctx.ui as {
+      select: (title: string, options: unknown[]) => Promise<unknown>;
+    }
+  ).select = async (title, options) => {
+    humanGatePrompts.push({ title, options });
+    return "Approve";
+  };
   try {
     // A two-milestone roadmap, approved as one artifact.
     const roadmap = [
@@ -1777,14 +2353,45 @@ test("two-milestone trace: host progression drives both milestones with no mecha
           pendingDecision?: { kind?: string };
         };
       }).record;
+    assert.equal(
+      (recordNow()?.run as { gate?: string } | undefined)?.gate,
+      "roadmap",
+      "the roadmap gate is the one human approval for the whole roster",
+    );
 
     // ── Milestone 1 ────────────────────────────────────────────────
     // The host admits M1's Planner with no director_dispatch call.
     await waitForChildren(1);
     assert.equal(
       recordNow()?.run?.rows?.[0]?.status,
+      "planner",
+      "the Planner opened a question instead of delivering a plan",
+    );
+    assert.equal(
+      recordNow()?.pendingDecision?.kind,
+      "question",
+      "the question is a durable semantic decision before its response",
+    );
+    const plannerLaunches = fixture.hosted.children.filter(
+      (child) => childRole(child) === "planner",
+    ).length;
+    const answered = await callTool(fixture, "director_answer", {
+      questionId: "question-m1-1",
+      answers: ["keep"],
+    });
+    assert.equal(answered.details.code, undefined, answered.text);
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(
+      fixture.hosted.children.filter((child) => childRole(child) === "planner")
+        .length,
+      plannerLaunches,
+      "the warm answer reused the admitted Planner identity",
+    );
+    assert.equal(
+      recordNow()?.run?.rows?.[0]?.status,
       "plan_ready",
-      "the scripted Planner report is the CURRENT settlement, not a failure",
+      "the warm Planner delivered its plan on the same child",
     );
     assert.equal(
       recordNow()?.pendingDecision?.kind,
@@ -1792,9 +2399,69 @@ test("two-milestone trace: host progression drives both milestones with no mecha
       "the plan decision is recorded",
     );
 
+    // ── Targeted revision + native re-review ──────────────────────
+    // The durable decision exists BEFORE the response, the warm Planner gets
+    // the revision, and the re-review verdict is bound to the new exact bytes.
+    const planHashBeforeRevision = recordNow()?.run?.rows?.[0]?.planHash;
+    const decisionBeforeRevision = (
+      recordNow()?.pendingDecision as { id?: string } | undefined
+    )?.id;
+    assert.ok(planHashBeforeRevision, "the reviewed plan has an exact hash");
+    assert.ok(decisionBeforeRevision, "the plan decision has a durable id");
+    const revised = await callTool(fixture, "director_feedback", {
+      notes: "Tighten the acceptance criteria and keep the roster.",
+    });
+    assert.equal(revised.details.code, undefined, revised.text);
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(
+      fixture.hosted.children.filter((child) => childRole(child) === "planner")
+        .length,
+      plannerLaunches,
+      "the targeted revision reused the warm Planner identity",
+    );
+    const revisedRow = recordNow()?.run?.rows?.[0];
+    assert.equal(revisedRow?.status, "plan_ready", "the revised plan is ready");
+    assert.notEqual(
+      revisedRow?.planHash,
+      planHashBeforeRevision,
+      "the revised artifact is a new exact identity",
+    );
+    assert.equal(
+      revisedRow?.reviewVerdict,
+      "approved",
+      "the revised artifact carries a fresh review verdict",
+    );
+    assert.equal(
+      revisedRow?.planHashBody,
+      planHash(
+        splitReviewerAppendix(fs.readFileSync(scriptedPlanPath, "utf8")).body,
+      ),
+      "the re-review verdict is bound to the exact revised bytes",
+    );
+    assert.equal(
+      revisedRow?.feedbackRounds,
+      1,
+      "the revision round was charged exactly once",
+    );
+    const decisionAfterRevision = recordNow()?.pendingDecision as
+      | { id?: string; kind?: string }
+      | undefined;
+    assert.equal(decisionAfterRevision?.kind, "plan_assessment");
+    assert.notEqual(
+      decisionAfterRevision?.id,
+      decisionBeforeRevision,
+      "the revision produced a fresh durable decision",
+    );
+
     // The semantic decision (not a mechanical verb) admits the Orchestrator.
     const approved = await callTool(fixture, "director_approve");
     assert.equal(approved.details.code, undefined, approved.text);
+    assert.equal(
+      recordNow()?.pendingDecision,
+      undefined,
+      "approval consumed the exact plan decision",
+    );
     await waitForChildren(2);
     assert.deepEqual(
       fixture.hosted.children.map(childRole),
@@ -1817,9 +2484,19 @@ test("two-milestone trace: host progression drives both milestones with no mecha
       "the native receipt is recorded from the observed run",
     );
 
+    assert.equal(
+      recordNow()?.pendingDecision?.kind,
+      "result_assessment",
+      "the terminal receipt requests exactly one result assessment",
+    );
     const accepted1 = await callTool(fixture, "director_accept");
     assert.equal(accepted1.details.code, undefined, accepted1.text);
     assert.equal(recordNow()?.run?.rows?.[0]?.status, "accepted");
+    assert.equal(
+      recordNow()?.pendingDecision,
+      undefined,
+      "acceptance consumed the exact decision",
+    );
 
     // ── Milestone 2 ────────────────────────────────────────────────
     // Progression admits the next ordered milestone with no model verb.
@@ -1844,6 +2521,21 @@ test("two-milestone trace: host progression drives both milestones with no mecha
       ["accepted", "accepted"],
       "both milestones are accepted",
     );
+    for (const row of final?.run?.rows ?? []) {
+      const roles = (
+        (row.attempts as Array<{ role?: string }> | undefined) ?? []
+      ).map((attempt) => attempt.role);
+      assert.equal(
+        roles.filter((role) => role === "planner").length,
+        1,
+        "exactly one Planner launch per admitted identity",
+      );
+      assert.equal(
+        roles.filter((role) => role === "orchestrator").length,
+        1,
+        "exactly one Orchestrator launch per admitted identity",
+      );
+    }
     assert.equal(
       final?.run?.phase,
       "complete",
@@ -1857,6 +2549,252 @@ test("two-milestone trace: host progression drives both milestones with no mecha
       2,
       "exactly one Planner per milestone",
     );
+    assert.equal(
+      humanGatePrompts.length,
+      0,
+      "roadmap gate: no per-milestone human gate is presented",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("milestone gate: a human deny is durable, launches nothing and is not re-presented", async () => {
+  let scriptedPlanPath = "";
+  const fixture = writeDirectorRootFixture({
+    script: async (child) => {
+      if (childRole(child) !== "planner") return;
+      appendPlannerPlanReport(child, { planPath: scriptedPlanPath });
+    },
+  });
+  scriptedPlanPath = fixture.planPath;
+  const presented: Array<{ title: string; options: unknown[] }> = [];
+  (
+    fixture.ctx.ui as {
+      select: (title: string, options: unknown[]) => Promise<unknown>;
+    }
+  ).select = async (title, options) => {
+    presented.push({ title, options });
+    return "Deny";
+  };
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 0,
+        run: { ...fixture.run, phase: "ready", gate: "milestone", rows: [] },
+      },
+    };
+    await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+    const started = await callTool(fixture, "director_start", {
+      milestones: [{ text: "Quoted milestone one." }],
+    });
+    assert.equal(started.details.code, undefined, started.text);
+    const deadline = Date.now() + 5_000;
+    while (fixture.hosted.children.length < 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    const recordNow = () =>
+      (rootWorkflowState(fixture).directorRun as {
+        record?: {
+          run?: { phase?: string; rows?: Array<Record<string, unknown>> };
+          hold?: { kind?: string; reason?: string };
+        };
+      }).record;
+    assert.equal(
+      recordNow()?.run?.rows?.[0]?.status,
+      "plan_ready",
+      "the plan is still awaiting the human decision",
+    );
+    assert.equal(
+      (recordNow() as { pendingDecision?: { kind?: string } })?.pendingDecision
+        ?.kind,
+      "plan_assessment",
+      "the exact plan decision is pending before the gate answer",
+    );
+    const denied = await callTool(fixture, "director_approve");
+    assert.equal(denied.details.code, "denied", denied.text);
+    assert.equal(presented.length, 1, "the human gate was presented once");
+    assert.deepEqual(presented[0]?.options, ["Approve", "Deny"]);
+    assert.equal(
+      recordNow()?.hold?.kind,
+      "operator_pause",
+      "the deny is recorded as a durable operator hold",
+    );
+    assert.match(
+      recordNow()?.hold?.reason ?? "",
+      /denied by the operator/,
+      "the hold carries the exact deny reason",
+    );
+    assert.equal(
+      fixture.hosted.children.filter(
+        (child) => childRole(child) === "orchestrator",
+      ).length,
+      0,
+      "a denied gate launches no Orchestrator",
+    );
+    // More opportunities to progress do not re-present the same gate.
+    await ticks();
+    await ticks();
+    assert.equal(presented.length, 1, "the denied gate is not re-presented");
+    const aborted = await callTool(fixture, "director_abort", {
+      reason: "operator denied the milestone gate",
+    });
+    assert.equal(aborted.details.code, undefined, aborted.text);
+    assert.match(
+      String(recordNow()?.run?.phase),
+      /interrupted|aborted/,
+      "the operator closes the parked run truthfully",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("milestone gate: each milestone waits for its own exact human approval", async () => {
+  let scriptedPlanPath = "";
+  const buildChild = makeFakeOrchestratorChildFactory({
+    settleOnPrompt: false,
+    todos: [{ text: "row one", status: "completed" }],
+    summary: "The authored slice is complete.",
+  });
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      const role = childRole(child);
+      if (role === "planner") {
+        appendPlannerPlanReport(child, { planPath: scriptedPlanPath });
+        return;
+      }
+      if (role === "orchestrator") {
+        await driveOrchestratorToAcceptedRun(child, buildChild, ["1"]);
+      }
+    },
+  });
+  scriptedPlanPath = fixture.planPath;
+  const presented: Array<{ title: string; options: unknown[] }> = [];
+  (
+    fixture.ctx.ui as {
+      select: (title: string, options: unknown[]) => Promise<unknown>;
+    }
+  ).select = async (title, options) => {
+    presented.push({ title, options });
+    return "Approve";
+  };
+  try {
+    const roadmap = [
+      "# Roadmap",
+      "",
+      "## Milestones",
+      "",
+      "### M1 — one",
+      "",
+      "Quoted milestone one.",
+      "",
+      "### M2 — two",
+      "",
+      "Quoted milestone two.",
+      "",
+    ].join("\n");
+    fs.writeFileSync(fixture.roadmapPath, roadmap, "utf8");
+    fs.writeFileSync(
+      path.join(fixture.agentDir, "settings.json"),
+      `${JSON.stringify({ workflow: { commitPolicy: { mode: "never" } } }, null, 2)}\n`,
+      "utf8",
+    );
+    fixture.run.roadmapHash = planHash(roadmap);
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 0,
+        run: { ...fixture.run, phase: "ready", gate: "milestone", rows: [] },
+      },
+    };
+    await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+    const started = await callTool(fixture, "director_start", {
+      milestones: [
+        { text: "Quoted milestone one." },
+        { text: "Quoted milestone two." },
+      ],
+    });
+    assert.equal(started.details.code, undefined, started.text);
+    const waitForChildren = async (count: number): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (fixture.hosted.children.length < count && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await fixture.hosted.waitUntilIdle();
+      await ticks();
+    };
+    const recordNow = () =>
+      (rootWorkflowState(fixture).directorRun as {
+        record?: {
+          run?: { phase?: string; rows?: Array<Record<string, unknown>> };
+          pendingDecision?: { kind?: string };
+        };
+      }).record;
+    const orchestrators = () =>
+      fixture.hosted.children.filter(
+        (child) => childRole(child) === "orchestrator",
+      ).length;
+
+    await waitForChildren(1);
+    assert.equal(
+      recordNow()?.pendingDecision?.kind,
+      "plan_assessment",
+      "the plan decision is pending before the gate answer",
+    );
+    assert.equal(orchestrators(), 0, "nothing is admitted while the gate waits");
+    const approve1 = await callTool(fixture, "director_approve");
+    assert.equal(approve1.details.code, undefined, approve1.text);
+    await waitForChildren(2);
+    assert.equal(childRole(fixture.hosted.children[1]!), "orchestrator");
+    assert.equal(presented.length, 1, "the first milestone asked once");
+
+    fixture.hosted.children[1]!.settle();
+    await ticks();
+    const accept1 = await callTool(fixture, "director_accept");
+    assert.equal(accept1.details.code, undefined, accept1.text);
+
+    // The second milestone is admitted by the host, but its gate waits again.
+    await waitForChildren(3);
+    assert.equal(childRole(fixture.hosted.children[2]!), "planner");
+    assert.equal(
+      recordNow()?.pendingDecision?.kind,
+      "plan_assessment",
+      "the second milestone has its own pending decision",
+    );
+    assert.equal(
+      presented.length,
+      1,
+      "no second gate is presented before the second approval",
+    );
+    assert.equal(orchestrators(), 1, "no second Orchestrator yet");
+    const approve2 = await callTool(fixture, "director_approve");
+    assert.equal(approve2.details.code, undefined, approve2.text);
+    await waitForChildren(4);
+    assert.equal(presented.length, 2, "the second milestone asked again");
+    assert.equal(orchestrators(), 2);
+
+    // Settle and close the second Orchestrator so no live child (or open
+    // handle) outlives the test.
+    fixture.hosted.children[3]!.settle();
+    await ticks();
+    const accept2 = await callTool(fixture, "director_accept");
+    assert.equal(accept2.details.code, undefined, accept2.text);
+    assert.equal(recordNow()?.run?.phase, "complete");
   } finally {
     fixture.cleanup();
   }
@@ -1979,6 +2917,19 @@ test("matrix: a skipped milestone finalizes the run incomplete, never complete",
       "incomplete",
       "a skipped milestone is terminal UNDONE, never accepted",
     );
+    // Negative: the closed row is not silently re-opened or advanced.
+    const childrenAfterSkip = fixture.hosted.children.length;
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.notEqual(
+      dispatched.details.code,
+      undefined,
+      "a skipped row admits no dispatch",
+    );
+    assert.equal(
+      fixture.hosted.children.length,
+      childrenAfterSkip,
+      "no successor is launched after the skip",
+    );
   } finally {
     fixture.cleanup();
   }
@@ -2055,8 +3006,322 @@ test("matrix: an exhausted decision survives a restart as a typed hold", async (
     }).record;
     assert.equal(restored?.hold?.failureKind, "decision_delivery_exhausted");
     assert.equal(restored?.pendingDecision?.delivery?.state, "exhausted");
+
+    // ── operator rearm (plan step 3.3) ───────────────────────────
+    // `/director resume` is the only writer that may rearm an exhausted
+    // decision: the exact decision stays durable and its spent deliveries are
+    // preserved, never reset.
+    const restoredDecision = (rootWorkflowState(second).directorRun as {
+      record?: {
+        pendingDecision?: { id?: string; delivery?: { attempts?: number } };
+      };
+    }).record?.pendingDecision;
+    assert.equal(typeof restoredDecision?.id, "string");
+    const spent = restoredDecision?.delivery?.attempts ?? 0;
+    assert.ok(spent > 0, "the exhausted decision recorded spent deliveries");
+    // A passively restored live run is first lifted out of its interruption
+    // view (the same operator-only resume), then the exhausted decision is
+    // rearmed. The first call may still refuse the row-level resume; the lift
+    // itself is committed.
+    await callTool(second, "director_resume");
+    await ticks();
+    assert.notEqual(
+      (rootWorkflowState(second).directorRun as {
+        record?: { run?: { phase?: string } };
+      }).record?.run?.phase,
+      "interrupted",
+      "the explicit resume lifts the restored interruption",
+    );
+    const rearm = await callTool(second, "director_resume");
+    assert.equal(rearm.details.code, undefined, rearm.text);
+    await ticks();
+    const rearmed = (rootWorkflowState(second).directorRun as {
+      record?: {
+        hold?: { failureKind?: string };
+        pendingDecision?: {
+          id?: string;
+          delivery?: { attempts?: number; state?: string };
+        };
+      };
+    }).record;
+    assert.equal(
+      rearmed?.pendingDecision?.id,
+      restoredDecision?.id,
+      "rearm keeps the exact durable decision",
+    );
+    assert.ok(
+      (rearmed?.pendingDecision?.delivery?.attempts ?? 0) >= spent,
+      "rearm preserves the spent delivery attempts",
+    );
+    assert.notEqual(
+      rearmed?.pendingDecision?.delivery?.state,
+      "exhausted",
+      "rearm schedules exactly one more delivery",
+    );
+    assert.notEqual(rearmed?.hold?.failureKind, "decision_delivery_exhausted");
+
+    // Negative: a second resume cannot deliver the same decision again.
+    const attemptsAfterRearm = rearmed?.pendingDecision?.delivery?.attempts;
+    await callTool(second, "director_resume");
+    await ticks();
+    const afterSecond = (rootWorkflowState(second).directorRun as {
+      record?: { pendingDecision?: { delivery?: { attempts?: number } } };
+    }).record;
+    assert.equal(
+      afterSecond?.pendingDecision?.delivery?.attempts,
+      attemptsAfterRearm,
+      "a late/second callback cannot rearm or deliver again",
+    );
   } finally {
     second?.cleanup();
+    fixture.cleanup();
+  }
+});
+
+test("passive restore never rewrites a live Supervisor record", async () => {
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: {
+        version: 1,
+        revision: 4,
+        run: { ...fixture.run, phase: "running" },
+      },
+    };
+    await bootRoot(fixture);
+    const revisions = fixture.pi.entries.flatMap((entry) => {
+      const envelope = (
+        entry.data as {
+          directorRun?: { version?: number; record?: { revision?: number } };
+        }
+      )?.directorRun;
+      return envelope?.version === 3 ? [envelope.record?.revision] : [];
+    });
+    assert.deepEqual(
+      revisions.filter((revision) => (revision ?? 0) > 4),
+      [],
+      "hydration must adopt the persisted authority, never append a new revision",
+    );
+    // Passive adoption may keep the seeded revision in memory without
+    // re-appending it; it never advances the persisted authority.
+    assert.ok(
+      revisions.every((revision) => (revision ?? 0) <= 4),
+      "hydration never advances the persisted revision",
+    );
+    // It stays readable and blocked rather than starting work.
+    const status = await callTool(fixture, "director_status");
+    assert.doesNotMatch(status.text, /could not be read/i);
+    assert.equal(fixture.hosted.children.length, 0);
+    assert.equal(fixture.pi.sent.length, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("reload/reopen boundaries: passive restore, exact resume and retention", async () => {
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    const baseRun = { ...fixture.run, phase: "running" };
+    const planRow = (baseRun as unknown as { rows: Array<Record<string, unknown>> }).rows[0]!;
+    const nativeReceipt = {
+      nativeRunId: "native-boundary",
+      rows: [
+        { ref: "1", status: "accepted" },
+        { ref: "2", status: "accepted" },
+      ],
+      allAccepted: true,
+      attemptId: "1-orchestrator-1",
+      turnToken: "1-orchestrator-1.1",
+      sampledAt: 5,
+    };
+    const pendingDecision = (attempts: number, state: "pending" | "sent") => ({
+      id: "decision-boundary",
+      ref: "1",
+      kind: "plan_assessment" as const,
+      createdAt: 1,
+      responses: ["approve", "revise", "skip"],
+      evidenceRevision: "evidence-sha",
+      delivery: {
+        attempts,
+        state,
+        ...(state === "sent" ? { lastAttemptId: "delivery-2" } : {}),
+      },
+    });
+
+    const cases: Array<{
+      name: string;
+      record: Record<string, unknown>;
+      receipt?: typeof nativeReceipt;
+      delivery?: { attempts: number; state?: string };
+    }> = [
+      {
+        name: "commit->effect",
+        record: {
+          version: 1,
+          revision: 10,
+          run: baseRun,
+          pendingDecision: pendingDecision(0, "pending"),
+          hold: { kind: "model_decision", decisionId: "decision-boundary" },
+        },
+        delivery: { attempts: 0 },
+      },
+      {
+        name: "pending-response",
+        record: {
+          version: 1,
+          revision: 11,
+          run: baseRun,
+          pendingDecision: pendingDecision(2, "sent"),
+          hold: { kind: "model_decision", decisionId: "decision-boundary" },
+        },
+        delivery: { attempts: 2, state: "sent" },
+      },
+      {
+        name: "receipt->closure",
+        record: {
+          version: 1,
+          revision: 12,
+          run: {
+            ...baseRun,
+            rows: [
+              {
+                ...planRow,
+                status: "orchestrator",
+                currentAttemptId: "1-orchestrator-1",
+                currentTurnToken: "1-orchestrator-1.1",
+                nativeReceipt,
+              },
+            ],
+          },
+        },
+        receipt: nativeReceipt,
+      },
+    ];
+
+    for (const boundary of cases) {
+      const persisted = {
+        version: 3,
+        engine: "supervisor",
+        record: boundary.record,
+      };
+      const second = writeDirectorRootFixture({ script: async () => {} });
+      try {
+        const branch = second.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = structuredClone(persisted);
+        await bootRoot(second, { schedule: () => ({ cancel() {} }) });
+
+        // ── passive restore ────────────────────────────────────────
+        assert.equal(second.hosted.children.length, 0, `${boundary.name}: no launch`);
+        assert.equal(second.pi.sent.length, 0, `${boundary.name}: no prompt`);
+        const revisions = second.pi.entries.flatMap((entry) => {
+          const envelope = (
+            entry.data as {
+              directorRun?: { version?: number; record?: { revision?: number } };
+            }
+          )?.directorRun;
+          return envelope?.version === 3 ? [envelope.record?.revision ?? 0] : [];
+        });
+        const seededRevision = Number(boundary.record.revision);
+        assert.ok(
+          revisions.every((revision) => revision <= seededRevision),
+          `${boundary.name}: hydration never advances the persisted revision`,
+        );
+
+        const restored = (rootWorkflowState(second).directorRun as {
+          record?: Record<string, any>;
+        }).record;
+        if (boundary.delivery) {
+          assert.equal(
+            restored?.pendingDecision?.id,
+            "decision-boundary",
+            `${boundary.name}: the pending decision is retained`,
+          );
+          assert.equal(
+            restored?.pendingDecision?.delivery?.attempts,
+            boundary.delivery.attempts,
+            `${boundary.name}: the delivery budget is retained`,
+          );
+          assert.equal(
+            restored?.pendingDecision?.evidenceRevision,
+            "evidence-sha",
+            `${boundary.name}: the decision evidence identity is retained`,
+          );
+        }
+        if (boundary.receipt) {
+          assert.deepEqual(
+            restored?.run?.rows?.[0]?.nativeReceipt,
+            boundary.receipt,
+            `${boundary.name}: the native receipt is retained`,
+          );
+        }
+
+        // ── exact resume ──────────────────────────────────────────
+        await (second.pi.commands.director.handler(
+          "resume",
+          second.ctx,
+        ) as Promise<void>);
+        await ticks();
+        const after = (rootWorkflowState(second).directorRun as {
+          record?: Record<string, any>;
+        }).record;
+        if (boundary.delivery) {
+          assert.equal(
+            after?.pendingDecision?.id,
+            "decision-boundary",
+            `${boundary.name}: resume never discards the exact decision`,
+          );
+          assert.ok(
+            (after?.pendingDecision?.delivery?.attempts ?? 0) >=
+              boundary.delivery.attempts,
+            `${boundary.name}: resume preserves the spent delivery budget`,
+          );
+        }
+        if (boundary.receipt) {
+          assert.equal(
+            after?.run?.rows?.[0]?.nativeReceipt?.nativeRunId,
+            boundary.receipt.nativeRunId,
+            `${boundary.name}: resume retains the native receipt`,
+          );
+          assert.notEqual(
+            after?.run?.rows?.[0]?.status,
+            "accepted",
+            `${boundary.name}: resume never accepts a row without a decision`,
+          );
+          // The host reconciled the restored receipt into exactly one result
+          // assessment instead of refusing at the row-level resume verb.
+          assert.equal(
+            after?.pendingDecision?.kind,
+            "result_assessment",
+            `${boundary.name}: exactly one result assessment is requested`,
+          );
+          assert.notEqual(
+            after?.pendingDecision?.id,
+            "decision-boundary",
+            `${boundary.name}: the restored decision is never resurrected`,
+          );
+          assert.equal(
+            after?.activeOperation,
+            undefined,
+            `${boundary.name}: no fresh write-capable operation is admitted`,
+          );
+        }
+        assert.equal(
+          second.hosted.children.length,
+          0,
+          `${boundary.name}: resume admits no new child identity`,
+        );
+      } finally {
+        second.cleanup();
+      }
+    }
+  } finally {
     fixture.cleanup();
   }
 });

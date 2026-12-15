@@ -6,6 +6,7 @@
  */
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
 import test from "node:test";
 
 import {
@@ -354,6 +355,34 @@ test("disposition is derived: skipped work is incomplete, accepted work succeeds
   assert.equal(directorDisposition(last.record), "incomplete");
 });
 
+test("a skip is an explicit decision and never silently unblocks a dependent", () => {
+  const record = createDirectorSupervisorRecord(run());
+  // No decision, no skip: an implicit close is refused.
+  const implicit = reduceDirectorSupervisor(record, {
+    type: "milestone_closed",
+    ref: "1",
+    status: "skipped",
+    custody: {
+      drained: true,
+      verifiedOwner: "run-sup/1/1-orchestrator-1/1-orchestrator-1.1",
+    },
+    at: 10,
+  });
+  assert.equal(implicit.ok, false);
+  if (!implicit.ok) assert.equal(implicit.code, "skip_not_authorized");
+  // A later milestone is never closed while an earlier one is unresolved.
+  const outOfOrder = reduceDirectorSupervisor(record, {
+    type: "milestone_closed",
+    ref: "2",
+    status: "skipped",
+    decisionId: "d-skip-2",
+    custody: { drained: true, verifiedOwner: "run-sup/2/-/-" },
+    at: 11,
+  });
+  assert.equal(outOfOrder.ok, false);
+  if (!outOfOrder.ok) assert.equal(outOfOrder.code, "out_of_order");
+});
+
 test("restore is versioned and fail-closed", () => {
   const record = createDirectorSupervisorRecord(run());
   const restored = restoreDirectorSupervisor(record);
@@ -459,6 +488,18 @@ test("custody release gate: failed drain and identity change are not success", (
   });
   assert.equal(moved.ok, false);
   if (!moved.ok) assert.equal(moved.code, "state_changed");
+  // Unconfirmed custody surfaces a blocker and admits no closure at all.
+  const record = createDirectorSupervisorRecord(run());
+  const refused = reduceDirectorSupervisor(record, {
+    type: "milestone_closed",
+    ref: "1",
+    status: "skipped",
+    decisionId: "d-skip-1",
+    custody: { drained: false },
+    at: 1,
+  });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "custody_unconfirmed");
 });
 
 // A09: seeded adversarial sequences. Invariants are checked after EVERY step:
@@ -751,10 +792,19 @@ test("C03: every changed transition persists before any runnable effect", () => 
   });
   assert.equal(recorded.ok, true);
   if (!recorded.ok) return;
-  const decision = reduceDirectorSupervisor(recorded.record, {
-    type: "decision_recorded",
-    decision: { id: "d-1", ref: "1", kind: "result_assessment", createdAt: 3 },
+  // One owner at a time: the operation settles before a semantic decision is
+  // recorded, exactly as the restore validator requires.
+  const settled = reduceDirectorSupervisor(recorded.record, {
+    type: "operation_settled",
+    operationId: "op-1",
     at: 3,
+  });
+  assert.equal(settled.ok, true);
+  if (!settled.ok) return;
+  const decision = reduceDirectorSupervisor(settled.record, {
+    type: "decision_recorded",
+    decision: { id: "d-1", ref: "1", kind: "result_assessment", createdAt: 4 },
+    at: 4,
   });
   assert.equal(decision.ok, true);
   if (!decision.ok) return;
@@ -765,7 +815,7 @@ test("C03: every changed transition persists before any runnable effect", () => 
   const exhausted = reduceDirectorSupervisor(decision.record, {
     type: "decision_exhausted",
     decisionId: "d-1",
-    at: 4,
+    at: 5,
   });
   assert.equal(exhausted.ok, true);
   if (!exhausted.ok) return;
@@ -935,6 +985,24 @@ test("C08: delivery identities are durable and exhaustion needs a rearm", () => 
   if (!rearmed.ok) return;
   assert.equal(rearmed.record.pendingDecision?.delivery.attempts, 2);
   assert.equal(rearmed.record.pendingDecision?.delivery.state, "pending");
+  // The rearm schedules exactly one more delivery; the spent history stays.
+  assert.equal(
+    rearmed.effects.filter((effect) => effect.kind === "deliver_decision")
+      .length,
+    1,
+    "a rearm is only useful if it actually schedules one more delivery",
+  );
+  // Only an exhausted decision can be rearmed: a second rearm is refused.
+  assert.equal(
+    reduceDirectorSupervisor(rearmed.record, {
+      type: "decision_rearmed",
+      decisionId: "d-1",
+      authorizedBy: "operator",
+      reason: "again",
+      at: 8,
+    }).ok,
+    false,
+  );
   // Round-trip through restore keeps the spent counters.
   const restored = restoreDirectorSupervisor(rearmed.record);
   assert.equal(restored.kind, "restored");
@@ -1006,15 +1074,26 @@ test("C09: abort is a terminal transition of the same record", () => {
   assert.deepEqual(aborted.record.hold, {
     kind: "interrupted",
     reason: "operator stop",
+    aborted: true,
   });
   assert.notEqual(aborted.record.run.phase, "running");
   // Commit is required before anything else for this transition too.
   assert.equal(aborted.effects[0]?.kind, "persist");
+  // No resurrection: an aborted run is never resumed into running, even by
+  // the operator resume that is legal for a reload interruption.
+  const resumed = reduceDirectorSupervisor(aborted.record, {
+    type: "run_resumed",
+    authorizedBy: "operator",
+    reason: "operator recheck",
+    at: 3,
+  });
+  assert.equal(resumed.ok, false);
+  if (!resumed.ok) assert.equal(resumed.code, "run_aborted");
   // The resulting record is terminal: no later mutation is admitted.
   const later = reduceDirectorSupervisor(aborted.record, {
     type: "hold_cleared",
     expected: "interrupted",
-    at: 3,
+    at: 4,
   });
   assert.equal(later.ok, false);
 });
@@ -1070,4 +1149,180 @@ test("finalization is explicit, derived from the ledger and never claims complet
     at: 23,
   });
   assert.equal(open.ok, false);
+});
+
+test("an Orchestrator turn begins through the typed record transition", () => {
+  const base = run();
+  const record = createDirectorSupervisorRecord({
+    ...base,
+    rows: base.rows.map((row, index) =>
+      index === 0 ? { ...row, status: "approved" as const } : row,
+    ),
+  });
+  const begun = reduceDirectorSupervisor(record, {
+    type: "orchestrator_turn_begun",
+    ref: "1",
+    input: {
+      runId: "run-sup",
+      attemptId: "1-orchestrator-1",
+      sessionId: "child-1",
+      nodeId: "node-1",
+    },
+    at: 10,
+  });
+  assert.equal(begun.ok, true);
+  if (!begun.ok) return;
+  const row = begun.record.run.rows[0]!;
+  assert.equal(row.status, "orchestrator");
+  assert.equal(row.currentAttemptId, "1-orchestrator-1");
+  assert.equal(row.currentTurnToken, "1-orchestrator-1.1");
+  assert.equal(row.orchestratorAttempts, 1);
+  assert.equal(row.attempts.at(-1)?.sessionId, "child-1");
+  assert.equal(row.attempts.at(-1)?.nodeId, "node-1");
+  assert.equal(begun.record.run.phase, "running");
+  // A state the reducer admitted always restores.
+  assert.equal(restoreDirectorSupervisor(begun.record).kind, "restored");
+  // The row is no longer approvable: a second begin is refused, not replayed.
+  const again = reduceDirectorSupervisor(begun.record, {
+    type: "orchestrator_turn_begun",
+    ref: "1",
+    input: { attemptId: "1-orchestrator-2" },
+    at: 11,
+  });
+  assert.equal(again.ok, false);
+});
+
+test("settlement cursor identity is a typed, idempotent transition", () => {
+  const record = createDirectorSupervisorRecord(run());
+  const stamped = reduceDirectorSupervisor(record, {
+    type: "settlement_cursor_recorded",
+    ref: "1",
+    cursor: "entry-7",
+    consumedTurnToken: "1-orchestrator-1.1",
+    at: 10,
+  });
+  assert.equal(stamped.ok, true);
+  if (!stamped.ok) return;
+  const row = stamped.record.run.rows[0]!;
+  assert.equal(row.settlementCursor, "entry-7");
+  assert.equal(row.consumedTurnToken, "1-orchestrator-1.1");
+  assert.equal(restoreDirectorSupervisor(stamped.record).kind, "restored");
+  // The same identity again is a no-op, not a new revision.
+  const again = reduceDirectorSupervisor(stamped.record, {
+    type: "settlement_cursor_recorded",
+    ref: "1",
+    cursor: "entry-7",
+    consumedTurnToken: "1-orchestrator-1.1",
+    at: 11,
+  });
+  assert.equal(again.ok, true);
+  if (!again.ok) return;
+  assert.equal(again.changed, false);
+  assert.equal(again.record.revision, stamped.record.revision);
+});
+
+test("a delivered plan is one typed transition", () => {
+  const base = run();
+  const record = createDirectorSupervisorRecord({
+    ...base,
+    rows: base.rows.map((row, index) =>
+      index === 0
+        ? {
+            ...row,
+            status: "planner" as const,
+            attempts: [
+              {
+                attemptId: "1-planner-1",
+                role: "planner" as const,
+                turnToken: "1-planner-1.1",
+                revision: 0,
+                at: 1,
+              },
+            ],
+            currentAttemptId: "1-planner-1",
+            currentTurnToken: "1-planner-1.1",
+            waitingFor: "report",
+          }
+        : row,
+    ),
+  });
+  const delivered = reduceDirectorSupervisor(record, {
+    type: "plan_delivered",
+    ref: "1",
+    input: {
+      planPath: "/w/.pi/plans/p.md",
+      planHash: "ph",
+      reviewVerdict: "approved",
+    },
+    attemptId: "1-planner-1",
+    consumedTurnToken: "1-planner-1.1",
+    cursor: "entry-9",
+    at: 12,
+  });
+  assert.equal(delivered.ok, true);
+  if (!delivered.ok) return;
+  const row = delivered.record.run.rows[0]!;
+  assert.equal(row.status, "plan_ready");
+  assert.equal(row.planPath, "/w/.pi/plans/p.md");
+  assert.equal(row.waitingFor, undefined);
+  assert.equal(row.settlementCursor, "entry-9");
+  assert.equal(row.consumedTurnToken, "1-planner-1.1");
+  assert.equal(row.attempts.at(-1)?.outcome, "reported");
+  assert.equal(restoreDirectorSupervisor(delivered.record).kind, "restored");
+  // A row that is not planner cannot deliver a plan.
+  const refused = reduceDirectorSupervisor(delivered.record, {
+    type: "plan_delivered",
+    ref: "1",
+    input: { planPath: "/w/.pi/plans/q.md", planHash: "qh", reviewVerdict: "approved" },
+    at: 13,
+  });
+  assert.equal(refused.ok, false);
+});
+
+test("an explicit interruption keeps the operation and restores", () => {
+  const base = createDirectorSupervisorRecord(run());
+  const admitted = reduceDirectorSupervisor(base, {
+    type: "operation_admitted",
+    key: key(),
+    at: 2,
+  });
+  assert.equal(admitted.ok, true);
+  if (!admitted.ok) return;
+  const interrupted = reduceDirectorSupervisor(admitted.record, {
+    type: "run_interruption_recorded",
+    reason: "passive restore",
+    at: 3,
+  });
+  assert.equal(interrupted.ok, true);
+  if (!interrupted.ok) return;
+  assert.equal(interrupted.record.run.phase, "interrupted");
+  // No hold is set: an active operation may not coexist with one.
+  assert.equal(interrupted.record.hold, undefined);
+  // An interruption is not an abort: the stranded intent is preserved.
+  assert.equal(
+    interrupted.record.activeOperation?.key.operationId,
+    "op-1",
+  );
+  assert.equal(restoreDirectorSupervisor(interrupted.record).kind, "restored");
+  // It is not a second interruption of a non-live run.
+  const again = reduceDirectorSupervisor(interrupted.record, {
+    type: "run_interruption_recorded",
+    reason: "again",
+    at: 4,
+  });
+  assert.equal(again.ok, false);
+});
+
+test("architecture: no legacy run-replacement writer on the Supervisor lane", () => {
+  const source = fs.readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const marker = "function commitDirectorRun(";
+  const start = source.indexOf(marker);
+  assert.ok(start >= 0, "commitDirectorRun exists");
+  const end = source.indexOf("\n  function ", start + marker.length);
+  assert.ok(end > start, "the function body is bounded");
+  const body = source.slice(start, end);
+  // The Supervisor branch ends in the hard refusal: no persist, no envelope.
+  assert.match(body, /HARD REFUSAL/);
+  assert.doesNotMatch(body, /persistState\(/);
+  assert.doesNotMatch(body, /encodeDirectorSupervisorEnvelope\(/);
 });

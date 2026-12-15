@@ -29,6 +29,12 @@
  * Type-only imports: this module stays testable without a host or filesystem.
  */
 
+import {
+  canonicalRosterIdentity,
+  validateRosterProposal,
+} from "./director-start.ts";
+import { planHash } from "./utils.ts";
+
 export const HANDOFF_DECISION_VERSION = 3 as const;
 /** The version that carried recommendation fields; still readable. */
 export const HANDOFF_DECISION_VERSION_V2 = 2 as const;
@@ -118,12 +124,29 @@ export type HandoffRoute =
   | { kind: "orchestrator-prepare"; planPath: string; decisionId: string; runHint: string }
   | { kind: "director-start"; planPath: string; decisionId: string };
 
+/**
+ * The ordered milestone roster proposed beside the plan body at authoring
+ * time. It carries no executable authority: it is bound to the exact body
+ * bytes and can only be used after the human approves the pair.
+ */
+export interface HandoffDirectorRoster {
+  version: 1;
+  /** sha256 of the ordered, normalized material fields. */
+  rosterSha256: string;
+  /** `planHash` of the exact plan/roadmap bytes it was proposed beside. */
+  bodyHash: string;
+  count: number;
+  milestones: Array<{ text: string; notes?: string }>;
+}
+
 export interface HandoffDecision {
   version: typeof HANDOFF_DECISION_VERSION;
   decisionId: string;
   planPath: string;
   /** Digest of the exact plan content the user was shown. */
   planHash: string;
+  /** The roster proposed beside that exact body, when authored. */
+  roster?: HandoffDirectorRoster;
   /** Session/branch identity the decision belongs to. */
   sessionRef: string;
   reviewCycleId: number;
@@ -351,6 +374,22 @@ export function approveHandoffPlan(
   if (input.planHash !== undefined && input.planHash !== decision.planHash) {
     return { ok: false, code: "invalid", error: "the plan changed after it was shown" };
   }
+  if (decision.roster !== undefined) {
+    // Bind the exact ordered roster identity to the exact body identity the
+    // human is approving; a roster-only or body-only revision never approves.
+    const identity = canonicalRosterIdentity(decision.roster.milestones);
+    if (
+      identity.sha256 !== decision.roster.rosterSha256 ||
+      identity.count !== decision.roster.count ||
+      decision.roster.bodyHash !== decision.planHash
+    ) {
+      return {
+        ok: false,
+        code: "invalid",
+        error: "the roster no longer matches the exact plan that was shown",
+      };
+    }
+  }
   return {
     ok: true,
     decision: {
@@ -413,6 +452,61 @@ export function selectHandoffDestination(
 }
 
 /** True when this event still describes the decision (path + content + cycle). */
+/**
+ * Whether a proposed roster may travel with this exact body.
+ *
+ * It must belong to the same body identity; and when that body was reviewed,
+ * the roster itself must be the one the review entitled (a roster-only
+ * revision invalidates the entitlement). When the body was not reviewed the
+ * proposal is still shown, because the human gate is the authority.
+ */
+export function directorRosterEntitled(input: {
+  bodyHash: string;
+  bodyReviewed: boolean;
+  roster:
+    | { bodyHash: string; rosterSha256: string; reviewedSha256?: string }
+    | undefined;
+}): boolean {
+  const roster = input.roster;
+  if (roster === undefined) return false;
+  if (roster.bodyHash !== input.bodyHash) return false;
+  if (!input.bodyReviewed) return true;
+  return roster.reviewedSha256 === roster.rosterSha256;
+}
+
+/**
+ * Attach a validated roster to the decision that presents the exact plan
+ * body beside it. The roster stays a proposal: it carries no executable
+ * authority and the body digest binds it to the bytes the human saw.
+ */
+export function attachDirectorRoster(
+  decision: HandoffDecision,
+  roster: readonly { text: string; notes?: string }[],
+  body: string,
+  caps: { maxMilestones: number },
+):
+  | { ok: true; decision: HandoffDecision }
+  | { ok: false; reason: string } {
+  const proposal = validateRosterProposal(roster, caps);
+  if (!proposal.ok) return proposal;
+  return {
+    ok: true,
+    decision: {
+      ...decision,
+      roster: {
+        version: 1,
+        rosterSha256: proposal.identity.sha256,
+        bodyHash: planHash(body),
+        count: proposal.identity.count,
+        milestones: roster.map((entry) => ({
+          text: entry.text,
+          ...(entry.notes === undefined ? {} : { notes: entry.notes }),
+        })),
+      },
+    },
+  };
+}
+
 export function handoffDecisionMatches(
   decision: HandoffDecision,
   input: { planPath?: string; planHash?: string; reviewCycleId?: number },
@@ -772,6 +866,53 @@ function parseV2Decision(raw: Record<string, unknown>): HandoffDecision | undefi
   return parseDecisionBody(raw);
 }
 
+/** Bounded codec for the optional authoring roster; malformed rejects it. */
+function parseDirectorRoster(raw: unknown): HandoffDirectorRoster | undefined {
+  if (!isRecord(raw) || raw.version !== 1) return undefined;
+  const isHash = (value: unknown): value is string =>
+    typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  if (!isHash(raw.rosterSha256)) return undefined;
+  if (
+    typeof raw.bodyHash !== "string" ||
+    raw.bodyHash.length === 0 ||
+    raw.bodyHash.length > 128
+  ) {
+    return undefined;
+  }
+  if (
+    typeof raw.count !== "number" ||
+    !Number.isInteger(raw.count) ||
+    raw.count < 1 ||
+    raw.count > 50
+  ) {
+    return undefined;
+  }
+  if (!Array.isArray(raw.milestones) || raw.milestones.length !== raw.count) {
+    return undefined;
+  }
+  const milestones: Array<{ text: string; notes?: string }> = [];
+  for (const entry of raw.milestones) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.text !== "string" ||
+      entry.text.length === 0
+    ) {
+      return undefined;
+    }
+    milestones.push({
+      text: entry.text,
+      ...(typeof entry.notes === "string" ? { notes: entry.notes } : {}),
+    });
+  }
+  return {
+    version: 1,
+    rosterSha256: raw.rosterSha256,
+    bodyHash: raw.bodyHash,
+    count: raw.count,
+    milestones,
+  };
+}
+
 function parseDecisionBody(raw: Record<string, unknown>): HandoffDecision | undefined {
   if (!isState(raw.state)) return undefined;
   const identity = parseIdentity(raw);
@@ -786,9 +927,13 @@ function parseDecisionBody(raw: Record<string, unknown>): HandoffDecision | unde
 
   const approval = parseApproval(raw.approval);
   const selection = parseSelection(raw.selection);
+  // A malformed PRESENT roster rejects the whole decision; absent is history.
+  const roster = raw.roster === undefined ? undefined : parseDirectorRoster(raw.roster);
+  if (raw.roster !== undefined && roster === undefined) return undefined;
   return {
     version: HANDOFF_DECISION_VERSION,
     ...identity,
+    ...(roster === undefined ? {} : { roster }),
     reviewOwned: raw.reviewOwned === true,
     ...(destination ? { destination } : {}),
     state: raw.state,

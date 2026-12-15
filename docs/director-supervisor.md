@@ -243,3 +243,36 @@ collision; a new attempt now starts at the beginning of its own branch.
 Status of the engineering handoff: **ENGINEERING COMPLETE (opt-in candidate) /
 LIVE ACCEPTANCE BLOCKED / NOT PRODUCTION READY**. The operator checklist above
 is unchanged and NOT RUN.
+
+## Row 9 architecture inventory (2026-12-14)
+
+The Supervisor lane was re-inventoried against the legacy lane before any
+deletion. Full table, owners and line anchors:
+`docs/verification-2026-12-14-supervisor-architecture.md`.
+
+- **One authority.** `directorSupervisorRecord` is the canonical record;
+  `directorRun` is a derived view kept equal to `record.run` while bound.
+  `commitDirectorRun` refuses a Supervisor-lane replacement and never persists;
+  the only persistence is the runtime store append (`persistState` with the
+  encoded envelope).
+- **One queue.** The runtime serializes mutations on one tail and effects on
+  one mailbox. Host progression is one coalesced microtask drain; a signal
+  during a tick is a recheck, not a second driver.
+- **One decision channel.** `recordSupervisorDecision` is the only producer of
+  `decision_recorded`; the legacy wake chain is fenced on the Supervisor lane
+  and only the committed delivery effect may bypass that fence.
+- **Legacy producers retained.** `directorAutoStop` and
+  `stopDirectorAutomaticRepetition` are still reachable on the Supervisor lane
+  and feed status/overlay text. They were NOT gated or deleted: that needs a
+  completed positive/negative parity trace, and the acceptance-loop matrix is
+  still NOT RUN. The settlement observer (`directorContinuation`) is shared by
+  both lanes, not a Supervisor duplicate.
+- **Guard.** `supervisor-architecture.test.ts` proves the four invariants
+  (zero reachable reducer bypasses, one durable decision channel, no Runtime
+  replacement per revision, no independent recovery driver).
+- **Correction, not rewrite.** The 2026-12-14 paragraph above says 14
+  `supervisorApply` sites, 30 engine gates and 11 wake sites; the current tree
+  measures 51, 67 and 10 (66 `commitDirectorRun` sites unchanged). The earlier
+  figures remain as history.
+- Only the never-read `DIRECTOR_SUPERVISOR_MAX_DECISIONS` export was deleted.
+  The engine remains opt-in and the rollback lane intact.

@@ -162,6 +162,8 @@ export interface DirectorToolPorts {
   eligibility(name: DirectorToolName): string | undefined;
   start(input: {
     milestones: Array<{ text: string; notes?: string }>;
+    /** Body identity the roster was proposed beside at the human gate. */
+    rosterBodyHash?: string;
   }): Promise<DirectorToolResult>;
   dispatch(): Promise<DirectorToolResult>;
   answer(input: {

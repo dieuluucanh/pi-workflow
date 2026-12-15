@@ -113,10 +113,13 @@ test("authoring: Tab enters a VISIBLE Director that carries Plan tools", async (
     const active = b.pi.getActiveTools();
     assert.ok(active.includes("plan_revision_done"), "Plan's revision tool is active");
     assert.ok(active.includes("workflow_todo"));
-    assert.equal(
-      active.some((name) => name.startsWith("director_")),
-      false,
-      "no Director instruments before a validated run",
+    // The one deliberate exception: the non-executing roster proposal
+    // surface. Every Director INSTRUMENT (anything that acts on a run) stays
+    // inactive before a validated run.
+    assert.deepEqual(
+      active.filter((name) => name.startsWith("director_")),
+      ["director_propose_roster"],
+      "only the authoring proposal surface is active before a validated run",
     );
     // Mode entry starts no work.
     assert.deepEqual(b.pi.sent, []);
@@ -951,7 +954,7 @@ test("profile editor: Director tab precedes Planner and Default stays last", asy
   }
 });
 
-test("handoff: engine=supervisor pins the run and persists the v3 envelope", async () => {
+test("handoff: engine=supervisor refuses to start without the approved pair", async () => {
   const b = await boot({ hasUI: true, customAnswer: approveAnswer() });
   try {
     fs.mkdirSync(path.join(b.cwd, ".pi"), { recursive: true });
@@ -972,10 +975,9 @@ test("handoff: engine=supervisor pins the run and persists the v3 envelope", asy
       .reverse()
       .find((item) => item.type === "workflow");
     const envelope = (entry?.data as { directorRun?: any })?.directorRun;
-    assert.equal(envelope?.version, 3, "the canonical envelope is persisted");
-    assert.equal(envelope?.engine, "supervisor");
-    assert.match(String(envelope?.record?.run?.runId), /^director-/);
-    assert.equal(envelope?.record?.run?.phase, "ready");
+    // A missing pair starts nothing: no Supervisor run is created. The v3
+    // envelope itself is covered by the Supervisor admission tests.
+    assert.equal(envelope, null, "no Supervisor run without the roster");
     // The legacy mechanical start prompt is not sent over the Supervisor lane.
     assert.equal(
       followUps(b.pi).some((send) =>

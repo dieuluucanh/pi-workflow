@@ -14,6 +14,7 @@
     "director_delegate_review",
     "director_dispatch",
     "director_feedback",
+    "director_propose_roster",
     "director_resume",
     "director_retry",
     "director_review",

@@ -6,6 +6,7 @@ agent/memory/
 sessions/
 agent/checkpoints/
 checkpoints/
+.pty-check/
 # dependencies — ignore at any depth (workflow, npm, future extensions)
 **/node_modules/
 # jiti / build caches

@@ -237,6 +237,8 @@ export interface ReviewPriorRound {
 export interface RunRoundInput {
   planText: string;
   planPath: string;
+  /** The ordered roster proposed beside the plan body, rendered to the Reviewer. */
+  rosterContext?: string;
   round: number;
   /** Findings from the previous round, so pass 2 can assert they were fixed. */
   previousFindings?: ReviewFinding[];
@@ -427,6 +429,8 @@ export function renderPriorRoundSection(
 export function buildPass1Prompt(input: {
   planPath: string;
   planText: string;
+  /** The ordered roster proposed beside the plan body, when authored. */
+  rosterContext?: string;
   reviewPrompt: string;
   contextBlock: string;
   /** Planner-context manifest (step 8): inventory + recon, trusted by default. */
@@ -511,6 +515,18 @@ export function buildPass1Prompt(input: {
     input.planText,
     "```",
   );
+
+  if (input.rosterContext?.trim()) {
+    parts.push(
+      "",
+      "## Milestone roster proposed beside the plan",
+      "",
+      input.rosterContext.trim(),
+      "",
+      "Audit its coverage, order and consistency with the plan body. It carries",
+      "no execution authority; the human approves the exact pair.",
+    );
+  }
 
   if (input.previousFindings && input.previousFindings.length > 0) {
     parts.push(
@@ -1739,6 +1755,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       const pass1Prompt = buildPass1Prompt({
         planPath: input.planPath,
         planText: originalPlan,
+        ...(input.rosterContext === undefined
+          ? {}
+          : { rosterContext: input.rosterContext }),
         reviewPrompt: deps.promptText(),
         contextBlock: renderReviewContextBlock(deps.contextEntries(), {
           // Step 7 — diet default (settings-overridable).
