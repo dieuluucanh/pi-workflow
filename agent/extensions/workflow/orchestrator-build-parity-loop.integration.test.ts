@@ -207,6 +207,25 @@ test("a required failure repairs once, passes, and the row is accepted", async (
     });
     assert.equal(accepted.details.code, undefined);
     assert.match(accepted.text, /accepted/i);
+    // The accepted-and-commit result carries the bounded next action, and the
+    // accept never launches a child itself.
+    assert.match(accepted.text, /Next: /);
+    assert.equal(typeof accepted.details.next, "string");
+    const createdBefore = b.fake.created.length;
+    const stale = await callTool(b, "orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: run?.runId,
+      expectedAttemptId: attempt?.attemptId,
+      expectedRevision: row?.revision,
+      evidenceSummary: "a second accept must be refused",
+      reviews: [],
+    });
+    assert.ok(stale.details.code, "a stale/repeated accept returns a refusal");
+    assert.equal(
+      b.fake.created.length,
+      createdBefore,
+      "accept never launches a child",
+    );
   } finally {
     await b.cleanup();
   }

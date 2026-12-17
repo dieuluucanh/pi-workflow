@@ -272,7 +272,7 @@ test("Direct Build: pause records a blocker and leaves the list untouched", asyn
     void before;
     const result: any = await booted.pi.tools.workflow_todo!.execute(
       "pause",
-      { action: "pause", text: "waiting for the CI credential", step: 2 },
+      { action: "pause", text: "waiting for the CI credential", step: 2, nextAction: "Configure CI access locally and reply Ready." },
       undefined,
       undefined,
       booted.ctx,
@@ -288,6 +288,10 @@ test("Direct Build: pause records a blocker and leaves the list untouched", asyn
 
     const boundary = await runBoundary(booted.pi, booted.ctx, stopTurn());
     assert.equal(boundary.continue, false, "a reported blocker stops the loop");
+    assert.ok(booted.notifies.some(({ message }) =>
+      message.includes("Row 2") && message.includes("Configure CI access locally and reply Ready.") &&
+      message.includes("Reply in Build"),
+    ));
   } finally {
     await booted.cleanup();
   }
@@ -410,6 +414,139 @@ test("Direct Build: an unmatched kickoff is blocked, not armed", async () => {
       ),
       "the blocked state is visible once",
     );
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: an empty list + same-run publication arms with the named plan", async () => {
+  const booted = await boot();
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    const planPath = path.join(booted.cwd, ".pi", "plans", "fixture-plan.md");
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(planPath, "# Plan: fixture\n\n## Steps\n\n1. alpha\n2. beta\n");
+    await booted.pi.emit(
+      "input",
+      {
+        text: `${planPath}\npls continue working on this plan`,
+        source: "interactive",
+      },
+      booted.ctx,
+    );
+    await booted.seedTodos([{ text: "row one" }, { text: "row two" }]);
+    const boundary = await runBoundary(booted.pi, booted.ctx, stopTurn());
+    assert.equal(boundary.continue, true, "same-run publication arms");
+    const entry = booted
+      .entriesOf("workflow-build-continuation")
+      .at(-1) as any;
+    assert.equal(entry?.data?.planPath, planPath, "the arm records the named plan");
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: implementation-complete verification recovery names the open check", async () => {
+  const booted = await boot();
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    const planPath = path.join(booted.cwd, ".pi", "plans", "verify-plan.md");
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(
+      planPath,
+      "# Plan: fixture\n\n## Verification\n\n```bash\nnode check.mjs\n```\n",
+    );
+    await booted.seedTodos([{ text: "row one", status: "completed" }]);
+    await booted.pi.emit(
+      "input",
+      {
+        text: `${planPath}\npls continue working on this plan`,
+        source: "interactive",
+      },
+      booted.ctx,
+    );
+    const outcomes = [
+      await runBoundary(booted.pi, booted.ctx, stopTurn()),
+      await runBoundary(booted.pi, booted.ctx, stopTurn()),
+      await runBoundary(booted.pi, booted.ctx, stopTurn()),
+    ];
+    assert.deepEqual(
+      outcomes.map((turn) => turn.continue),
+      [true, true, false],
+    );
+    assert.ok(
+      booted.notifies.some(
+        (note) =>
+          note.message.includes("verification-stalled") &&
+          note.message.includes("node check.mjs") &&
+          note.message.includes("Implementation is complete"),
+      ),
+      "the recovery stop names the open check and distinguishes implementation completion",
+    );
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: the bound plan is immutable during Build; other plan files stay writable", async () => {
+  const booted = await boot();
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    const planPath = path.join(booted.cwd, ".pi", "plans", "bound-plan.md");
+    fs.mkdirSync(path.dirname(planPath), { recursive: true });
+    fs.writeFileSync(planPath, "# Plan: fixture\n\n## Steps\n\n1. alpha\n");
+    await booted.seedTodos([{ text: "row one" }]);
+    await booted.pi.emit(
+      "input",
+      { text: `${planPath}\npls continue working on this plan`, source: "interactive" },
+      booted.ctx,
+    );
+    const boundResults = (await booted.pi.emit(
+      "tool_call",
+      { toolName: "write", input: { path: planPath, content: "changed" } },
+      booted.ctx,
+    )) as any[];
+    assert.ok(
+      boundResults.some((result) => result?.block === true),
+      "a Builder write to the bound plan is refused",
+    );
+    const otherPath = path.join(booted.cwd, ".pi", "plans", "other-plan.md");
+    const otherResults = (await booted.pi.emit(
+      "tool_call",
+      { toolName: "write", input: { path: otherPath, content: "other" } },
+      booted.ctx,
+    )) as any[];
+    assert.ok(
+      !otherResults.some((result) => result?.block === true),
+      "other plan files are not blocked by the bound-plan guard",
+    );
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: an ambiguous plan prompt does not authorize execution", async () => {
+  const booted = await boot();
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    const planA = path.join(booted.cwd, ".pi", "plans", "a.md");
+    const planB = path.join(booted.cwd, ".pi", "plans", "b.md");
+    fs.mkdirSync(path.dirname(planA), { recursive: true });
+    fs.writeFileSync(planA, "# A\n");
+    fs.writeFileSync(planB, "# B\n");
+    await booted.seedTodos([{ text: "row one" }]);
+    await booted.pi.emit(
+      "input",
+      { text: `continue ${planA} and ${planB}`, source: "interactive" },
+      booted.ctx,
+    );
+    assert.equal(
+      booted.entriesOf("workflow-build-continuation").length,
+      0,
+      "an ambiguous plan binding is not recorded as authorization",
+    );
+    const boundary = await runBoundary(booted.pi, booted.ctx, stopTurn());
+    assert.equal(boundary.continue, false);
   } finally {
     await booted.cleanup();
   }

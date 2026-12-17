@@ -160,57 +160,109 @@ test("probe: ambiguous heredocs fail open to the finite deadline", () => {
   assert.equal(detectEmptyInterpreterProbe("python - <<'PY\nPY\n").kind, "unknown");
 });
 
-test("recovery: three native timeouts exhaust the request budget", () => {
+test("recovery: duplicate timeout is operation-scoped and does not globally trip", () => {
   const guard = createShellGuardRecovery();
-  assert.equal(
-    guard.recordFailure({ kind: "timeout", command: "a" }).action,
-    "continue",
-  );
+  const cmd = "python - <<'PY'\nPY\n";
+  const first = guard.recordFailure({
+    kind: "timeout",
+    command: cmd,
+    timeoutSeconds: 120,
+    effectiveMax: 900,
+  });
+  assert.equal(first.action, "continue");
+  assert.equal(first.scope, "operation");
+  assert.equal(first.suggestedTimeoutSeconds, 300);
   assert.equal(guard.isStopped(), false);
-  assert.equal(
-    guard.recordFailure({ kind: "timeout", command: "b" }).action,
-    "continue",
-  );
+
+  const same = guard.recordFailure({
+    kind: "timeout",
+    command: "python   -   <<'PY'\nPY\n",
+    timeoutSeconds: 300,
+    effectiveMax: 900,
+  });
+  assert.equal(same.action, "continue");
+  assert.equal(same.suggestedTimeoutSeconds, 750);
   assert.equal(guard.isStopped(), false);
-  const third = guard.recordFailure({ kind: "timeout", command: "c" });
+
+  const third = guard.recordFailure({
+    kind: "timeout",
+    command: cmd,
+    timeoutSeconds: 750,
+    effectiveMax: 900,
+  });
   assert.equal(third.action, "stop");
-  assert.equal(guard.isStopped(), true);
-  assert.match(guard.stoppedReason() ?? "", /3 shell timeouts/);
-});
-
-test("recovery: pre-launch refusals do not consume the timeout budget", () => {
-  const guard = createShellGuardRecovery();
-  assert.equal(
-    guard.recordFailure({ kind: "empty-probe", command: "a" }).action,
-    "continue",
-  );
-  assert.equal(
-    guard.recordFailure({ kind: "invalid-timeout", command: "b" }).action,
-    "continue",
-  );
-  assert.equal(guard.snapshot().failures, 0);
+  assert.equal(third.scope, "operation");
+  assert.equal(third.exhausted, true);
   assert.equal(guard.isStopped(), false);
 });
 
-test("recovery: reset clears the request budget", () => {
+test("recovery: invocation-scoped malformed requests never disable shell", () => {
   const guard = createShellGuardRecovery();
-  guard.recordFailure({ kind: "timeout", command: "a" });
-  guard.recordFailure({ kind: "timeout", command: "b" });
-  guard.recordFailure({ kind: "timeout", command: "c" });
-  assert.equal(guard.isStopped(), true);
-  guard.reset();
-  assert.deepEqual(guard.snapshot(), { failures: 0, stopped: false, kinds: [] });
-  assert.equal(
-    guard.recordFailure({ kind: "timeout", command: "a" }).action,
-    "continue",
-  );
+  const first = guard.recordFailure({ kind: "empty-probe", command: "a" });
+  assert.equal(first.action, "stop");
+  assert.equal(first.scope, "invocation");
+  const second = guard.recordFailure({ kind: "invalid-timeout", command: "b" });
+  assert.equal(second.action, "stop");
+  assert.equal(second.scope, "invocation");
+  assert.equal(guard.isStopped(), false);
+  // A different legitimate operation is unaffected.
+  const timeout = guard.recordFailure({
+    kind: "timeout",
+    command: "npm test",
+    timeoutSeconds: 120,
+    effectiveMax: 900,
+  });
+  assert.equal(timeout.action, "continue");
+  assert.equal(guard.isStopped(), false);
 });
 
-test("recovery: timeout guidance is per-call, never a quarantine", () => {
-  const text = shellFailureGuidance("timeout");
-  assert.match(text, /process tree/);
-  assert.match(text, /next shell call is allowed/i);
-  assert.doesNotMatch(text, /quarantined/i);
+test("recovery: an adopted restriction blocks without a new failure and survives reset", () => {
+  const guard = createShellGuardRecovery();
+  guard.quarantine({ reason: "restored shell quarantine", command: "npm test", at: 7 });
+  assert.equal(guard.isStopped(), true);
+  assert.match(guard.stoppedReason() ?? "", /restored shell quarantine/);
+  guard.reset();
+  assert.equal(guard.isStopped(), true, "reset must not erase explicit restrictions/hazards");
+  assert.equal(guard.restrictions().length, 1);
+});
+
+test("recovery: reset clears eligible operation history", () => {
+  const guard = createShellGuardRecovery();
+  const input = { kind: "timeout" as const, command: "a", timeoutSeconds: 120, effectiveMax: 900 };
+  guard.recordFailure(input);
+  guard.recordFailure({ ...input, timeoutSeconds: 300 });
+  guard.recordFailure({ ...input, timeoutSeconds: 750 });
+  assert.ok(guard.operations().some((op) => op.exhausted));
+  guard.reset();
+  assert.equal(guard.operations().length, 0);
+  assert.equal(guard.snapshot().failures, 0);
+  assert.equal(guard.recordFailure(input).action, "continue");
+});
+
+test("recovery: guidance never claims a replay or a rollback", () => {
+  const guard = createShellGuardRecovery();
+  const decision = guard.recordFailure({
+    kind: "timeout",
+    command: "x",
+    timeoutSeconds: 120,
+    effectiveMax: 900,
+  });
+  const text = shellFailureGuidance("timeout", decision);
+  assert.match(text, /partial effects/);
+  assert.match(text, /Do not replay/);
+  assert.match(text, /Independent diagnostic commands remain available/);
+
+  guard.recordFailure({ kind: "timeout", command: "x", timeoutSeconds: 300, effectiveMax: 900 });
+  const stopped = guard.recordFailure({
+    kind: "timeout",
+    command: "x",
+    timeoutSeconds: 750,
+    effectiveMax: 900,
+  });
+  const stoppedText = shellFailureGuidance("timeout", stopped);
+  assert.match(stoppedText, /this operation is exhausted/);
+  assert.match(stoppedText, /Independent shell commands remain available/);
+  assert.doesNotMatch(stoppedText, /quarantined this execution/);
 });
 
 test("fingerprint: whitespace-normalized and bounded", () => {

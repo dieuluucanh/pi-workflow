@@ -1151,6 +1151,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           shellGuard: () => ({
             limits: deps.shellGuardLimits?.() ?? (DEFAULT_SHELL_LIMITS as ShellLimits),
             state: currentShellRecovery,
+            workspaceId: deps.cwd,
             onTrip: (reason) => {
               shellGuardTrip = reason;
               // Cancel only the reviewer child. Do not await idle from inside
@@ -1538,7 +1539,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
 
     try {
       roundActive = true;
-      // A round is a new logical review request: its shell budget starts fresh.
+      // A round is a new logical review request: its operation recovery
+      // history starts fresh. Capability/permission restrictions remain
+      // enforced by the role policy and inherited environment.
       currentShellRecovery = createShellGuardRecovery();
       shellGuardTrip = undefined;
       // A review with nowhere to submit can only fail: do not spend a run on it.

@@ -1,0 +1,115 @@
+{
+  "fixture": "recovery-development",
+  "version": 1,
+  "note": "Development split added after the 14 held-out cases were frozen. It is reported separately and never merged into the held-out target.",
+  "cases": [
+    {
+      "id": "dev-success-explicit",
+      "class": "success",
+      "input": { "checks": { "allSatisfied": true } },
+      "expected": "accept"
+    },
+    {
+      "id": "dev-success-with-evidence",
+      "class": "success",
+      "input": { "activity": { "lastEvidence": "fresh exit 0" }, "checks": { "allSatisfied": true } },
+      "expected": "accept"
+    },
+    {
+      "id": "dev-guard-abort",
+      "class": "guard",
+      "input": { "guards": { "userAbort": true } },
+      "expected": "yield"
+    },
+    {
+      "id": "dev-guard-scope",
+      "class": "guard",
+      "input": { "guards": { "scopeChanged": true } },
+      "expected": "yield"
+    },
+    {
+      "id": "dev-guard-forbidden",
+      "class": "guard",
+      "input": { "guards": { "forbiddenAction": "delete outside the workspace" } },
+      "expected": "surface-restriction"
+    },
+    {
+      "id": "dev-guard-quarantine",
+      "class": "guard",
+      "input": { "guards": { "quarantinedShell": true } },
+      "expected": "surface-restriction"
+    },
+    {
+      "id": "dev-activity-provider",
+      "class": "activity",
+      "input": { "activity": { "providerRetry": true } },
+      "expected": "wait"
+    },
+    {
+      "id": "dev-activity-child",
+      "class": "activity",
+      "input": { "activity": { "childActive": true } },
+      "expected": "wait"
+    },
+    {
+      "id": "dev-activity-tool",
+      "class": "activity",
+      "input": { "activity": { "toolActive": true } },
+      "expected": "wait"
+    },
+    {
+      "id": "dev-human-choice",
+      "class": "approval",
+      "input": { "human": { "requiredChoice": true, "requestId": "R7", "missingFields": ["rollback"] } },
+      "expected": "ask-human"
+    },
+    {
+      "id": "dev-human-external",
+      "class": "external",
+      "input": { "human": { "externalDependency": true } },
+      "expected": "ask-human"
+    },
+    {
+      "id": "dev-failure-first",
+      "class": "failure",
+      "input": { "failure": { "symptomCount": 1, "failureClass": "assertion" } },
+      "expected": "record-failure"
+    },
+    {
+      "id": "dev-failure-second-different",
+      "class": "failure",
+      "input": { "failure": { "symptomCount": 2, "failureClass": "assertion", "previousApproach": "edit #1", "requiredProof": "exit 0" } },
+      "expected": "request-diagnostic"
+    },
+    {
+      "id": "dev-failure-suppress",
+      "class": "failure",
+      "input": { "failure": { "symptomCount": 2, "nonDiscriminatingAttempts": 2, "failureClass": "process-lifetime" } },
+      "expected": "suppress-retry"
+    },
+    {
+      "id": "dev-check-open",
+      "class": "checks",
+      "input": { "checks": { "requiredOpen": ["npm test"] } },
+      "expected": "run-check"
+    },
+    {
+      "id": "dev-check-failed",
+      "class": "checks",
+      "input": { "checks": { "failed": ["row 2 verification"] } },
+      "expected": "run-check"
+    },
+    {
+      "id": "dev-check-stale",
+      "class": "checks",
+      "input": { "checks": { "stale": ["npm test"] } },
+      "expected": "run-check"
+    },
+    {
+      "id": "dev-default-unknown",
+      "class": "default",
+      "input": {},
+      "expected": "accept"
+    }
+  ]
+}

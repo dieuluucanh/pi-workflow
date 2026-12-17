@@ -153,8 +153,8 @@ test("guard: project settings can tune both limits", async () => {
   }
 });
 
-test("guard: an invalid timeout is refused without consuming the timeout budget", async () => {
-  const { pi, ctx, cleanup } = await boot();
+test("guard: two malformed requests only refuse their invocations; independent shell stays usable", async () => {
+  const { pi, ctx, fake, cleanup } = await boot();
   try {
     const invalid = await callTool(pi, ctx, "bash", "bad", {
       command: "npm test",
@@ -163,52 +163,85 @@ test("guard: an invalid timeout is refused without consuming the timeout budget"
     assert.equal(invalid.block?.block, true);
     assert.match(String(invalid.block?.reason), /greater than 0/);
 
-    const after = await callTool(pi, ctx, "bash", "after", {
+    const invalid2 = await callTool(pi, ctx, "bash", "next", {
+      command: "pnpm test",
+      timeout: 0,
+    });
+    assert.equal(invalid2.block?.block, true);
+    assert.match(String(invalid2.block?.reason), /greater than 0/);
+    assert.doesNotMatch(lastNotice(fake.notifies), /quarantined/);
+    assert.equal(fake.aborts(), 0);
+
+    const healthy = await callTool(pi, ctx, "bash", "after", {
       command: "grep -n foo bar.ts",
     });
-    assert.equal(after.block, undefined);
-    assert.equal(after.input.timeout, 120);
+    assert.equal(healthy.block, undefined);
+    assert.equal(healthy.input.timeout, 120);
+    const nonShell = await callTool(pi, ctx, "workflow_todo", "after-nonshell", {
+      action: "list",
+    });
+    assert.equal(nonShell.block, undefined);
   } finally {
     cleanup();
   }
 });
 
-test("guard: a timeout gets per-call guidance; three exhaust the request budget", async () => {
+test("guard: two timeouts get bounded operation guidance; no global quarantine", async () => {
   const { pi, ctx, fake, cleanup } = await boot();
   try {
-    for (const id of ["t1", "t2", "t3"]) {
-      assert.equal(
-        (await callTool(pi, ctx, "bash", id, { command: "npm test" })).block,
-        undefined,
-      );
-      const patch = (
-        await pi.emit(
-          "tool_result",
-          {
-            type: "tool_result",
-            toolName: "bash",
-            toolCallId: id,
-            isError: true,
-            durationMs: 120_000,
-            content: [
-              { type: "text", text: "partial output\n\nCommand timed out after 120 seconds" },
-            ],
-          },
-          ctx,
-        )
-      )
-        .filter((r: any) => r !== undefined)
-        .at(-1) as any;
-      assert.equal(patch.isError, true);
-      assert.match(patch.content.at(-1).text, /next shell call is allowed/i);
-      assert.doesNotMatch(patch.content.at(-1).text, /quarantined/i);
-    }
+    const command = "npm test";
+    assert.equal(
+      (await callTool(pi, ctx, "bash", "t1", { command })).block,
+      undefined,
+    );
+
+    const first = await pi.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: "t1",
+        isError: true,
+        durationMs: 120_000,
+        content: [
+          { type: "text", text: "partial output\n\nCommand timed out after 120 seconds" },
+        ],
+      },
+      ctx,
+    );
+    const firstPatch = first.filter((r: any) => r !== undefined).at(-1) as any;
+    assert.match(firstPatch.content.at(-1).text, /Do not replay/);
+    assert.match(firstPatch.content.at(-1).text, /timeout 300s/);
+    assert.equal(firstPatch.isError, true);
     assert.equal(fake.aborts(), 0);
-    const after = await callTool(pi, ctx, "bash", "after", {
+
+    assert.equal(
+      (await callTool(pi, ctx, "bash", "t2", { command })).block,
+      undefined,
+    );
+    const second = await pi.emit(
+      "tool_result",
+      {
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: "t2",
+        isError: true,
+        durationMs: 120_000,
+        content: [{ type: "text", text: "Command timed out after 120 seconds" }],
+      },
+      ctx,
+    );
+    const secondPatch = second.filter((r: any) => r !== undefined).at(-1) as any;
+    assert.match(secondPatch.content.at(-1).text, /timeout 750s/);
+    assert.doesNotMatch(secondPatch.content.at(-1).text, /quarantined/);
+    assert.doesNotMatch(lastNotice(fake.notifies), /quarantined/);
+    assert.equal(fake.aborts(), 0);
+
+    // Independent diagnostic stays usable after two unrelated timeouts.
+    const diag = await callTool(pi, ctx, "bash", "diag", {
       command: "grep -n foo bar.ts",
     });
-    assert.equal(after.block?.block, true);
-    assert.match(String(after.block?.reason), /timeout budget is exhausted/);
+    assert.equal(diag.block, undefined);
     const nonShell = await callTool(pi, ctx, "read", "after-timeout", {
       path: "README.md",
     });
@@ -243,79 +276,67 @@ test("guard: a user abort is not a qualifying failure", async () => {
   }
 });
 
-test("guard: a new idle user prompt resets the timeout budget; a steer or extension message does not", async () => {
+test("guard: a new idle user prompt clears eligible recovery history but not active hazards", async () => {
   const { pi, ctx, fake, cleanup } = await boot();
   try {
-    for (const id of ["r1", "r2", "r3"]) {
-      await callTool(pi, ctx, "bash", id, { command: "npm test" });
-      await pi.emit(
-        "tool_result",
-        {
-          type: "tool_result",
-          toolName: "bash",
-          toolCallId: id,
-          isError: true,
-          content: [{ type: "text", text: "Command timed out after 120 seconds" }],
-        },
-        ctx,
-      );
-    }
-    assert.match(
-      String(
-        (await callTool(pi, ctx, "bash", "r4", { command: "grep x f" })).block
-          ?.reason,
-      ),
-      /timeout budget is exhausted/,
-    );
-
-    await pi.emit(
-      "input",
-      { text: "steer", source: "interactive", streamingBehavior: "steer" },
-      ctx,
-    );
-    assert.match(
-      String(
-        (await callTool(pi, ctx, "bash", "r5", { command: "grep x f" })).block
-          ?.reason,
-      ),
-      /timeout budget is exhausted/,
-    );
-
-    await pi.emit(
-      "input",
-      { text: "new task", source: "extension" },
-      ctx,
-    );
-    assert.match(
-      String(
-        (await callTool(pi, ctx, "bash", "r6", { command: "grep x f" })).block
-          ?.reason,
-      ),
-      /timeout budget is exhausted/,
-    );
-
-    await pi.emit("input", { text: "new task", source: "interactive" }, ctx);
-    const fresh = await callTool(pi, ctx, "bash", "r7", {
+    // Two malformed invocations are invocation-scoped; no global latch exists.
+    await callTool(pi, ctx, "bash", "r1", { command: "false", timeout: 0 });
+    await callTool(pi, ctx, "bash", "r2", { command: "false", timeout: 0 });
+    const stillHealthy = await callTool(pi, ctx, "bash", "r3", {
       command: "grep x f",
     });
-    assert.equal(fresh.block, undefined);
-    assert.equal(fresh.input.timeout, 120);
+    assert.equal(stillHealthy.block, undefined);
+
+    // An end-only timeout cannot confirm cleanup and creates a workspace hazard.
+    await callTool(pi, ctx, "bash", "haz", { command: "npm test" });
+    await pi.emit(
+      "tool_execution_end",
+      {
+        type: "tool_execution_end",
+        toolName: "bash",
+        toolCallId: "haz",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Command timed out after 120 seconds" }],
+          isError: true,
+        },
+      },
+      ctx,
+    );
+    const blockedMutation = await callTool(pi, ctx, "bash", "r4", {
+      command: "npm install",
+    });
+    assert.equal(blockedMutation.block?.block, true);
+    assert.match(String(blockedMutation.block?.reason), /unconfirmed-cleanup/);
+
+    await pi.emit("input", { text: "new task", source: "interactive" }, ctx);
+    // A new prompt clears eligible recovery history, never an unresolved hazard.
+    const stillBlocked = await callTool(pi, ctx, "bash", "r5", {
+      command: "npm install",
+    });
+    assert.equal(stillBlocked.block?.block, true);
+    assert.match(String(stillBlocked.block?.reason), /unconfirmed-cleanup/);
+    const readOnly = await callTool(pi, ctx, "bash", "r6", {
+      command: "git status",
+    });
+    assert.equal(readOnly.block, undefined);
     assert.equal(fake.aborts(), 0);
   } finally {
     cleanup();
   }
 });
 
-test("guard: an inherited quarantine env is ignored", async () => {
+test("guard: an inherited quarantine env blocks shell after session reset", async () => {
   const previous = process.env.PI_SHELL_GUARD_QUARANTINED;
   process.env.PI_SHELL_GUARD_QUARANTINED = "1";
   const { pi, ctx, cleanup } = await boot();
   try {
-    const allowed = await callTool(pi, ctx, "bash", "inherited", {
+    const blocked = await callTool(pi, ctx, "bash", "inherited", {
       command: "grep -n foo bar.ts",
     });
-    assert.equal(allowed.block, undefined);
-    assert.equal(allowed.input.timeout, 120);
+    assert.equal(blocked.block?.block, true);
+    assert.match(String(blocked.block?.reason), /inherited from the parent/);
+    assert.match(String(blocked.block?.reason), /non-shell/);
   } finally {
     cleanup();
     if (previous === undefined) delete process.env.PI_SHELL_GUARD_QUARANTINED;
@@ -409,12 +430,12 @@ test("review_bash: a thrown timeout is observed by the reviewer guard", async ()
     {},
   );
   assert.equal((second as any).isError, true);
-  assert.equal(trips, 0);
+  assert.equal(trips, 0, "operation-local recovery never aborts the whole review");
   const secondText = (second as any).content
     .map((part: any) => (part?.type === "text" ? String(part.text) : ""))
     .join("\n");
-  assert.match(secondText, /next shell call is allowed/i);
-  assert.doesNotMatch(secondText, /quarantined/i);
+  assert.match(secondText, /timeout 750s/);
+  // Exhausting the unchanged operation does not suppress independent inspection.
   const third = await tool.execute(
     "3",
     { command: "npm test" },
@@ -423,7 +444,19 @@ test("review_bash: a thrown timeout is observed by the reviewer guard", async ()
     {},
   );
   assert.equal((third as any).isError, true);
-  assert.equal(trips, 1);
+  const exhaustedText = (third as any).content
+    .map((part: any) => (part?.type === "text" ? String(part.text) : ""))
+    .join("\n");
+  assert.match(exhaustedText, /exhausted/);
+  assert.equal(trips, 0);
+  const independent = await tool.execute(
+    "4",
+    { command: "git status" },
+    new AbortController().signal,
+    undefined,
+    {},
+  );
+  assert.equal((independent as any).isError, true, "builder stub throws timeout for every command");
 });
 
 test("review_bash: the isolated reviewer gets a finite timeout and the probe guard", async () => {
@@ -536,7 +569,7 @@ test("review_bash: safe sed and npx delegate; sed -i is refused", async () => {
   assert.equal(delegated.length, 2);
 });
 
-test("review_bash: a quarantined reviewer does not spawn another shell", async () => {
+test("review_bash: an active restriction blocks shell without spawning", async () => {
   const seen: Array<Record<string, unknown>> = [];
   const builder = (_cwd: string) => ({
     parameters: Type.Object({ command: Type.String(), timeout: Type.Optional(Type.Number()) }),
@@ -546,9 +579,11 @@ test("review_bash: a quarantined reviewer does not spawn another shell", async (
     },
   });
   const state = createShellGuardRecovery();
-  state.recordFailure({ kind: "timeout", command: "npm test" });
-  state.recordFailure({ kind: "timeout", command: "npm test" });
-  state.recordFailure({ kind: "timeout", command: "npm test" });
+  state.addRestriction({
+    provenance: "inherited-authorization",
+    reason: "inherited no-shell policy",
+    scope: "capability",
+  });
   const tool = createReviewBashTool(builder as never, {
     cwd: process.cwd(),
     log: () => {},
@@ -559,6 +594,7 @@ test("review_bash: a quarantined reviewer does not spawn another shell", async (
     shellGuard: () => ({
       limits: { defaultTimeoutSeconds: 120, maxTimeoutSeconds: 900 },
       state,
+      workspaceId: process.cwd(),
     }),
   });
   const result = await tool.execute(
@@ -569,6 +605,6 @@ test("review_bash: a quarantined reviewer does not spawn another shell", async (
     {},
   );
   assert.equal((result as any).isError, true);
-  assert.match(String((result as any).content[0].text), /timeout budget is exhausted/);
+  assert.match(String((result as any).content[0].text), /restricted/);
   assert.equal(seen.length, 0);
 });

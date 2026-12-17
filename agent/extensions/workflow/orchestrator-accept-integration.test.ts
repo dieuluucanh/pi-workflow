@@ -847,3 +847,39 @@ test("accept: an ordinary never-mode row advances and leaves row 2 eligible", as
     await b.cleanup();
   }
 });
+
+test("bridge: a settled child policy refusal becomes one bounded parent recovery entry", async () => {
+  const b = await boot({ gitRepo: true });
+  try {
+    await startRows(b, [{ text: "Row one" }]);
+    await callTool(b, "orchestrator_dispatch", {
+      rowRef: "1",
+      instructions: "Do row one.",
+    });
+    const child = currentChild(b);
+    child.emit({
+      type: "tool_execution_end",
+      toolCallId: "refusal-1",
+      toolName: "bash",
+      durationMs: 1,
+      isError: true,
+      result: {
+        content: [{ type: "text", text: "Commit policy is 'never': blocked" }],
+      },
+    });
+    child.settle("The authored slice is complete.");
+    await settleTicks();
+    const entries = b.pi.entries.filter(
+      (entry) => entry.type === "workflow-child-recovery",
+    );
+    assert.equal(entries.length, 1, "one bounded entry per recorded report");
+    const data = entries[0]!.data as any;
+    assert.equal(data.rowRef, "1");
+    assert.equal(data.failureRefs.length, 1);
+    assert.match(data.failureRefs[0].assertion, /Commit policy/);
+    assert.ok(data.failureRefs[0].assertion.length <= 180);
+    assert.deepEqual(data.unresolvedDecisions, []);
+  } finally {
+    await b.cleanup();
+  }
+});

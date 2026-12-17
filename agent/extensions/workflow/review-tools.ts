@@ -55,11 +55,13 @@ import type {
 } from "./review.ts";
 import { sanitizeFindings } from "./review.ts";
 import {
-    classifyShellFailureText,
+    classifyShellOutcome,
     detectEmptyInterpreterProbe,
     emptyProbeReason,
     normalizeShellTimeout,
+    shellCommandDigest,
     shellFailureGuidance,
+    shellOperationKey,
     type ShellGuardRecovery,
     type ShellLimits,
 } from "./shell-guard.ts";
@@ -68,6 +70,7 @@ import {
 export interface ReviewToolTextResult {
     content: Array<{ type: "text"; text: string }>;
     details?: Record<string, unknown>;
+    structuredContent?: unknown;
     isError?: boolean;
 }
 
@@ -89,6 +92,7 @@ export interface ReviewBashDeps {
         | {
               limits: ShellLimits;
               state: ShellGuardRecovery;
+              workspaceId?: string;
               onTrip?: (reason: string) => void;
           }
         | undefined;
@@ -118,23 +122,55 @@ function reviewResultText(result: ReviewToolTextResult): string {
 
 /**
  * Observe one reviewer shell result. Only a native deadline consumes the
- * budget; a user abort, permission refusal or ordinary test failure does not.
+ * operation-local budget; a user abort, permission refusal, nonzero exit or
+ * ordinary test failure does not. Operation exhaustion never disables
+ * independent read-only inspection.
  */
 function guardReviewShellResult(
     result: ReviewToolTextResult,
     command: string,
     shellGuard: ReviewShellGuard | undefined,
+    timeoutSeconds?: number,
 ): ReviewToolTextResult {
     if (!shellGuard) return result;
-    const kind = classifyShellFailureText(reviewResultText(result));
-    if (!kind) return result;
-    const decision = shellGuard.state.recordFailure({ kind, command });
-    if (decision.action === "stop") shellGuard.onTrip?.(decision.reason);
+    const structured = result.structuredContent as
+        | { exit_code?: unknown }
+        | undefined;
+    const exitCode =
+        typeof structured?.exit_code === "number" &&
+        Number.isFinite(structured.exit_code)
+            ? structured.exit_code
+            : undefined;
+    const text = reviewResultText(result);
+    const classification = classifyShellOutcome({
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        isError: result.isError === true,
+        text,
+        launched: true,
+        nativeDeadline: true,
+    });
+    if (classification.outcome !== "timeout") return result;
+    const decision = shellGuard.state.recordFailure({
+        kind: "timeout",
+        command,
+        tool: "review_bash",
+        operationKey: shellOperationKey("review_bash", command),
+        inputDigest: shellCommandDigest(command),
+        timeoutSeconds,
+        effectiveMax: shellGuard.limits.maxTimeoutSeconds,
+        ...(shellGuard.workspaceId
+            ? { workspaceId: shellGuard.workspaceId }
+            : {}),
+        cleanup: classification.cleanup,
+    });
+    if (decision.action === "stop" && shellGuard.state.isStopped()) {
+        shellGuard.onTrip?.(decision.reason);
+    }
     return {
         ...result,
         content: [
             ...(result.content ?? []),
-            { type: "text", text: shellFailureGuidance(kind) },
+            { type: "text", text: shellFailureGuidance("timeout", decision) },
         ],
         isError: true,
     };
@@ -269,25 +305,50 @@ export function createReviewBashTool(
             }
 
             const shellGuard = deps.shellGuard?.();
-            if (shellGuard?.state.isStopped()) {
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: "review_bash: the request shell timeout budget is exhausted. Do not spawn another shell; continue with read-only inspection or end the review with the evidence you have.",
-                        },
-                    ],
-                    isError: true,
-                };
-            }
+            let reviewerTimeoutSeconds: number | undefined;
             if (shellGuard) {
+                const operationKey = shellOperationKey("review_bash", command);
+                const inputDigest = shellCommandDigest(command);
+                if (shellGuard.state.isOperationExhausted(operationKey, inputDigest)) {
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: "review_bash: recovery for this unchanged shell operation is exhausted; independent read-only inspection remains available. Change the approach or input, or report the blocker.",
+                            },
+                        ],
+                        isError: true,
+                    };
+                }
+                const restriction = shellGuard.state.restrictionFor({
+                    workspaceId: shellGuard.workspaceId,
+                    operationKey,
+                    mutating: false,
+                });
+                if (restriction) {
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: `review_bash: shell restricted (${restriction.provenance}) — ${restriction.reason}. Independent read-only inspection or reporting the blocker remains available.`,
+                            },
+                        ],
+                        isError: true,
+                    };
+                }
                 const probe = detectEmptyInterpreterProbe(command);
                 if (probe.kind === "empty-probe") {
                     const decision = shellGuard.state.recordFailure({
                         kind: "empty-probe",
                         command,
+                        tool: "review_bash",
+                        operationKey,
+                        inputDigest,
+                        ...(shellGuard.workspaceId
+                            ? { workspaceId: shellGuard.workspaceId }
+                            : {}),
                     });
-                    if (decision.action === "stop") {
+                    if (decision.action === "stop" && decision.scope !== "invocation") {
                         shellGuard.onTrip?.(decision.reason);
                     }
                     deps.log(
@@ -300,7 +361,7 @@ export function createReviewBashTool(
                                 type: "text",
                                 text:
                                     emptyProbeReason(probe) +
-                                    shellFailureGuidance("empty-probe"),
+                                    shellFailureGuidance("empty-probe", decision),
                             },
                         ],
                         isError: true,
@@ -315,8 +376,14 @@ export function createReviewBashTool(
                     const decision = shellGuard.state.recordFailure({
                         kind: "invalid-timeout",
                         command,
+                        tool: "review_bash",
+                        operationKey,
+                        inputDigest,
+                        ...(shellGuard.workspaceId
+                            ? { workspaceId: shellGuard.workspaceId }
+                            : {}),
                     });
-                    if (decision.action === "stop") {
+                    if (decision.action === "stop" && decision.scope !== "invocation") {
                         shellGuard.onTrip?.(decision.reason);
                     }
                     return {
@@ -325,7 +392,7 @@ export function createReviewBashTool(
                                 type: "text",
                                 text:
                                     normalized.error +
-                                    shellFailureGuidance("invalid-timeout"),
+                                    shellFailureGuidance("invalid-timeout", decision),
                             },
                         ],
                         isError: true,
@@ -334,6 +401,7 @@ export function createReviewBashTool(
                 // The reviewer's optional timeout gets the same finite bound
                 // as the main session's; Pi arms process-tree cancellation on
                 // the value it receives.
+                reviewerTimeoutSeconds = normalized.timeoutSeconds;
                 (rawParams as { timeout?: number }).timeout =
                     normalized.timeoutSeconds;
             }
@@ -346,7 +414,12 @@ export function createReviewBashTool(
                     onUpdate,
                     ctx,
                 )) as ReviewToolTextResult;
-                const guarded = guardReviewShellResult(result, command, shellGuard);
+                const guarded = guardReviewShellResult(
+                    result,
+                    command,
+                    shellGuard,
+                    reviewerTimeoutSeconds,
+                );
                 return redactReviewResult(
                     guarded,
                     "bash",
@@ -373,6 +446,7 @@ export function createReviewBashTool(
                     failure,
                     command,
                     shellGuard,
+                    reviewerTimeoutSeconds,
                 );
                 return redactReviewResult(
                     guarded,

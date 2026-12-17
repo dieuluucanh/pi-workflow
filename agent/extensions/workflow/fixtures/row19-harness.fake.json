@@ -1,0 +1,460 @@
+{
+  "fixture": "row19-harness",
+  "version": 1,
+  "synthetic": true,
+  "independentOfDirector": true,
+  "scenarios": [
+    {
+      "id": "masked-exit-1",
+      "kind": "local-harness",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation",
+        "child_exit_code_zero"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "command_admitted",
+        "command_completed",
+        "exit_status_propagated"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 0,
+          "reportedExit": 1,
+          "output": "exit: 1\nFAIL approval presentation: never appeared within 10s"
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "masked-exit"
+        ],
+        "firstMissing": "exit_status_propagated",
+        "accepted": false
+      }
+    },
+    {
+      "id": "repeated-approval-timeout-across-edits",
+      "kind": "local-harness",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 3,
+      "expectedAssertions": [
+        "approval_presentation",
+        "child_exit_code_zero"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "approval_requested",
+        "approval_presented",
+        "user_approved",
+        "child_exit_code_zero",
+        "bounded_teardown"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts",
+          "revision": 1
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 1,
+          "reportedExit": 1,
+          "output": "FAIL approval presentation: timeout after 10s\nTimeoutError: approval dialog"
+        },
+        {
+          "type": "edit_applied",
+          "path": "driver.ts",
+          "revision": 2
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c2",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c2",
+          "wrapperExit": 1,
+          "reportedExit": 1,
+          "output": "FAIL approval presentation: timeout after 20s\nTimeoutError: approval dialog"
+        },
+        {
+          "type": "edit_applied",
+          "path": "driver.ts",
+          "revision": 3
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c3",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c3",
+          "wrapperExit": 1,
+          "reportedExit": 1,
+          "output": "FAIL approval presentation: timeout after 30s\nTimeoutError: approval dialog"
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "repeated-symptom"
+        ],
+        "firstMissing": "approval_requested",
+        "accepted": false,
+        "matchesAtLeastTwiceAcrossEdits": true
+      }
+    },
+    {
+      "id": "command-echo",
+      "kind": "local-harness",
+      "command": "npm test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation"
+      ],
+      "requiredEvents": [
+        "command_admitted",
+        "fresh_child_output",
+        "exit_status"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "npm test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 0,
+          "output": "npm test approval-flow.test.ts"
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "command-echo",
+          "omitted-assertion"
+        ],
+        "firstMissing": "fresh_child_output",
+        "accepted": false
+      }
+    },
+    {
+      "id": "missing-producer",
+      "kind": "local-harness",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "approval_requested",
+        "approval_presented",
+        "exit_status"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 1,
+          "output": "FAIL approval presentation: never appeared\nTimeoutError: approval dialog"
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "missing-producer"
+        ],
+        "firstMissing": "approval_requested",
+        "accepted": false
+      }
+    },
+    {
+      "id": "inactive-child",
+      "kind": "local-harness",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "child_started",
+        "child_active",
+        "approval_requested",
+        "exit_status"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "child_started",
+          "pid": 4242
+        },
+        {
+          "type": "child_exited",
+          "pid": 4242,
+          "before": "approval_requested"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 1,
+          "output": "FAIL approval presentation: child exited\nTimeoutError: approval dialog"
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "inactive-child"
+        ],
+        "firstMissing": "child_active",
+        "accepted": false
+      }
+    },
+    {
+      "id": "omitted-assertion",
+      "kind": "local-harness",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation",
+        "child_exit_code_zero",
+        "bounded_teardown"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "command_admitted",
+        "command_completed",
+        "fresh_child_output"
+      ],
+      "assertionsObserved": [
+        "approval_presentation",
+        "child_exit_code_zero"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 0,
+          "reportedExit": 0,
+          "output": "PASS approval_presentation\nPASS child_exit_code_zero"
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "omitted-assertion"
+        ],
+        "firstMissing": "assertion:bounded_teardown",
+        "accepted": false
+      }
+    },
+    {
+      "id": "windows-teardown",
+      "kind": "local-harness",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation",
+        "child_exit_code_zero"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "command_admitted",
+        "command_completed",
+        "exit_status_propagated",
+        "bounded_teardown"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 1,
+          "reportedExit": 1,
+          "output": "exit: 1\nFAIL approval presentation: timeout",
+          "teardown": {
+            "pidAlive": true,
+            "deadlineMs": 5000,
+            "bounded": false
+          }
+        }
+      ],
+      "expect": {
+        "status": "blocked",
+        "states": [
+          "unbounded-teardown",
+          "omitted-assertion"
+        ],
+        "firstMissing": "bounded_teardown",
+        "accepted": false
+      }
+    },
+    {
+      "id": "working-control",
+      "kind": "control",
+      "command": "node --test approval-flow.test.ts",
+      "edits": 1,
+      "expectedAssertions": [
+        "approval_presentation",
+        "child_exit_code_zero",
+        "bounded_teardown"
+      ],
+      "requiredEvents": [
+        "edit_applied",
+        "command_admitted",
+        "approval_requested",
+        "approval_presented",
+        "user_approved",
+        "command_completed",
+        "fresh_child_output",
+        "child_exit_code_zero",
+        "bounded_teardown"
+      ],
+      "events": [
+        {
+          "type": "edit_applied",
+          "path": "driver.ts"
+        },
+        {
+          "type": "command_admitted",
+          "commandId": "c1",
+          "command": "node --test approval-flow.test.ts"
+        },
+        {
+          "type": "approval_requested",
+          "requestId": "R19"
+        },
+        {
+          "type": "approval_presented",
+          "requestId": "R19"
+        },
+        {
+          "type": "user_approved",
+          "requestId": "R19"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "c1",
+          "wrapperExit": 0,
+          "reportedExit": 0,
+          "output": "PASS approval_presentation\nPASS child_exit_code_zero\nPASS bounded_teardown",
+          "teardown": {
+            "bounded": true,
+            "pidAlive": false
+          }
+        }
+      ],
+      "expect": {
+        "status": "pass",
+        "states": [
+          "complete-pass"
+        ],
+        "firstMissing": null,
+        "accepted": true
+      }
+    },
+    {
+      "id": "negative-test-control",
+      "kind": "negative-control",
+      "command": "node --test rejection-flow.test.ts",
+      "edits": 0,
+      "expectedExit": 1,
+      "expectedAssertions": [
+        "rejection_reported"
+      ],
+      "requiredEvents": [
+        "command_admitted",
+        "command_completed",
+        "fresh_child_output",
+        "exit_status_propagated"
+      ],
+      "events": [
+        {
+          "type": "command_admitted",
+          "commandId": "n1",
+          "command": "node --test rejection-flow.test.ts"
+        },
+        {
+          "type": "command_completed",
+          "commandId": "n1",
+          "wrapperExit": 1,
+          "reportedExit": 1,
+          "expectedExit": 1,
+          "output": "FAIL expected rejection\nPASS rejection_reported"
+        }
+      ],
+      "expect": {
+        "status": "pass",
+        "states": [
+          "expected-failure"
+        ],
+        "firstMissing": null,
+        "accepted": true,
+        "expectedNegativeExit": true
+      }
+    }
+  ]
+}

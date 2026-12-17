@@ -10,6 +10,7 @@ import {
   createInProcessChildSession,
   type InProcessChildSession,
 } from "./in-process-child.ts";
+import type { PerfRecorder } from "./orchestrator-perf.ts";
 import {
   buildParentToolComposition,
   parentToolNames,
@@ -372,6 +373,8 @@ export interface CreateOrchestratorChildInput {
   /** Child-extension teardown, run after `AgentSession.dispose()`. */
   onDispose?: () => void;
   loadSdk?: () => Promise<unknown>;
+  /** Optional, default-off recorder forwarded to the child bootstrap only. */
+  perf?: PerfRecorder;
 }
 
 export interface CreateOrchestratorChildResult {
@@ -463,6 +466,7 @@ export async function createOrchestratorBuildChild(
   const buildLease = reserveNestedRunPort(buildSessionId);
 
   const result = await createInProcessChildSession({
+    ...(input.perf ? { perf: input.perf } : {}),
     cwd: input.cwd,
     agentDir: input.agentDir,
     modelRef: input.modelRef,

@@ -24,6 +24,8 @@ import {
   clampShellSeconds,
   normalizeShellLimits,
   type ShellLimits,
+  type ShellRestriction,
+  type ShellRestrictionProvenance,
   DEFAULT_SHELL_LIMITS,
 } from "./shell-guard.ts";
 import {
@@ -37,6 +39,10 @@ export const SHELL_GUARD_SETTINGS_KEY = "shellGuard";
 
 /** Env var used to carry a parent's limits into a spawned explorer child. */
 export const SHELL_GUARD_LIMITS_ENV = "PI_SHELL_GUARD_LIMITS";
+/** Set only for a child of a shell-quarantined execution (legacy). */
+export const SHELL_GUARD_QUARANTINE_ENV = "PI_SHELL_GUARD_QUARANTINED";
+/** Bounded structured restrictions inherited by spawned children. */
+export const SHELL_GUARD_RESTRICTIONS_ENV = "PI_SHELL_GUARD_RESTRICTIONS";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -255,6 +261,83 @@ export function encodeShellLimitsEnv(limits: ShellLimits): string {
     defaultTimeoutSeconds: n.defaultTimeoutSeconds,
     maxTimeoutSeconds: n.maxTimeoutSeconds,
   });
+}
+
+/**
+ * Propagate active restrictions to a spawned child without raw commands or
+ * secrets. Unknown/malformed child-envelope data is never treated as a grant.
+ */
+export function encodeShellGuardRestrictions(
+  restrictions: readonly ShellRestriction[],
+): string {
+  return JSON.stringify(
+    restrictions.slice(0, 32).map((r) => ({
+      provenance: r.provenance,
+      reason: String(r.reason ?? "").slice(0, 300),
+      scope: r.scope,
+      ...(r.workspaceId ? { workspaceId: r.workspaceId.slice(0, 500) } : {}),
+      ...(r.shellFamily ? { shellFamily: r.shellFamily.slice(0, 40) } : {}),
+      ...(r.operationKey ? { operationKey: r.operationKey.slice(0, 300) } : {}),
+      ...(r.commandHash ? { commandHash: r.commandHash.slice(0, 80) } : {}),
+      ...(typeof r.at === "number" ? { at: r.at } : {}),
+      ...(r.migratableReliability ? { migratableReliability: true } : {}),
+    })),
+  );
+}
+
+export function decodeShellGuardRestrictions(
+  value: unknown,
+): ShellRestriction[] {
+  if (typeof value !== "string" || !value.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    const validProvenance = new Set<ShellRestrictionProvenance>([
+      "authorization",
+      "inherited-authorization",
+      "executor-health",
+      "unconfirmed-cleanup",
+      "legacy-unknown",
+    ]);
+    const out: ShellRestriction[] = [];
+    for (const item of parsed.slice(0, 32)) {
+      if (!item || typeof item !== "object") continue;
+      const raw = item as Record<string, unknown>;
+      const provenance = raw.provenance as ShellRestrictionProvenance;
+      if (!validProvenance.has(provenance)) continue;
+      if (typeof raw.reason !== "string" || !raw.reason) continue;
+      const scope =
+        raw.scope === "operation" ||
+        raw.scope === "capability" ||
+        raw.scope === "workspace" ||
+        raw.scope === "resource"
+          ? raw.scope
+          : "capability";
+      out.push({
+        id: `env-${provenance}-${out.length + 1}`,
+        provenance,
+        reason: raw.reason.slice(0, 300),
+        scope,
+        ...(typeof raw.workspaceId === "string"
+          ? { workspaceId: raw.workspaceId.slice(0, 500) }
+          : {}),
+        ...(typeof raw.shellFamily === "string"
+          ? { shellFamily: raw.shellFamily.slice(0, 40) }
+          : {}),
+        ...(typeof raw.operationKey === "string"
+          ? { operationKey: raw.operationKey.slice(0, 300) }
+          : {}),
+        ...(typeof raw.commandHash === "string"
+          ? { commandHash: raw.commandHash.slice(0, 80) }
+          : {}),
+        at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : Date.now(),
+        ...(raw.migratableReliability === true ? { migratableReliability: true } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 /** Parse an inherited snapshot. Malformed input is reported, not trusted. */

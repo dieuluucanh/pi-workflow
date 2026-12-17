@@ -1,0 +1,733 @@
+{
+  "fixture": "execution-perf-cases",
+  "version": 1,
+  "cases": [
+    {
+      "id": "direct-cold-1",
+      "path": "direct-build",
+      "startupTemperature": "cold",
+      "status": "run",
+      "document": {
+        "version": 1,
+        "enabled": true,
+        "clockKind": "fake",
+        "events": [
+          {
+            "spanId": "d1",
+            "phase": "direct.startup",
+            "outcome": "ok",
+            "startedAt": 0,
+            "endedAt": 5,
+            "ms": 5,
+            "exclusiveMs": 5,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d2",
+            "phase": "input.first-action",
+            "outcome": "ok",
+            "startedAt": 10,
+            "endedAt": 40,
+            "ms": 30,
+            "exclusiveMs": 30,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d3",
+            "phase": "shell.admission",
+            "outcome": "ok",
+            "startedAt": 45,
+            "endedAt": 48,
+            "ms": 3,
+            "exclusiveMs": 3,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d4",
+            "phase": "fingerprint.before",
+            "outcome": "ok",
+            "startedAt": 50,
+            "endedAt": 70,
+            "ms": 20,
+            "exclusiveMs": 20,
+            "count": 1,
+            "bytes": 12000,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "files": 50,
+              "unknown": 0
+            }
+          },
+          {
+            "spanId": "d5",
+            "phase": "evidence.scan",
+            "outcome": "ok",
+            "startedAt": 55,
+            "endedAt": 65,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "parentSpanId": "d4",
+            "bytes": 12000,
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "files": 50,
+              "unknown": 0
+            }
+          },
+          {
+            "spanId": "d6",
+            "phase": "fingerprint.after",
+            "outcome": "ok",
+            "startedAt": 80,
+            "endedAt": 95,
+            "ms": 15,
+            "exclusiveMs": 15,
+            "count": 1,
+            "bytes": 12000,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d7",
+            "phase": "evidence.apply",
+            "outcome": "ok",
+            "startedAt": 96,
+            "endedAt": 100,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d8",
+            "phase": "projection",
+            "outcome": "ok",
+            "startedAt": 101,
+            "endedAt": 105,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "messages": 20
+            }
+          },
+          {
+            "spanId": "d9",
+            "phase": "settle.visible-decision",
+            "outcome": "ok",
+            "startedAt": 110,
+            "endedAt": 130,
+            "ms": 20,
+            "exclusiveMs": 20,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d10",
+            "phase": "decision.resume",
+            "outcome": "ok",
+            "startedAt": 140,
+            "endedAt": 150,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d11",
+            "phase": "run.outcome",
+            "outcome": "ok",
+            "startedAt": 160,
+            "endedAt": 160,
+            "ms": 0,
+            "exclusiveMs": 0,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "verified_completion": 1,
+              "unsuccessful": 0
+            }
+          }
+        ],
+        "dropped": 0,
+        "open": 0,
+        "execution": {
+          "mode": "direct-build",
+          "startupTemperature": "cold",
+          "verifiedCompletion": true,
+          "unsuccessful": false
+        }
+      }
+    },
+    {
+      "id": "direct-cold-2",
+      "path": "direct-build",
+      "startupTemperature": "cold",
+      "status": "run",
+      "document": {
+        "version": 1,
+        "enabled": true,
+        "clockKind": "fake",
+        "events": [
+          {
+            "spanId": "d1",
+            "phase": "direct.startup",
+            "outcome": "ok",
+            "startedAt": 0,
+            "endedAt": 5,
+            "ms": 5,
+            "exclusiveMs": 5,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d2",
+            "phase": "input.first-action",
+            "outcome": "ok",
+            "startedAt": 10,
+            "endedAt": 40,
+            "ms": 30,
+            "exclusiveMs": 30,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d3",
+            "phase": "shell.admission",
+            "outcome": "ok",
+            "startedAt": 45,
+            "endedAt": 48,
+            "ms": 3,
+            "exclusiveMs": 3,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d4",
+            "phase": "fingerprint.before",
+            "outcome": "ok",
+            "startedAt": 50,
+            "endedAt": 70,
+            "ms": 20,
+            "exclusiveMs": 20,
+            "count": 1,
+            "bytes": 12000,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "files": 50,
+              "unknown": 0
+            }
+          },
+          {
+            "spanId": "d5",
+            "phase": "evidence.scan",
+            "outcome": "ok",
+            "startedAt": 55,
+            "endedAt": 65,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "parentSpanId": "d4",
+            "bytes": 12000,
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "files": 50,
+              "unknown": 0
+            }
+          },
+          {
+            "spanId": "d6",
+            "phase": "fingerprint.after",
+            "outcome": "ok",
+            "startedAt": 80,
+            "endedAt": 95,
+            "ms": 15,
+            "exclusiveMs": 15,
+            "count": 1,
+            "bytes": 12000,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d7",
+            "phase": "evidence.apply",
+            "outcome": "ok",
+            "startedAt": 96,
+            "endedAt": 100,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d8",
+            "phase": "projection",
+            "outcome": "ok",
+            "startedAt": 101,
+            "endedAt": 105,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "messages": 20
+            }
+          },
+          {
+            "spanId": "d9",
+            "phase": "settle.visible-decision",
+            "outcome": "ok",
+            "startedAt": 110,
+            "endedAt": 130,
+            "ms": 20,
+            "exclusiveMs": 20,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d10",
+            "phase": "decision.resume",
+            "outcome": "ok",
+            "startedAt": 140,
+            "endedAt": 150,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "d11",
+            "phase": "run.outcome",
+            "outcome": "ok",
+            "startedAt": 160,
+            "endedAt": 160,
+            "ms": 0,
+            "exclusiveMs": 0,
+            "count": 1,
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "verified_completion": 1,
+              "unsuccessful": 0
+            }
+          }
+        ],
+        "dropped": 0,
+        "open": 0,
+        "execution": {
+          "mode": "direct-build",
+          "startupTemperature": "cold",
+          "verifiedCompletion": true,
+          "unsuccessful": false
+        }
+      }
+    },
+    {
+      "id": "direct-cold-failed",
+      "path": "direct-build",
+      "startupTemperature": "cold",
+      "status": "run",
+      "document": {
+        "version": 1,
+        "enabled": true,
+        "clockKind": "fake",
+        "events": [
+          {
+            "spanId": "f1",
+            "phase": "direct.startup",
+            "outcome": "ok",
+            "startedAt": 0,
+            "endedAt": 4,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "f2",
+            "phase": "input.first-action",
+            "outcome": "ok",
+            "startedAt": 4,
+            "endedAt": 20,
+            "ms": 16,
+            "exclusiveMs": 16,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "f3",
+            "phase": "direct.continuation",
+            "outcome": "failed",
+            "startedAt": 30,
+            "endedAt": 32,
+            "ms": 2,
+            "exclusiveMs": 2,
+            "count": 1,
+            "reason": "no-progress",
+            "refs": {
+              "mode": "direct-build"
+            }
+          },
+          {
+            "spanId": "f4",
+            "phase": "run.outcome",
+            "outcome": "failed",
+            "startedAt": 40,
+            "endedAt": 40,
+            "ms": 0,
+            "exclusiveMs": 0,
+            "count": 1,
+            "reason": "no-progress",
+            "refs": {
+              "mode": "direct-build"
+            },
+            "metrics": {
+              "verified_completion": 0,
+              "unsuccessful": 1
+            }
+          }
+        ],
+        "dropped": 0,
+        "open": 0,
+        "execution": {
+          "mode": "direct-build",
+          "startupTemperature": "cold",
+          "verifiedCompletion": false,
+          "unsuccessful": true
+        }
+      }
+    },
+    {
+      "id": "orchestrator-cold-1",
+      "path": "orchestrator",
+      "startupTemperature": "cold",
+      "status": "run",
+      "document": {
+        "version": 1,
+        "enabled": true,
+        "clockKind": "fake",
+        "events": [
+          {
+            "spanId": "o1",
+            "phase": "child.dispatch",
+            "outcome": "ok",
+            "startedAt": 0,
+            "endedAt": 10,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o2",
+            "phase": "child.bootstrap",
+            "outcome": "ok",
+            "startedAt": 10,
+            "endedAt": 40,
+            "ms": 30,
+            "exclusiveMs": 30,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o3",
+            "phase": "input.first-action",
+            "outcome": "ok",
+            "startedAt": 40,
+            "endedAt": 70,
+            "ms": 30,
+            "exclusiveMs": 30,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o4",
+            "phase": "child.report",
+            "outcome": "ok",
+            "startedAt": 100,
+            "endedAt": 110,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o5",
+            "phase": "report.parent-action",
+            "outcome": "ok",
+            "startedAt": 111,
+            "endedAt": 115,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o6",
+            "phase": "parent.accept",
+            "outcome": "ok",
+            "startedAt": 116,
+            "endedAt": 118,
+            "ms": 2,
+            "exclusiveMs": 2,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o7",
+            "phase": "settle.visible-decision",
+            "outcome": "ok",
+            "startedAt": 119,
+            "endedAt": 140,
+            "ms": 21,
+            "exclusiveMs": 21,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o8",
+            "phase": "run.outcome",
+            "outcome": "ok",
+            "startedAt": 150,
+            "endedAt": 150,
+            "ms": 0,
+            "exclusiveMs": 0,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            },
+            "metrics": {
+              "verified_completion": 1,
+              "unsuccessful": 0
+            }
+          }
+        ],
+        "dropped": 0,
+        "open": 0,
+        "execution": {
+          "mode": "orchestrator",
+          "startupTemperature": "cold",
+          "verifiedCompletion": true,
+          "unsuccessful": false
+        }
+      }
+    },
+    {
+      "id": "orchestrator-warm-1",
+      "path": "orchestrator",
+      "startupTemperature": "warm",
+      "status": "run",
+      "document": {
+        "version": 1,
+        "enabled": true,
+        "clockKind": "fake",
+        "events": [
+          {
+            "spanId": "o1",
+            "phase": "child.dispatch",
+            "outcome": "ok",
+            "startedAt": 0,
+            "endedAt": 10,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o2",
+            "phase": "child.bootstrap",
+            "outcome": "ok",
+            "startedAt": 10,
+            "endedAt": 40,
+            "ms": 30,
+            "exclusiveMs": 30,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o3",
+            "phase": "input.first-action",
+            "outcome": "ok",
+            "startedAt": 40,
+            "endedAt": 70,
+            "ms": 30,
+            "exclusiveMs": 30,
+            "count": 1,
+            "refs": {
+              "rowRef": "1",
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o4",
+            "phase": "child.report",
+            "outcome": "ok",
+            "startedAt": 100,
+            "endedAt": 110,
+            "ms": 10,
+            "exclusiveMs": 10,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o5",
+            "phase": "report.parent-action",
+            "outcome": "ok",
+            "startedAt": 111,
+            "endedAt": 115,
+            "ms": 4,
+            "exclusiveMs": 4,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o6",
+            "phase": "parent.accept",
+            "outcome": "ok",
+            "startedAt": 116,
+            "endedAt": 118,
+            "ms": 2,
+            "exclusiveMs": 2,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o7",
+            "phase": "settle.visible-decision",
+            "outcome": "ok",
+            "startedAt": 119,
+            "endedAt": 140,
+            "ms": 21,
+            "exclusiveMs": 21,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            }
+          },
+          {
+            "spanId": "o8",
+            "phase": "run.outcome",
+            "outcome": "ok",
+            "startedAt": 150,
+            "endedAt": 150,
+            "ms": 0,
+            "exclusiveMs": 0,
+            "count": 1,
+            "refs": {
+              "mode": "orchestrator"
+            },
+            "metrics": {
+              "verified_completion": 1,
+              "unsuccessful": 0
+            }
+          }
+        ],
+        "dropped": 0,
+        "open": 0,
+        "execution": {
+          "mode": "orchestrator",
+          "startupTemperature": "warm",
+          "verifiedCompletion": true,
+          "unsuccessful": false
+        }
+      }
+    },
+    {
+      "id": "live-benchmark",
+      "path": "direct-build",
+      "startupTemperature": "cold",
+      "status": "not-run"
+    }
+  ]
+}

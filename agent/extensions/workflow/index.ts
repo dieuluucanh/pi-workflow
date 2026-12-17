@@ -19,7 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes as nodeRandomBytes } from "node:crypto";
+import { createHash, randomBytes as nodeRandomBytes } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type {
@@ -109,12 +109,58 @@ import {
   BUILD_START_CUSTOM_TYPE,
   buildContinuationDraft,
   buildMissionBlock,
+  buildPauseAction,
   buildPauseNotice,
   createBuildContinuationController,
   detectBuildContinuationIntent,
   type BuildScopeSnapshot,
   type BuildStopReason,
 } from "./direct-build-continuation.ts";
+import {
+  classifyShellMutation,
+  matchVerificationCommand,
+  normalizeCommandOutput,
+} from "./direct-build-shell.ts";
+import {
+  createProgressLedger,
+  isDocumentationPath,
+  type EvidenceObservation,
+  type ProgressRecord,
+} from "./direct-build-progress.ts";
+import {
+  acceptedKnownVerificationFailure,
+  describeOpenVerification,
+  parseVerificationPlan,
+  planWideOutstanding,
+  rowVerificationBlockers,
+  summarizeVerification,
+  type VerificationObligation,
+  type VerificationReceipt,
+  type VerificationWaiver,
+} from "./direct-build-verification.ts";
+import { createDecisionRuntime, decisionSummaryText } from "./decision-runtime.ts";
+import { planPathsFromText } from "./plan-path-from-text.ts";
+import {
+  CHILD_CONTINUATION_CUSTOM_TYPE,
+  decideChildContinuation,
+  type ChildContinuationBoundary,
+} from "./orchestrator-child-continuation.ts";
+import {
+  branchIdentity,
+  branchIdentityAfterAppend,
+  shouldAppendSnapshot,
+  snapshotKey,
+  type SnapshotEqualityBase,
+} from "./orchestrator-snapshot.ts";
+import {
+  createPerfRecorderFromEnv,
+  exportPerfDocument,
+  type PerfRecorder,
+} from "./orchestrator-perf.ts";
+import { createShellRecovery } from "./shell-recovery.ts";
+import { RECOVERY_MODE_ENV, resolveRecoveryMode } from "./recovery-policy.ts";
+import { createRecoveryRuntime } from "./recovery-runtime.ts";
+import type { RecoveryStateSinkEntry } from "./recovery-state.ts";
 import {
   WORKFLOW_ROLE_ENV,
   describeCommandPolicy,
@@ -365,6 +411,7 @@ import {
 } from "./orchestrator-admission.ts";
 import {
   createAcceptanceService,
+  describeOutstandingRequiredChecks,
   evaluateAcceptanceCriteria,
   type AcceptanceTodoBinding,
 } from "./orchestrator-accept.ts";
@@ -428,9 +475,12 @@ import {
   readOrchestratorChildContext,
   readWorkflowChildContext,
   writeWorkflowChildEntry,
+  childPacketKey,
   type OrchestratorChildContext,
   type OrchestratorChildContract,
 } from "./orchestrator-child-contract.ts";
+import { createOrchestratorPerfAdapter } from "./execution-perf.ts";
+import { boundedChildRecoveryEntry } from "./orchestrator-recovery-bridge.ts";
 import {
   DIRECTOR_ROADMAP_NOTE,
   childCapabilities,
@@ -1006,14 +1056,24 @@ import {
 } from "./shell-guard-runtime.ts";
 import {
   effectiveShellLimits,
+  encodeShellGuardRestrictions,
   encodeShellLimitsEnv,
+  decodeShellGuardRestrictions,
   parseShellGuardArgs,
   readShellGuardConfig,
+  SHELL_GUARD_QUARANTINE_ENV,
+  SHELL_GUARD_RESTRICTIONS_ENV,
   shellGuardArgumentCompletions,
   writeShellGuardConfig,
   SHELL_GUARD_LIMITS_ENV,
 } from "./shell-guard-config.ts";
-import { describeShellLimits, type ShellLimits } from "./shell-guard.ts";
+import {
+  describeShellLimits,
+  shellCommandDigest,
+  shellOperationKey,
+  type ShellLimits,
+  type ShellRestriction,
+} from "./shell-guard.ts";
 import { readOrchestratorLimits, orchestratorInstructionWarning } from "./orchestrator-config.ts";
 
 // ── Plannotator Bridge ───────────────────────────────────────────────
@@ -1182,6 +1242,7 @@ async function runSingleAgent(
   shellQuarantined: boolean,
   activeSubagents: ActiveSubagents,
   selfPath?: string,
+  shellRestrictions: readonly ShellRestriction[] = [],
 ): Promise<{ messages: any[]; stderr: string; exitCode: number; usage: any }> {
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 
@@ -1264,6 +1325,16 @@ async function runSingleAgent(
   try {
     if (shellLimits) {
       shellEnv[SHELL_GUARD_LIMITS_ENV] = encodeShellLimitsEnv(shellLimits);
+    }
+  } catch (_e) {
+    void _e;
+  }
+  if (shellQuarantined) shellEnv[SHELL_GUARD_QUARANTINE_ENV] = "1";
+  try {
+    if (shellRestrictions.length > 0) {
+      shellEnv[SHELL_GUARD_RESTRICTIONS_ENV] = encodeShellGuardRestrictions(
+        shellRestrictions,
+      );
     }
   } catch (_e) {
     void _e;
@@ -1416,6 +1487,8 @@ export interface WorkflowExtensionDeps {
   plannotatorRequestTimeoutMs?: number;
   /** Test seam: how long a reload recovery status query waits. */
   plannotatorRecoveryTimeoutMs?: number;
+  /** Test seam: an already-built recorder (production reads the env gate). */
+  perfRecorder?: PerfRecorder;
   /**
    * Test seam: whether this host is terminal Pi (an interactive TUI with no
    * idle working row). Default: `isTerminalPiHost(process.stdout.isTTY, …)`.
@@ -1467,6 +1540,48 @@ export default function workflowExtension(
   // Per-instance: a second Workflow instance (the in-process Orchestrator
   // child) must never share or clear the parent's tracked subagents.
   const activeSubagents: ActiveSubagents = new Set();
+  // Operator diagnostic, default OFF. The gate is a process environment
+  // variable, never a persisted setting, and nothing here runs unless it is
+  // set: an ordinary session records nothing and writes no file.
+  const perfRecorder =
+    deps.perfRecorder ??
+    createPerfRecorderFromEnv(process.env, {
+      clock: { kind: "real", now: () => Date.now() },
+    });
+  /**
+   * Derived packet identity per attempt. In-memory only (no run-schema field):
+   * the warm child is in-process, so a reload has no child to reuse anyway.
+   */
+  const packetKeysByAttempt = new Map<string, string>();
+  /**
+   * Last SUCCESSFULLY appended durable snapshot (exact canonical payload +
+   * branch identity). Advanced only after the append returns without throwing.
+   */
+  let lastSnapshotBase: SnapshotEqualityBase | undefined;
+  /** Best-effort bounded export. Fail-open: a diagnostic never breaks a run. */
+  function exportPerfRecorder(): void {
+    if (!perfRecorder.enabled) return;
+    try {
+      const dir = path.join(process.cwd(), ".pi", "tmp-orchestrator-perf");
+      fs.mkdirSync(dir, { recursive: true });
+      const scope = [
+        orchestratorRun?.runId ?? "unbound",
+        sessionRefFor(),
+        String(modeSessionGeneration),
+      ]
+        .join("-")
+        .replace(/[^A-Za-z0-9_.-]/g, "_")
+        .slice(0, 120);
+      const name = `recorder-${scope}.json`;
+      fs.writeFileSync(
+        path.join(dir, name),
+        exportPerfDocument(perfRecorder.snapshot()),
+        "utf8",
+      );
+    } catch {
+      /* fail open: a diagnostic must never break the workflow */
+    }
+  }
   // Review Mode streams the reviewer's output into the main transcript as
   // display-only entries. Registering once here keeps /reload idempotent.
   registerReviewEntryRenderers(pi);
@@ -3850,6 +3965,20 @@ export default function workflowExtension(
   // `/shell-guard limits` change applies without a reload.
   let shellGuardRuntime: ShellGuardRuntime | undefined;
   let shellGuardCtx: ExtensionContext | null = null;
+  /** Shell guard state restored from the workflow entry; re-adopted on reload. */
+  let restoredShellGuardState: unknown = undefined;
+  let restoredShellQuarantine:
+    | {
+        reason: string;
+        commandHash?: string;
+        at: number;
+        provenance?: "authorization" | "inherited-authorization" | "executor-health" | "unconfirmed-cleanup" | "legacy-unknown";
+        workspaceId?: string;
+        migratableReliability?: boolean;
+      }
+    | undefined;
+  /** Last persisted shell guard version, to avoid one entry per tool result. */
+  let lastPersistedShellGuardVersion = -1;
 
   function shellGuardLimitsFor(ctx: any) {
     return effectiveShellLimits(
@@ -3857,6 +3986,46 @@ export default function workflowExtension(
       getAgentDir(),
       { trusted: ctx?.isProjectTrusted?.() === true },
     );
+  }
+
+  function shellGuardWorkspaceId(ctx?: any): string {
+    const cwd = ctx?.cwd ?? shellGuardCtx?.cwd ?? (currentSessionCtx as any)?.cwd ?? process.cwd();
+    try {
+      return fs.realpathSync.native(cwd);
+    } catch (_e) {
+      void _e;
+      return path.resolve(cwd);
+    }
+  }
+
+  /**
+   * Stable operation identity for the shell guard: the quote-aware semantic
+   * command identity scoped to workspace/lineage. Warm attempt/invocation IDs
+   * are deliberately excluded so they cannot reset a warm retry's history.
+   */
+  function shellGuardOperationKeyFor(input: {
+    toolName?: unknown;
+    command: string;
+    shellFamily?: string;
+  }): { operationKey?: string; inputDigest?: string } {
+    try {
+      const toolName = String(input.toolName ?? "bash");
+      const command = input.command;
+      const workspaceId = shellGuardWorkspaceId(shellGuardCtx);
+      const baseKey = shellOperationKey(toolName, command);
+      const inputDigest = shellCommandDigest(command);
+      const lineage = inProcessChildContext
+        ? `child:${inProcessChildContext.runId}:${inProcessChildContext.ref}`
+        : buildArmedPlanPath
+          ? `build:${buildArmedPlanPath}`
+          : "session";
+      return {
+        operationKey: `${baseKey}:${workspaceId}:${lineage}`,
+        inputDigest,
+      };
+    } catch {
+      return {};
+    }
   }
 
   /**
@@ -3875,6 +4044,16 @@ export default function workflowExtension(
     if (!shellGuardRuntime) {
       shellGuardRuntime = createShellGuardRuntime({
         limits: () => shellGuardLimitsFor(live).config,
+        workspaceId: () => shellGuardWorkspaceId(live),
+        operationKeyFor: (input) => shellGuardOperationKeyFor(input),
+        commandMayMutate: (command) => {
+          try {
+            const cwd = (live as any)?.cwd ?? process.cwd();
+            return classifyShellMutation(command, cwd).mayWriteWorkspace;
+          } catch {
+            return true;
+          }
+        },
         notify: (message, level) => {
           try {
             (live as any)?.ui?.notify?.(message, level ?? "warning");
@@ -3897,8 +4076,76 @@ export default function workflowExtension(
           }
         },
       });
+      if (process.env[SHELL_GUARD_QUARANTINE_ENV] === "1") {
+        shellGuardRuntime.adoptQuarantine({
+          reason: "inherited from the parent execution's shell quarantine",
+          provenance: "legacy-unknown",
+          workspaceId: shellGuardWorkspaceId(live),
+        });
+      }
+      for (const restriction of decodeShellGuardRestrictions(
+        process.env[SHELL_GUARD_RESTRICTIONS_ENV],
+      )) {
+        try {
+          shellGuardRuntime.adoptRestriction({
+            provenance: restriction.provenance,
+            reason: restriction.reason,
+            scope: restriction.scope,
+            ...(restriction.workspaceId
+              ? { workspaceId: restriction.workspaceId }
+              : { workspaceId: shellGuardWorkspaceId(live) }),
+            ...(restriction.shellFamily
+              ? { shellFamily: restriction.shellFamily }
+              : {}),
+            ...(restriction.operationKey
+              ? { operationKey: restriction.operationKey }
+              : {}),
+            ...(restriction.commandHash
+              ? { commandHash: restriction.commandHash }
+              : {}),
+            at: restriction.at,
+          });
+        } catch (_e) {
+          void _e;
+        }
+      }
+      if (restoredShellGuardState) {
+        try {
+          shellGuardRuntime.restoreState(
+            restoredShellGuardState,
+            shellGuardWorkspaceId(live),
+          );
+        } catch (_e) {
+          void _e;
+        }
+      }
+      lastPersistedShellGuardVersion = shellGuardRuntime.stateVersion();
     }
     return shellGuardRuntime;
+  }
+
+  function reapplyPersistedShellQuarantine(ctx: ExtensionContext): void {
+    try {
+      if (restoredShellGuardState) {
+        ensureShellGuard(ctx).restoreState(
+          restoredShellGuardState,
+          shellGuardWorkspaceId(ctx),
+        );
+      }
+      const quarantine = restoredShellQuarantine;
+      if (quarantine) {
+        ensureShellGuard(ctx).restoreLegacyQuarantine({
+          reason: quarantine.reason,
+          ...(quarantine.commandHash ? { commandHash: quarantine.commandHash } : {}),
+          at: quarantine.at,
+          ...(quarantine.provenance ? { provenance: quarantine.provenance } : {}),
+          workspaceId: quarantine.workspaceId ?? shellGuardWorkspaceId(ctx),
+          ...(quarantine.migratableReliability ? { migratableReliability: true } : {}),
+        });
+      }
+    } catch (_e) {
+      void _e;
+    }
   }
 
   // ── Checkpoint (shadow bare-repo) state ────────────────────────
@@ -7114,6 +7361,7 @@ export default function workflowExtension(
         shellGuardRuntime?.isStopped() === true,
         activeSubagents,
         extensionSelfPath(),
+        shellGuardRuntime?.restrictions() ?? [],
       );
       const out = getFinalOutput(res.messages);
       if (!out && res.exitCode !== 0) {
@@ -9889,8 +10137,9 @@ export default function workflowExtension(
         return;
       }
       if (parsed.action === "reset") {
-        const quarantined = shellGuardRuntime?.isStopped() === true;
-        if ((ctx as any).isIdle?.() === false && !quarantined) {
+        const restrictions = shellGuardRuntime?.restrictions() ?? [];
+        const protectedRestriction = restrictions.length > 0;
+        if ((ctx as any).isIdle?.() === false) {
           ctx.ui.notify(
             "Shell guard: cannot reset while a run is active. Wait for it to settle or press Esc.",
             "warning",
@@ -9899,15 +10148,18 @@ export default function workflowExtension(
         }
         ensureShellGuard(ctx as ExtensionContext).reset("command-reset");
         ctx.ui.notify(
-          quarantined
-            ? "Shell guard: quarantine cleared; a new bounded shell budget is active."
-            : "Shell guard: request budget cleared.",
-          "info",
+          protectedRestriction
+            ? `Shell guard: eligible recovery history cleared; ${restrictions.length} active restriction(s) retained (authorization/inherited/cleanup hazards are never cleared by reset).`
+            : "Shell guard: eligible recovery history cleared; independent shell operations remain available.",
+          protectedRestriction ? "warning" : "info",
         );
         return;
       }
       const resolved = shellGuardLimitsFor(ctx as any);
-      const snapshot = ensureShellGuard(ctx as ExtensionContext).snapshot();
+      const runtime = ensureShellGuard(ctx as ExtensionContext);
+      const snapshot = runtime.snapshot();
+      const restrictions = runtime.restrictions();
+      const reliability = runtime.reliability();
       ctx.ui.notify(
         [
           `Shell guard: ${describeShellLimits(resolved.config)}`,
@@ -9916,13 +10168,21 @@ export default function workflowExtension(
           resolved.sources.projectIgnored
             ? "  project settings ignored: project not trusted"
             : "  project settings: " + (resolved.sources.project ? "applied" : "none"),
-          `  this execution: ${snapshot.failures} qualifying failure(s)${snapshot.stopped ? " · QUARANTINED" : ""}`,
-          snapshot.stopped
-            ? `  quarantined: ${snapshot.stoppedReason ?? "a repeated shell failure"} — continue with non-shell tools; /shell-guard reset starts a new budget`
-            : "  recovery: one changed approach, then quarantine",
+          `  operation recovery: ${snapshot.failures} recorded failure(s); ${snapshot.exhaustedOperations.length} exhausted operation(s)`,
+          `  exhausted: ${snapshot.exhaustedOperations.length > 0 ? snapshot.exhaustedOperations.slice(0, 5).join(", ") : "none"}`,
+          `  cleanup states: ${snapshot.cleanup.length > 0 ? snapshot.cleanup.slice(-5).join(", ") : "none"}`,
+          restrictions.length > 0
+            ? `  restrictions: ${restrictions
+                .slice(0, 5)
+                .map((r) => `${r.provenance}:${r.scope}`)
+                .join(", ")}`
+            : "  restrictions: none",
+          reliability.restrictions.length > 0
+            ? `  active restriction: ${reliability.restrictions[0]!.reason} (${reliability.restrictions[0]!.provenance})`
+            : "  recovery: operation-scoped; two unrelated timeouts never disable shell",
           `  covers: bash, powershell, explorer shells, review_bash`,
         ].join("\n"),
-        snapshot.stopped ? "warning" : "info",
+        restrictions.length > 0 ? "warning" : "info",
       );
     },
     getArgumentCompletions: (prefix: string) =>
@@ -12040,7 +12300,7 @@ export default function workflowExtension(
 
   function persistState(over?: { directorRun?: unknown }) {
     syncLegacyFlags();
-    pi.appendEntry("workflow", {
+    const payload = {
       // Canonical field plus the legacy booleans older readers expect.
       ...encodeWorkflowMode(workflowMode, orchestratorChildView),
       todos: todos.items,
@@ -12103,6 +12363,13 @@ export default function workflowExtension(
       // (todoFrozen/todoFrozenError/todoRecoveryReceipt/execution) are no longer
       // written; an old entry that still carries them is ignored on restore.
       orchestratorRun: orchestratorRun ?? null,
+      // The shell guard survives a reload through this entry, not through the
+      // removed execution state. v2 carries provenance/operation history;
+      // shellQuarantine keeps legacy readers and explicit child-contract data.
+      shellQuarantine: shellGuardRuntime?.quarantineInfo() ?? null,
+      shellGuardState: shellGuardRuntime
+        ? shellGuardRuntime.exportState(shellGuardWorkspaceId(currentSessionCtx))
+        : null,
       directorIntent,
       directorRun:
         over?.directorRun ??
@@ -12119,7 +12386,39 @@ export default function workflowExtension(
         noteIds: planRevisionNotes.map((note) => note.id),
         responses: planRevisionResponses,
       },
-    } as any);
+    } as any;
+    // ONE canonical serialization per persist: it is the equality key and the
+    // byte count (no second full-history scan). An unchanged payload on the
+    // same branch skips the append; UI/contributions are NEVER skipped.
+    const perfSerializeStartedAt = perfRecorder.enabled ? Date.now() : 0;
+    const key = snapshotKey(payload);
+    const bytes = Buffer.byteLength(key, "utf8");
+    if (perfRecorder.enabled) {
+      perfRecorder.record("snapshot.serialize", {
+        durationMs: Math.max(0, Date.now() - perfSerializeStartedAt),
+        bytes,
+      });
+    }
+    const branch = (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [];
+    const identity = branchIdentity(branch);
+    if (shouldAppendSnapshot(lastSnapshotBase, identity, key)) {
+      const perfAppendStartedAt = perfRecorder.enabled ? Date.now() : 0;
+      pi.appendEntry("workflow", payload);
+      if (perfRecorder.enabled) {
+        perfRecorder.record("snapshot.append", {
+          durationMs: Math.max(0, Date.now() - perfAppendStartedAt),
+          bytes,
+          count: 1,
+          ...(orchestratorRun ? { refs: { runId: orchestratorRun.runId } } : {}),
+        });
+      }
+      // Advance ONLY after a successful append; use the predicted post-append
+      // identity so the next identical persist on this branch matches.
+      lastSnapshotBase = {
+        key,
+        identity: branchIdentityAfterAppend(branch, payload),
+      };
+    }
     lastPersistedPlanFile = currentPlanFile;
     publishContributions();
   }
@@ -14151,13 +14450,69 @@ export default function workflowExtension(
   // open rows. It is never persisted, never replayed after a restore, and it
   // never mutates the TODO list, the mode, tools or approvals.
   const buildContinuation = createBuildContinuationController();
+  const decisionRuntime = createDecisionRuntime({
+    // A failed append must reach the runtime: it marks the decision unsaved
+    // and withholds privileged action instead of silently becoming authority.
+    appendEntry: (type, data) => pi.appendEntry(type, data),
+  });
   let buildArmedPlanPath: string | null = null;
   let buildPauseNoticeShown = false;
+  /**
+   * Row-local evidence for the armed scope (host facts only, bounded). The
+   * ledger remembers recent identities so no-ops, repeated unchanged checks
+   * and A/B/A churn cannot renew the run forever.
+   */
+  const buildProgress = createProgressLedger();
+  interface PendingEvidenceCall {
+    toolName: string;
+    input: any;
+    rowRef?: string;
+    beforeDigest?: string | null;
+    beforeFingerprint?: string | null;
+  }
+  let buildEvidenceCalls: Map<string, PendingEvidenceCall> | null = null;
+  let buildEvidenceObserved: EvidenceObservation[] = [];
+  let buildEvidenceBlocked: string[] = [];
+  let buildEvidenceUnknown: string[] = [];
+  let buildEvidenceDoneIds = new Set<string>();
+  let buildEvidenceRowRef: string | null = null;
+  let lastBuildProgress: ProgressRecord | null = null;
+  let lastBoundaryStopReason: BuildStopReason | null = null;
+  let lastBoundaryStop: string | null = null;
+  let lastBoundaryOutcome: "completed" | "aborted" | "error" = "completed";
+  /**
+   * Explicit verification bound to the approved plan and the current
+   * workspace revision. Null means no unambiguous gates (ordinary TODO
+   * semantics are unchanged).
+   */
+  let buildVerification: {
+    obligations: VerificationObligation[];
+    waivers: VerificationWaiver[];
+    receipts: VerificationReceipt[];
+    blocked: Set<string>;
+    planPath?: string;
+    planHash?: string;
+  } | null = null;
+  /** Bounded content/epoch identity of observed implementation changes (not Git refs). */
+  let buildWorkspaceRevision = "r0";
+  /** True after a draft was proposed; the next agent_start confirms a request. */
+  let pendingContinuationObservation = false;
   /**
    * True while the NEXT user run is the human resume request that armed the
    * scope. That run must keep the arm; any other user prompt supersedes it.
    */
   let resumeArmPending = false;
+  interface PendingBuildAuthorization {
+    promptDigest: string;
+    planPath: string | null;
+    planHash: string | null;
+    sessionRef: string;
+    generation: number;
+    todoOwner: string;
+    consumed: boolean;
+  }
+  let pendingBuildAuthorization: PendingBuildAuthorization | null = null;
+  let pendingAuthPromptDigest: string | null = null;
 
   /**
    * Why the plan reached Build. Derived from the recorded approval/route — not
@@ -14172,10 +14527,14 @@ export default function workflowExtension(
   }
 
   function buildScopeSnapshot(): BuildScopeSnapshot {
+    const verification = verificationSummary();
     const firstOpen = todos.items.find(
       (item) => !isDone(item) && itemStatus(item) !== "cancelled",
     );
     const doneItems = todos.items.filter((item) => isDone(item));
+    const cancelledItems = todos.items.filter(
+      (item) => !isDone(item) && itemStatus(item) === "cancelled",
+    );
     return {
       mode: workflowMode,
       owner: todos.owner,
@@ -14184,10 +14543,17 @@ export default function workflowExtension(
       remainingRows: todos.items.filter(
         (item) => !isDone(item) && itemStatus(item) !== "cancelled",
       ).length,
+      cancelledRows: cancelledItems.length,
       firstOpenRef: firstOpen ? todoRef(firstOpen) : null,
       doneSignature: doneItems
         .map((item) => `${todoRef(item)}:${itemStatus(item)}:${item.text}`)
         .join("|"),
+      doneIds: doneItems.map((item) => todoRef(item)),
+      outstandingVerification: verification
+        ? verification.outstanding + verification.failed + verification.blocked
+        : 0,
+      passedObligationIds: verification?.passedIds ?? [],
+      openObligationIds: verification?.openIds ?? [],
       sessionRef: sessionRefFor(),
       generation: modeSessionGeneration,
     };
@@ -14198,12 +14564,48 @@ export default function workflowExtension(
     // An explicit parent work turn in Orchestrator mode is ordinary Build
     // work; a child turn is never armed.
     if (workflowMode !== "build" && workflowMode !== "orchestrator") return false;
-    if (isChildSession()) return false;
+    if (inProcessChildContext) return false;
     const scope = buildScopeSnapshot();
     if (scope.owner !== "ordinary") return false;
     buildArmedPlanPath = planPath;
+    buildProgress.beginRow(scope.firstOpenRef);
+    buildEvidenceCalls = new Map();
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
+    buildEvidenceDoneIds = new Set(scope.doneIds ?? []);
+    buildEvidenceRowRef = scope.firstOpenRef;
+    buildWorkspaceRevision = "r0";
+    buildVerification = null;
+    bindBuildVerification(planPath);
+    lastBuildProgress = null;
+    lastBoundaryStopReason = null;
+    lastBoundaryStop = null;
+    lastBoundaryOutcome = "completed";
     buildContinuation.arm({ ...scope, planPath }, Date.now());
     buildPauseNoticeShown = false;
+    return true;
+  }
+
+  /** Arm and record the one human-authorization entry (both triggers). */
+  function startBuildArm(
+    trigger: "human-resume" | "list-publication",
+    planPath: string | null,
+    text: string,
+  ): boolean {
+    if (!armBuildContinuation(planPath)) return false;
+    if (trigger === "human-resume") resumeArmPending = true;
+    try {
+      pi.appendEntry("workflow-build-continuation", {
+        at: Date.now(),
+        trigger,
+        remaining: buildScopeSnapshot().remainingRows,
+        planPath,
+        text: String(text ?? "").slice(0, 500),
+      });
+    } catch (_e) {
+      void _e;
+    }
     return true;
   }
 
@@ -14211,6 +14613,12 @@ export default function workflowExtension(
     buildContinuation.disarm(reason);
     buildArmedPlanPath = null;
     buildPauseNoticeShown = false;
+    buildEvidenceCalls = null;
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
+    buildVerification = null;
+    buildWorkspaceRevision = "r0";
     // A published setup is finished with the run; pending/blocked authority is
     // cleared by the explicit lifecycle paths, never by a bare disarm.
     if (executionKickoffTicket?.state === "initialized") {
@@ -14259,6 +14667,468 @@ export default function workflowExtension(
     }
   }
 
+  const EVIDENCE_MAX_BYTES = 1_000_000;
+
+  /**
+   * Bounded, policy-safe content identity for one file. Returns null when the
+   * path is outside the workspace, sensitive/excluded, symlinked, not a regular
+   * file, too large, or the read policy would need to ask. Observation never
+   * prompts and never borrows a write grant.
+   */
+  function safeEvidenceRead(
+    filePath: string,
+    cwd: string,
+    ctx: any,
+  ): { rel: string; bytes: Buffer } | null {
+    try {
+      const trusted = ctx?.isProjectTrusted?.() === true;
+      const readResolved = readReadPolicyConfig(cwd, getAgentDir(), { trusted });
+      const folderResolved = readFolderPolicyConfig(cwd, getAgentDir(), { trusted });
+      const absolute = path.resolve(cwd, filePath);
+      const stat = fs.lstatSync(absolute);
+      if (!stat.isFile() || stat.isSymbolicLink()) return null;
+      if (stat.size > EVIDENCE_MAX_BYTES) return null;
+      const real = fs.realpathSync.native(absolute);
+      const root = fs.realpathSync.native(cwd);
+      const rel = path.relative(root, real);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+      if (
+        rel
+          .split(path.sep)
+          .some((part) => part === "node_modules" || part === ".git")
+      ) {
+        return null;
+      }
+      const evaluation = evaluateFolderTargets([{ path: absolute, kind: "file" }], {
+        config: folderResolved.config,
+        grants: readResolved.config.allowedPaths,
+        cwd,
+        lockedRoots: folderResolved.locked?.roots,
+        action: "read",
+      });
+      if (
+        evaluation.sensitive.length > 0 ||
+        evaluation.excluded.length > 0 ||
+        evaluation.outside.length > 0 ||
+        evaluation.uncertain.length > 0
+      ) {
+        return null;
+      }
+      if (matchSensitivePath(absolute, folderResolved.config, cwd).sensitive) {
+        return null;
+      }
+      const decision = decideReadGate({
+        sensitive: false,
+        excluded: false,
+        outside: false,
+        outsideAction: folderResolved.config.outside,
+        granted: false,
+        uncertain: false,
+        shell: readResolved.config.shell,
+      });
+      if (decision !== "allow") return null;
+      return { rel: rel.split(path.sep).join("/"), bytes: fs.readFileSync(real) };
+    } catch (_e) {
+      void _e;
+      return null;
+    }
+  }
+
+  function safeEvidenceDigest(
+    filePath: string,
+    cwd: string,
+    ctx: any,
+  ): { rel: string; digest: string } | null {
+    const read = safeEvidenceRead(filePath, cwd, ctx);
+    if (!read) return null;
+    return {
+      rel: read.rel,
+      digest: createHash("sha256").update(read.bytes).digest("hex"),
+    };
+  }
+
+  /** Bounded, policy-guarded content fingerprint of task-relevant files. */
+  function workspaceFingerprint(cwd: string, ctx: any): string | null {
+    try {
+      const root = fs.realpathSync.native(cwd);
+      const ignored = new Set([
+        ".git",
+        "node_modules",
+        ".pi",
+        "dist",
+        "build",
+        "out",
+        "coverage",
+        "tmp",
+        ".cache",
+      ]);
+      const files: string[] = [];
+      const walk = (dir: string, relDir: string): boolean => {
+        const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        );
+        for (const entry of entries) {
+          if (ignored.has(entry.name)) continue;
+          const abs = path.join(dir, entry.name);
+          const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            if (!walk(abs, rel)) return false;
+          } else if (entry.isFile() && !entry.isSymbolicLink()) {
+            if (files.length >= 400) return false;
+            files.push(rel);
+          }
+        }
+        return true;
+      };
+      if (!walk(root, "")) return null;
+      const hash = createHash("sha256");
+      for (const rel of files) {
+        const read = safeEvidenceRead(rel, cwd, ctx);
+        if (!read) continue;
+        hash.update(rel);
+        hash.update("\0");
+        hash.update(read.bytes);
+        hash.update("\0");
+      }
+      return hash.digest("hex").slice(0, 32);
+    } catch (_e) {
+      void _e;
+      return null;
+    }
+  }
+
+  /** Turn the run's observed tool facts into one bounded progress record. */
+  function consumeBuildEvidence(): ProgressRecord {
+    const scope = buildScopeSnapshot();
+    const doneIds = new Set(scope.doneIds ?? []);
+    const newlyCompleted = [...doneIds].filter(
+      (id) => !buildEvidenceDoneIds.has(id),
+    );
+    buildEvidenceDoneIds = doneIds;
+    const record = buildProgress.observe({
+      rowRef: scope.firstOpenRef ?? buildEvidenceRowRef,
+      completedIds: newlyCompleted,
+      evidence: buildEvidenceObserved,
+      blocked: buildEvidenceBlocked,
+      unknown: buildEvidenceUnknown,
+    });
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
+    buildEvidenceCalls = new Map();
+    buildEvidenceRowRef = scope.firstOpenRef;
+    return record;
+  }
+
+  /** Bind explicit gates from the approved plan body (read under policy). */
+  function bindBuildVerification(planPath: string | null): void {
+    if (!planPath) return;
+    try {
+      const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+      const read = safeEvidenceRead(planPath, cwd, currentSessionCtx);
+      if (!read) {
+        const id = "u-unreadable-plan";
+        buildVerification = {
+          obligations: [
+            {
+              id,
+              command: "(bound plan could not be read)",
+              rowRefs: [],
+              source: "verification",
+            },
+          ],
+          waivers: [],
+          receipts: [],
+          blocked: new Set([id]),
+          planPath,
+        };
+        return;
+      }
+      const body = read.bytes.toString("utf8");
+      const parsed = parseVerificationPlan(body);
+      const unsupported = parsed.unsupported ?? [];
+      if (parsed.obligations.length === 0 && unsupported.length === 0) return;
+      const obligations: VerificationObligation[] = [...parsed.obligations];
+      const blocked = new Set<string>();
+      unsupported.forEach((item, index) => {
+        const id = `u${index + 1}`;
+        obligations.push({
+          id,
+          command: `manual: ${item.line.slice(0, 160)}`,
+          rowRefs: [],
+          source: "verification",
+        });
+        blocked.add(id);
+      });
+      buildVerification = {
+        obligations,
+        waivers: parsed.waivers,
+        receipts: [],
+        blocked,
+        planPath,
+        planHash: planHash(body),
+      };
+    } catch (_e) {
+      void _e;
+    }
+  }
+
+  function effectiveVerificationObligations(): VerificationObligation[] {
+    if (!buildVerification) return [];
+    const base = buildVerification.obligations;
+    if (!buildVerification.planPath || !buildVerification.planHash) return base;
+    try {
+      const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+      const read = safeEvidenceRead(buildVerification.planPath, cwd, currentSessionCtx);
+      if (read && planHash(read.bytes.toString("utf8")) === buildVerification.planHash) {
+        return base;
+      }
+    } catch (_e) {
+      void _e;
+    }
+    const id = "u-plan-changed";
+    buildVerification.blocked.add(id);
+    if (!base.some((o) => o.id === id)) {
+      return [
+        ...base,
+        {
+          id,
+          command: "(approved plan changed; re-approve before verification)",
+          rowRefs: [],
+          source: "verification",
+        },
+      ];
+    }
+    return base;
+  }
+
+  function verificationSummary() {
+    if (!buildVerification) return null;
+    return summarizeVerification({
+      obligations: effectiveVerificationObligations(),
+      receipts: buildVerification.receipts,
+      currentRevision: buildWorkspaceRevision,
+      blockedIds: buildVerification.blocked,
+      waivers: buildVerification.waivers,
+    });
+  }
+
+  /** Failed, blocked and not-yet-run gates all keep the plan open. */
+  function rowGateBlockers(rowRef: string): VerificationObligation[] {
+    if (!buildVerification) return [];
+    return rowVerificationBlockers({
+      rowRef,
+      obligations: effectiveVerificationObligations(),
+      receipts: buildVerification.receipts,
+      currentRevision: buildWorkspaceRevision,
+      blockedIds: buildVerification.blocked,
+      waivers: buildVerification.waivers,
+    });
+  }
+
+  function planWideGateBlockers(): VerificationObligation[] {
+    if (!buildVerification) return [];
+    return planWideOutstanding({
+      obligations: effectiveVerificationObligations(),
+      receipts: buildVerification.receipts,
+      currentRevision: buildWorkspaceRevision,
+      blockedIds: buildVerification.blocked,
+      waivers: buildVerification.waivers,
+    });
+  }
+
+  function isBoundPlanPath(p: string, cwd: string): boolean {
+    const bound = buildArmedPlanPath ?? todos.planPath ?? currentPlanFile ?? null;
+    if (!bound) return false;
+    try {
+      return path.resolve(cwd, p) === path.resolve(cwd, bound);
+    } catch (_e) {
+      void _e;
+      return false;
+    }
+  }
+
+  function bumpBuildWorkspaceRevision(tag: string): void {
+    const next = createHash("sha256").update(tag).digest("hex").slice(0, 16);
+    if (next !== buildWorkspaceRevision) buildWorkspaceRevision = next;
+  }
+
+  function recordEvidenceToolCall(event: any, ctx: any): void {
+    if (!buildEvidenceCalls && inProcessChildContext) {
+      // Delegated children use the same observation ledger, but never the
+      // human-arming or row-acceptance authority.
+      buildEvidenceCalls = new Map();
+      buildEvidenceRowRef = inProcessChildContext.ref;
+      buildEvidenceObserved = [];
+      buildEvidenceBlocked = [];
+      buildEvidenceUnknown = [];
+    }
+    if (!buildEvidenceCalls) return undefined;
+    const callId = String((event as any)?.toolCallId ?? "");
+    if (!callId) return undefined;
+    const toolName = String((event as any)?.toolName ?? "");
+    if (!["write", "edit", "read", "bash", "powershell"].includes(toolName)) {
+      return undefined;
+    }
+    const input = (event as any)?.input ?? {};
+    const cwd = (ctx as any)?.cwd ?? process.cwd();
+    const rowRef = buildEvidenceRowRef ?? undefined;
+    const entry: PendingEvidenceCall = {
+      toolName,
+      input,
+      ...(rowRef ? { rowRef } : {}),
+    };
+    if ((toolName === "write" || toolName === "edit") && typeof input?.path === "string") {
+      entry.beforeDigest = safeEvidenceDigest(input.path, cwd, ctx)?.digest ?? null;
+    }
+    if (toolName === "bash" || toolName === "powershell") {
+      const command = String(input?.command ?? "");
+      const mutation = classifyShellMutation(command, cwd);
+      if (buildVerification || mutation.mayWriteWorkspace) {
+        entry.beforeFingerprint = workspaceFingerprint(cwd, ctx);
+      }
+    }
+    buildEvidenceCalls.set(callId, entry);
+  }
+
+  function guardBoundTodoMutation(event: any): { block: true; reason: string } | undefined {
+    if (!buildVerification || !buildContinuation.isArmed()) return undefined;
+    if (String((event as any)?.toolName ?? "") !== "workflow_todo") return undefined;
+    const input: any = (event as any)?.input ?? {};
+    const action = String(input.action ?? "");
+    const blocked: string[] = [];
+    if (action === "done" || action === "toggle" || action === "cancel") {
+      if (input.step !== undefined && input.step !== null) {
+        const ref = String(input.step);
+        const item = todos.items.find((candidate) => todoRef(candidate) === ref);
+        if (item && !isDone(item)) {
+          for (const obligation of rowGateBlockers(ref)) {
+            blocked.push(`${ref}:${obligation.id} \`${obligation.command}\``);
+          }
+        }
+      }
+    } else if (action === "update" && Array.isArray(input.todos)) {
+      for (const item of todos.items) {
+        const ref = todoRef(item);
+        if (isDone(item) || rowGateBlockers(ref).length === 0) continue;
+        const row = input.todos.find(
+          (candidate: any) =>
+            candidate && (String(candidate.ref) === ref || candidate.id === item.id),
+        );
+        if (
+          !row ||
+          row.status === "cancelled" ||
+          row.completed === true ||
+          row.status === "completed"
+        ) {
+          blocked.push(`${ref}:verification-required`);
+        }
+      }
+    } else if (action === "clear") {
+      const bound = todos.items.some(
+        (item) => !isDone(item) && rowGateBlockers(todoRef(item)).length > 0,
+      );
+      if (bound) blocked.push("list:verification-required");
+    } else {
+      return undefined;
+    }
+    if (blocked.length === 0) return undefined;
+    return {
+      block: true,
+      reason:
+        `Verification for the approved plan is not satisfied at the current workspace revision: ${blocked.join(", ")}. ` +
+        "Run the exact declared command(s), fix any failure, and retry. Do not cancel, clear or rewrite bound rows to evade the gate; independent rows remain available.",
+    } as any;
+  }
+
+  function shellReliabilityDraft(): string | null {
+    try {
+      const rel = shellGuardRuntime?.reliability?.();
+      if (!rel) return null;
+      const parts: string[] = [];
+      if (rel.exhaustedOperations.length > 0) {
+        parts.push(
+          `${rel.exhaustedOperations.length} shell operation(s) exhausted; independent shell commands remain available`,
+        );
+      }
+      if (rel.lastOutcome === "timeout") {
+        parts.push(
+          `last shell outcome timeout (cleanup ${rel.lastCleanup ?? "unknown"})${
+            rel.lastSuggestedTimeoutSeconds !== undefined
+              ? `; a justified bounded retry after reconciliation may use timeout ${rel.lastSuggestedTimeoutSeconds}s`
+              : "; no further escalation is available for that operation"
+          }`,
+        );
+      } else if (
+        rel.lastOutcome === "user-cancelled" ||
+        rel.lastOutcome === "unknown" ||
+        rel.lastOutcome === "executor-unavailable"
+      ) {
+        parts.push(
+          `last shell outcome ${rel.lastOutcome} (cleanup ${rel.lastCleanup ?? "unknown"})`,
+        );
+      }
+      if (rel.restrictions.length > 0) {
+        const provenances = [
+          ...new Set(rel.restrictions.map((r) => r.provenance)),
+        ].join(", ");
+        parts.push(
+          `${rel.restrictions.length} active shell restriction(s) (${provenances})`,
+        );
+      }
+      return parts.length > 0 ? parts.join("; ") : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function appendBuildBoundaryDiagnostic(
+    phase: string,
+    extra: Record<string, unknown> = {},
+  ): void {
+    try {
+      const scope = buildScopeSnapshot();
+      const summary = verificationSummary();
+      const implementationComplete =
+        scope.totalRows > 0 &&
+        scope.remainingRows <= 0 &&
+        (scope.cancelledRows ?? 0) === 0;
+      const verified =
+        implementationComplete && (scope.outstandingVerification ?? 0) === 0;
+      pi.appendEntry("workflow-build-boundary", {
+        phase,
+        session: scope.sessionRef,
+        generation: scope.generation,
+        plan: scope.planPath,
+        passedIds: summary?.passedIds ?? [],
+        openIds: summary?.openIds ?? [],
+        implementationComplete,
+        verified,
+        revision: (todos as any).revision ?? null,
+        total: scope.totalRows,
+        open: scope.remainingRows,
+        cancelled: scope.cancelledRows ?? 0,
+        activeRef: scope.firstOpenRef,
+        lastStop: lastBoundaryStopReason ?? lastBoundaryStop,
+        evidence: lastBuildProgress
+          ? {
+              meaningful: lastBuildProgress.meaningful,
+              reasons: lastBuildProgress.reasons,
+              accepted: lastBuildProgress.accepted.length,
+              repeated: lastBuildProgress.repeated.length,
+              blocked: lastBuildProgress.blocked.length,
+              unknown: lastBuildProgress.unknown.length,
+            }
+          : null,
+        counters: buildContinuation.counters(),
+        shellReliability: shellReliabilityDraft(),
+        ...extra,
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+
   /** One visible pause per armed run; never starts a turn. */
   function pauseBuildContinuation(
     ctx: ExtensionContext,
@@ -14266,6 +15136,17 @@ export default function workflowExtension(
   ): void {
     const scope = buildScopeSnapshot();
     const detail = buildContinuation.pausedReason();
+    const summary = verificationSummary();
+    const openAll = [
+      ...(scope.firstOpenRef ? rowGateBlockers(scope.firstOpenRef) : []),
+      ...planWideGateBlockers(),
+    ];
+    const verification = openAll.length
+      ? describeOpenVerification(openAll, {
+          dispositions: summary?.dispositions,
+          totalOpen: summary?.open.length,
+        })
+      : null;
     disarmBuildContinuation(reason);
     if (buildPauseNoticeShown) return;
     if (
@@ -14287,6 +15168,7 @@ export default function workflowExtension(
           remaining: scope.remainingRows,
           firstOpenRef: scope.firstOpenRef,
           detail,
+          verification,
         }),
         "warning",
       );
@@ -15623,6 +16505,12 @@ export default function workflowExtension(
         ),
       ),
       text: Type.Optional(Type.String({ description: "Todo text (for add)" })),
+      nextAction: Type.Optional(Type.String({
+        description: "For pause, give the exact user action and suggested reply. Include known options, limits and what resumes. Never request secrets.",
+      })),
+      request: Type.Optional(Type.Any({
+        description: "Optional structured pause decision request (id, scopeDigest, affectedWork, verifiedFacts, outstandingFields, allowedActions, recommendation, effectOfApproval, denialPath, expiry). Never include secrets.",
+      })),
       expectedRevision: Type.Optional(
         Type.Number({
           description:
@@ -15930,11 +16818,123 @@ export default function workflowExtension(
             }
             ref = todoRef(resolved.item);
           }
-          buildContinuation.notePause(reason);
+          const requested = String(params.nextAction ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 300);
+          let structuredDecision: { id: string; summary: string; nextAction: string } | null = null;
+          let requestIssue: string | null = null;
+          if (params.request !== undefined) {
+            const opened = decisionRuntime.open(params.request, {
+              material: decisionHostMaterial(_ctx),
+            });
+            if (opened.ok) {
+              const validated = opened.pending.request;
+              const missing = validated.outstandingFields
+                .filter((field) => field.required && !opened.pending.fields[field.name])
+                .map((field) => field.name);
+              const issues = [
+                opened.materialChangedKeys?.length
+                  ? `Material settings changed (${opened.materialChangedKeys.join(", ")}); review the exact scope again before approving.`
+                  : "",
+                opened.pending.unsaved
+                  ? "The durable decision record could not be saved; approval is withheld."
+                  : "",
+              ].filter(Boolean);
+              if (issues.length > 0) requestIssue = issues.join(" ");
+              structuredDecision = {
+                id: validated.id,
+                summary: decisionSummaryText(validated),
+                nextAction: `Reply to request ${validated.id}: review, provide ${missing.join(", ") || "the requested fields"}, approve, continue local checks only, defer, or decline.`,
+              };
+              // Present on the parent-owned UI boundary. The presenter is
+              // side-effect free: a selection becomes one host-observed
+              // answer, never an effect, and headless hosts get text only.
+              let presented: string | null = null;
+              try {
+                const outcome = inProcessChildContext
+                  ? ({ kind: "skipped", reason: "child-surface" } as const)
+                  : await decisionRuntime.present(validated, {
+                  host: ((_ctx as any)?.ui ?? {}) as any,
+                  surface: "terminal",
+                  ...(typeof (_ctx as any)?.mode === "string"
+                    ? { mode: (_ctx as any).mode }
+                    : {}),
+                  ...(typeof (_ctx as any)?.hasUI === "boolean"
+                    ? { hasUI: (_ctx as any).hasUI }
+                    : {}),
+                  ...(_signal ? { signal: _signal } : {}),
+                  acquireOverlay: () => {
+                    overlayDepth += 1;
+                  },
+                  releaseOverlay: () => {
+                    overlayDepth = Math.max(0, overlayDepth - 1);
+                  },
+                });
+                if (outcome.kind === "finished") {
+                  const submitted = decisionRuntime.submitAnswer(
+                    {
+                      requestId: validated.id,
+                      scopeDigest: validated.scopeDigest,
+                      action: outcome.action,
+                      userOrigin: "host-observed",
+                      ...(outcome.action === "edit" && outcome.answerText
+                        ? { text: outcome.answerText }
+                        : {}),
+                    },
+                    {
+                      userOrigin: "host-observed",
+                      material: decisionHostMaterial(_ctx),
+                    },
+                  );
+                  presented = submitted.ok
+                    ? submitted.status === "authorized"
+                      ? `Decision ${validated.id}: approved; authorization is single-use and separate from execution.`
+                      : submitted.status === "partial"
+                        ? `Decision ${validated.id}: partial; still needed: ${submitted.missingFields.join(", ")}.`
+                        : `Decision ${validated.id}: ${submitted.status}.`
+                    : `Decision not accepted: ${submitted.reason}`;
+                } else if (outcome.kind === "headless") {
+                  presented = `Headless decision ${validated.id}: reply with an exact action for request ${validated.id}.`;
+                } else if (outcome.kind !== "skipped") {
+                  presented = `Decision ${validated.id}: ${outcome.kind}${
+                    "reason" in outcome ? ` (${outcome.reason})` : ""
+                  }.`;
+                }
+              } catch (_e) {
+                presented = `Decision ${validated.id}: presentation failed (${
+                  String((_e as any)?.message ?? _e)
+                }); the request stays pending.`;
+              }
+              if (presented) {
+                try {
+                  notifyWorkflow(presented, "info");
+                } catch (_e) {
+                  void _e;
+                }
+              }
+            } else {
+              requestIssue = `${opened.reason}. ${opened.fallback.correctionPath}`;
+            }
+          }
+          const nextAction = structuredDecision
+            ? structuredDecision.nextAction
+            : requested || buildPauseAction(reason);
+          const handoff = structuredDecision
+            ? structuredDecision.summary +
+              (requestIssue ? "\n" + requestIssue : "") +
+              "\nNext step — " +
+              nextAction
+            : (ref ? "Row " + ref + " — " : "") +
+              reason +
+              "\nNext step — " +
+              nextAction +
+              (requestIssue ? "\n" + requestIssue : "");
+          buildContinuation.notePause(handoff);
           try {
             pi.appendEntry("workflow-build-pause", {
+              nextAction,
               at: Date.now(),
               reason,
+              ...(structuredDecision ? { requestId: structuredDecision.id } : {}),
+              ...(requestIssue ? { requestIssue } : {}),
               ...(ref === undefined ? {} : { ref }),
               remaining: buildScopeSnapshot().remainingRows,
             });
@@ -15945,12 +16945,16 @@ export default function workflowExtension(
             content: [
               {
                 type: "text",
-                text: `Direct Build paused: ${reason}${ref ? ` (row ${ref})` : ""}. The list is unchanged (${buildScopeSnapshot().remainingRows} open).`,
+                text: structuredDecision
+                  ? `${structuredDecision.summary}\nNext step — ${nextAction}\nShow the user this decision, wait for an explicit host-observed answer, and never treat generic consent as approval. Never ask for secret values.`
+                  : `Direct Build paused: ${reason}${ref ? ` (row ${ref})` : ""}. The list is unchanged (${buildScopeSnapshot().remainingRows} open).\nNext step — ${nextAction}${requestIssue ? `\nRequest correction — ${requestIssue}` : ""}\nShow the user the blocker, exact request and a sample reply. Wait for their answer. Never ask for secret values.`,
               },
             ],
             details: {
               action: "pause",
               reason,
+              ...(structuredDecision ? { requestId: structuredDecision.id, decisionPending: true } : {}),
+              ...(requestIssue ? { requestIssue } : {}),
               ...(ref === undefined ? {} : { ref }),
               todos: [...todos.items],
               nextStep: todos.items.length + 1,
@@ -16056,6 +17060,55 @@ export default function workflowExtension(
             };
           }
           onTodoWrite();
+          // Same-run list publication consumes a pending human Build
+          // authorization exactly once, when it still belongs to this
+          // session/generation/scope.
+          if (
+            workflowMode === "build" &&
+            !isChildSession() &&
+            pendingBuildAuthorization &&
+            !pendingBuildAuthorization.consumed &&
+            !buildContinuation.isArmed()
+          ) {
+            const auth = pendingBuildAuthorization;
+            const openRows = todos.items.some(
+              (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+            );
+            const sameScope =
+              auth.sessionRef === sessionRefFor() &&
+              auth.generation === modeSessionGeneration &&
+              auth.todoOwner === todos.owner;
+            if (!sameScope) {
+              pendingBuildAuthorization = null;
+              pendingAuthPromptDigest = null;
+            } else if (openRows) {
+              const planPath =
+                auth.planPath ?? todos.planPath ?? currentPlanFile ?? null;
+              const conflict =
+                planPath !== null &&
+                typeof todos.planPath === "string" &&
+                path.resolve(planPath) !== path.resolve(todos.planPath);
+              let hashOk = true;
+              if (planPath && auth.planHash) {
+                const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+                const read = safeEvidenceRead(planPath, cwd, currentSessionCtx);
+                hashOk = Boolean(
+                  read && planHash(read.bytes.toString("utf8")) === auth.planHash,
+                );
+              }
+              if (!conflict && hashOk) {
+                auth.consumed = true;
+                startBuildArm("list-publication", planPath, "");
+              } else {
+                notifyWorkflow(
+                  "The approved plan changed or conflicts with the authorized binding; no execution was started. Re-approve or name the current plan explicitly.",
+                  "warning",
+                );
+              }
+              pendingBuildAuthorization = null;
+              pendingAuthPromptDigest = null;
+            }
+          }
           const summary = `Updated todos: ${res.kept} kept, ${res.added} added, ${res.removed} removed${res.normalized ? `, ${res.normalized} extra in_progress demoted` : ""}${res.excludedAdded ? `, ${res.excludedAdded} plan step(s) recorded as removed` : ""}. Revision ${res.revision}.`;
           const warningText = res.warnings.length
             ? `\nWarnings:\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
@@ -20043,6 +21096,7 @@ export default function workflowExtension(
     // prompt is sent. A cap refusal therefore never launches a child, and a
     // prompt failure after launch is recorded once and never rolled back.
     let admission: ReturnType<typeof admitWorkRound> | undefined;
+    const perfDispatchStartedAt = perfRecorder.enabled ? Date.now() : 0;
     const started = await controller.start(
       {
         taskId,
@@ -20115,6 +21169,39 @@ export default function workflowExtension(
         },
       },
     );
+    if (started.ok) {
+      const updatedRow = orchestratorRun
+        ? runRow(orchestratorRun, row.ref)
+        : undefined;
+      if (updatedRow) {
+        packetKeysByAttempt.set(
+          attemptId,
+          childPacketKey({
+            contract: effectiveContract,
+            attemptId,
+            ...(workspace ? { workspace } : {}),
+            acceptance: updatedRow.acceptance?.items ?? [],
+            instruction:
+              latestAttempt(updatedRow)?.instruction ??
+              updatedRow.instruction ??
+              updatedRow.text ??
+              "",
+            ...(run.planPath ? { planPath: run.planPath } : {}),
+          }),
+        );
+      }
+      if (perfRecorder.enabled) {
+        createOrchestratorPerfAdapter({
+          recorder: perfRecorder,
+          ...(attemptId ? { attemptId } : {}),
+          ...(row.ref ? { rowRef: row.ref } : {}),
+          ...(orchestratorRun ? { runId: orchestratorRun.runId } : {}),
+          generation: modeSessionGeneration,
+        }).recordChildBootstrap({
+          durationMs: Math.max(0, Date.now() - perfDispatchStartedAt),
+        });
+      }
+    }
     if (!started.ok) {
       orchestratorPendingInstruction = undefined;
       if (installedClaim && todoChildLaunchClaim === installedClaim) {
@@ -21521,18 +22608,43 @@ export default function workflowExtension(
     continueWork: async (input) => continueOrchestratorRow(input),
     abort: async (input) => abortOrchestratorRow(input.reason),
     accept: async (input) => {
+      const perfAccept = perfRecorder.begin("parent.accept");
       const outcome = await orchestratorAcceptance.accept(input);
       if (!outcome.ok) {
+        perfAccept?.end("failed");
         return { ok: false as const, code: outcome.code, text: outcome.text };
       }
+      const perfCommit = perfRecorder.begin("parent.commit");
       const commitNote = await autoCommitAcceptedRow({
         rowRef: input.rowRef,
         attemptId: input.expectedAttemptId,
       });
+      perfCommit?.end("ok");
+      perfAccept?.end("ok");
+      exportPerfRecorder();
+      // A bounded next action is INFORMATION for the parent. It never
+      // dispatches anything: the parent still calls the next tool itself.
+      const nextAction = (() => {
+        const run = orchestratorRun;
+        if (!run) return "none: no run is bound";
+        if (isTerminalRunPhase(run.phase)) {
+          return run.phase === "incomplete"
+            ? "none: the run ended incomplete — report the accepted, undone and not-run items"
+            : `none: the run is ${run.phase}`;
+        }
+        const settled = settledRunRefs();
+        const pending = nextPendingRow(run, (ref) => settled.has(ref));
+        if (!pending) {
+          return "run the plan's final verification, then finish the run";
+        }
+        return pending.hold
+          ? `recheck held row ${pending.ref} with orchestrator_resume_row, then dispatch it`
+          : `dispatch row ${pending.ref}`;
+      })();
       return {
         ok: true as const,
-        text: commitNote ? `${outcome.text} ${commitNote}` : outcome.text,
-        details: outcome.details,
+        text: `${commitNote ? `${outcome.text} ${commitNote}` : outcome.text} Next: ${nextAction}.`,
+        details: { ...outcome.details, next: nextAction },
       };
     },
     release: async (input) => releaseOrchestratorRow(input),
@@ -27864,6 +28976,7 @@ export default function workflowExtension(
               shellGuardRuntime?.isStopped() === true,
               activeSubagents,
               extensionSelfPath(),
+              shellGuardRuntime?.restrictions() ?? [],
             );
             if (signal?.aborted) {
               results[idx] = {
@@ -28606,6 +29719,16 @@ export default function workflowExtension(
   // command reaches the reviewer now; the write-gate steer guard below stays
   // (a write instruction must never be steered into the reviewer).
   pi.on("input", async (event, _ctx) => {
+    // Passive execution observation: host-observed human input only. Kept in
+    // the existing handler so the host still sees exactly one input result.
+    try {
+      const source = String((event as any)?.source ?? "");
+      if (source === "interactive" || source === "rpc") {
+        recoveryRuntime.userInput(String((event as any)?.text ?? ""));
+      }
+    } catch (_e) {
+      void _e;
+    }
     // Review owns the turn: only the explicit controls and model/profile
     // changes may become a prompt. This is the terminal-Pi half of the lock;
     // the Desktop store refuses prose before it reaches this hook.
@@ -28619,6 +29742,37 @@ export default function workflowExtension(
         return { action: "handled" } as any;
       }
       return { action: "continue" } as any;
+    }
+    // An exact host reply to the ONE pending decision routes before child
+    // steering and generic resume intent.
+    if (
+      event.source !== "extension" &&
+      !isChildSession() &&
+      decisionRuntime.pending().length > 0 &&
+      typeof event.text === "string"
+    ) {
+      const inputSource = String((event as any).source ?? "");
+      const routed = decisionRuntime.handleUserText(event.text, {
+        userOrigin:
+          inputSource === "interactive" || inputSource === "user"
+            ? "host-observed"
+            : "unknown",
+        material: decisionHostMaterial(_ctx),
+      });
+      if (routed.route === "decision") {
+        const submission = routed.submission;
+        if (submission?.ok) {
+          notifyWorkflow(
+            submission.status === "authorized"
+              ? `Decision ${routed.answer?.requestId}: approved — authorization is single-use and separate from execution.`
+              : `Decision ${routed.answer?.requestId}: ${submission.status}.`,
+            "info",
+          );
+        } else if (submission) {
+          notifyWorkflow(`Decision not accepted: ${submission.reason}`, "warning");
+        }
+        return { action: "handled" } as any;
+      }
     }
     // Orchestrator child owns execution: plain prose is forwarded to it, not
     // processed by the parent model. Slash commands still pass through.
@@ -28685,33 +29839,105 @@ export default function workflowExtension(
     }
     // Direct Build resume: a real human request to keep the current list going
     // arms the bounded in-run continuation for the NEXT run. Extension/
-    // steering inputs never arm it, and mode entry alone never does.
+    // steering inputs never arm it, and mode entry alone never does. The
+    // authorization is bound to the prompt, plan, TODO owner, session and
+    // generation and is consumed exactly once.
     if (
       event.source !== "extension" &&
       event.streamingBehavior === undefined &&
       workflowMode === "build" &&
-      !isChildSession() &&
-      !buildContinuation.isArmed()
+      !isChildSession()
     ) {
-      const intent = detectBuildContinuationIntent(String(event.text ?? ""));
-      if (intent === "resume") {
-        const scope = buildScopeSnapshot();
-        if (
-          scope.owner === "ordinary" &&
-          scope.remainingRows > 0 &&
-          armBuildContinuation(scope.planPath)
-        ) {
-          resumeArmPending = true;
-          try {
-            pi.appendEntry("workflow-build-continuation", {
-              at: Date.now(),
-              trigger: "human-resume",
-              remaining: scope.remainingRows,
-              planPath: scope.planPath,
-              text: String(event.text ?? "").slice(0, 500),
-            });
-          } catch (_e) {
-            void _e;
+      const text = String(event.text ?? "");
+      const promptDigest = createHash("sha256")
+        .update(text)
+        .digest("hex")
+        .slice(0, 16);
+      if (pendingBuildAuthorization && pendingAuthPromptDigest !== promptDigest) {
+        pendingBuildAuthorization = null;
+        pendingAuthPromptDigest = null;
+      }
+      if (!buildContinuation.isArmed()) {
+        const intent = detectBuildContinuationIntent(text);
+        const shortConsent =
+          /^(?:pls |please )?(?:go ahead|proceed|carry on|keep going|do it)[.!]?$/i.test(
+            text.trim(),
+          );
+        const hasPendingOrPausedScope =
+          Boolean(pendingBuildAuthorization) ||
+          buildContinuation.pausedReason() !== null ||
+          executionKickoffTicket?.state === "setup-pending";
+        if (intent === "resume" && shortConsent && !hasPendingOrPausedScope) {
+          // Generic consent is not a new execution scope; require an explicit
+          // resume/new plan request or a pending/paused authorized scope.
+        } else if (intent === "resume") {
+          const scope = buildScopeSnapshot();
+          const cwd = (_ctx as any)?.cwd ?? process.cwd();
+          const resolution = planPathsFromText(text, cwd);
+          const existingPlan = todos.planPath ?? buildArmedPlanPath ?? null;
+          const conflict =
+            resolution.ambiguous ||
+            (existingPlan !== null &&
+              resolution.paths.length > 0 &&
+              resolution.paths.every(
+                (p) => path.resolve(p) !== path.resolve(existingPlan),
+              ));
+          if (scope.owner !== "ordinary") {
+            // Only the top-level ordinary list can be armed.
+          } else if (conflict) {
+            notifyWorkflow(
+              "Ignoring a conflicting or ambiguous plan binding; no execution authorization was recorded.",
+              "warning",
+            );
+            pendingBuildAuthorization = null;
+            pendingAuthPromptDigest = null;
+          } else {
+            const planPath =
+              resolution.paths[0] ?? existingPlan ?? scope.planPath ?? null;
+            if (planPath && !todos.planPath) {
+              todos.planPath = planPath;
+              if (!currentPlanFile) currentPlanFile = planPath;
+            }
+            // Actual work now comes from THIS request's plan, never a previous
+            // run's verification state.
+            let verificationWork = false;
+            if (planPath) {
+              const read = safeEvidenceRead(
+                planPath,
+                cwd,
+                (currentSessionCtx as any) ?? (_ctx as any),
+              );
+              if (read) {
+                const parsed = parseVerificationPlan(read.bytes.toString("utf8"));
+                verificationWork = parsed.obligations.length > 0;
+              }
+            }
+            const actualWork = scope.remainingRows > 0 || verificationWork;
+            if (actualWork) {
+              if (startBuildArm("human-resume", planPath ?? null, text)) {
+                pendingBuildAuthorization = null;
+                pendingAuthPromptDigest = null;
+              }
+            } else {
+              pendingBuildAuthorization = {
+                promptDigest,
+                planPath: planPath ?? null,
+                planHash: (() => {
+                  if (!planPath) return null;
+                  const read = safeEvidenceRead(
+                    planPath,
+                    cwd,
+                    (currentSessionCtx as any) ?? (_ctx as any),
+                  );
+                  return read ? planHash(read.bytes.toString("utf8")) : null;
+                })(),
+                sessionRef: sessionRefFor(),
+                generation: modeSessionGeneration,
+                todoOwner: scope.owner,
+                consumed: false,
+              };
+              pendingAuthPromptDigest = promptDigest;
+            }
           }
         }
       }
@@ -28958,6 +30184,17 @@ export default function workflowExtension(
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
     modeSessionGeneration += 1;
+    try {
+      decisionRuntime.restore(
+        ((ctx.sessionManager.getBranch() as unknown[]) ?? []) as Array<{
+          type?: string;
+          customType?: string;
+          data?: unknown;
+        }>,
+      );
+    } catch (_e) {
+      void _e;
+    }
     // A runtime from the previous session may never mutate this one.
     advanceDirectorRuntimeGeneration();
     // A new session lifetime owns no child TODO presentation of its own.
@@ -29298,6 +30535,43 @@ export default function workflowExtension(
             ) {
               legacyRunEntrySeen = true;
             }
+            if (d.shellGuardState && typeof d.shellGuardState === "object") {
+              restoredShellGuardState = d.shellGuardState;
+              restoredShellQuarantine = undefined;
+            } else if (d.shellQuarantine && typeof d.shellQuarantine === "object") {
+              const q = d.shellQuarantine as {
+                reason?: unknown;
+                commandHash?: unknown;
+                at?: unknown;
+                provenance?: unknown;
+                workspaceId?: unknown;
+                migratableReliability?: unknown;
+              };
+              if (typeof q.reason === "string" && q.reason) {
+                const provenance =
+                  q.provenance === "authorization" ||
+                  q.provenance === "inherited-authorization" ||
+                  q.provenance === "executor-health" ||
+                  q.provenance === "unconfirmed-cleanup" ||
+                  q.provenance === "legacy-unknown"
+                    ? q.provenance
+                    : undefined;
+                restoredShellQuarantine = {
+                  reason: q.reason,
+                  ...(typeof q.commandHash === "string"
+                    ? { commandHash: q.commandHash }
+                    : {}),
+                  at: typeof q.at === "number" ? q.at : Date.now(),
+                  ...(provenance ? { provenance } : {}),
+                  ...(typeof q.workspaceId === "string"
+                    ? { workspaceId: q.workspaceId }
+                    : {}),
+                  ...(q.migratableReliability === true
+                    ? { migratableReliability: true }
+                    : {}),
+                };
+              }
+            }
             // Entries written before this feature have no `todoPanel`; they
             // must not erase a value restored from an earlier entry.
             if (d.todoPanel && typeof d.todoPanel === "object") {
@@ -29490,6 +30764,9 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
+    // The shell guard's own session reset must not clear the persisted
+    // quarantine. Re-adopt it after the restore loop.
+    reapplyPersistedShellQuarantine(ctx as ExtensionContext);
     if (revisionReloadNotice) {
       try {
         (ctx as any).ui?.notify?.(
@@ -30046,6 +31323,43 @@ export default function workflowExtension(
             ) {
               legacyRunEntrySeen = true;
             }
+            if (e.data.shellGuardState && typeof e.data.shellGuardState === "object") {
+              restoredShellGuardState = e.data.shellGuardState;
+              restoredShellQuarantine = undefined;
+            } else if (e.data.shellQuarantine && typeof e.data.shellQuarantine === "object") {
+              const q = e.data.shellQuarantine as {
+                reason?: unknown;
+                commandHash?: unknown;
+                at?: unknown;
+                provenance?: unknown;
+                workspaceId?: unknown;
+                migratableReliability?: unknown;
+              };
+              if (typeof q.reason === "string" && q.reason) {
+                const provenance =
+                  q.provenance === "authorization" ||
+                  q.provenance === "inherited-authorization" ||
+                  q.provenance === "executor-health" ||
+                  q.provenance === "unconfirmed-cleanup" ||
+                  q.provenance === "legacy-unknown"
+                    ? q.provenance
+                    : undefined;
+                restoredShellQuarantine = {
+                  reason: q.reason,
+                  ...(typeof q.commandHash === "string"
+                    ? { commandHash: q.commandHash }
+                    : {}),
+                  at: typeof q.at === "number" ? q.at : Date.now(),
+                  ...(provenance ? { provenance } : {}),
+                  ...(typeof q.workspaceId === "string"
+                    ? { workspaceId: q.workspaceId }
+                    : {}),
+                  ...(q.migratableReliability === true
+                    ? { migratableReliability: true }
+                    : {}),
+                };
+              }
+            }
             if (e.data.planFile) todos.planPath = e.data.planFile;
           }
           if (e.data?.todoPanel && typeof e.data.todoPanel === "object") {
@@ -30077,6 +31391,7 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
+    reapplyPersistedShellQuarantine(ctx as ExtensionContext);
     if (orchestratorRun?.phase === "running") {
       orchestratorRun = markRunInterrupted(orchestratorRun);
       // Same normalization as the reload path: a fully settled restored run is
@@ -30425,7 +31740,7 @@ export default function workflowExtension(
     const decision = decideCommitGate({
       policy,
       hit: hit as CommitGateHit,
-      hasTodos: openMergeDirectWork ? false : todos.items.length > 0,
+      hasTodos: openMergeDirectWork ? false : todos.remainingCount() > 0,
       auth: commitAuthorization,
       now,
       folder: folderDecision,
@@ -30439,7 +31754,7 @@ export default function workflowExtension(
       const authWasDecisive =
         hit === "commit" &&
         commitAuthorization !== null &&
-        !(policy === "allow" && todos.items.length === 0);
+        !(policy === "allow" && todos.remainingCount() === 0);
       if (authWasDecisive && commitAuthorization) {
         const auth = commitAuthorization;
         if (!isAuthorizationActive(auth, now)) {
@@ -30481,6 +31796,12 @@ export default function workflowExtension(
             "Do not retry. Ask the user to grant that repository folder or change /folder-policy.",
         };
       }
+      const allowReason =
+        workflowMode === "orchestrator"
+          ? `Commit policy is 'allow' while the Orchestrator parent owns git history: \`git ${hit}\` is managed by the workflow, so do not run it yourself. ` +
+            "The parent commits accepted rows; finish the row and report it, or use /commit for a user-invoked commit."
+          : `Commit policy is 'allow' with an open plan: the extension commits each completed step automatically, so do not run \`git ${hit}\` yourself. ` +
+            "If the step is already complete and no commit appeared, retry after the next step or use /commit; once every row is settled the list no longer owns commit timing.";
       return {
         block: true,
         reason:
@@ -30488,10 +31809,7 @@ export default function workflowExtension(
             ? `Commit policy is 'never' (workflow.commitPolicy): \`git ${hit}\` is blocked. ` +
               "Finish your steps and leave changes uncommitted for user review — the user commits manually or runs /commit. " +
               `Change the policy with /commit-policy allow.\nCommand: ${cmd}`
-            : `Commit policy is 'allow' with an active plan: a commit is made AUTOMATICALLY after each completed step — do not run \`git ${hit}\` yourself. ` +
-              "Finish the step, mark it done via workflow_todo, and continue; the extension commits it (exactly one commit per step). " +
-              "/commit always works for user-invoked commits.\nCommand: " +
-              cmd,
+            : `${allowReason}\nCommand: ${cmd}`,
       };
     }
     // decision === "ask" → confirmation overlay. Headless has no one to ask →
@@ -31724,6 +33042,26 @@ export default function workflowExtension(
 
   pi.on("tool_call", async (event, ctx) => {
     const cwd = (ctx as ExtensionContext).cwd;
+    const boundTodoRefusal = guardBoundTodoMutation(event);
+    if (boundTodoRefusal) return boundTodoRefusal as any;
+    // The approved plan is immutable during Build; the plan-directory
+    // exemption below is narrowed for the bound plan only.
+    if (
+      workflowMode === "build" &&
+      (event.toolName === "edit" || event.toolName === "write")
+    ) {
+      const target = String(
+        (event.input as any)?.path ?? (event.input as any)?.file_path ?? "",
+      );
+      if (target && isBoundPlanPath(target, cwd)) {
+        return {
+          block: true,
+          reason:
+            "The approved plan is immutable during Build. Ask the human to edit and re-approve the plan before continuing.",
+        } as any;
+      }
+    }
+    recordEvidenceToolCall(event, ctx);
     // A Director-era child may not cross its role boundary even if a tool was
     // reactivated: the coordinator surface never reaches a child.
     if (sessionLineage) {
@@ -32122,7 +33460,6 @@ export default function workflowExtension(
       if (!isGitRepoSync(cwd)) return;
       seedCommittedStepRefs();
       const completed = uncommittedDoneSteps();
-      const dirty = await isDirty(pi as any, cwd);
       const trusted = ctx?.isProjectTrusted?.() === true;
       const commitConfig = readCommitPolicyConfig(cwd, getAgentDir(), {
         trusted,
@@ -32211,7 +33548,7 @@ export default function workflowExtension(
       const decision = stepCommitDecision({
         mode,
         hasTodos: todos.items.length > 0,
-        dirty,
+        dirty: status.paths.length > 0,
         isInRepo: true,
         completed,
       });
@@ -32909,10 +34246,21 @@ export default function workflowExtension(
   // Release a write-custody reservation on the tool's own result as well as on
   // the execution-end event, so a host that only emits one of them cannot leak
   // a reservation into the next call.
-  pi.on("tool_result", async (event) => {
+  pi.on("tool_result", async (event, ctx) => {
     const callId = String((event as any)?.toolCallId ?? "");
     if (callId) custodyFence.release(callId);
-    return undefined;
+    try {
+      const guard = ensureShellGuard(ctx as ExtensionContext);
+      const patch = guard.observeResult(event as any) as any;
+      if (guard.stateVersion() !== lastPersistedShellGuardVersion) {
+        lastPersistedShellGuardVersion = guard.stateVersion();
+        persistState();
+      }
+      return patch;
+    } catch (_e) {
+      void _e;
+      return undefined;
+    }
   });
 
   // Some calls (blocked, invalid args) skip tool_result. The end event is the
@@ -32923,6 +34271,11 @@ export default function workflowExtension(
       // generation cannot release a newer one (invalidate clears the map).
       custodyFence.release(String((event as any)?.toolCallId ?? ""));
       ensureShellGuard(ctx as ExtensionContext).observeEnd(event as any);
+      const guard = ensureShellGuard(ctx as ExtensionContext);
+      if (guard.stateVersion() !== lastPersistedShellGuardVersion) {
+        lastPersistedShellGuardVersion = guard.stateVersion();
+        persistState();
+      }
     } catch (_e) {
       void _e;
     }
@@ -33130,17 +34483,62 @@ export default function workflowExtension(
     // True settlement is the only place completion may be claimed.
     if (buildContinuation.isArmed()) {
       const scope = buildScopeSnapshot();
+      const outcome: "completed" | "aborted" | "error" = aborted
+        ? "aborted"
+        : lastBoundaryOutcome;
+      const completion = buildContinuation.completion(scope, {
+        aborted,
+        outcome,
+      });
+      appendBuildBoundaryDiagnostic("settled", {
+        outcome,
+        settlement: completion.reason,
+        settled: completion.settled,
+        implementationComplete: completion.implementationComplete,
+        verified: completion.verified,
+        done: completion.done,
+        remaining: completion.remaining,
+        cancelled: completion.cancelled,
+        nextRequest: pendingContinuationObservation
+          ? "proposed-not-observed"
+          : "none",
+      });
+      pendingContinuationObservation = false;
       if (aborted) {
         disarmBuildContinuation("aborted");
-      } else {
-        const completion = buildContinuation.completion(scope, {
-          aborted: false,
-          outcome: "completed",
-        });
-        if (completion.settled) {
-          emitBuildCompletionCard(settledCtx ?? currentSessionCtx);
-        }
+      } else if (completion.settled) {
+        emitBuildCompletionCard(settledCtx ?? currentSessionCtx);
         disarmBuildContinuation();
+      } else {
+        // Truthful terminal report: never a silent idle state. Implementation
+        // completion and verified completion are reported separately.
+        try {
+          const summary = verificationSummary();
+          const openAll = [
+            ...(scope.firstOpenRef ? rowGateBlockers(scope.firstOpenRef) : []),
+            ...planWideGateBlockers(),
+          ];
+          const verificationText = openAll.length
+            ? describeOpenVerification(openAll, {
+                dispositions: summary?.dispositions,
+                totalOpen: summary?.open.length,
+              })
+            : null;
+          const head = completion.implementationComplete
+            ? "Direct Build implementation complete — verification outstanding"
+            : "Direct Build stopped incomplete";
+          (settledCtx ?? currentSessionCtx)?.ui?.notify?.(
+            `${head} (${completion.reason}). ` +
+              `${completion.done} done, ${completion.remaining} open, ${completion.cancelled} cancelled. ` +
+              (verificationText ? `Verification still open: ${verificationText}. ` : "") +
+              `Next: ${scope.firstOpenRef ?? "finish the plan's remaining verification"}. ` +
+              "Send a new Build prompt to resume.",
+            "warning",
+          );
+        } catch (_e) {
+          void _e;
+        }
+        disarmBuildContinuation(lastBoundaryStopReason ?? null);
       }
     }
     // A kickoff that ended without publishing its initial batch keeps the
@@ -33529,7 +34927,144 @@ export default function workflowExtension(
   // the final actionable one. The draft is RETURNED (never pushed into
   // `event.entries`): Pi commits returned entries even when it declines the
   // continuation.
+
+  // Explicit verification gates cannot be evaded through the TODO mutation
+  // tool: rows bound to an unsatisfied check stay open, and the roster cannot
+  // be cancelled or cleared out from under them. Independent rows still work.
+
+
+  // ── Delegated child continuation (one attempt, one boundary) ──
+  //
+  // This runs in the CHILD's own extension instance. It reuses only the tested
+  // progress/TODO facts and returns the same `{ message, continue: true }`
+  // shape the top-level arm already uses; it never accepts a row, never
+  // fabricates a report and never reuses a live child across rows.
+  const childContinuation = {
+    attemptId: undefined as string | undefined,
+    generation: 0,
+    used: 0,
+    boundary: undefined as ChildContinuationBoundary | undefined,
+  };
+
+  function decideChildContinuationAtBoundary(
+    event: unknown,
+    ctx: ExtensionContext,
+  ):
+    | { action: "continue"; text: string }
+    | { action: "stop"; reason: string } {
+    const context = inProcessChildContext;
+    if (!context) return { action: "stop", reason: "unsupported" };
+    if (childContinuation.attemptId !== context.attemptId) {
+      childContinuation.attemptId = context.attemptId;
+      childContinuation.generation += 1;
+      childContinuation.used = 0;
+      childContinuation.boundary = undefined;
+    }
+    const items = todos.items;
+    const open = items.filter(
+      (item) => !isDone(item) && itemStatus(item) !== "cancelled",
+    );
+    const completed = items.filter((item) => isDone(item)).length;
+    const hostContext: any = (event as any)?.context ?? {};
+    const usage = readContextUsage(ctx);
+    const pendingMessages = Array.isArray(hostContext.pendingMessages)
+      ? hostContext.pendingMessages.length > 0
+      : hasPendingHostMessages(ctx);
+    const outcome = (event as any)?.outcome ?? "completed";
+    const childEvidence = buildProgress.observe({
+      rowRef: context.ref,
+      completedIds: [],
+      evidence: buildEvidenceObserved,
+      blocked: buildEvidenceBlocked,
+      unknown: buildEvidenceUnknown,
+    });
+    buildEvidenceObserved = [];
+    buildEvidenceBlocked = [];
+    buildEvidenceUnknown = [];
+    buildEvidenceCalls = new Map();
+    const decision = decideChildContinuation({
+      identity: {
+        runId: context.runId,
+        rowRef: context.ref,
+        attemptId: context.attemptId,
+        generation: childContinuation.generation,
+        contractKey: childContractKey(childContractFromContext(context)),
+        root: context.workspace?.root ?? process.cwd(),
+      },
+      todos: {
+        total: items.length,
+        completed,
+        open: open.map((item) => ({
+          ...(item.ref ? { ref: item.ref } : {}),
+          text: item.text,
+        })),
+        digest: JSON.stringify(
+          items.map((item) => [
+            item.ref ?? item.step,
+            item.text,
+            itemStatus(item),
+          ]),
+        ),
+      },
+      ...(childContinuation.boundary
+        ? { lastBoundary: childContinuation.boundary }
+        : {}),
+      continuationsUsed: childContinuation.used,
+      evidence: childEvidence,
+      requireEvidence: true,
+      blockers: {
+        userStopped: outcome === "aborted",
+        policyRefusal:
+          shellGuardRuntime?.restrictions().some(
+            (r) =>
+              (r.scope === "capability" || r.scope === "workspace") &&
+              (r.provenance === "authorization" ||
+                r.provenance === "inherited-authorization" ||
+                r.provenance === "legacy-unknown"),
+          ) === true,
+        pendingMessages,
+        contextLimited:
+          usage.tokens !== null &&
+          typeof usage.limit === "number" &&
+          usage.limit > 0 &&
+          usage.tokens >= usage.limit * 0.95,
+        modelBlocked: outcome === "error",
+      },
+    });
+    if (decision.action === "continue") {
+      childContinuation.used += 1;
+      childContinuation.boundary = decision.boundary;
+      return { action: "continue", text: decision.text };
+    }
+    return { action: "stop", reason: decision.reason };
+  }
+
+  // ── Direct Build: one bounded continuation at the actionable boundary ──
+  //
+  // `agent_end` fires before retries/compaction/queued work; this boundary is
+  // the final actionable one. The draft is RETURNED (never pushed into
+  // `event.entries`): Pi commits returned entries even when it declines the
+  // continuation.
   pi.on("agent_before_settle", async (event, ctx) => {
+    // A delegated child continues ITS OWN attempt when authorized open work
+    // remains with demonstrated progress. Every other case falls through to
+    // the ordinary settlement path (the parent still decides the row).
+    if (inProcessChildContext) {
+      const childDecision = decideChildContinuationAtBoundary(event, ctx);
+      if (childDecision.action !== "continue") return undefined;
+      return {
+        entries: [
+          ...(((event as any).entries as unknown[]) ?? []),
+          {
+            type: "custom_message",
+            customType: CHILD_CONTINUATION_CUSTOM_TYPE,
+            content: childDecision.text,
+            display: false,
+          },
+        ],
+        continue: true,
+      } as any;
+    }
     if (!buildContinuation.isArmed()) return undefined;
     // A live actionable boundary is itself the positive capability evidence
     // for this run; a declared-unsupported adapter never reaches this point.
@@ -33542,11 +35077,39 @@ export default function workflowExtension(
       .reverse()
       .find((m) => m && m.role === "assistant");
     const usage = readContextUsage(ctx);
+    const outcome = ((event as any)?.outcome ?? "completed") as
+      | "completed"
+      | "aborted"
+      | "error";
+    lastBoundaryOutcome = outcome;
+    // Settle the previous proposed continuation against this boundary's
+    // observed outcome before deciding anything new.
+    try {
+      const settlement = shellRecovery.settleContinuation({ outcome });
+      if (settlement.charged) {
+        appendBuildBoundaryDiagnostic("recovery-attempt", { ...settlement });
+      }
+      if (perfRecorder.enabled) {
+        perfRecorder.record("direct.continuation", {
+          count: 1,
+          outcome:
+            outcome === "aborted"
+              ? "cancelled"
+              : outcome === "error"
+                ? "failed"
+                : settlement.charged
+                  ? "failed"
+                  : "ok",
+          ...(settlement.charged ? { reason: "unchanged-state" as const } : {}),
+        });
+      }
+    } catch (_e) {
+      void _e;
+    }
+    const progress = consumeBuildEvidence();
+    lastBuildProgress = progress;
     const decision = buildContinuation.decide(scope, {
-      outcome: ((event as any)?.outcome ?? "completed") as
-        | "completed"
-        | "aborted"
-        | "error",
+      outcome,
       stopReason:
         typeof lastAssistant?.stopReason === "string"
           ? lastAssistant.stopReason
@@ -33559,19 +35122,53 @@ export default function workflowExtension(
       contextLimitTokens: usage.limit,
       nowMs: Date.now(),
       pausedReason: buildContinuation.pausedReason(),
+      evidence: progress,
+      recovery: shellRecovery.recoveryDirective(),
     });
     if (decision.action !== "continue") {
       if (decision.action === "stop") {
+        lastBoundaryStopReason = decision.reason;
+        appendBuildBoundaryDiagnostic("boundary", {
+          decision: "stop",
+          reason: decision.reason,
+        });
         pauseBuildContinuation(ctx, decision.reason);
+      } else {
+        lastBoundaryStop = decision.reason;
+        appendBuildBoundaryDiagnostic("boundary", {
+          decision: "yield",
+          reason: decision.reason,
+        });
       }
       return undefined;
     }
+    appendBuildBoundaryDiagnostic("boundary", {
+      decision: "continue",
+      reason: decision.reason,
+      progressed: decision.progressed,
+      nextRef: decision.firstOpenRef,
+      proposed: true,
+      observed: false,
+    });
+    pendingContinuationObservation = true;
+    shellRecovery.noteProposedContinuation();
+    lastBoundaryStopReason = null;
+    lastBoundaryStop = null;
     const draft = buildContinuationDraft({
       planPath: scope.planPath,
       remainingRows: decision.remaining,
       firstOpenRef: decision.firstOpenRef,
       recover: decision.reason === "recover",
       lastReason: buildContinuation.pausedReason(),
+      reliability: shellReliabilityDraft(),
+      recoveryContext: decision.recoveryContext ?? null,
+      verification:
+        describeOpenVerification([
+          ...(decision.firstOpenRef
+            ? rowGateBlockers(decision.firstOpenRef)
+            : []),
+          ...planWideGateBlockers(),
+        ]) || null,
     });
     return {
       entries: [
@@ -33605,6 +35202,11 @@ export default function workflowExtension(
         m?.customType === BUILD_CONTINUE_CUSTOM_TYPE ? index : last,
       -1,
     );
+    const lastOrchestratorMissionIndex = messages.reduce(
+      (last, m, index) =>
+        m?.customType === ORCHESTRATOR_CONTEXT_ENTRY ? index : last,
+      -1,
+    );
     const setupPhase = buildSetupPhase();
     // Drop stale workflow context injections; a fresh one is appended below.
     const filtered = messages.filter((m: any, index: number) => {
@@ -33622,7 +35224,9 @@ export default function workflowExtension(
       // authoring Director must not keep a stale execution prompt.
       if (m.customType === "workflow-director-context")
         return workflowMode === "director" && directorRunBound();
-      if (m.customType === ORCHESTRATOR_CONTEXT_ENTRY) return isOrchestrator;
+      if (m.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
+        return isOrchestrator && index === lastOrchestratorMissionIndex;
+      }
       if (isPlan) return true;
       if (m.role !== "user") return true;
       const c = m.content;
@@ -33760,6 +35364,30 @@ export default function workflowExtension(
         if (!rowTagCompletionAllowed(row, before, itemStatus(item))) {
           setTodoStatus(item, before ?? "pending");
           marked = Math.max(0, marked - 1);
+        }
+      }
+    }
+    // Direct Build: a row-bound verification gate cannot be evaded by prose.
+    // Revert any new completion of a bound row whose check is not passed.
+    if (buildContinuation.isArmed() && buildVerification) {
+      for (const item of todos.items) {
+        const ref = todoRef(item);
+        const before = beforeTagStatuses.get(ref);
+        if (!isDone(item)) continue;
+        if (before === "completed") continue;
+        const blockers = rowGateBlockers(ref);
+        if (blockers.length === 0) continue;
+        setTodoStatus(item, (before as any) ?? "pending");
+        marked = Math.max(0, marked - 1);
+        try {
+          pi.appendEntry("workflow-build-verification-block", {
+            at: Date.now(),
+            row: ref,
+            obligations: blockers.map((obligation) => obligation.id),
+            disposition: "blocked",
+          });
+        } catch (_e) {
+          void _e;
         }
       }
     }
@@ -35415,6 +37043,8 @@ export default function workflowExtension(
     workspace?: { id: string; root: string };
     instruction?: string;
     repair?: string;
+    /** A warm re-prompt keeps the child's task-local TODO list. */
+    warm?: boolean;
     /** Effective contract for this admission (defaults to the persisted row). */
     contract?: OrchestratorChildContract;
   }): string {
@@ -35456,10 +37086,14 @@ export default function workflowExtension(
         ref: input.row.ref,
         text: input.row.text,
         instruction,
+        ...((input.row.acceptance?.items ?? []).length > 0
+          ? { acceptance: input.row.acceptance?.items ?? [] }
+          : {}),
         ...(input.workspace ? { workspace: input.workspace } : {}),
         ...(hardConstraints.length > 0 ? { hardConstraints } : {}),
       },
       ...(input.repair ? { repair: input.repair } : {}),
+      ...(input.warm ? { warm: true } : {}),
     });
   }
 
@@ -35548,6 +37182,26 @@ export default function workflowExtension(
         { trusted: ctx?.isProjectTrusted?.() === true },
       ).config.maxTimeoutSeconds,
       continueGraceMs: orchestratorLimitsNow.continueGraceMs,
+      perf: perfRecorder,
+      deadlineAdvisory: () => {
+        const run = orchestratorRun;
+        const childState = orchestratorChild?.state();
+        const row =
+          run && childState?.ref ? runRow(run, childState.ref) : undefined;
+        if (!row) return undefined;
+        const attempt = childState?.attemptId
+          ? row.attempts.find(
+              (candidate) => candidate.attemptId === childState.attemptId,
+            )
+          : undefined;
+        const outstanding = describeOutstandingRequiredChecks({
+          items: row.acceptance?.items ?? [],
+          evidence: attempt?.evidence,
+        });
+        return outstanding
+          ? `${outstanding} A check that is still running is not a failure; do not replace a broad required check with a narrower one.`
+          : undefined;
+      },
       create: async (input) => {
         const worktree = builderWorktreePrepared;
         const { run, row } = runContext(input);
@@ -35604,6 +37258,7 @@ export default function workflowExtension(
             ? { uiContext: orchestratorChildUi.uiContext }
             : {}),
           sessionId: input.sessionId,
+          perf: perfRecorder,
           ...(worktree ? { sessionManager: worktree.sessionManager } : {}),
           onDispose: () => {
             worktree?.release("cancelled");
@@ -35653,6 +37308,7 @@ export default function workflowExtension(
           instruction: pending ?? row.instruction ?? row.text,
           ...(workspace ? { workspace } : {}),
           ...(input.repair ? { repair: input.repair } : {}),
+          ...(input.warm ? { warm: true } : {}),
         });
       },
       onOps: (ops) => {
@@ -35816,6 +37472,35 @@ export default function workflowExtension(
           clearPendingBaselineFor(settled.attemptId, applied.recorded);
           if (applied.recorded) {
             persistState();
+            try {
+              const childRecovery = boundedChildRecoveryEntry({
+                rowRef: ref,
+                attemptId: settled.attemptId,
+                report: {
+                  identity: {
+                    runId: applied.run.runId,
+                    rowRef: ref,
+                    attemptId: settled.attemptId,
+                    generation: modeSessionGeneration,
+                  },
+                  outcome: "settled",
+                  ...(settled.summary ? { summary: settled.summary } : {}),
+                  failureRefs: (settled.policyRefusals ?? []).map(
+                    (reason: string) => ({
+                      failureClass: "policy-refusal",
+                      assertion: reason,
+                      stage: "child-settle",
+                      expectedOutcome: "the row contract permits the action",
+                    }),
+                  ),
+                },
+              });
+              if (childRecovery) {
+                pi.appendEntry(childRecovery.type, childRecovery.data);
+              }
+            } catch (_e) {
+              void _e;
+            }
             wakeParentWithReport(
               ref,
               runRow(applied.run, ref)?.lastReport ?? "",
@@ -35968,6 +37653,9 @@ export default function workflowExtension(
     ) {
       return;
     }
+    const perfWake = perfRecorder.begin("parent.wake", {
+      refs: { rowRef: ref },
+    });
     // Only a SUCCESSFULLY recorded settle is followed by the warm `reported`
     // phase. A failure/abort report releases the child, so its wake must not
     // advertise orchestrator_continue.
@@ -36026,6 +37714,8 @@ export default function workflowExtension(
         },
         nudge: `[ORCHESTRATOR CONTINUITY — row ${ref}] The recorded ${outcome} report still needs your next permitted action (accept, a bounded warm repair, or record the row undone). Read orchestrator_status and act; do not wait for the user.`,
       });
+      perfWake?.end("ok");
+      exportPerfRecorder();
       return;
     }
     try {
@@ -36040,6 +37730,8 @@ export default function workflowExtension(
     } catch {
       /* display-only */
     }
+    perfWake?.end(outcome === "settled" ? "ok" : "failed");
+    exportPerfRecorder();
   }
 
   /**
@@ -37919,5 +39611,669 @@ export default function workflowExtension(
       void _e;
     }
   }
+
+  // ── Direct Build evidence: admitted calls only, deduplicated at finalize ──
+  //
+  // Registered after the policy gates and the redaction handler, so a refused
+  // call is never seen as work and a redacted result can never be a pass.
+
+
+  pi.on("tool_result", async (event, ctx) => {
+    if (!buildEvidenceCalls) return undefined;
+    const callId = String((event as any)?.toolCallId ?? "");
+    if (!callId) return undefined;
+    const pending = buildEvidenceCalls.get(callId);
+    if (!pending) {
+      // A result we never saw admitted (foreign/stale): never progress.
+      buildEvidenceUnknown.push("unmatched-tool-result");
+      return undefined;
+    }
+    buildEvidenceCalls.delete(callId);
+    const ev = event as any;
+    const cwd = (ctx as any)?.cwd ?? process.cwd();
+    if (pending.toolName === "write" || pending.toolName === "edit") {
+      if (ev?.isError) {
+        buildEvidenceBlocked.push(`${pending.toolName}:error`);
+        return undefined;
+      }
+      const target =
+        typeof pending.input?.path === "string" ? pending.input.path : null;
+      const after = target ? safeEvidenceDigest(target, cwd, ctx) : null;
+      if (!after) {
+        buildEvidenceUnknown.push("unreadable-write-target");
+        // Conservative: an unreadable in-workspace write still may have changed it.
+        if (target) {
+          const abs = path.resolve(cwd, target);
+          const rel = path.relative(cwd, abs);
+          if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+            bumpBuildWorkspaceRevision(`write-unknown:${rel}:${callId}`);
+          }
+        }
+        return undefined;
+      }
+      if (pending.beforeDigest !== undefined && pending.beforeDigest === after.digest) {
+        // An identical write is activity, not a new content state; keep the
+        // observation so the ledger records it as repeated, but do not stale receipts.
+        buildEvidenceObserved.push({
+          kind: isDocumentationPath(after.rel) ? "documentation" : "content",
+          key: after.rel,
+          state: after.digest,
+        });
+        return undefined;
+      }
+      buildEvidenceObserved.push({
+        kind: isDocumentationPath(after.rel) ? "documentation" : "content",
+        key: after.rel,
+        state: after.digest,
+      });
+      // Every changed in-workspace write/edit advances the content revision
+      // (no documentation exemption), so earlier receipts become stale.
+      bumpBuildWorkspaceRevision(`${after.rel}:${after.digest}`);
+      return undefined;
+    }
+    if (pending.toolName === "read") {
+      if (ev?.isError) {
+        buildEvidenceBlocked.push("read:error");
+        return undefined;
+      }
+      const target =
+        typeof pending.input?.path === "string" ? pending.input.path : null;
+      const after = target ? safeEvidenceDigest(target, cwd, ctx) : null;
+      if (after) {
+        buildEvidenceObserved.push({
+          kind: "discovery",
+          key: after.rel,
+          state: after.digest,
+        });
+      }
+      return undefined;
+    }
+    if (pending.toolName !== "bash" && pending.toolName !== "powershell") {
+      return undefined;
+    }
+    // shell: authoritative structured exit status only; text is not a pass.
+    // Pi sets isError on non-zero exit, so this branch must not early-return
+    // on isError: a failed check records a failed receipt.
+    const exit = ev?.structuredContent?.exit_code;
+    const command = String(pending.input?.command ?? "").trim();
+    if (!command) {
+      buildEvidenceUnknown.push("missing-command");
+      return undefined;
+    }
+    const shellFact = shellGuardRuntime?.lastFact?.(callId);
+    const unreliableShellOutcome =
+      shellFact !== undefined &&
+      shellFact.outcome !== "success" &&
+      shellFact.outcome !== "non-zero-exit";
+    const normalizedForLedger = command.replace(/\s+/g, " ").slice(0, 300);
+    const shell = pending.toolName === "powershell" ? "powershell" : "bash";
+    const match = buildVerification
+      ? matchVerificationCommand(command, buildVerification.obligations, {
+          cwd,
+          shell,
+          ...(pending.rowRef ? { rowRef: pending.rowRef } : {}),
+        })
+      : null;
+    const mutation = classifyShellMutation(command, cwd);
+    // A timed-out/unknown shell invocation with unknown partial effects is
+    // conservatively treated as potentially mutating even if the narrow
+    // classifier cannot prove a write.
+    const mayMutateConservatively =
+      mutation.mayWriteWorkspace ||
+      (unreliableShellOutcome &&
+        (shellFact?.partialEffects === "unknown" ||
+          shellFact?.partialEffects === "possible"));
+    const mutationUnknown =
+      mayMutateConservatively && pending.beforeFingerprint === undefined;
+    const afterFingerprint = mayMutateConservatively
+      ? workspaceFingerprint(cwd, ctx)
+      : pending.beforeFingerprint ?? null;
+    const inputChanged =
+      mayMutateConservatively &&
+      !mutationUnknown &&
+      (pending.beforeFingerprint === null ||
+        afterFingerprint === null ||
+        pending.beforeFingerprint !== afterFingerprint);
+    if (mayMutateConservatively && (inputChanged || mutationUnknown)) {
+      // Conservative invalidation for a shell-mediated mutation, including a
+      // partially failed or unobservable invocation. A matched check gets a
+      // fresh input state only when its own execution left inputs unchanged.
+      bumpBuildWorkspaceRevision(
+        inputChanged
+          ? `fingerprint:${pending.beforeFingerprint}:${afterFingerprint}:${callId}`
+          : `shell-unknown:${command.slice(0, 80)}:${callId}`,
+      );
+    }
+
+    if (match && match.matched) {
+      const matched = buildVerification!.obligations.find(
+        (candidate) => candidate.id === match.obligation.id,
+      );
+      if (!matched) return undefined;
+      if (mayMutateConservatively && (inputChanged || mutationUnknown)) {
+        buildVerification!.blocked.add(matched.id);
+        buildEvidenceUnknown.push(`${matched.id}:mutating-inputs`);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: matched.id,
+            command: matched.command,
+            blocked: "mutating-inputs",
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+        return undefined;
+      }
+      if (unreliableShellOutcome) {
+        const reason = `shell-${shellFact!.outcome}`;
+        buildVerification!.blocked.add(matched.id);
+        buildEvidenceBlocked.push(`${matched.id}:${reason}`);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: matched.id,
+            command: matched.command,
+            blocked: reason,
+            cleanup: shellFact!.cleanup,
+            partialEffects: shellFact!.partialEffects,
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+        return undefined;
+      }
+      if (matched.requiresDisposableEnv && !match.disposableEnv) {
+        buildVerification!.blocked.add(matched.id);
+        buildEvidenceBlocked.push(`${matched.id}:non-disposable-environment`);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: matched.id,
+            command: matched.command,
+            blocked: "non-disposable-environment",
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+        return undefined;
+      }
+      if (typeof exit !== "number") {
+        // Missing status or redacted structuredContent: unobservable, never a pass.
+        buildEvidenceUnknown.push("missing-exit-status");
+        buildVerification!.blocked.add(matched.id);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: matched.id,
+            command: matched.command,
+            blocked: "missing-exit-status",
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+        return undefined;
+      }
+      const outputText = String(ev?.structuredContent?.output ?? "");
+      const outputDigest = normalizeCommandOutput(outputText);
+      const knownPreexisting = acceptedKnownVerificationFailure(
+        matched.command,
+        exit,
+        outputText,
+      );
+      const passed = exit === 0 || knownPreexisting;
+      buildVerification!.receipts.push({
+        obligationId: matched.id,
+        invocationId: callId,
+        command: matched.command,
+        exitCode: exit,
+        passed,
+        outputDigest,
+        workspaceRevision: buildWorkspaceRevision,
+        environmentDisposable: match.disposableEnv,
+        cwd,
+        ...(knownPreexisting ? { knownPreexisting: true } : {}),
+      });
+      buildVerification!.blocked.delete(matched.id);
+      // Inputs were proved unchanged by the before/after bounded fingerprint,
+      // so this pass belongs to the current exact input state.
+      buildEvidenceObserved.push({
+        kind: "check",
+        key: matched.id,
+        state: passed ? "pass" : `fail:${exit}`,
+        outcomeDigest: outputDigest,
+        inputRevision: buildWorkspaceRevision,
+      } as EvidenceObservation);
+      try {
+        pi.appendEntry("workflow-build-verification-receipt", {
+          obligationId: matched.id,
+          command: matched.command,
+          exitCode: exit,
+          passed,
+          ...(knownPreexisting ? { knownPreexisting: true } : {}),
+          outputDigest: outputDigest.slice(0, 16),
+          workspaceRevision: buildWorkspaceRevision,
+          environmentDisposable: match.disposableEnv,
+          at: Date.now(),
+        });
+      } catch (_e) {
+        void _e;
+      }
+      return undefined;
+    }
+
+    // Shape/wrong-cwd failure that targeted a known obligation: record it as
+    // blocked (masked), never as a pass/fail receipt.
+    if (buildVerification && match && !match.matched && match.obligation) {
+      const target = buildVerification.obligations.find(
+        (candidate) => candidate.id === match.obligation!.id,
+      );
+      if (target) {
+        buildVerification.blocked.add(target.id);
+        const reason =
+          match.reason === "wrong-cwd"
+            ? "wrong-cwd"
+            : match.reason === "ambiguous"
+              ? "ambiguous-obligation"
+              : "masked-exit-status";
+        buildEvidenceBlocked.push(`${target.id}:${reason}`);
+        try {
+          pi.appendEntry("workflow-build-verification-receipt", {
+            obligationId: target.id,
+            command: target.command,
+            blocked:
+              match.reason === "wrong-cwd"
+                ? "wrong-cwd"
+                : match.reason === "ambiguous"
+                  ? "ambiguous-obligation"
+                  : "shape",
+            ...(match.reason === "shape" ? { masked: true } : {}),
+            at: Date.now(),
+          });
+        } catch (_e) {
+          void _e;
+        }
+      }
+    }
+
+    // A non-matched shell invocation is not progress or a verification
+    // receipt, even on success; its own mutation was already invalidated above.
+    void normalizedForLedger;
+    return undefined;
+  });
+
+  // Calls that skip tool_result (blocked, invalid args, abort) are finalized
+  // here; they are recorded as blocked, never as work. A missing result on a
+  // possibly-mutating shell invocation invalidates prior receipts conservatively.
+  pi.on("tool_execution_end", async (event) => {
+    if (!buildEvidenceCalls) return;
+    const callId = String((event as any)?.toolCallId ?? "");
+    const pending = callId ? buildEvidenceCalls.get(callId) : undefined;
+    if (!pending) return;
+    buildEvidenceCalls.delete(callId);
+    const fact = shellGuardRuntime?.lastFact?.(callId);
+    if (pending.toolName === "bash" || pending.toolName === "powershell") {
+      const command = String(pending.input?.command ?? "").trim();
+      const cwd = ((currentSessionCtx as any)?.cwd ?? process.cwd()) as string;
+      const mutation = classifyShellMutation(command, cwd);
+      const maybeMutating =
+        mutation.mayWriteWorkspace ||
+        fact?.outcome === "timeout" ||
+        fact?.outcome === "unknown" ||
+        fact?.outcome === "user-cancelled";
+      if (maybeMutating) {
+        bumpBuildWorkspaceRevision(`shell-no-result:${command.slice(0, 80)}:${callId}`);
+      }
+      if (buildVerification && command) {
+        try {
+          const shell = pending.toolName === "powershell" ? "powershell" : "bash";
+          const match = matchVerificationCommand(
+            command,
+            buildVerification.obligations,
+            {
+              cwd,
+              shell,
+              ...(pending.rowRef ? { rowRef: pending.rowRef } : {}),
+            },
+          );
+          if (match.matched) {
+            buildVerification.blocked.add(match.obligation.id);
+            pi.appendEntry("workflow-build-verification-receipt", {
+              obligationId: match.obligation.id,
+              command: match.obligation.command,
+              blocked: `finalized-without-result:${fact?.outcome ?? "unknown"}`,
+              ...(fact ? { cleanup: fact.cleanup, partialEffects: fact.partialEffects } : {}),
+              at: Date.now(),
+            });
+          }
+        } catch (_e) {
+          void _e;
+        }
+      }
+    }
+    buildEvidenceBlocked.push(
+      `${pending.toolName}:finalized-without-result${fact ? `:${fact.outcome}` : ""}`,
+    );
+  });
+
+  // A proposed continuation is only "observed" when the host actually starts
+  // the next request; a committed draft alone is not acceptance.
+  pi.on("agent_start", async () => {
+    if (!pendingContinuationObservation) return;
+    shellRecovery.noteContinuationStarted();
+    pendingContinuationObservation = false;
+    appendBuildBoundaryDiagnostic("continuation-observed", {
+      proposed: true,
+      observed: true,
+    });
+  });
+  // ── Recovery runtime ────────────────────────────────────────────────
+  // ONE passive owner for typed execution observations, durable diagnostic
+  // recovery state and the live task projection. It appends bounded,
+  // display-only entries; it never grants permission, completes a row,
+  // creates a second loop or replays an effect.
+  let recoveryBranchId = "root";
+  /** Bounded call-start times for real shell admission timing. */
+  const recoveryCallStartedAt = new Map<string, number>();
+  const recoveryRuntime = createRecoveryRuntime({
+    appendEntry: (type, data) => pi.appendEntry(type, data),
+    now: () => Date.now(),
+    generation: () => modeSessionGeneration,
+    identity: () => {
+      let scope: ReturnType<typeof buildScopeSnapshot> | null = null;
+      try {
+        scope = buildScopeSnapshot();
+      } catch (_e) {
+        void _e;
+      }
+      return {
+        sessionRef: scope?.sessionRef ?? sessionRefFor(),
+        branchId: recoveryBranchId,
+        planId: scope?.planPath ?? null,
+        todoOwner: String(scope?.owner ?? "unplanned"),
+        rowRef: scope?.firstOpenRef ?? null,
+        workspace:
+          ((currentSessionCtx as any)?.cwd as string | undefined) ??
+          process.cwd(),
+        generation: modeSessionGeneration,
+      };
+    },
+  });
+
+  /**
+   * Identity of the selected branch that ignores this runtime's own appends.
+   * The last durable entry id is stable across our diagnostics, while a
+   * rewind/fork changes it; the full id chain is the ancestor lineage.
+   */
+  function recoveryBranchContext(ctx: any): {
+    branchId: string;
+    generation: number;
+    lineage: string[];
+  } {
+    let entries: any[] = [];
+    try {
+      const ignored = new Set(["workflow-recovery-runtime", "workflow-recovery-state"]);
+      entries = ((ctx?.sessionManager?.getBranch?.() ?? []) as any[]).filter(
+        (entry) => !ignored.has(String(entry?.customType ?? "")),
+      );
+    } catch (_e) {
+      void _e;
+    }
+    const ids = entries
+      .map((entry) =>
+        typeof entry?.id === "string"
+          ? entry.id
+          : typeof entry?.entryId === "string"
+            ? entry.entryId
+            : null,
+      )
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    return {
+      branchId: ids.length > 0 ? ids[ids.length - 1]! : "root",
+      generation: modeSessionGeneration,
+      lineage: ids,
+    };
+  }
+
+  const restoreRecoveryBranch = (ctx: any): void => {
+    try {
+      const context = recoveryBranchContext(ctx);
+      recoveryBranchId = context.branchId;
+      recoveryRuntime.syncGeneration(context.generation);
+      recoveryRuntime.restore(
+        ((ctx?.sessionManager?.getBranch?.() ?? []) as RecoveryStateSinkEntry[]),
+        context,
+      );
+    } catch (_e) {
+      void _e;
+    }
+  };
+
+  /**
+   * Host-observed material for a human decision. The model never supplies
+   * these values: a changed plan, branch, workspace, provider, model, tool
+   * surface or generation forces re-review before any privileged action.
+   */
+  function decisionHostMaterial(
+    ctx: any,
+  ): Record<string, string | number | boolean | null> {
+    let scope: ReturnType<typeof buildScopeSnapshot> | null = null;
+    try {
+      scope = buildScopeSnapshot();
+    } catch (_e) {
+      void _e;
+    }
+    const model = (ctx as any)?.model;
+    return {
+      plan: scope?.planPath ?? "",
+      branch: recoveryBranchId,
+      workspace: String((ctx as any)?.cwd ?? process.cwd()),
+      provider: String(model?.provider ?? ""),
+      model: String(model?.id ?? ""),
+      tools: pi.getActiveTools().slice().sort().join(","),
+      generation: modeSessionGeneration,
+    };
+  }
+  pi.on("session_start", async (_event, ctx) => restoreRecoveryBranch(ctx));
+  pi.on("session_tree", async (_event, ctx) => restoreRecoveryBranch(ctx));
+
+  // ── Passive recovery observers ─────────────────────────────────────
+  // Every handler is side-effect free toward the event, the TODO list and
+  // all authority.
+  pi.on("tool_call", async (event) => {
+    try {
+      const callId = String((event as any)?.toolCallId ?? "");
+      if (callId) {
+        if (recoveryCallStartedAt.size >= 256) recoveryCallStartedAt.clear();
+        recoveryCallStartedAt.set(callId, Date.now());
+      }
+      recoveryRuntime.admit({
+        toolCallId: callId,
+        parentToolCallId: (event as any)?.parentToolCallId,
+        toolName: event.toolName,
+      });
+    } catch (_e) {
+      void _e;
+    }
+  });
+
+  pi.on("tool_result", async (event) => {
+    try {
+      const callId = String((event as any)?.toolCallId ?? "");
+      if (callId) recoveryCallStartedAt.delete(callId);
+      recoveryRuntime.result({
+        toolCallId: callId,
+        parentToolCallId: (event as any)?.parentToolCallId,
+        toolName: event.toolName,
+        isError: event.isError,
+        structuredContent: event.structuredContent,
+        content: event.content as any,
+      });
+    } catch (_e) {
+      void _e;
+    }
+  });
+
+  pi.on("tool_execution_end", async (event) => {
+    try {
+      const ev = event as any;
+      recoveryRuntime.end({
+        toolCallId: String(ev?.toolCallId ?? ""),
+        toolName: typeof ev?.toolName === "string" ? ev.toolName : undefined,
+        outcome: ev?.isError ? "unknown" : "completed",
+        partialEffects: ev?.isError ? "unknown" : "none",
+      });
+    } catch (_e) {
+      void _e;
+    }
+  });
+
+  pi.on("agent_settled", async (event) => {
+    try {
+      recoveryRuntime.settle(
+        (event as any)?.aborted ? "aborted" : "completed",
+      );
+    } catch (_e) {
+      void _e;
+    }
+  });
+
+  // Recovery mode is a process-scoped setting resolved once at the extension
+  // boundary. Unknown values fail safe to off; absent uses advise.
+  const recoveryMode = resolveRecoveryMode(process.env[RECOVERY_MODE_ENV]);
+  const shellRecovery = createShellRecovery({
+    mode: recoveryMode,
+    // Lineage/owner scope: the admitted session ref, never raw session text.
+    scopeId: () => {
+      try {
+        return `direct-build:${buildScopeSnapshot().sessionRef}`;
+      } catch {
+        return "direct-build";
+      }
+    },
+    inputRevision: () =>
+      `${buildArmedPlanPath ?? "none"}:${String(todos.revision ?? 0)}`,
+    onObserve: (comparison) => {
+      try {
+        pi.appendEntry("workflow-recovery-observe", {
+          ...comparison,
+          at: Date.now(),
+        });
+      } catch (_e) {
+        void _e;
+      }
+    },
+  });
+  pi.on("session_start", async () => shellRecovery.reset());
+  pi.on("session_tree", async () => shellRecovery.reset());
+  pi.on("before_agent_start", async () => {
+    // A continuation turn keeps the incident lineage that proposed it; a
+    // fresh user turn starts a new lineage.
+    if (!pendingContinuationObservation) shellRecovery.reset();
+    publishRecoveryProjection();
+  });
+
+  pi.on("tool_result", async (event) => {
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    if (inProcessChildContext) return;
+    const output = event.content
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("\n");
+    const code = (event.structuredContent as { exit_code?: number } | undefined)
+      ?.exit_code;
+    let scope: ReturnType<typeof buildScopeSnapshot> | null = null;
+    try {
+      scope = buildScopeSnapshot();
+    } catch (_e) {
+      void _e;
+    }
+    const inputRevision = `${buildArmedPlanPath ?? "none"}:${String(todos.revision ?? 0)}`;
+    const hint = shellRecovery.observe(
+      output,
+      event.isError || (typeof code === "number" && code !== 0),
+      String(event.input?.command ?? ""),
+      {
+        inputRevision,
+        obligationId: scope?.firstOpenRef ? `row:${scope.firstOpenRef}` : "unplanned",
+        stage: "build",
+        owner: String(scope?.owner ?? "unplanned"),
+        ...(orchestratorRun ? { runId: orchestratorRun.runId } : {}),
+        workspace:
+          ((currentSessionCtx as any)?.cwd as string | undefined) ??
+          process.cwd(),
+        ...(scope?.firstOpenRef ? { rowRef: scope.firstOpenRef } : {}),
+      },
+    );
+    try {
+      recoveryRuntime.noteIncidents(shellRecovery.incidentSummary());
+    } catch (_e) {
+      void _e;
+    }
+    if (!hint) return;
+    return {
+      content: [...event.content, { type: "text" as const, text: hint }],
+      structuredContent: event.structuredContent,
+    };
+  });
+
+  function recoveryProjectionMode():
+    | "default"
+    | "plan"
+    | "build"
+    | "orchestrator" {
+    if (workflowMode === "plan") return "plan";
+    if (workflowMode === "build") return "build";
+    if (workflowMode === "orchestrator") return "orchestrator";
+    return "default";
+  }
+
+  function publishRecoveryProjection(): void {
+    try {
+      let scope: ReturnType<typeof buildScopeSnapshot> | null = null;
+      try {
+        scope = buildScopeSnapshot();
+      } catch (_e) {
+        void _e;
+      }
+      recoveryRuntime.publishProjection({
+        session: {
+          sessionRef: scope?.sessionRef ?? sessionRefFor(),
+          branchId: recoveryBranchId,
+          generation: modeSessionGeneration,
+          mode: recoveryProjectionMode(),
+        },
+        scope: {
+          workspace:
+            ((currentSessionCtx as any)?.cwd as string | undefined) ??
+            process.cwd(),
+          planPath: scope?.planPath ?? null,
+          ...(scope?.planPath ? { planId: scope.planPath } : {}),
+          admittedRowRef: scope?.firstOpenRef ?? null,
+          ...(scope?.firstOpenRef ? {} : { unplanned: true }),
+        },
+        todos: todos.items.map((item) => ({
+          ...(item.id ? { id: item.id } : {}),
+          ...(item.ref ? { ref: item.ref } : {}),
+          step: item.step,
+          text: item.text,
+          ...(item.status ? { status: item.status } : {}),
+        })),
+        child: null,
+        pendingDecisions: [],
+        intent: {
+          requestedOutcome: scope?.planPath
+            ? `Complete ${scope.planPath}`
+            : "Complete the current request",
+          steering: recoveryRuntime.steering(),
+        },
+        limits: {
+          ...(scope ? { remaining: scope.remainingRows } : {}),
+        },
+      });
+    } catch (_e) {
+      void _e;
+    }
+  }
+  pi.on("turn_end", async () => publishRecoveryProjection());
 }
 

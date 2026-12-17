@@ -614,6 +614,7 @@ export type CommitGateHit = "add" | "commit" | "push" | "merge";
 export interface CommitGateInput {
   policy: CommitPolicyMode;
   hit: CommitGateHit;
+  /** A plan with open (pending/in-progress) steps still owns commit timing. */
   hasTodos: boolean;
   auth?: CommitAuthorizationState | null;
   now: number;

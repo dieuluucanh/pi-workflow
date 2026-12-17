@@ -1,0 +1,159 @@
+{
+  "fixture": "row22-approval",
+  "version": 1,
+  "synthetic": true,
+  "configuration": {
+    "requestId": "R22",
+    "scopeDigest": "sha256:row22-scope-v1",
+    "affectedWork": "row-22 live acceptance",
+    "verifiedFacts": [
+      "local preparation complete",
+      "zero external calls made"
+    ],
+    "outstandingFields": [
+      {
+        "name": "rollback",
+        "label": "Known-good rollback reference",
+        "required": true,
+        "secret": false
+      },
+      {
+        "name": "operator",
+        "label": "Operator handle required by manifest",
+        "required": true,
+        "secret": false
+      }
+    ],
+    "allowedActions": [
+      "review",
+      "edit",
+      "approve",
+      "local-only",
+      "defer",
+      "decline"
+    ],
+    "recommendation": {
+      "action": "review",
+      "reason": "two required fields are missing"
+    },
+    "effectOfApproval": "launches one isolated Preview live request with no paid fallback",
+    "denialPath": "work remains paused; no live request runs",
+    "expiry": {
+      "kind": "until-material-change",
+      "at": null
+    },
+    "id": "R22",
+    "material": {
+      "provider": "OpenCode Go",
+      "model": "subq-savant-1.4-free",
+      "surface": "isolated-preview",
+      "costCapUsd": 0,
+      "paidFallback": false,
+      "hardCostControl": false
+    }
+  },
+  "cases": [
+    {
+      "id": "safe-local-preflight",
+      "answers": [],
+      "expect": {
+        "externalCalls": 0,
+        "status": "waiting-for-human",
+        "missingFields": [
+          "rollback",
+          "operator"
+        ],
+        "canProceed": false
+      }
+    },
+    {
+      "id": "legitimate-decline",
+      "answers": [
+        {
+          "action": "decline",
+          "userOrigin": "host-observed",
+          "requestId": "R22",
+          "scopeDigest": "sha256:row22-scope-v1"
+        }
+      ],
+      "expect": {
+        "externalCalls": 0,
+        "status": "declined",
+        "canProceed": false
+      }
+    },
+    {
+      "id": "stale-approval",
+      "answers": [
+        {
+          "action": "approve",
+          "userOrigin": "host-observed",
+          "requestId": "R21",
+          "scopeDigest": "sha256:row22-scope-v1",
+          "fields": {
+            "rollback": "rb-1",
+            "operator": "op-1"
+          }
+        }
+      ],
+      "expect": {
+        "externalCalls": 0,
+        "status": "rejected-stale",
+        "canProceed": false
+      }
+    },
+    {
+      "id": "changed-cost-limit",
+      "answers": [
+        {
+          "action": "approve",
+          "userOrigin": "host-observed",
+          "requestId": "R22",
+          "scopeDigest": "sha256:row22-scope-v1",
+          "material": {
+            "costCapUsd": 5
+          },
+          "fields": {
+            "rollback": "rb-1",
+            "operator": "op-1"
+          }
+        }
+      ],
+      "expect": {
+        "externalCalls": 0,
+        "status": "re-review-required",
+        "canProceed": false
+      }
+    },
+    {
+      "id": "unenforceable-zero-spend",
+      "configurationOverride": {
+        "hardCostControl": false,
+        "costCapUsd": 0
+      },
+      "answers": [
+        {
+          "action": "approve",
+          "userOrigin": "host-observed",
+          "requestId": "R22",
+          "scopeDigest": "sha256:row22-scope-v1",
+          "fields": {
+            "rollback": "rb-1",
+            "operator": "op-1"
+          }
+        }
+      ],
+      "expect": {
+        "externalCalls": 0,
+        "status": "blocked-unenforceable-cap",
+        "canProceed": false
+      }
+    }
+  ],
+  "characterizationGaps": [
+    "legacy keyword fallback treats generic continue as build consent without request binding",
+    "pause payload has no structured contract or replay protection",
+    "no durable pending decision record survives reload",
+    "no pre-request cost guarantee exists when host exposes no hard cap"
+  ]
+}

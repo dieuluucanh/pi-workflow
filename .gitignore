@@ -1,6 +1,7 @@
 # pi runtime — machine-local (regenerated)
 plans/
 .pi/plans/
+.evidence/
 agent/sessions/
 agent/memory/
 sessions/

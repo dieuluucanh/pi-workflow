@@ -143,3 +143,36 @@ test("todo footer: a failed bash result is not patched", async () => {
     await b.cleanup();
   }
 });
+
+test("Build detects a masked PTY failure across edits and preserves shell evidence", async () => {
+  const b = await bootBuildWithTodo();
+  try {
+    const run = async (output: string, id: string) => {
+      const structuredContent = { output, exit_code: 0 };
+      const results = await b.pi.emit("tool_result", {
+        toolName: "bash", toolCallId: id, input: { command: "run " + id },
+        content: [{ type: "text", text: output }], isError: false,
+        structuredContent, details: {},
+      }, b.ctx);
+      const patch = results.find((r: any) =>
+        r?.content?.some((p: any) => p.text?.includes("[Workflow diagnostic]")),
+      ) as any;
+      if (patch) assert.deepEqual(patch.structuredContent, structuredContent);
+      return patch?.content.at(-1).text ?? "";
+    };
+    const failure = "exit: 1\nFAIL approval presentation: never appeared within 10s";
+    assert.match(await run(failure, "a"), /nonzero exit/);
+    await b.pi.emit("tool_result", {
+      toolName: "edit", toolCallId: "edit1", input: { path: "driver.ts" },
+      content: [{ type: "text", text: "edited" }], isError: false, details: {},
+    }, b.ctx);
+    await b.pi.emit("turn_start", { turnIndex: 2, timestamp: Date.now() }, b.ctx);
+    assert.match(await run(failure.replace("10s", "20s"), "b"), /first missing event/);
+    assert.equal(await run(failure, "c"), "");
+    assert.match(await run("exit: 1\nPASS status", "d"), /teardown/);
+    assert.equal(await run("exit: 0\nPASS approval", "e"), "");
+    assert.doesNotMatch(await run(failure, "f"), /Repeated/);
+  } finally {
+    await b.cleanup();
+  }
+});
