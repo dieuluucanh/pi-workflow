@@ -31,6 +31,8 @@ export const WORKTREE_LIMITS = {
   maxActivityToolChars: 80,
   maxActivityStepChars: 200,
   maxActivityModelChars: 200,
+  maxActivityRecentLines: 20,
+  maxActivityRecentChars: 240,
   maxRefChars: 200,
   maxFailureKindChars: 60,
   maxFailureReasonChars: 400,
@@ -106,6 +108,12 @@ export interface WorktreeNodeActivity {
   todos?: { done: number; total: number };
   lastAt: number;
   model?: string;
+  /**
+   * Bounded recent visible lines (assistant text / tool summaries). Stored
+   * only after the producer sanitized them; validation here keeps the shape
+   * bounded and refuses control characters so no escape sequence is persisted.
+   */
+  recent?: string[];
 }
 
 /**
@@ -287,6 +295,28 @@ function validateActivity(
       return fail("invalid activity.todos");
     }
     activity.todos = { done: Math.floor(done), total: Math.floor(total) };
+  }
+  if (raw.recent !== undefined) {
+    if (
+      !Array.isArray(raw.recent) ||
+      raw.recent.length > WORKTREE_LIMITS.maxActivityRecentLines
+    ) {
+      return fail("invalid activity.recent");
+    }
+    const recent: string[] = [];
+    for (const entry of raw.recent) {
+      if (typeof entry !== "string") return fail("invalid activity.recent");
+      const line = entry.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+      if (!line || line.length > WORKTREE_LIMITS.maxActivityRecentChars) {
+        return fail("invalid activity.recent");
+      }
+      // Untrusted control sequences never reach the persisted record.
+      if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(line)) {
+        return fail("invalid activity.recent");
+      }
+      recent.push(line);
+    }
+    if (recent.length > 0) activity.recent = recent;
   }
   return { ok: true, value: activity };
 }

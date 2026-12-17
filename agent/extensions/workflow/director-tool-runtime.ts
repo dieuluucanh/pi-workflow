@@ -8,6 +8,7 @@
 
 import type { DirectorToolName } from "./director-tools.ts";
 import { DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
+import type { DirectorRoadmapOperation } from "./director-roadmap.ts";
 
 export type DirectorToolValidation =
   | { ok: true; value: Record<string, unknown> }
@@ -123,6 +124,49 @@ export function validateDirectorToolInput(
       if (!ref) return { ok: false, error: "ref is required" };
       return { ok: true, value: { ref } };
     }
+    case "director_revise_roadmap": {
+      const cause = nonEmpty(params.cause);
+      if (!cause) return { ok: false, error: "cause is required" };
+      if (!Array.isArray(params.operations) || params.operations.length === 0) {
+        return { ok: false, error: "operations must be a non-empty array" };
+      }
+      const operations: DirectorRoadmapOperation[] = [];
+      const known = new Set([
+        "add",
+        "split",
+        "combine",
+        "reorder",
+        "replace",
+        "retire",
+      ]);
+      for (const [index, entry] of params.operations.entries()) {
+        if (!isRecord(entry)) {
+          return { ok: false, error: `operation ${index + 1} must be an object` };
+        }
+        if (typeof entry.op !== "string" || !known.has(entry.op)) {
+          return {
+            ok: false,
+            error: `operation ${index + 1} has unknown op ${String(entry.op)}`,
+          };
+        }
+        // The roadmap module validates each field; this only keeps the shape.
+        operations.push(entry as unknown as DirectorRoadmapOperation);
+      }
+      const evidence = Array.isArray(params.evidence)
+        ? params.evidence
+            .filter((entry): entry is string => typeof entry === "string")
+            .map((entry) => entry.trim())
+            .filter(Boolean)
+        : [];
+      return {
+        ok: true,
+        value: {
+          cause,
+          operations,
+          ...(evidence.length === 0 ? {} : { evidence }),
+        },
+      };
+    }
     case "director_resume": {
       const ref = nonEmpty(params.ref);
       const session = nonEmpty(params.session);
@@ -176,6 +220,11 @@ export interface DirectorToolPorts {
   status(): DirectorToolResult | Promise<DirectorToolResult>;
   review(): Promise<DirectorToolResult>;
   delegateReview(input: { ref: string }): Promise<DirectorToolResult>;
+  reviseRoadmap(input: {
+    cause: string;
+    operations: DirectorRoadmapOperation[];
+    evidence?: string[];
+  }): Promise<DirectorToolResult>;
   resume(input: { ref?: string; session?: string }): Promise<DirectorToolResult>;
   retry(input: { instructions?: string }): Promise<DirectorToolResult>;
   skip(input: { reason: string }): Promise<DirectorToolResult>;
@@ -235,6 +284,14 @@ export function createDirectorToolRuntime(
         case "director_delegate_review":
           return ports.delegateReview({
             ref: validated.value.ref as string,
+          });
+        case "director_revise_roadmap":
+          return ports.reviseRoadmap({
+            cause: validated.value.cause as string,
+            operations: validated.value.operations as DirectorRoadmapOperation[],
+            ...(validated.value.evidence === undefined
+              ? {}
+              : { evidence: validated.value.evidence as string[] }),
           });
         case "director_resume":
           return ports.resume({

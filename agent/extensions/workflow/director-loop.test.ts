@@ -75,12 +75,16 @@ function harness(over: Partial<DirectorToolPorts> = {}) {
       calls.push({ name: "steer", args: input });
       return ok("steer");
     },
+    reviseRoadmap: async (input) => {
+      calls.push({ name: "reviseRoadmap", args: input });
+      return ok("revised");
+    },
     ...over,
   };
   return { runtime: createDirectorToolRuntime(ports), calls };
 }
 
-test("the runtime exposes all fourteen Director tools", () => {
+test("the runtime exposes all fifteen Director tools", () => {
   const { runtime } = harness();
   assert.deepEqual([...runtime.names].sort(), [
     "director_abort",
@@ -93,6 +97,7 @@ test("the runtime exposes all fourteen Director tools", () => {
     "director_resume",
     "director_retry",
     "director_review",
+    "director_revise_roadmap",
     "director_skip",
     "director_start",
     "director_status",
@@ -110,6 +115,35 @@ test("delegate-review validates and routes its milestone ref", async () => {
   const invalid = await runtime.call("director_delegate_review", {});
   assert.equal(invalid.ok, false);
   assert.equal(invalid.code, "invalid_input");
+});
+
+test("revise-roadmap validates operations and routes them to its port", async () => {
+  const { runtime, calls } = harness();
+  const result = await runtime.call("director_revise_roadmap", {
+    cause: "integration failure",
+    operations: [{ op: "add", text: "Repair the integration defect" }],
+  });
+  assert.equal(result.text, "revised");
+  assert.deepEqual(calls, [
+    {
+      name: "reviseRoadmap",
+      args: {
+        cause: "integration failure",
+        operations: [{ op: "add", text: "Repair the integration defect" }],
+      },
+    },
+  ]);
+  // A missing cause or an empty operation list never reaches the port.
+  for (const params of [
+    { operations: [{ op: "add", text: "x" }] },
+    { cause: "x", operations: [] },
+    { cause: "x", operations: [{ op: "unknown" }] },
+  ]) {
+    const invalid = await runtime.call("director_revise_roadmap", params);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.code, "invalid_input");
+  }
+  assert.equal(calls.length, 1, "no invalid call reached the port");
 });
 
 test("the loop routes dispatch → answer → feedback to its port", async () => {

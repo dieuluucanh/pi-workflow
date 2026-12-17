@@ -521,3 +521,88 @@ test("the viewport keeps the selected row visible", () => {
   assert.equal(slice.rows.length, 5);
   assert.ok(slice.rows.includes(12));
 });
+
+test("a late confirmation or editor cannot act on a changed tree", async () => {
+  const calls: string[] = [];
+  let releaseConfirm: ((value: boolean) => void) | undefined;
+  let releaseEditor: ((value: string | undefined) => void) | undefined;
+  const controller = createWorktreeOverlayController({
+    actions: {
+      pause: async () => "paused",
+      resume: async () => "resumed",
+      abort: async (target) => {
+        calls.push(`abort:${target.id}`);
+        return "aborted";
+      },
+      steer: async (target, text) => {
+        calls.push(`steer:${target.id}:${text}`);
+        return "steered";
+      },
+    },
+    ui: {
+      confirm: () =>
+        new Promise<boolean>((resolve) => {
+          releaseConfirm = resolve;
+        }),
+      editor: () =>
+        new Promise<string | undefined>((resolve) => {
+          releaseEditor = resolve;
+        }),
+      notify: (text) => calls.push(`notify:${text}`),
+    },
+  });
+  const onlyRoot = () =>
+    buildOverlayRows({
+      ...baseInput(),
+      view: view([{ id: "orch-1", status: "running" }]),
+      runtime: [
+        {
+          key: "orch-1",
+          role: "orchestrator" as const,
+          phase: "running",
+          active: true,
+          depth: 0,
+        },
+      ],
+      ownedNodeIds: ["orch-1"],
+    });
+  controller.refresh({
+    rows: buildOverlayRows(baseInput()),
+    control: createTreeControlState(),
+  });
+  controller.handleInput("j"); // select the nested build-1
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  controller.handleInput("a"); // abort waits on the confirmation
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  // The nested session settles while the sheet is open.
+  controller.refresh({ rows: onlyRoot(), control: createTreeControlState() });
+  releaseConfirm?.(true);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(
+    calls.some((call) => call.startsWith("abort:")),
+    false,
+    `a late confirmation aborted nothing: ${JSON.stringify(calls)}`,
+  );
+  assert.ok(
+    calls.some((call) => call.startsWith("notify:") && /no longer live/.test(call)),
+  );
+
+  calls.length = 0;
+  controller.refresh({
+    rows: buildOverlayRows(baseInput()),
+    control: createTreeControlState(),
+  });
+  controller.handleInput("j");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.handleInput("s"); // steer waits on the editor
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.refresh({ rows: onlyRoot(), control: createTreeControlState() });
+  releaseEditor?.("go");
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(
+    calls.some((call) => call.startsWith("steer:")),
+    false,
+    "a late editor delivered nothing",
+  );
+});

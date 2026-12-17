@@ -18,6 +18,15 @@ import {
   restoreDirectorReviewRecord,
   type DirectorReviewRecord,
 } from "./director-review.ts";
+import {
+  milestoneIdentity,
+  restoreDirectorProject,
+  type DirectorProjectRecord,
+} from "./director-project.ts";
+import {
+  restoreRoadmapLog,
+  type DirectorRoadmapLog,
+} from "./director-roadmap.ts";
 
 /**
  * v2 adds per-attempt durable identity and turn tokens, and restores the
@@ -111,6 +120,11 @@ export interface DirectorAttempt {
 export interface DirectorMilestone {
   ref: string;
   text: string;
+  /**
+   * Stable milestone id (see director-project.ts). Optional on older rows:
+   * absence is history, and a ref is never re-interpreted as an id.
+   */
+  milestoneId?: string;
   status: DirectorMilestoneStatus;
   planPath?: string;
   planHash?: string;
@@ -164,6 +178,12 @@ export interface DirectorMilestone {
   settlementCursor?: string;
   /** Last turn token whose settlement was consumed (replay fence). */
   consumedTurnToken?: string;
+  /**
+   * Set by a roadmap revision that may invalidate this row's outcome. It is
+   * advisory for revalidation, cleared by the next admitted attempt; it never
+   * changes an accepted row and never authorizes anything by itself.
+   */
+  needsRevalidation?: { revisionId: string; at: number };
   /** Host-recorded waiting reason; never inferred from silence. */
   waitingFor?: string;
   /**
@@ -233,6 +253,17 @@ export interface DirectorRun {
   runId: string;
   roadmapPath: string;
   roadmapHash: string;
+  /**
+   * The versioned project record (goal revision chain, delegated authority,
+   * roadmap identity and stable milestone ids) captured at approval. Absent
+   * on older runs: that is history, never an implicit new authority.
+   */
+  project?: DirectorProjectRecord;
+  /**
+   * Append-only roadmap revision log. Absent on older runs; a present but
+   * unreadable log is unreadable authority, never "no log".
+   */
+  roadmapLog?: DirectorRoadmapLog;
   /** P1 optional exact whole-roadmap provenance bound at human handoff. */
   roadmapArtifact?: { path: string; sha256: string };
   gate: DirectorGate;
@@ -335,6 +366,7 @@ export function createDirectorRun(input: {
   roadmapPath: string;
   roadmapHash: string;
   gate: DirectorGate;
+  project?: DirectorProjectRecord;
   createdAt?: number;
 }): DirectorRun {
   const now = input.createdAt ?? Date.now();
@@ -343,6 +375,7 @@ export function createDirectorRun(input: {
     runId: input.runId,
     roadmapPath: input.roadmapPath,
     roadmapHash: input.roadmapHash,
+    ...(input.project === undefined ? {} : { project: input.project }),
     gate: input.gate,
     phase: "ready",
     rows: [],
@@ -377,6 +410,7 @@ export function bindMilestones(
     rows.push({
       ref: String(index + 1),
       text: milestoneText,
+      milestoneId: milestoneIdentity(milestoneText),
       status: "pending",
       plannerAttempts: 0,
       orchestratorAttempts: 0,
@@ -748,6 +782,7 @@ export function beginPlanner(
         // attempt's own report.
         settlementCursor: undefined,
         consumedTurnToken: undefined,
+        needsRevalidation: undefined,
         ...(input.nodeId === undefined ? {} : { plannerNodeId: input.nodeId }),
         startedAt: current.startedAt ?? Date.now(),
       })),
@@ -1062,6 +1097,7 @@ export function beginOrchestrator(
         // older Orchestrator's) settlement cursor.
         settlementCursor: undefined,
         consumedTurnToken: undefined,
+        needsRevalidation: undefined,
         ...(input.nodeId === undefined
           ? {}
           : { orchestratorNodeId: input.nodeId }),
@@ -1678,6 +1714,19 @@ function restoreRow(
     const hash = text(value.hash, 200);
     return path && hash ? { path, hash } : undefined;
   })();
+  const milestoneId =
+    typeof row.milestoneId === "string" && row.milestoneId.trim()
+      ? row.milestoneId.trim()
+      : undefined;
+  const needsRevalidation: DirectorMilestone["needsRevalidation"] =
+    !legacy && row.needsRevalidation && typeof row.needsRevalidation === "object"
+      ? (() => {
+          const value = row.needsRevalidation as Record<string, unknown>;
+          const revisionId = text(value.revisionId, 80);
+          const at = finite(value.at);
+          return revisionId && at !== undefined ? { revisionId, at } : undefined;
+        })()
+      : undefined;
   const restoredPause: DirectorMilestone["pause"] | undefined = !legacy
     ? ((): DirectorMilestone["pause"] | undefined => {
         if (!row.pause || typeof row.pause !== "object") return undefined;
@@ -1729,6 +1778,8 @@ function restoreRow(
     row: {
       ref,
       text: rowText,
+      ...(milestoneId === undefined ? {} : { milestoneId }),
+      ...(needsRevalidation === undefined ? {} : { needsRevalidation }),
       status: open,
       ...(typeof row.planPath === "string" ? { planPath: row.planPath } : {}),
       ...(typeof row.planHash === "string" ? { planHash: row.planHash } : {}),
@@ -1894,6 +1945,20 @@ export function restoreDirectorRunOutcome(
     typeof record.reviewRequired === "boolean"
       ? record.reviewRequired
       : undefined;
+  // The project record is authority-bearing: a present but unreadable record
+  // never falls back to "no project" (that would reauthorize an older goal).
+  const projectOutcome = restoreDirectorProject(record.project);
+  if (projectOutcome.kind === "unreadable") {
+    return { kind: "unreadable", reason: projectOutcome.reason };
+  }
+  const project =
+    projectOutcome.kind === "restored" ? projectOutcome.project : undefined;
+  const roadmapOutcome = restoreRoadmapLog(record.roadmapLog);
+  if (roadmapOutcome.kind === "unreadable") {
+    return { kind: "unreadable", reason: roadmapOutcome.reason };
+  }
+  const roadmapLog =
+    roadmapOutcome.kind === "restored" ? roadmapOutcome.log : undefined;
   return {
     kind: "restored",
     legacy,
@@ -1904,6 +1969,8 @@ export function restoreDirectorRunOutcome(
       roadmapHash,
       ...(roadmapArtifact === undefined ? {} : { roadmapArtifact }),
       ...(reviewRequired === undefined ? {} : { reviewRequired }),
+      ...(project === undefined ? {} : { project }),
+      ...(roadmapLog === undefined ? {} : { roadmapLog }),
       gate: record.gate,
       phase,
       rows,

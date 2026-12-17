@@ -9,7 +9,9 @@ import assert from "node:assert/strict";
 
 import {
   ACTIVE_FRESHNESS_MS,
+  ACTIVITY_PREVIEW_LIMITS,
   READ_ONLY_NOTE,
+  boundedActivityPreview,
   buildCompactWorktreeRows,
   buildWorktreeView,
   formatWorktreeProgress,
@@ -18,6 +20,7 @@ import {
   renderWorktreeTree,
   renderWorktreeWidget,
   resolveActiveNodeId,
+  sanitizeActivityLine,
 } from "./worktree-view.ts";
 import {
   WORKTREE_SCHEMA_VERSION,
@@ -643,4 +646,74 @@ test("the widget renders the compact projection and reports hidden rows", () => 
   const lines = renderWorktreeWidget(view, compact);
   assert.ok(lines.some((line) => line.includes("build-live")));
   assert.ok(!lines.some((line) => line.includes("old-1")));
+});
+
+test("activity lines are sanitized: controls stripped, secrets redacted", () => {
+  assert.equal(
+    sanitizeActivityLine("  \u001b[31mread\u001b[0m  file.ts\tok  "),
+    "read file.ts ok",
+  );
+  // Credentials never reach the surface.
+  for (const secret of [
+    "sk-abcdefghijklmnop",
+    "AKIAABCDEFGHIJKLMNOP",
+    "ghp_abcdefghijklmnopqrst",
+    "Bearer abc.def.ghi",
+    "api_key=super-secret-value",
+    "a".repeat(40),
+  ]) {
+    const line = sanitizeActivityLine(`tool output ${secret} end`);
+    assert.ok(!line.includes(secret), `${secret} must be redacted: ${line}`);
+    assert.match(line, /REDACTED/);
+  }
+  // Hidden reasoning is never a visible assistant message; only plain lines
+  // arrive here. A long Unicode line is cut by whole code points.
+  const long = sanitizeActivityLine("😀漢".repeat(200), 10);
+  assert.equal(Array.from(long).length, 10);
+  assert.ok(long.endsWith("…"));
+  assert.equal(Array.from(long).slice(0, -1).every((ch) => ch === "😀" || ch === "漢"), true);
+});
+
+test("the activity preview is bounded by lines and bytes and says so", () => {
+  const many = Array.from({ length: 50 }, (_, index) => `line ${index}`);
+  const preview = boundedActivityPreview(many);
+  assert.equal(preview.lines.length, ACTIVITY_PREVIEW_LIMITS.maxLines);
+  assert.equal(preview.lines[preview.lines.length - 1], "line 49", "newest lines win");
+  assert.equal(preview.truncated, true);
+  assert.equal(preview.omitted, 50 - ACTIVITY_PREVIEW_LIMITS.maxLines);
+
+  // A byte ceiling below the window keeps only what fits, newest first.
+  const bytes = boundedActivityPreview(many, { maxLines: 10, maxBytes: 30 });
+  assert.ok(bytes.bytes <= 30);
+  assert.ok(bytes.truncated);
+  assert.equal(bytes.lines[bytes.lines.length - 1], "line 49");
+
+  // One over-long newest line is shortened rather than dropped, and the
+  // ceiling still holds.
+  const long = boundedActivityPreview(["x".repeat(1_000)], { maxBytes: 64 });
+  assert.equal(long.lines.length, 1);
+  assert.ok(Buffer.byteLength(long.lines[0] as string, "utf8") <= 64);
+
+  // Empty input is honestly empty, not a fake line.
+  assert.deepEqual(boundedActivityPreview([]), {
+    lines: [],
+    truncated: false,
+    omitted: 0,
+    bytes: 0,
+  });
+});
+
+test("the node detail renders a bounded recent activity window", () => {
+  const recent = Array.from(
+    { length: 30 },
+    (_, index) => `line ${index} sk-abcdefghijklmnop`,
+  );
+  const lines = renderWorktreeNodeDetail(
+    node({ activity: { lastAt: 1, tool: "read", recent } }),
+  );
+  const joined = lines.join("\n");
+  assert.match(joined, /recent \(10 older omitted\):/);
+  assert.ok(!joined.includes("sk-abcdefghijklmnop"), "secrets are redacted");
+  assert.ok(joined.includes("line 29"), "the newest lines are kept");
+  assert.ok(!joined.includes("line 9 sk-"), "the oldest lines are omitted");
 });

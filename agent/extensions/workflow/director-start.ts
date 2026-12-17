@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 
 import { planHash, stripReviewAppendix } from "./utils.ts";
+import { milestoneIdentity } from "./director-project.ts";
 import {
   bindMilestones,
   type DirectorRun,
@@ -211,6 +212,43 @@ export function startDirectorRun(
 ): DirectorRunValidation<DirectorRun> {
   if (input.run.phase !== "ready") {
     return { ok: false, reason: `the Director run is ${input.run.phase}, not ready` };
+  }
+  // The versioned project record binds the approved goal and roadmap. A
+  // start against different bytes, roster or milestone order is a stale
+  // draft: it never binds the newer work.
+  if (input.run.project !== undefined) {
+    const project = input.run.project;
+    if (planHash(input.roadmapText) !== project.roadmap.digest) {
+      return {
+        ok: false,
+        reason:
+          "the roadmap changed after the project was approved; present the handoff again before binding milestones",
+      };
+    }
+    const roster = canonicalRosterIdentity(input.milestones);
+    if (
+      project.approval.rosterSha256 !== undefined &&
+      project.approval.rosterSha256 !== roster.sha256
+    ) {
+      return {
+        ok: false,
+        reason:
+          "the milestone roster changed after it was approved; propose the exact pair again before starting",
+      };
+    }
+    const ids = input.milestones.map((milestone) =>
+      milestoneIdentity(milestone.text),
+    );
+    if (
+      ids.length !== project.roadmap.milestoneIds.length ||
+      ids.some((id, index) => id !== project.roadmap.milestoneIds[index])
+    ) {
+      return {
+        ok: false,
+        reason:
+          "the ordered milestone ids changed after they were approved; propose the exact pair again before starting",
+      };
+    }
   }
   if (planHash(input.roadmapText) !== input.run.roadmapHash) {
     return {

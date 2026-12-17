@@ -249,6 +249,42 @@ test("validateNodeRecord bounds title, task, paths and activity", () => {
     validateNodeRecord(node({ refs: { round: 0 } })).ok,
     false,
   );
+  // Recent activity is bounded and never persists control sequences.
+  assert.equal(
+    validateNodeRecord(node({ activity: { lastAt: 1, recent: ["read file.ts ok"] } })).ok,
+    true,
+  );
+  assert.equal(
+    validateNodeRecord(
+      node({ activity: { lastAt: 1, recent: ["\u001b[31mred\u001b[0m"] } }),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateNodeRecord(
+      node({
+        activity: {
+          lastAt: 1,
+          recent: Array.from(
+            { length: WORKTREE_LIMITS.maxActivityRecentLines + 1 },
+            (_, index) => `line ${index}`,
+          ),
+        },
+      }),
+    ).ok,
+    false,
+  );
+  assert.equal(
+    validateNodeRecord(
+      node({
+        activity: {
+          lastAt: 1,
+          recent: ["x".repeat(WORKTREE_LIMITS.maxActivityRecentChars + 1)],
+        },
+      }),
+    ).ok,
+    false,
+  );
 });
 
 test("sanitizeWorktreeId keeps the SDK-compatible alphabet and bound", () => {

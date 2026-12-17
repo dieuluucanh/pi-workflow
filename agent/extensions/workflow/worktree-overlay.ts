@@ -614,6 +614,19 @@ export function createWorktreeOverlayController(input: {
         input.ui.notify("The selected session is no longer live.", "warning");
         return;
       }
+      // A late callback re-check: after an awaited confirmation or editor the
+      // tree may have moved on. The action is resolved again against the
+      // CURRENT snapshot, so a stale UI callback can never pause, abort,
+      // resume or steer work that already stopped.
+      const revalidate = (
+        currentAction: "pause" | "resume" | "abort" | "steer",
+        id: string,
+      ): string | undefined => {
+        const current = rows.find((candidate) => candidate.id === id);
+        if (!current) return "The selected session is no longer live.";
+        const now = resolveOverlayAction(currentAction, current, control);
+        return now.ok ? undefined : now.reason;
+      };
       if (action === "pause") {
         const text = await input.actions.pause(
           {
@@ -647,6 +660,11 @@ export function createWorktreeOverlayController(input: {
             : "This aborts the WHOLE Director run, not the nested session. The live child is drained and the run is marked interrupted. It never accepts a milestone.",
         );
         if (!confirmed) return;
+        const stale = revalidate("abort", row.id);
+        if (stale !== undefined) {
+          input.ui.notify(stale, "warning");
+          return;
+        }
         const text = await input.actions.abort({
           id: row.id,
           ...(row.sessionId === undefined ? {} : { sessionId: row.sessionId }),
@@ -662,6 +680,11 @@ export function createWorktreeOverlayController(input: {
           "",
         );
         if (typeof text === "string" && text.trim()) {
+          const stale = revalidate("steer", row.id);
+          if (stale !== undefined) {
+            input.ui.notify(stale, "warning");
+            return;
+          }
           const delivered = await input.actions.steer(
             {
               id: row.id,

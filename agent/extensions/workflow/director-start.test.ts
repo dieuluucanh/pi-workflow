@@ -7,6 +7,11 @@ import assert from "node:assert/strict";
 
 import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
 import { createDirectorRun } from "./director-run.ts";
+import {
+  createDirectorProjectRecord,
+  createGoalRevision,
+  milestoneIdentity,
+} from "./director-project.ts";
 import { planHash } from "./utils.ts";
 
 const roadmap = "# Roadmap\n\n1. Storage\n2. API\n";
@@ -147,4 +152,76 @@ test("a roster entry is bounded", () => {
     }).ok,
     true,
   );
+});
+
+test("a project-bound start refuses a stale draft, roster or milestone order", () => {
+  const roster = [{ text: "Storage" }, { text: "API" }];
+  const goal = createGoalRevision({
+    revision: 1,
+    content: {
+      statement: "Ship storage then API.",
+      constraints: [],
+      successCriteria: [],
+      exclusions: [],
+      priorities: [],
+      unresolvedDecisions: [],
+    },
+    actor: "human",
+    source: "handoff/handoff-1",
+    at: 1,
+  });
+  assert.ok(goal.ok);
+  const project = createDirectorProjectRecord({
+    projectId: "project-1",
+    goal: goal.value,
+    roadmap: {
+      path: "/work/.pi/plans/roadmap-director.md",
+      digest: planHash(roadmap),
+      milestoneIds: roster.map((entry) => milestoneIdentity(entry.text)),
+      dependencies: {},
+    },
+    approval: {
+      decisionId: "handoff-1",
+      planHash: planHash(roadmap),
+      rosterSha256: canonicalRosterIdentity(roster).sha256,
+      approvedAt: 1,
+    },
+  });
+  assert.ok(project.ok);
+  const run = { ...readyRun(), project: project.value };
+
+  const exact = startDirectorRun({
+    run,
+    roadmapText: roadmap,
+    milestones: roster,
+    caps: { maxMilestones: 3 },
+  });
+  assert.equal(exact.ok, true, exact.ok ? "" : exact.reason);
+
+  // Newer bytes: the older approval cannot start them.
+  const changedBytes = startDirectorRun({
+    run,
+    roadmapText: `${roadmap}\nchanged`,
+    milestones: roster,
+    caps: { maxMilestones: 3 },
+  });
+  assert.equal(changedBytes.ok, false);
+
+  // A reordered roster is a different approved identity.
+  const reordered = startDirectorRun({
+    run,
+    roadmapText: roadmap,
+    milestones: [...roster].reverse(),
+    caps: { maxMilestones: 3 },
+  });
+  assert.equal(reordered.ok, false);
+
+  // A changed roster entry is a different approved identity.
+  const reworded = startDirectorRun({
+    run,
+    roadmapText: roadmap,
+    milestones: [{ text: "Storage" }, { text: "API v2" }],
+    caps: { maxMilestones: 3 },
+  });
+  assert.equal(reworded.ok, false);
 });

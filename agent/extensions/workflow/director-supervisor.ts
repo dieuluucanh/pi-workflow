@@ -17,6 +17,8 @@ import {
   type WorkflowQuestion,
   type WorkflowReport,
 } from "./director-protocol.ts";
+import { canonicalProjectJson } from "./director-project.ts";
+import type { DirectorProjectRecord } from "./director-project.ts";
 import {
   approveMilestone,
   beginOrchestrator,
@@ -263,6 +265,27 @@ export type DirectorSupervisorEvent =
       type: "roster_bound";
       run: DirectorRun;
       roadmapArtifact: { path: string; sha256: string };
+      at: number;
+    }
+  | {
+      /**
+       * One append-only roadmap revision projected onto the run. The caller
+       * builds the projection with director-roadmap.ts; the reducer re-checks
+       * the ledger it owns (base revision, replay, accepted outcomes).
+       */
+      type: "roadmap_revised";
+      run: DirectorRun;
+      revisionId: string;
+      at: number;
+    }
+  | {
+      /**
+       * One append-only goal revision (root steering). The record must extend
+       * the stored chain; a restrictive change fences every open row.
+       */
+      type: "goal_revised";
+      project: DirectorProjectRecord;
+      fence?: boolean;
       at: number;
     }
   | {
@@ -711,6 +734,159 @@ export function reduceDirectorSupervisor(
         run: {
           ...event.run,
           roadmapArtifact: event.roadmapArtifact,
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "roadmap_revised": {
+      if (event.run.runId !== record.run.runId) {
+        return refusal("stale_run", "the roadmap revision belongs to another run");
+      }
+      const log = record.run.roadmapLog;
+      if (!log) {
+        return refusal(
+          "no_roadmap_log",
+          "the run has no approved roadmap log; a revision cannot be applied to it",
+        );
+      }
+      const nextLog = event.run.roadmapLog;
+      if (!nextLog) {
+        return refusal(
+          "invalid_revision",
+          "the projected run dropped the roadmap log",
+        );
+      }
+      // Replay: the revision is already applied. The same head is a no-op; a
+      // different projection of an applied revision is a conflict.
+      if (log.revisions.some((revision) => revision.id === event.revisionId)) {
+        return nextLog.headDigest === log.headDigest
+          ? unchanged(record)
+          : refusal(
+              "revision_conflict",
+              `revision ${event.revisionId} was already applied with a different result`,
+            );
+      }
+      // A safe boundary: no outstanding prompt or report may straddle a
+      // revision. The caller reconciles the operation/decision first.
+      if (record.activeOperation || record.pendingDecision) {
+        return refusal(
+          "run_owned",
+          "an operation or decision owns the run; revise the roadmap at a safe boundary",
+        );
+      }
+      // The projection must extend the CURRENT log by exactly this revision.
+      if (nextLog.revisions.length !== log.revisions.length + 1) {
+        return refusal(
+          "obsolete_base",
+          "the revision does not apply to the current roadmap head",
+        );
+      }
+      const last = nextLog.revisions[nextLog.revisions.length - 1];
+      if (last?.id !== event.revisionId || last.previousDigest !== log.headDigest) {
+        return refusal(
+          "obsolete_base",
+          "the revision was authored against an obsolete roadmap base",
+        );
+      }
+      // Past evidence is inspectable forever: an accepted or skipped outcome
+      // is never rewritten by a revision.
+      for (const row of record.run.rows) {
+        if (row.status !== "accepted" && row.status !== "skipped") continue;
+        const nextRow = event.run.rows.find(
+          (candidate) => candidate.ref === row.ref,
+        );
+        if (
+          nextRow === undefined ||
+          canonicalProjectJson(nextRow) !== canonicalProjectJson(row)
+        ) {
+          return refusal(
+            "accepted_row_rewritten",
+            `milestone ${row.ref} (${row.status}) would be rewritten`,
+          );
+        }
+      }
+      const refs = new Set(event.run.rows.map((row) => row.ref));
+      if (refs.size !== event.run.rows.length) {
+        return refusal("invalid_revision", "the projection has duplicate row refs");
+      }
+      const ids = event.run.rows
+        .map((row) => row.milestoneId)
+        .filter((id): id is string => id !== undefined);
+      if (new Set(ids).size !== ids.length) {
+        return refusal("invalid_revision", "the projection has duplicate milestone ids");
+      }
+      return changed({
+        ...record,
+        run: { ...event.run, updatedAt: event.at },
+      });
+    }
+    case "goal_revised": {
+      const current = record.run.project;
+      if (current === undefined) {
+        return refusal(
+          "no_project",
+          "the run has no versioned goal record; a goal change cannot be applied",
+        );
+      }
+      const goal = event.project.goal;
+      // Replay: the same revision with the same digest is a no-op; a different
+      // body at an existing revision is a conflict, never a rewrite.
+      const existing = current.goalHistory.find(
+        (entry) => entry.revision === goal.revision,
+      );
+      if (existing !== undefined) {
+        return existing.digest === goal.digest
+          ? unchanged(record)
+          : refusal(
+              "revision_conflict",
+              `goal revision ${goal.revision} was already recorded with different content`,
+            );
+      }
+      if (goal.revision !== current.goal.revision + 1) {
+        return refusal(
+          "revision_gap",
+          `goal revision ${goal.revision} does not follow ${current.goal.revision}`,
+        );
+      }
+      if (goal.previous !== current.goal.digest) {
+        return refusal(
+          "obsolete_base",
+          "the goal revision does not link the current goal",
+        );
+      }
+      // The chain is append-only: every prior revision is preserved exactly.
+      if (
+        event.project.goalHistory.length !==
+          current.goalHistory.length + 1 ||
+        current.goalHistory.some(
+          (entry, index) =>
+            canonicalProjectJson(event.project.goalHistory[index]) !==
+            canonicalProjectJson(entry),
+        )
+      ) {
+        return refusal(
+          "revision_conflict",
+          "the goal history is not the stored history plus one revision",
+        );
+      }
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          project: event.project,
+          rows: event.fence
+            ? record.run.rows.map((row) =>
+                row.status === "accepted" || row.status === "skipped"
+                  ? row
+                  : {
+                      ...row,
+                      needsRevalidation: {
+                        revisionId: goal.id,
+                        at: event.at,
+                      },
+                    },
+              )
+            : record.run.rows,
           updatedAt: event.at,
         },
       });

@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 
 import { DIRECTOR_TOOLS, DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
-test("Director exposes all fourteen uniquely named tools", () => {
-  assert.equal(DIRECTOR_TOOL_NAMES.length, 14);
-  assert.equal(new Set(DIRECTOR_TOOL_NAMES).size, 14);
-  assert.equal(DIRECTOR_TOOLS.length, 14);
+test("Director exposes all fifteen uniquely named tools", () => {
+  assert.equal(DIRECTOR_TOOL_NAMES.length, 15);
+  assert.equal(new Set(DIRECTOR_TOOL_NAMES).size, 15);
+  assert.equal(DIRECTOR_TOOLS.length, 15);
   for (const tool of DIRECTOR_TOOLS) {
     assert.equal(tool.parameters.type, "object");
     assert.equal(tool.parameters.additionalProperties, false);
@@ -48,5 +48,9 @@ test("the required fields are the destructive/structural ones", () => {
   assert.equal(byName.get("director_review")?.parameters.required, undefined);
   assert.deepEqual(byName.get("director_delegate_review")?.parameters.required, [
     "ref",
+  ]);
+  assert.deepEqual(byName.get("director_revise_roadmap")?.parameters.required, [
+    "cause",
+    "operations",
   ]);
 });

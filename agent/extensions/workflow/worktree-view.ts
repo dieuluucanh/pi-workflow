@@ -24,6 +24,116 @@ export const READ_ONLY_NOTE =
   "Read-only view; control stays with the direct parent session.";
 
 /**
+ * Bounded recent-activity preview (M06).
+ *
+ * The tree shows what an operator needs to understand a nested session
+ * without disturbing it: a short window of recent visible lines, with tool
+ * summaries sanitized. Hidden reasoning, credentials and untrusted control
+ * sequences never reach the surface.
+ */
+export const ACTIVITY_PREVIEW_LIMITS = {
+  maxLines: 20,
+  maxBytes: 2_048,
+  maxLineChars: 240,
+} as const;
+
+const ANSI_OR_CONTROL =
+  // CSI/OSC sequences plus C0 controls other than tab.
+  /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*(?:\u0007|\u001b\\)|[\u0000-\u0008\u000b-\u001f\u007f])/g;
+
+const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-[REDACTED]"],
+  [/\bAKIA[0-9A-Z]{12,}\b/g, "AKIA[REDACTED]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, "gh_[REDACTED]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]"],
+  [
+    /\b(api[_-]?key|secret|token|password|passwd|authorization)\b\s*[:=]\s*("?)[^\s"',;]+\2/gi,
+    "$1=[REDACTED]",
+  ],
+  [/\b[A-Fa-f0-9]{40,}\b/g, "[REDACTED]"],
+];
+
+/**
+ * One visible line: controls stripped, secrets redacted, whitespace collapsed
+ * and length bounded by whole code points (never a split surrogate pair).
+ */
+export function sanitizeActivityLine(
+  raw: string,
+  maxChars: number = ACTIVITY_PREVIEW_LIMITS.maxLineChars,
+): string {
+  let text = String(raw ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")[0]
+    ?.replace(ANSI_OR_CONTROL, " ")
+    .replace(/\t/g, " ") ?? "";
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    text = text.replace(pattern, replacement);
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  const chars = Array.from(text);
+  if (chars.length > maxChars) {
+    return `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`;
+  }
+  return text;
+}
+
+export interface ActivityPreview {
+  lines: string[];
+  /** True when the window was cut by the line or byte ceiling. */
+  truncated: boolean;
+  /** How many older lines were left out. */
+  omitted: number;
+  bytes: number;
+}
+
+/**
+ * The most recent lines that fit both ceilings. Lines are kept whole; a single
+ * over-long line is shortened by code points so the byte ceiling always holds.
+ */
+export function boundedActivityPreview(
+  lines: readonly string[],
+  options: { maxLines?: number; maxBytes?: number } = {},
+): ActivityPreview {
+  const maxLines = Math.max(1, Math.trunc(options.maxLines ?? ACTIVITY_PREVIEW_LIMITS.maxLines));
+  const maxBytes = Math.max(1, Math.trunc(options.maxBytes ?? ACTIVITY_PREVIEW_LIMITS.maxBytes));
+  const sanitized = lines.map((line) => sanitizeActivityLine(line)).filter(Boolean);
+  const window = sanitized.slice(-maxLines);
+  const kept: string[] = [];
+  let bytes = 0;
+  for (let index = window.length - 1; index >= 0; index -= 1) {
+    let line = window[index] as string;
+    let size = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
+    if (bytes + size > maxBytes) {
+      if (kept.length === 0) {
+        // The newest line alone is over the ceiling: shorten it by code points.
+        const chars = Array.from(line);
+        while (
+          chars.length > 1 &&
+          Buffer.byteLength(chars.join(""), "utf8") + 3 > maxBytes
+        ) {
+          chars.pop();
+        }
+        line = `${chars.join("")}…`;
+        size = Buffer.byteLength(line, "utf8");
+        if (size <= maxBytes) {
+          kept.unshift(line);
+          bytes += size;
+        }
+      }
+      break;
+    }
+    kept.unshift(line);
+    bytes += size;
+  }
+  return {
+    lines: kept,
+    truncated: kept.length < sanitized.length,
+    omitted: sanitized.length - kept.length,
+    bytes,
+  };
+}
+
+/**
  * How long a node's `activity.lastAt` stays "fresh". Used only as the fallback
  * active marker for nodes this session does not own; an explicit
  * `activeNodeId` always wins.
@@ -475,6 +585,15 @@ export function renderWorktreeNodeDetail(
     ...(activityText(node) === undefined
       ? []
       : [`activity: ${activityText(node)}`]),
+    ...(node.activity?.recent === undefined
+      ? []
+      : (() => {
+          const preview = boundedActivityPreview(node.activity.recent);
+          return [
+            `recent${preview.truncated ? ` (${preview.omitted} older omitted)` : ""}:`,
+            ...preview.lines.map((line) => `  ${line}`),
+          ];
+        })()),
     `created ${new Date(node.createdAt).toISOString()} · updated ${new Date(
       node.updatedAt,
     ).toISOString()}`,

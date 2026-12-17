@@ -19,6 +19,7 @@ import {
   parseWorkflowReport,
   parseDirectorCommitRequest,
   readChildLastAssistant,
+  recentActivityLines,
   validateNativeRunProof,
   isDuplicateTerminalReport,
   validateQuestionAnswers,
@@ -119,6 +120,39 @@ test("question: caps questions and options and rejects unknown fields", () => {
     parseWorkflowQuestion(question({ status: "pending" as never })).ok,
     false,
   );
+});
+
+test("recent activity keeps only visible assistant text and tool names", () => {
+  const entries = [
+    { type: "message", message: { role: "user", content: "private user text" } },
+    {
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Working on row 1" },
+          { type: "toolCall", name: "read", arguments: { path: "secret" } },
+          { type: "reasoning", text: "hidden reasoning" },
+        ],
+      },
+    },
+    { type: "custom", data: { hidden: true } },
+    { type: "message", message: { role: "assistant", content: "\u001b[31mred\u001b[0m" } },
+  ];
+  assert.deepEqual(recentActivityLines(entries), [
+    "Working on row 1",
+    "tool read",
+    "red",
+  ]);
+  // Bounded to the most recent window.
+  const many = Array.from({ length: 30 }, (_, index) => ({
+    type: "message",
+    message: { role: "assistant", content: `line ${index}` },
+  }));
+  const bounded = recentActivityLines(many);
+  assert.equal(bounded.length, 20);
+  assert.equal(bounded.at(-1), "line 29");
+  assert.equal(bounded.at(0), "line 10");
 });
 
 test("report: accepts rows and commit requests, with caps", () => {

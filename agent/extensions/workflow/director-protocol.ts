@@ -1073,6 +1073,51 @@ function sanitizeAssistantText(text: string, maxChars: number): string {
  * tail of the file, so a long transcript is never fully loaded; malformed
  * lines are skipped and a missing/unreadable file yields `undefined`.
  */
+/**
+ * Bounded recent visible activity from already-authorized branch entries.
+ *
+ * Only what the operator may see is extracted: assistant text parts and tool
+ * NAMES (never arguments, hidden reasoning or tool output). Control sequences
+ * are stripped here; worktree-model validation refuses any that survive, and
+ * the view applies the final redaction and byte ceiling.
+ */
+export function recentActivityLines(
+  entries: readonly unknown[],
+  limit = 20,
+): string[] {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    if (!isRecord(entry) || entry.type !== "message") continue;
+    const message = entry.message;
+    if (!isRecord(message) || message.role !== "assistant") continue;
+    const content = message.content;
+    if (typeof content === "string") {
+      lines.push(content);
+      continue;
+    }
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (!isRecord(part)) continue;
+      if (part.type === "text" && typeof part.text === "string") {
+        lines.push(part.text);
+      } else if (part.type === "toolCall" && typeof part.name === "string") {
+        lines.push(`tool ${part.name}`);
+      }
+    }
+  }
+  return lines
+    .map((line) =>
+      // Drop complete CSI sequences, not just the ESC byte, so no styling
+      // fragment ("[31m") survives into the visible activity.
+      sanitizeAssistantText(
+        line.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, " "),
+        240,
+      ),
+    )
+    .filter((line) => line.length > 0)
+    .slice(-Math.max(1, limit));
+}
+
 export function readChildLastAssistant(
   sessionFile: string | undefined,
   maxChars = 2_000,

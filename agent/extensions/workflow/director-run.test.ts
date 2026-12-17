@@ -32,6 +32,10 @@ import {
   type DirectorRunCaps,
 } from "./director-run.ts";
 import { buildWorkflowReport } from "./director-protocol.ts";
+import {
+  createDirectorProjectRecord,
+  createGoalRevision,
+} from "./director-project.ts";
 
 test("the root worktree status follows the run phase, not a paused child", () => {
   assert.equal(
@@ -837,4 +841,50 @@ test("a successor attempt never inherits the previous child's settlement cursor"
     "the Orchestrator starts at the beginning of its own branch",
   );
   assert.equal(orchestrator.value.rows[0]?.consumedTurnToken, undefined);
+});
+
+test("a project round-trips restore and a tampered one is unreadable, never dropped", () => {
+  const goal = createGoalRevision({
+    revision: 1,
+    content: {
+      statement: "Ship it.",
+      constraints: ["no network"],
+      successCriteria: ["tests pass"],
+      exclusions: [],
+      priorities: ["correctness"],
+      unresolvedDecisions: [],
+    },
+    actor: "human",
+    source: "handoff/handoff-1",
+    at: 1,
+  });
+  assert.ok(goal.ok);
+  const digest = "c".repeat(64);
+  const project = createDirectorProjectRecord({
+    projectId: "project-1",
+    goal: goal.value,
+    roadmap: { path: "/p/roadmap.md", digest, milestoneIds: ["m-1"], dependencies: {} },
+    approval: { decisionId: "handoff-1", planHash: digest, approvedAt: 2 },
+  });
+  assert.ok(project.ok);
+  const run = createDirectorRun({
+    runId: "run-project",
+    roadmapPath: "/p/roadmap.md",
+    roadmapHash: digest,
+    gate: "roadmap",
+    project: project.value,
+    createdAt: 1,
+  });
+  const restored = restoreDirectorRunOutcome(JSON.parse(JSON.stringify(run)));
+  assert.equal(restored.kind, "restored");
+  if (restored.kind === "restored") {
+    assert.deepEqual(restored.run.project, project.value);
+  }
+  // A present-but-unreadable project never degrades to "no project": that
+  // would silently reauthorize an older goal.
+  const tampered = restoreDirectorRunOutcome({
+    ...run,
+    project: { ...project.value, version: 99 },
+  });
+  assert.equal(tampered.kind, "unreadable");
 });

@@ -449,6 +449,7 @@ import {
   classifyDirectorSettlement,
   findOpenQuestion,
   readChildLastAssistant,
+  recentActivityLines,
   readDirectorChildSettlement,
   readDirectorChildSettlementFrom,
   settlementCursor,
@@ -592,6 +593,20 @@ import {
   startDirectorRun,
   validateRosterProposal,
 } from "./director-start.ts";
+import {
+  createDirectorProjectRecord,
+  createGoalRevision,
+  milestoneIdentity,
+  reviseDirectorGoal,
+} from "./director-project.ts";
+import {
+  applyRoadmapRevision,
+  projectRoadmapRevision,
+} from "./director-roadmap.ts";
+import {
+  assessSteeringImpact,
+  classifyDirectorSteering,
+} from "./director-steering.ts";
 import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
 import {
   evaluateGitPreflight,
@@ -14991,7 +15006,7 @@ export default function workflowExtension(
             .trim()
             .slice("steer".length)
             .trim();
-          const steered = await steerDirectorChild(text);
+          const steered = await steerOrReviseRoot(text);
           ctx.ui.notify(steered.text, steered.ok ? "info" : "warning");
           return;
         }
@@ -22792,6 +22807,145 @@ export default function workflowExtension(
   }
 
   /**
+   * Root steering: the operator's message changes PROJECT REQUIREMENTS, not
+   * just the child's current turn.
+   *
+   * Only authentic operator input applies. A question never mutates, a
+   * control verb stays a control, an ambiguous message asks one focused
+   * question, and a restrictive change is recorded durably and fences every
+   * open row in the same transition. A live child still receives the note as
+   * an instruction, but the durable record is the source of truth.
+   */
+  async function steerOrReviseRoot(text: string): Promise<DirectorToolResult> {
+    const value = text.trim();
+    if (!value) {
+      return { ok: false, code: "invalid", text: "An instruction is required." };
+    }
+    const classified = classifyDirectorSteering({
+      text: value,
+      source: "operator",
+    });
+    if (!classified.authentic) {
+      return { ok: false, code: "unauthenticated", text: classified.reason };
+    }
+    if (classified.kind === "control" || classified.kind === "question") {
+      if (directorChild !== undefined) return steerDirectorChild(value);
+      return {
+        ok: true,
+        text:
+          classified.kind === "control"
+            ? "That is a control verb; use /director pause|resume|abort|retry. Nothing changed."
+            : "That is a question; /director status answers the run state. Nothing changed.",
+      };
+    }
+    if (classified.kind === "ambiguous") {
+      const impact = assessSteeringImpact(classified);
+      return {
+        ok: false,
+        code: "ambiguous",
+        text: impact.question ?? classified.reason,
+      };
+    }
+    if (classified.kind === "preference") {
+      if (directorChild !== undefined) return steerDirectorChild(value);
+      return { ok: true, text: "Recorded as a preference only; nothing changed." };
+    }
+    // goal_edit | constraint | priority: a durable goal revision.
+    const run = directorRun;
+    if (
+      directorEngineBound !== "supervisor" ||
+      run?.project === undefined
+    ) {
+      if (directorChild !== undefined) return steerDirectorChild(value);
+      return {
+        ok: false,
+        code: "no_project",
+        text: "This run has no versioned goal record; the requirement change was not applied.",
+      };
+    }
+    const completed = run.rows
+      .filter((row) => row.status === "accepted")
+      .map((row) => row.ref);
+    const pending = run.rows
+      .filter((row) => row.status === "pending" || row.status === "interrupted")
+      .map((row) => row.ref);
+    const active = run.rows.find(
+      (row) => row.ref === run.currentRef && row.status !== "accepted",
+    )?.ref;
+    const impact = assessSteeringImpact(classified, {
+      completed,
+      ...(active === undefined ? {} : { active }),
+      pending,
+      remainingMilestones:
+        (run.project.approval.limits?.maxMilestones ??
+          Number.POSITIVE_INFINITY) - run.rows.length,
+    });
+    const current = run.project.goal;
+    const requirement = classified.requirement ?? value;
+    const revised = reviseDirectorGoal(run.project, {
+      content: {
+        statement: current.statement,
+        constraints:
+          classified.kind === "constraint"
+            ? [...current.constraints, requirement]
+            : current.constraints,
+        // A general goal edit is a new required outcome.
+        successCriteria:
+          classified.kind === "goal_edit"
+            ? [...current.successCriteria, requirement]
+            : current.successCriteria,
+        exclusions: current.exclusions,
+        priorities:
+          classified.kind === "priority"
+            ? [...current.priorities, requirement]
+            : current.priorities,
+        ...(current.budget === undefined ? {} : { budget: current.budget }),
+        unresolvedDecisions: current.unresolvedDecisions,
+      },
+      actor: "human",
+      source: `steering/${Date.now()}`,
+      at: Date.now(),
+    });
+    if (!revised.ok) {
+      return { ok: false, code: revised.code, text: revised.reason };
+    }
+    if (!revised.value.applied) {
+      return { ok: true, text: "That requirement change was already recorded." };
+    }
+    const applied = supervisorApply({
+      type: "goal_revised",
+      project: revised.value.record,
+      fence: classified.restrictive,
+      at: Date.now(),
+    });
+    if (applied === undefined || !applied.ok) {
+      return {
+        ok: false,
+        code: applied?.code ?? "no_record",
+        text: `The requirement change was refused (${applied?.reason ?? "no record"}); nothing changed.`,
+      };
+    }
+    if (directorChild !== undefined) {
+      await steerDirectorChild(`Requirement update: ${value}`);
+    }
+    return {
+      ok: true,
+      text: [
+        `Goal revision ${revised.value.record.goal.revision} recorded: ${requirement}`,
+        classified.restrictive
+          ? "The restriction applies to every future effect; open milestones are marked for revalidation."
+          : "Affected work is revalidated before it continues.",
+        ...(impact.needsAuthorization ? impact.permissionChanges : []),
+      ].join(" "),
+      details: {
+        goalRevision: revised.value.record.goal.revision,
+        goalId: revised.value.record.goal.id,
+        affected: impact.affected,
+      },
+    };
+  }
+
+  /**
    * Pause one Director tree scope.
    *
    * `global` is the Director-wide pause (root row, `/director pause`): it is the
@@ -23332,6 +23486,36 @@ export default function workflowExtension(
    * branch the parent passes the row's consumed cursor; without one (a test
    * double or an older handle) the file form is limited to diagnostics.
    */
+  /**
+   * Best-effort mirror of the child's bounded recent VISIBLE activity onto its
+   * worktree node. Only assistant text and tool names are read from the
+   * already-authorized branch; the node write keeps the existing activity.
+   */
+  function syncDirectorChildRecent(entries: readonly unknown[]): void {
+    const nodeId = directorChildNodeId;
+    const rootId = currentReviewWorktreeRootId();
+    if (!nodeId || !rootId) return;
+    const agentDir = reviewAgentDir();
+    const lines = recentActivityLines(entries);
+    if (lines.length === 0) return;
+    try {
+      updateWorktreeNode({
+        agentDir,
+        rootId,
+        nodeId,
+        patch: {
+          activity: {
+            ...(readNode(agentDir, rootId, nodeId)?.activity ?? {}),
+            recent: lines,
+            lastAt: Date.now(),
+          },
+        },
+      });
+    } catch {
+      /* the child branch is the record; the node is best-effort */
+    }
+  }
+
   function readCurrentDirectorSettlement(ref: string): {
     record: ReturnType<typeof readDirectorChildSettlement>;
     cursor?: string;
@@ -23340,6 +23524,7 @@ export default function workflowExtension(
     const after = row?.settlementCursor;
     const entries = directorChildBranchEntries();
     if (entries) {
+      syncDirectorChildRecent(entries);
       const record = readDirectorChildSettlementFrom(
         entries,
         after === undefined ? {} : { afterEntryId: after },
@@ -27269,6 +27454,127 @@ export default function workflowExtension(
       return resumed;
     },
     steer: async (input) => steerDirectorChild(input.text),
+    reviseRoadmap: async (input) => {
+      const run = directorRun;
+      if (!run) {
+        return { ok: false, code: "no_run", text: "No Director run is bound." };
+      }
+      if (directorEngineBound !== "supervisor") {
+        return {
+          ok: false,
+          code: "not_supervisor",
+          text: "Roadmap revisions apply through the Supervisor engine only; nothing changed.",
+        };
+      }
+      if (run.roadmapLog === undefined) {
+        return {
+          ok: false,
+          code: "no_roadmap_log",
+          text: "This run has no approved roadmap log; a revision cannot be applied to it.",
+        };
+      }
+      const at = Date.now();
+      // Outcomes that are accepted, live, paused or under custody are never
+      // rewritten by a revision. Only a quiescent row can be re-planned.
+      const lockedIds = run.rows
+        .filter(
+          (row) =>
+            row.status !== "pending" &&
+            row.status !== "failed" &&
+            row.status !== "interrupted",
+        )
+        .map((row) => row.milestoneId ?? milestoneIdentity(row.text));
+      const revised = applyRoadmapRevision(run.roadmapLog, {
+        operations: input.operations,
+        actor: "director",
+        cause: input.cause,
+        goalDigest: run.project?.goal.digest ?? "unversioned-goal",
+        ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+        lockedIds,
+        at,
+      });
+      if (!revised.ok) {
+        return { ok: false, code: revised.code, text: revised.reason };
+      }
+      if (!revised.value.applied) {
+        return {
+          ok: true,
+          text: `Roadmap revision ${revised.value.revision.id} was already applied; nothing changed.`,
+        };
+      }
+      const rows = projectRoadmapRevision<DirectorMilestone>({
+        rows: run.rows,
+        log: revised.value.log,
+        revision: revised.value.revision,
+        at,
+        createRow: (spec, ref) => ({
+          ref,
+          text: spec.text,
+          milestoneId: spec.id,
+          status: "pending",
+          plannerAttempts: 0,
+          orchestratorAttempts: 0,
+          feedbackRounds: 0,
+          questions: 0,
+          attempts: [],
+          ...(spec.notes === undefined ? {} : { notes: spec.notes }),
+        }),
+        retireRow: (row, spec, when) => ({
+          ...row,
+          status: "skipped",
+          notes: `${row.notes === undefined ? "" : `${row.notes}\n`}Retired by ${spec.retired?.revisionId ?? "revision"}: ${spec.retired?.reason ?? ""}`.trim(),
+          endedAt: when,
+        }),
+      });
+      const applied = supervisorApply({
+        type: "roadmap_revised",
+        run: { ...run, roadmapLog: revised.value.log, rows },
+        revisionId: revised.value.revision.id,
+        at,
+      });
+      if (applied === undefined || !applied.ok) {
+        return {
+          ok: false,
+          code: applied?.code ?? "no_record",
+          text: `The roadmap revision was refused (${applied?.reason ?? "no record"}); nothing changed.`,
+        };
+      }
+      try {
+        // Keep the panel a projection of the run: a Director status maps to
+        // the todo vocabulary instead of being copied verbatim.
+        const todoStatus = (
+          status: DirectorMilestone["status"],
+        ): "pending" | "in_progress" | "completed" | "cancelled" =>
+          status === "accepted"
+            ? "completed"
+            : status === "skipped"
+              ? "cancelled"
+              : status === "planner" ||
+                  status === "plan_ready" ||
+                  status === "approved" ||
+                  status === "orchestrator"
+                ? "in_progress"
+                : "pending";
+        todos.update(
+          rows.map((row) => ({
+            ref: row.ref,
+            text: row.text,
+            status: todoStatus(row.status),
+          })),
+        );
+      } catch (_e) {
+        void _e;
+      }
+      scheduleDirectorProgress();
+      return {
+        ok: true,
+        text: `Roadmap revision ${revised.value.revision.id} applied: ${revised.value.revision.operations.length} operation(s), ${revised.value.log.effectiveOrder.length} active milestone(s).`,
+        details: {
+          revisionId: revised.value.revision.id,
+          affectedIds: revised.value.revision.affectedIds,
+        },
+      };
+    },
   });
   for (const spec of DIRECTOR_TOOLS) {
     pi.registerTool({
@@ -34018,11 +34324,67 @@ export default function workflowExtension(
       });
       if (!began.ok) return { ok: false as const, reason: began.error };
       commitHandoffDecision(began.decision);
+      // Capture the versioned project record at the ONE approval that binds
+      // this run: the immutable goal revision, the delegated authority and the
+      // exact roadmap identity with stable milestone ids. A Supervisor run
+      // without a readable record never starts; the legacy lane keeps the
+      // older contract (no roster, no project).
+      const project = (() => {
+        if (live.roster === undefined) return undefined;
+        const goal = createGoalRevision({
+          revision: 1,
+          content: {
+            // The approved roadmap is the stated goal at this stage. It is
+            // bounded; structured goal edits arrive through steering (M04).
+            statement: planText,
+            constraints: [],
+            successCriteria: [],
+            exclusions: [],
+            priorities: [],
+            unresolvedDecisions: [],
+          },
+          actor: "human",
+          source: `handoff/${live.decisionId}`,
+          at: Date.now(),
+        });
+        if (!goal.ok) return goal;
+        return createDirectorProjectRecord({
+          projectId: `project-${live.decisionId}`,
+          goal: goal.value,
+          roadmap: {
+            path: began.decision.planPath,
+            digest: planHash(planText),
+            milestoneIds: live.roster.milestones.map((entry) =>
+              milestoneIdentity(entry.text),
+            ),
+            dependencies: {},
+          },
+          approval: {
+            decisionId: live.decisionId,
+            planHash: planHash(planText),
+            rosterSha256: canonicalRosterIdentity(live.roster.milestones)
+              .sha256,
+            approvedAt: Date.now(),
+            // The limits in force at approval: later steering is assessed
+            // against these, never against an imagined default.
+            limits: {
+              gate: cfg.gate,
+              maxMilestones: cfg.maxMilestones,
+              engine: boundEngine,
+              reviewRequired: reviewEnabled(),
+            },
+          },
+        });
+      })();
+      if (project !== undefined && !project.ok) {
+        return { ok: false as const, reason: project.reason };
+      }
       const run = createDirectorRun({
         runId: `director-${Date.now().toString(36)}`,
         roadmapPath: began.decision.planPath,
         roadmapHash: began.decision.planHash,
         gate: cfg.gate,
+        ...(project === undefined ? {} : { project: project.value }),
       });
       commitDirectorRun(run);
       // Pin the engine to this fresh authorized run. A run never switches and

@@ -27,7 +27,8 @@ export type DirectorToolName =
   | "director_retry"
   | "director_skip"
   | "director_abort"
-  | "director_steer";
+  | "director_steer"
+  | "director_revise_roadmap";
 
 export interface DirectorToolSpec {
   name: DirectorToolName;
@@ -232,6 +233,31 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
         text: STRING("Concrete instruction for the child (bounded)."),
       },
       required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "director_revise_roadmap",
+    description:
+      "Append ONE roadmap revision through the Supervisor: add, split, combine, reorder, replace or retire milestones after an integration failure or an approved goal change. Accepted outcomes are never rewritten; corrective milestones get fresh stable ids and rows. Refused while an operation or decision is pending.",
+    parameters: {
+      type: "object",
+      properties: {
+        cause: STRING("Why the roadmap is changing (bounded, recorded)."),
+        operations: {
+          type: "array",
+          description:
+            "Ordered operations: {op:'add',text,dependsOn?}, {op:'split',id,into:[{text}]}, {op:'combine',ids,text}, {op:'reorder',order}, {op:'replace',id,text}, {op:'retire',id,reason}.",
+          minItems: 1,
+          items: { type: "object" },
+        },
+        evidence: {
+          type: "array",
+          description: "Optional evidence references (paths, receipts).",
+          items: { type: "string" },
+        },
+      },
+      required: ["cause", "operations"],
       additionalProperties: false,
     },
   },
