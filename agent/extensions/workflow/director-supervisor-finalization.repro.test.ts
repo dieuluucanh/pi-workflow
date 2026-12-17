@@ -101,7 +101,7 @@ test("F04: an explicit operator resume lifts an interruption without replaying w
   );
 });
 
-test("F08: milestone_closed refuses a plan_ready row and an arbitrary decision id", { todo: "F08: closure does not yet bind the semantic decision" }, () => {
+test("F08: milestone_closed refuses a plan_ready row and an arbitrary decision id", () => {
   const base = record({
     status: "plan_ready",
     currentAttemptId: "1-orchestrator-1",

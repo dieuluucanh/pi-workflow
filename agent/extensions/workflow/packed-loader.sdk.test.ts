@@ -49,7 +49,7 @@ test(
         packageDir,
       );
       if (packed.status !== 0) {
-        t.diagnostic(`npm pack failed: ${packed.stderr ?? packed.stdout}`);
+        t.skip(`NOT RUN: npm pack failed: ${packed.stderr ?? packed.stdout}`);
         return;
       }
       const payload = JSON.parse(packed.stdout) as Array<{ filename: string }>;

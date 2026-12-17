@@ -1801,7 +1801,18 @@ export default function workflowExtension(
         return;
       }
       if (progression.kind === "admit_planner") {
-        await admitPlannerTurn({ ref: progression.ref, kind: "dispatch" });
+        const admitted = await admitPlannerTurn({
+          ref: progression.ref,
+          kind: "dispatch",
+        });
+        if (!admitted.ok) {
+          // A failed admission is pre-prompt and cleaned up, but it must never
+          // leave the run silently pending: surface the exact reason once.
+          notifyWorkflow(
+            `Director progression could not admit the Planner for milestone ${progression.ref}: ${admitted.code}: ${admitted.text}`,
+            "warning",
+          );
+        }
         return;
       }
       if (
@@ -15089,6 +15100,31 @@ export default function workflowExtension(
             );
             return;
           }
+          if (
+            directorEngineBound === "supervisor" &&
+            (verb === "abort" || verb === "skip")
+          ) {
+            // The Supervisor lane has ONE typed command channel: the same
+            // port the tools use. The operator path alone may confirm an
+            // unverified external shutdown; the model never can.
+            clearDirectorAutoStop();
+            const result = await withDirectorCustodyConfirmation(
+              async (details) =>
+                typeof ctx.ui?.confirm === "function"
+                  ? await ctx.ui.confirm(
+                      "Confirm Director child custody is released",
+                      `Milestone ${details.ref} has unresolved child custody (${details.childSessionId}, attempt ${details.attemptId}, turn ${details.turnToken}). Confirm the coordinator, its Build descendants and their commands are stopped. This resolves custody only; it never accepts a row, resets an attempt, or performs the ${details.verb}.`,
+                    )
+                  : false,
+              () =>
+                directorToolRuntime.call(
+                  verb === "abort" ? "director_abort" : "director_skip",
+                  { reason: `operator /director ${verb}` },
+                ),
+            );
+            ctx.ui.notify(result.text, result.ok ? "info" : "warning");
+            return;
+          }
           // Validate BEFORE any cleanup: a refused transition must leave the
           // live child, its node and its record untouched.
           if (verb === "abort" || verb === "skip") clearDirectorAutoStop();
@@ -22188,6 +22224,116 @@ export default function workflowExtension(
   }
 
   /**
+   * Operator confirmation for an unverified custody release. It is installed
+   * only around an explicit interactive `/director abort|skip`: the model tool
+   * and host paths never get it, so a model can never confirm a shutdown.
+   */
+  type DirectorCustodyConfirmation = (details: {
+    ref: string;
+    verb: "abort" | "skip";
+    phase: "releasing" | "unconfirmed" | "released";
+    attemptId: string;
+    turnToken: string;
+    childSessionId: string;
+    nodeId?: string;
+  }) => Promise<boolean>;
+
+  let directorOperatorCustodyConfirmation:
+    | DirectorCustodyConfirmation
+    | undefined;
+
+  async function withDirectorCustodyConfirmation<T>(
+    confirm: DirectorCustodyConfirmation,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const previous = directorOperatorCustodyConfirmation;
+    directorOperatorCustodyConfirmation = confirm;
+    try {
+      return await run();
+    } finally {
+      directorOperatorCustodyConfirmation = previous;
+    }
+  }
+
+  /**
+   * Turn an unconfirmed drain into a verified release ONLY when the operator
+   * explicitly confirms the external shutdown. The confirmation is bound to
+   * the exact retained owner; a fence that moved or belongs to another
+   * attempt is never cleared.
+   */
+  async function confirmDirectorCustodyRelease(
+    ref: string,
+    verb: "abort" | "skip",
+    release: { drained: boolean; text: string },
+  ): Promise<{ drained: boolean; text: string }> {
+    if (release.drained) return release;
+    const confirm = directorOperatorCustodyConfirmation;
+    if (!confirm) return release;
+    const retained = directorCustodyBlockerFor(ref);
+    const expected = retained?.blocker ?? directorCustodyBindingFor(ref);
+    if ("ambiguous" in expected) {
+      return {
+        drained: false,
+        text: `${release.text} Custody cannot be bound: ${expected.ambiguous}.`,
+      };
+    }
+    const row = directorRun?.rows.find((candidate) => candidate.ref === ref);
+    const live = directorChild?.state();
+    // The row is the durable owner; a controller state is only a fallback.
+    // A retained controller from an earlier turn must never make a newer
+    // fence look current.
+    const ownerAttempt = row?.currentAttemptId ?? live?.attemptId;
+    const ownerTurn = row?.currentTurnToken ?? live?.turnToken;
+    if (
+      (expected.attemptId !== "" &&
+        ownerAttempt !== undefined &&
+        expected.attemptId !== ownerAttempt) ||
+      (expected.turnToken !== "" &&
+        ownerTurn !== undefined &&
+        expected.turnToken !== ownerTurn)
+    ) {
+      return {
+        drained: false,
+        text: `${release.text} The retained custody fence belongs to ${expected.attemptId}/${expected.turnToken}, not the current ${ownerAttempt ?? "-"}/${ownerTurn ?? "-"}; it was not confirmed.`,
+      };
+    }
+    const confirmed = await confirm({
+      ref,
+      verb,
+      phase: retained?.blocker.phase ?? "unconfirmed",
+      attemptId: expected.attemptId,
+      turnToken: expected.turnToken,
+      childSessionId: expected.childSessionId,
+      ...(expected.nodeId === undefined ? {} : { nodeId: expected.nodeId }),
+    });
+    if (!confirmed) {
+      return {
+        drained: false,
+        text: `${release.text} The operator did not confirm the external shutdown; nothing was ${verb === "abort" ? "aborted" : "skipped"}.`,
+      };
+    }
+    const provenance = {
+      reason: `operator confirmed shutdown (/director ${verb})`,
+      confirmedBy: operatorIdentity(),
+    };
+    const recorded = clearDirectorCustodyBlocker(ref, expected, provenance);
+    if (!recorded) {
+      setDirectorCustodyBlocker(ref, {
+        phase: "released",
+        ...provenance,
+        attemptId: expected.attemptId,
+        turnToken: expected.turnToken,
+        childSessionId: expected.childSessionId,
+        ...(expected.nodeId === undefined ? {} : { nodeId: expected.nodeId }),
+      });
+    }
+    return {
+      drained: true,
+      text: `Custody for milestone ${ref} was confirmed released by the operator.`,
+    };
+  }
+
+  /**
    * Resume one anchored pause scope (or the Director-wide pause first, else the
    * single independent one).
    *
@@ -24894,7 +25040,7 @@ export default function workflowExtension(
           input.instructions !== undefined && retriedRun.currentRef !== undefined
             ? `retry: ${input.instructions}`.slice(0, 2_000)
             : undefined;
-        supervisorApply({
+        const applied = supervisorApply({
           type: "attempt_reset",
           ref: retryTarget.ref,
           role: retryRole,
@@ -24903,6 +25049,16 @@ export default function workflowExtension(
           ...(notes === undefined ? {} : { notes }),
           at: Date.now(),
         });
+        if (applied === undefined || !applied.ok) {
+          return {
+            ok: false,
+            code: applied?.code ?? "no_record",
+            text: `The retry transition was refused (${applied?.reason ?? "no record"}); nothing was retried.`,
+          };
+        }
+        // The row is pending again: host progression owns the next admission,
+        // so a retry never leaves the run waiting for a mechanical verb.
+        scheduleDirectorProgress();
       } else {
         commitDirectorRun(retriedRun);
         if (
@@ -24946,8 +25102,12 @@ export default function workflowExtension(
       return {
         ok: true,
         text: keepPlan
-          ? `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to approved with its reviewed plan. Run /director resume to continue it, or call the director_approve tool to admit a fresh Orchestrator.`
-          : `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to pending; phase running. Run /director resume or call the director_dispatch tool.`,
+          ? directorEngineBound === "supervisor"
+            ? `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to approved with its reviewed plan; host progression will admit the next step.`
+            : `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to approved with its reviewed plan. Run /director resume to continue it, or call the director_approve tool to admit a fresh Orchestrator.`
+          : directorEngineBound === "supervisor"
+            ? `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to pending; host progression will admit the next step.`
+            : `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to pending; phase running. Run /director resume or call the director_dispatch tool.`,
       };
   }
 
@@ -25005,6 +25165,11 @@ export default function workflowExtension(
       verb !== "dispatch" &&
       verb !== "approve" &&
       verb !== "resume" &&
+      // A bounded retry is a semantic recovery decision, not a second
+      // mechanical driver: the Supervisor path implements it as ONE
+      // `attempt_reset` transition, and the admission table still requires
+      // verified custody release and a settled child.
+      verb !== "retry" &&
       // Sending targeted notes to the retained Planner is a semantic response
       // to the plan decision, like approve: the Supervisor feedback branch owns
       // its typed transition, and the admission table still gates the state.
@@ -26812,10 +26977,14 @@ export default function workflowExtension(
         attemptId: row.currentAttemptId,
         turnToken: row.currentTurnToken,
       };
-      const release = await releaseDirectorCustody(row.ref, {
-        reason: `director skip: ${input.reason}`,
-        outcome: "cancelled",
-      });
+      const release = await confirmDirectorCustodyRelease(
+        row.ref,
+        "skip",
+        await releaseDirectorCustody(row.ref, {
+          reason: `director skip: ${input.reason}`,
+          outcome: "cancelled",
+        }),
+      );
       if (!release.drained) {
         return {
           ok: false,
@@ -26933,10 +27102,14 @@ export default function workflowExtension(
       const abortRef =
         directorChild?.state().milestoneRef ?? firstUnresolvedRow(run)?.ref;
       if (abortRef !== undefined) {
-        const release = await releaseDirectorCustody(abortRef, {
-          reason: input.reason,
-          outcome: "cancelled",
-        });
+        const release = await confirmDirectorCustodyRelease(
+          abortRef,
+          "abort",
+          await releaseDirectorCustody(abortRef, {
+            reason: input.reason,
+            outcome: "cancelled",
+          }),
+        );
         if (!release.drained) {
           // The fence and the open work stay: an abort request is not a proven
           // shutdown. The operator can recheck or explicitly confirm release.

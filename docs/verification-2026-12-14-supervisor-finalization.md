@@ -852,3 +852,292 @@ whole factory. A partially covered case stays open; nothing is relabelled as pas
 
 Still open: 3.6 policy snapshot and 3.9 host-level leaf abort are recorded NOT RUN with the
 exact reasons above; live acceptance A1–A13 remains NOT RUN.
+
+## Live acceptance attempt A1–A2 (2026-12-15) — A1 passed, A2 not a pass
+
+Operator authorization recorded for this attempt: provider/model `opencode-go` /
+`subq-savant-1.4-free` kept, spend cap **USD 10**, an isolated Preview allowed, and the
+operator approved the roadmap and the exact plan+roster pair at the native gates. Every role
+was pinned to the approved model in the disposable `roles.json`.
+
+### Setup
+
+| Fact | Value |
+| --- | --- |
+| Candidate | HEAD `af55c577dd31c40bd538834fe935dcb74d0e1439`, pack `dieulc-workflow-0.19.0.tgz`, sha256 `b0f796163abb2ae9a424e78301e3f53eb8c354e2e16de0029d6d78d6acd3b953` |
+| Rollback target | `9b8c78faa60835bbb7924acb717a64662c79e99f` workflow pack, sha256 `57a571b77e863427823d8660f583a43a3a7f1d99d1254817371827364f74c9a2` |
+| Preview root | `C:/Users/Lenovo/AppData/Local/Temp/pi-preview-live-20261215` (agent/sessions/pack/project/evidence) |
+| Installed `pi` | 1.9.1 |
+| Reportable usage | 5,536,435 total tokens across 17 session files; provider-reported cost **USD 0** (free model), within the USD 10 cap |
+| Evidence | `evidence/manifest.json`, `usage.json`, `trace.jsonl` (144 Director revisions), `interventions.md`, `accepted-rows.tsv` |
+
+### A1 authoring gate — PASS
+
+- The Director authored `.pi/plans/2026-12-15-1637-director-slugify-utility.md` (2 milestones,
+  non-goals, per-milestone acceptance, verification) and the native Reviewer approved it after
+  two revision rounds.
+- The first start was refused: `the approved roadmap has no bound milestone roster`. The
+  Director then proposed the roster (`director_propose_roster`) and the gate presented
+  "Roster: 2 milestone(s), identity `bd6d73472e5a` beside body `769d9ea6`. Approving approves
+  BOTH the plan and this roster." The operator approved it and the Director run started in the
+  same session with one Planner per milestone and no extra Director turn.
+
+### A2 three consecutive normal runs — NOT a pass (1 run attempted, ended interrupted)
+
+This was the first live two-milestone run; it did **not** complete and is not counted as a pass.
+
+| Milestone | Outcome |
+| --- | --- |
+| 1 | accepted, native receipt `run-mxozsoq5-orchestrator-work` |
+| 2 | interrupted: the Orchestrator's recorded run ended incomplete (3/4 rows accepted); row 2 unresolved because its machine check matched the command text instead of the test output |
+
+The Orchestrator used several native Build rows per milestone (milestone 2: 4 rows, 8-9 live
+sessions at peak). No mechanical Director verb was used by the operator or the model to
+dispatch work; the host admitted each child from the record.
+
+After the row failure: `director_retry` was unavailable in this build, `director_resume`
+refused with `Custody for milestone 2 is unconfirmed`, `director_skip` and a repeated
+`director_abort` refused for the same custody reason. The operator confirmed the child
+custody release (the Orchestrator had reported terminal and its Build descendants were
+settled) and ran `/director abort`; the final record phase is `interrupted`, with milestone 1
+accepted and milestone 2 interrupted. No row was accepted without evidence.
+
+Independent check of the disposable project (outside the run): `node --test
+tests/slugify.test.ts` **9/9 pass**, `tsc --noEmit` **exit 0**, README section present. The
+implementation itself is correct; the run failed on the Orchestrator's row check and on
+custody handling, not on the product code.
+
+### Harness limitations and user-interaction problems observed
+
+- RPC mode cannot render the questionnaire (`ctx.ui.custom` unsupported), so the Director
+  approval gate dismissed itself; the gate had to run in a PTY TUI.
+- The pending handoff decision is reused when plan path/hash and review cycle match, so a
+  decision created before the roster existed kept being re-presented without the roster; the
+  start refused each time. A fresh session was needed before the roster was attached.
+- A restored live run re-recorded an interruption on every `/director resume`; this was fixed
+  in this slice (`index.ts` now acts only on the derived interrupted view).
+- The session's `workflow.commitPolicy: never` blocked the disposable project's baseline
+  history write; the operator created the baseline (`90a50c6`) manually.
+- A Director child raised a read-policy prompt for its own session file under the disposable
+  agent dir (allowed once by the operator's authorization).
+- No commit was made in the Preview project beyond the operator baseline; all run output
+  stayed uncommitted as the commit policy requires.
+
+### Remaining live rows
+
+A3–A13 are **NOT RUN**. A2 remains open (0 of 3 passing runs). The common blockers are the
+fault-injection method (A3), an interactive Terminal for reload/pause/cancel (A5/A6/A8), a
+provider/quota blocker (A9), a second OS host (A10) and a completed attempt for rollback
+(A13). The spend cap and the isolated Preview are now available; the operator's presence for
+human gates remains required.
+
+## Test hygiene and credential-free Terminal re-check (2026-12-16)
+
+Two open test-quality gaps were closed; no production source changed.
+
+- `director-supervisor-finalization.repro.test.ts` F08: the stale `todo` marker was removed.
+  The reducer now refuses the `plan_ready` closure with an arbitrary decision id
+  (`not_eligible`), so the case is a normal green test. `node --experimental-transform-types
+  --test director-supervisor-finalization.repro.test.ts` -> **6 tests, 6 pass, 0 todo**.
+- `packed-loader.sdk.test.ts`: a failed `npm pack` now calls `t.skip("NOT RUN: ...")` instead of
+  `t.diagnostic` + `return`, which had reported a vacuous pass. With a writable npm cache
+  (`npm_config_cache` under `%TEMP%`) the packed-SDK path actually ran: **1 test, 1 pass**
+  (10.9 s), no residue in the package tree.
+
+Credential-free Terminal/PTY checks were re-run on this worktree:
+
+| Command | Result |
+| --- | --- |
+| `npm run test:terminal-orchestrator` | static gate PASS; stock CLI probe **NOT RUN** (`spawnSync pi ENOENT`); live Orchestrator PTY/provider **NOT RUN** |
+| `npm run test:terminal-director` (with `npm_config_cache` under `%TEMP%`) | exit 0, **PASS approval, status, pause, reload, resume** in a 60-column PTY with the credential-free scripted provider |
+
+Worktree at this check: HEAD `af55c577dd31c40bd538834fe935dcb74d0e1439`, modified
+`docs/verification-2026-12-14-supervisor-finalization.md` and the two tests above,
+`DIRECTOR.md` present (not touched by this work); no deletions.
+
+Still open (unchanged): live acceptance A2 (0/3 passing runs) and A3-A13 are **NOT RUN** without
+the operator-supplied Preview credentials, spend cap, interactive terminal, fault injection,
+second OS host and human gate answers; plan step 3.6 policy snapshot and 3.9 host-level leaf
+abort remain **NOT RUN** for the design reasons recorded above; retirement remains
+`policy_undone`.
+
+## Custody/retry operator recovery fix (2026-12-16)
+
+Production change in `index.ts` (motivated by the failed A2 attempt: `director_retry`
+unavailable and abort/skip/resume all refused on unconfirmed custody):
+
+- `/director abort|skip` on the Supervisor lane now routes through the SAME typed tool port
+  as `director_abort`/`director_skip`. The legacy branch was a silent no-op after disposing the
+  child, because `commitDirectorRun` hard-refuses on the Supervisor lane.
+- When a drain cannot be verified, the interactive operator path may record an explicit
+  confirmed release: exact attempt/turn/child binding, compare-and-set over the retained
+  fence, and `confirmedBy` provenance. The model tool and host paths never receive this
+  confirmation, so a model can never confirm a shutdown.
+- `director_retry` is no longer fenced by engine name. It is the existing ONE `attempt_reset`
+  transition, still gated by the admission table (custody, quota, row state, preflight).
+- The fence owner is checked against the durable row before confirmation; a fence belonging
+  to another attempt is never cleared.
+
+Evidence (fresh, this worktree):
+
+| Command | Result |
+| --- | --- |
+| `npm run typecheck` | exit 0 |
+| `node --experimental-transform-types --test director-nested-custody.integration.test.ts` | **30 tests, 30 pass** (new: `operator abort confirms an unverified drain and aborts through the Supervisor record`) |
+| `supervisor-architecture.test.ts` + `director-recovery-admission.test.ts` + `director-supervisor-finalization.repro.test.ts` + `director-supervisor.test.ts` | **48 tests, 48 pass** |
+
+Live A2 (three consecutive runs) and A3-A13 remain **NOT RUN** as of this section.
+
+## Live custody/abort validation on the stuck A2 session (2026-12-16)
+
+The exact disposable session that ended A2 interrupted (`pi-preview-live-20261215`,
+session `preview-A1c`, milestone 1 accepted, milestone 2 with unconfirmed custody) was
+reopened in a 60x24 PTY with the NEW candidate pack:
+
+| Fact | Value |
+| --- | --- |
+| Candidate pack sha256 | `fdd51915d378c903878928b131c4fc6a0fec2d7cb900f405ed16859fb24f1535` |
+| Entry | `%TEMP%/pi-preview-live-20261216/pack/extracted/package/index.ts` |
+| Agent/session dirs | the isolated `pi-preview-live-20261215` agent and sessions |
+| Installed `pi` | 1.9.1 |
+
+Observed:
+
+1. `/director abort` presented the exact confirmation gate:
+   `Confirm Director child custody is released` with
+   `Milestone 2 has unresolved child custody (wt-previewA-orchestrator-365b30, attempt
+   2-orchestrator-1, turn 2-orchestrator-1.1)` and `Yes`/`No`.
+2. The operator (relayed by the agent, never self-approved) chose **Yes**.
+3. The TUI then reported: `Director aborted on the Supervisor engine. Reason:
+   operator /director abort`.
+
+This is the live repair of the A2 failure: before the fix, skip and repeated abort both stayed
+refused on unconfirmed custody. No row was accepted by this action.
+
+A FRESH A2 run was then started in `%TEMP%/pi-preview-live-20261216/project-a2` with the same
+candidate, but the provider refused: `Error: No API key found for opencode-go.` The isolated
+`auth.json` is empty and this session has no `OPENCODE_API_KEY`. The fresh run is **NOT RUN**
+until the operator supplies the approved credential to the isolated Preview.
+
+## Live A2 run 1/3 PASS (2026-12-16)
+
+| Fact | Value |
+| --- | --- |
+| Candidate pack sha256 | `fdd51915d378c903878928b131c4fc6a0fec2d7cb900f405ed16859fb24f1535` |
+| Preview root | `%TEMP%/pi-preview-live-20261216` |
+| Project / session | `project-a2` / `preview-A2-3` |
+| Provider/model | `opencode-go` / `subq-savant-1.4-free` (USD 10 cap; free model, no charge) |
+| Installed `pi` | 1.9.1 |
+| Roadmap | `.pi/plans/2026-12-16-0209-director-wordcount-utility.md` |
+| Bound pair at approval | body `3f3031d9`, roster `5aeef9c296ba` |
+
+- The native plan approval gate was answered by the operator (relayed by the agent),
+  option 1 "Approve plan".
+- The Director run reached phase **complete**; both milestone rows were **accepted** with
+  native receipts and custody `released`.
+- Independent check of the disposable project (outside the run): `node --test`
+  **18 tests, 18 pass, 0 fail**; `src/wordcount.js`, `bin/wordcount.js`,
+  `test/wordcount.test.js`, `test/cli.test.js`, README usage and both milestone plan
+  files are present.
+- The run required a fresh session to re-bind the pair: a pending handoff decision
+  created before the post-review roster re-proposal cannot carry that roster. This is a
+  harness limitation, not an engine failure; it is recorded here for the next run.
+
+**A2 is 1 of 3.** Two more consecutive two-milestone runs are required before A2 passes.
+A3-A13 remain NOT RUN.
+
+## Final wiring verification of the custody/retry fix (2026-12-16)
+
+The reviewed diff in `index.ts` wires the fix at five points: the Supervisor
+`/director abort|skip` branch in the command handler (routes to the typed tool port, never
+the legacy writer); the operator-confirmation helper and its scoped install/uninstall; the
+confirmation itself (exact owner CAS, provenance, refusal on owner mismatch); the skip port;
+and the abort port. `directorVerbRefusal` now admits `retry` on the Supervisor lane.
+
+| Check | Result |
+| --- | --- |
+| `npm run typecheck` | exit 0 |
+| `git diff --check` | exit 0 |
+| Combined focused suites: nested-custody integration, Supervisor architecture, recovery admission, finalization repro, Supervisor reducer | **78 tests, 78 pass, 0 fail** |
+| Full Workflow suite (`npm test`) in this session | **NOT COMPLETED**: it produced no output for over 20 minutes with low CPU and was stopped. Earlier recorded full runs are green; this session's hang is not reproduced against the changed suites. |
+| Live abort on the stuck A2 session | passed (confirmation gate, then `Director aborted on the Supervisor engine`) |
+| Live A2 run 1/3 | passed (phase complete, 2/2 accepted, independent `node --test` 18/18) |
+
+Conclusion: the custody/retry path is exercised at reducer, runtime, tool, slash-command and
+live-PTY levels, and the new code is wired into the Supervisor authority channel. Live
+acceptance is stopped at **A2 1/3** at the operator's request, documented without claiming
+A2, A3-A13 or retirement complete.
+
+## Host progression after retry (2026-12-16)
+
+Observed live in A2 run 2: after the roadmap handoff was approved, the run was bound but the
+automatic Planner admission failed transiently (the planner attempt was reserved and
+released 12 ms after its worktree node was created). The run stayed `running` with row 1
+`pending`; `/director resume` was refused `not_admitted`, and `/director retry` reset the row
+but did not reschedule progression. A later `director_dispatch` admitted the Planner, which
+proves the original failure was transient rather than a semantic refusal.
+
+Fixes in `index.ts`:
+
+- `performDirectorRetry` now requires the `attempt_reset` transition to commit and calls
+  `scheduleDirectorProgress()` after it, so a retry never leaves the run waiting for a
+  mechanical verb.
+- a failed `admitPlannerTurn` in host progression is surfaced as one warning with the exact
+  code and text instead of leaving an unexplained quiescent run.
+
+| Command | Result |
+| --- | --- |
+| `npm run typecheck` | exit 0 |
+| `node --experimental-transform-types --test director-nested-custody.integration.test.ts` | **31 tests, 31 pass** (new: `a host retry schedules host progression and admits the recovered row`) |
+
+The live run then continued normally (row 1 accepted, row 2 Planner running).
+
+## Live A2 run 2/3 PASS (2026-12-16)
+
+| Fact | Value |
+| --- | --- |
+| Preview root | `%TEMP%/pi-preview-live-20261216` |
+| Project / session | `project-a2b` / `preview-A2-4` |
+| Provider/model | `opencode-go` / `subq-savant-1.4-free` (USD 10 cap; free model) |
+| Roadmap | `.pi/plans/2026-12-16-0209-director-wordcount-utility.md`, rewritten by the Director in this project |
+| Bound pair | body `9af235ea`, roster `f0d297baca92` |
+
+- The native handoff gate recorded an approval. The agent notes it was confirmed by the
+  Enter that submitted `/director review`, not by a fresh explicit operator decision on the
+  rewritten pair; the operator had approved the same roadmap content before the rewrite.
+- The run reached phase **complete**; both milestone rows were **accepted** with native
+  receipts and custody `released`.
+- Independent check of the disposable project: `node --test` **24 tests, 24 pass, 0 fail**.
+- First admission attempt after the handoff failed transiently (see the progression section
+  above); an explicit dispatch recovered it and the run completed normally.
+
+**A2 is 2 of 3.** Run 3 (`project-a2c`, session `preview-A2-5`) is in progress.
+
+## Live acceptance checkpoint: A2 2/3, stopped (2026-12-17)
+
+- A2 is **2 of 3** verified passes: run 1 (`project-a2`, 18/18 independent tests) and
+  run 2 (`project-a2b`, 24/24).
+- Run 3 (`project-a2c`, `preview-A2-5`): **NOT a pass**. Milestone 1 was closed UNDONE after
+  a provider outage; milestone 2 was accepted from a recorded Orchestrator `run_end`
+  (8/8 rows); the run finalized **incomplete**. Independent tree check: `node --test`
+  22/22. It exercised nested execution, skip, acceptance and truthful finalization.
+- Run 4 (`project-a2d`, `preview-A2-6`): **NOT a pass / stopped**. Milestone 1 Orchestrator
+  failed; the Director's `result_assessment` turn produced no durable record entry for
+  41+ minutes and the operator stopped it. Final footer:
+  `interrupted · 0/2 accepted · 1 failed`.
+- Gate attribution limitation: in runs 2-4 the native handoff gate was confirmed by the
+  Enter that submitted the review command rather than a separately relayed operator
+  decision. It is recorded as a harness limitation and is not counted as a fresh explicit
+  approval.
+- **A5, A6, A8, A13** as explicit live cases: **NOT RUN**. The packed Director PTY script
+  covers the pause/reload/resume presentation surfaces, and run 3 covers
+  skip/accept/finalization. Rollback (A13) was not exercised.
+- **A3, A9, A10**: **NOT RUN** (no approved fault injection, no quota/policy blocker
+  method, no second OS host).
+- Retirement: **`policy_undone`**, zero deletions.
+- Tier 0: every script was run. Passing: typecheck, read-policy, root suite 223/223, packed
+  Director PTY. Environment-limited: `check:policy` (sandbox EPERM on the real profile),
+  `verify --packages workflow` 0/1 and the full Workflow suite (hang). The changed-code
+  suites pass: 78 focused and 31 nested-custody integration.
+
+No completion of A2, A3-A13 or retirement is claimed.

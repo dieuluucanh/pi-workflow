@@ -1091,6 +1091,56 @@ test("a failed settlement stops automatic repetition until the operator retries"
   }
 });
 
+test("a host retry schedules host progression and admits the recovered row", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "pending",
+      planPath: undefined,
+      planHash: undefined,
+      planHashBody: undefined,
+      reviewVerdict: undefined,
+    },
+    script: async () => {},
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    const seed = branch[0]!.data.directorRun as Record<string, unknown>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: { version: 1, revision: 3, run: { ...seed, phase: "ready" } },
+    };
+    await bootRoot(fixture);
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.equal(dispatched.details.code, undefined, dispatched.text);
+    await fixture.hosted.waitUntilIdle();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const paused = rootWorkflowState(fixture).directorRun as {
+      record?: { run?: { phase?: string } };
+    };
+    assert.equal(
+      paused.record?.run?.phase,
+      "paused",
+      "the failed row pauses the run",
+    );
+
+    await (fixture.pi.commands.director.handler(
+      "retry",
+      fixture.ctx,
+    ) as Promise<void>);
+    const launchesBefore = fixture.hosted.children.length;
+    await ticks();
+    assert.ok(
+      fixture.hosted.children.length > launchesBefore,
+      "host progression admits the recovered row with no mechanical verb",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("a restored old-2/2 row recovers through the host verb without a reset attempt", async () => {
   const fixture = writeDirectorRootFixture({
     row: {
@@ -1204,6 +1254,71 @@ test("unresolved custody wins over provenance for an old-2/2 row", async () => {
     assert.equal(fixture.hosted.children.length, 0, "no successor is admitted");
     const status = await callTool(fixture, "director_status");
     assert.match(status.text, /CUSTODY|unconfirmed/i);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("operator abort confirms an unverified drain and aborts through the Supervisor record", async () => {
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "failed",
+      orchestratorAttempts: 2,
+      currentAttemptId: "1-orchestrator-2",
+      currentTurnToken: "1-orchestrator-2.1",
+      custodyBlocker: {
+        attemptId: "1-orchestrator-2",
+        turnToken: "1-orchestrator-2.1",
+        childSessionId: "orchestrator-detached",
+        phase: "unconfirmed",
+        reason: "descendant release could not be verified",
+        since: Date.now(),
+      },
+    },
+    script: async () => {},
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    const seed = branch[0]!.data.directorRun as Record<string, unknown>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: { version: 1, revision: 3, run: seed },
+    };
+    await bootRoot(fixture);
+
+    // The bounded retry verb is no longer fenced by engine name: custody is
+    // the only refusal left on this row.
+    const retried = await callTool(fixture, "director_retry");
+    assert.notEqual(retried.details.code, "supervisor_lifecycle_unavailable");
+    assert.equal(retried.details.code, "custody_release_pending");
+    const command = fixture.pi.commands["director"];
+    assert.ok(command, "the /director command is registered");
+    await command.handler("abort", fixture.ctx);
+
+    assert.equal(
+      fixture.made.confirms.length,
+      1,
+      "the operator is asked exactly once",
+    );
+    assert.match(fixture.made.confirms[0]!.message, /orchestrator-detached/);
+
+    const envelope = rootWorkflowState(fixture).directorRun as {
+      record?: {
+        run?: { phase?: string; rows?: Array<Record<string, unknown>> };
+      };
+    };
+    const row = envelope.record?.run?.rows?.[0];
+    const blocker = row?.custodyBlocker as Record<string, unknown> | undefined;
+    assert.equal(blocker?.phase, "released");
+    assert.equal(typeof blocker?.confirmedBy, "string");
+    assert.equal(
+      envelope.record?.run?.phase,
+      "interrupted",
+      "the typed abort transition ran",
+    );
   } finally {
     fixture.cleanup();
   }
