@@ -24838,6 +24838,15 @@ export default function workflowExtension(
     const nodeId = directorChildNodeId;
     const rootId = currentReviewWorktreeRootId();
     if (!nodeId || !rootId) return;
+    syncRecentToNode(nodeId, rootId, entries);
+  }
+
+  /** Mirrors bounded recent activity onto one node (best effort). */
+  function syncRecentToNode(
+    nodeId: string,
+    rootId: string,
+    entries: readonly unknown[],
+  ): void {
     const agentDir = reviewAgentDir();
     const lines = recentActivityLines(entries);
     if (lines.length === 0) return;
@@ -38143,6 +38152,27 @@ export default function workflowExtension(
           clearPendingBaselineFor(settled.attemptId, applied.recorded);
           if (applied.recorded) {
             persistState();
+            // A recorded report is authoritative for this attempt. If the live
+            // child controller still claims a non-terminal phase for the SAME
+            // attempt (a dropped or late settle), reconcile it once instead of
+            // letting every next Director verb stay fenced forever.
+            try {
+              const live = orchestratorChild?.state();
+              if (
+                live &&
+                live.attemptId === settled.attemptId &&
+                (live.phase === "running" ||
+                  live.phase === "starting" ||
+                  live.phase === "settling")
+              ) {
+                void orchestratorChild?.abort(
+                  "the recorded report already ended this attempt; reconcile the retained child",
+                  { notify: false },
+                );
+              }
+            } catch (_e) {
+              void _e;
+            }
             try {
               const childRecovery = boundedChildRecoveryEntry({
                 rowRef: ref,
@@ -40952,6 +40982,23 @@ export default function workflowExtension(
     }
   }
   pi.on("turn_end", async () => publishRecoveryProjection());
+
+  // Nested sessions publish their OWN bounded recent activity onto their
+  // lineage node: the root cannot read a grandchild's branch.
+  const syncOwnRecent = (): void => {
+    const lineage = sessionLineage;
+    if (!lineage?.nodeId || !lineage.rootId) return;
+    try {
+      const branch =
+        ((currentSessionCtx?.sessionManager as any)?.getBranch?.() ??
+          []) as unknown[];
+      syncRecentToNode(lineage.nodeId, lineage.rootId, branch.slice(-80));
+    } catch (_e) {
+      void _e;
+    }
+  };
+  pi.on("session_start", async () => syncOwnRecent());
+  pi.on("agent_settled", async () => syncOwnRecent());
 
   // ── Research operations ───────────────────────────────────────────
   // ONE live research owner. Admission is durable before launch, the receipt

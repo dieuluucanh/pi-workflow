@@ -81,7 +81,8 @@ test("abort is whole-run on the direct child and child-scoped on a nested row", 
   assert.equal(nested.ok, true);
   if (nested.ok) assert.match(nested.reason, /nested session/i);
   const root = resolveTreeAction({ action: "abort", rowKind: "root" });
-  assert.equal(root.ok, false);
+  assert.equal(root.ok, true, "the root aborts the whole run");
+  if (root.ok) assert.match(root.reason, /whole Director run/i);
 });
 
 test("resume refuses a settling pause and an enclosing hold", () => {

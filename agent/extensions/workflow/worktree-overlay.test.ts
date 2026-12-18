@@ -376,8 +376,9 @@ test("the key table maps navigation, controls and Esc", () => {
   assert.equal(overlayKeyAction("x"), undefined);
 });
 
-test("effects are serialized and revalidate the selected id", async () => {
+test("a nested row is inspection-only: controls never reach the ports", async () => {
   const order: string[] = [];
+  const notifies: string[] = [];
   const controller = createWorktreeOverlayController({
     actions: {
       pause: async (target) => {
@@ -400,7 +401,7 @@ test("effects are serialized and revalidate the selected id", async () => {
     ui: {
       confirm: async () => true,
       editor: async () => "go",
-      notify: () => undefined,
+      notify: (message) => notifies.push(message),
     },
   });
   controller.refresh({ rows: buildOverlayRows(baseInput()), control: createTreeControlState() });
@@ -408,11 +409,21 @@ test("effects are serialized and revalidate the selected id", async () => {
   controller.handleInput("p");
   controller.handleInput("s");
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual(order, ["pause:build-1", "steer:build-1"]);
+  assert.deepEqual(order, [], "pause/steer are refused on a nested row");
+  assert.equal(
+    notifies.filter((message) => /read-only/.test(message)).length,
+    2,
+    "each refused key explains why",
+  );
+  // Expanding is still allowed.
+  controller.handleInput("e");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(controller.isDetailVisible(), true);
 });
 
-test("nested abort and steer pass the selected target", async () => {
+test("nested abort and steer are refused before any confirmation", async () => {
   const calls: string[] = [];
+  const notifies: string[] = [];
   const controller = createWorktreeOverlayController({
     actions: {
       pause: async () => "paused",
@@ -432,7 +443,7 @@ test("nested abort and steer pass the selected target", async () => {
         return true;
       },
       editor: async () => "go",
-      notify: () => undefined,
+      notify: (message) => notifies.push(message),
     },
   });
   controller.refresh({
@@ -443,11 +454,43 @@ test("nested abort and steer pass the selected target", async () => {
   controller.handleInput("a");
   controller.handleInput("s");
   await new Promise((resolve) => setTimeout(resolve, 15));
-  assert.deepEqual(calls, [
-    "confirm:true",
-    "abort:build-1:nested",
-    "steer:build-1:go",
-  ]);
+  assert.deepEqual(calls, [], "no dialog, abort or steer on a nested row");
+  assert.equal(notifies.filter((message) => /read-only/.test(message)).length, 2);
+});
+
+test("the Director root row keeps the controls", async () => {
+  const pauses: Array<{ id: string; scope?: string }> = [];
+  const controller = createWorktreeOverlayController({
+    actions: {
+      pause: async (target, scope) => {
+        pauses.push({ id: target.id, ...(scope ? { scope } : {}) });
+        return "paused";
+      },
+      resume: async () => "resumed",
+      abort: async () => "aborted",
+      steer: async () => "steered",
+    },
+    ui: {
+      confirm: async () => true,
+      editor: async () => "go",
+      notify: () => undefined,
+    },
+  });
+  controller.refresh({
+    rows: buildOverlayRows({
+      ...baseInput(),
+      ownsRoot: true,
+      view: view([
+        { id: "root", status: "running", role: "root" },
+        { id: "build-1", status: "running", depth: 1 },
+      ]),
+      runtime: [],
+    }),
+    control: createTreeControlState(),
+  });
+  controller.handleInput("p");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(pauses, [{ id: "root", scope: "global" }]);
 });
 
 test("renderOverlayLines keeps the left-aligned hint, yellow selection and detail", () => {
@@ -469,7 +512,8 @@ test("renderOverlayLines keeps the left-aligned hint, yellow selection and detai
     theme,
   });
   const hint = lines.at(-1) ?? "";
-  assert.match(hint, /p pause · a abort · s steer · e details · Esc close/);
+  // A nested selection is inspection-only.
+  assert.match(hint, /e expand · Esc close/);
   assert.ok(styles.some((opts) => opts.fg === "warning"));
   assert.ok(lines.some((line) => line.includes("─ detail ─")));
   assert.ok(lines.some((line) => line.includes("build-1")));
@@ -566,14 +610,38 @@ test("a late confirmation or editor cannot act on a changed tree", async () => {
       ],
       ownedNodeIds: ["orch-1"],
     });
+  const withRoot = () =>
+    buildOverlayRows({
+      ...baseInput(),
+      ownsRoot: true,
+      view: view([
+        { id: "root", status: "running", role: "root" },
+        { id: "build-1", status: "running", depth: 1 },
+      ]),
+      runtime: [
+        {
+          key: "root",
+          role: "orchestrator" as const,
+          phase: "running",
+          active: true,
+          depth: 0,
+        },
+        {
+          key: "build-1",
+          role: "builder" as const,
+          phase: "running",
+          active: true,
+          depth: 1,
+        },
+      ],
+    });
   controller.refresh({
-    rows: buildOverlayRows(baseInput()),
+    rows: withRoot(),
     control: createTreeControlState(),
   });
-  controller.handleInput("j"); // select the nested build-1
   await new Promise((resolve) => setTimeout(resolve, 5));
 
-  controller.handleInput("a"); // abort waits on the confirmation
+  controller.handleInput("a"); // root abort waits on the confirmation
   await new Promise((resolve) => setTimeout(resolve, 5));
   // The nested session settles while the sheet is open.
   controller.refresh({ rows: onlyRoot(), control: createTreeControlState() });

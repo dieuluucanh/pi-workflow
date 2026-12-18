@@ -202,13 +202,16 @@ export function formatWorktreeProgress(
   return `${on.repeat(filled)}${off.repeat(cells - filled)} ${safeDone}/${safeTotal}`;
 }
 
+// Activity is the RUNNING row/TODO state. The latest transcript line is a
+// separate `recent` preview shown only in the detail, so the two never repeat
+// the same information.
 function activityText(node: WorktreeNodeRecord): string | undefined {
   const activity = node.activity;
   if (!activity) return undefined;
   const parts: string[] = [];
-  if (activity.tool) parts.push(activity.tool);
   if (activity.step) parts.push(activity.step);
-  if (activity.model) parts.push(activity.model);
+  const todos = activity.todos;
+  if (todos && todos.total > 0) parts.push(`${todos.done}/${todos.total} steps`);
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
@@ -582,15 +585,22 @@ export function renderWorktreeNodeDetail(
             .map(([key, value]) => `${key}=${value}`)
             .join(" · ")}`,
         ]),
-    ...(activityText(node) === undefined
+    ...(node.activity?.step === undefined
       ? []
-      : [`activity: ${activityText(node)}`]),
+      : [`running: ${node.activity.step}`]),
+    ...(node.activity?.tool === undefined && node.activity?.model === undefined
+      ? []
+      : [
+          `last action: ${[node.activity?.tool, node.activity?.model]
+            .filter(Boolean)
+            .join(" · ")}`,
+        ]),
     ...(node.activity?.recent === undefined
       ? []
       : (() => {
           const preview = boundedActivityPreview(node.activity.recent);
           return [
-            `recent${preview.truncated ? ` (${preview.omitted} older omitted)` : ""}:`,
+            `recent transcript line${preview.truncated ? ` (${preview.omitted} older omitted)` : ""}:`,
             ...preview.lines.map((line) => `  ${line}`),
           ];
         })()),

@@ -103,7 +103,7 @@ test("buildWorktreeView keeps the hierarchy, activity, progress and elapsed", ()
     (row) => row.node.nodeId === "reviewer-aaaaaa",
   );
   // Progress is the bar; the activity line no longer repeats done/total.
-  assert.equal(reviewer?.activity, "bash · reviewing · provider/model");
+  assert.equal(reviewer?.activity, "reviewing · 1/3 steps");
   assert.deepEqual(reviewer?.progress, { done: 1, total: 3 });
   assert.equal(reviewer?.progressBar, "▓▓▓░░░░░ 1/3");
   assert.equal(reviewer?.elapsed, "01:00");
@@ -279,7 +279,8 @@ test("node detail exposes session, refs, progress, activity and the note", () =>
   assert.match(text, /session: s-reviewer/);
   assert.match(text, /progress: ▓▓▓░░░░░ 1\/3/);
   assert.match(text, /refs: planPath=\/plans\/x\.md/);
-  assert.match(text, /activity: bash · reviewing · provider\/model/);
+  assert.match(text, /running: reviewing/);
+  assert.match(text, /last action: bash · provider\/model/);
   assert.equal(lines.at(-1), READ_ONLY_NOTE);
 });
 
@@ -712,7 +713,7 @@ test("the node detail renders a bounded recent activity window", () => {
     node({ activity: { lastAt: 1, tool: "read", recent } }),
   );
   const joined = lines.join("\n");
-  assert.match(joined, /recent \(10 older omitted\):/);
+  assert.match(joined, /recent transcript line \(10 older omitted\):/);
   assert.ok(!joined.includes("sk-abcdefghijklmnop"), "secrets are redacted");
   assert.ok(joined.includes("line 29"), "the newest lines are kept");
   assert.ok(!joined.includes("line 9 sk-"), "the oldest lines are omitted");

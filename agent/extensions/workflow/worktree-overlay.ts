@@ -307,6 +307,8 @@ export function resolveOverlayAction(
 
 /** Keys the selected row currently accepts, for the hint line. */
 export function hintFor(row: OverlayRow, control: TreeControlState): string {
+  // A child or nested row is inspection-only from the operator overlay.
+  if (row.kind !== "root") return "";
   const enclosing = nodeHeldByAny(control, [row.id, row.sessionId, row.nodeId]);
   const actions = availableTreeActions({
     rowKind: row.kind,
@@ -510,7 +512,8 @@ export function renderOverlayLines(input: OverlayRenderInput): string[] {
   }
   const hint = hintFor(selected ?? input.rows[0]!, input.control)
     .split(" · ")
-    .concat(["e details", "Esc close"]);
+    .filter(Boolean)
+    .concat(["e expand", "Esc close"]);
   for (const line of packHintSegments(hint, width)) {
     lines.push(
       paintOverlayLine(theme, line, width, {
@@ -603,6 +606,16 @@ export function createWorktreeOverlayController(input: {
       }
       const row = rows.find((candidate) => candidate.id === selectedId);
       if (!row) return;
+      // Downstream tree navigation is READ-ONLY: only the Director root
+      // accepts pause, resume, abort or steer from the operator overlay. An
+      // internal runtime still controls its own scoped work through its owner.
+      if (row.kind !== "root") {
+        input.ui.notify(
+          "Downstream tree navigation is read-only. Only the Director root can pause, resume, abort or steer; use e to expand and Esc to close.",
+          "warning",
+        );
+        return;
+      }
       const decision = resolveOverlayAction(action, row, control);
       if (!decision.ok) {
         input.ui.notify(decision.reason, "warning");
@@ -652,12 +665,8 @@ export function createWorktreeOverlayController(input: {
         input.ui.notify(text, "info");
       } else if (action === "abort") {
         const confirmed = await input.ui.confirm(
-          row.kind === "nested"
-            ? `Abort ${row.label}?`
-            : "Abort the Director run?",
-          row.kind === "nested"
-            ? "This stops only the selected nested session/round through its parent. The Director run stays bound."
-            : "This aborts the WHOLE Director run, not the nested session. The live child is drained and the run is marked interrupted. It never accepts a milestone.",
+          "Abort the Director run?",
+          "This aborts the WHOLE Director run. The live child is drained and the run is marked interrupted. It never accepts a milestone.",
         );
         if (!confirmed) return;
         const stale = revalidate("abort", row.id);

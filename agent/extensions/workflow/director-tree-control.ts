@@ -156,6 +156,13 @@ export function resolveTreeAction(input: TreeActionInput): TreeActionDecision {
   }
 
   if (input.action === "abort") {
+    if (input.rowKind === "root") {
+      return {
+        ok: true,
+        action: "abort",
+        reason: "Abort the whole Director run (confirmation required).",
+      };
+    }
     if (input.rowKind === "direct") {
       return {
         ok: true,
