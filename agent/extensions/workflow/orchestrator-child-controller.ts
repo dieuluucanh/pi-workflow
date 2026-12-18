@@ -321,6 +321,12 @@ export interface OrchestratorChildPorts {
   onOps?: (ops: OrchestratorChildOp[]) => void;
   onState?: (state: OrchestratorChildState) => void;
   onSettled?: (input: ChildSettledInput) => void | Promise<void>;
+  /**
+   * Called only after the report was persisted AND the controller entered
+   * `reported` (or settled idle) for the same generation. Parent wake
+   * delivery belongs here so a fast listener never observes `settling`.
+   */
+  onReported?: (input: ChildSettledInput) => void | Promise<void>;
   onError?: (input: {
     taskId: string;
     attemptId: string;
@@ -1205,8 +1211,8 @@ export function createOrchestratorChildController(
    * thing that ends retention; generation/attempt fencing makes it a no-op for
    * any newer round.
    */
-  const settleReported = (gen: number): void => {
-    if (gen !== generation) return;
+  const settleReported = (gen: number): boolean => {
+    if (gen !== generation) return false;
     const attemptId = state.attemptId;
     unsubscribeEvents();
     if (!child) {
@@ -1216,7 +1222,7 @@ export function createOrchestratorChildController(
         pausePending: false,
         retrying: false,
       });
-      return;
+      return true;
     }
     const at = now();
     perf?.record("child.report", {
@@ -1236,6 +1242,7 @@ export function createOrchestratorChildController(
       lastRelease: undefined,
     });
     if (attemptId) armContinueTimer(gen, attemptId);
+    return true;
   };
 
   const finish = (): void => {
@@ -1258,21 +1265,20 @@ export function createOrchestratorChildController(
     const todos = snapshotTodos();
     const refusals = snapshotPolicyRefusals();
     const evidence = snapshotEvidence("unknown");
-    const settleReport = Promise.resolve(
-      ports.onSettled?.({
-        taskId,
-        attemptId,
-        summary: summary || "(no final summary)",
-        toolCalls,
-        durationMs: Math.max(0, now() - startedAt),
-        todos,
-        policyRefusals: refusals,
-        evidence,
-        ...(priorPolicyFacts.length > 0
-          ? { priorPolicyFacts: [...priorPolicyFacts] }
-          : {}),
-      }),
-    );
+    const settledInput: ChildSettledInput = {
+      taskId,
+      attemptId,
+      summary: summary || "(no final summary)",
+      toolCalls,
+      durationMs: Math.max(0, now() - startedAt),
+      todos,
+      policyRefusals: refusals,
+      evidence,
+      ...(priorPolicyFacts.length > 0
+        ? { priorPolicyFacts: [...priorPolicyFacts] }
+        : {}),
+    };
+    const settleReport = Promise.resolve(ports.onSettled?.(settledInput));
     // A stuck persistence/UI port must never wedge the run in `settling`: the
     // dispatch guard would refuse the next row forever. Bound the report and
     // fail honestly if it cannot be recorded.
@@ -1292,7 +1298,18 @@ export function createOrchestratorChildController(
       (settleTimer as unknown as { unref?: () => void }).unref?.();
     });
     void Promise.race([settleReport, reportDeadline])
-      .then(() => settleReported(gen))
+      .then(() => {
+        // Persist first, then publish `reported`, and only then let the parent
+        // observe the report. A generation change during persistence fences
+        // both the state transition and the parent wake.
+        if (!settleReported(gen)) return;
+        try {
+          const delivered = Promise.resolve(ports.onReported?.(settledInput));
+          void delivered.catch(() => undefined);
+        } catch {
+          /* wake delivery must never rewrite a recorded report */
+        }
+      })
       .catch((error: unknown) => {
         if (gen !== generation) return;
         fail(error instanceof Error ? error.message : String(error), {

@@ -1255,6 +1255,19 @@ export function reduceDirectorSupervisor(
           `milestone ${event.ref} does not exist`,
         );
       }
+      const currentAttempt =
+        event.attemptId === undefined
+          ? undefined
+          : row.attempts.find(
+              (attempt) => attempt.attemptId === event.attemptId,
+            );
+      const sameWait =
+        row.waitingFor === event.waitingFor &&
+        (event.nativeRunId === undefined ||
+          row.nativeOrchestratorRunId === event.nativeRunId) &&
+        (event.attemptId === undefined ||
+          currentAttempt?.outcome === "waiting");
+      if (sameWait) return unchanged(record);
       const patched: DirectorRun = {
         ...record.run,
         rows: record.run.rows.map((candidate) =>

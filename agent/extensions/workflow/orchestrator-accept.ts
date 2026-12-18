@@ -544,9 +544,14 @@ export interface AcceptancePorts {
   run: () => OrchestratorRun | undefined;
   /**
    * Apply the accepted run and the owned TODO completion in ONE synchronous
-   * block, after every await and the final re-check.
+   * block, after every await and the final re-check. Returning false (or
+   * throwing) means the durable commit was not confirmed; acceptance must not
+   * be published in that case.
    */
-  commit: (run: OrchestratorRun, acceptedRowRef: string) => void;
+  commit: (
+    run: OrchestratorRun,
+    acceptedRowRef: string,
+  ) => boolean | { ok: boolean; error?: string } | void;
   now?: () => number;
   /** Live child phase, if a child is registered. */
   childPhase?: () => string | undefined;
@@ -1254,8 +1259,35 @@ export async function acceptOrchestratorRow(
     };
   }
 
-  // Exactly one caller commits: acceptance + owned TODO completion.
-  ports.commit(result.run, rowRef);
+  // Exactly one caller commits: acceptance + owned TODO completion. The
+  // durable commit and readback must succeed before acceptance is published.
+  let commitFailure: string | undefined;
+  try {
+    const committed = ports.commit(result.run, rowRef);
+    if (committed === false) {
+      commitFailure = "the durable commit returned failure";
+    } else if (
+      committed !== undefined &&
+      typeof committed === "object" &&
+      committed.ok === false
+    ) {
+      commitFailure = committed.error ?? "the durable commit failed";
+    }
+  } catch (error: unknown) {
+    commitFailure = error instanceof Error ? error.message : String(error);
+  }
+  if (commitFailure !== undefined) {
+    return {
+      ok: false,
+      code: "commit_failed",
+      text: refusalText(
+        "commit_failed",
+        `The row decision could not be durably committed/read back (${commitFailure.slice(0, 240)}); nothing was accepted or published.`,
+      ),
+      rowRevision: currentRow.revision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
   const acceptedRow = runRow(result.run, rowRef)!;
   const attemptId = result.attemptId;
   return {

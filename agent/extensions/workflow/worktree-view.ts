@@ -216,8 +216,13 @@ function activityText(node: WorktreeNodeRecord): string | undefined {
 }
 
 function elapsedText(node: WorktreeNodeRecord, now: number): string | undefined {
-  // A terminal node's elapsed time is finished: never keep counting it.
-  const end = isTerminalStatus(node.status) ? node.updatedAt : now;
+  // A terminal node's timeline is finished. A stored `reported` node is also
+  // an outcome history row: its active work stopped at the last update, so its
+  // elapsed time must not keep ticking while it awaits a decision/expiry.
+  const end =
+    isTerminalStatus(node.status) || node.status === "reported"
+      ? node.updatedAt
+      : now;
   const elapsed = end - node.createdAt;
   return elapsed > 0 ? formatElapsed(elapsed) : undefined;
 }
@@ -259,6 +264,9 @@ export function resolveActiveNodeId(
   let bestAt = Number.NEGATIVE_INFINITY;
   for (const node of nodes) {
     if (isTerminalStatus(node.status) || !isLiveStatus(node.status)) continue;
+    // Historical `reported` children are outcomes awaiting a decision, not
+    // live ownership; only an explicit owner activeNodeId can mark one active.
+    if (node.status === "reported") continue;
     const at = node.activity?.lastAt ?? 0;
     if (now - at > ACTIVE_FRESHNESS_MS) continue;
     if (at > bestAt) {

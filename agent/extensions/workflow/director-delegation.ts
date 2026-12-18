@@ -72,6 +72,8 @@ export interface DirectorDelegationDurableState {
   delegation: DirectorDelegation;
   /** Aggregate usage, persisted so a reload never resets a cap. */
   budget: Partial<Record<DirectorOperationClass, DirectorDelegationBudgetEntry>>;
+  /** Monotonic dispatch sequence; survives reconstruction/reload. */
+  dispatchSequence?: number;
   updatedAt: number;
 }
 
@@ -464,7 +466,14 @@ export function createDelegationDispatcher(
     dispatch: "reserved" | "unknown";
   }
   const inFlight = new Map<string, InFlight>();
-  let counter = 0;
+  let counter =
+    typeof durableState.dispatchSequence === "number" &&
+    Number.isFinite(durableState.dispatchSequence)
+      ? Math.max(0, Math.floor(durableState.dispatchSequence))
+      : Object.values(durableState.budget).reduce(
+          (max, entry) => Math.max(max, entry?.count ?? 0),
+          0,
+        );
   const entry = (
     operation: DirectorOperationClass,
   ): DirectorDelegationBudgetEntry => {
@@ -485,6 +494,7 @@ export function createDelegationDispatcher(
       });
       if (!assessed.ok) return assessed;
       counter += 1;
+      durableState.dispatchSequence = counter;
       const dispatchId = `${durableState.delegation.id}-d${counter}`;
       const cost = input.costUsd ?? 0;
       const used = entry(input.operation);
@@ -564,7 +574,7 @@ export function restoreDelegationState(
       reason: "the delegation state is not an object",
     };
   }
-  const value = raw as Record<string, any>;
+  const value = raw as Record<string, unknown>;
   if (value.version !== DIRECTOR_DELEGATION_VERSION) {
     return {
       ok: false,

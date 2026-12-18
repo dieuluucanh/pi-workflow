@@ -706,3 +706,111 @@ test("retired requiredGit is rejected before a run is bound", () => {
   );
   assert.equal(retiredRequiredGitRefusal([{ text: "ordinary" }, "plain"]), undefined);
 });
+
+test("R04: the three audit start proposals cannot drop required machine proof", async () => {
+  let startCalls = 0;
+  const { runtime } = harness({
+    start: async () => {
+      startCalls += 1;
+      return { ok: true as const, text: "started", details: {} };
+    },
+  });
+  const stepWith = (check: unknown) => [
+    {
+      text: "Implement the feature",
+      acceptance: [
+        {
+          id: "tests",
+          text: "the suite passes",
+          ...(check === undefined ? {} : { check }),
+        },
+      ],
+    },
+  ];
+  // 1) a flag/output token supplied as the program is refused with guidance.
+  const first = await runtime.call("orchestrator_start", {
+    steps: stepWith({ kind: "command", match: "--bundle", exitCode: 0 }),
+  });
+  assert.equal(first.ok, false);
+  if (!first.ok) {
+    assert.equal(first.code, "invalid");
+    assert.match(first.text, /runnable program|explicit argv/);
+  }
+  // 2) an undocumented `command` property alongside a matcher is refused.
+  const second = await runtime.call("orchestrator_start", {
+    steps: stepWith({
+      kind: "command",
+      command: "node --test",
+      match: "--bundle",
+      exitCode: 0,
+    }),
+  });
+  assert.equal(second.ok, false);
+  if (!second.ok) {
+    assert.equal(second.code, "invalid");
+    assert.match(second.text, /unsupported field/i);
+  }
+  // 3) the same criterion with its check removed is refused, not admitted.
+  const third = await runtime.call("orchestrator_start", {
+    steps: stepWith(undefined),
+  });
+  assert.equal(third.ok, false);
+  if (!third.ok) {
+    assert.equal(third.code, "obligation_dropped");
+    assert.match(third.text, /required machine check/i);
+  }
+  assert.equal(startCalls, 0);
+  // A valid equivalent argv correction admits exactly once.
+  const corrected = await runtime.call("orchestrator_start", {
+    steps: stepWith({
+      kind: "command",
+      argv: ["node", "--test", "tests/example.test.ts"],
+      exitCode: 0,
+    }),
+  });
+  assert.equal(corrected.ok, true);
+  assert.equal(startCalls, 1);
+});
+
+test("R04: ordinary review-only criteria remain valid", async () => {
+  let startCalls = 0;
+  const { runtime } = harness({
+    start: async () => {
+      startCalls += 1;
+      return { ok: true as const, text: "started", details: {} };
+    },
+  });
+  const result = await runtime.call("orchestrator_start", {
+    steps: [
+      {
+        text: "Document the decision",
+        acceptance: [{ id: "review", text: "the rationale is recorded" }],
+      },
+    ],
+  });
+  assert.equal(result.ok, true);
+  assert.equal(startCalls, 1);
+});
+
+test("R04: conflicting/empty/unsupported check shapes are refused", async () => {
+  const { runtime } = harness();
+  const bad: Array<[unknown, RegExp]> = [
+    [
+      { kind: "command", match: "npm test", argv: ["npm", "test"], exitCode: 0 },
+      /ONE representation/,
+    ],
+    [{ kind: "command", argv: ["node", " "], exitCode: 0 }, /empty or whitespace/],
+    [{ kind: "command", argv: [], exitCode: 0 }, /non-empty array/],
+    [
+      { kind: "command", argv: ["node", "x"], exitCode: 0, output: "OK" },
+      /unsupported field/i,
+    ],
+  ];
+  for (const [check, pattern] of bad) {
+    const result = await runtime.call("orchestrator_start", {
+      steps: [{ text: "row", acceptance: [{ text: "criterion", check }] }],
+    });
+    assert.equal(result.ok, false, JSON.stringify(check));
+    if (!result.ok) assert.match(result.text, pattern);
+  }
+});

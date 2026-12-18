@@ -1863,7 +1863,7 @@ test("evaluation: a skipped milestone never counts as delivery", async () => {
   }
 });
 
-test("evaluation: an accepted run reports delivery from integrated evidence", async () => {
+test("evaluation: accepted rows alone never establish integrated delivery", async () => {
   const fixture = writeDirectorRootFixture({
     script: async () => {},
     row: { status: "accepted" },
@@ -1875,7 +1875,8 @@ test("evaluation: an accepted run reports delivery from integrated evidence", as
     branch[0]!.data.directorRun = { ...fixture.run, phase: "complete" };
     await bootRoot(fixture);
     const status = await callTool(fixture, "director_status");
-    assert.match(status.text, /Delivery is supported by current integrated evidence/);
+    assert.match(status.text, /Delivery is NOT established/);
+    assert.match(status.text, /\[unknown\] 1/);
   } finally {
     fixture.cleanup();
   }

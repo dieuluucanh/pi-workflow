@@ -435,6 +435,38 @@ test("controller: settle publishes the child's stats", async () => {
   assert.equal(controller.state().phase, "idle");
 });
 
+test("controller: report wake is delivered only after the controller enters reported", async () => {
+  const fake = makeChild();
+  const states: string[] = [];
+  let phaseInSettle: string | undefined;
+  let phaseInReported: string | undefined;
+  let disposeInReported = -1;
+  const controller = createOrchestratorChildController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+    buildPrompt: () => "kickoff",
+    onState: (state) => {
+      if (states.at(-1) !== state.phase) states.push(state.phase);
+    },
+    onSettled: () => {
+      phaseInSettle = controller.state().phase;
+      return undefined;
+    },
+    onReported: () => {
+      phaseInReported = controller.state().phase;
+      disposeInReported = fake.calls.disposes;
+    },
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(phaseInSettle, "settling");
+  assert.equal(phaseInReported, "reported");
+  assert.equal(disposeInReported, 0);
+  assert.deepEqual(states, ["starting", "running", "settling", "reported"]);
+  assert.equal((await controller.releaseForAcceptance("a1")).ok, true);
+  assert.equal(fake.calls.disposes, 1);
+});
+
 test("controller: the settle event carries the final todos and policy refusals", async () => {
   const fake = makeChild({ model: { provider: "open", id: "m" } });
   const { controller, settled } = makeController({

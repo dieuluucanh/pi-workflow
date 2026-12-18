@@ -1035,7 +1035,7 @@ import {
 } from "./child-session-control.ts";
 import { readWorktreeEnabled } from "./worktree-config.ts";
 import {
-  acceptWorktreeNodeAfterCancel,
+  appendWorktreeActivity,
   prepareChildSession,
   prepareWorktreeNode,
   releaseWorktreeNode,
@@ -1043,6 +1043,10 @@ import {
   type ChildSessionPrepared,
   type WorktreePrepared,
 } from "./worktree-session.ts";
+import {
+  projectRunRowOutcome,
+  diagnoseHistoricalWorktreeOutcomes,
+} from "./worktree-outcomes.ts";
 import {
   sanitizeWorktreeId,
   isLiveStatus,
@@ -11508,6 +11512,32 @@ export default function workflowExtension(
         parsed.value.verb === "tree"
           ? renderWorktreeTree(view)
           : renderWorktreeStatus(view);
+      if (parsed.value.verb === "status" && orchestratorRun) {
+        try {
+          const diagnosis = diagnoseHistoricalWorktreeOutcomes({
+            agentDir: reviewAgentDir(),
+            runs: [{ rootId, run: orchestratorRun }],
+          });
+          const issues = [
+            ...diagnosis.discrepancies.map(
+              (item) =>
+                `diagnostic: ${item.code} row ${item.rowRef} node ${item.nodeId ?? "?"} (${item.currentStatus} -> ${item.proposedStatus ?? "?"})`,
+            ),
+            ...diagnosis.unresolved.map(
+              (item) =>
+                `diagnostic: ${item.code} row ${item.rowRef} node ${item.nodeId ?? "?"}: ${item.reason}`,
+            ),
+          ];
+          if (issues.length > 0) {
+            lines.push(
+              "Read-only outcome diagnosis (no files changed):",
+              ...issues.slice(0, 20),
+            );
+          }
+        } catch {
+          /* diagnosis is display-only */
+        }
+      }
       ctx.ui.notify(lines.join("\n"), "info");
     },
   });
@@ -20684,16 +20714,6 @@ export default function workflowExtension(
   }
 
   let builderWorktreePrepared: WorktreePrepared | undefined;
-  /**
-   * Builder node identity by child session id. The prepared handle is the
-   * fast path, but a disposed Builder can no longer be found through it, and
-   * its earlier generic dispose must not decide the row's final outcome.
-   */
-  const builderNodeBySession = new Map<
-    string,
-    { nodeId: string; rootId: string }
-  >();
-
   function syncBuilderWorktree(state: {
     phase: string;
     lastTool?: string;
@@ -20703,6 +20723,14 @@ export default function workflowExtension(
   } | undefined): void {
     const prepared = builderWorktreePrepared;
     if (!prepared || !state) return;
+    const liveAttemptId = (state as { attemptId?: string }).attemptId;
+    if (
+      liveAttemptId !== undefined &&
+      prepared.node.refs?.attemptId !== undefined &&
+      prepared.node.refs.attemptId !== liveAttemptId
+    ) {
+      return;
+    }
     const status =
       state.phase === "paused"
         ? "paused"
@@ -20746,9 +20774,17 @@ export default function workflowExtension(
 
   function setBuilderWorktreeStatus(
     status: "running" | "paused" | "reported",
+    attemptId?: string,
   ): void {
     const prepared = builderWorktreePrepared;
     if (!prepared) return;
+    if (
+      attemptId !== undefined &&
+      prepared.node.refs?.attemptId !== undefined &&
+      prepared.node.refs.attemptId !== attemptId
+    ) {
+      return;
+    }
     try {
       updateWorktreeNode({
         agentDir: reviewAgentDir(),
@@ -20763,11 +20799,121 @@ export default function workflowExtension(
 
   function releaseBuilderWorktree(
     status: "accepted" | "failed" | "cancelled",
+    attemptId?: string,
   ): void {
     const prepared = builderWorktreePrepared;
     if (!prepared) return;
+    if (
+      attemptId !== undefined &&
+      prepared.node.refs?.attemptId !== undefined &&
+      prepared.node.refs.attemptId !== attemptId
+    ) {
+      // A late callback for an older attempt must never close the successor's
+      // prepared node.
+      return;
+    }
     prepared.release(status);
     builderWorktreePrepared = undefined;
+  }
+
+  /** Clear the in-memory prepared handle only when it belongs to this attempt. */
+  function clearBuilderWorktreeHandle(attemptId?: string): void {
+    const prepared = builderWorktreePrepared;
+    if (!prepared) return;
+    if (
+      attemptId !== undefined &&
+      prepared.node.refs?.attemptId !== undefined &&
+      prepared.node.refs.attemptId !== attemptId
+    ) {
+      return;
+    }
+    builderWorktreePrepared = undefined;
+  }
+
+  /**
+   * Project the authoritative committed outcome of one row attempt to the
+   * worktree display. A display failure records a bounded diagnostic and never
+   * changes the native ledger, authorizes new work or rolls back a receipt.
+   */
+  function projectBuilderOutcomeForAttempt(
+    run: OrchestratorRun,
+    ref: string,
+    attemptId: string,
+  ): void {
+    const row = runRow(run, ref);
+    if (!row) return;
+    const handle = builderWorktreePrepared?.node;
+    const rootId =
+      sessionLineage?.rootId ??
+      sanitizeWorktreeId(sessionRefFor()) ??
+      `root-${process.pid}`;
+    try {
+      const result = projectRunRowOutcome({
+        agentDir: reviewAgentDir(),
+        run,
+        row,
+        attemptId,
+        rootId,
+        ...(handle
+          ? { handle: { rootId: handle.rootId, nodeId: handle.nodeId } }
+          : {}),
+      });
+      if (!result.ok && result.diagnostic) {
+        appendWorktreeDiagnostic(
+          "builder",
+          `${result.diagnostic.code}: ${result.diagnostic.message}`,
+        );
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      appendWorktreeDiagnostic(
+        "builder",
+        `projection failed for ${run.runId}/${ref}/${attemptId}: ${message}`.slice(0, 400),
+      );
+    }
+  }
+
+
+  /** Idempotently reproject restored final outcomes (never grants authority). */
+  function projectRestoredRunOutcomes(run: OrchestratorRun): void {
+    const rootId =
+      sessionLineage?.rootId ??
+      sanitizeWorktreeId(sessionRefFor()) ??
+      `root-${process.pid}`;
+    let hasNodes = false;
+    try {
+      hasNodes = listNodes(reviewAgentDir(), rootId).some(
+        (node) => node.role === "builder",
+      );
+    } catch {
+      hasNodes = false;
+    }
+    if (!hasNodes) return;
+    for (const row of run.rows) {
+      if (row.acceptance.status === "accepted" && row.acceptance.acceptedAttemptId) {
+        projectBuilderOutcomeForAttempt(
+          run,
+          row.ref,
+          row.acceptance.acceptedAttemptId,
+        );
+        continue;
+      }
+      if (row.disposition) {
+        const attemptId =
+          row.disposition.attemptId ?? row.attempts.at(-1)?.attemptId;
+        if (attemptId) projectBuilderOutcomeForAttempt(run, row.ref, attemptId);
+        continue;
+      }
+      const latest = row.attempts.at(-1);
+      if (
+        latest &&
+        (latest.outcome === "failed" ||
+          latest.outcome === "aborted" ||
+          latest.outcome === "reported")
+      ) {
+        projectBuilderOutcomeForAttempt(run, row.ref, latest.attemptId);
+      }
+    }
   }
 
   function prepareBuilderWorktree(input: {
@@ -21260,7 +21406,7 @@ export default function workflowExtension(
     });
     if (!prepared.ok) {
       orchestratorPendingBaseline = undefined;
-      releaseBuilderWorktree("failed");
+      releaseBuilderWorktree("failed", attemptId);
       return {
         ok: false,
         code: "preflight",
@@ -22213,7 +22359,11 @@ export default function workflowExtension(
   const orchestratorAcceptance = createAcceptanceService({
     run: () => orchestratorRun,
     commit: (accepted, acceptedRowRef) => {
-      orchestratorRun = accepted;
+      const previousRun = orchestratorRun;
+      const previousTodoSnapshot = runTodos.items.map((entry) => ({
+        ref: todoRef(entry),
+        status: itemStatus(entry),
+      }));
       // The delegation TODO binding, never the parent's ordinary list.
       const item = runTodos.items.find(
         (candidate) => todoRef(candidate) === acceptedRowRef,
@@ -22225,36 +22375,106 @@ export default function workflowExtension(
           `Accepted row ${acceptedRowRef}'s TODO binding disappeared before commit.`,
         );
       }
-      setTodoStatus(item, "completed");
-      persistState();
-      updateStatusIfBound();
-      onTodoWrite();
+      const acceptedRow = runRow(accepted, acceptedRowRef);
+      const acceptedAttemptId =
+        acceptedRow?.acceptance.acceptedAttemptId ?? undefined;
+      let persistFailed: unknown;
+      try {
+        orchestratorRun = accepted;
+        setTodoStatus(item, "completed");
+        persistState();
+        updateStatusIfBound();
+        onTodoWrite();
+      } catch (error: unknown) {
+        persistFailed = error;
+      }
+      if (persistFailed !== undefined) {
+        // A throw can mean "written but acknowledgement lost" (torn append).
+        // Read back the durable branch/entry evidence before deciding whether
+        // the acceptance is real. If it is not persisted, restore memory and
+        // refuse: no false acceptance.
+        let persisted = false;
+        try {
+          const branch =
+            (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [];
+          for (let index = branch.length - 1; index >= 0; index -= 1) {
+            const entry = branch[index] as {
+              type?: string;
+              customType?: string;
+              data?: { orchestratorRun?: OrchestratorRun };
+            } | undefined;
+            if (!entry) continue;
+            if (entry.type !== "workflow" && entry.customType !== "workflow") continue;
+            const candidate = entry.data?.orchestratorRun;
+            if (!candidate || candidate.runId !== accepted.runId) continue;
+            const candidateRow = runRow(candidate, acceptedRowRef);
+            if (
+              candidateRow?.acceptance.status === "accepted" &&
+              candidateRow.acceptance.acceptedAttemptId === acceptedAttemptId &&
+              candidateRow.acceptance.acceptedAt === acceptedRow?.acceptance.acceptedAt
+            ) {
+              persisted = true;
+            }
+            break;
+          }
+          // Fake/test hosts and some SDKs expose entries on the pi surface
+          // instead of the branch array; accept either observed readback.
+          if (!persisted) {
+            const entries = (pi as any)?.entries;
+            if (Array.isArray(entries)) {
+              for (let index = entries.length - 1; index >= 0; index -= 1) {
+                const entry = entries[index] as {
+                  type?: string;
+                  data?: { orchestratorRun?: OrchestratorRun };
+                } | undefined;
+                if (entry?.type !== "workflow") continue;
+                const candidate = entry.data?.orchestratorRun;
+                if (!candidate || candidate.runId !== accepted.runId) continue;
+                const candidateRow = runRow(candidate, acceptedRowRef);
+                if (
+                  candidateRow?.acceptance.status === "accepted" &&
+                  candidateRow.acceptance.acceptedAttemptId === acceptedAttemptId &&
+                  candidateRow.acceptance.acceptedAt === acceptedRow?.acceptance.acceptedAt
+                ) {
+                  persisted = true;
+                }
+                break;
+              }
+            }
+          }
+        } catch {
+          persisted = false;
+        }
+        if (!persisted) {
+          orchestratorRun = previousRun;
+          for (const snapshot of previousTodoSnapshot) {
+            const target = runTodos.items.find(
+              (candidate) => todoRef(candidate) === snapshot.ref,
+            );
+            if (target) setTodoStatus(target, snapshot.status);
+          }
+          throw persistFailed;
+        }
+        // The commit WAS durable; publish the in-memory acceptance and record
+        // that the acknowledgement was uncertain.
+        appendWorktreeDiagnostic(
+          "builder",
+          `acceptance commit acknowledgement was uncertain for row ${acceptedRowRef}; durable readback confirmed the receipt`,
+        );
+      }
+      // Project the committed outcome onto the worktree display. A node write
+      // failure is a bounded diagnostic only; it never undoes the receipt.
+      if (acceptedAttemptId) {
+        projectBuilderOutcomeForAttempt(accepted, acceptedRowRef, acceptedAttemptId);
+        clearBuilderWorktreeHandle(acceptedAttemptId);
+      }
     },
     now: () => Date.now(),
     childPhase: () => orchestratorChild?.state().phase,
     releaseForAcceptance: async (input) => {
-      // A Builder disposed before acceptance was provisionally closed as
-      // `cancelled`; the acceptance is authoritative, so correct only that
-      // outcome (never a failed or already accepted one).
-      try {
-        const preparedNode = builderWorktreePrepared?.node;
-        const sessionId = orchestratorRun?.rows
-          .flatMap((row) => row.attempts)
-          .find((attempt) => attempt.attemptId === input.attemptId)?.sessionId;
-        const remembered =
-          sessionId === undefined ? undefined : builderNodeBySession.get(sessionId);
-        const target = preparedNode ?? remembered;
-        if (target) {
-          acceptWorktreeNodeAfterCancel({
-            agentDir: reviewAgentDir(),
-            rootId: target.rootId,
-            nodeId: target.nodeId,
-          });
-        }
-      } catch (_e) {
-        void _e;
-      }
-      releaseBuilderWorktree("accepted");
+      // Custody only: release the report-ready child so acceptance can run its
+      // final revalidation and commit. The node outcome is projected from the
+      // committed ledger afterwards, never painted accepted here.
       const child = orchestratorChild;
       if (!child) return { ok: true, released: false };
       return child.releaseForAcceptance(input.attemptId);
@@ -26142,25 +26362,42 @@ export default function workflowExtension(
             at: Date.now(),
           });
         } else {
-          commitDirectorRun({
-            ...(directorRun as DirectorRun),
-            rows: (directorRun as DirectorRun).rows.map((candidate) =>
-              candidate.ref === ref
-                ? {
-                    ...candidate,
-                    waitingFor: "nested Build work",
-                    ...(nested.nativeRunId === undefined
-                      ? {}
-                      : { nativeOrchestratorRunId: nested.nativeRunId }),
-                  }
-                : candidate,
-            ),
-            updatedAt: Date.now(),
-          });
-          commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
-            attemptId: state.attemptId ?? "",
-            outcome: "waiting",
-          }));
+          const current = directorRun as DirectorRun;
+          const currentRow = current.rows.find((row) => row.ref === ref);
+          const currentAttempt = state.attemptId
+            ? currentRow?.attempts.find(
+                (attempt) => attempt.attemptId === state.attemptId,
+              )
+            : undefined;
+          const sameWait =
+            currentRow?.waitingFor === "nested Build work" &&
+            (nested.nativeRunId === undefined ||
+              currentRow.nativeOrchestratorRunId === nested.nativeRunId) &&
+            (state.attemptId === undefined ||
+              currentAttempt?.outcome === "waiting");
+          if (!sameWait) {
+            commitDirectorRun({
+              ...current,
+              rows: current.rows.map((candidate) =>
+                candidate.ref === ref
+                  ? {
+                      ...candidate,
+                      waitingFor: "nested Build work",
+                      ...(nested.nativeRunId === undefined
+                        ? {}
+                        : { nativeOrchestratorRunId: nested.nativeRunId }),
+                    }
+                  : candidate,
+              ),
+              updatedAt: Date.now(),
+            });
+            commitDirectorRun(
+              recordAttemptOutcome(directorRun as DirectorRun, ref, {
+                attemptId: state.attemptId ?? "",
+                outcome: "waiting",
+              }),
+            );
+          }
         }
         persistState();
         updateStatusIfBound();
@@ -28246,6 +28483,11 @@ export default function workflowExtension(
         }
         delegationDispatcher = dispatcher;
         delegationDispatchId = reserved.dispatchId;
+        // Persist the reserved identity/cost BEFORE the launch effect. A crash
+        // leaves accounted capacity and an unresolved dispatch, never a replay
+        // that mints the same identity.
+        directorDelegationState = dispatcher.durable();
+        persistState();
       }
       const dispatched = await dispatchOrchestratorChild({
         cwd: owner.cwd ?? process.cwd(),
@@ -28636,6 +28878,45 @@ export default function workflowExtension(
       } else {
         commitDirectorRun(next);
       }
+      // Record the accepted outcome + native receipt as idempotent project
+      // memory so the next dependent Planner/Reviewer brief carries it.
+      try {
+        if (directorMemory) {
+          const receiptId =
+            report?.id ??
+            `${runNow?.runId ?? run?.runId ?? "run"}/${row.ref}/${row.currentAttemptId ?? "attempt"}`;
+          const fact = recordMemoryFact(directorMemory, {
+            kind: "outcome",
+            text: `Milestone ${row.ref} accepted: ${row.text}`,
+            provenance: `milestone-accepted/${runNow?.runId ?? "run"}/${row.ref}`,
+            applicability: {
+              ...(runNow?.project
+                ? { goalRevision: runNow.project.goal.revision }
+                : {}),
+              milestoneRef: row.ref,
+              ...(runNow?.roadmapHash ? { planHash: runNow.roadmapHash } : {}),
+            },
+            at: Date.now(),
+          });
+          if (fact.ok) directorMemory = fact.value.record;
+          const receipt = recordMemoryFact(directorMemory, {
+            kind: "receipt",
+            text: `Native receipt ${String(receiptId)} for milestone ${row.ref} (${row.currentAttemptId ?? "attempt"})`,
+            provenance: `receipt/${runNow?.runId ?? "run"}/${row.ref}`,
+            applicability: {
+              ...(runNow?.project
+                ? { goalRevision: runNow.project.goal.revision }
+                : {}),
+              milestoneRef: row.ref,
+              ...(runNow?.roadmapHash ? { planHash: runNow.roadmapHash } : {}),
+            },
+            at: Date.now(),
+          });
+          if (receipt.ok) directorMemory = receipt.value.record;
+        }
+      } catch {
+        /* memory is a derived index; a failed write never invalidates a receipt */
+      }
       directorContinuation?.cancel();
       directorContinuation = undefined;
       consumeDirectorDecision();
@@ -28973,13 +29254,27 @@ export default function workflowExtension(
     },
     steer: async (input) => steerDirectorChild(input.text),
     research: async (input) => {
-      const run = directorRun;
-      if (!run) {
-        return { ok: false, code: "no_run", text: "No Director run is bound." };
-      }
       const kind = input.kind ?? "execution";
-      const rowRef = input.ref ?? run.currentRef ?? "1";
-      const row = run.rows.find((candidate) => candidate.ref === rowRef);
+      const run = directorRun;
+      if (!run && kind !== "authoring") {
+        return {
+          ok: false,
+          code: "no_run",
+          text: "Execution research requires a bound Director run; authoring research needs only the draft.",
+        };
+      }
+      if (directorChild) {
+        const livePhase = directorChild.state().phase;
+        if (livePhase !== "idle" && livePhase !== "disposed") {
+          return {
+            ok: false,
+            code: "busy",
+            text: `A managed child is ${livePhase} and still owns custody; research cannot overlap it. Park the question and release custody first.`,
+          };
+        }
+      }
+      const rowRef = input.ref ?? run?.currentRef ?? "1";
+      const row = run?.rows.find((candidate) => candidate.ref === rowRef);
       const identityResult =
         kind === "authoring"
           ? createResearcherIdentity({
@@ -28991,8 +29286,8 @@ export default function workflowExtension(
           : createResearcherIdentity({
               phase: "execution",
               rootSessionId: sessionRefFor(),
-              runId: run.runId,
-              goalRevision: run.project?.goal.revision ?? 1,
+              runId: run?.runId ?? "draft",
+              goalRevision: run?.project?.goal.revision ?? 1,
               milestoneRef: rowRef,
               attemptId:
                 directorChild?.state().attemptId ??
@@ -30726,11 +31021,32 @@ export default function workflowExtension(
    * never proof, and a research report or a helper-only pass is not a row.
    */
   function projectEvaluationForRun(run: DirectorRun): ProjectEvaluation {
+    const workspace =
+      lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
+    let candidateDigest = `workspace:${workspace}`;
+    try {
+      const head = spawnSync("git", ["-C", workspace, "rev-parse", "HEAD"], {
+        encoding: "utf8",
+        timeout: 5_000,
+        windowsHide: true,
+      });
+      const status = spawnSync(
+        "git",
+        ["-C", workspace, "status", "--porcelain=v1", "--untracked-files=all"],
+        { encoding: "utf8", timeout: 5_000, windowsHide: true },
+      );
+      if (head.status === 0 && status.status === 0) {
+        candidateDigest = planHash(
+          `head:${head.stdout.trim()}\nstatus:${status.stdout}`,
+        );
+      }
+    } catch {
+      /* non-git workspace keeps its explicit workspace identity */
+    }
     const candidate = {
       projectRevision: run.project?.goal.revision ?? 0,
-      workspace:
-        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
-      candidateDigest: run.roadmapHash,
+      workspace,
+      candidateDigest,
     };
     const criteria = run.rows.map((row) => ({
       id: row.ref,
@@ -30751,7 +31067,7 @@ export default function workflowExtension(
               : `row:${row.ref}`,
           ],
           at,
-          origin: "integrated-check",
+          origin: "row-check",
           candidate,
         });
       } else if (row.status === "skipped") {
@@ -31176,6 +31492,7 @@ export default function workflowExtension(
               if (restored.kind === "restored") {
                 orchestratorRun = restored.run;
                 orchestratorRunUnreadable = undefined;
+                projectRestoredRunOutcomes(restored.run);
               } else if (restored.kind === "unreadable") {
                 orchestratorRunUnreadable = {
                   reason: restored.reason,
@@ -31981,6 +32298,7 @@ export default function workflowExtension(
             if (restored.kind === "restored") {
               orchestratorRun = restored.run;
               orchestratorRunUnreadable = undefined;
+              projectRestoredRunOutcomes(restored.run);
             } else if (restored.kind === "unreadable") {
               orchestratorRunUnreadable = {
                 reason: restored.reason,
@@ -37984,12 +38302,6 @@ export default function workflowExtension(
       },
       create: async (input) => {
         const worktree = builderWorktreePrepared;
-        if (worktree) {
-          builderNodeBySession.set(input.sessionId, {
-            nodeId: worktree.node.nodeId,
-            rootId: worktree.node.rootId,
-          });
-        }
         const { run, row } = runContext(input);
         if (!run || !row) return { ok: false, error: "the run row is missing" };
         const contract = row.contract ?? emptyOrchestratorChildContract();
@@ -38047,7 +38359,9 @@ export default function workflowExtension(
           perf: perfRecorder,
           ...(worktree ? { sessionManager: worktree.sessionManager } : {}),
           onDispose: () => {
-            worktree?.release("cancelled");
+            // Generic teardown releases resources only. The authoritative row
+            // outcome is decided by acceptance/failure/abort transitions and
+            // projected to the worktree there, never by this callback.
             orchestratorChildCompositions.delete(input.sessionId);
             const teardown = orchestratorChildTeardowns.take(input.sessionId);
             try {
@@ -38099,6 +38413,26 @@ export default function workflowExtension(
       },
       onOps: (ops) => {
         const state = orchestratorChild?.state();
+        try {
+          const prepared = builderWorktreePrepared;
+          if (
+            prepared &&
+            state?.attemptId &&
+            prepared.node.refs?.attemptId === state.attemptId
+          ) {
+            appendWorktreeActivity({
+              agentDir: reviewAgentDir(),
+              rootId: prepared.node.rootId,
+              nodeId: prepared.node.nodeId,
+              lines: ops
+                .filter((op) => op.kind !== "thinking")
+                .map((op) => op.text),
+              now: Date.now(),
+            });
+          }
+        } catch {
+          /* recent activity is display-only */
+        }
         try {
           pi.appendEntry(ORCHESTRATOR_CHILD_TRANSCRIPT_ENTRY, {
             runId: orchestratorRun?.runId ?? "",
@@ -38169,7 +38503,7 @@ export default function workflowExtension(
         }
       },
       onSettled: async (settled) => {
-        setBuilderWorktreeStatus("reported");
+        setBuilderWorktreeStatus("reported", settled.attemptId);
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -38258,27 +38592,6 @@ export default function workflowExtension(
           clearPendingBaselineFor(settled.attemptId, applied.recorded);
           if (applied.recorded) {
             persistState();
-            // A recorded report is authoritative for this attempt. If the live
-            // child controller still claims a non-terminal phase for the SAME
-            // attempt (a dropped or late settle), reconcile it once instead of
-            // letting every next Director verb stay fenced forever.
-            try {
-              const live = orchestratorChild?.state();
-              if (
-                live &&
-                live.attemptId === settled.attemptId &&
-                (live.phase === "running" ||
-                  live.phase === "starting" ||
-                  live.phase === "settling")
-              ) {
-                void orchestratorChild?.abort(
-                  "the recorded report already ended this attempt; reconcile the retained child",
-                  { notify: false },
-                );
-              }
-            } catch (_e) {
-              void _e;
-            }
             try {
               const childRecovery = boundedChildRecoveryEntry({
                 rowRef: ref,
@@ -38308,14 +38621,22 @@ export default function workflowExtension(
             } catch (_e) {
               void _e;
             }
-            wakeParentWithReport(
-              ref,
-              runRow(applied.run, ref)?.lastReport ?? "",
-              "settled",
-            );
           }
         }
         updateStatusIfBound();
+      },
+      onReported: async (settled) => {
+        const run = orchestratorRun;
+        if (!run) return;
+        const row = run.rows.find((candidate) =>
+          candidate.attempts.some(
+            (attempt) =>
+              attempt.attemptId === settled.attemptId &&
+              attempt.report !== undefined,
+          ),
+        );
+        if (!row || !row.lastReport) return;
+        wakeParentWithReport(row.ref, row.lastReport, "settled");
       },
       onError: async ({
         error,
@@ -38325,7 +38646,6 @@ export default function workflowExtension(
         policyRefusals,
         evidence: attempt,
       }) => {
-        releaseBuilderWorktree("failed");
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -38381,11 +38701,12 @@ export default function workflowExtension(
               "failed",
             );
           }
+          projectBuilderOutcomeForAttempt(applied.run, ref, attemptId);
+          clearBuilderWorktreeHandle(attemptId);
         }
         updateStatusIfBound();
       },
       onAborted: async ({ reason, attemptId, notify, todos, policyRefusals, evidence: attempt }) => {
-        releaseBuilderWorktree("cancelled");
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -38440,6 +38761,8 @@ export default function workflowExtension(
                 "aborted",
               );
           }
+          projectBuilderOutcomeForAttempt(applied.run, ref, attemptId);
+          clearBuilderWorktreeHandle(attemptId);
         }
         updateStatusIfBound();
       },
@@ -41193,17 +41516,16 @@ export default function workflowExtension(
   function researcherModelPlan():
     | { provider: string; id: string; thinking?: string }
     | undefined {
-    for (const role of ["explorer", "reviewer", "planner"] as const) {
-      const model = getEffectiveRole(role)?.model;
-      if (model) {
-        return {
+    // Explicit Researcher role only: never silently fall back to another
+    // role's model when a provider/transport is not qualified.
+    const model = getEffectiveRole("researcher")?.model;
+    return model
+      ? {
           provider: model.provider,
           id: model.id,
           ...(model.thinking ? { thinking: model.thinking } : {}),
-        };
-      }
-    }
-    return undefined;
+        }
+      : undefined;
   }
 
   async function runResearchOperation(operation: ResearchOperation): Promise<void> {
@@ -41241,7 +41563,7 @@ export default function workflowExtension(
         findModel: (provider, id) =>
           (currentSessionCtx as any)?.modelRegistry?.find?.(provider, id),
         parentProviders: findParentProviderSurface(currentSessionCtx),
-        profile: researcherRoleProfile({ policyEnabled: true }),
+        profile: researcherRoleProfile({ policyEnabled: false }),
         ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
       });
       if (!leaf.ok || !leaf.session) {

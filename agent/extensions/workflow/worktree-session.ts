@@ -60,6 +60,7 @@ import {
   worktreeStorePaths,
   writeNode,
 } from "./worktree-store.ts";
+import { sanitizeActivityLine, boundedActivityPreview } from "./worktree-view.ts";
 import {
   writeNodeEntry,
   type WorktreeNodeIdentity,
@@ -451,7 +452,13 @@ export function updateWorktreeNode(
     ...(input.patch.status === undefined ? {} : { status: input.patch.status }),
     ...(input.patch.activity === undefined
       ? {}
-      : { activity: { ...input.patch.activity, lastAt: now } }),
+      : {
+          activity: {
+            ...(current.activity ?? {}),
+            ...input.patch.activity,
+            lastAt: now,
+          },
+        }),
     ...(input.patch.refs === undefined ? {} : { refs: input.patch.refs }),
     ...(input.patch.sessionFile === undefined
       ? {}
@@ -459,6 +466,41 @@ export function updateWorktreeNode(
     updatedAt: now,
   };
   return writeNode(input.agentDir, rootId, next);
+}
+
+/** Append bounded, redacted visible lines to a live node's recent preview. */
+export function appendWorktreeActivity(input: {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  lines: readonly string[];
+  now?: number;
+}): WorktreeNodeRecord | undefined {
+  const rootId = sanitizeWorktreeId(input.rootId);
+  if (!rootId) return undefined;
+  const current = readNode(input.agentDir, rootId, input.nodeId);
+  if (!current || isTerminalStatus(current.status)) return current;
+  const incoming = input.lines
+    .map((line) => sanitizeActivityLine(line))
+    .filter(Boolean);
+  if (incoming.length === 0) return current;
+  const existing = current.activity?.recent ?? [];
+  const preview = boundedActivityPreview([...existing, ...incoming], {
+    maxLines: WORKTREE_LIMITS.maxActivityRecentLines,
+  });
+  return updateWorktreeNode({
+    agentDir: input.agentDir,
+    rootId,
+    nodeId: input.nodeId,
+    patch: {
+      activity: {
+        ...(current.activity ?? { lastAt: input.now ?? Date.now() }),
+        recent: preview.lines,
+        lastAt: input.now ?? Date.now(),
+      },
+    },
+    ...(input.now === undefined ? {} : { now: input.now }),
+  });
 }
 
 /**
@@ -481,29 +523,6 @@ export function releaseWorktreeNode(input: {
     ...current,
     status: input.status,
     ...(input.failure === undefined ? {} : { failure: input.failure }),
-    updatedAt: input.now ?? Date.now(),
-  });
-}
-
-/**
- * Correct a node that a generic dispose closed as `cancelled` but that the
- * parent then ACCEPTED. It can only move `cancelled` → `accepted` (a strictly
- * better outcome): an accepted, failed or live node is returned unchanged, so
- * this can never overwrite a real outcome.
- */
-export function acceptWorktreeNodeAfterCancel(input: {
-  agentDir: string;
-  rootId: string;
-  nodeId: string;
-  now?: number;
-}): WorktreeNodeRecord | undefined {
-  const rootId = sanitizeWorktreeId(input.rootId);
-  if (!rootId) return undefined;
-  const current = readNode(input.agentDir, rootId, input.nodeId);
-  if (!current || current.status !== "cancelled") return current;
-  return writeNode(input.agentDir, rootId, {
-    ...current,
-    status: "accepted",
     updatedAt: input.now ?? Date.now(),
   });
 }

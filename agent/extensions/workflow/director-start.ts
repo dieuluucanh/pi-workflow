@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 
 import { planHash, stripReviewAppendix } from "./utils.ts";
 import { milestoneIdentity } from "./director-project.ts";
+import { createRoadmapLog } from "./director-roadmap.ts";
 import {
   bindMilestones,
   type DirectorRun,
@@ -284,10 +285,27 @@ export function startDirectorRun(
       reason: `at most ${input.caps.maxMilestones} milestones are allowed`,
     };
   }
+  // Fresh binding creates the immutable revision-0 roadmap log through the
+  // same authority transition as the project and roster. Without it every
+  // later roadmap revision is refused with `no_roadmap_log`.
+  const approvedDigest =
+    input.run.project?.roadmap.digest ?? planHash(input.roadmapText);
+  const log = createRoadmapLog({
+    approvedDigest,
+    milestones: input.milestones.map((milestone) => ({
+      id: milestoneIdentity(milestone.text),
+      text: milestone.text,
+      ...(milestone.notes === undefined ? {} : { notes: milestone.notes }),
+    })),
+  });
+  if (!log.ok) {
+    return { ok: false, reason: `${log.code}: ${log.reason}` };
+  }
   return {
     ok: true,
     value: {
       ...bound.value,
+      roadmapLog: log.value,
       ...(input.reviewRequired === undefined
         ? {}
         : { reviewRequired: input.reviewRequired }),

@@ -823,8 +823,14 @@ const SHELL_WORDS = new Set([
  * after admission.
  */
 function isExecutableProgram(program: string): boolean {
-  if (!program) return false;
-  if (/[\\/]/.test(program)) return true;
+  if (!program || program.startsWith("-")) return false;
+  if (/[\\/]/.test(program)) {
+    try {
+      return fs.existsSync(path.resolve(program));
+    } catch {
+      return false;
+    }
+  }
   if (SHELL_WORDS.has(program.toLowerCase())) return true;
   const extensions =
     process.platform === "win32"
@@ -861,19 +867,63 @@ export function parseAcceptanceCheck(
 ): OrchestratorAcceptanceCheck | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("check must be an object with a supported kind");
+    throw new Error(
+      'check must be an object with a supported kind; example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
+    );
   }
   const record = value as Record<string, unknown>;
+  const rejectUnknown = (allowed: readonly string[]): void => {
+    const unknown = Object.keys(record).filter((key) => !allowed.includes(key));
+    if (unknown.length > 0) {
+      throw new Error(
+        `check has unsupported field(s) ${unknown.map((key) => `\`${key}\``).join(", ")} for kind \`${String(record.kind)}\`; supported fields: ${allowed.join(", ")}. Output assertions are separate and unsupported here. Example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}`,
+      );
+    }
+  };
   if (record.kind === "command") {
-    const match = cleanText(record.match).slice(0, MAX_ACCEPTANCE_MATCH_CHARS);
-    const argv = Array.isArray(record.argv)
-      ? record.argv
-          .map((word) => cleanText(word).slice(0, MAX_ACCEPTANCE_MATCH_CHARS))
-          .filter((word) => word.length > 0)
-      : undefined;
+    rejectUnknown(["kind", "match", "argv", "exitCode"]);
+    const hasMatch = record.match !== undefined;
+    const hasArgv = record.argv !== undefined;
+    if (hasMatch && hasArgv) {
+      throw new Error(
+        'a command check must use ONE representation: structured `argv` OR legacy `match`, never both. Example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
+      );
+    }
+    let match: string | undefined;
+    if (hasMatch) {
+      if (typeof record.match !== "string") {
+        throw new Error("a command check `match` must be a non-empty string");
+      }
+      match = cleanText(record.match).slice(0, MAX_ACCEPTANCE_MATCH_CHARS);
+      if (!match) throw new Error("a command check requires a non-empty `match` or `argv`");
+    }
+    let argv: string[] | undefined;
+    if (hasArgv) {
+      if (!Array.isArray(record.argv) || record.argv.length === 0) {
+        throw new Error("a command check `argv` must be a non-empty array of strings");
+      }
+      if (record.argv.length > 100) {
+        throw new Error("a command check `argv` is bounded to 100 tokens");
+      }
+      const words: string[] = [];
+      for (const word of record.argv) {
+        if (typeof word !== "string") {
+          throw new Error("every `argv` token must be a string");
+        }
+        const cleaned = word.trim();
+        if (!cleaned) {
+          throw new Error("empty or whitespace-only `argv` tokens are refused");
+        }
+        if (cleaned.length > MAX_ACCEPTANCE_MATCH_CHARS) {
+          throw new Error("an `argv` token exceeds the 300 character bound");
+        }
+        words.push(cleaned);
+      }
+      argv = words;
+    }
     if (!match && (!argv || argv.length === 0)) {
       throw new Error(
-        "a command check requires a non-empty `match` or `argv`",
+        'a command check requires a non-empty `match` or `argv`; example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
       );
     }
     const exitCode = record.exitCode === undefined ? 0 : record.exitCode;
@@ -885,6 +935,18 @@ export function parseAcceptanceCheck(
     ) {
       throw new Error("a command check exitCode must be an integer 0..255");
     }
+    const programWords =
+      argv && argv.length > 0
+        ? argv
+        : (match ?? "").split(/\s+/).filter(Boolean);
+    const program = programWords[0] ?? "";
+    if (!isExecutableProgram(program)) {
+      throw new Error(
+        `command check \`${programWords.join(" ").slice(0, 120)}\` names ${
+          program ? `\`${program}\`` : "no program"
+        }, which is not an executable command on this host; declare an explicit argv (for example {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}) or use a path/review criterion`,
+      );
+    }
     return {
       kind: "command",
       ...(match ? { match } : {}),
@@ -893,15 +955,20 @@ export function parseAcceptanceCheck(
     };
   }
   if (record.kind === "path") {
+    rejectUnknown(["kind", "path"]);
+    if (typeof record.path !== "string") {
+      throw new Error("a path check requires a non-empty `path`");
+    }
     const path = cleanText(record.path).slice(0, 500);
     if (!path) throw new Error("a path check requires a non-empty `path`");
     return { kind: "path", path };
   }
   if (record.kind === "coverage") {
+    rejectUnknown(["kind"]);
     return { kind: "coverage" };
   }
   throw new Error(
-    'check.kind must be "command", "path" or "coverage"',
+    'check.kind must be "command", "path" or "coverage"; example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
   );
 }
 
@@ -953,7 +1020,7 @@ function normalizeAcceptanceCriteria(
         throw new Error(
           `command check \`${words.join(" ").slice(0, 120)}\` names ${
             program ? `\`${program}\`` : "no program"
-          }, which is not an executable command on this host; declare the exact runnable argv (for example \`node --test ...\`) or use a path/review criterion`,
+          }, which is not an executable command on this host; declare an explicit argv (for example {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}) or use a path/review criterion`,
         );
       }
     }

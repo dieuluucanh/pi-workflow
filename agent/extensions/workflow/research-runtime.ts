@@ -130,12 +130,13 @@ export interface ResearchRuntime {
   ): { restored: number; refused: number };
 }
 
+const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g;
 const MAX_QUESTION = 1_000;
 const MAX_OPERATIONS = 100;
 
 function bounded(value: unknown, max: number): string {
   return String(value ?? "")
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, " ")
+    .replace(CONTROL_CHARS, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
@@ -187,14 +188,16 @@ export function createResearchRuntime(
   };
   let counter = 0;
 
-  const append = (operation: ResearchOperation): void => {
+  const append = (operation: ResearchOperation): boolean => {
+    if (typeof options.appendEntry !== "function") return false;
     try {
-      options.appendEntry?.(RESEARCH_OPERATION_ENTRY, {
+      options.appendEntry(RESEARCH_OPERATION_ENTRY, {
         version: RESEARCH_RUNTIME_VERSION,
         operation,
       });
+      return true;
     } catch {
-      /* the caller observes the failure through the missing durable entry */
+      return false;
     }
   };
   const update = (
@@ -263,8 +266,27 @@ export function createResearchRuntime(
     if (other && other.id !== id) {
       return { ok: false, code: "busy", reason: `${other.id} is already live` };
     }
-    state = { ...state, activeId: id };
-    return { ok: true, value: update(operation, { phase: "running" }) };
+    const running: ResearchOperation = {
+      ...operation,
+      phase: "running",
+      updatedAt: now(),
+    };
+    if (!append(running)) {
+      return {
+        ok: false,
+        code: "invalid",
+        reason: `research ${id} could not be durably admitted; no effect was launched`,
+      };
+    }
+    state = {
+      ...state,
+      activeId: id,
+      operations: state.operations.map((entry) =>
+        entry.id === id ? running : entry,
+      ),
+      updatedAt: running.updatedAt,
+    };
+    return { ok: true, value: running };
   };
 
   return {
@@ -309,13 +331,19 @@ export function createResearchRuntime(
           ? {}
           : { returnAction: bounded(input.returnAction, 300) }),
       };
+      if (!append(operation)) {
+        return {
+          ok: false,
+          code: "invalid",
+          reason: "the research operation could not be durably recorded; nothing was queued or launched",
+        };
+      }
       state = {
         ...state,
         generation: generation(),
         operations: [...state.operations, operation],
         updatedAt: at,
       };
-      append(operation);
       return { ok: true, value: operation };
     },
 
@@ -342,13 +370,12 @@ export function createResearchRuntime(
       }
       const at = now();
       const wakeId = `wake-${id}-${operation.generation}`;
-      const settled = update(operation, {
-        phase:
-          input.outcome === "reported"
-            ? "reported"
-            : input.outcome === "failed"
-              ? "failed"
-              : "cancelled",
+      let settledPhase: ResearchPhase = "cancelled";
+      if (input.outcome === "reported") settledPhase = "reported";
+      else if (input.outcome === "failed") settledPhase = "failed";
+      const settled: ResearchOperation = {
+        ...operation,
+        phase: settledPhase,
         ...(input.report === undefined ? {} : { result: input.report }),
         ...(input.failure === undefined ? {} : { failure: input.failure }),
         receipt: {
@@ -357,8 +384,23 @@ export function createResearchRuntime(
           reportDigest: digestReport(input.report),
           wakeId,
         },
-      });
-      state = { ...state, activeId: undefined };
+        updatedAt: at,
+      };
+      if (!append(settled)) {
+        return {
+          ok: false,
+          code: "invalid",
+          reason: `research ${id} could not durably settle; no receipt or wake was published`,
+        };
+      }
+      state = {
+        ...state,
+        activeId: undefined,
+        operations: state.operations.map((entry) =>
+          entry.id === id ? settled : entry,
+        ),
+        updatedAt: at,
+      };
       deliverWake(settled);
       return { ok: true, value: find(id)! };
     },
@@ -457,18 +499,20 @@ export function createResearchRuntime(
           nextAction: "no research operation is live",
         };
       }
-      const nextAction =
-        operation.phase === "queued"
-          ? state.custody
-            ? `wait for verified custody release from ${state.custody.heldBy}, then admit ${operation.id}`
-            : `admit ${operation.id}`
-          : operation.phase === "running"
-            ? `wait for the ${operation.id} receipt`
-            : operation.phase === "reported"
-              ? `read the report for ${operation.id}`
-              : operation.phase === "failed"
-                ? `decide whether to retry ${operation.id} or answer the question without research`
-                : `${operation.id} was cancelled; nothing restarts automatically`;
+      let nextAction: string;
+      if (operation.phase === "queued") {
+        nextAction = state.custody
+          ? `wait for verified custody release from ${state.custody.heldBy}, then admit ${operation.id}`
+          : `admit ${operation.id}`;
+      } else if (operation.phase === "running") {
+        nextAction = `wait for the ${operation.id} receipt`;
+      } else if (operation.phase === "reported") {
+        nextAction = `read the report for ${operation.id}`;
+      } else if (operation.phase === "failed") {
+        nextAction = `decide whether to retry ${operation.id} or answer the question without research`;
+      } else {
+        nextAction = `${operation.id} was cancelled; nothing restarts automatically`;
+      }
       return {
         phase: operation.phase,
         budget: operation.budget,

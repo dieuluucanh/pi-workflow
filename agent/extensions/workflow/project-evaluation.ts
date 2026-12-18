@@ -92,6 +92,11 @@ function originCanProve(
   if (origin === "research-report" || origin === "milestone-skip") return false;
   if (origin === "helper-test") return false;
   if (criterion.check !== undefined) {
+    // An integrated journey check is proved only by host-observed integrated
+    // evidence on the same candidate; a green component row cannot satisfy it.
+    if (criterion.check.kind === "journey") {
+      return origin === "integrated-check";
+    }
     return origin === "integrated-check" || origin === "row-check";
   }
   return origin === "integrated-check" || origin === "director-judgment";
@@ -137,6 +142,13 @@ export function evaluateProject(input: {
     if (outcome === "failed" || outcome === "unknown" || outcome === "unsupported") {
       gaps.push({ criterionId: criterion.id, outcome, text: criterion.text });
     }
+  }
+  if (input.criteria.length === 0) {
+    gaps.push({
+      criterionId: "criteria",
+      outcome: "unknown",
+      text: "no acceptance criteria were declared; delivery cannot be proved",
+    });
   }
   const summary = {
     verified: 0,

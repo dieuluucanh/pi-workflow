@@ -445,7 +445,64 @@ export function acceptanceReviewsInputError(raw: unknown): string | undefined {
   return undefined;
 }
 
+interface PendingStepObligation {
+  stepText: string;
+  requirements: Array<{ text: string }>;
+}
+
+function rawStepObligations(raw: unknown): PendingStepObligation[] {
+  if (!Array.isArray(raw)) return [];
+  const result: PendingStepObligation[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    const stepText =
+      typeof record.text === "string"
+        ? record.text.replace(/\s+/g, " ").trim()
+        : "";
+    if (!stepText) continue;
+    const requirements: Array<{ text: string }> = [];
+    if (Array.isArray(record.acceptance)) {
+      for (const criterion of record.acceptance) {
+        if (!criterion || typeof criterion !== "object" || Array.isArray(criterion)) continue;
+        const item = criterion as Record<string, unknown>;
+        if (item.check === undefined) continue;
+        const text =
+          typeof item.text === "string"
+            ? item.text.replace(/\s+/g, " ").trim()
+            : "";
+        if (text) requirements.push({ text });
+      }
+    }
+    if (requirements.length > 0) result.push({ stepText, requirements });
+  }
+  return result;
+}
+
+function obligationRefusal(
+  pending: readonly PendingStepObligation[],
+  raw: unknown,
+): string | undefined {
+  if (pending.length === 0) return undefined;
+  const current = rawStepObligations(raw);
+  for (const previous of pending) {
+    const match = current.find(
+      (candidate) => candidate.stepText === previous.stepText,
+    );
+    if (!match) {
+      return `The required machine check(s) for "${previous.stepText.slice(0, 80)}" disappeared from the new start proposal. Restore the exact machine check(s) or revise the reviewed plan; nothing was started.`;
+    }
+    for (const requirement of previous.requirements) {
+      if (!match.requirements.some((item) => item.text === requirement.text)) {
+        return `The required machine check "${requirement.text.slice(0, 120)}" disappeared from step "${previous.stepText.slice(0, 80)}" after a rejected start. Changing the next tool arguments cannot remove required proof: restore a valid machine check (for example {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}) or revise the reviewed plan. Nothing was started.`;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRuntime {
+  let pendingObligations: PendingStepObligation[] = [];
   const runtime: ParentToolRuntime = {
     async call(name, params) {
       const input = asParams(params);
@@ -457,8 +514,38 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
             ? { ok: false, tool: name, code: "unavailable", text: blocked }
             : { ok: false, tool: name, code: blocked.code, text: blocked.text };
         }
+        const droppedObligation = obligationRefusal(pendingObligations, input.steps);
+        if (droppedObligation) {
+          return {
+            ok: false,
+            tool: name,
+            code: "obligation_dropped",
+            text: droppedObligation,
+          };
+        }
         const contractError = toolStepsInputError(input.steps);
         if (contractError) {
+          // Preserve the attempted machine obligations so a later proposal
+          // cannot silently remove them by fixing/omitting the rejected field.
+          const proposed = rawStepObligations(input.steps);
+          for (const proposal of proposed) {
+            const existing = pendingObligations.find(
+              (candidate) => candidate.stepText === proposal.stepText,
+            );
+            if (!existing) {
+              pendingObligations.push(proposal);
+            } else {
+              for (const requirement of proposal.requirements) {
+                if (
+                  !existing.requirements.some(
+                    (item) => item.text === requirement.text,
+                  )
+                ) {
+                  existing.requirements.push(requirement);
+                }
+              }
+            }
+          }
           return { ok: false, tool: name, code: "invalid", text: contractError };
         }
         const workspaces = asWorkspaces(input.workspaces);
@@ -469,9 +556,11 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
           ...(workspaces ? { workspaces } : {}),
           ...(steps ? { steps } : {}),
         });
-        return started.ok
-          ? { ok: true, tool: name, text: started.text, details: started.details }
-          : { ok: false, tool: name, code: started.code, text: started.text };
+        if (started.ok) {
+          pendingObligations = [];
+          return { ok: true, tool: name, text: started.text, details: started.details };
+        }
+        return { ok: false, tool: name, code: started.code, text: started.text };
       }
 
       const blocked = ports.eligible?.();

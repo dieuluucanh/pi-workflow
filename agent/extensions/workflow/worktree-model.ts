@@ -103,6 +103,14 @@ export interface WorktreeNodeRefs {
   verdict?: WorktreeVerdict;
   questionId?: string;
   milestoneRef?: string;
+  /** Exact report revision the displayed outcome was projected from. */
+  reportRevision?: number;
+  /** Exact accepted revision from the native ledger, when accepted. */
+  acceptedRevision?: number;
+  /** Native decision provenance label. */
+  decisionKind?: "parent_review" | "human_exception";
+  /** Host authorization decision id for a human exception, when present. */
+  decisionId?: string;
 }
 
 export interface WorktreeNodeActivity {
@@ -252,6 +260,24 @@ function validateRefs(raw: unknown): WorktreeValidation<WorktreeNodeRefs | undef
     return fail("invalid refs.round");
   }
   if (round !== undefined) refs.round = Math.floor(round);
+  for (const key of ["reportRevision", "acceptedRevision"] as const) {
+    const value = optionalFinite(raw, key);
+    if (raw[key] !== undefined && (value === undefined || value < 0)) {
+      return fail(`invalid refs.${key}`);
+    }
+    if (value !== undefined) refs[key] = Math.floor(value);
+  }
+  if (raw.decisionKind !== undefined) {
+    if (raw.decisionKind !== "parent_review" && raw.decisionKind !== "human_exception") {
+      return fail("invalid refs.decisionKind");
+    }
+    refs.decisionKind = raw.decisionKind;
+  }
+  const decisionId = optionalText(raw, "decisionId", WORKTREE_LIMITS.maxRefChars);
+  if (raw.decisionId !== undefined && decisionId === undefined) {
+    return fail("invalid refs.decisionId");
+  }
+  if (decisionId !== undefined) refs.decisionId = decisionId;
   if (raw.verdict !== undefined) {
     if (
       raw.verdict !== "approved" &&

@@ -828,7 +828,9 @@ export function recordAttemptOutcome(
     at?: number;
   },
 ): DirectorRun {
-  return update(run, ref, (row) => {
+  let changed = false;
+  const rows = run.rows.map((row) => {
+    if (row.ref !== ref) return row;
     const index = row.attempts.findIndex(
       (attempt) => attempt.attemptId === input.attemptId,
     );
@@ -836,6 +838,10 @@ export function recordAttemptOutcome(
     if (row.currentAttemptId !== undefined && row.currentAttemptId !== input.attemptId) {
       return row;
     }
+    const current = row.attempts[index];
+    // Re-observing the same outcome is a no-op: no timestamp churn.
+    if (current?.outcome === input.outcome) return row;
+    changed = true;
     const attempts = row.attempts.map((attempt, at) =>
       at === index
         ? { ...attempt, outcome: input.outcome, at: input.at ?? Date.now() }
@@ -843,6 +849,8 @@ export function recordAttemptOutcome(
     );
     return { ...row, attempts };
   });
+  if (!changed) return run;
+  return { ...run, rows, updatedAt: Date.now() };
 }
 
 /**
