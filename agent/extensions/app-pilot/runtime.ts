@@ -18,7 +18,11 @@ import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 import { AppPilotTaskLifecycle, type LifecycleHost, type LifecycleStage, type TaskCustodyOutcome } from "./task-lifecycle.ts";
 import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, openAppPilotExecutionJournal, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
 import { AppPilotSupportTrace, SupportDiagnosticsStore, type SupportTraceEventInput, type SupportTraceReport } from "./support-trace.ts";
-import { ExecutionRouteAuthority, ExecutionRouteRefusal, createDefaultExecutionRouteLedger, semanticsForInputAction, type Decision as ExecutionRouteDecision, type Need as ExecutionRouteNeed, type RouteFacts as ExecutionRouteFacts, type Semantics as ExecutionRouteSemantics } from "./execution-route.ts";
+import { ExecutionRouteAuthority, ExecutionRouteRefusal, type Decision as ExecutionRouteDecision, type ExecutionRouteLedger, type Need as ExecutionRouteNeed, type RouteFacts as ExecutionRouteFacts, type Semantics as ExecutionRouteSemantics } from "./execution-route.ts";
+import { localRouteForOperation } from "./local-route-mapping.ts";
+import { createProductionRouteAuthority, routeTargetRef, type RouteQualificationDiagnostics } from "./route-qualification.ts";
+import { createLocalSemanticWorkerPort, LocalUiaBackend, type LocalSemanticObservation, type LocalUiaExecutionPort, type LocalUiaResult } from "./local-uia-backend.ts";
+import { targetIdentityOf, type LocalSemanticTarget } from "./local-protocol.ts";
 import { TargetReservation, createUnavailableReservationDriver, type ReservationDriver, type ReservationGrant, type ReservationState, type ReservationTarget, type ReservationDescriptor } from "./target-reservation.ts";
 
 /** The signed wire identity is the host-observed packaged id or the classic path. */
@@ -49,9 +53,15 @@ export type RuntimeHost = {
   buildId?: string;
   /** Host-owned strict execution-route authority. Absent => production default denies native dispatch. */
   executionRoute?: ExecutionRouteAuthority | ((generation: string) => ExecutionRouteAuthority);
-  /** Host-supplied route facts (builds, OS, exclusion mechanism) merged into the default authority. */
+  /** Verified native asset manifest digest supplied by index.ts after bundle verification. */
+  nativeAssetManifestDigest?: string;
+  /** Host-supplied route facts (test seam only) merged into the default authority. */
   routeFacts?: Partial<ExecutionRouteFacts>;
-  /** Worker build identity used in route facts. */
+  /** Host-owned qualification ledger; absent => empty production ledger (no qualified route). */
+  routeLedger?: ExecutionRouteLedger;
+  /** Bounded host loader diagnostics for the qualification manifest; never an authority claim. */
+  routeQualification?: RouteQualificationDiagnostics;
+  /** Worker build identity used in route facts (test seam only). */
   workerBuild?: string;
   /** Host-owned reservation driver (cross-process owner, native exclusion, watchdog). */
   reservationDriver?: ReservationDriver;
@@ -59,6 +69,10 @@ export type RuntimeHost = {
   reservationLifetimeMs?: number;
   /** Injectable monotonic clock for reservation tests. */
   reservationNow?: () => number;
+  /** Verified installed helper executable used lazily for a qualified existing-local semantic worker. */
+  semanticWorkerExecutable?: string;
+  /** Trusted test-host local semantic port seam; never a production config/model/env bypass. */
+  localSemanticPort?: LocalUiaExecutionPort | ((options: Readonly<{ executable: string; session: string; environment: string }>) => LocalUiaExecutionPort);
 };
 type Snapshot = { sessionId: string; cwd: string; model: string; provider: string; branch: string | null; epoch: string; generation: string };
 export type AppPilotGuardedAdapter = Readonly<{
@@ -108,11 +122,14 @@ export class AppPilotSessionRuntime {
   readonly #supportTrace: AppPilotSupportTrace | undefined;
   readonly #diagnosticsStore = new SupportDiagnosticsStore();
   #pendingInvalidationCause: string | undefined;
-  #firstInvalidationCause: string | undefined;
   readonly #executionRoute: ExecutionRouteAuthority;
+  readonly #routeQualification: RouteQualificationDiagnostics;
   readonly #reservation: TargetReservation;
   #reservationAcquired = false;
   #reservationReleased = false;
+  #localSemanticPort: LocalUiaExecutionPort | undefined;
+  #localSemanticBackend: LocalUiaBackend | undefined;
+  #localSemanticObservation: Readonly<{ targetIdentity: string; observation: LocalSemanticObservation }> | undefined;
 
   constructor(host: RuntimeHost, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling?: LiveRoleCeiling, trustedTask?: AppPilotTaskIdentity, config?: AppPilotConfigValues, backend?: AppPilotBackend) {
     this.#host = host;
@@ -123,27 +140,22 @@ export class AppPilotSessionRuntime {
     this.identity = Object.freeze({ ...identity });
     const suppliedRoute = typeof host.executionRoute === "function" ? host.executionRoute(this.generation) : host.executionRoute;
     if (suppliedRoute && suppliedRoute.generation !== this.generation) throw new TypeError("execution route authority generation must match the runtime");
-    this.#executionRoute = suppliedRoute ?? new ExecutionRouteAuthority({
-      ledger: createDefaultExecutionRouteLedger(),
+    const reservationDriver = host.reservationDriver ?? createUnavailableReservationDriver();
+    this.#executionRoute = suppliedRoute ?? createProductionRouteAuthority({
       generation: this.generation,
-      facts: {
-        hostBuild: host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported",
-        workerBuild: host.workerBuild ?? (host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported"),
-        os: `${process.platform}-${process.arch}`,
-        app: "unknown",
-        controlClass: "window",
-        controlVersion: "1",
-        exclusionMethod: "none",
-        liveAuthority: false,
-        environmentId: this.identity.environmentId,
-        generation: this.generation,
-        ...host.routeFacts,
-      },
+      ...(host.nativeAssetManifestDigest ? { manifestDigest: host.nativeAssetManifestDigest } : {}),
+      ...(host.routeLedger ? { ledger: host.routeLedger } : {}),
+      reservationDriver,
+      os: `${process.platform}-${process.arch}`,
+      environmentId: this.identity.environmentId,
+      liveAuthority: false,
     });
+    if (!suppliedRoute && host.routeFacts) this.#executionRoute.updateFacts(host.routeFacts);
+    this.#routeQualification = host.routeQualification ?? Object.freeze({ status: "missing" as const, reason: "ROUTE_QUALIFICATION_MISSING", entryCount: 0 });
     this.#reservation = new TargetReservation({
-      driver: host.reservationDriver ?? createUnavailableReservationDriver(),
+      driver: reservationDriver,
       ...(host.reservationNow ? { now: host.reservationNow } : {}),
-      ...(host.reservationLifetimeMs !== undefined ? { maxLifetimeMs: host.reservationLifetimeMs } : {}),
+      ...(host.reservationLifetimeMs === undefined ? {} : { maxLifetimeMs: host.reservationLifetimeMs }),
     });
     const envTrace = process.env.APP_PILOT_SUPPORT_TRACE === "1";
     const buildId = host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported";
@@ -185,7 +197,7 @@ export class AppPilotSessionRuntime {
     this.authority = new AppPilotConsentAuthority({ confirm }, role);
     this.#lifecycleHost = {
       isLive: () => this.#active && sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation)),
-      fence: () => { this.#active = false; this.#executionRoute.invalidate(); this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
+      fence: () => { this.#active = false; this.#executionRoute.updateFacts({ liveAuthority: false }); this.#executionRoute.invalidate(); this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
       onStage: (stage) => {
         // Drain reports cleanup, not the failure boundary; keep the attempt stage.
         if (stage === "drain") return;
@@ -209,6 +221,15 @@ export class AppPilotSessionRuntime {
       },
     };
     this.#lifecycle = this.#newLifecycle();
+    // Cancel/release any active local semantic lease before target exclusion is
+    // released; then release only target state this reservation owns and verify it.
+    this.registerStopHook(async () => {
+      const backend = this.#localSemanticBackend;
+      if (!backend) return;
+      const cancelled = await backend.cancel();
+      if (!cancelled.ok) throw new Error(`LOCAL_SEMANTIC_CANCEL_UNCERTAIN:${cancelled.code}`);
+      this.#localSemanticObservation = undefined;
+    });
     // Registered before any acquisition can take effect: the lifecycle drains the worker
     // first, then releases only target state this reservation owns and verifies it.
     this.registerStopHook(async () => {
@@ -221,6 +242,12 @@ export class AppPilotSessionRuntime {
     });
     this.registerStopHook(() => { this.#privacyMaps.clear(); });
     this.registerStopHook(() => this.#evidence.cleanup());
+    this.registerStopHook(async () => {
+      const port = this.#localSemanticPort;
+      this.#localSemanticPort = undefined;
+      this.#localSemanticBackend = undefined;
+      if (port) await port.close().catch(() => {});
+    });
     const gate = createAppPilotProviderGate(this.authority);
     const liveContext = (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">): AppPilotLiveContext => ({ ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "" });
     const check = async (input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, handle: NonNullable<AppPilotLiveContext["handle"]>) => {
@@ -391,12 +418,13 @@ export class AppPilotSessionRuntime {
   /** Strict route gate: one closed decision bound to environment, target, operation, semantics and generation. */
   #routeDecision(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>): ExecutionRouteDecision {
     const targetRef = target
-      ? `${String(target.appId ?? "target")}:${String(target.processId ?? 0)}:${String(target.processStartTime ?? 0)}:${String(target.windowHandle ?? "window")}`
+      ? routeTargetRef(target)
       : `runtime:${this.identity.environmentId}:${this.identity.taskId}`;
+    const mapped = localRouteForOperation(operation);
     const need: ExecutionRouteNeed = {
       place: "existing-local",
-      operation: /^[A-Za-z0-9_.:-]{1,64}$/u.test(operation) ? operation : "operation",
-      semantics,
+      operation: mapped?.operation ?? (/^[A-Za-z0-9_.:-]{1,64}$/u.test(operation) ? operation : "operation"),
+      semantics: mapped?.semantics ?? semantics,
       targetRef: /^[A-Za-z0-9_.:+/-]{1,160}$/u.test(targetRef) ? targetRef : "runtime:target",
       environmentId: this.identity.environmentId,
       generation: this.generation,
@@ -422,10 +450,10 @@ export class AppPilotSessionRuntime {
     }
     return result;
   }
-  async runReserved<T>(expected: Parameters<TargetReservation["assertCurrent"]>[0], operation: Parameters<TargetReservation["runExclusive"]>[0], options?: Parameters<TargetReservation["runExclusive"]>[1]) {
+  async runReserved(expected: Parameters<TargetReservation["assertCurrent"]>[0], operation: Parameters<TargetReservation["runExclusive"]>[0], options?: Parameters<TargetReservation["runExclusive"]>[1]) {
     const result = await this.#reservation.runExclusive(operation, { ...(options ?? {}), ...(expected ? { expected } : {}) });
-    if (!result.ok) this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_ACTION_REFUSED", stage: "RESERVATION", reservation: this.#reservation.state(), code: result.code, failed: true });
-    else this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_ACTION_COMPLETED", stage: "RESERVATION", reservation: this.#reservation.state() });
+    if (result.ok) this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_ACTION_COMPLETED", stage: "RESERVATION", reservation: this.#reservation.state() });
+    else this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_ACTION_REFUSED", stage: "RESERVATION", reservation: this.#reservation.state(), code: result.code, failed: true });
     return result;
   }
   async releaseTargetReservation(reason: Parameters<TargetReservation["releaseAndVerify"]>[0] = "release") {
@@ -444,6 +472,8 @@ export class AppPilotSessionRuntime {
   /** Host/tool path may add bounded facts after a target or environment change. */
   updateExecutionRouteFacts(partial: Partial<ExecutionRouteFacts>): void { this.#executionRoute.updateFacts(partial); }
   executionRouteFacts(): ExecutionRouteFacts { return this.#executionRoute.facts(); }
+  /** Bounded host loader status for the fixed qualification manifest; passive diagnostics only. */
+  routeQualificationStatus(): RouteQualificationDiagnostics { return this.#routeQualification; }
   #routeRefusal(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>): ExecutionRouteDecision {
     const decision = this.#routeDecision(semantics, operation, target);
     if (!decision.allowed) {
@@ -648,6 +678,167 @@ export class AppPilotSessionRuntime {
   approvedScope(handle: NonNullable<AppPilotLiveContext["handle"]>): ConsentScope | undefined {
     return this.authority.scopeFor(handle);
   }
+  /** True when this runtime was given a host-verified semantic worker executable or trusted test port. */
+  localSemanticTransportAvailable(): boolean { return this.#host.localSemanticPort !== undefined || (typeof this.#host.semanticWorkerExecutable === "string" && this.#host.semanticWorkerExecutable.length > 0); }
+  /** Same closed existing-local decision LocalUiaBackend applies, used before any lazy worker spawn. */
+  #localSemanticRoute(operation: string, target: LocalSemanticTarget): ExecutionRouteDecision {
+    const mapped = localRouteForOperation(operation);
+    if (!mapped) return { allowed: false, code: "EXECUTION_ROUTE_NEED_INVALID", stage: "execution-route" };
+    const need: ExecutionRouteNeed = {
+      place: "existing-local",
+      operation: mapped.operation,
+      semantics: mapped.semantics,
+      targetRef: routeTargetRef({ appId: target.app, processId: target.processId, processStartTime: target.processStartUtcTicks, windowHandle: target.windowHandle }),
+      environmentId: this.identity.environmentId,
+      generation: this.generation,
+    };
+    return this.#executionRoute.decide(need);
+  }
+  #localSemanticTarget(target: LocalSemanticTarget): LocalSemanticTarget | undefined {
+    if (!target || typeof target !== "object") return undefined;
+    const app = typeof target.app === "string" ? target.app : "";
+    const processId = target.processId;
+    const ticks = typeof target.processStartUtcTicks === "string" ? target.processStartUtcTicks : "";
+    const handle = typeof target.windowHandle === "string" ? target.windowHandle : "";
+    if (!app || app.length > 256 || !Number.isSafeInteger(processId) || processId <= 0 || !ticks || ticks.length > 64 || !handle || handle.length > 64) return undefined;
+    return Object.freeze({ app, processId, processStartUtcTicks: ticks, windowHandle: handle });
+  }
+  #ensureLocalSemanticBackend(): LocalUiaBackend | undefined {
+    if (this.#localSemanticBackend) return this.#localSemanticBackend;
+    let port: LocalUiaExecutionPort | undefined = this.#localSemanticPort;
+    if (!port) {
+      const seam = this.#host.localSemanticPort;
+      if (typeof seam === "function") {
+        try { port = seam({ executable: this.#host.semanticWorkerExecutable ?? "", session: this.identity.sessionId, environment: this.identity.environmentId }); }
+        catch { return undefined; }
+      } else if (seam) port = seam;
+      else {
+        const executable = this.#host.semanticWorkerExecutable;
+        if (typeof executable !== "string" || executable.length === 0 || executable.length > 1024) return undefined;
+        try { port = createLocalSemanticWorkerPort({ executable, session: this.identity.sessionId, environment: this.identity.environmentId }); }
+        catch { return undefined; }
+      }
+    }
+    if (!port) return undefined;
+    this.#localSemanticPort = port;
+    this.#localSemanticBackend = new LocalUiaBackend({ port, route: this.#executionRoute, reservation: this.#reservation, session: this.identity.sessionId, environment: this.identity.environmentId });
+    return this.#localSemanticBackend;
+  }
+  #localSemanticRefusal(decision: Exclude<ExecutionRouteDecision, { allowed: true }> | Readonly<{ code: string; stage: string }>): LocalUiaResult<never> {
+    return { ok: false, code: decision.code, stage: decision.stage };
+  }
+  /** Carry the latest concrete observation forward; stale or changed references refuse before dispatch. */
+  #localSemanticObservationRefusal(target: LocalSemanticTarget, documentRef: string, controlRef: string): LocalUiaResult<never> | undefined {
+    const held = this.#localSemanticObservation;
+    if (!held) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_REQUIRED", stage: "verification" };
+    if (held.targetIdentity !== targetIdentityOf(target)) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_MISMATCH", stage: "verification" };
+    if (held.observation.expiresAtMonoMs <= Date.now()) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_STALE", stage: "verification" };
+    if (held.observation.documentRef !== documentRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+    if (held.observation.controlRef !== controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+    return undefined;
+  }
+  /**
+   * Qualified existing-local semantic inspect. Route and qualification gates are evaluated
+   * before the lazy --semantic-worker process is ever created; no foreground helper,
+   * guardian, shield, focus or fallback path exists here.
+   */
+  /** Latest qualified semantic observation held for reserve/setText binding; never an OS read. */
+  localSemanticObservation(): Readonly<{ targetIdentity: string; observation: LocalSemanticObservation }> | undefined { return this.#localSemanticObservation; }
+  async localSemanticInspect(target: LocalSemanticTarget, documentRef = "discover", controlRef = "discover"): Promise<LocalUiaResult<LocalSemanticObservation>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const decision = this.#localSemanticRoute("inspect", semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const backend = this.#ensureLocalSemanticBackend();
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "local-uia" };
+    const result = await backend.inspect(semanticTarget, documentRef, controlRef);
+    if (result.ok) {
+      this.#localSemanticObservation = Object.freeze({ targetIdentity: result.value.targetIdentity, observation: result.value });
+    } else {
+      this.#localSemanticObservation = undefined;
+    }
+    return result;
+  }
+  /** Reserve the exact semantic editor through the runtime route authority and reservation driver. */
+  async localSemanticReserve(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; text: string }>): Promise<LocalUiaResult<Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; observation: LocalSemanticObservation }>>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(input?.target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const decision = this.#localSemanticRoute("reserve", semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const observationRefusal = this.#localSemanticObservationRefusal(semanticTarget, input.documentRef, input.controlRef);
+    if (observationRefusal) return observationRefusal;
+    const backend = this.#ensureLocalSemanticBackend();
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "local-uia" };
+    // The reservation driver binds the structured host target reference. The local semantic
+    // protocol keeps its own opaque target-identity hash for port ack/observation checks.
+    const targetRef = routeTargetRef({ appId: semanticTarget.app, processId: semanticTarget.processId, processStartTime: semanticTarget.processStartUtcTicks, windowHandle: semanticTarget.windowHandle });
+    const grant: ReservationGrant = {
+      taskId: this.identity.taskId, attemptId: this.identity.attemptId, generation: this.generation,
+      routeRef: decision.routeRef, method: "local-uia", evidenceRevision: decision.evidenceRevision,
+      environmentId: this.identity.environmentId, targetRef, documentRef: input.documentRef, controlRef: input.controlRef,
+    };
+    const reservationTarget: ReservationTarget = {
+      targetRef, environmentId: this.identity.environmentId, appId: semanticTarget.app, processId: semanticTarget.processId,
+      processStartTime: semanticTarget.processStartUtcTicks, windowHandle: semanticTarget.windowHandle,
+      documentRef: input.documentRef, controlRef: input.controlRef, surfaces: ["window", "editor"],
+    };
+    const result = await backend.reserve(grant, reservationTarget, semanticTarget, input.documentRef, input.controlRef, input.text);
+    if (result.ok) { this.#reservationAcquired = true; this.#reservationReleased = false; }
+    return result;
+  }
+  /** Qualified existing-local literal set-empty-text; requires an already reserved semantic lease. */
+  async localSemanticSetEmptyText(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; text: string; expectedValue?: string }>): Promise<LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(input?.target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const decision = this.#localSemanticRoute("act-set-empty-text", semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const backend = this.#localSemanticBackend;
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "acting" };
+    const observationRefusal = this.#localSemanticObservationRefusal(semanticTarget, input.documentRef, input.controlRef);
+    if (observationRefusal) return observationRefusal;
+    return backend.setEmptyText({ target: semanticTarget, documentRef: input.documentRef, controlRef: input.controlRef, text: input.text, ...(input.expectedValue === undefined ? {} : { expectedValue: input.expectedValue }) });
+  }
+  async localSemanticCompare(target: LocalSemanticTarget, documentRef: string, controlRef: string, compareValue: string): Promise<LocalUiaResult<Readonly<{ matches: boolean; empty: boolean; valueDigest: string; length: number }>>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const decision = this.#localSemanticRoute("compare", semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const backend = this.#localSemanticBackend;
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "verification" };
+    const observationRefusal = this.#localSemanticObservationRefusal(semanticTarget, documentRef, controlRef);
+    if (observationRefusal) return observationRefusal;
+    return backend.compare(semanticTarget, documentRef, controlRef, compareValue);
+  }
+  async localSemanticVerify(target: LocalSemanticTarget, documentRef: string, controlRef: string, expectedValue: string): Promise<LocalUiaResult<Readonly<{ verified: boolean; matches: boolean; empty: boolean; valueDigest: string; length: number }>>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const decision = this.#localSemanticRoute("verify", semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const backend = this.#localSemanticBackend;
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "verification" };
+    const observationRefusal = this.#localSemanticObservationRefusal(semanticTarget, documentRef, controlRef);
+    if (observationRefusal) return observationRefusal;
+    return backend.verify(semanticTarget, documentRef, controlRef, expectedValue);
+  }
+  async localSemanticRelease(): Promise<LocalUiaResult<Readonly<{ released: true; targetUsable: boolean; heldInput: false }>>> {
+    const backend = this.#localSemanticBackend;
+    if (!backend) return { ok: true, value: Object.freeze({ released: true as const, targetUsable: true as const, heldInput: false as const }) };
+    const result = await backend.release();
+    if (result.ok) this.#localSemanticObservation = undefined;
+    return result;
+  }
+  async localSemanticCancel(): Promise<LocalUiaResult<{ cancelled: boolean }>> {
+    const backend = this.#localSemanticBackend;
+    if (!backend) return { ok: true, value: { cancelled: true } };
+    const result = await backend.cancel();
+    if (result.ok) this.#localSemanticObservation = undefined;
+    return result;
+  }
   /** Lazily launch the known helper only for an explicit runtime operation; never used by import/status/authorize. */
   async startNativeHelper(executable: string, testTransport?: Pick<HelperOptions, "spawnProcess" | "platform" | "arch" | "cleanupGuardian">, routeRequest?: Readonly<{ operation?: string; semantics?: ExecutionRouteSemantics; target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> }>): Promise<void> {
     if (!this.isCurrent()) throw new Error("AppPilot runtime is inactive");
@@ -719,9 +910,9 @@ export class AppPilotSessionRuntime {
     const client = this.#nativeClient;
     const action = intent.action;
     if (!client || !this.isCurrent() || input.effect !== "native-action" || input.operation !== action || !windowsHumanInputAction(action) || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE", delivery: "not-delivered" };
-    const route = this.#routeRefusal(semanticsForInputAction(intent?.action ?? "type"), input?.operation ?? "input", {
+    const route = this.#routeRefusal(localRouteForOperation(intent?.action ?? "type")?.semantics ?? "keystrokes", input?.operation ?? "input", {
       ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
-      ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}), ...(target?.windowHandle ? { windowHandle: target.windowHandle } : {}),
+      ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }), ...(target?.windowHandle ? { windowHandle: target.windowHandle } : {}),
     });
     if (!route.allowed) return { allowed: false, reason: route.code, delivery: "not-delivered" };
 
@@ -771,7 +962,7 @@ export class AppPilotSessionRuntime {
     if (!client || !this.isCurrent() || input.effect !== "capture" || input.operation !== (observedTarget ? "capture" : "observe") || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE" };
     const route = this.#routeRefusal("inspect", input?.operation ?? (observedTarget ? "capture" : "observe"), {
       ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
-      ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}), ...(observedTarget?.windowHandle ? { windowHandle: observedTarget.windowHandle } : {}),
+      ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }), ...(observedTarget?.windowHandle ? { windowHandle: observedTarget.windowHandle } : {}),
     });
     if (!route.allowed) return { allowed: false, reason: route.code };
 
@@ -823,7 +1014,7 @@ export class AppPilotSessionRuntime {
     if (!client || !this.isCurrent() || input.effect !== "capture" || input.operation !== "observe" || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE" };
     const route = this.#routeRefusal("inspect", "probe", {
       ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
-      ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}),
+      ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }),
     });
     if (!route.allowed) return { allowed: false, reason: route.code };
 
@@ -871,7 +1062,7 @@ export class AppPilotSessionRuntime {
    */
   async focusTarget(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ ok: boolean; reason: string }> {
     if (!this.isCurrent()) return { ok: false, reason: "STALE_RUNTIME_IDENTITY" };
-    const route = this.#routeRefusal("lifecycle", "focus", { ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}), ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}) });
+    const route = this.#routeRefusal("lifecycle", "focus", { ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}), ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }) });
     if (!route.allowed) return { ok: false, reason: route.code };
     const probe = await this.admitNativeProbe(handle, { ...input, effect: "capture", operation: "observe" }, "app-pilot-focus-probe");
     if (!probe.allowed || !probe.probe) return { ok: false, reason: probe.reason || "FOCUS_PROBE_DENIED" };
@@ -898,6 +1089,7 @@ export class AppPilotSessionRuntime {
     this.#supportTrace?.record({ category: "authority", kind: "GRANT_REVOKED", stage: "LIFECYCLE", reservation: "releasing" });
     this.#reservation.fence(reason === "shutdown" ? "shutdown" : "stop");
     this.authority.revoke(handle);
+    this.#executionRoute.updateFacts({ liveAuthority: false });
     this.#executionRoute.invalidate();
     if (handle) this.#handles.delete(handle); else this.#handles.clear();
     void this.stopAndDrain(reason).catch(() => {});
@@ -906,10 +1098,10 @@ export class AppPilotSessionRuntime {
     if (!this.#active) return;
     const cause = this.#pendingInvalidationCause ?? (String(reason).toUpperCase().replace(/[^A-Z0-9_]/gu, "_").slice(0, 64) || "SHUTDOWN");
     this.#pendingInvalidationCause = undefined;
-    this.#firstInvalidationCause ??= cause;
     this.#supportTrace?.record({ category: "authority", kind: "RUNTIME_INVALIDATED", stage: "LIFECYCLE", reservation: "lost", invalidationCause: cause });
     this.#active = false;
     this.#reservation.fence("stop");
+    this.#executionRoute.updateFacts({ liveAuthority: false });
     this.#executionRoute.invalidate();
     this.authority.revoke(); this.#handles.clear();
     this.#capabilities?.retire("SESSION_RETIRED");
@@ -1088,7 +1280,7 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
     actNative: (handle, target, frame, intent, expected) => runtime.runOwnedForLifecycle<NativeInputOutcome>(async () => {
       const action = intent?.action;
       if (!windowsHumanInputAction(action)) return { allowed: false, reason: "INPUT_ACTION_UNSUPPORTED", delivery: "not-delivered" };
-      const route = runtime.executionRouteDecision({ operation: action, semantics: semanticsForInputAction(action), target });
+      const route = runtime.executionRouteDecision({ operation: action, target });
       if (!route.allowed) return { allowed: false, reason: route.code, delivery: "not-delivered" };
       const context = { ...target, effect: "native-action" as const, operation: action };
       const authorize = () => runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));

@@ -135,3 +135,37 @@ test("versioned contracts report implemented capability states and never fabrica
   assert.equal(result.task?.taskId, "t");
   assert.equal(result.code, "APP_PILOT_BACKEND_NOT_IMPLEMENTED");
 });
+
+test("route-aware descriptor marks unavailable operations without adding capacity ids or changing the default identity", () => {
+  const base = createAppPilotProviderDescriptor();
+  const routeAvailability = Object.freeze({
+    operations: Object.freeze([
+      Object.freeze({ action: "observe", operation: "inspect", semantics: "inspect", state: "unavailable" as const, available: false, refusal: Object.freeze({ code: "CONCURRENT_USE_UNSUPPORTED", stage: "execution-route", missing: Object.freeze(["hostBuild", "controlClass"]), mismatched: Object.freeze([]) }) }),
+      Object.freeze({ action: "capture", operation: "capture", semantics: "inspect", state: "unavailable" as const, available: false, refusal: Object.freeze({ code: "CONCURRENT_USE_UNSUPPORTED", stage: "execution-route", missing: Object.freeze(["hostBuild"]), mismatched: Object.freeze([]) }) }),
+      Object.freeze({ action: "type", operation: "type", semantics: "keystrokes", state: "unavailable" as const, available: false, refusal: Object.freeze({ code: "EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED", stage: "execution-route", missing: Object.freeze([]), mismatched: Object.freeze(["liveAuthority"]), expected: Object.freeze({ liveAuthority: true }), actual: Object.freeze({ liveAuthority: false }) }) }),
+      Object.freeze({ action: "click", operation: "click", semantics: "pointer", state: "available" as const, available: true, refusal: null }),
+    ]),
+    firstCause: Object.freeze({ action: "observe", operation: "inspect", semantics: "inspect", code: "CONCURRENT_USE_UNSUPPORTED", stage: "execution-route", missing: Object.freeze(["hostBuild", "controlClass"]), mismatched: Object.freeze([]) }),
+  });
+  const aware = createAppPilotProviderDescriptor(routeAvailability);
+  assert.equal(aware.contractVersion, APP_PILOT_CONTRACT_VERSION);
+  assert.equal(aware.routeAvailability, routeAvailability);
+  assert.deepEqual(aware.capabilities.map((capability) => capability.id), APP_PILOT_CAPABILITIES.map((capability) => capability.id), "no new AppPilotCapabilityId is added");
+  const observe = aware.capabilities.find((capability) => capability.id === "desktop.observe");
+  assert.equal(observe?.state, "unavailable");
+  assert.match(observe?.reason ?? "", /CONCURRENT_USE_UNSUPPORTED/u);
+  assert.match(observe?.reason ?? "", /missing hostBuild, controlClass/u);
+  const capture = aware.capabilities.find((capability) => capability.id === "desktop.capture");
+  assert.equal(capture?.state, "unavailable");
+  assert.match(capture?.reason ?? "", /CONCURRENT_USE_UNSUPPORTED/u);
+  const nativeAction = aware.capabilities.find((capability) => capability.id === "desktop.native-action");
+  assert.equal(nativeAction?.state, "unavailable");
+  assert.match(nativeAction?.reason ?? "", /EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED/u);
+  assert.match(nativeAction?.reason ?? "", /mismatched liveAuthority/u);
+  assert.equal(aware.capabilities.find((capability) => capability.id === "desktop.status")?.state, "available");
+  assert.equal(aware.capabilities.find((capability) => capability.id === "desktop.evidence")?.state, "available");
+  // The no-argument default remains byte-identical to the base capability list.
+  assert.deepEqual(createAppPilotProviderDescriptor(), base);
+  assert.equal(base.capabilities, APP_PILOT_CAPABILITIES);
+  assert.equal(Object.hasOwn(base, "routeAvailability"), false);
+});

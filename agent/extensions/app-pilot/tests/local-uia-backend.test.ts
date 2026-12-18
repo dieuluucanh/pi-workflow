@@ -15,27 +15,27 @@ const identity = targetIdentityOf(target);
 const docRef = "d".repeat(64);
 const controlRef = "e".repeat(64);
 
-function observation(overrides: Partial<LocalSemanticObservation> = {}): LocalSemanticObservation {
+function observation(overrides: Partial<LocalSemanticObservation> = {}, now = Date.now()): LocalSemanticObservation {
   const value = overrides.valueDigest === undefined ? createHash("sha256").update("").digest("hex") : overrides.valueDigest;
   return {
     targetIdentity: identity, documentRef: docRef, controlRef, controlType: "ControlType.Edit", unique: true, writable: true,
     empty: true, password: false, modal: false, valueLength: 0, valueDigest: value, ancestryDigest: "f".repeat(64),
-    observedAtMonoMs: 1000, expiresAtMonoMs: 2000, ...overrides,
+    observedAtMonoMs: now, expiresAtMonoMs: now + 10_000, ...overrides,
   };
 }
 
-function fakePort() {
-  const state = { value: "", empty: true, writable: true, unique: true, password: false, modal: false, calls: [] as string[], dispatched: 0, targetUsableOnRelease: true, failWrite: false, verifyValue: undefined as string | undefined, revertAfterWrite: false, lease: null as null | { leaseId: string; leaseGeneration: number; actionDigest: string; targetIdentity: string; documentRef: string; controlRef: string; expiresAtMonoMs: number } };
+function fakePort(now: () => number = () => Date.now()) {
+  const state = { value: "", empty: true, writable: true, unique: true, password: false, modal: false, calls: [] as string[], dispatched: 0, targetUsableOnRelease: true, failWrite: false, verifyValue: undefined as string | undefined, revertAfterWrite: false, changeIdentityOnAct: false, documentRef: docRef, controlRef, ancestryDigest: "f".repeat(64), lease: null as null | { leaseId: string; leaseGeneration: number; actionDigest: string; targetIdentity: string; documentRef: string; controlRef: string; expiresAtMonoMs: number } };
   const obs = (): LocalSemanticObservation => {
     const value = state.verifyValue !== undefined ? state.verifyValue : state.value;
-    return observation({ documentRef: docRef, controlRef, unique: state.unique, writable: state.writable, password: state.password, modal: state.modal, empty: value.length === 0, valueLength: [...value].length, valueDigest: createHash("sha256").update(value).digest("hex") });
+    return observation({ documentRef: state.documentRef, controlRef: state.controlRef, ancestryDigest: state.ancestryDigest, unique: state.unique, writable: state.writable, password: state.password, modal: state.modal, empty: value.length === 0, valueLength: [...value].length, valueDigest: createHash("sha256").update(value).digest("hex") }, now());
   };
   const port: LocalUiaExecutionPort = {
     async hello() { return { method: "local-uia", version: 1, capabilities: { inspect: true, setEmptyText: true, keyboardFidelity: false, pointer: false, foreground: false, clipboard: false, screenshots: false }, zeroGrant: true }; },
     async status() { return { grants: 0, method: "local-uia", supportedOperations: [] }; },
     async reserve(input: LocalUiaPortRequest) {
       state.calls.push("reserve");
-      state.lease = { leaseId: input.leaseId!, leaseGeneration: input.leaseGeneration!, actionDigest: input.actionDigest!, targetIdentity: identity, documentRef: docRef, controlRef, expiresAtMonoMs: Date.now() + 10_000 };
+      state.lease = { leaseId: input.leaseId!, leaseGeneration: input.leaseGeneration!, actionDigest: input.actionDigest!, targetIdentity: identity, documentRef: state.documentRef, controlRef: state.controlRef, expiresAtMonoMs: now() + 10_000 };
       return { ack: { ...state.lease, surfaces: ["window", "editor"], previousState: "enabled" } };
     },
     async inspect() { state.calls.push("inspect"); return obs(); },
@@ -44,13 +44,14 @@ function fakePort() {
       if (state.failWrite) throw new Error("LOCAL_SEMANTIC_WRITE_TIMEOUT");
       if (!state.empty || state.value !== "") return { dispatched: false, verified: false, valueDigest: "", length: 0, postcondition: "failed" as const };
       state.dispatched += 1; state.value = input.text; state.empty = false;
+      if (state.changeIdentityOnAct) { state.documentRef = "9".repeat(64); state.controlRef = "8".repeat(64); state.ancestryDigest = "7".repeat(64); }
       if (state.revertAfterWrite) state.verifyValue = "wrong";
       return { dispatched: true, verified: true, valueDigest: createHash("sha256").update(input.text).digest("hex"), length: [...input.text].length, postcondition: "verified" as const };
     },
     async compare(input) {
       state.calls.push("compare");
       const value = state.verifyValue !== undefined ? state.verifyValue : state.value;
-      return { matches: value === input.compareValue, empty: value.length === 0, valueDigest: createHash("sha256").update(value).digest("hex"), length: [...value].length, documentRef: docRef, controlRef };
+      return { matches: value === input.compareValue, empty: value.length === 0, valueDigest: createHash("sha256").update(value).digest("hex"), length: [...value].length, documentRef: state.documentRef, controlRef: state.controlRef };
     },
     async verify(input) {
       state.calls.push("verify");
@@ -207,4 +208,119 @@ test("worker transport speaks framed local semantic protocol and rejects old bin
   assert.match(program, /--semantic-worker/u);
   assert.match(program, /--reservation-watchdog/u);
   assert.ok(canonicalTarget(target).toLowerCase().includes("notepad"));
+});
+
+test("opaque observation references carry through reserve, action, compare, verify and release while empty/eligible flags stay authoritative", async () => {
+  let now = 10_000;
+  const fake = fakePort(() => now);
+  const { authority } = createExperimentalTestRouteAuthority({ generation: "gen-refs", facts: { environmentId: "env1" } });
+  const backend = new LocalUiaBackend({ port: fake.port, route: authority, session: "s", environment: "env1", now: () => now });
+  const observed = await backend.inspect(target, "discover", "discover");
+  assert.equal(observed.ok, true);
+  if (observed.ok) {
+    assert.equal(observed.value.documentRef, docRef);
+    assert.equal(observed.value.controlRef, controlRef);
+    assert.equal(observed.value.unique, true);
+    assert.equal(observed.value.writable, true);
+    assert.equal(observed.value.empty, true);
+    assert.equal(observed.value.password, false);
+    assert.equal(observed.value.modal, false);
+  }
+  assert.equal(authority.facts().documentRef, docRef);
+  assert.equal(authority.facts().controlRef, controlRef);
+  const reserved = await backend.reserve(grant, reservationTarget, target, docRef, controlRef, "AP-TOKEN-8");
+  assert.equal(reserved.ok, true, reserved.ok ? "" : reserved.code);
+  const acted = await backend.setEmptyText({ target, documentRef: docRef, controlRef, text: "AP-TOKEN-8", expectedValue: "" });
+  assert.equal(acted.ok, true, acted.ok ? "" : acted.code);
+  const compared = await backend.compare(target, docRef, controlRef, "AP-TOKEN-8");
+  assert.equal(compared.ok, true);
+  if (compared.ok) assert.equal(compared.value.matches, true);
+  const verified = await backend.verify(target, docRef, controlRef, "AP-TOKEN-8");
+  assert.equal(verified.ok, true);
+  if (verified.ok) assert.equal(verified.value.verified, true);
+  const released = await backend.release();
+  assert.equal(released.ok, true);
+  if (released.ok) assert.equal(released.value.targetUsable, true);
+  for (const call of ["inspect", "reserve", "act-set-empty-text", "compare", "verify", "release"]) assert.ok(fake.state.calls.includes(call), `missing semantic call ${call}`);
+  assert.equal(fake.state.dispatched, 1);
+  const afterRelease = await backend.setEmptyText({ target, documentRef: docRef, controlRef, text: "AP-TOKEN-8" });
+  assert.equal(afterRelease.ok, false);
+  if (!afterRelease.ok) assert.equal(afterRelease.code, "LOCAL_SEMANTIC_LEASE_REQUIRED");
+});
+
+test("stale observations and changed tab identities refuse before reservation or mutation and require re-observation", async () => {
+  let now = 10_000;
+  const staleFake = fakePort(() => now);
+  const staleBackend = new LocalUiaBackend({ port: staleFake.port, route: createExperimentalTestRouteAuthority({ generation: "gen-stale", facts: { environmentId: "env1" } }).authority, session: "s", environment: "env1", now: () => now });
+  assert.equal((await staleBackend.inspect(target, docRef, controlRef)).ok, true);
+  now += 10_001;
+  const stale = await staleBackend.reserve(grant, reservationTarget, target, docRef, controlRef, "AP-TOKEN");
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.code, "LOCAL_SEMANTIC_OBSERVATION_STALE");
+  assert.equal(staleFake.state.calls.includes("reserve"), false, "stale observation never reaches reserve");
+  assert.equal(staleFake.state.calls.includes("act-set-empty-text"), false);
+  assert.equal(staleFake.state.dispatched, 0);
+
+  now = 10_000;
+  const tabFake = fakePort(() => now);
+  const tabBackend = new LocalUiaBackend({ port: tabFake.port, route: createExperimentalTestRouteAuthority({ generation: "gen-tab", facts: { environmentId: "env1" } }).authority, session: "s", environment: "env1", now: () => now });
+  assert.equal((await tabBackend.inspect(target, docRef, controlRef)).ok, true);
+  tabFake.state.documentRef = "1".repeat(64); tabFake.state.controlRef = "2".repeat(64); tabFake.state.ancestryDigest = "3".repeat(64);
+  const changed = await tabBackend.reserve(grant, reservationTarget, target, docRef, controlRef, "AP-TOKEN");
+  assert.equal(changed.ok, false);
+  if (!changed.ok) assert.equal(changed.code, "LOCAL_DOCUMENT_IDENTITY_CHANGED");
+  assert.equal(tabFake.state.calls.includes("reserve"), false, "changed document/control identity never reserves");
+  assert.equal(tabFake.state.calls.includes("act-set-empty-text"), false);
+  assert.equal(tabFake.state.dispatched, 0);
+
+  const reservedTabFake = fakePort(() => now);
+  const reservedTabBackend = new LocalUiaBackend({ port: reservedTabFake.port, route: createExperimentalTestRouteAuthority({ generation: "gen-tab-reserved", facts: { environmentId: "env1" } }).authority, session: "s", environment: "env1", now: () => now });
+  assert.equal((await reservedTabBackend.inspect(target, docRef, controlRef)).ok, true);
+  assert.equal((await reservedTabBackend.reserve(grant, reservationTarget, target, docRef, controlRef, "AP-TOKEN")).ok, true);
+  reservedTabFake.state.documentRef = "4".repeat(64); reservedTabFake.state.controlRef = "5".repeat(64); reservedTabFake.state.ancestryDigest = "6".repeat(64);
+  const actRefused = await reservedTabBackend.setEmptyText({ target, documentRef: docRef, controlRef, text: "AP-TOKEN" });
+  assert.equal(actRefused.ok, false);
+  if (!actRefused.ok) assert.equal(actRefused.code, "LOCAL_DOCUMENT_IDENTITY_CHANGED");
+  assert.equal(reservedTabFake.state.calls.includes("act-set-empty-text"), false, "changed tab refuses before dispatch");
+  assert.equal(reservedTabFake.state.dispatched, 0);
+  const mismatchedCompare = await reservedTabBackend.compare(target, docRef, "6".repeat(64), "AP-TOKEN");
+  assert.equal(mismatchedCompare.ok, false);
+  if (!mismatchedCompare.ok) assert.equal(mismatchedCompare.code, "LOCAL_SEMANTIC_LEASE_SCOPE_MISMATCH");
+  assert.equal(reservedTabFake.state.calls.includes("compare"), false);
+  assert.equal((await reservedTabBackend.release()).ok, true);
+});
+
+test("post-write identity change and write timeout refuse without replay; cancel clears the lease and verifies port cleanup", async () => {
+  let now = 10_000;
+  const changed = fakePort(() => now);
+  changed.state.changeIdentityOnAct = true;
+  const changedBackend = new LocalUiaBackend({ port: changed.port, route: createExperimentalTestRouteAuthority({ generation: "gen-post-change", facts: { environmentId: "env1" } }).authority, session: "s", environment: "env1", now: () => now });
+  assert.equal((await changedBackend.inspect(target, docRef, controlRef)).ok, true);
+  assert.equal((await changedBackend.reserve(grant, reservationTarget, target, docRef, controlRef, "AP-TOKEN")).ok, true);
+  const changedResult = await changedBackend.setEmptyText({ target, documentRef: docRef, controlRef, text: "AP-TOKEN" });
+  assert.equal(changedResult.ok, false);
+  if (!changedResult.ok) assert.equal(changedResult.code, "LOCAL_DOCUMENT_IDENTITY_CHANGED");
+  assert.equal(changed.state.dispatched, 1, "post-write identity change never replays the write");
+  assert.equal(changed.state.calls.filter((call) => call === "act-set-empty-text").length, 1);
+  assert.equal(changed.state.calls.includes("compare"), false);
+  const afterChangeRelease = await changedBackend.release();
+  assert.equal(afterChangeRelease.ok, true);
+  if (afterChangeRelease.ok) assert.equal(afterChangeRelease.value.targetUsable, true);
+
+  const timeout = fakePort(() => now);
+  timeout.state.failWrite = true;
+  const timeoutBackend = new LocalUiaBackend({ port: timeout.port, route: createExperimentalTestRouteAuthority({ generation: "gen-timeout", facts: { environmentId: "env1" } }).authority, session: "s", environment: "env1", now: () => now });
+  assert.equal((await timeoutBackend.inspect(target, docRef, controlRef)).ok, true);
+  assert.equal((await timeoutBackend.reserve(grant, reservationTarget, target, docRef, controlRef, "AP-TOKEN")).ok, true);
+  const timedOut = await timeoutBackend.setEmptyText({ target, documentRef: docRef, controlRef, text: "AP-TOKEN" });
+  assert.equal(timedOut.ok, false);
+  if (!timedOut.ok) assert.equal(timedOut.code, "LOCAL_SEMANTIC_WORKER_UNAVAILABLE");
+  assert.equal(timeout.state.dispatched, 0, "uncertain write is never reported as dispatched or replayed");
+  assert.equal(timeout.state.calls.filter((call) => call === "act-set-empty-text").length, 1);
+  const cancelled = await timeoutBackend.cancel();
+  assert.equal(cancelled.ok, true);
+  assert.ok(timeout.state.calls.includes("cancel"));
+  const afterCancel = await timeoutBackend.setEmptyText({ target, documentRef: docRef, controlRef, text: "AP-TOKEN" });
+  assert.equal(afterCancel.ok, false);
+  if (!afterCancel.ok) assert.equal(afterCancel.code, "LOCAL_SEMANTIC_LEASE_REQUIRED");
 });

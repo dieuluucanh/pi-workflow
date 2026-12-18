@@ -251,6 +251,8 @@ interface BoundedWindowsInputPayload {
 }
 
 function boundedWindowsInputValue(intent: InputIntent): BoundedWindowsInputPayload {
+  // setText is a local semantic action, never a Windows human-input payload operation.
+  if (!windowsHumanInputAction(intent.action)) throw new TypeError("invalid bounded native input proposal");
   const value: BoundedWindowsInputPayload = {
     operation: intent.action,
     x: intent.point?.x ?? 0,

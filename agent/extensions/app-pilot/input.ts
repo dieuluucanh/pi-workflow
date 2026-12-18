@@ -1,7 +1,8 @@
 /** Pure fail-closed input policy shared by deterministic tests; it has no OS or grant provider. */
 import type { Rect } from "./observation.ts";
 
-export type HumanInputAction = "focus" | "move" | "click" | "doubleClick" | "rightClick" | "drag" | "scroll" | "type" | "chord" | "wait" | "close" | "detach";
+export type HumanInputAction = "focus" | "move" | "click" | "doubleClick" | "rightClick" | "drag" | "scroll" | "type" | "chord" | "setText" | "wait" | "close" | "detach";
+/** Native human-path actions only. setText is a local semantic action and is deliberately excluded. */
 export const HUMAN_INPUT_ACTIONS: readonly HumanInputAction[] = Object.freeze(["focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "wait", "close", "detach"]);
 export interface InputProbe {
   authorized: boolean;
@@ -17,6 +18,9 @@ const pointInside = (p: { x: number; y: number }, r: Rect) => Number.isFinite(p.
 const chords = new Set(["CTRL+A", "CTRL+C", "CTRL+N", "CTRL+V", "CTRL+X", "CTRL+Z", "CTRL+Y", "SHIFT+TAB"]);
 const singleKeys = new Set(["ENTER", "TAB", "ESC", "BACKSPACE", "DELETE", "HOME", "END", "LEFT", "RIGHT", "UP", "DOWN", "A", "C", "V", "X", "Z", "Y", "F2"]);
 export function decideInput(probe: InputProbe, intent: InputIntent): InputDecision {
+  // Fail closed for anything outside the native human-action vocabulary, including setText:
+  // literal text is handled only by the target-addressed local semantic path, never this policy.
+  if (!(HUMAN_INPUT_ACTIONS as readonly string[]).includes(intent.action)) return { allowed: false, code: "INPUT_ACTION_UNSUPPORTED" };
   if (!probe.authorized) return { allowed: false, code: "NO_LIVE_INPUT_GRANT" };
   if (probe.security !== "safe") return { allowed: false, code: probe.security === "locked" ? "SESSION_LOCKED" : probe.security === "disconnected" ? "SESSION_DISCONNECTED" : probe.security === "secure-desktop" ? "SECURE_DESKTOP" : probe.security === "elevated" ? "ELEVATED_PROCESS_BLOCKED" : "SECURITY_CONTEXT_UNVERIFIABLE" };
   if (!probe.visible || probe.minimized) return { allowed: false, code: "TARGET_NOT_INTERACTIVE" };

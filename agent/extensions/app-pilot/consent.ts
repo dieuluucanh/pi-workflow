@@ -6,7 +6,7 @@ import { APP_PILOT_EVIDENCE_TERMS, DEFAULT_EVIDENCE_POLICY } from "./evidence-st
 export const APP_PILOT_ROLE_CEILING_VERSION = 1 as const;
 /** Opaque in-memory grant capability; no property is part of the contract. */
 type OpaqueGrantHandle = Record<never, never>;
-export type AppPilotOperation = "observe" | "capture" | "focus" | "move" | "click" | "doubleClick" | "rightClick" | "drag" | "scroll" | "type" | "chord" | "wait" | "close" | "detach" | "navigate" | "submit" | "delete" | "download" | "shell" | "configuration";
+export type AppPilotOperation = "observe" | "capture" | "focus" | "move" | "click" | "doubleClick" | "rightClick" | "drag" | "scroll" | "type" | "chord" | "setText" | "wait" | "close" | "detach" | "navigate" | "submit" | "delete" | "download" | "shell" | "configuration";
 export type HumanCapturePolicy = Readonly<{
   windowHandle: string;
   bounds: Readonly<{ x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }>;
@@ -270,7 +270,7 @@ export class AppPilotConsentAuthority {
   }
 }
 const HANDLE_GRANTS = new WeakMap<object, { authority: AppPilotConsentAuthority; id: string }>();
-const OPERATIONS = new Set<AppPilotOperation>(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "wait", "close", "detach", "navigate", "submit", "delete", "download", "shell", "configuration"]);
+const OPERATIONS = new Set<AppPilotOperation>(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "setText", "wait", "close", "detach", "navigate", "submit", "delete", "download", "shell", "configuration"]);
 
 function validCapturePolicy(value: unknown): value is HumanCapturePolicy {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;

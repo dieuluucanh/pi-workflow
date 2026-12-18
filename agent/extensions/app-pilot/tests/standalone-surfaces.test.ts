@@ -26,6 +26,7 @@ import { canonicalWindowsInputPayload } from "../windows-backend.ts";
 import { buildLaunchCatalogEntry, resolveLaunchCandidates, type LaunchCandidate, type LaunchFileIdentity, type PackagedDiscoveryResult } from "../launch-candidates.ts";
 import { startupRefusalGuidance } from "../protocol.ts";
 import { resolveAppPilotLaunchCatalog } from "../launch-catalog.ts";
+import { packageIdentityDigest } from "../target-identity.ts";
 
 const DIGEST = "b".repeat(64);
 const VISUAL_SCOPE = Object.freeze({
@@ -69,7 +70,7 @@ function planInput(overrides: Record<string, unknown> = {}): Record<string, unkn
 
 type Model = { provider: string; id: string; input: string[] };
 
-function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string }; enabled?: boolean; mode?: "beta" | "off"; hasUI?: boolean; journal?: boolean; journalNativePort?: JournalNativePort; launchCandidates?: readonly LaunchCandidate[]; launchProbe?: (executable: string) => Promise<LaunchFileIdentity>; launchPackagedProbe?: (alias: any) => Promise<LaunchCandidate | undefined>; packagedDiscovery?: () => Promise<PackagedDiscoveryResult>; launchCatalog?: any; launchIdentity?: any; launchProcess?: any; launchAliasProbe?: (executable: string) => Promise<any> }> = {}) {
+function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promise<string | undefined>; attachProbe?: any; targetProbe?: any; select?: (question: string, labels: string[]) => string | undefined; vision?: { endpoint: string; model: string; provider: string }; enabled?: boolean; mode?: "beta" | "off"; hasUI?: boolean; journal?: boolean; journalNativePort?: JournalNativePort; launchCandidates?: readonly LaunchCandidate[]; launchProbe?: (executable: string) => Promise<LaunchFileIdentity>; launchPackagedProbe?: (alias: any) => Promise<LaunchCandidate | undefined>; packagedDiscovery?: () => Promise<PackagedDiscoveryResult>; launchCatalog?: any; launchIdentity?: any; launchProcess?: any; launchAliasProbe?: (executable: string) => Promise<any>; productionRoute?: boolean; localSemanticPort?: any; reservationDriver?: any }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-row3-fixture-"));
   const settingsPaths = { global: path.join(root, "agent", "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
   mkdirSync(path.dirname(settingsPaths.global), { recursive: true });
@@ -92,11 +93,14 @@ function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promis
   };
   const journalDirectory = options.journal || options.journalNativePort ? path.join(root, "journal") : undefined;
   const journalNativePort = options.journalNativePort ?? (options.journal ? createNodeJournalNativePort() : undefined);
+  const helperPath = path.join(root, "helper.exe");
   const extension = createAppPilotExtensionForTest({
     settingsPaths,
-    helperPath: path.join(root, "helper.exe"),
-    experimentalRoute: true,
+    helperPath,
+    ...(options.productionRoute ? { nativeAssetManifestDigest: DIGEST } : { experimentalRoute: true }),
     executableDigest: DIGEST,
+    ...(options.localSemanticPort ? { localSemanticPort: options.localSemanticPort } : {}),
+    ...(options.reservationDriver ? { reservationDriver: options.reservationDriver } : {}),
     spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as never,
     humanUI: { hasUI: options.hasUI ?? true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
     ...(options.attachProbe ? { attachProbe: options.attachProbe } : {}),
@@ -898,4 +902,128 @@ test("a click resolves from a validated node or bounded coordinates", () => {
   const none = resolveClickPoint(view, nodes, {});
   assert.equal(none.ok, false);
   if (!none.ok) assert.equal(none.code, "NODE_REQUIRED");
+});
+
+test("16:08 unqualified standalone order: truthful status, launch refusal, ungated step start and effect-boundary observe/setText refusal", async () => {
+  const f = attachFixture("notepad.exe");
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const fullName = "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe";
+  const catalogEntry = buildLaunchCatalogEntry(
+    { id: "notepad", entryId: "notepad", appId: "notepad", displayName: "Notepad", identityKind: "packaged", packageFamily: family, applicationUserModelId: aumid },
+    { packageFullName: fullName, packageFamily: family, applicationUserModelId: aumid, packagePublisher: "CN=Microsoft", packageIdentityDigest: packageIdentityDigest(fullName, family, aumid, "CN=Microsoft"), publisher: "CN=Microsoft", signer: "ABCDEF" },
+    1,
+  );
+  const catalog = { version: 2, revision: 1, entries: [catalogEntry], digest: "c".repeat(64) };
+  let created = 0;
+  const launchProcess = {
+    async create() { created += 1; throw new Error("unqualified launch must create no process"); },
+    async inspect() { return undefined; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  let factories = 0;
+  const portCalls: string[] = [];
+  const port = {
+    async hello() { return { method: "local-uia", version: 1, capabilities: {}, zeroGrant: true as const }; },
+    async status() { return { grants: 0 as const, method: "local-uia", supportedOperations: [] as readonly string[] }; },
+    async inspect() { portCalls.push("inspect"); throw new Error("unqualified route must not inspect"); },
+    async reserve() { portCalls.push("reserve"); throw new Error("unqualified route must not reserve"); },
+    async actSetEmptyText() { portCalls.push("act-set-empty-text"); throw new Error("unqualified route must not act"); },
+    async compare() { portCalls.push("compare"); throw new Error("unqualified route must not compare"); },
+    async verify() { portCalls.push("verify"); throw new Error("unqualified route must not verify"); },
+    async cancel() { portCalls.push("cancel"); throw new Error("unqualified route must not cancel"); },
+    async release() { portCalls.push("release"); throw new Error("unqualified route must not release"); },
+    async close() { portCalls.push("close"); },
+  };
+  const events: string[] = [];
+  const driver = {
+    exclusionMethod: "cooperative-fixture" as const,
+    crossProcess: {
+      async acquire() { events.push("owner-acquire"); return { ok: false as const, code: "RESERVATION_BUSY" }; },
+      async renew() { return true; },
+      async release() { events.push("owner-release"); return { ok: true as const, verified: true as const }; },
+      async inspect() { return { owned: false }; },
+    },
+    emergencyControlAvailable: async () => true,
+    async persistIntent() { events.push("persist-intent"); return true; },
+    async reserve() { events.push("native-reserve"); throw new Error("unqualified route must not reserve"); },
+    async fence() { events.push("fence"); },
+    async quiesce() { events.push("quiesce"); return { ok: true as const }; },
+    async release() { events.push("native-release"); return { ok: false as const, code: "UNEXPECTED_RELEASE", uncertain: true as const }; },
+    async recover() { events.push("recover"); return { recovered: false as const }; },
+  };
+  const host = setupExtension({
+    productionRoute: true,
+    mode: "beta",
+    attachProbe: async () => [f.record],
+    targetProbe: async () => [f.record],
+    launchCatalog: catalog,
+    launchProcess,
+    localSemanticPort: () => { factories += 1; return port; },
+    reservationDriver: driver,
+  });
+  try {
+    writeFileSync(path.join(host.root, "helper.exe"), Buffer.from([0x4d, 0x5a, 0x00, 0x00]));
+
+    const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
+    const descriptor = status.details.descriptor;
+    for (const id of ["desktop.observe", "desktop.capture", "desktop.native-action"]) {
+      const capability = descriptor.capabilities.find((item: any) => item.id === id);
+      assert.equal(capability?.state, "unavailable", `${id} is not advertised available without a qualified route`);
+      assert.match(capability?.reason ?? "", /CONCURRENT_USE_UNSUPPORTED/u);
+    }
+    assert.equal(descriptor.routeAvailability.firstCause?.action, "observe");
+    assert.equal(descriptor.routeAvailability.firstCause?.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(descriptor.routeAvailability.operations.find((item: any) => item.action === "observe")?.available, false);
+
+    const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
+    assert.equal(apps.details.status, "unavailable");
+    assert.equal(apps.details.code, "NO_ACTIVE_TARGET_GRANT");
+
+    const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(launched.details.status, "blocked");
+    assert.equal(launched.details.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(launched.details.delivery, "none");
+    assert.equal(launched.details.nextAction, "ask the human to open the app, then call app_pilot_select_target");
+    assert.match(launched.content[0].text, /app_pilot_select_target/u);
+    assert.equal(created, 0, "launch creates no process");
+    assert.equal(factories, 0, "launch starts no semantic worker");
+    assert.deepEqual(portCalls, []);
+    assert.deepEqual(events, []);
+
+    const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(selected.details.status, "ok", selected.content[0].text);
+    const planned = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "Set literal text", steps: [{ description: "Observe then set literal text", actions: ["observe", "setText"], postcondition: "literal text is present" }] } }, undefined, undefined, host.ctx);
+    assert.equal(planned.details.code, "approved", planned.content[0].text);
+
+    const promptsBeforeStart = host.ctx.ui.prompts.length;
+    const started = await host.tools.app_pilot_step.execute("start", { action: "start" }, undefined, undefined, host.ctx);
+    assert.equal(started.details.code, "running", "starting an approved step is not route-gated");
+    assert.equal(host.ctx.ui.prompts.length, promptsBeforeStart);
+    assert.equal(factories, 0);
+    assert.deepEqual(portCalls, []);
+    assert.deepEqual(events, []);
+    assert.equal(created, 0);
+
+    const observed = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "blocked");
+    assert.equal(observed.details.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(observed.details.delivery, "none");
+    assert.equal(factories, 0, "unqualified observe refuses before creating any semantic worker");
+    assert.deepEqual(portCalls, [], "zero UIA attempts");
+    assert.deepEqual(events, [], "zero reservation driver activity");
+
+    const setText = await host.tools.app_pilot_input.execute("input", { action: "setText", text: "AP-TOKEN-1608" }, undefined, undefined, host.ctx);
+    assert.equal(setText.details.status, "blocked");
+    assert.equal(setText.details.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(setText.details.delivery, "none");
+    assert.equal(factories, 0, "unqualified setText refuses before creating any semantic worker");
+    assert.deepEqual(portCalls, [], "zero semantic actions for unqualified setText");
+    assert.deepEqual(events, [], "zero reservation activity for unqualified setText");
+  } finally {
+    host.dispose();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
 });

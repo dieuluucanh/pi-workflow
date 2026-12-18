@@ -17,7 +17,9 @@ import {
   validateLocalSemanticRequest, validateLocalSemanticResponse, type LocalSemanticCommand, type LocalSemanticRequest, type LocalSemanticResponse,
   type LocalSemanticTarget,
 } from "./local-protocol.ts";
-import type { ExecutionRouteAuthority, Semantics } from "./execution-route.ts";
+import type { ExecutionRouteAuthority } from "./execution-route.ts";
+import { localRouteForBackendOperation, type LocalBackendRouteOperation } from "./local-route-mapping.ts";
+import { recordObservationRouteFacts, routeTargetRef } from "./route-qualification.ts";
 import type { ReservationGrant, ReservationTarget, TargetReservation } from "./target-reservation.ts";
 
 export const LOCAL_SEMANTIC_WORKER_ARG = "--semantic-worker" as const;
@@ -81,7 +83,9 @@ export type LocalUiaBackendOptions = Readonly<{
 
 export type LocalUiaResult<T> = Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; code: string; stage: string }>;
 
-const bounded = (value: unknown, max = 160): value is string => typeof value === "string" && value.length > 0 && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value);
+type LocalSemanticLease = Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; target: LocalSemanticTarget; documentRef: string; controlRef: string; ancestryDigest: string; expiresAtMonoMs: number }>;
+
+const bounded = (value: unknown, max = 160): value is string => typeof value === "string" && value.length > 0 && value.length <= max && !Array.from(value).some((character) => { const code = character.codePointAt(0) ?? 0; return code <= 0x1f || code === 0x7f; });
 const hex64 = /^[a-f0-9]{64}$/u;
 const isObservation = (value: unknown): value is LocalSemanticObservation => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -102,7 +106,9 @@ export class LocalUiaBackend {
   readonly #owner: string;
   readonly #environment: string;
   readonly #now: () => number;
-  #lease: Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; target: LocalSemanticTarget; documentRef: string; controlRef: string }> | undefined;
+  #lease: LocalSemanticLease | undefined;
+  #reservationTargetRef: string | undefined;
+  #lastObservation: Readonly<{ targetIdentity: string; observation: LocalSemanticObservation }> | undefined;
 
   constructor(options: LocalUiaBackendOptions) {
     if (!options?.port || !options.route || !bounded(options.session, 128) || !bounded(options.environment, 128)) throw new TypeError("local UIA backend requires a port, route authority, session and environment");
@@ -121,8 +127,10 @@ export class LocalUiaBackend {
   version(): number { return LOCAL_UIA_BACKEND_VERSION; }
   close(): Promise<void> { return this.#port.close(); }
 
-  #routeDecision(operation: string, semantics: Semantics, target: LocalSemanticTarget): { ok: true } | { ok: false; code: string; stage: string } {
-    const need = { place: "existing-local" as const, operation, semantics, targetRef: targetIdentity(target), environmentId: this.#environment, generation: this.#route.generation };
+  #routeDecision(operation: LocalBackendRouteOperation, target: LocalSemanticTarget): { ok: true } | { ok: false; code: string; stage: string } {
+    const mapped = localRouteForBackendOperation(operation);
+    if (!mapped) return { ok: false, code: "EXECUTION_ROUTE_NEED_INVALID", stage: "execution-route" };
+    const need = { place: "existing-local" as const, operation: mapped.operation, semantics: mapped.semantics, targetRef: routeTargetRef({ appId: target.app, processId: target.processId, processStartTime: target.processStartUtcTicks, windowHandle: target.windowHandle }), environmentId: this.#environment, generation: this.#route.generation };
     const decision = this.#route.decide(need);
     return decision.allowed ? { ok: true } : { ok: false, code: decision.code, stage: decision.stage };
   }
@@ -134,47 +142,109 @@ export class LocalUiaBackend {
     };
   }
 
+  #isDiscoverRef(value: string): boolean { return value === "discover" || value === "auto"; }
+  #validReference(value: unknown): value is string { return bounded(value) && hex64.test(value); }
+
+  /**
+   * Bind one requested opaque reference to the latest observation. A stale
+   * observation or a changed document/control identity refuses before any
+   * dispatch; callers must re-observe rather than replaying an old reference.
+   */
+  #assertObservationBinding(target: LocalSemanticTarget, documentRef: string, controlRef: string): { ok: true } | { ok: false; code: string; stage: string } {
+    const latest = this.#lastObservation;
+    if (!latest) return { ok: true };
+    if (latest.targetIdentity !== targetIdentity(target)) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_MISMATCH", stage: "verification" };
+    if (latest.observation.expiresAtMonoMs <= this.#now()) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_STALE", stage: "verification" };
+    if (!this.#isDiscoverRef(documentRef) && latest.observation.documentRef !== documentRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+    if (!this.#isDiscoverRef(controlRef) && latest.observation.controlRef !== controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+    return { ok: true };
+  }
+
+  #leaseMatches(lease: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string }>, target: LocalSemanticTarget, documentRef: string, controlRef: string): boolean {
+    return lease.target.windowHandle === target.windowHandle && lease.target.processId === target.processId && lease.target.processStartUtcTicks === target.processStartUtcTicks && lease.target.app.toUpperCase() === target.app.toUpperCase() && lease.documentRef === documentRef && lease.controlRef === controlRef;
+  }
+
   async inspect(target: LocalSemanticTarget, documentRef: string, controlRef: string, expectedIdentity?: string): Promise<LocalUiaResult<LocalSemanticObservation>> {
-    const route = this.#routeDecision("inspect", "inspect", target);
+    const route = this.#routeDecision("inspect", target);
     if (!route.ok) return route;
     if (!bounded(documentRef) || !bounded(controlRef)) return { ok: false, code: "LOCAL_SEMANTIC_REFERENCE_INVALID", stage: "local-uia" };
     try {
       const observation = await this.#port.inspect({ ...this.#base(target, documentRef, controlRef), deadlineMonoMs: this.#now() + 5_000 });
       if (!isObservation(observation)) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_INVALID", stage: "verification" };
       if (observation.targetIdentity !== targetIdentity(target) || (expectedIdentity && observation.targetIdentity !== expectedIdentity)) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_MISMATCH", stage: "verification" };
+      if (!this.#validReference(observation.documentRef) || !this.#validReference(observation.controlRef)) return { ok: false, code: "LOCAL_EDITOR_IDENTITY_MISSING", stage: "verification" };
       if (!hex64.test(observation.valueDigest) || !hex64.test(observation.ancestryDigest)) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_INVALID", stage: "verification" };
-      return { ok: true, value: Object.freeze({ ...observation }) };
+      if (observation.expiresAtMonoMs <= observation.observedAtMonoMs) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_INVALID", stage: "verification" };
+      if (observation.expiresAtMonoMs <= this.#now()) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_STALE", stage: "verification" };
+      // Explicit document/control requests must resolve to the same opaque identity;
+      // a different identity means the target changed (for example a switched tab).
+      if (!this.#isDiscoverRef(documentRef) && observation.documentRef !== documentRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+      if (!this.#isDiscoverRef(controlRef) && observation.controlRef !== controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+      const frozen = Object.freeze({ ...observation });
+      this.#lastObservation = Object.freeze({ targetIdentity: frozen.targetIdentity, observation: frozen });
+      recordObservationRouteFacts(this.#route, frozen);
+      return { ok: true, value: frozen };
     } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "local-uia" }; }
   }
 
   async reserve(grant: ReservationGrant, reservationTarget: ReservationTarget, target: LocalSemanticTarget, documentRef: string, controlRef: string, text: string): Promise<LocalUiaResult<Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; observation: LocalSemanticObservation }>>> {
-    const route = this.#routeDecision("reserve", "lifecycle", target);
+    const route = this.#routeDecision("reserve", target);
     if (!route.ok) return route;
     if (this.#lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_EXISTS", stage: "reservation" };
+    if (!this.#validReference(documentRef) || !this.#validReference(controlRef)) return { ok: false, code: "LOCAL_SEMANTIC_REFERENCE_INVALID", stage: "reservation" };
+    const binding = this.#assertObservationBinding(target, documentRef, controlRef);
+    if (!binding.ok) return binding;
+    if (!this.#validText(text)) return { ok: false, code: "LOCAL_SEMANTIC_TEXT_INVALID", stage: "reservation" };
+    // Resolve and validate one concrete empty editor before acquiring any reservation or exclusion.
+    const pre = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
+    if (!pre.ok) return pre;
+    const preEligible = this.#eligible(pre.value);
+    if (!preEligible.ok) return preEligible;
+    if (!pre.value.empty || pre.value.valueLength !== 0) return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "verification" };
+    let reservationAcquired = false;
+    const releaseAcquiredReservation = async (): Promise<boolean> => {
+      if (!reservationAcquired || !this.#reservation) return true;
+      reservationAcquired = false;
+      this.#reservationTargetRef = undefined;
+      const released = await this.#reservation.releaseAndVerify("cancel").catch(() => undefined);
+      return released?.ok === true;
+    };
     if (this.#reservation) {
       const acquired = await this.#reservation.acquire(grant, reservationTarget);
       if (!acquired.ok) return { ok: false, code: acquired.code, stage: "reservation" };
+      reservationAcquired = true;
+      // The driver owns the accepted grant targetRef (structured in production, hash in legacy fixtures).
+      this.#reservationTargetRef = grant.targetRef;
     }
-    if (!this.#validText(text)) return { ok: false, code: "LOCAL_SEMANTIC_TEXT_INVALID", stage: "reservation" };
     const leaseId = randomBytes(32).toString("hex");
     const leaseGeneration = 1;
-    const actionDigest = createHash("sha256").update(JSON.stringify([LOCAL_SEMANTIC_PROTOCOL_VERSION, this.#session, this.#environment, target.app.toUpperCase(), target.processId, target.processStartUtcTicks, target.windowHandle, documentRef, controlRef, leaseId, leaseGeneration, text]), "utf8").digest("hex");
+    const deadlineMonoMs = this.#now() + 5_000;
+    const actionDigest = createHash("sha256").update(JSON.stringify([LOCAL_SEMANTIC_PROTOCOL_VERSION, this.#session, this.#environment, target.app.toUpperCase(), target.processId, target.processStartUtcTicks, target.windowHandle, documentRef, controlRef, leaseId, leaseGeneration, text, deadlineMonoMs]), "utf8").digest("hex");
+    const request: LocalUiaPortRequest = { session: this.#session, owner: this.#owner, environment: this.#environment, target, documentRef, controlRef, leaseId, leaseGeneration, actionDigest, deadlineMonoMs };
+    const refuseAfterDispatch = async (result: { ok: false; code: string; stage: string }): Promise<LocalUiaResult<never>> => {
+      await this.#port.release(request).catch(() => undefined);
+      const cleanup = await releaseAcquiredReservation();
+      return cleanup ? result : { ok: false, code: "LOCAL_SEMANTIC_RESERVATION_CLEANUP_UNCERTAIN", stage: "reservation" };
+    };
     try {
-      const request: LocalUiaPortRequest = { session: this.#session, owner: this.#owner, environment: this.#environment, target, documentRef, controlRef, leaseId, leaseGeneration, actionDigest, deadlineMonoMs: this.#now() + 5_000 };
       const reserved = await this.#port.reserve(request);
       const ack = reserved.ack;
       if (ack.leaseId !== leaseId || ack.leaseGeneration !== leaseGeneration || ack.targetIdentity !== targetIdentity(target) || ack.documentRef !== documentRef || ack.controlRef !== controlRef || !(ack.expiresAtMonoMs > this.#now()) || !Array.isArray(ack.surfaces) || ack.surfaces.length === 0) {
-        await this.#port.release(request).catch(() => undefined);
-        return { ok: false, code: "LOCAL_SEMANTIC_ACK_MISMATCH", stage: "reservation" };
+        return refuseAfterDispatch({ ok: false, code: "LOCAL_SEMANTIC_ACK_MISMATCH", stage: "reservation" });
       }
       const observation = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
-      if (!observation.ok) { await this.#port.release(request).catch(() => undefined); return observation; }
+      if (!observation.ok) return refuseAfterDispatch(observation);
       const eligible = this.#eligible(observation.value);
-      if (!eligible.ok) { await this.#port.release(request).catch(() => undefined); return eligible; }
-      if (!observation.value.empty || observation.value.valueLength !== 0) { await this.#port.release(request).catch(() => undefined); return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "verification" }; }
-      this.#lease = Object.freeze({ leaseId, leaseGeneration, actionDigest, target, documentRef, controlRef });
+      if (!eligible.ok) return refuseAfterDispatch(eligible);
+      if (!observation.value.empty || observation.value.valueLength !== 0) return refuseAfterDispatch({ ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "verification" });
+      if (observation.value.ancestryDigest !== pre.value.ancestryDigest) return refuseAfterDispatch({ ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" });
+      this.#lease = Object.freeze({ leaseId, leaseGeneration, actionDigest, target, documentRef, controlRef, ancestryDigest: observation.value.ancestryDigest, expiresAtMonoMs: ack.expiresAtMonoMs });
       return { ok: true, value: Object.freeze({ leaseId, leaseGeneration, actionDigest, observation: observation.value }) };
-    } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "reservation" }; }
+    } catch {
+      await this.#port.release(request).catch(() => undefined);
+      const cleanup = await releaseAcquiredReservation();
+      return { ok: false, code: cleanup ? "LOCAL_SEMANTIC_WORKER_UNAVAILABLE" : "LOCAL_SEMANTIC_RESERVATION_CLEANUP_UNCERTAIN", stage: "reservation" };
+    }
   }
 
   #eligible(observation: LocalSemanticObservation): { ok: true } | { ok: false; code: string; stage: string } {
@@ -183,7 +253,7 @@ export class LocalUiaBackend {
     if (observation.modal) return { ok: false, code: "LOCAL_MODAL_PRESENT", stage: "verification" };
     if (!bounded(observation.controlType)) return { ok: false, code: "LOCAL_EDITOR_IDENTITY_MISSING", stage: "verification" };
     if (!hex64.test(observation.controlRef) || !hex64.test(observation.documentRef)) return { ok: false, code: "LOCAL_EDITOR_IDENTITY_MISSING", stage: "verification" };
-    if (observation.valueLength === 0 && !observation.empty) return { ok: false, code: "LOCAL_EDITOR_STATE_INVALID", stage: "verification" };
+    if (observation.empty !== (observation.valueLength === 0)) return { ok: false, code: "LOCAL_EDITOR_STATE_INVALID", stage: "verification" };
     if (!observation.writable) return { ok: false, code: "LOCAL_EDITOR_NOT_WRITABLE", stage: "verification" };
     return { ok: true };
   }
@@ -196,17 +266,21 @@ export class LocalUiaBackend {
 
   /** Set literal text in one confirmed-empty editor, then re-resolve and compare the full value. */
   async setEmptyText(operationInput: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; text: string; expectedValue?: string }>): Promise<LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>> {
-    const route = this.#routeDecision("act-set-empty-text", "set-empty-text", operationInput.target);
+    const route = this.#routeDecision("act-set-empty-text", operationInput.target);
     if (!route.ok) return route;
     const lease = this.#lease;
     if (!lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "acting" };
-    if (lease.target.windowHandle !== operationInput.target.windowHandle || lease.target.processId !== operationInput.target.processId || lease.target.processStartUtcTicks !== operationInput.target.processStartUtcTicks || lease.target.app.toUpperCase() !== operationInput.target.app.toUpperCase() || lease.documentRef !== operationInput.documentRef || lease.controlRef !== operationInput.controlRef) {
+    if (!this.#leaseMatches(lease, operationInput.target, operationInput.documentRef, operationInput.controlRef)) {
       return { ok: false, code: "LOCAL_SEMANTIC_LEASE_SCOPE_MISMATCH", stage: "acting" };
     }
+    if (this.#now() >= lease.expiresAtMonoMs) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_EXPIRED", stage: "acting" };
+    const binding = this.#assertObservationBinding(operationInput.target, operationInput.documentRef, operationInput.controlRef);
+    if (!binding.ok) return binding;
     if (!this.#validText(operationInput.text)) return { ok: false, code: "LOCAL_SEMANTIC_TEXT_INVALID", stage: "acting" };
     if (operationInput.expectedValue !== undefined && operationInput.expectedValue !== "") return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "acting" };
+    const reservationTargetRef = this.#reservationTargetRef ?? targetIdentity(operationInput.target);
     if (this.#reservation) {
-      const current = this.#reservation.assertCurrent({ generation: this.#route.generation, environmentId: this.#environment, targetRef: targetIdentity(operationInput.target), documentRef: operationInput.documentRef, controlRef: operationInput.controlRef });
+      const current = this.#reservation.assertCurrent({ generation: this.#route.generation, environmentId: this.#environment, targetRef: reservationTargetRef, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef });
       if (!current.ok) return { ok: false, code: current.code, stage: "acting" };
     }
     // Fresh pre-dispatch observation must still prove one empty, writable, non-password editor.
@@ -215,52 +289,80 @@ export class LocalUiaBackend {
     const eligible = this.#eligible(before.value);
     if (!eligible.ok) return eligible;
     if (!before.value.empty || before.value.valueLength !== 0) return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "acting" };
-    const run = async () => {
+    if (before.value.ancestryDigest !== lease.ancestryDigest) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "acting" };
+    const run = async (): Promise<LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>> => {
       const request = { ...this.#base(operationInput.target, operationInput.documentRef, operationInput.controlRef), text: operationInput.text, expectedValue: "", deadlineMonoMs: this.#now() + 5_000 };
-      const acted = await this.#port.actSetEmptyText({ ...request, text: operationInput.text });
-      if (!acted.dispatched) return { ok: false as const, code: "LOCAL_SEMANTIC_NOT_DISPATCHED", stage: "acting" };
+      let acted: Awaited<ReturnType<LocalUiaExecutionPort["actSetEmptyText"]>>;
+      try { acted = await this.#port.actSetEmptyText({ ...request, text: operationInput.text }); }
+      catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "acting" }; }
+      if (!acted.dispatched) return { ok: false, code: "LOCAL_SEMANTIC_NOT_DISPATCHED", stage: "acting" };
       // Re-resolve and compare the complete value independently; never replay a timeout.
       const after = await this.inspect(operationInput.target, operationInput.documentRef, operationInput.controlRef, targetIdentity(operationInput.target));
-      if (!after.ok) return { ok: false as const, code: "LOCAL_VERIFY_OBSERVATION_FAILED", stage: "verification" };
+      if (!after.ok) return { ok: false, code: after.code === "LOCAL_DOCUMENT_IDENTITY_CHANGED" || after.code === "LOCAL_SEMANTIC_OBSERVATION_STALE" ? after.code : "LOCAL_VERIFY_OBSERVATION_FAILED", stage: "verification" };
+      const afterEligible = this.#eligible(after.value);
+      if (!afterEligible.ok) return afterEligible;
+      if (after.value.documentRef !== lease.documentRef || after.value.controlRef !== lease.controlRef || after.value.ancestryDigest !== before.value.ancestryDigest) {
+        return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+      }
       const compared = await this.#port.compare({ ...this.#base(operationInput.target, operationInput.documentRef, operationInput.controlRef), compareValue: operationInput.text, deadlineMonoMs: this.#now() + 5_000 });
+      if (compared.documentRef !== lease.documentRef || compared.controlRef !== lease.controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
       const digest = createHash("sha256").update(operationInput.text, "utf8").digest("hex");
-      if (!compared.matches || compared.valueDigest !== digest || compared.length !== [...operationInput.text].length || compared.valueDigest !== after.value.valueDigest || after.value.controlRef !== operationInput.controlRef || after.value.documentRef !== operationInput.documentRef) {
-        return { ok: false as const, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
+      if (!compared.matches || compared.valueDigest !== digest || compared.length !== [...operationInput.text].length || compared.valueDigest !== after.value.valueDigest) {
+        return { ok: false, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
       }
       const verified = await this.#port.verify({ ...this.#base(operationInput.target, operationInput.documentRef, operationInput.controlRef), expectedValue: operationInput.text, deadlineMonoMs: this.#now() + 5_000 });
-      if (!verified.verified || !verified.matches || verified.valueDigest !== digest || verified.length !== [...operationInput.text].length) return { ok: false as const, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
-      return { ok: true as const, value: Object.freeze({ verified: true as const, valueDigest: digest, length: [...operationInput.text].length, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef }) };
+      if (!verified.verified || !verified.matches || verified.valueDigest !== digest || verified.length !== [...operationInput.text].length) return { ok: false, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
+      return { ok: true, value: Object.freeze({ verified: true as const, valueDigest: digest, length: [...operationInput.text].length, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef }) };
     };
     if (this.#reservation) {
-      const ran = await this.#reservation.runExclusive(async () => run(), { expected: { generation: this.#route.generation, environmentId: this.#environment, targetRef: targetIdentity(operationInput.target), documentRef: operationInput.documentRef, controlRef: operationInput.controlRef } });
-      if (!ran.ok) {
-        if (ran.code === "RESERVATION_VERIFY_FAILED") {
-          // runExclusive only treats a thrown verification error as failure; our run
-          // returns a typed refusal that must preserve its own code.
-        }
-        return { ok: false, code: ran.code, stage: "reservation" };
-      }
+      const ran = await this.#reservation.runExclusive(async () => run(), { expected: { generation: this.#route.generation, environmentId: this.#environment, targetRef: reservationTargetRef, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef } });
+      if (!ran.ok) return { ok: false, code: ran.code, stage: "reservation" };
       return typeof ran.value === "object" && ran.value !== null && "ok" in (ran.value as object) ? (ran.value as LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>) : ran.value as LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>;
     }
     return run();
   }
 
+  #verificationLease(target: LocalSemanticTarget, documentRef: string, controlRef: string): { ok: true; lease: LocalSemanticLease } | { ok: false; code: string; stage: string } {
+    const lease = this.#lease;
+    if (!lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "verification" };
+    if (!this.#leaseMatches(lease, target, documentRef, controlRef)) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_SCOPE_MISMATCH", stage: "verification" };
+    if (this.#now() >= lease.expiresAtMonoMs) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_EXPIRED", stage: "verification" };
+    const binding = this.#assertObservationBinding(target, documentRef, controlRef);
+    if (!binding.ok) return binding;
+    return { ok: true, lease };
+  }
+
   async compare(target: LocalSemanticTarget, documentRef: string, controlRef: string, compareValue: string): Promise<LocalUiaResult<Readonly<{ matches: boolean; empty: boolean; valueDigest: string; length: number }>>> {
-    const route = this.#routeDecision("compare", "inspect", target);
+    const route = this.#routeDecision("compare", target);
     if (!route.ok) return route;
-    if (!this.#lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "verification" };
+    const scoped = this.#verificationLease(target, documentRef, controlRef);
+    if (!scoped.ok) return scoped;
+    const fresh = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
+    if (!fresh.ok) return fresh;
+    const eligible = this.#eligible(fresh.value);
+    if (!eligible.ok) return eligible;
+    if (fresh.value.ancestryDigest !== scoped.lease.ancestryDigest) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
     try {
       const result = await this.#port.compare({ ...this.#base(target, documentRef, controlRef), compareValue, deadlineMonoMs: this.#now() + 5_000 });
+      if (result.documentRef !== scoped.lease.documentRef || result.controlRef !== scoped.lease.controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+      if (result.valueDigest !== fresh.value.valueDigest || result.length !== fresh.value.valueLength) return { ok: false, code: "LOCAL_SEMANTIC_VERIFICATION_MISMATCH", stage: "verification" };
       return { ok: true, value: Object.freeze({ matches: result.matches, empty: result.empty, valueDigest: result.valueDigest, length: result.length }) };
     } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "verification" }; }
   }
 
   async verify(target: LocalSemanticTarget, documentRef: string, controlRef: string, expectedValue: string): Promise<LocalUiaResult<Readonly<{ verified: boolean; matches: boolean; empty: boolean; valueDigest: string; length: number }>>> {
-    const route = this.#routeDecision("verify", "inspect", target);
+    const route = this.#routeDecision("verify", target);
     if (!route.ok) return route;
-    if (!this.#lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "verification" };
+    const scoped = this.#verificationLease(target, documentRef, controlRef);
+    if (!scoped.ok) return scoped;
+    const fresh = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
+    if (!fresh.ok) return fresh;
+    const eligible = this.#eligible(fresh.value);
+    if (!eligible.ok) return eligible;
+    if (fresh.value.ancestryDigest !== scoped.lease.ancestryDigest) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
     try {
       const result = await this.#port.verify({ ...this.#base(target, documentRef, controlRef), expectedValue, deadlineMonoMs: this.#now() + 5_000 });
+      if (result.valueDigest !== fresh.value.valueDigest || result.length !== fresh.value.valueLength) return { ok: false, code: "LOCAL_SEMANTIC_VERIFICATION_MISMATCH", stage: "verification" };
       return { ok: true, value: Object.freeze({ verified: result.verified, matches: result.matches, empty: result.empty, valueDigest: result.valueDigest, length: result.length }) };
     } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "verification" }; }
   }
@@ -271,7 +373,11 @@ export class LocalUiaBackend {
     if (this.#reservation) this.#reservation.fence("cancel");
     try {
       const result = await this.#port.cancel({ ...this.#base(lease.target, lease.documentRef, lease.controlRef), deadlineMonoMs: this.#now() + 2_000 });
-      return { ok: true, value: Object.freeze({ cancelled: result.cancelled === true }) };
+      if (result.cancelled !== true) return { ok: false, code: "LOCAL_SEMANTIC_CANCEL_UNCERTAIN", stage: "releasing" };
+      this.#lease = undefined;
+      this.#reservationTargetRef = undefined;
+      this.#lastObservation = undefined;
+      return { ok: true, value: Object.freeze({ cancelled: true }) };
     } catch { return { ok: false, code: "LOCAL_SEMANTIC_CANCEL_UNCERTAIN", stage: "releasing" }; }
   }
 
@@ -282,6 +388,8 @@ export class LocalUiaBackend {
       const released = await this.#port.release({ ...this.#base(lease.target, lease.documentRef, lease.controlRef), deadlineMonoMs: this.#now() + 5_000 });
       if (released.released !== true || released.verified !== true) return { ok: false, code: "LOCAL_SEMANTIC_RELEASE_UNCERTAIN", stage: "releasing" };
       this.#lease = undefined;
+      this.#reservationTargetRef = undefined;
+      this.#lastObservation = undefined;
       return { ok: true, value: Object.freeze({ released: true as const, targetUsable: released.targetUsable === true, heldInput: false as const }) };
     } catch { return { ok: false, code: "LOCAL_SEMANTIC_RELEASE_UNCERTAIN", stage: "releasing" }; }
   }
@@ -339,7 +447,7 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
       target: input.target, documentRef: input.documentRef, controlRef: input.controlRef,
       deadlineMonoMs: input.deadlineMonoMs ?? this.#now() + this.#timeoutMs,
       ...(input.leaseId ? { leaseId: input.leaseId } : {}),
-      ...(input.leaseGeneration !== undefined ? { leaseGeneration: input.leaseGeneration } : {}),
+      ...(input.leaseGeneration === undefined ? {} : { leaseGeneration: input.leaseGeneration }),
       ...(input.actionDigest ? { actionDigest: input.actionDigest } : {}),
       ...(payload ? { payload } : {}),
     };

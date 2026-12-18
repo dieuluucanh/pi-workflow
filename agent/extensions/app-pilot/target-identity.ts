@@ -148,7 +148,7 @@ const PACKAGE_PUBLISHER = /^[^\x00-\x1f\x7f]{1,512}$/u;
 export function packageIdentityDigest(packageFullName: string, packageFamily: string, applicationUserModelId: string, packagePublisher: string): string {
   return createHash("sha256").update(`${APP_PILOT_PACKAGE_DIGEST_DOMAIN}\0${packageFullName}\0${packageFamily}\0${applicationUserModelId}\0${packagePublisher}`, "utf8").digest("hex");
 }
-const OPERATIONS = new Set(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "wait", "close", "detach", "navigate", "submit", "delete", "download"]);
+const OPERATIONS = new Set(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "setText", "wait", "close", "detach", "navigate", "submit", "delete", "download"]);
 /** Operations a bounded fixture may never authorize; the consent policy refuses them too. */
 const FORBIDDEN_OPERATIONS = new Set(["shell", "configuration"]);
 const AUTHORIZE_SCOPE_DEFAULTS = Object.freeze({

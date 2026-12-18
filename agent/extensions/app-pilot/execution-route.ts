@@ -10,6 +10,7 @@
  * leases from this module.
  */
 import { randomBytes } from "node:crypto";
+import { localRouteForOperation } from "./local-route-mapping.ts";
 
 export const EXECUTION_ROUTE_CONTRACT_VERSION = 1 as const;
 
@@ -79,6 +80,9 @@ export type RouteFacts = Readonly<{
   targetRef?: string;
   environmentId?: string;
   generation?: string;
+  /** Host-resolved opaque semantic document/control references; never part of the support key. */
+  documentRef?: string;
+  controlRef?: string;
 }>;
 
 export type RouteContext = RouteFacts;
@@ -95,6 +99,7 @@ const SUPPORT_KEY_FIELDS = [
   "method", "hostBuild", "workerBuild", "os", "app", "controlClass", "controlVersion",
   "operation", "semantics", "exclusionMethod",
 ] as const;
+const CONTEXT_FACT_FIELDS = ["hostBuild", "workerBuild", "os", "app", "controlClass", "controlVersion", "exclusionMethod"] as const;
 const SUPPORT_ENTRY_FIELDS = [...SUPPORT_KEY_FIELDS, "state", "proof"] as const;
 const PROOF_FIELDS = ["verified", "observedAt", "evidenceRevision", "target", "environmentId", "isolationVerified", "disposableTarget", "recordedConsent"] as const;
 
@@ -182,65 +187,172 @@ export class ExecutionRouteLedger {
   }
 }
 
-function methodForNeed(need: Need, context: RouteContext): { ok: true; method: Method } | { ok: false; code: string } {
-  if (!isObject(need) || !PLACES.includes(need.place) || !SEMANTICS.includes(need.semantics)) return { ok: false, code: "EXECUTION_ROUTE_NEED_INVALID" };
-  for (const key of ["operation", "targetRef", "environmentId", "generation"] as const) if (!factString(need[key])) return { ok: false, code: "EXECUTION_ROUTE_NEED_INVALID" };
-  if (context.environmentId !== undefined && need.environmentId !== context.environmentId) return { ok: false, code: "EXECUTION_ROUTE_ENVIRONMENT_MISMATCH" };
-  if (context.generation !== undefined && need.generation !== context.generation) return { ok: false, code: "EXECUTION_ROUTE_GENERATION_MISMATCH" };
-  if (context.targetRef !== undefined && need.targetRef !== context.targetRef) return { ok: false, code: "EXECUTION_ROUTE_TARGET_MISMATCH" };
-  if (need.place === "existing-local") return { ok: true, method: "local-uia" };
-  return { ok: true, method: "worker-ui" };
+const DETAIL_FIELD = /^[A-Za-z0-9_.:-]{1,160}$/u;
+const DETAIL_VALUE_LIMIT = 96;
+const DETAIL_KEY_LIMIT = 24;
+type DetailFact = string | boolean;
+
+function detailFact(value: unknown): DetailFact | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string" && value.length > 0 && value.length <= 160 && DETAIL_FIELD.test(value)) return value.slice(0, DETAIL_VALUE_LIMIT);
+  return undefined;
+}
+
+/** Bounded, path-free actual facts for one denial; invalid or unbounded values are omitted. */
+function actualRouteFacts(need: unknown, context: unknown, extra: Readonly<Record<string, unknown>> = {}): Record<string, DetailFact> {
+  const actual: Record<string, DetailFact> = {};
+  const put = (key: string, value: unknown) => {
+    if (Object.keys(actual).length >= DETAIL_KEY_LIMIT) return;
+    const bounded = detailFact(value);
+    if (bounded !== undefined) actual[key] = bounded;
+  };
+  if (isObject(context)) {
+    for (const key of [...CONTEXT_FACT_FIELDS, "liveAuthority", "evidenceRevision", "documentRef", "controlRef"] as const) put(key, context[key]);
+  }
+  if (isObject(need)) {
+    for (const key of ["operation", "semantics", "targetRef", "environmentId", "generation"] as const) put(key, need[key]);
+  }
+  for (const [key, value] of Object.entries(extra)) put(key, value);
+  return actual;
+}
+
+function routeDenial(code: string, info: Readonly<{ missing?: readonly string[]; mismatched?: readonly string[]; expected?: Readonly<Record<string, DetailFact>>; actual?: Readonly<Record<string, DetailFact>> }>): Decision {
+  const infoKey = (key: string) => /^[A-Za-z0-9_.:-]{1,64}$/u.test(key);
+  const missing = [...new Set(info.missing ?? [])].filter(infoKey).sort().slice(0, DETAIL_KEY_LIMIT);
+  const mismatched = [...new Set(info.mismatched ?? [])].filter(infoKey).sort().slice(0, DETAIL_KEY_LIMIT);
+  const detail: Record<string, unknown> = {};
+  if (missing.length) detail.missing = missing;
+  if (mismatched.length) detail.mismatched = mismatched;
+  if (info.expected && Object.keys(info.expected).length) detail.expected = info.expected;
+  if (info.actual && Object.keys(info.actual).length) detail.actual = info.actual;
+  const text = JSON.stringify(detail);
+  return { allowed: false, code, stage: "execution-route", ...(text === "{}" ? {} : { detail: text }) };
+}
+
+function nearestSupportEntry(key: SupportKey, ledger: ExecutionRouteLedger): { entry: SupportEntry; mismatched: string[] } | undefined {
+  const entries = ledger.entries();
+  if (!entries.length) return undefined;
+  const sameOperation = entries.filter((entry) => entry.method === key.method && entry.operation === key.operation && entry.semantics === key.semantics);
+  const sameMethod = entries.filter((entry) => entry.method === key.method);
+  let pool = entries;
+  if (sameOperation.length) pool = sameOperation;
+  else if (sameMethod.length) pool = sameMethod;
+  let best: { entry: SupportEntry; mismatched: string[] } | undefined;
+  for (const entry of pool) {
+    const mismatched = SUPPORT_KEY_FIELDS.filter((field) => String((entry as Record<string, unknown>)[field]) !== String((key as Record<string, unknown>)[field]));
+    if (!best || mismatched.length < best.mismatched.length) best = { entry, mismatched };
+  }
+  return best;
 }
 
 /**
  * Pure decision for one requested action. Both the static support key and the
  * live host facts must match; a qualified worker never unlocks a local action
  * because the method is derived from the requested place, not the backend.
+ * Denial detail carries only bounded missing/mismatched key fields and actual
+ * fact identifiers (never raw paths, text, titles or secrets).
  */
 export function decideExecutionRoute(need: Need, context: RouteContext, ledger: ExecutionRouteLedger): Decision {
-  const stage = "execution-route";
-  if (!isObject(context) || typeof context !== "object") return { allowed: false, code: "EXECUTION_ROUTE_CONTEXT_MISSING", stage };
-  for (const key of ["hostBuild", "workerBuild", "os", "app", "controlClass", "controlVersion", "exclusionMethod"] as const) {
-    if (!factString(context[key])) return { allowed: false, code: "EXECUTION_ROUTE_CONTEXT_MISSING", stage, detail: key };
+  if (!isObject(context)) return routeDenial("EXECUTION_ROUTE_CONTEXT_MISSING", { missing: ["context"], actual: actualRouteFacts(need, context) });
+  const missingContext = CONTEXT_FACT_FIELDS.filter((key) => !factString(context[key]));
+  if (missingContext.length) return routeDenial("EXECUTION_ROUTE_CONTEXT_MISSING", { missing: missingContext, actual: actualRouteFacts(need, context) });
+  if (!isObject(need)) return routeDenial("EXECUTION_ROUTE_NEED_INVALID", { missing: ["need"], actual: actualRouteFacts(need, context) });
+  const missingNeed: string[] = [];
+  if (!PLACES.includes((need as Partial<Need>).place as Place)) missingNeed.push("place");
+  if (!SEMANTICS.includes((need as Partial<Need>).semantics as Semantics)) missingNeed.push("semantics");
+  for (const key of ["operation", "targetRef", "environmentId", "generation"] as const) if (!factString(need[key])) missingNeed.push(key);
+  if (missingNeed.length) return routeDenial("EXECUTION_ROUTE_NEED_INVALID", { missing: missingNeed, actual: actualRouteFacts(need, context) });
+  if (context.environmentId !== undefined && need.environmentId !== context.environmentId) {
+    const expected = detailFact(context.environmentId);
+    return routeDenial("EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", { mismatched: ["environmentId"], ...(expected === undefined ? {} : { expected: { environmentId: expected } }), actual: actualRouteFacts(need, context) });
   }
-  const derived = methodForNeed(need, context);
-  if (!derived.ok) return { allowed: false, code: derived.code, stage };
-  const { method } = derived;
+  if (context.generation !== undefined && need.generation !== context.generation) {
+    const expected = detailFact(context.generation);
+    return routeDenial("EXECUTION_ROUTE_GENERATION_MISMATCH", { mismatched: ["generation"], ...(expected === undefined ? {} : { expected: { generation: expected } }), actual: actualRouteFacts(need, context) });
+  }
+  if (context.targetRef !== undefined && need.targetRef !== context.targetRef) {
+    const expected = detailFact(context.targetRef);
+    return routeDenial("EXECUTION_ROUTE_TARGET_MISMATCH", { mismatched: ["targetRef"], ...(expected === undefined ? {} : { expected: { targetRef: expected } }), actual: actualRouteFacts(need, context) });
+  }
+  const method: Method = need.place === "existing-local" ? "local-uia" : "worker-ui";
   const key: SupportKey = {
     method, hostBuild: context.hostBuild, workerBuild: context.workerBuild, os: context.os,
     app: context.app, controlClass: context.controlClass, controlVersion: context.controlVersion,
     operation: need.operation, semantics: need.semantics, exclusionMethod: context.exclusionMethod,
   };
+  const actualWithMethod = actualRouteFacts(need, context, { method });
   const entry = ledger.lookup(key);
-  if (!entry) return { allowed: false, code: "CONCURRENT_USE_UNSUPPORTED", stage, detail: "no qualified support key" };
-  if (entry.state === "unsupported") return { allowed: false, code: "CONCURRENT_USE_UNSUPPORTED", stage };
-  if (context.liveAuthority !== true) return { allowed: false, code: "EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED", stage };
+  if (!entry) {
+    const nearest = nearestSupportEntry(key, ledger);
+    if (!nearest) return routeDenial("CONCURRENT_USE_UNSUPPORTED", { missing: [...SUPPORT_KEY_FIELDS], actual: actualWithMethod });
+    const expected: Record<string, DetailFact> = {};
+    for (const field of nearest.mismatched) {
+      const value = detailFact((nearest.entry as Record<string, unknown>)[field]);
+      if (value !== undefined) expected[field] = value;
+    }
+    return routeDenial("CONCURRENT_USE_UNSUPPORTED", { mismatched: nearest.mismatched, ...(Object.keys(expected).length ? { expected } : {}), actual: actualWithMethod });
+  }
+  if (entry.state === "qualified" && (context.hostBuild === "unreported" || context.workerBuild === "unreported")) {
+    return routeDenial("EXECUTION_ROUTE_CONTEXT_MISSING", { missing: ["hostBuild", "workerBuild"].filter((key) => context[key as "hostBuild" | "workerBuild"] === "unreported"), expected: { hostBuild: "verified-manifest-digest", workerBuild: "verified-manifest-digest" }, actual: actualWithMethod });
+  }
+  if (entry.state === "unsupported") return routeDenial("CONCURRENT_USE_UNSUPPORTED", { mismatched: ["state"], expected: { state: "qualified" }, actual: { ...actualWithMethod, state: entry.state } });
+  if (context.liveAuthority !== true) return routeDenial("EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED", { mismatched: ["liveAuthority"], expected: { liveAuthority: true }, actual: { ...actualWithMethod, liveAuthority: false } });
   if (method === "worker-ui") {
     // A worker route is admitted only with an independently verified isolation fact,
     // operator-approved disposable data and an approved worker environment.
-    if (context.isolationVerified !== true) return { allowed: false, code: "WORKER_ISOLATION_UNVERIFIED", stage };
-    if (context.disposableTarget !== true) return { allowed: false, code: "WORKER_TARGET_NOT_DISPOSABLE", stage };
+    if (context.isolationVerified !== true) return routeDenial("WORKER_ISOLATION_UNVERIFIED", { mismatched: ["isolationVerified"], expected: { isolationVerified: true }, actual: { ...actualWithMethod, isolationVerified: false } });
+    if (context.disposableTarget !== true) return routeDenial("WORKER_TARGET_NOT_DISPOSABLE", { mismatched: ["disposableTarget"], expected: { disposableTarget: true }, actual: { ...actualWithMethod, disposableTarget: false } });
   }
   if (entry.state === "experimental") {
     // Experimental routes are confined to an explicit test host with disposable
     // targets and recorded consent; they can never unlock production dispatch.
-    if (context.experimental !== true || context.disposableTarget !== true || context.recordedConsent !== true) {
-      return { allowed: false, code: "EXPERIMENTAL_ROUTE_NOT_AUTHORIZED", stage };
-    }
-    if (entry.proof.disposableTarget === false || entry.proof.recordedConsent === false) {
-      return { allowed: false, code: "EXPERIMENTAL_ROUTE_NOT_AUTHORIZED", stage };
+    const mismatched: string[] = [];
+    if (context.experimental !== true) mismatched.push("experimental");
+    if (context.disposableTarget !== true) mismatched.push("disposableTarget");
+    if (context.recordedConsent !== true) mismatched.push("recordedConsent");
+    if (entry.proof.disposableTarget === false) mismatched.push("proof.disposableTarget");
+    if (entry.proof.recordedConsent === false) mismatched.push("proof.recordedConsent");
+    if (mismatched.length) {
+      return routeDenial("EXPERIMENTAL_ROUTE_NOT_AUTHORIZED", {
+        mismatched,
+        expected: { experimental: true, disposableTarget: true, recordedConsent: true },
+        actual: {
+          ...actualWithMethod,
+          experimental: context.experimental === true,
+          disposableTarget: context.disposableTarget === true,
+          recordedConsent: context.recordedConsent === true,
+          ...(entry.proof.disposableTarget === false ? { "proof.disposableTarget": false } : {}),
+          ...(entry.proof.recordedConsent === false ? { "proof.recordedConsent": false } : {}),
+        },
+      });
     }
   }
   if (entry.state === "qualified") {
-    if (entry.proof.isolationVerified !== true && method === "worker-ui") return { allowed: false, code: "WORKER_ISOLATION_UNVERIFIED", stage };
-    if (context.evidenceRevision !== undefined && context.evidenceRevision !== entry.proof.evidenceRevision) {
-      return { allowed: false, code: "EXECUTION_ROUTE_EVIDENCE_MISMATCH", stage };
+    if (entry.proof.isolationVerified !== true && method === "worker-ui") {
+      return routeDenial("WORKER_ISOLATION_UNVERIFIED", { mismatched: ["proof.isolationVerified"], expected: { "proof.isolationVerified": true }, actual: { ...actualWithMethod, "proof.isolationVerified": false } });
     }
-    if (entry.proof.target !== undefined && entry.proof.target !== need.targetRef) return { allowed: false, code: "EXECUTION_ROUTE_TARGET_MISMATCH", stage };
-    if (entry.proof.environmentId !== undefined && entry.proof.environmentId !== need.environmentId) return { allowed: false, code: "EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", stage };
+    if (context.evidenceRevision !== undefined && context.evidenceRevision !== entry.proof.evidenceRevision) {
+      const expected = detailFact(entry.proof.evidenceRevision);
+      const actualRevision = detailFact(context.evidenceRevision);
+      return routeDenial("EXECUTION_ROUTE_EVIDENCE_MISMATCH", { mismatched: ["evidenceRevision"], ...(expected === undefined ? {} : { expected: { evidenceRevision: expected } }), actual: { ...actualWithMethod, ...(actualRevision === undefined ? {} : { evidenceRevision: actualRevision }) } });
+    }
+    if (entry.proof.target !== undefined && entry.proof.target !== need.targetRef) {
+      const expected = detailFact(entry.proof.target);
+      return routeDenial("EXECUTION_ROUTE_TARGET_MISMATCH", { mismatched: ["targetRef"], ...(expected === undefined ? {} : { expected: { targetRef: expected } }), actual: actualWithMethod });
+    }
+    if (entry.proof.environmentId !== undefined && entry.proof.environmentId !== need.environmentId) {
+      const expected = detailFact(entry.proof.environmentId);
+      return routeDenial("EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", { mismatched: ["environmentId"], ...(expected === undefined ? {} : { expected: { environmentId: expected } }), actual: actualWithMethod });
+    }
   }
-  if (entry.proof.target !== undefined && entry.proof.target !== need.targetRef) return { allowed: false, code: "EXECUTION_ROUTE_TARGET_MISMATCH", stage };
-  if (entry.proof.environmentId !== undefined && entry.proof.environmentId !== need.environmentId) return { allowed: false, code: "EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", stage };
+  if (entry.proof.target !== undefined && entry.proof.target !== need.targetRef) {
+    const expected = detailFact(entry.proof.target);
+    return routeDenial("EXECUTION_ROUTE_TARGET_MISMATCH", { mismatched: ["targetRef"], ...(expected === undefined ? {} : { expected: { targetRef: expected } }), actual: actualWithMethod });
+  }
+  if (entry.proof.environmentId !== undefined && entry.proof.environmentId !== need.environmentId) {
+    const expected = detailFact(entry.proof.environmentId);
+    return routeDenial("EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", { mismatched: ["environmentId"], ...(expected === undefined ? {} : { expected: { environmentId: expected } }), actual: actualWithMethod });
+  }
   const routeRef = createRouteRef(need, method, entry.proof.evidenceRevision);
   return { allowed: true, method, routeRef, evidenceRevision: entry.proof.evidenceRevision };
 }
@@ -292,9 +404,14 @@ export class ExecutionRouteAuthority {
 
   updateFacts(partial: Partial<RouteFacts>): void {
     if (this.#revoked) return;
-    const next = { ...this.#facts, ...partial } as RouteFacts;
-    if (JSON.stringify(next) !== JSON.stringify(this.#facts)) this.#revision += 1;
-    this.#facts = Object.freeze(next);
+    const next = { ...this.#facts } as Record<string, unknown>;
+    for (const [key, value] of Object.entries(partial)) {
+      if (value === undefined) delete next[key];
+      else next[key] = value;
+    }
+    this.#facts = Object.freeze(next as RouteFacts);
+    // Every host fact update invalidates previously minted route handles.
+    this.#revision += 1;
   }
 
   /** Invalidate every minted handle; a later action must be re-authorized. */
@@ -365,7 +482,7 @@ export function createExperimentalTestRouteAuthority(options: Readonly<{
   } as RouteFacts);
   const semantics = options.semantics ?? (options.includeAllForegroundSemantics === false ? (["inspect"] as const) : ["inspect", "set-empty-text", "keystrokes", "pointer", "lifecycle"] as const);
   const operations = options.operations ?? [
-    "observe", "capture", "probe", "startNativeHelper", "step-start", "launch",
+    "observe", "capture", "probe", "startNativeHelper", "launch",
     "focus", "wait", "close", "detach", "move", "click", "doubleClick", "rightClick",
     "drag", "scroll", "type", "chord", "reserve", "inspect", "act-set-empty-text",
     "set-empty-text", "compare", "verify", "cancel", "release",
@@ -390,10 +507,9 @@ export function createExperimentalTestRouteAuthority(options: Readonly<{
   return { authority: new ExecutionRouteAuthority({ ledger, generation: options.generation, facts }), ledger };
 }
 
-/** Semantics mapping for a concrete native input action. */
+/** Semantics mapping for a concrete input action (centralized existing-local table). */
 export function semanticsForInputAction(action: string): Semantics {
-  if (action === "focus" || action === "wait" || action === "close" || action === "detach") return "lifecycle";
+  if (action === "setText") return "set-empty-text";
   if (action === "type" || action === "chord") return "keystrokes";
-  if (action === "move" || action === "click" || action === "doubleClick" || action === "rightClick" || action === "drag" || action === "scroll") return "pointer";
-  return "keystrokes";
+  return localRouteForOperation(action)?.semantics ?? "keystrokes";
 }

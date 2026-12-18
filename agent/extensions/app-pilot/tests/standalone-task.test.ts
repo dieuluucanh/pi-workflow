@@ -15,6 +15,7 @@ import {
   APP_PILOT_UNCERTAIN_COOLDOWN_MS,
   AppPilotStandaloneTaskService,
   canonicalEffectAction,
+  hydrateAppPilotSimplePlan,
   type AppPilotStandaloneHostFacts,
 } from "../standalone-task.ts";
 import appPilotExtension, { createAppPilotExtensionForTest } from "../index.ts";
@@ -357,7 +358,7 @@ test("canonical one-use action: capture and input gates match their approval rec
   const wrongCoordinates = service.gateEffect({ effect: "native-action", operation: "click", input: clickB });
   assert.equal(wrongCoordinates.ok, false);
   if (!wrongCoordinates.ok) assert.equal(wrongCoordinates.code, "APPROVAL_ACTION_MISMATCH");
-  const callerMismatch = service.gateEffect({ effect: "native-action", operation: "click", input: clickA, exactAction: "native-input other step-open sha256:" + "0".repeat(64) });
+  const callerMismatch = service.gateEffect({ effect: "native-action", operation: "click", input: clickA, exactAction: `native-input other step-open sha256:${"0".repeat(64)}` });
   assert.equal(callerMismatch.ok, false);
   if (!callerMismatch.ok) assert.equal(callerMismatch.code, "APPROVAL_ACTION_MISMATCH");
   const inputGate = service.gateEffect({ effect: "native-action", operation: "click", input: clickA });
@@ -594,4 +595,27 @@ test("the direct record is bounded and keeps the newest attempts", () => {
   assert.equal(attempts.length, 32);
   assert.equal(attempts[0]!.sequence, 9);
   assert.equal(attempts[31]!.sequence, 40);
+});
+
+test("setText hydrates from a simple plan and canonicalizes bounded literal text without the Windows payload", () => {
+  const built = hydrateAppPilotSimplePlan({ goal: "Set literal text", steps: [{ description: "Observe then set literal text", actions: ["observe", "setText"] }] }, TARGET, DESTINATION);
+  assert.equal(built.ok, true, built.ok ? "" : built.code);
+  if (built.ok) {
+    assert.deepEqual(built.value.steps[0]!.actionCeiling, ["observe", "setText"]);
+    assert.deepEqual(built.value.steps[0]!.effectCeiling, ["capture", "native-action"]);
+  }
+  const missingObserve = hydrateAppPilotSimplePlan({ goal: "Set literal text", steps: [{ description: "Set literal text", actions: ["setText"] }] }, TARGET, DESTINATION);
+  assert.equal(missingObserve.ok, false);
+  if (!missingObserve.ok) assert.equal(missingObserve.code, "PLAN_STEP_VIEW_SOURCE_MISSING");
+  const plan = { revisionKey: `plan-fixture@r1#sha256:${"c".repeat(64)}`, destination: DESTINATION } as never;
+  const textA = { action: "setText" as const, text: "token-A" };
+  const textB = { action: "setText" as const, text: "token-B" };
+  const canonicalA = canonicalEffectAction(plan, "native-action", "setText", "step-open", textA);
+  const canonicalB = canonicalEffectAction(plan, "native-action", "setText", "step-open", textB);
+  assert.ok(canonicalA);
+  assert.ok(canonicalB);
+  assert.notEqual(canonicalA, canonicalB, "different literal text cannot reuse the canonical one-use action");
+  assert.equal(canonicalEffectAction(plan, "native-action", "setText", "step-open", { action: "setText", text: "" }), undefined);
+  assert.equal(canonicalEffectAction(plan, "native-action", "setText", "step-open", { action: "setText", text: "x".repeat(513) }), undefined);
+  assert.equal(canonicalEffectAction(plan, "native-action", "type", "step-open", textA), undefined, "operation and input action must match exactly");
 });

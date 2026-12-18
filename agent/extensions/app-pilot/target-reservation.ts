@@ -99,8 +99,12 @@ export type CrossProcessOwnerPort = Readonly<{
   inspect(key: string): Promise<{ owned: boolean; ownerDigest?: string; descriptorId?: string }>;
 }>;
 
+export type ReservationExclusionMethod = "per-window-enablewindow" | "cooperative-fixture" | "none";
+
 export type ReservationDriver = Readonly<{
   now?: () => number;
+  /** Host-declared native exclusion capability; used only as a route fact, never a model claim. */
+  exclusionMethod?: ReservationExclusionMethod;
   crossProcess: CrossProcessOwnerPort;
   emergencyControlAvailable: () => boolean | Promise<boolean>;
   /** Persist reservation intent before any exclusion state changes. */
@@ -478,9 +482,9 @@ export function createFileCrossProcessOwnerPort(root: string): CrossProcessOwner
 
 /** Default production driver: no cross-process exclusion or watchdog is available, so acquisition refuses. */
 export function createUnavailableReservationDriver(code = "RESERVATION_DRIVER_UNAVAILABLE"): ReservationDriver {
-  const unavailable = async () => ({ ok: false as const, code });
   return Object.freeze({
     now: () => Date.now(),
+    exclusionMethod: "none" as const,
     crossProcess: Object.freeze({
       async acquire() { return { ok: false as const, code }; },
       async renew() { return false; },

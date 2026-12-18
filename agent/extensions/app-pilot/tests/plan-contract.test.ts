@@ -7,11 +7,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+  APP_PILOT_ADVERTISED_PLAN_ACTIONS,
   APP_PILOT_APPROVAL_KINDS,
   APP_PILOT_CONTRACT_VERSION,
   APP_PILOT_MODEL_GUIDANCE,
   APP_PILOT_OBSERVATION_TAG,
+  APP_PILOT_PLAN_ACTIONS,
   APP_PILOT_PLAN_STATUSES,
+  APP_PILOT_UNSUPPORTED_PLAN_ACTIONS,
   APP_PILOT_PROTOCOL_VERSION,
   APP_PILOT_PROVIDER_VERSION,
   AppPilotApprovalAuthority,
@@ -38,6 +41,7 @@ import {
   type AppPilotSealResult,
 } from "../contracts.ts";
 import { APP_PILOT_RUNTIME_VERSION } from "../runtime.ts";
+import { localRouteForToolOperation } from "../local-route-mapping.ts";
 import { HOSTED_PAYLOAD_FORMAT } from "../hosted-runtime.ts";
 import { NATIVE_PROTOCOL_VERSION } from "../native-wire.ts";
 
@@ -227,6 +231,37 @@ test("a step with native input but no observe, and a step with no host-verifiabl
   assert.equal(missingView.ok, false);
   if (!missingView.ok) assert.match(JSON.stringify(missingView), /observe.*type/u);
   assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["chord"], effectCeiling: ["native-action"] }] }), "PLAN_STEP_NOT_VERIFIABLE");
+});
+
+test("setText is the exact literal plan token and requires observe plus native-action ceiling", () => {
+  assert.ok((APP_PILOT_PLAN_ACTIONS as readonly string[]).includes("setText"));
+  assert.ok((APP_PILOT_ADVERTISED_PLAN_ACTIONS as readonly string[]).includes("setText"));
+  assert.equal((APP_PILOT_UNSUPPORTED_PLAN_ACTIONS as readonly string[]).includes("setText"), false, "setText is supported, not an unsupported plan action");
+  const baseStep = (planInput().steps as Array<Record<string, unknown>>)[0]!;
+  const sealedSetText = sealAppPilotPlan({ ...planInput(), timeCeilingMs: 30_000, steps: [{ ...baseStep, actionCeiling: ["observe", "setText"], effectCeiling: ["capture", "native-action"] }] });
+  assert.equal(sealedSetText.ok, true, sealedSetText.ok ? "" : sealedSetText.code);
+  if (sealedSetText.ok) assert.deepEqual(sealedSetText.plan.steps[0].actionCeiling, ["observe", "setText"]);
+  const missingObserve = sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["setText"], effectCeiling: ["native-action"] }] });
+  assert.equal(missingObserve.ok, false);
+  if (!missingObserve.ok) assert.equal(missingObserve.code, "PLAN_STEP_VIEW_SOURCE_MISSING");
+  assertRefused(sealAppPilotPlan({ ...planInput(), steps: [{ ...baseStep, actionCeiling: ["observe", "setText"], effectCeiling: ["capture"] }] }), "PLAN_CEILING_AMBIGUOUS");
+  assert.equal(requiredAppPilotApproval("native-action", "setText"), "input");
+});
+
+test("every advertised plan action has an explicit existing-local route mapping and unsupported actions do not", () => {
+  for (const action of APP_PILOT_ADVERTISED_PLAN_ACTIONS) {
+    const mapped = localRouteForToolOperation(action);
+    assert.ok(mapped, `advertised plan action ${action} must have an explicit route mapping`);
+  }
+  for (const action of APP_PILOT_UNSUPPORTED_PLAN_ACTIONS) {
+    assert.equal(localRouteForToolOperation(action), undefined, `unsupported plan action ${action} must not infer a route`);
+  }
+  assert.deepEqual(localRouteForToolOperation("observe"), { operation: "inspect", semantics: "inspect" });
+  assert.deepEqual(localRouteForToolOperation("setText"), { operation: "act-set-empty-text", semantics: "set-empty-text" });
+  assert.deepEqual(localRouteForToolOperation("type"), { operation: "type", semantics: "keystrokes" });
+  assert.deepEqual(localRouteForToolOperation("chord"), { operation: "chord", semantics: "keystrokes" });
+  assert.equal(localRouteForToolOperation("release"), undefined);
+  assert.equal(localRouteForToolOperation("cancel"), undefined);
 });
 
 test("revisions must be the same plan ID, exactly next, and materially different", () => {

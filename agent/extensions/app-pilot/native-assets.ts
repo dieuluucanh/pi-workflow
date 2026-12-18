@@ -101,8 +101,26 @@ function buildManifest(record: Record<string, unknown>, sourceSchema: 1 | 2 | 3)
   return Object.freeze({ schema: NATIVE_ASSET_SCHEMA, package: "@dieulc/app-pilot", platform: descriptor.key, architecture: descriptor.architectureMachine, protocol: descriptor.protocol, sdk: descriptor.sdk, selfContained: true as const, helper: descriptor.helper, journalHost: sourceSchema === 3 ? descriptor.journalHost : null, capabilities, files: record.files as readonly NativeAssetEntry[] });
 }
 
+/** Deterministic SHA-256 digest of the verified schema-3 manifest contract. */
+export function nativeAssetManifestDigest(manifest: NativeAssetManifest): string {
+  const canonical = {
+    schema: manifest.schema,
+    package: manifest.package,
+    platform: manifest.platform,
+    architecture: manifest.architecture,
+    protocol: manifest.protocol,
+    sdk: manifest.sdk,
+    selfContained: manifest.selfContained,
+    helper: manifest.helper,
+    journalHost: manifest.journalHost,
+    capabilities: [...manifest.capabilities],
+    files: manifest.files.map(({ path: file, size, sha256, kind }) => ({ path: file, size, sha256, kind })),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
+
 /** Verify the exact package-owned bundle before any production process creation. Hashes cover raw bytes. */
-export async function validateNativeBundle(executable: string, packageRoot = PACKAGE_ROOT): Promise<{ executable: string; manifest: NativeAssetManifest; migratedFrom: 1 | 2 | null; capabilities: readonly NativeAssetCapability[] }> {
+export async function validateNativeBundle(executable: string, packageRoot = PACKAGE_ROOT): Promise<{ executable: string; manifest: NativeAssetManifest; manifestDigest: string; migratedFrom: 1 | 2 | null; capabilities: readonly NativeAssetCapability[] }> {
   const descriptor = WINDOWS_X64_PLATFORM;
   const root = path.resolve(packageRoot), bundle = path.resolve(root, ...descriptor.bundle.split("/")), expectedExe = path.join(bundle, descriptor.helper);
   if (path.resolve(executable) !== expectedExe) invalid("helper path is outside the trusted package asset location");
@@ -148,7 +166,7 @@ export async function validateNativeBundle(executable: string, packageRoot = PAC
     if (name === manifest.helper && !isPe32PlusAmd64(bytes)) invalid("helper is not a valid PE32+ AMD64 executable");
     if (name === manifest.journalHost && !isPe32PlusAmd64(bytes)) invalid("journal host is not a valid PE32+ AMD64 executable");
   }
-  return { executable: expectedExe, manifest, migratedFrom: migration.migratedFrom, capabilities: migration.capabilities };
+  return { executable: expectedExe, manifest, manifestDigest: nativeAssetManifestDigest(manifest), migratedFrom: migration.migratedFrom, capabilities: migration.capabilities };
 }
 
 function assertBuildMetadata(source: string | undefined, manifest: NativeAssetManifest, migration: NativeAssetMigration, descriptor: NativePlatformDescriptor): void {

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { classifySendInput, decideInput, type InputProbe } from "../input.ts";
+import { HUMAN_INPUT_ACTIONS, classifySendInput, decideInput, type InputProbe } from "../input.ts";
+import { WINDOWS_HUMAN_INPUT_ACTIONS, canonicalWindowsInputPayload, windowsHumanInputAction } from "../windows-backend.ts";
 
 const base: InputProbe = { authorized: true, security: "safe", targetId: "pid-start-hwnd", observedTargetId: "pid-start-hwnd", frameId: "frame-1", observedFrameId: "frame-1", capturedAt: 1000, now: 1500, bounds: { x: -100, y: 20, width: 300, height: 200 }, observedBounds: { x: -100, y: 20, width: 300, height: 200 }, dpiX: 144, dpiY: 144, observedDpiX: 144, observedDpiY: 144, foreground: true, modal: "none", visible: true, minimized: false };
 const allowed = (intent: Parameters<typeof decideInput>[1]) => decideInput(base, intent);
@@ -44,4 +45,12 @@ test("partial and zero SendInput are uncertain and must never be replayed", () =
   assert.equal(classifySendInput(8, 0), "uncertain");
   assert.equal(classifySendInput(8, 3), "uncertain");
   assert.equal(classifySendInput(0, 0), "uncertain");
+});
+
+test("setText is excluded from human input policy and rejected by window payload framing", () => {
+  assert.equal((HUMAN_INPUT_ACTIONS as readonly string[]).includes("setText"), false);
+  assert.equal((WINDOWS_HUMAN_INPUT_ACTIONS as readonly string[]).includes("setText"), false);
+  assert.equal(windowsHumanInputAction("setText"), false);
+  assert.deepEqual(decideInput(base, { action: "setText", text: "token" }), { allowed: false, code: "INPUT_ACTION_UNSUPPORTED" });
+  assert.throws(() => canonicalWindowsInputPayload({ action: "setText", text: "token" }), /bounded native input/);
 });

@@ -232,6 +232,7 @@ function validateView(view: unknown): AppPilotInputBindingRefusal | undefined {
 
 export function validateInputIntent(intent: unknown): AppPilotInputBindingRefusal | undefined {
   if (!isRecord(intent) || typeof intent.action !== "string") return refusal("INPUT_PROPOSAL_INVALID", "input intent requires a bounded action");
+  if (intent.action === "setText") return refusal("INPUT_PROPOSAL_INVALID", "setText is handled by the target-addressed local semantic path, not the native input binding");
   const extra = Object.keys(intent).find((key) => !["action", "point", "end", "text", "chord", "amount", "waitMs"].includes(key));
   if (extra) return refusal("INPUT_PROPOSAL_FIELD_UNKNOWN", `unsupported input field: ${extra}`);
   return undefined;

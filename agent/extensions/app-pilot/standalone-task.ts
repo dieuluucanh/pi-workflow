@@ -18,6 +18,7 @@ import { canonicalWindowsInputPayload } from "./windows-backend.ts";
 import {
   APP_PILOT_CONTRACT_VERSION,
   APP_PILOT_PLAN_ACTIONS,
+  APP_PILOT_PLAN_MAX_TEXT,
   APP_PILOT_UNSUPPORTED_PLAN_ACTIONS,
   APP_PILOT_MODEL_GUIDANCE,
   AppPilotApprovalAuthority,
@@ -150,8 +151,8 @@ export function hydrateAppPilotSimplePlan(
     if (actions.some((action) => action === "observe" || action === "capture")) effects.push("capture");
     if (actions.some((action) => action !== "observe" && action !== "capture")) effects.push("native-action");
     const inputActions = actions.some((action) => action !== "observe" && action !== "capture");
-    if (!actions.some((action) => action === "observe" || action === "capture" || action === "click" || action === "type")) return refusal("PLAN_STEP_NOT_VERIFIABLE", `step ${index + 1} has no host-verifiable effect; combine wait/chord/close/detach with observe/capture/click/type`);
-    if (inputActions && !actions.includes("observe")) return refusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${index + 1} has a native input action without observe; add observe to the same step`);
+    if (!actions.some((action) => action === "observe" || action === "capture" || action === "click" || action === "type" || action === "setText")) return refusal("PLAN_STEP_NOT_VERIFIABLE", `step ${index + 1} has no host-verifiable effect; combine wait/chord/close/detach with observe/capture/click/type/setText`);
+    if (inputActions && !actions.includes("observe")) return refusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${index + 1} has a native input action without observe; add observe to the same step (for example observe + type or observe + setText)`);
     steps.push(Object.freeze({ stepId: `step-${index + 1}`, targetIntent: description, expectedPostconditions: Object.freeze([postcondition]), actionCeiling: Object.freeze(actions), effectCeiling: Object.freeze(effects), timeCeilingMs: SIMPLE_PLAN_STEP_MS }));
   }
   const planId = value.planId === undefined ? `plan-${randomBytes(4).toString("hex")}` : value.planId;
@@ -305,11 +306,24 @@ const CAPTURE_ACTIONS = new Set(["observe", "capture"]);
  * consuming it; the model-supplied string must equal it exactly (strict equality
  * in `contracts.ts`).
  */
+/**
+ * Canonical literal-text payload for the local semantic path. It is deliberately
+ * separate from canonicalWindowsInputPayload: setText never enters native input
+ * framing, decideInput or the Windows human-input payload, and stays bounded to
+ * the same 512-character text bound as the model-facing surface.
+ */
+function canonicalSetTextPayload(input: InputIntent): string {
+  if (input.action !== "setText" || typeof input.text !== "string" || input.text.length < 1 || input.text.length > APP_PILOT_PLAN_MAX_TEXT || input.text.includes("\u0000")) {
+    throw new TypeError("invalid bounded setText payload");
+  }
+  return JSON.stringify({ operation: "setText", text: input.text });
+}
+
 export function canonicalEffectAction(plan: AppPilotSealedPlan, effect: AppPilotEffect, operation: string, stepId: string, input?: InputIntent): string | undefined {
   if (effect === "capture" && operation === "capture") return `capture:${plan.destination.provider}/${plan.destination.model}`;
   if (!input || input.action !== operation) return undefined;
   try {
-    const payloadDigest = sha256(canonicalWindowsInputPayload(input));
+    const payloadDigest = sha256(operation === "setText" ? canonicalSetTextPayload(input) : canonicalWindowsInputPayload(input));
     return inputExactAction({ planRevisionKey: plan.revisionKey, stepId, payloadDigest });
   } catch { return undefined; }
 }

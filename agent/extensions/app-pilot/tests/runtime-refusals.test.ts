@@ -9,6 +9,10 @@ import assert from "node:assert/strict";
 import { AppPilotSessionRuntime } from "../runtime.ts";
 import { runGuardedAppPilotEffect } from "../enforcement.ts";
 import type { AppPilotTaskIdentity } from "../contracts.ts";
+import { routeFactsForGrant } from "../route-qualification.ts";
+import type { LocalSemanticTarget } from "../local-protocol.ts";
+import type { LocalUiaExecutionPort } from "../local-uia-backend.ts";
+import type { ReservationDriver } from "../target-reservation.ts";
 
 const task: AppPilotTaskIdentity = { rootId: "root-runtime-refusal", taskId: "task-runtime-refusal", attemptId: "attempt-runtime-refusal", sessionId: "session-runtime-refusal", environmentId: "env-runtime-refusal" };
 const capturePolicy = { windowHandle: "42", bounds: { x: 0, y: 0, width: 10, height: 10, dpiX: 96, dpiY: 96 }, regions: [{ x: 1, y: 1, width: 1, height: 1 }], coverage: "human-defined-app-regions" as const };
@@ -57,4 +61,63 @@ test("a retired runtime keeps the revoked-grant reason and never runs the fenced
   const absentReason = await runtime.runOwnedForLifecycle(async () => { bodyRan++; return "ran"; }, () => runtime.retiredReason(undefined, context));
   assert.equal(absentReason, "STALE_RUNTIME_IDENTITY", "a pipeline with no consultable dead grant stays an identity fence");
   assert.equal(bodyRan, 0, "neither refusal executes the pipeline body");
+});
+
+test("unqualified production route refuses local semantic inspect/setText before any worker, reservation or foreground effect", { timeout: 5_000 }, async () => {
+  let factories = 0;
+  const portCalls: string[] = [];
+  const events: string[] = [];
+  const port = {
+    async hello() { return { method: "local-uia", version: 1, capabilities: {}, zeroGrant: true as const }; },
+    async status() { return { grants: 0 as const, method: "local-uia", supportedOperations: [] as readonly string[] }; },
+    async inspect() { portCalls.push("inspect"); throw new Error("unqualified route must not inspect"); },
+    async reserve() { portCalls.push("reserve"); throw new Error("unqualified route must not reserve"); },
+    async actSetEmptyText() { portCalls.push("act-set-empty-text"); throw new Error("unqualified route must not act"); },
+    async compare() { portCalls.push("compare"); throw new Error("unqualified route must not compare"); },
+    async verify() { portCalls.push("verify"); throw new Error("unqualified route must not verify"); },
+    async cancel() { portCalls.push("cancel"); throw new Error("unqualified route must not cancel"); },
+    async release() { portCalls.push("release"); throw new Error("unqualified route must not release"); },
+    async close() { portCalls.push("close"); },
+  } as never as LocalUiaExecutionPort;
+  const driver: ReservationDriver = {
+    exclusionMethod: "cooperative-fixture",
+    crossProcess: {
+      async acquire() { events.push("owner-acquire"); return { ok: false as const, code: "RESERVATION_BUSY" }; },
+      async renew() { return true; },
+      async release() { events.push("owner-release"); return { ok: true as const, verified: true as const }; },
+      async inspect() { return { owned: false }; },
+    },
+    emergencyControlAvailable: async () => true,
+    async persistIntent() { events.push("persist-intent"); return true; },
+    async reserve() { events.push("native-reserve"); throw new Error("unqualified route must not reserve"); },
+    async fence() { events.push("fence"); },
+    async quiesce() { events.push("quiesce"); return { ok: true as const }; },
+    async release() { events.push("native-release"); return { ok: false as const, code: "UNEXPECTED_RELEASE", uncertain: true as const }; },
+    async recover() { events.push("recover"); return { recovered: false as const }; },
+  };
+  const host = {
+    sessionManager: { getSessionId: () => "session-route-refusal", getCwd: () => "C:/fixture" },
+    cwd: "C:/fixture",
+    model: { provider: "provider-a", id: "vision-a" },
+    nativeAssetManifestDigest: "b".repeat(64),
+    reservationDriver: driver,
+    localSemanticPort: () => { factories += 1; return port; },
+  };
+  const runtime = new AppPilotSessionRuntime(host, async () => true);
+  runtime.updateExecutionRouteFacts(routeFactsForGrant({ appId: "notepad", processId: 42, processStartTime: "1234", windowHandle: "10", liveAuthority: true }));
+  assert.equal(runtime.executionRouteFacts().controlClass, "window-root");
+  assert.equal(runtime.localSemanticTransportAvailable(), true);
+  const target: LocalSemanticTarget = { app: "notepad", processId: 42, processStartUtcTicks: "1234", windowHandle: "10" };
+  const inspected = await runtime.localSemanticInspect(target);
+  assert.equal(inspected.ok, false);
+  if (!inspected.ok) assert.equal(inspected.code, "CONCURRENT_USE_UNSUPPORTED");
+  const setText = await runtime.localSemanticSetEmptyText({ target, documentRef: "d".repeat(64), controlRef: "e".repeat(64), text: "AP-TOKEN" });
+  assert.equal(setText.ok, false);
+  if (!setText.ok) assert.equal(setText.code, "CONCURRENT_USE_UNSUPPORTED");
+  assert.equal(factories, 0, "no semantic worker was created");
+  assert.deepEqual(portCalls, [], "no UIA action was attempted");
+  assert.deepEqual(events, [], "no reservation driver activity occurred");
+  assert.equal(runtime.reservationStatus().state, "idle");
+  assert.equal(runtime.hasNativeClient(), false, "no foreground helper/client exists");
+  await runtime.stopAndDrain();
 });

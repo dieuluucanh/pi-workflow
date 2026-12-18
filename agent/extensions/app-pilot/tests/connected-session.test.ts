@@ -110,9 +110,12 @@ test("typed command parser keeps normal commands and advanced escape hatches exp
   assert.deepEqual(parseAppPilotCommand("journal abandon latest"), { kind: "journal-abandon", target: "latest" });
   assert.deepEqual(parseAppPilotCommand("journal abandon run-1/attempt-1"), { kind: "journal-abandon", target: "run-1/attempt-1" });
   assert.deepEqual(parseAppPilotCommand("attach 0"), { kind: "help" });
+  assert.deepEqual(parseAppPilotCommand("route qualify C:/tmp/manifest.json"), { kind: "route-qualify", path: "C:/tmp/manifest.json" });
+  assert.deepEqual(parseAppPilotCommand("route qualify"), { kind: "route-qualify", path: "" });
   assert.equal(parseAppPilotCommand("nonsense").kind, "help");
   assert.match(APP_PILOT_COMMAND_USAGE, /connect\|disconnect/u);
   assert.match(APP_PILOT_COMMAND_USAGE, /disconnect \[--recover-orphan\]/u);
+  assert.match(APP_PILOT_COMMAND_USAGE, /route qualify <path-to-manifest\.json>/u);
 });
 
 test("connect settings write restores the exact prior section only while unchanged", async () => {

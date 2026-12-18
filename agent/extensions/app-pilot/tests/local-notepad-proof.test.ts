@@ -22,7 +22,7 @@ function cooperativePort() {
     targetIdentity: identity, documentRef: docRef, controlRef, controlType: "ControlType.Edit", unique: true, writable: true,
     empty: state.a.length === 0, password: false, modal: false, valueLength: [...state.a].length,
     valueDigest: createHash("sha256").update(state.a).digest("hex"), ancestryDigest: "f".repeat(64),
-    observedAtMonoMs: 1000, expiresAtMonoMs: 2000,
+    observedAtMonoMs: Date.now(), expiresAtMonoMs: Date.now() + 10_000,
   });
   const port: LocalUiaExecutionPort = {
     async hello() { return { method: "local-uia", version: 1, capabilities: {}, zeroGrant: true }; },
