@@ -84,7 +84,7 @@ function harness(over: Partial<DirectorToolPorts> = {}) {
   return { runtime: createDirectorToolRuntime(ports), calls };
 }
 
-test("the runtime exposes all fifteen Director tools", () => {
+test("the runtime exposes all sixteen Director tools", () => {
   const { runtime } = harness();
   assert.deepEqual([...runtime.names].sort(), [
     "director_abort",
@@ -94,6 +94,7 @@ test("the runtime exposes all fifteen Director tools", () => {
     "director_delegate_review",
     "director_dispatch",
     "director_feedback",
+    "director_research",
     "director_resume",
     "director_retry",
     "director_review",

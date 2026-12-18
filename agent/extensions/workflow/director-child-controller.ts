@@ -123,6 +123,8 @@ export interface PlannerDispatchInput
   /** Parent workflow profile to seed the child when it has no explicit choice. */
   profile?: string;
   planPathHint?: string;
+  /** Bounded project-memory brief for this Planner turn. */
+  memoryBrief?: string;
   /** Told to the Planner as context; not an admission limit. */
   questionsAsked: number;
   /** Test seam; the real factory is used when omitted. */
@@ -172,6 +174,9 @@ export function plannerKickoffFor(input: PlannerDispatchInput): string {
     ...(input.planPathHint === undefined
       ? {}
       : { planPathHint: input.planPathHint }),
+    ...(input.memoryBrief === undefined
+      ? {}
+      : { memoryBrief: input.memoryBrief }),
   });
 }
 

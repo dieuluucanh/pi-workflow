@@ -124,6 +124,33 @@ export function validateDirectorToolInput(
       if (!ref) return { ok: false, error: "ref is required" };
       return { ok: true, value: { ref } };
     }
+    case "director_research": {
+      const question = nonEmpty(params.question);
+      if (!question) return { ok: false, error: "question is required" };
+      if (
+        params.kind !== undefined &&
+        params.kind !== "authoring" &&
+        params.kind !== "execution"
+      ) {
+        return { ok: false, error: "kind must be 'authoring' or 'execution'" };
+      }
+      return {
+        ok: true,
+        value: {
+          question,
+          ...(params.kind === undefined ? {} : { kind: params.kind }),
+          ...(nonEmpty(params.questionId) === undefined
+            ? {}
+            : { questionId: nonEmpty(params.questionId) }),
+          ...(nonEmpty(params.ref) === undefined
+            ? {}
+            : { ref: nonEmpty(params.ref) }),
+          ...(nonEmpty(params.returnAction) === undefined
+            ? {}
+            : { returnAction: nonEmpty(params.returnAction) }),
+        },
+      };
+    }
     case "director_revise_roadmap": {
       const cause = nonEmpty(params.cause);
       if (!cause) return { ok: false, error: "cause is required" };
@@ -225,6 +252,14 @@ export interface DirectorToolPorts {
     operations: DirectorRoadmapOperation[];
     evidence?: string[];
   }): Promise<DirectorToolResult>;
+  /** Ask for bounded read-only research; one request is live at a time. */
+  research?(input: {
+    question: string;
+    kind?: "authoring" | "execution";
+    questionId?: string;
+    ref?: string;
+    returnAction?: string;
+  }): Promise<DirectorToolResult>;
   resume(input: { ref?: string; session?: string }): Promise<DirectorToolResult>;
   retry(input: { instructions?: string }): Promise<DirectorToolResult>;
   skip(input: { reason: string }): Promise<DirectorToolResult>;
@@ -284,6 +319,29 @@ export function createDirectorToolRuntime(
         case "director_delegate_review":
           return ports.delegateReview({
             ref: validated.value.ref as string,
+          });
+        case "director_research":
+          if (!ports.research) {
+            return {
+              ok: false,
+              code: "unsupported",
+              text: "Research is not available in this build.",
+            };
+          }
+          return ports.research({
+            question: validated.value.question as string,
+            ...(validated.value.kind === undefined
+              ? {}
+              : { kind: validated.value.kind as "authoring" | "execution" }),
+            ...(validated.value.questionId === undefined
+              ? {}
+              : { questionId: validated.value.questionId as string }),
+            ...(validated.value.ref === undefined
+              ? {}
+              : { ref: validated.value.ref as string }),
+            ...(validated.value.returnAction === undefined
+              ? {}
+              : { returnAction: validated.value.returnAction as string }),
           });
         case "director_revise_roadmap":
           return ports.reviseRoadmap({

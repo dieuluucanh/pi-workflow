@@ -51,7 +51,7 @@ const entries = [];
 
 const pi = {
   on: (e, h) => {
-    handlers[e] = h;
+    handlers[e] = [...(handlers[e] ?? []), h];
   },
   registerCommand: (n, o) => (cmds[n] = o),
   registerTool: () => {},
@@ -71,6 +71,18 @@ const pi = {
   events: { on: () => {}, emit: () => {} },
 };
 await mod.default(pi);
+
+// The extension registers several handlers per event (policy, custody,
+// recovery observers). The host runs them in order and keeps the last
+// defined result, so the script must do the same instead of assuming one.
+const run = async (event, payload, ctx) => {
+  let result;
+  for (const handler of handlers[event] ?? []) {
+    const out = await handler(payload, ctx);
+    if (out !== undefined) result = out;
+  }
+  return result;
+};
 
 /**
  * A TUI-like context. `answer` is what the select dialog returns;
@@ -100,7 +112,7 @@ const makeCtx = (answer, instruction) => ({
     theme: { fg: (_c, t) => t },
   },
 });
-const h = handlers["tool_call"];
+const h = (payload, ctx) => run("tool_call", payload, ctx);
 /** The raw tool_call invocation — what pi's agent loop does per call. */
 const rawCall = (ctx, toolName, input, toolCallId) =>
   h({ toolName, toolCallId: toolCallId ?? "t" + Math.random(), input }, ctx);
@@ -119,12 +131,12 @@ const ALWAYS_COMMAND = "Always allow this command";
  * the whole turn.
  */
 const turn = async (ctx, calls) => {
-  await handlers["turn_start"]?.({
+  await run("turn_start", {
     type: "turn_start",
     turnIndex: 0,
     timestamp: Date.now(),
   });
-  await handlers["message_end"]?.({
+  await run("message_end", {
     type: "message_end",
     message: {
       role: "assistant",
@@ -154,7 +166,7 @@ const call = async (ctx, toolName, input) => {
 
 /** End the agent run — the lifetime of a remembered denial. */
 const settle = async () => {
-  await handlers["agent_settled"]?.({ type: "agent_settled" });
+    await run("agent_settled", { type: "agent_settled" });
 };
 
 const backup = fs.readFileSync(SETTINGS, "utf8");

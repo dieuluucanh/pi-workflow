@@ -168,6 +168,11 @@ export interface ReviewRuntimeDeps {
    */
   plannerManifest?: () => string;
   /**
+   * Bounded project-memory brief for the reviewer (current applicable facts
+   * only). Optional: absent keeps the prompt unchanged.
+   */
+  memoryBrief?: () => string | undefined;
+  /**
    * Resolved reviewer guidance (review-prompt.md, else the built-in default).
    * A function, not a string: the user can edit the file between rounds.
    */
@@ -435,6 +440,8 @@ export function buildPass1Prompt(input: {
   contextBlock: string;
   /** Planner-context manifest (step 8): inventory + recon, trusted by default. */
   manifest?: string;
+  /** Bounded project-memory brief: current applicable facts only. */
+  memoryBrief?: string;
   previousFindings?: ReviewFinding[];
   /** Previous round's notes + the Planner's responses (Planner↔Reviewer loop). */
   priorRound?: ReviewPriorRound;
@@ -490,6 +497,10 @@ export function buildPass1Prompt(input: {
 
   if (input.manifest && input.manifest.trim()) {
     parts.push("", input.manifest.trim());
+  }
+
+  if (input.memoryBrief && input.memoryBrief.trim()) {
+    parts.push("", input.memoryBrief.trim());
   }
 
   if (input.contextBlock.trim()) {
@@ -1768,6 +1779,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }),
         // Step 8: inventory + recon so the reviewer verifies, not re-explores.
         manifest: deps.plannerManifest?.() ?? "",
+        memoryBrief: deps.memoryBrief?.() ?? "",
         previousFindings: input.previousFindings,
         priorRound: input.priorRound,
         round: input.round,

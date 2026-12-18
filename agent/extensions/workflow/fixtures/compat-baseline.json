@@ -15,6 +15,7 @@
     "director_dispatch",
     "director_feedback",
     "director_propose_roster",
+    "director_research",
     "director_resume",
     "director_retry",
     "director_review",

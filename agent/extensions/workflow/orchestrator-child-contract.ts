@@ -676,6 +676,8 @@ export interface OrchestratorChildKickoffInput {
   row: ChildRow;
   /** Concrete failure from the previous attempt, for a repair round. */
   repair?: string;
+  /** Bounded project-memory brief: current applicable facts only. */
+  memoryBrief?: string;
   /**
    * A warm re-prompt of the SAME child/attempt chain. Its task-local TODO list
    * is retained, so the protocol must not tell the child to create one.
@@ -694,6 +696,7 @@ export const MAX_REPAIR_CHARS = 4_000 as const;
 
 export type OrchestratorKickoffSectionName =
   | "hardConstraints"
+  | "memory"
   | "identity"
   | "row"
   | "instruction"
@@ -805,6 +808,12 @@ export function buildOrchestratorChildKickoff(
         "## Hard constraints",
         ...hardConstraints.map((constraint) => `- ${constraint}`),
       ].join("\n"),
+    });
+  }
+  if (input.memoryBrief && input.memoryBrief.trim()) {
+    parts.push({
+      name: "memory",
+      text: input.memoryBrief.trim(),
     });
   }
   parts.push({
@@ -1165,6 +1174,8 @@ export interface PlannerChildKickoffInput {
   hardConstraints?: readonly string[];
   reviewRequired: boolean;
   planPathHint?: string;
+  /** Bounded project-memory brief: current applicable facts only. */
+  memoryBrief?: string;
 }
 
 /** The Planner child's bounded kickoff. Never truncates; overflow throws. */
@@ -1191,6 +1202,9 @@ export function buildPlannerChildKickoff(
           "## Hard constraints",
           ...input.hardConstraints.map((constraint) => `- ${clean(constraint)}`),
         ]
+      : []),
+    ...(input.memoryBrief
+      ? ["", clean(input.memoryBrief)]
       : []),
     "",
     "## Protocol",

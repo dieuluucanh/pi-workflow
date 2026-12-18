@@ -174,6 +174,7 @@ test("depthOf walks the chain and bounds the shipped topology", () => {
     "orchestrator",
     "reviewer",
     "builder",
+    "researcher",
   ]);
   assert.deepEqual(WORKTREE_CHILD_ROLES.planner, ["reviewer"]);
   assert.deepEqual(WORKTREE_CHILD_ROLES.orchestrator, ["builder"]);

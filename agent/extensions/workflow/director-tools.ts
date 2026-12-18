@@ -28,6 +28,7 @@ export type DirectorToolName =
   | "director_skip"
   | "director_abort"
   | "director_steer"
+  | "director_research"
   | "director_revise_roadmap";
 
 export interface DirectorToolSpec {
@@ -233,6 +234,23 @@ export const DIRECTOR_TOOLS: readonly DirectorToolSpec[] = [
         text: STRING("Concrete instruction for the child (bounded)."),
       },
       required: ["text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "director_research",
+    description:
+      "Request bounded read-only research for one question (authoring or execution). The Researcher is an isolated leaf: it cannot implement, approve, complete a row or accept a milestone. One request is live at a time; the answer arrives as a decision wake.",
+    parameters: {
+      type: "object",
+      properties: {
+        question: STRING("The exact bounded question (never a secret)."),
+        kind: STRING("'authoring' (pre-run) or 'execution' (bound work)."),
+        questionId: STRING("The open Planner/Director question this answers."),
+        ref: STRING("The milestone ref when the research belongs to one."),
+        returnAction: STRING("A safe action linked to the original question."),
+      },
+      required: ["question"],
       additionalProperties: false,
     },
   },

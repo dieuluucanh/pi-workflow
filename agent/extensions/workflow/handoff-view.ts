@@ -119,6 +119,12 @@ export interface HandoffQuestionInput {
    */
   directorRoadmap?: boolean;
   /**
+   * The bounded Director session-scope lines shown WITH the roadmap approval:
+   * environment, workspace, provider/model, limits, verification, research
+   * egress, corrective work and exclusions. Facts only; never a secret.
+   */
+  directorScope?: readonly string[];
+  /**
    * The ordered roster proposed beside this exact plan body, when authored.
    * Approving the pair approves BOTH the Markdown and this roster.
    */
@@ -233,6 +239,12 @@ export function buildHandoffQuestion(
       ? "Approving starts the Director run in THIS session — there is no execution chooser. The Director then dispatches Planner/Orchestrator children per milestone."
       : "Approving the plan is not execution: you choose where it runs next.",
   );
+  if (directorRoadmap && (input.directorScope ?? []).length > 0) {
+    lines.push(
+      "Session scope this approval covers:",
+      ...(input.directorScope ?? []).slice(0, 8),
+    );
+  }
   const options: QuestionnaireOption[] = [
     {
       label: HANDOFF_APPROVE_LABEL,

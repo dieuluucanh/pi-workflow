@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 
 import { DIRECTOR_TOOLS, DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
-test("Director exposes all fifteen uniquely named tools", () => {
-  assert.equal(DIRECTOR_TOOL_NAMES.length, 15);
-  assert.equal(new Set(DIRECTOR_TOOL_NAMES).size, 15);
-  assert.equal(DIRECTOR_TOOLS.length, 15);
+test("Director exposes all sixteen uniquely named tools", () => {
+  assert.equal(DIRECTOR_TOOL_NAMES.length, 16);
+  assert.equal(new Set(DIRECTOR_TOOL_NAMES).size, 16);
+  assert.equal(DIRECTOR_TOOLS.length, 16);
   for (const tool of DIRECTOR_TOOLS) {
     assert.equal(tool.parameters.type, "object");
     assert.equal(tool.parameters.additionalProperties, false);

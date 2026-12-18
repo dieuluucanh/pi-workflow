@@ -43,7 +43,8 @@ export type WorktreeRole =
   | "reviewer"
   | "builder"
   | "planner"
-  | "orchestrator";
+  | "orchestrator"
+  | "researcher";
 
 export type WorktreeNodeStatus =
   | "starting"
@@ -63,6 +64,7 @@ export const WORKTREE_ROLES: readonly WorktreeRole[] = [
   "builder",
   "planner",
   "orchestrator",
+  "researcher",
 ];
 
 /**
@@ -71,11 +73,12 @@ export const WORKTREE_ROLES: readonly WorktreeRole[] = [
  * before any store write.
  */
 export const WORKTREE_CHILD_ROLES: Record<WorktreeRole, readonly WorktreeRole[]> = {
-  root: ["planner", "orchestrator", "reviewer", "builder"],
+  root: ["planner", "orchestrator", "reviewer", "builder", "researcher"],
   planner: ["reviewer"],
   orchestrator: ["builder"],
   reviewer: [],
   builder: [],
+  researcher: [],
 };
 
 export const WORKTREE_STATUSES: readonly WorktreeNodeStatus[] = [
@@ -160,6 +163,7 @@ const ROLE_PREFIX: Record<Exclude<WorktreeRole, "root">, RegExp> = {
   builder: /^builder-[A-Za-z0-9._-]{3,}$/,
   planner: /^planner-[A-Za-z0-9._-]{3,}$/,
   orchestrator: /^orchestrator-[A-Za-z0-9._-]{3,}$/,
+  researcher: /^researcher-[A-Za-z0-9._-]{3,}$/,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -364,7 +368,9 @@ export function validateNodeRecord(raw: unknown): WorktreeValidation<WorktreeNod
   const typedRole = role as WorktreeRole;
   if (
     rawVersion === WORKTREE_SCHEMA_VERSION_V1 &&
-    (typedRole === "planner" || typedRole === "orchestrator")
+    (typedRole === "planner" ||
+      typedRole === "orchestrator" ||
+      typedRole === "researcher")
   ) {
     return fail(`v1 node record cannot carry role ${typedRole}`);
   }

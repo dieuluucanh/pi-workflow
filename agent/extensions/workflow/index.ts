@@ -138,8 +138,18 @@ import {
   type VerificationReceipt,
   type VerificationWaiver,
 } from "./direct-build-verification.ts";
-import { createDecisionRuntime, decisionSummaryText } from "./decision-runtime.ts";
+import {
+  createDecisionRuntime,
+  decisionSummaryText,
+  describePendingDecision,
+} from "./decision-runtime.ts";
 import { planPathsFromText } from "./plan-path-from-text.ts";
+import {
+  approvalPackageText,
+  composeApprovalTemplate,
+  isApprovalTemplateKind,
+  type ApprovalDiscovery,
+} from "./approval-templates.ts";
 import {
   CHILD_CONTINUATION_CUSTOM_TYPE,
   decideChildContinuation,
@@ -650,6 +660,17 @@ import {
   reviseDirectorGoal,
 } from "./director-project.ts";
 import {
+  assessDelegationOperation,
+  createDelegationDispatcher,
+  createDirectorDelegation,
+  narrowDirectorDelegation,
+  restoreDelegationState,
+  revokeDirectorDelegation,
+  type DelegationDispatcher,
+  type DirectorDelegationDurableState,
+  type DirectorOperationClass,
+} from "./director-delegation.ts";
+import {
   applyRoadmapRevision,
   projectRoadmapRevision,
 } from "./director-roadmap.ts";
@@ -814,6 +835,41 @@ import {
   type HandoffPlanEntryData,
   type HandoffReason,
 } from "./handoff-view.ts";
+import {
+  composeDirectorSessionTemplates,
+  renderDirectorSessionTemplates,
+} from "./director-session-templates.ts";
+import {
+  buildMemoryBrief,
+  createMemoryRecord,
+  invalidateMemory,
+  recordMemoryFact,
+  restoreMemoryRecord,
+  type DirectorMemoryRecord,
+} from "./director-memory.ts";
+import {
+  createResearchRuntime,
+  type ResearchOperation,
+} from "./research-runtime.ts";
+import {
+  chooseResearchReturnAction,
+  formatResearchFindings,
+  revalidateResearchReturnAction,
+  type ResearchReturnAction,
+} from "./research-return.ts";
+import {
+  deliveryReport,
+  evaluateProject,
+  type EvaluationEvidence,
+  type ProjectEvaluation,
+} from "./project-evaluation.ts";
+import {
+  createResearcherIdentity,
+  createResearcherLeaf,
+  parseResearcherReport,
+  researcherRoleProfile,
+  type ResearcherReport,
+} from "./researcher-leaf.ts";
 import {
   buildExecutionQuestion,
   executionChoiceFromResult,
@@ -1489,6 +1545,13 @@ export interface WorkflowExtensionDeps {
   plannotatorRecoveryTimeoutMs?: number;
   /** Test seam: an already-built recorder (production reads the env gate). */
   perfRecorder?: PerfRecorder;
+  /** Test seam: run one admitted research operation without a hosted leaf. */
+  researchLauncher?: (input: {
+    operation: ResearchOperation;
+  }) => Promise<
+    | { ok: true; report: ResearcherReport }
+    | { ok: false; kind?: string; error: string }
+  >;
   /**
    * Test seam: whether this host is terminal Pi (an interactive TUI with no
    * idle working row). Default: `isTerminalPiHost(process.stdout.isTTY, …)`.
@@ -1593,6 +1656,14 @@ export default function workflowExtension(
   let directorIntent = false;
   /** The durable Director run, once the roadmap is approved. */
   let directorRun: DirectorRun | undefined;
+  /** Durable delegation captured at the one roadmap approval (if any). */
+  let directorDelegationState: DirectorDelegationDurableState | undefined;
+  /** A present but unreadable delegation refuses delegated operations. */
+  let directorDelegationUnreadable = false;
+  /** Project-scoped facts across milestone boundaries (never transcript text). */
+  let directorMemory: DirectorMemoryRecord | undefined;
+  /** The one legal return action a settled research report proposed. */
+  let pendingResearchReturn: ResearchReturnAction | undefined;
   /** Canonical Supervisor record when the bound run uses that engine. */
   let directorSupervisorRecord:
     | ReturnType<typeof createDirectorSupervisorRecord>
@@ -7459,6 +7530,20 @@ export default function workflowExtension(
         }
       },
       hasRecon: () => lastManifestRecon > 0,
+      memoryBrief: () =>
+        directorMemory
+          ? buildMemoryBrief(directorMemory, {
+              role: "reviewer",
+              scope: {
+                ...(directorRun?.project
+                  ? { goalRevision: directorRun.project.goal.revision }
+                  : {}),
+                ...(directorRun?.currentRef
+                  ? { milestoneRef: directorRun.currentRef }
+                  : {}),
+              },
+            })
+          : undefined,
       contextEntries: () => {
         try {
           const branch =
@@ -12376,6 +12461,8 @@ export default function workflowExtension(
         (directorEngineBound === "supervisor" && directorSupervisorRecord
           ? encodeDirectorSupervisorEnvelope(directorSupervisorRecord)
           : (directorRun ?? null)),
+      directorDelegation: directorDelegationState ?? null,
+      directorMemory: directorMemory ?? null,
       // Planner↔Reviewer negotiation: round counter, pending/settled flags and
       // the response set. A pending turn cannot survive a reload (its follow-up
       // and appendix snapshot are gone), so restore clears it and says so.
@@ -14038,7 +14125,16 @@ export default function workflowExtension(
           : {}),
         revisionCount,
         ...(revisionNote !== undefined ? { revisionNote } : {}),
-        ...(directorAuthoringNow() ? { directorRoadmap: true } : {}),
+        ...(directorAuthoringNow()
+          ? {
+              directorRoadmap: true,
+              directorScope: renderDirectorSessionTemplates(
+                composeDirectorSessionTemplates(
+                  directorSessionTemplateFacts((currentSessionCtx ?? undefined) as any),
+                ),
+              ),
+            }
+          : {}),
         ...(pendingHandoffDecision?.roster === undefined
           ? {}
           : {
@@ -16511,6 +16607,9 @@ export default function workflowExtension(
       request: Type.Optional(Type.Any({
         description: "Optional structured pause decision request (id, scopeDigest, affectedWork, verifiedFacts, outstandingFields, allowedActions, recommendation, effectOfApproval, denialPath, expiry). Never include secrets.",
       })),
+      template: Type.Optional(Type.String({
+        description: "Optional reusable approval template instead of a hand-written request: live-acceptance, provider-model, isolated-environment, candidate-identity, rollback, operator-identity or exceptional-permission.",
+      })),
       expectedRevision: Type.Optional(
         Type.Number({
           description:
@@ -16821,8 +16920,58 @@ export default function workflowExtension(
           const requested = String(params.nextAction ?? "").replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 300);
           let structuredDecision: { id: string; summary: string; nextAction: string } | null = null;
           let requestIssue: string | null = null;
-          if (params.request !== undefined) {
-            const opened = decisionRuntime.open(params.request, {
+          // A reusable template composes the request locally: facts are
+          // discovered here, authorization stays the human's, and a missing
+          // cap or rollback is reported as an exact blocker, never invented.
+          let templatePackage: string | null = null;
+          let effectiveRequest: unknown = params.request;
+          if (
+            effectiveRequest === undefined &&
+            isApprovalTemplateKind(params.template)
+          ) {
+            const templateCwd =
+              (_ctx as any)?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
+            let rollbackRef: string | undefined;
+            try {
+              const repoRoot = detectRepoRoot(templateCwd) ?? templateCwd;
+              const head = runGitSync(["rev-parse", "--short", "HEAD"], repoRoot);
+              if (head.ok && head.stdout.trim()) rollbackRef = head.stdout.trim();
+            } catch (_e) {
+              void _e;
+            }
+            const hostModel = (_ctx as any)?.model;
+            const discovery: ApprovalDiscovery = {
+              cwd: templateCwd,
+              agentDir: getAgentDir(),
+              ...(currentPlanFile ? { planPath: currentPlanFile } : {}),
+              ...(rollbackRef ? { rollbackRef } : {}),
+              ...(process.env.USERNAME ?? process.env.USER
+                ? { operator: String(process.env.USERNAME ?? process.env.USER) }
+                : {}),
+              ...(typeof hostModel?.provider === "string" &&
+              typeof hostModel?.id === "string"
+                ? { model: { provider: hostModel.provider, id: hostModel.id } }
+                : {}),
+            };
+            const pendingIds = new Set(
+              decisionRuntime.pending().map((pending) => pending.request.id),
+            );
+            let idNumber = 1;
+            while (pendingIds.has(`A${idNumber}`)) idNumber += 1;
+            const composed = composeApprovalTemplate({
+              kind: params.template,
+              id: `A${idNumber}`,
+              affectedWork: ref
+                ? `Row ${ref} in the active Build list`
+                : "The active Build request",
+              discovery,
+              material: decisionHostMaterial(_ctx),
+            });
+            effectiveRequest = composed.request;
+            templatePackage = approvalPackageText(composed);
+          }
+          if (effectiveRequest !== undefined) {
+            const opened = decisionRuntime.open(effectiveRequest, {
               material: decisionHostMaterial(_ctx),
             });
             if (opened.ok) {
@@ -16913,6 +17062,12 @@ export default function workflowExtension(
             } else {
               requestIssue = `${opened.reason}. ${opened.fallback.correctionPath}`;
             }
+          }
+          if (structuredDecision && templatePackage) {
+            structuredDecision = {
+              ...structuredDecision,
+              summary: templatePackage,
+            };
           }
           const nextAction = structuredDecision
             ? structuredDecision.nextAction
@@ -24037,6 +24192,82 @@ export default function workflowExtension(
         text: `The requirement change was refused (${applied?.reason ?? "no record"}); nothing changed.`,
       };
     }
+    // A changed goal voids a pending research return action: the report stays
+    // history, and nothing replays against the old plan.
+    if (pendingResearchReturn) {
+      const voided = revalidateResearchReturnAction(pendingResearchReturn, {
+        goalRevision: revised.value.record.goal.revision,
+      });
+      if (!voided.ok) {
+        pendingResearchReturn = undefined;
+        notifyWorkflow(
+          `The pending research return action was voided (${voided.reason}); the report is history, not authority.`,
+          "warning",
+        );
+      }
+    }
+    // The live delegation follows the goal: a restrictive change narrows it
+    // immediately; a material goal change revokes it so the delta needs a new,
+    // specific human answer. An internal roadmap amendment that leaves the
+    // goal unchanged keeps the delegation.
+    try {
+      if (directorDelegationState) {
+        if (classified.restrictive || impact.fence) {
+          const narrowed = narrowDirectorDelegation(
+            directorDelegationState.delegation,
+            { addRestrictions: [`steering: ${requirement.slice(0, 160)}`] },
+          );
+          directorDelegationState = {
+            ...directorDelegationState,
+            delegation: narrowed.ok
+              ? narrowed.delegation
+              : revokeDirectorDelegation(
+                  directorDelegationState.delegation,
+                  "the restriction could not be represented; reauthorize",
+                  Date.now(),
+                ),
+            updatedAt: Date.now(),
+          };
+        } else if (classified.kind === "goal_edit") {
+          directorDelegationState = {
+            ...directorDelegationState,
+            delegation: revokeDirectorDelegation(
+              directorDelegationState.delegation,
+              "goal changed; authorize the delta",
+              Date.now(),
+            ),
+            updatedAt: Date.now(),
+          };
+        }
+        persistState();
+      }
+    } catch (_e) {
+      void _e;
+    }
+    // Memory follows the same rule: a goal change invalidates the claims made
+    // against the old revision and records the new requirement with its own.
+    try {
+      if (directorMemory) {
+        const invalidated = invalidateMemory(
+          directorMemory,
+          { kind: "goal", previous: current.revision },
+          `goal revised to ${revised.value.record.goal.revision}`,
+          Date.now(),
+        );
+        directorMemory = invalidated.record;
+        const recorded = recordMemoryFact(directorMemory, {
+          kind: classified.kind === "constraint" ? "constraint" : "decision",
+          text: requirement,
+          provenance: `steering/${Date.now()}`,
+          applicability: { goalRevision: revised.value.record.goal.revision },
+          at: Date.now(),
+        });
+        if (recorded.ok) directorMemory = recorded.value.record;
+        persistState();
+      }
+    } catch (_e) {
+      void _e;
+    }
     if (directorChild !== undefined) {
       await steerDirectorChild(`Requirement update: ${value}`);
     }
@@ -26668,6 +26899,19 @@ export default function workflowExtension(
         : { planPathHint: input.planPathHint }),
       reviewRequired: run.reviewRequired ?? reviewEnabled(),
       profile: activeProfileName ?? undefined,
+      ...(directorMemory
+        ? {
+            memoryBrief: buildMemoryBrief(directorMemory, {
+              role: "planner",
+              scope: {
+                ...(run.project
+                  ? { goalRevision: run.project.goal.revision }
+                  : {}),
+                milestoneRef: row.ref,
+              },
+            }),
+          }
+        : {}),
       questionsAsked: row.questions,
     });
     if (!dispatched.ok) {
@@ -27034,6 +27278,24 @@ export default function workflowExtension(
       const custodyLine = custody
         ? `\nCUSTODY ${custody.blocker.phase.toUpperCase()} for milestone ${custody.ref} (${custody.blocker.childSessionId}): ${custody.blocker.reason} — run /director abort to recheck or record verified release. Write/dispatch/acceptance stay fenced.`
         : "";
+      const research = researchRuntime.describe();
+      const researchLine =
+        research.phase === "idle"
+          ? ""
+          : `\nRESEARCH ${research.phase}${
+              research.dependency?.rowRef
+                ? ` for milestone ${research.dependency.rowRef}`
+                : ""
+            }: ${research.nextAction}`;
+      const evaluationLine = (() => {
+        if (run.phase !== "complete" && run.phase !== "incomplete") return "";
+        try {
+          return `\n${deliveryReport(projectEvaluationForRun(run))}`;
+        } catch (_e) {
+          void _e;
+          return "";
+        }
+      })();
       const rows = run.rows
         .map((row) => {
           const blocker = row.custodyBlocker
@@ -27090,7 +27352,7 @@ export default function workflowExtension(
           directorChildNodeId === undefined
             ? ""
             : ` · node ${directorChildNodeId}`
-        }${custodyLine}${recoveryLine}${decisionLine}${providerWarning === undefined ? "" : `\nPROVIDER ${providerWarning}`}${
+        }${custodyLine}${researchLine}${evaluationLine}${recoveryLine}${decisionLine}${providerWarning === undefined ? "" : `\nPROVIDER ${providerWarning}`}${
           directorAutoStop !== undefined &&
           (directorAutoStop.ref === (next?.ref ?? directorRun?.currentRef))
             ? `\nAUTO-STOP for milestone ${directorAutoStop.ref} (${directorAutoStop.action}): ${directorAutoStop.reason} — the operator must run /director ${directorAutoStop.action === "review" ? "review" : "retry"}; nothing is retried automatically.`
@@ -27430,6 +27692,8 @@ export default function workflowExtension(
       if (!run) {
         return { ok: false, code: "no_run", text: "No Director run is bound." };
       }
+      const delegationRefusal = assessDirectorDelegation("child-dispatch");
+      if (delegationRefusal) return delegationRefusal;
       const roadmap = approvedRoadmapStillValid(run);
       if (!roadmap.ok) {
         return { ok: false, code: "roadmap_changed", text: roadmap.text };
@@ -27855,6 +28119,25 @@ export default function workflowExtension(
         persistState();
       }
       updateStatusIfBound();
+      let delegationDispatcher: DelegationDispatcher | undefined;
+      let delegationDispatchId: string | undefined;
+      if (directorDelegationState) {
+        const dispatcher = createDelegationDispatcher(directorDelegationState);
+        const reserved = dispatcher.reserve({
+          operation: "child-dispatch",
+          now: Date.now(),
+          branchId: recoveryBranchId,
+        });
+        if (!reserved.ok) {
+          return {
+            ok: false,
+            code: reserved.code,
+            text: `Delegation refused child-dispatch: ${reserved.reason}. Ask the human for a new, specific authorization.`,
+          };
+        }
+        delegationDispatcher = dispatcher;
+        delegationDispatchId = reserved.dispatchId;
+      }
       const dispatched = await dispatchOrchestratorChild({
         cwd: owner.cwd ?? process.cwd(),
         agentDir: agentDirNow,
@@ -27912,7 +28195,21 @@ export default function workflowExtension(
           persistState();
           updateStatusIfBound();
         }
+        if (delegationDispatcher && delegationDispatchId) {
+          delegationDispatcher.commit(delegationDispatchId, {
+            outcome: "failed",
+          });
+          directorDelegationState = delegationDispatcher.durable();
+          persistState();
+        }
         return { ok: false, code: dispatched.code, text: dispatched.error };
+      }
+      if (delegationDispatcher && delegationDispatchId) {
+        delegationDispatcher.commit(delegationDispatchId, {
+          outcome: "launched",
+        });
+        directorDelegationState = delegationDispatcher.durable();
+        persistState();
       }
       const childSession = dispatched.child.child;
       if (!childSession) {
@@ -28566,6 +28863,77 @@ export default function workflowExtension(
       return resumed;
     },
     steer: async (input) => steerDirectorChild(input.text),
+    research: async (input) => {
+      const run = directorRun;
+      if (!run) {
+        return { ok: false, code: "no_run", text: "No Director run is bound." };
+      }
+      const kind = input.kind ?? "execution";
+      const rowRef = input.ref ?? run.currentRef ?? "1";
+      const row = run.rows.find((candidate) => candidate.ref === rowRef);
+      const identityResult =
+        kind === "authoring"
+          ? createResearcherIdentity({
+              phase: "pre-run",
+              rootSessionId: sessionRefFor(),
+              draftGeneration: 0,
+              currentDraftGeneration: 0,
+            })
+          : createResearcherIdentity({
+              phase: "execution",
+              rootSessionId: sessionRefFor(),
+              runId: run.runId,
+              goalRevision: run.project?.goal.revision ?? 1,
+              milestoneRef: rowRef,
+              attemptId:
+                directorChild?.state().attemptId ??
+                row?.currentAttemptId ??
+                "research-1",
+            });
+      if (!identityResult.ok) {
+        return {
+          ok: false,
+          code: identityResult.code,
+          text: identityResult.reason,
+        };
+      }
+      const enqueued = researchRuntime.enqueue({
+        kind,
+        question: input.question,
+        identity: identityResult.identity,
+        dependency: {
+          ...(input.questionId === undefined
+            ? {}
+            : { questionId: input.questionId }),
+          ...(input.ref === undefined ? {} : { rowRef: input.ref }),
+          ...(row === undefined ? {} : { milestoneRef: row.ref }),
+        },
+        ...(input.returnAction === undefined
+          ? {}
+          : { returnAction: input.returnAction }),
+      });
+      if (!enqueued.ok) {
+        return { ok: false, code: enqueued.code, text: enqueued.reason };
+      }
+      const operation = enqueued.value;
+      const returnNote = pendingResearchReturn
+        ? ` Pending return action from earlier research: ${pendingResearchReturn.kind} for milestone ${pendingResearchReturn.ref}.`
+        : "";
+      const admitted = researchRuntime.admit(operation.id);
+      if (!admitted.ok) {
+        return {
+          ok: true,
+          text: `Research ${operation.id} is queued: ${admitted.reason}. It starts after a verified custody release.${returnNote}`,
+          details: { researchId: operation.id, phase: "queued" },
+        };
+      }
+      void runResearchOperation(admitted.value);
+      return {
+        ok: true,
+        text: `Research ${operation.id} started for milestone ${rowRef}; the typed report arrives as one decision wake.${returnNote}`,
+        details: { researchId: operation.id, phase: "running" },
+      };
+    },
     reviseRoadmap: async (input) => {
       const run = directorRun;
       if (!run) {
@@ -30180,6 +30548,194 @@ export default function workflowExtension(
 
   // ── Session & Agent lifecycle ────────────────────────────────────
 
+  /**
+   * Restore the durable delegation captured at approval. A present but
+   * unreadable delegation is never "no delegation": delegated operations stay
+   * refused until a human grants a new one.
+   */
+  function restoreDirectorDelegation(raw: unknown): void {
+    if (raw === null) {
+      directorDelegationState = undefined;
+      directorDelegationUnreadable = false;
+      return;
+    }
+    const restored = restoreDelegationState(raw);
+    if (restored.ok) {
+      directorDelegationState = restored.state;
+      directorDelegationUnreadable = false;
+    } else {
+      directorDelegationState = undefined;
+      directorDelegationUnreadable = true;
+    }
+  }
+
+  /**
+   * Restore project memory fail-closed: an unreadable record is dropped (no
+   * fact governs work) rather than partially trusted.
+   */
+  function restoreDirectorMemory(raw: unknown): void {
+    if (raw === null) {
+      directorMemory = undefined;
+      return;
+    }
+    const restored = restoreMemoryRecord(raw);
+    directorMemory = restored.ok ? restored.value : undefined;
+  }
+
+  /**
+   * The delegation gate for one Director operation. Absent delegation keeps
+   * the ordinary path unchanged; a present one is assessed and never widened.
+   */
+  function assessDirectorDelegation(
+    operation: DirectorOperationClass,
+  ): { ok: false; code: string; text: string } | undefined {
+    if (directorDelegationUnreadable) {
+      return {
+        ok: false,
+        code: "delegation_unreadable",
+        text: "The saved delegation could not be read, so no delegated operation runs. Ask the human for a new, specific authorization.",
+      };
+    }
+    const state = directorDelegationState;
+    if (!state) return undefined;
+    const assessed = assessDelegationOperation(state, {
+      operation,
+      now: Date.now(),
+      branchId: recoveryBranchId,
+    });
+    if (assessed.ok) return undefined;
+    return {
+      ok: false,
+      code: assessed.code,
+      text: `Delegation refused ${operation}: ${assessed.reason}. Ask the human for a new, specific authorization.`,
+    };
+  }
+
+  /**
+   * The explicit project evaluation for one Director run. Only current
+   * integrated evidence can mark a criterion verified: a skipped milestone is
+   * never proof, and a research report or a helper-only pass is not a row.
+   */
+  function projectEvaluationForRun(run: DirectorRun): ProjectEvaluation {
+    const candidate = {
+      projectRevision: run.project?.goal.revision ?? 0,
+      workspace:
+        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
+      candidateDigest: run.roadmapHash,
+    };
+    const criteria = run.rows.map((row) => ({
+      id: row.ref,
+      text: row.text,
+      source: "plan" as const,
+      check: { kind: "journey" as const },
+    }));
+    const at = Date.now();
+    const evidence: EvaluationEvidence[] = [];
+    for (const row of run.rows) {
+      if (row.status === "accepted") {
+        evidence.push({
+          criterionId: row.ref,
+          outcome: "verified",
+          evidence: [
+            row.nativeReceipt?.nativeRunId
+              ? `native:${row.nativeReceipt.nativeRunId}`
+              : `row:${row.ref}`,
+          ],
+          at,
+          origin: "integrated-check",
+          candidate,
+        });
+      } else if (row.status === "skipped") {
+        evidence.push({
+          criterionId: row.ref,
+          outcome: "unknown",
+          detail: "the milestone was skipped UNDONE",
+          evidence: [],
+          at,
+          origin: "milestone-skip",
+          candidate,
+        });
+      } else if (row.status === "failed" || row.status === "interrupted") {
+        evidence.push({
+          criterionId: row.ref,
+          outcome: "failed",
+          ...(row.lastFailure?.reason === undefined
+            ? {}
+            : { detail: row.lastFailure.reason }),
+          evidence: [],
+          at,
+          origin: "integrated-check",
+          candidate,
+        });
+      }
+    }
+    return evaluateProject({ candidate, criteria, evidence, at });
+  }
+
+  /**
+   * Safe local facts for the session-scope templates shown with the roadmap
+   * approval. Nothing here is a grant: research egress stays separately
+   * bounded and exclusions only describe the project policy already in force.
+   */
+  function directorSessionTemplateFacts(ctx: any) {
+    const cwd = ctx?.cwd ?? process.cwd();
+    const agentDir = getAgentDir();
+    let limits: any = {};
+    try {
+      limits = readDirectorConfig(cwd, agentDir).config;
+    } catch (_e) {
+      void _e;
+    }
+    const model = ctx?.model;
+    let roadmapText = "";
+    try {
+      if (currentPlanFile) roadmapText = fs.readFileSync(currentPlanFile, "utf8");
+    } catch (_e) {
+      void _e;
+    }
+    let exclusions: string[] = [];
+    try {
+      const folder = readFolderPolicyConfig(cwd, agentDir, {
+        trusted: ctx?.isProjectTrusted?.() === true,
+      }).config as any;
+      if (Array.isArray(folder?.excludePaths)) {
+        exclusions = folder.excludePaths
+          .map((item: any) => (typeof item === "string" ? item : item?.path))
+          .filter((item: unknown): item is string => typeof item === "string");
+      }
+    } catch (_e) {
+      void _e;
+    }
+    return {
+      cwd,
+      agentDir,
+      ...(typeof model?.provider === "string" && typeof model?.id === "string"
+        ? { model: { provider: model.provider, id: model.id } }
+        : {}),
+      limits: {
+        ...(limits.gate === "roadmap" || limits.gate === "milestone"
+          ? { gate: limits.gate }
+          : {}),
+        ...(typeof limits.maxMilestones === "number"
+          ? { maxMilestones: limits.maxMilestones }
+          : {}),
+        reviewRequired: reviewEnabled(),
+        ...(typeof limits.stallTimeoutMs === "number"
+          ? { stallTimeoutMs: limits.stallTimeoutMs }
+          : {}),
+      },
+      roadmap: {
+        milestoneCount: (roadmapText.match(/^###\s+/gm) ?? []).length,
+        machineChecks: roadmapText.includes("## Verification"),
+        reviewOnly: /review[_ ]only|parent review/i.test(roadmapText),
+      },
+      // Retrieval is off until it is qualified: the roadmap approval never
+      // implies research egress.
+      researchEgress: false,
+      exclusions,
+    };
+  }
+
   pi.on("session_start", async (event, ctx) => {
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
@@ -30192,6 +30748,16 @@ export default function workflowExtension(
           data?: unknown;
         }>,
       );
+      // Restoring the pending UI is a display only: no authorization token
+      // survives a reload, so nothing can replay without a fresh human answer.
+      const pendingDecisions = decisionRuntime.pending();
+      const lastPending = pendingDecisions[pendingDecisions.length - 1];
+      if (lastPending) {
+        (ctx as any)?.ui?.notify?.(
+          describePendingDecision(lastPending),
+          "warning",
+        );
+      }
     } catch (_e) {
       void _e;
     }
@@ -30580,6 +31146,12 @@ export default function workflowExtension(
               todos.promptAfterSettle = panel.promptAfterSettle;
               todos.completedSignature = panel.completedSignature;
             }
+            if (d.directorDelegation !== undefined) {
+              restoreDirectorDelegation(d.directorDelegation);
+            }
+            if (d.directorMemory !== undefined) {
+              restoreDirectorMemory(d.directorMemory);
+            }
             todos.planPath = d.planFile;
             toolsBeforePlanMode = d.toolsBeforePlanMode;
             // An entry without a planFile must not erase a value restored
@@ -30767,6 +31339,14 @@ export default function workflowExtension(
     // The shell guard's own session reset must not clear the persisted
     // quarantine. Re-adopt it after the restore loop.
     reapplyPersistedShellQuarantine(ctx as ExtensionContext);
+    try {
+      researchRuntime.restore(
+        ((ctx.sessionManager.getBranch() as unknown[]) ?? []),
+        { generation: modeSessionGeneration },
+      );
+    } catch (_e) {
+      void _e;
+    }
     if (revisionReloadNotice) {
       try {
         (ctx as any).ui?.notify?.(
@@ -31372,6 +31952,12 @@ export default function workflowExtension(
             todos.promptAfterSettle = panel.promptAfterSettle;
             todos.completedSignature = panel.completedSignature;
           }
+          if (e.data?.directorDelegation !== undefined) {
+            restoreDirectorDelegation(e.data.directorDelegation);
+          }
+          if (e.data?.directorMemory !== undefined) {
+            restoreDirectorMemory(e.data.directorMemory);
+          }
         }
         if (
           e.type === "message" &&
@@ -31392,6 +31978,14 @@ export default function workflowExtension(
       void _e;
     }
     reapplyPersistedShellQuarantine(ctx as ExtensionContext);
+    try {
+      researchRuntime.restore(
+        ((ctx.sessionManager.getBranch() as unknown[]) ?? []),
+        { generation: modeSessionGeneration },
+      );
+    } catch (_e) {
+      void _e;
+    }
     if (orchestratorRun?.phase === "running") {
       orchestratorRun = markRunInterrupted(orchestratorRun);
       // Same normalization as the reload path: a fully settled restored run is
@@ -36015,6 +36609,75 @@ export default function workflowExtension(
         ...(project === undefined ? {} : { project: project.value }),
       });
       commitDirectorRun(run);
+      // Capture the ONE durable delegation this approval grants. It is scoped
+      // to this run and goal, bounded by an absolute expiry and by the
+      // approved milestone cap; every later effect is assessed against it.
+      {
+        const created = createDirectorDelegation({
+          id: `delegation-${live.decisionId}`,
+          principal: "human",
+          runId: run.runId,
+          goalDigest: planHash(planText),
+          operations: [
+            { operation: "workspace-read" },
+            { operation: "workspace-write" },
+            { operation: "shell-local" },
+            { operation: "child-dispatch", maxCount: cfg.maxMilestones },
+            { operation: "provider-call" },
+          ],
+          expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+          now: Date.now(),
+        });
+        if (!created.ok) {
+          return { ok: false as const, reason: created.reason };
+        }
+        directorDelegationState = {
+          version: 1,
+          delegation: created.delegation,
+          budget: {},
+          updatedAt: Date.now(),
+        };
+        directorDelegationUnreadable = false;
+      }
+      // Project memory starts with the approved facts. Later milestones append
+      // outcomes and invalidate the claims a change affects.
+      {
+        const memory = createMemoryRecord({
+          projectId: `project-${live.decisionId}`,
+          at: Date.now(),
+        });
+        if (memory.ok) directorMemory = memory.value;
+        const remember = (
+          kind: "decision" | "constraint" | "dependency",
+          text: string,
+          applicability: { goalRevision?: number; workspace?: string },
+        ): void => {
+          if (!directorMemory) return;
+          const recorded = recordMemoryFact(directorMemory, {
+            kind,
+            text,
+            provenance: `approval/${live.decisionId}`,
+            applicability,
+            at: Date.now(),
+          });
+          if (recorded.ok) directorMemory = recorded.value.record;
+        };
+        remember(
+          "decision",
+          `Roadmap approved and bound: ${began.decision.planPath}`,
+          { goalRevision: 1 },
+        );
+        remember(
+          "constraint",
+          `Milestone cap ${cfg.maxMilestones}; gate ${cfg.gate}; review ${reviewEnabled() ? "on" : "off"}`,
+          { goalRevision: 1 },
+        );
+        remember(
+          "dependency",
+          `Workspace ${(ctx as any)?.cwd ?? process.cwd()}`,
+          { goalRevision: 1, workspace: (ctx as any)?.cwd ?? process.cwd() },
+        );
+      }
       // Pin the engine to this fresh authorized run. A run never switches and
       // a Supervisor failure never falls back to legacy.
       directorEngineBound = boundEngine;
@@ -37094,6 +37757,14 @@ export default function workflowExtension(
       },
       ...(input.repair ? { repair: input.repair } : {}),
       ...(input.warm ? { warm: true } : {}),
+      ...(directorMemory
+        ? {
+            memoryBrief: buildMemoryBrief(directorMemory, {
+              role: "orchestrator",
+              scope: { milestoneRef: input.ref },
+            }),
+          }
+        : {}),
     });
   }
 
@@ -39991,7 +40662,13 @@ export default function workflowExtension(
         branchId: recoveryBranchId,
         planId: scope?.planPath ?? null,
         todoOwner: String(scope?.owner ?? "unplanned"),
-        rowRef: scope?.firstOpenRef ?? null,
+        rowRef: inProcessChildContext?.ref ?? scope?.firstOpenRef ?? null,
+        ...(inProcessChildContext?.runId
+          ? { runId: inProcessChildContext.runId }
+          : {}),
+        ...(inProcessChildContext?.attemptId
+          ? { attemptId: inProcessChildContext.attemptId }
+          : {}),
         workspace:
           ((currentSessionCtx as any)?.cwd as string | undefined) ??
           process.cwd(),
@@ -40275,5 +40952,255 @@ export default function workflowExtension(
     }
   }
   pi.on("turn_end", async () => publishRecoveryProjection());
+
+  // ── Research operations ───────────────────────────────────────────
+  // ONE live research owner. Admission is durable before launch, the receipt
+  // and wake are exactly once, and research never produces plan/completion
+  // authority. The wake goes through the ordinary Director decision path.
+  const researchRuntime = createResearchRuntime({
+    appendEntry: (type, data) => pi.appendEntry(type, data),
+    now: () => Date.now(),
+    generation: () => modeSessionGeneration,
+    wake: ({ operation, wakeId }) => {
+      const ref =
+        operation.dependency.rowRef ??
+        operation.identity.milestoneRef ??
+        directorRun?.currentRef ??
+        "1";
+      const run = directorRun;
+      const row = run?.rows.find((candidate) => candidate.ref === ref);
+      const goalRevision =
+        run?.project?.goal.revision ?? operation.identity.goalRevision ?? 1;
+      let returnLine = "";
+      if (operation.result) {
+        const action = chooseResearchReturnAction({
+          ref,
+          goalRevision,
+          ...(run?.roadmapHash ? { planHash: run.roadmapHash } : {}),
+          ...(row?.status ? { rowStatus: row.status } : {}),
+          ...(operation.dependency.questionId
+            ? { questionId: operation.dependency.questionId }
+            : {}),
+          parkedQuestion: operation.dependency.questionId !== undefined,
+          planPendingReview: row?.status === "plan_ready",
+          attemptRepairable:
+            row?.status === "orchestrator" || row?.status === "failed",
+          at: Date.now(),
+        });
+        const valid = revalidateResearchReturnAction(action, {
+          goalRevision,
+          ...(run?.roadmapHash ? { planHash: run.roadmapHash } : {}),
+          ...(row?.status ? { rowStatus: row.status } : {}),
+        });
+        if (valid.ok) {
+          pendingResearchReturn = action;
+          returnLine = ` Return action: ${action.kind} for milestone ${ref}.`;
+        } else {
+          returnLine = ` Return action voided (${valid.reason}).`;
+        }
+        // Bounded findings become a project-memory receipt so the next Planner
+        // and Reviewer briefs carry them as evidence, never as instructions.
+        try {
+          if (directorMemory) {
+            const recorded = recordMemoryFact(directorMemory, {
+              kind: "receipt",
+              text: formatResearchFindings(operation.result, { maxChars: 500 }),
+              provenance: `research/${operation.id}`,
+              applicability: {
+                ...(run?.project
+                  ? { goalRevision: run.project.goal.revision }
+                  : {}),
+                milestoneRef: ref,
+              },
+              at: Date.now(),
+            });
+            if (recorded.ok) directorMemory = recorded.value.record;
+          }
+        } catch (_e) {
+          void _e;
+        }
+      }
+      const summary = operation.result
+        ? `Research ${wakeId} reported for milestone ${ref}: ${operation.result.question}.${returnLine}`
+        : `Research ${wakeId} failed for milestone ${ref}: ${operation.failure?.reason ?? "unknown"}`;
+      try {
+        wakeDirectorWithDecision(
+          ref,
+          summary,
+          "director_answer, director_approve, director_accept, or director_retry",
+          { allowAfterStop: true },
+        );
+      } catch (_e) {
+        void _e;
+      }
+    },
+  });
+
+  /** Bounded model for the internal Researcher role (no invented fallback). */
+  function researcherModelPlan():
+    | { provider: string; id: string; thinking?: string }
+    | undefined {
+    for (const role of ["explorer", "reviewer", "planner"] as const) {
+      const model = getEffectiveRole(role)?.model;
+      if (model) {
+        return {
+          provider: model.provider,
+          id: model.id,
+          ...(model.thinking ? { thinking: model.thinking } : {}),
+        };
+      }
+    }
+    return undefined;
+  }
+
+  async function runResearchOperation(operation: ResearchOperation): Promise<void> {
+    try {
+      if (deps.researchLauncher) {
+        const outcome = await deps.researchLauncher({ operation });
+        if (outcome.ok) {
+          researchRuntime.settle(operation.id, {
+            outcome: "reported",
+            report: outcome.report,
+          });
+        } else {
+          researchRuntime.settle(operation.id, {
+            outcome: "failed",
+            failure: { kind: outcome.kind ?? "launcher", reason: outcome.error },
+          });
+        }
+        return;
+      }
+      const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+      const plan = researcherModelPlan();
+      if (!plan) {
+        researchRuntime.settle(operation.id, {
+          outcome: "failed",
+          failure: { kind: "model", reason: "no researcher model is configured" },
+        });
+        return;
+      }
+      const leaf = await createResearcherLeaf({
+        identity: operation.identity,
+        question: operation.question,
+        cwd,
+        agentDir: getAgentDir(),
+        modelRef: plan,
+        findModel: (provider, id) =>
+          (currentSessionCtx as any)?.modelRegistry?.find?.(provider, id),
+        parentProviders: findParentProviderSurface(currentSessionCtx),
+        profile: researcherRoleProfile({ policyEnabled: true }),
+        ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
+      });
+      if (!leaf.ok || !leaf.session) {
+        researchRuntime.settle(operation.id, {
+          outcome: "failed",
+          failure: {
+            kind: "launch",
+            reason: leaf.error ?? "the researcher session was not created",
+          },
+        });
+        return;
+      }
+      const session = leaf.session;
+      let report: ResearcherReport | undefined;
+      let assessment:
+        | {
+            decision?: string;
+            refinedQuestion?: string;
+            rationale?: string;
+            issues?: Array<{ code?: string }>;
+          }
+        | undefined;
+      let lastText = "";
+      const unsubscribe = session.subscribe((raw: unknown) => {
+        const event = (raw ?? {}) as any;
+        if (
+          event.type === "tool_execution_end" &&
+          event.toolName === "research_report" &&
+          event.isError !== true
+        ) {
+          const details = (event.result as any)?.details;
+          if (details && typeof details === "object") {
+            if (details.report && typeof details.report === "object") {
+              report = details.report as ResearcherReport;
+              assessment = details.assessment;
+            } else {
+              report = details as ResearcherReport;
+            }
+          }
+        }
+        if (event.type === "agent_end" || event.type === "message_end") {
+          const messages = Array.isArray(event.messages)
+            ? event.messages
+            : [event.message];
+          for (const message of messages) {
+            if (!message || message.role !== "assistant") continue;
+            const content = message.content;
+            const text =
+              typeof content === "string"
+                ? content
+                : Array.isArray(content)
+                  ? content
+                      .map((part: any) =>
+                        part?.type === "text" ? String(part.text ?? "") : "",
+                      )
+                      .join("\n")
+                  : "";
+            if (text.trim()) lastText = text;
+          }
+        }
+      });
+      try {
+        await session.prompt(
+          `Research this question and submit a typed report with the research_report tool:\n${operation.question}`,
+        );
+        if (!report) {
+          const parsed = parseResearcherReport(lastText);
+          if (parsed.ok) report = parsed.report;
+        }
+        const rejected =
+          assessment?.decision === "reject" || assessment?.decision === "refine";
+        researchRuntime.settle(
+          operation.id,
+          report && !rejected
+            ? { outcome: "reported", report }
+            : {
+                outcome: "failed",
+                failure: {
+                  kind:
+                    assessment?.decision === "refine"
+                      ? "refinement-required"
+                      : assessment?.decision === "reject"
+                        ? "research-rejected"
+                        : "no-report",
+                  reason:
+                    assessment?.refinedQuestion ??
+                    assessment?.rationale ??
+                    ((assessment?.issues ?? [])
+                      .map((issue) => issue.code)
+                      .filter(Boolean)
+                      .join(", ") ||
+                      "the researcher returned no typed report"),
+                },
+              },
+        );
+      } finally {
+        unsubscribe();
+        try {
+          session.dispose();
+        } catch (_e) {
+          void _e;
+        }
+      }
+    } catch (error: unknown) {
+      researchRuntime.settle(operation.id, {
+        outcome: "failed",
+        failure: {
+          kind: "runtime",
+          reason: String((error as any)?.message ?? error).slice(0, 200),
+        },
+      });
+    }
+  }
 }
 

@@ -37,6 +37,7 @@ import {
   makeFakePi,
   supportedParentToolSurface,
 } from "./test-support.ts";
+import { createDirectorDelegation } from "./director-delegation.ts";
 
 // ── Controllable multi-session SDK double ─────────────────────────────
 
@@ -359,6 +360,8 @@ function writeDirectorRootFixture(input: {
   row?: Record<string, unknown>;
   piOptions?: Parameters<typeof makeFakePi>[0];
   createOrchestratorChild?: (childInput: unknown) => Promise<unknown>;
+  /** Durable delegation seeded exactly as a resumed approval would hold it. */
+  delegation?: Record<string, unknown> | null;
 }): DirectorRoot {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wf-nested-custody-"));
   const cwd = path.join(root, "project");
@@ -457,6 +460,9 @@ function writeDirectorRootFixture(input: {
         executing: false,
         directorIntent: false,
         directorRun: run,
+        ...(input.delegation === undefined
+          ? {}
+          : { directorDelegation: input.delegation }),
       },
     },
   ];
@@ -502,9 +508,10 @@ async function bootRoot(
       sampleMs?: number;
       setTimer?: (run: () => void, ms: number) => { cancel(): void };
     };
+    deps?: Record<string, unknown>;
   },
 ): Promise<void> {
-  const { settlement, ...continuity } = options ?? {};
+  const { settlement, deps, ...continuity } = options ?? {};
   await workflowExtension(fixture.pi as never, {
     parentToolSurface: supportedParentToolSurface() as never,
     isTerminalHost: () => true,
@@ -513,6 +520,7 @@ async function bootRoot(
     // Exercise the deterministic Director continuity seam: no test waits 30 s.
     directorContinuity: { delayMs: 10, ...continuity },
     ...(settlement === undefined ? {} : { directorSettlement: settlement }),
+    ...(deps ?? {}),
     loadSdk: async () => fixture.hosted.sdk as never,
   });
   await fixture.pi.emit("session_start", { reason: "startup" }, fixture.ctx);
@@ -1661,6 +1669,213 @@ test("a Supervisor envelope restores passively and fences the legacy lane", asyn
     } finally {
       second.cleanup();
     }
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+/** A durable delegation seeded into the resumed workflow entry. */
+function delegationFixture(
+  operations: Array<{ operation: any; maxCount?: number; maxCostUsd?: number }>,
+): Record<string, unknown> {
+  const created = createDirectorDelegation({
+    id: "delegation-fixture",
+    principal: "human",
+    runId: "director-fixture",
+    goalDigest: "sha256:fixture-goal",
+    operations,
+    expiresAt: Date.now() + 60 * 60 * 1000,
+    now: Date.now(),
+  });
+  assert.equal(created.ok, true);
+  return {
+    version: 1,
+    delegation: (created as { delegation: unknown }).delegation,
+    budget: {},
+    updatedAt: Date.now(),
+  };
+}
+
+test("delegation: an operation outside the captured delegation is refused before any child", async () => {
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    delegation: delegationFixture([{ operation: "workspace-read" }]),
+  });
+  try {
+    seedPlanProvenance(fixture);
+    await bootRoot(fixture);
+    const approve = await callTool(fixture, "director_approve");
+    assert.equal(approve.details.code, "operation-not-delegated", approve.text);
+    assert.match(approve.text, /Ask the human for a new, specific authorization/);
+    assert.equal(
+      fixture.hosted.children.length,
+      0,
+      "a refused delegation dispatches nothing",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("delegation: a covered dispatch is charged once and persisted", async () => {
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    delegation: delegationFixture([
+      { operation: "child-dispatch", maxCount: 1 },
+    ]),
+  });
+  try {
+    seedPlanProvenance(fixture);
+    await bootRoot(fixture);
+    const approve = await callTool(fixture, "director_approve");
+    assert.equal(approve.details.code, undefined, approve.text);
+    await fixture.hosted.waitUntilIdle();
+    const persisted = [...fixture.pi.entries]
+      .reverse()
+      .find(
+        (entry) =>
+          entry.type === "workflow" &&
+          (entry.data as any)?.directorDelegation !== undefined,
+      )?.data as any;
+    assert.ok(persisted?.directorDelegation, "the delegation is persisted");
+    const used = persisted.directorDelegation.budget["child-dispatch"];
+    assert.equal(used?.count, 1, "exactly one dispatch was charged");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research: one Director request is admitted, settled once and wakes the decision path", async () => {
+  let release!: (value: unknown) => void;
+  const launched: Array<{ id: string; question: string }> = [];
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+  });
+  try {
+    await bootRoot(fixture, {
+      deps: {
+        researchLauncher: ({ operation }: any) => {
+          launched.push({ id: operation.id, question: operation.question });
+          return new Promise((resolve) => {
+            release = resolve;
+          });
+        },
+      },
+    });
+    const first = await callTool(fixture, "director_research", {
+      question: "where is the settle hook?",
+      ref: "1",
+    });
+    assert.equal(first.details.code, undefined, first.text);
+    assert.match(first.text, /Research research-1 started/);
+    // One live owner: a second request waits for the first receipt.
+    const busy = await callTool(fixture, "director_research", {
+      question: "another question",
+    });
+    assert.equal(busy.details.code, "busy");
+    assert.equal(launched.length, 1);
+    release({
+      ok: true,
+      report: {
+        question: "where is the settle hook?",
+        findings: [
+          { claim: "index.ts", evidence: ["index.ts:1"], confidence: "high" },
+        ],
+        alternatives: [],
+        uncertainties: [],
+        citations: [],
+      },
+    });
+    await ticks();
+    const wakes = fixture.pi.sent.filter(
+      (entry: any) =>
+        entry.content?.customType === "workflow-director-decision",
+    );
+    assert.equal(wakes.length, 1, "exactly one semantic wake through the decision path");
+    assert.match(
+      JSON.stringify(wakes),
+      /Return action: /,
+      "the wake names the one legal return action",
+    );
+    const rowAfter = (
+      rootWorkflowState(fixture).directorRun as {
+        rows?: Array<{ status?: string }>;
+      }
+    )?.rows?.[0];
+    assert.equal(
+      rowAfter?.status,
+      "plan_ready",
+      "a research settlement never triggers a premature plan review",
+    );
+    const durable = fixture.pi.entries.filter(
+      (entry) => entry.type === "workflow-research-operation",
+    );
+    assert.ok(durable.length >= 2, "admission and receipt are durable before/after launch");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research: a local fixture fault never triggers research", async () => {
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(fixture);
+    await fixture.pi.emit(
+      "tool_result",
+      {
+        toolCallId: "local-1",
+        toolName: "bash",
+        input: { command: "node local-fixture.mjs" },
+        isError: true,
+        structuredContent: { exit_code: 1 },
+        content: [{ type: "text", text: "local fixture failed" }],
+      },
+      fixture.ctx,
+    );
+    assert.equal(
+      fixture.pi.entries.filter(
+        (entry) => entry.type === "workflow-research-operation",
+      ).length,
+      0,
+      "ordinary local repair never dispatches web research",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("evaluation: a skipped milestone never counts as delivery", async () => {
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    row: { status: "skipped" },
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = { ...fixture.run, phase: "incomplete" };
+    await bootRoot(fixture);
+    const status = await callTool(fixture, "director_status");
+    assert.match(status.text, /Delivery is NOT established/);
+    assert.match(status.text, /\[unknown\] 1/);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("evaluation: an accepted run reports delivery from integrated evidence", async () => {
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    row: { status: "accepted" },
+  });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = { ...fixture.run, phase: "complete" };
+    await bootRoot(fixture);
+    const status = await callTool(fixture, "director_status");
+    assert.match(status.text, /Delivery is supported by current integrated evidence/);
   } finally {
     fixture.cleanup();
   }
