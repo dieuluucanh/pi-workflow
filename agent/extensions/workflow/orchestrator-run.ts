@@ -18,6 +18,8 @@ import {
   parseDirectorCommitRequest,
   type DirectorCommitRequest,
 } from "./director-protocol.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import {
   normalizeOrchestratorChildContract,
   parseOrchestratorChildContract,
@@ -797,6 +799,55 @@ function sameAcceptanceCheck(
 const MAX_ACCEPTANCE_ITEMS = 50;
 const MAX_ACCEPTANCE_MATCH_CHARS = 300;
 
+// Commands a shell interprets itself: they have no executable file on PATH.
+const SHELL_WORDS = new Set([
+  "cd",
+  "echo",
+  "exit",
+  "export",
+  "false",
+  "mkdir",
+  "pwd",
+  "rem",
+  "set",
+  "test",
+  "true",
+  "type",
+  "where",
+]);
+
+/**
+ * A declared command check must be runnable on THIS host: a bare word that is
+ * neither a shell word nor an executable on PATH (for example `OK` meant as an
+ * output match) could never be verified, and the row contract is immutable
+ * after admission.
+ */
+function isExecutableProgram(program: string): boolean {
+  if (!program) return false;
+  if (/[\\/]/.test(program)) return true;
+  if (SHELL_WORDS.has(program.toLowerCase())) return true;
+  const extensions =
+    process.platform === "win32"
+      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+      : [""];
+  for (const dir of String(process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    for (const extension of extensions) {
+      for (const candidate of [
+        program + extension,
+        program + extension.toLowerCase(),
+      ]) {
+        try {
+          if (fs.existsSync(path.join(dir, candidate))) return true;
+        } catch {
+          /* an unreadable PATH entry proves nothing */
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Parse a supplied check, refusing anything the evaluator cannot verify.
  *
@@ -892,6 +943,20 @@ function normalizeAcceptanceCriteria(
     while (seen.has(id)) id = `${id}-x`;
     seen.add(id);
     const check = parseAcceptanceCheck(record?.check);
+    if (check?.kind === "command") {
+      const words =
+        check.argv && check.argv.length > 0
+          ? [...check.argv]
+          : (check.match ?? "").split(/\s+/).filter(Boolean);
+      const program = words[0] ?? "";
+      if (!isExecutableProgram(program)) {
+        throw new Error(
+          `command check \`${words.join(" ").slice(0, 120)}\` names ${
+            program ? `\`${program}\`` : "no program"
+          }, which is not an executable command on this host; declare the exact runnable argv (for example \`node --test ...\`) or use a path/review criterion`,
+        );
+      }
+    }
     items.push({ id, text, state: "pending", ...(check ? { check } : {}) });
   }
   return items;

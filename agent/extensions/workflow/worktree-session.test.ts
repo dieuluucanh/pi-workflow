@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { fakeSdk } from "./test-support.ts";
 import { createInProcessChildSession } from "./in-process-child.ts";
 import {
+  acceptWorktreeNodeAfterCancel,
   prepareChildSession,
   prepareResumedChildSession,
   prepareWorktreeNode,
@@ -228,6 +229,67 @@ test("updateWorktreeNode mirrors activity and pause, and terminal is first-wins"
     assert.equal(
       readNode(tmp.agentDir, "root-1", failed.node.nodeId)?.status,
       "failed",
+    );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("a late acceptance corrects only a cancelled node", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-accept",
+      cwd: tmp.cwd,
+      role: "builder",
+      title: "builder row",
+      task: "build the row",
+    });
+    // A generic dispose closes it first.
+    prepared.release("cancelled");
+    assert.equal(
+      readNode(tmp.agentDir, "root-accept", prepared.node.nodeId)?.status,
+      "cancelled",
+    );
+    // The parent's acceptance is authoritative and moves it forward.
+    assert.equal(
+      acceptWorktreeNodeAfterCancel({
+        agentDir: tmp.agentDir,
+        rootId: "root-accept",
+        nodeId: prepared.node.nodeId,
+      })?.status,
+      "accepted",
+    );
+    // It never moves backwards.
+    assert.equal(
+      acceptWorktreeNodeAfterCancel({
+        agentDir: tmp.agentDir,
+        rootId: "root-accept",
+        nodeId: prepared.node.nodeId,
+      })?.status,
+      "accepted",
+    );
+    // A live node is untouched.
+    const live = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-accept",
+      cwd: tmp.cwd,
+      role: "builder",
+      title: "second builder",
+      task: "second row",
+    });
+    live.finalize();
+    assert.equal(
+      acceptWorktreeNodeAfterCancel({
+        agentDir: tmp.agentDir,
+        rootId: "root-accept",
+        nodeId: live.node.nodeId,
+      })?.status,
+      "running",
     );
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });

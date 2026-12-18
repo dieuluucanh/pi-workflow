@@ -485,6 +485,29 @@ export function releaseWorktreeNode(input: {
   });
 }
 
+/**
+ * Correct a node that a generic dispose closed as `cancelled` but that the
+ * parent then ACCEPTED. It can only move `cancelled` → `accepted` (a strictly
+ * better outcome): an accepted, failed or live node is returned unchanged, so
+ * this can never overwrite a real outcome.
+ */
+export function acceptWorktreeNodeAfterCancel(input: {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  now?: number;
+}): WorktreeNodeRecord | undefined {
+  const rootId = sanitizeWorktreeId(input.rootId);
+  if (!rootId) return undefined;
+  const current = readNode(input.agentDir, rootId, input.nodeId);
+  if (!current || current.status !== "cancelled") return current;
+  return writeNode(input.agentDir, rootId, {
+    ...current,
+    status: "accepted",
+    updatedAt: input.now ?? Date.now(),
+  });
+}
+
 /** Convenience wrapper for the `onState` activity mirror. */
 export function recordWorktreeActivity(input: {
   agentDir: string;

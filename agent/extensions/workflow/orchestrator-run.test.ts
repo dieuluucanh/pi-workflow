@@ -1933,3 +1933,40 @@ test("run v8: a Git-bearing row that cannot be reconciled is salvaged with a rea
   assert.match(String(restored.rows[0]?.repairReason), /reconciled|restored/i);
   assert.equal(restored.rows[0]?.requiredGit?.branch, "main");
 });
+
+test("run: an acceptance command that cannot execute is refused at admission", () => {
+  // `OK` was meant as an output match, but a command check is a real argv.
+  assert.throws(
+    () =>
+      createOrchestratorRun({
+        steps: [
+          {
+            text: "row with a meaningless command check",
+            acceptance: [
+              {
+                text: "unittest output says OK",
+                check: { kind: "command", match: "OK", exitCode: 0 },
+              },
+            ],
+          },
+        ],
+        now: 1,
+      }),
+    /not an executable command on this host/,
+  );
+  const runnable = createOrchestratorRun({
+    steps: [
+      {
+        text: "row with a real command check",
+        acceptance: [
+          {
+            text: "the suite passes",
+            check: { kind: "command", match: "node --test row.test.ts", exitCode: 0 },
+          },
+        ],
+      },
+    ],
+    now: 1,
+  });
+  assert.equal(runnable.rows[0]?.acceptance?.items.length, 1);
+});

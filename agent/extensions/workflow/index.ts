@@ -1035,6 +1035,7 @@ import {
 } from "./child-session-control.ts";
 import { readWorktreeEnabled } from "./worktree-config.ts";
 import {
+  acceptWorktreeNodeAfterCancel,
   prepareChildSession,
   prepareWorktreeNode,
   releaseWorktreeNode,
@@ -3028,6 +3029,21 @@ export default function workflowExtension(
               isProgressing: () => directorHasActiveDescendant(),
               check: () => {
                 const again = settleDirectorChildRecord(input.ref);
+                // A child turn that is fully final, has no active descendant
+                // and produced no report/question is not still working: treat
+                // it as stalled instead of waiting as "running" forever.
+                if (
+                  again.ok &&
+                  again.waiting === true &&
+                  !directorHasActiveDescendant() &&
+                  directorChildTurnFinal()
+                ) {
+                  return {
+                    waiting: false,
+                    outcome: "stalled",
+                    text: `${admission.attemptId} ended its turn with no report or question and no active descendant; the attempt is treated as stalled instead of waiting as running.`,
+                  };
+                }
                 return {
                   waiting: again.ok && again.waiting === true,
                   text: again.text,
@@ -3722,6 +3738,23 @@ export default function workflowExtension(
     });
     const next = directorRun ? firstUnresolvedRow(directorRun) : undefined;
     const key = `${run.runId}:${ref}`;
+    // A contract that cannot be satisfied (an immutable machine-check mismatch
+    // or a refused authorization) is not repaired by another Orchestrator
+    // attempt: retrying it just burns rounds. Route it to revision instead.
+    const lastReportText = String(
+      directorRun?.rows.find((row) => row.ref === ref)?.lastReport ?? "",
+    );
+    const contractBlocked =
+      /immutable|machine[- ]check mismatch|mis-specified|cannot be accepted|authorization_denied/i.test(
+        `${reason} ${lastReportText}`,
+      );
+    if (contractBlocked) {
+      stopAndWakeDirectorStall(
+        ref,
+        `${reason}; the row contract cannot be repaired by another Orchestrator attempt. Revise the roadmap or the plan instead of retrying it.`,
+      );
+      return;
+    }
     const decision = decideDirectorStall({
       progress,
       recovered: directorStallRecoveries.has(key),
@@ -20651,6 +20684,15 @@ export default function workflowExtension(
   }
 
   let builderWorktreePrepared: WorktreePrepared | undefined;
+  /**
+   * Builder node identity by child session id. The prepared handle is the
+   * fast path, but a disposed Builder can no longer be found through it, and
+   * its earlier generic dispose must not decide the row's final outcome.
+   */
+  const builderNodeBySession = new Map<
+    string,
+    { nodeId: string; rootId: string }
+  >();
 
   function syncBuilderWorktree(state: {
     phase: string;
@@ -22191,6 +22233,27 @@ export default function workflowExtension(
     now: () => Date.now(),
     childPhase: () => orchestratorChild?.state().phase,
     releaseForAcceptance: async (input) => {
+      // A Builder disposed before acceptance was provisionally closed as
+      // `cancelled`; the acceptance is authoritative, so correct only that
+      // outcome (never a failed or already accepted one).
+      try {
+        const preparedNode = builderWorktreePrepared?.node;
+        const sessionId = orchestratorRun?.rows
+          .flatMap((row) => row.attempts)
+          .find((attempt) => attempt.attemptId === input.attemptId)?.sessionId;
+        const remembered =
+          sessionId === undefined ? undefined : builderNodeBySession.get(sessionId);
+        const target = preparedNode ?? remembered;
+        if (target) {
+          acceptWorktreeNodeAfterCancel({
+            agentDir: reviewAgentDir(),
+            rootId: target.rootId,
+            nodeId: target.nodeId,
+          });
+        }
+      } catch (_e) {
+        void _e;
+      }
       releaseBuilderWorktree("accepted");
       const child = orchestratorChild;
       if (!child) return { ok: true, released: false };
@@ -24821,6 +24884,43 @@ export default function workflowExtension(
       return child.branch()?.entries;
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * True when the child's newest turn is fully final: not streaming, the last
+   * assistant message has no pending tool call, and it either carries a stop
+   * reason or has no text at all (a thinking-only ending). This is what lets a
+   * silent-ended child be reconciled instead of waiting as "running" forever.
+   */
+  function directorChildTurnFinal(): boolean {
+    try {
+      if (directorChildSession?.isStreaming?.()) return false;
+      const entries = directorChildBranchEntries();
+      if (!entries) return false;
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const message = (entries[index] as any)?.message;
+        if (!message || message.role !== "assistant") continue;
+        const content = Array.isArray(message.content) ? message.content : [];
+        const pendingTool = content.some(
+          (part: any) =>
+            part?.type === "toolCall" ||
+            part?.type === "tool_use" ||
+            part?.type === "tool-call",
+        );
+        const hasText = content.some(
+          (part: any) =>
+            part?.type === "text" && String(part.text ?? "").trim().length > 0,
+        );
+        const stopReason =
+          typeof message.stopReason === "string"
+            ? message.stopReason
+            : undefined;
+        return !pendingTool && (stopReason !== undefined || !hasText);
+      }
+      return false;
+    } catch {
+      return false;
     }
   }
 
@@ -37884,6 +37984,12 @@ export default function workflowExtension(
       },
       create: async (input) => {
         const worktree = builderWorktreePrepared;
+        if (worktree) {
+          builderNodeBySession.set(input.sessionId, {
+            nodeId: worktree.node.nodeId,
+            rootId: worktree.node.rootId,
+          });
+        }
         const { run, row } = runContext(input);
         if (!run || !row) return { ok: false, error: "the run row is missing" };
         const contract = row.contract ?? emptyOrchestratorChildContract();
