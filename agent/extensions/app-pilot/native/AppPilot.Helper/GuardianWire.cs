@@ -13,14 +13,19 @@ internal sealed record GuardianControl([property: JsonPropertyName("version")] i
     [property: JsonPropertyName("targetProcessId")] int? TargetProcessId = null,
     [property: JsonPropertyName("targetProcessStartUtcTicks")] string? TargetProcessStartUtcTicks = null)
 {
-    internal static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
+    // Only actions that inject tagged SendInput records require a guardian arm/tag. Focus,
+    // wait, close and detach are signed host lifecycle operations with no tagged input stream.
+    internal static readonly HashSet<string> InjectedActions = new(StringComparer.Ordinal) { "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
+    internal static readonly HashSet<string> LifecycleActions = new(StringComparer.Ordinal) { "focus", "wait", "close", "detach" };
+    internal static readonly HashSet<string> InputActions = new(InjectedActions.Concat(LifecycleActions), StringComparer.Ordinal);
+    internal static bool RequiresGuardianArm(string action) => InjectedActions.Contains(action);
     internal static GuardianControl Parse(byte[] bytes)
     {
         var c = NativeWire.Read<GuardianControl>(bytes, depth: 4);
         if (c.Version != NativeWire.Version || !NativeWire.SafeSequence(c.Generation) || c.OwnerPid <= 0 || c.WorkerPid <= 0 ||
             !NativeWire.Tick(c.OwnerStartUtcTicks, out _, allowZero: c.Command == "arm") || !NativeWire.Tick(c.WorkerStartUtcTicks, out _) ||
             !NativeWire.Hex(c.Owner, 64) || c.Session.Length is < 1 or > 128) throw new InvalidDataException();
-        bool armed = c.Sequence is long seq && NativeWire.SafeSequence(seq) && c.Action is not null && InputActions.Contains(c.Action) &&
+        bool armed = c.Sequence is long seq && NativeWire.SafeSequence(seq) && c.Action is not null && RequiresGuardianArm(c.Action) &&
             c.FrameId is { Length: > 0 and <= 256 } && c.GrantSequence is > 0 && c.PayloadDigest is not null && NativeWire.Hex(c.PayloadDigest, 64);
         bool empty = c.Sequence is null && c.Action is null && c.FrameId is null && c.GrantSequence is null && c.PayloadDigest is null &&
             c.TargetWindowHandle is null && c.TargetProcessId is null && c.TargetProcessStartUtcTicks is null;

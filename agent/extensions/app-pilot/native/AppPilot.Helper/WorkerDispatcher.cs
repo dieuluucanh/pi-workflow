@@ -118,14 +118,20 @@ internal sealed class WorkerDispatcher(int workerPid, string workerStartUtcTicks
 
         if (kind == "input")
         {
-            try
+            string? action = PayloadOperation(wire.Payload);
+            if (action is null || !GuardianControl.InputActions.Contains(action)) return Reply("denied", "INVALID_SIGNED_INPUT_PAYLOAD", "refused");
+            if (GuardianControl.RequiresGuardianArm(action))
             {
                 var arm = envelope.GuardianArm;
-                if (arm is null || arm.GrantSequence != wire.Sequence || arm.FrameId != wire.FrameId || arm.PayloadDigest != wire.PayloadDigest ||
+                if (arm is null || arm.GrantSequence != wire.Sequence || arm.FrameId != wire.FrameId || arm.PayloadDigest != wire.PayloadDigest || arm.Action != action ||
                     !NativeWire.SafeSequence(arm.Generation) || !NativeWire.SafeSequence(arm.Sequence) ||
                     !_guardian.Stage(req.Owner, req.SessionId, arm.Generation, arm.Sequence, arm.GrantSequence, arm.Action, arm.FrameId, arm.PayloadDigest, arm.Tag))
                     return Reply("denied", "GUARDIAN_ARM_REJECTED", "refused");
                 staged = arm.Sequence;
+            }
+            else if (envelope.GuardianArm is not null) return Reply("denied", "INVALID_GRANT_ENVELOPE", "refused");
+            try
+            {
                 var result = dispatchInput(_verifier, wire, _guardian);
                 return result.Delivery switch
                 {
@@ -149,6 +155,33 @@ internal sealed class WorkerDispatcher(int workerPid, string workerStartUtcTicks
             }
             return Reply("ok", "NATIVE_OBSERVATION_COMPLETED", "observed", WireCapture.From((CapturedFrame)result));
         }
+        catch (InvalidOperationException ex) when (BoundedObservationCause(ex.Message) is { } cause)
+        {
+            return Reply("denied", cause, "refused");
+        }
         catch { return Reply("denied", "NATIVE_OBSERVATION_BLOCKED", "refused"); }
     }
+
+    private static string? PayloadOperation(string payload)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("operation", out var operation) &&
+                operation.ValueKind == JsonValueKind.String ? operation.GetString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>Preserve only content-free bounded causes from the native dispatcher; never raw paths or UI text.</summary>
+    private static string? BoundedObservationCause(string message) => message switch
+    {
+        "APPROVED_TARGET_WINDOW_NOT_FOUND" or "AMBIGUOUS_APPROVED_TARGET_WINDOW" or "APPROVED_TARGET_IDENTITY_MISMATCH" or
+        "APPROVED_PROCESS_LIFETIME_INVALID" or "APPROVED_WINDOW_ENUMERATION_UNVERIFIABLE_OR_AMBIGUOUS" or "APPROVED_TARGET_SET_CHANGED" or
+        "STALE_OR_REUSED_WINDOW_HANDLE" or "UNAPPROVED_MODAL_OR_WINDOW" or "NO_LIVE_OBSERVATION_GRANT" or
+        "PROBE_CANNOT_AUTHORIZE_CAPTURE" or "OBSERVED_TARGET_MOVED_OR_REUSED" or "FRAME_CHANGED_DURING_OBSERVATION" or
+        "OBSERVED_FRAME_CONTEXT_UNVERIFIABLE" or "INPUT_FRAME_STATE_LIMIT" or "OBSERVED_FRAME_STATE_LIMIT" or
+        "NATIVE_AUTHORIZATION_EXPIRED_DURING_OBSERVATION" or "OBSERVATION_PURPOSE_NOT_SUPPORTED" => message,
+        _ => null
+    };
 }

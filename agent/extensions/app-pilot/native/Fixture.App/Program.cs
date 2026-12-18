@@ -29,7 +29,7 @@ internal static class Program
         Point? downAt = null;
         button.MouseDown += (_, e) => { downAt = e.Location; effects.Text = $"observed-mousedown;clicks={clicks};scrolls={scrolls};drag=none"; };
         button.MouseMove += (_, e) => { if (downAt is { } p && Math.Abs(e.X - p.X) + Math.Abs(e.Y - p.Y) > 8) button.Tag = true; };
-        button.MouseUp += (_, _) => { if (Equals(button.Tag, true)) { button.Tag = false; effects.Text = $"clicks={clicks};scrolls={scrolls};drag=done"; } downAt = null; };
+        button.MouseUp += (_, _) => { string drag = Equals(button.Tag, true) ? "drag=done" : "drag=none"; button.Tag = false; effects.Text = $"observed-mouseup;clicks={clicks};scrolls={scrolls};{drag}"; downAt = null; };
         form.MouseWheel += (_, _) => { scrolls++; effects.Text = $"clicks={clicks};scrolls={scrolls};drag=none"; };
         form.Controls.Add(input);
         form.Controls.Add(effects);

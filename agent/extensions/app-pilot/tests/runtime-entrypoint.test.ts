@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { createAppPilotExtensionForTest } from "../index.ts";
-import { APP_PILOT_RUNTIME_VERSION, AppPilotSessionRuntime, createAppPilotNodeCapabilityFactory, createTrustedAppPilotTaskRuntime } from "../runtime.ts";
+import { APP_PILOT_RUNTIME_VERSION, AppPilotSessionRuntime, createAppPilotNodeCapabilityFactory, createTrustedAppPilotTaskRuntime, focusRefusalCode } from "../runtime.ts";
+import { AppPilotSupportTrace } from "../support-trace.ts";
 import type { RuntimeHost } from "../runtime.ts";
 import type { AppPilotOperation } from "../consent.ts";
 import { encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
@@ -492,8 +493,8 @@ test("verified fake native result reaches visual caller only through live guarde
 });
 
 function testGuardian() {
-  let ready = true; const arms: any[] = [];
-  return { arms, setReady(value: boolean) { ready = value; }, isReady() { return ready; }, generation: 17, injectionTag: "0123456789abcdef", processId: 7655, processStartUtcTicks: "9223372036854775000", async armSequence(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number) { arms.push({ sequence, action, frameId, payloadDigest, grantSequence }); return ready; }, async prepareStop() { ready = false; return true; } };
+  let ready = true; const arms: any[] = []; const shields: any[] = [];
+  return { arms, shields, setReady(value: boolean) { ready = value; }, isReady() { return ready; }, generation: 17, injectionTag: "0123456789abcdef", processId: 7655, processStartUtcTicks: "9223372036854775000", async armSequence(sequence: number, action: string, frameId: string, payloadDigest: string, grantSequence: number) { arms.push({ sequence, action, frameId, payloadDigest, grantSequence }); return ready; }, async armShield(windowHandle: string, processId: number, processStartUtcTicks: string) { shields.push({ windowHandle, processId, processStartUtcTicks }); return ready; }, async disarmShield() { shields.push({ disarm: true }); return ready; }, async prepareStop() { ready = false; return true; } };
 }
 async function nativeActionFixture(options: { operations?: readonly AppPilotOperation[]; holdAdmission?: boolean; holdInput?: boolean; inputCode?: string } = {}) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "app-pilot-native-action-")), executable = path.join(dir, "helper.exe");
@@ -517,6 +518,64 @@ test("actual runtime capability factory obtains exact observed frame then signs 
     assert.equal(input.payloadDigest, createHash("sha256").update(input.payload).digest("hex"));
     assert.deepEqual(f.guardian.arms.map(a => [a.action, a.frameId, a.grantSequence]), [["click", fakeObservedFrameId, 2]]);
     assert.equal(f.child.grants.length, 2, "exact action was submitted once; no retries");
+  } finally { f.runtime.invalidate(); await rm(f.dir, { recursive: true, force: true }); }
+});
+
+test("host-injected support trace records bounded refusal/invalidation events without model exposure", async () => {
+  const trace = new AppPilotSupportTrace({ enabled: true, runId: "run-integration", attemptId: "attempt-1", buildId: "build-a", expectedBuildId: "build-a", now: () => 1_700_000_000_000, monotonicNow: () => 0 });
+  const pair = runtimeHost();
+  pair.host.supportTrace = trace;
+  const runtime = new AppPilotSessionRuntime(pair.host, async () => true);
+  const grant = await runtime.requestHumanGrant({ ...scope, ...{ capturePolicy: { windowHandle: "81985529216486895", bounds: { x: -10, y: 20, width: 100, height: 80, dpiX: 144, dpiY: 120 }, regions: [{ x: 0, y: 20, width: 1, height: 1 }], coverage: "human-defined-app-regions" as const } } });
+  assert.equal(grant.granted, true);
+  runtime.logRefusal("FOCUS_NOT_AUTHORIZED", "operation");
+  runtime.invalidate();
+  await runtime.stopAndDrain();
+  const report = runtime.supportTraceReport(["RUNTIME_CREATED", "REFUSAL_RECORDED", "RUNTIME_INVALIDATED"]);
+  assert.ok(report);
+  assert.equal(report.enabled, true);
+  assert.equal(report.localOnly, true);
+  assert.equal(report.ok, true, report.issues.join(","));
+  assert.equal(report.firstFailure?.code, "FOCUS_NOT_AUTHORIZED");
+  assert.ok(report.earliestInvalidationCause);
+  assert.ok(report.events.some(event => event.kind === "DRAIN_STARTED" || event.kind === "DRAIN_SETTLED"));
+  const serialized = JSON.stringify(report);
+  assert.doesNotMatch(serialized, /81985529216486895|C:\/|uia_SECRET/u);
+  // The diagnostic report is runtime-host state, not part of any model-facing tool result.
+  assert.equal(Object.hasOwn(runtime, "supportTraceReport"), false);
+  assert.equal(typeof runtime.supportTraceReport, "function");
+});
+
+test("target shield arms for the approved target and fails closed after guardian loss", async () => {
+  const f = await nativeActionFixture();
+  try {
+    const target = { windowHandle: scope.capturePolicy.windowHandle, processId: scope.processId, processStartUtcTicks: String(scope.processStartTime) };
+    assert.equal(await f.runtime.armTargetShield(target), true);
+    assert.deepEqual(f.guardian.shields.at(-1), target);
+    assert.equal(await f.runtime.disarmTargetShield(), true);
+    assert.deepEqual(f.guardian.shields.at(-1), { disarm: true });
+    f.guardian.setReady(false);
+    assert.equal(await f.runtime.armTargetShield(target), false, "lost guardian cannot report a successful shield arm");
+  } finally { f.runtime.invalidate(); await rm(f.dir, { recursive: true, force: true }); }
+});
+
+test("focus refusal preserves the bounded probe cause and only permission failures become FOCUS_NOT_AUTHORIZED", async () => {
+  assert.equal(focusRefusalCode("NO_LIVE_GRANT"), "FOCUS_NOT_AUTHORIZED");
+  assert.equal(focusRefusalCode("GRANT_EXPIRED"), "FOCUS_NOT_AUTHORIZED");
+  assert.equal(focusRefusalCode("ROLE_CEILING_DENIED"), "FOCUS_NOT_AUTHORIZED");
+  assert.equal(focusRefusalCode("FOCUS_NOT_CONFIRMED"), "FOCUS_NOT_CONFIRMED");
+  assert.equal(focusRefusalCode("APPROVED_TARGET_WINDOW_NOT_FOUND"), "APPROVED_TARGET_WINDOW_NOT_FOUND");
+  assert.equal(focusRefusalCode("AMBIGUOUS_APPROVED_TARGET_WINDOW"), "AMBIGUOUS_APPROVED_TARGET_WINDOW");
+  assert.equal(focusRefusalCode("UNAPPROVED_MODAL_OR_WINDOW"), "UNAPPROVED_MODAL_OR_WINDOW");
+  assert.equal(focusRefusalCode("some raw message with spaces"), "FOCUS_FAILED");
+  const f = await nativeActionFixture();
+  try {
+    f.child.denyPurpose = "discovery";
+    f.child.denyCode = "APPROVED_TARGET_WINDOW_NOT_FOUND";
+    const focused = await f.runtime.focusTarget(f.grant.handle!, f.target);
+    assert.deepEqual(focused, { ok: false, reason: "APPROVED_TARGET_WINDOW_NOT_FOUND" });
+    assert.equal(f.runtime.isCurrent(), true, "pre-effect probe refusal must not retire the live grant");
+    assert.equal(f.child.grants.filter(g => g.purpose === "input").length, 0);
   } finally { f.runtime.invalidate(); await rm(f.dir, { recursive: true, force: true }); }
 });
 

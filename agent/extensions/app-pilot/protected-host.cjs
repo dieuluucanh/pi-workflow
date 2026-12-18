@@ -33,6 +33,7 @@ const CLOSURE = Object.freeze([
   "protocol.ts",
   "runtime.ts",
   "screenshot-provenance.ts",
+  "support-trace.ts",
   "target-identity.ts",
   "task-lifecycle.ts",
   "windows-backend.ts"

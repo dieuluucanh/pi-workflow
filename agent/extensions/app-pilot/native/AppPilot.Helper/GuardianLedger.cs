@@ -23,11 +23,11 @@ internal sealed class GuardianLedger(int capacity, int maxEvents = 4096)
     internal bool Observe(int code, bool down, bool up, bool injected, bool tagged)
     {
         if (_conflict) return true;
-        if (!InputBaseline.InDomain(code))
+        if (!GuardianInputCodes.IsLedgerIdentity(code))
         {
-            // Out-of-domain codes can never represent a held physical key. A foreign injected
-            // event is still a takeover signal; our own or a malformed non-injected event is
-            // ignored and never tracked or released.
+            // Only keyboard virtual keys and mouse buttons can be held ledger identities. Motion
+            // and wheel are transient; a foreign injected transient event is still a takeover
+            // signal, while our own tagged movement/wheel and physical movement are not holds.
             if (injected && !tagged) { _conflict = true; return true; }
             return false;
         }
@@ -44,7 +44,8 @@ internal sealed class GuardianLedger(int capacity, int maxEvents = 4096)
         if (++_events > maxEvents) { _conflict = true; return true; }
         if (down)
         {
-            if (_baseline.Contains(code) || (!_held.Contains(code) && _held.Count >= capacity)) _conflict = true;
+            // Baseline is a keyboard-only scan domain; mouse button identities never appear there.
+            if ((GuardianInputCodes.IsKeyboard(code) && _baseline.Contains(code)) || (!_held.Contains(code) && _held.Count >= capacity)) _conflict = true;
             else _held.Add(code);
         }
         if (up) _held.Remove(code);

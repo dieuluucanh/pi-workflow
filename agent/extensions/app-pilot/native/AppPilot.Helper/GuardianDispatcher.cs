@@ -119,7 +119,7 @@ internal sealed class GuardianDispatcher(int guardianPid, string guardianStartUt
     /// GUARDIAN_HOOK_START_FAILED); otherwise only the exception type and Win32 error number are
     /// reported. No path, window title, UI text or user data is copied.
     /// </summary>
-    private static string SetupFailureCode(Exception ex)
+    internal static string SetupFailureCode(Exception ex)
     {
         string head = ex.Message.Split(':', 2)[0];
         string token = head.Length is >= 3 and <= 48 && head[0] is >= 'A' and <= 'Z' && head.All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_')

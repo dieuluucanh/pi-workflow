@@ -327,6 +327,124 @@ internal static class Program
         Console.WriteLine("PASS: source-only native observation authorizer exact app/process/operation/expiry checks");
     }
 
+    private sealed class AuthorizationConsultingBackend(IObservationAuthorization authorization, WindowIdentity identity, int windowCount = 1) : IAuthenticatedObservationBackend
+    {
+        internal int Enumerations, Observed, Captured, Validated, TargetSetChecks;
+        public IReadOnlyList<WindowEntry> EnumerateProcess(string app, int processId, long processStartUtcTicks)
+        {
+            Enumerations++;
+            if (!authorization.Allows("enumerate", app, processId, processStartUtcTicks)) return [];
+            var monitor = new MonitorInfo("fake", new PhysicalRect(0, 0, 100, 100), 96, 96);
+            return Enumerable.Range(0, windowCount).Select(_ => new WindowEntry(identity, "", true, false, true, false, new PhysicalRect(0, 0, 100, 100), monitor)).ToArray();
+        }
+        public WindowEntry ValidateCurrent(WindowIdentity target)
+        {
+            Validated++;
+            if (target != identity) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
+            return new WindowEntry(identity, "", true, false, true, false, new PhysicalRect(0, 0, 100, 100), new MonitorInfo("fake", new PhysicalRect(0, 0, 100, 100), 96, 96));
+        }
+        public Snapshot Observe(WindowIdentity target)
+        {
+            Observed++;
+            if (!authorization.Allows("observe", target.App.CanonicalId, target.ProcessId, target.ProcessStartUtcTicks)) throw new InvalidOperationException("NO_LIVE_OBSERVATION_GRANT");
+            return new Snapshot(ValidateCurrent(target), Array.Empty<UiaNode>(), false, null);
+        }
+        public CapturedFrame Capture(WindowIdentity target)
+        {
+            Captured++;
+            if (!authorization.Allows("capture", target.App.CanonicalId, target.ProcessId, target.ProcessStartUtcTicks)) throw new InvalidOperationException("NO_LIVE_OBSERVATION_GRANT");
+            var w = ValidateCurrent(target);
+            return new CapturedFrame("fake-frame", 1, w.Bounds, w.Monitor, 100, 100, "image/png", [1, 2, 3], 1, Array.Empty<PhysicalRect>(), "uia-only; non-hwnd-overlay-and-custom-canvas-coverage-unknown");
+        }
+        public void EnsureTargetSet(WindowIdentity target)
+        {
+            TargetSetChecks++;
+            // Production EnsureTargetSet resolves the approved set through the same authorization gate.
+            var matches = EnumerateProcess(target.App.CanonicalId, target.ProcessId, target.ProcessStartUtcTicks);
+            if (!matches.Any(m => m.Identity == target)) throw new InvalidOperationException("APPROVED_TARGET_SET_CHANGED");
+        }
+    }
+
+    /// <summary>
+    /// R1 regression: the production verifier + authorization + dispatcher must admit a signed
+    /// probe's enumeration/identity check while granting no observation, capture or mutation.
+    /// The backend consults production authorization exactly as WindowObservation.EnumerateProcess does.
+    /// </summary>
+    private static void TestSignedProbeRegression()
+    {
+        byte[] key = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+        long issued = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var baseWire = new AuthenticatedGrantVerifier.GrantWire(2, "s", "t", "a", "e", "g", 7, "9223372036854775807", "C:/fixture.exe", 42, "9223372036854775806", "p", "m", "probe", "0", "app-pilot-focus-probe", 1, issued, issued + 10_000,
+            "discovery", "123", "", 0, 0, 0, 0, 0, 0, "0");
+        var binding = baseWire with { App = "init", ProcessId = 1, ProcessStartUtcTicks = "1", Provider = "provider", Model = "model", Operation = "capture", Frame = "init", Nonce = "00000000000000000000000000000000", Sequence = 1, IssuedAtMs = 1, ExpiresAtMs = 2 };
+        string Sign(AuthenticatedGrantVerifier.GrantWire value) => Convert.ToHexString(HMACSHA256.HashData(key, AuthenticatedGrantVerifier.Canonical(value))).ToLowerInvariant();
+        var identity = new WindowIdentity(42, long.Parse(baseWire.ProcessStartUtcTicks), 123, new AppIdentity("win32", baseWire.App, baseWire.App, null));
+        AuthenticatedGrantVerifier.GrantWire Next(AuthenticatedGrantVerifier.GrantWire value, int sequence)
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            return value with { Sequence = sequence, Nonce = sequence.ToString("x32"), IssuedAtMs = now, ExpiresAtMs = now + 10_000 };
+        }
+
+        using (var verifier = new AuthenticatedGrantVerifier(key, binding))
+        {
+            var probeRequest = Next(baseWire, 1);
+            if (!verifier.Accept(probeRequest, Sign(probeRequest))) throw new Exception("signed probe regression admission failed");
+            var authorization = new AuthenticatedObservationAuthorization(verifier);
+            if (!authorization.Allows("enumerate", probeRequest.App, probeRequest.ProcessId, long.Parse(probeRequest.ProcessStartUtcTicks))) throw new Exception("signed probe did not authorize exact process enumeration");
+            if (authorization.Allows("observe", probeRequest.App, probeRequest.ProcessId, long.Parse(probeRequest.ProcessStartUtcTicks)) ||
+                authorization.Allows("capture", probeRequest.App, probeRequest.ProcessId, long.Parse(probeRequest.ProcessStartUtcTicks)) ||
+                authorization.Allows("delete", probeRequest.App, probeRequest.ProcessId, long.Parse(probeRequest.ProcessStartUtcTicks))) throw new Exception("signed probe widened to semantic observe/capture/mutation");
+            if (authorization.Allows("enumerate", "other-app", probeRequest.ProcessId, long.Parse(probeRequest.ProcessStartUtcTicks)) ||
+                authorization.Allows("enumerate", probeRequest.App, 43, long.Parse(probeRequest.ProcessStartUtcTicks)) ||
+                authorization.Allows("enumerate", probeRequest.App, probeRequest.ProcessId, long.Parse(probeRequest.ProcessStartUtcTicks) + 1)) throw new Exception("signed probe enumeration widened app/pid/lifetime");
+            var backend = new AuthorizationConsultingBackend(authorization, identity);
+            var dispatcher = new AuthenticatedObservationDispatcher(backend);
+            var probe = dispatcher.Dispatch(verifier, probeRequest);
+            if (probe is not WireProbe okProbe || okProbe.Target.WindowHandle != "123" || !okProbe.Foreground || okProbe.Target.FrameId.Length != 64) throw new Exception("signed probe did not return exact observable target");
+            if (backend.Enumerations == 0 || backend.Observed != 0 || backend.Captured != 0) throw new Exception($"signed probe touched forbidden backend path (enum={backend.Enumerations}, observe={backend.Observed}, capture={backend.Captured})");
+            // A valid observation after the same probe with the same verifier must continue to succeed.
+            var observeRequest = Next(baseWire, 2) with { Operation = "observe", WindowHandle = "123" };
+            if (!verifier.Accept(observeRequest, Sign(observeRequest))) throw new Exception("post-probe observation admission failed");
+            if (dispatcher.Dispatch(verifier, observeRequest) is not WireDiscovery discovery || discovery.Target is null || backend.Observed != 1 || backend.Captured != 0) throw new Exception("valid discovery after probe did not succeed through semantic observation only");
+            // The probe frame is one-use and bound to the verifier that minted it.
+            var inputWire = new AuthenticatedGrantVerifier.GrantWire(2, baseWire.Session, baseWire.Task, baseWire.Attempt, baseWire.Environment, baseWire.Generation, baseWire.WorkerPid, baseWire.WorkerStartUtcTicks, baseWire.App, baseWire.ProcessId, baseWire.ProcessStartUtcTicks, baseWire.Provider, baseWire.Model, "input", "input", okProbe.Target.FrameId, 1, issued, issued + 10_000, "input", okProbe.Target.WindowHandle, okProbe.Target.FrameId, okProbe.Target.X, okProbe.Target.Y, okProbe.Target.Width, okProbe.Target.Height, okProbe.Target.DpiX, okProbe.Target.DpiY, okProbe.Target.CapturedAtUtcTicks, "{}", "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
+            AuthenticatedObservationDispatcher.RequireCapturedInputFrame(verifier, inputWire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            try { AuthenticatedObservationDispatcher.RequireCapturedInputFrame(verifier, inputWire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); throw new Exception("replayed probe frame was accepted twice"); }
+            catch (InvalidOperationException ex) when (ex.Message == "UNOBSERVED_INPUT_FRAME") { }
+
+            // Wrong HWND, PID, lifetime and ambiguous set are refused before any observation.
+            foreach (var (label, changed, expected) in new (string, AuthenticatedGrantVerifier.GrantWire, string)[]
+            {
+                ("wrong-hwnd", baseWire with { WindowHandle = "124", Operation = "probe" }, "APPROVED_TARGET_WINDOW_NOT_FOUND"),
+                ("wrong-pid", baseWire with { ProcessId = 43, Operation = "probe" }, "APPROVED_TARGET_IDENTITY_MISMATCH"),
+                ("wrong-lifetime", baseWire with { ProcessStartUtcTicks = "9223372036854775805", Operation = "probe" }, "APPROVED_TARGET_IDENTITY_MISMATCH"),
+            })
+            {
+                var bad = Next(changed, 1);
+                using var badVerifier = new AuthenticatedGrantVerifier(key, binding);
+                if (!badVerifier.Accept(bad, Sign(bad))) throw new Exception($"{label} probe admission failed");
+                var badBackend = new AuthorizationConsultingBackend(new AuthenticatedObservationAuthorization(badVerifier), identity);
+                try { _ = new AuthenticatedObservationDispatcher(badBackend).Dispatch(badVerifier, bad); throw new Exception($"{label} probe was accepted"); }
+                catch (InvalidOperationException ex) when (ex.Message == expected) { }
+                if (badBackend.Observed != 0 || badBackend.Captured != 0) throw new Exception($"{label} probe touched observation/capture");
+            }
+            var ambiguousUrl = Next(baseWire with { WindowHandle = "0" }, 1);
+            using (var ambiguousVerifier = new AuthenticatedGrantVerifier(key, binding))
+            {
+                if (!ambiguousVerifier.Accept(ambiguousUrl, Sign(ambiguousUrl))) throw new Exception("ambiguous probe admission failed");
+                var ambiguousBackend = new AuthorizationConsultingBackend(new AuthenticatedObservationAuthorization(ambiguousVerifier), identity, windowCount: 2);
+                try { _ = new AuthenticatedObservationDispatcher(ambiguousBackend).Dispatch(ambiguousVerifier, ambiguousUrl); throw new Exception("ambiguous probe target set was accepted"); }
+                catch (InvalidOperationException ex) when (ex.Message == "AMBIGUOUS_APPROVED_TARGET_WINDOW") { }
+                if (ambiguousBackend.Observed != 0 || ambiguousBackend.Captured != 0) throw new Exception("ambiguous probe touched observation/capture");
+            }
+            // A different verifier can never consume the first verifier's frame.
+            using var otherVerifier = new AuthenticatedGrantVerifier(key, binding);
+            try { AuthenticatedObservationDispatcher.RequireCapturedInputFrame(otherVerifier, inputWire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()); throw new Exception("probe frame crossed verifier boundary"); }
+            catch (InvalidOperationException ex) when (ex.Message == "UNOBSERVED_INPUT_FRAME") { }
+        }
+        Console.WriteLine("PASS: signed probe regression enumerates only through production authorization, grants no observe/capture, rejects wrong PID/lifetime/HWND/ambiguous targets, and keeps one-use verifier-bound frames");
+    }
+
     private static void TestAuthenticatedGrantGoldenVector()
     {
         byte[] key = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
@@ -370,7 +488,7 @@ internal static class Program
         if (args.Length == 1 && args[0] == "--guardian-idle-worker") return NativeCrashFixture.RunIdleWorker();
         if (args.Length == 1 && args[0] == "--lease-abandon-worker") return DesktopOwnershipTests.RunAbandonWorker();
         if (args.Length == 1 && args[0] == "--lease-contender") return DesktopOwnershipTests.RunContenderWorker();
-        try { TestAuthenticatedGrantGoldenVector(); TestNativeObservationAuthorizationSource(); TestPixelClassification(); TestCaptureFidelity(); TestInjectableAuthenticatedDispatcher(); TestObservationAttackCases(); }
+        try { TestAuthenticatedGrantGoldenVector(); TestNativeObservationAuthorizationSource(); TestSignedProbeRegression(); TestPixelClassification(); TestCaptureFidelity(); TestInjectableAuthenticatedDispatcher(); TestObservationAttackCases(); }
         catch (Exception ex) { Console.Error.WriteLine($"FAIL: native grant verifier source test: {ex.Message}"); return 1; }
         if (args.Length == 1 && args[0] == "--source-only") return 0;
         if (args.Length == 2 && args[0] == "--fidelity") return Fidelity(args[1]);

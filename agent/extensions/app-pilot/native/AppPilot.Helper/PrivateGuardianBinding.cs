@@ -35,13 +35,13 @@ internal sealed class PrivateGuardianBinding : IGuardianInputBinding, IWorkerGua
     public bool Stage(string owner, string session, long generation, long sequence, long grantSequence, string action, string frameId, string payloadDigest, string tag)
     {
         if (!IsReady || owner != _owner || session != _session || generation != _generation || sequence != _lastSequence + 1 ||
-            grantSequence < 1 || !InputActions.Contains(action) || string.IsNullOrWhiteSpace(frameId) || frameId.Length > 256 || !System.Text.RegularExpressions.Regex.IsMatch(payloadDigest, "^[a-f0-9]{64}$") || ParseTagSafe(tag) != _tag) return LoseBinding();
+            grantSequence < 1 || !GuardianControl.RequiresGuardianArm(action) || string.IsNullOrWhiteSpace(frameId) || frameId.Length > 256 || !System.Text.RegularExpressions.Regex.IsMatch(payloadDigest, "^[a-f0-9]{64}$") || ParseTagSafe(tag) != _tag) return LoseBinding();
         _lastSequence = sequence; _armedSequence = sequence; _armedGrantSequence = grantSequence; _armedAction = action; _armedFrame = frameId; _armedDigest = payloadDigest;
         _armedUntilUtc = _utcNow().AddSeconds(1);
         return true;
     }
 
-    private static readonly HashSet<string> InputActions = new(StringComparer.Ordinal) { "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" };
+
     public bool IsReady => _ready && GuardianCurrent();
     public ulong VerifiedTag => IsReady ? _tag : 0;
     public bool Arm(InputRequest request)

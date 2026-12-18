@@ -30,7 +30,7 @@ internal static class NativeCrashFixture
         public bool Allows(string operation, string canonicalAppId, int processId, long processStartUtcTicks) => processId == pid && processStartUtcTicks == start && operation is "enumerate" or "observe" or "capture" or "focus" or "move" or "click" or "doubleClick" or "rightClick" or "drag" or "scroll" or "type" or "chord" or "wait" or "close" or "detach";
     }
 
-    private sealed class FirstEventBarrierPlatform : IInputPlatform
+    private sealed class FirstEventBarrierPlatform(string mode) : IInputPlatform
     {
         private readonly NativeInput.WindowsInputPlatform _real = new();
         public void EnsureSafeDesktop(WindowIdentity target) => _real.EnsureSafeDesktop(target);
@@ -40,11 +40,44 @@ internal static class NativeCrashFixture
         public bool Focus(long hwnd) => _real.Focus(hwnd);
         public bool Close(long hwnd) => _real.Close(hwnd);
         public void Wait(int milliseconds, CancellationToken cancellationToken) => _real.Wait(milliseconds, cancellationToken);
+        private static bool IsDown(NativeInput.InputRecord record) => record.Type == 0
+            ? (record.Flags & (0x0002u | 0x0008u | 0x0020u | 0x0080u)) != 0
+            : (record.Flags & 0x0002u) == 0;
+        private static int FirstDownCount(IReadOnlyList<NativeInput.InputRecord> records)
+        {
+            for (int i = 0; i < records.Count; i++) if (IsDown(records[i])) return i + 1;
+            return records.Count;
+        }
+        private static int MidDragCount(IReadOnlyList<NativeInput.InputRecord> records)
+        {
+            int down = -1;
+            for (int i = 0; i < records.Count; i++) if (IsDown(records[i])) { down = i; break; }
+            if (down < 0) return FirstDownCount(records);
+            for (int i = down + 1; i < records.Count; i++)
+            {
+                var r = records[i];
+                if (r.Type == 0 && (r.Flags & 0x0001u) != 0 && (r.Flags & (0x0002u | 0x0004u | 0x0008u | 0x0010u | 0x0020u | 0x0040u | 0x0080u | 0x0100u)) == 0) return i + 1;
+            }
+            return records.Count;
+        }
         public uint Send(IReadOnlyList<NativeInput.InputRecord> records)
         {
-            // Forward an actual tagged SendInput down, then deliberately never return its accepted count.
-            uint accepted = _real.Send(records.Take(1).ToArray());
-            if (accepted == 0) { Console.Out.WriteLine($"FIRST_NATIVE_EVENT_REJECTED err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}"); Console.Out.Flush(); return 0; }
+            int count = mode switch
+            {
+                "move-only" => Math.Min(1, records.Count),
+                "mid-drag" => MidDragCount(records),
+                "complete" => records.Count,
+                _ => FirstDownCount(records)
+            };
+            // The drag sequence is move, down, move, up. Forward through the selected crash
+            // point (never only the first move), then deliberately never return the accepted count.
+            var prefix = records.Take(count).ToArray();
+            uint accepted = _real.Send(prefix);
+            if (accepted != (uint)prefix.Length)
+            {
+                Console.Out.WriteLine($"FIRST_NATIVE_EVENT_REJECTED accepted={accepted} expected={prefix.Length} err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}"); Console.Out.Flush();
+                return accepted;
+            }
             Console.Out.WriteLine("FIRST_NATIVE_EVENT_FORWARDED"); Console.Out.Flush();
             Thread.Sleep(Timeout.Infinite);
             return accepted;
@@ -82,10 +115,17 @@ internal static class NativeCrashFixture
             if (buttonRect.IsEmpty) throw new InvalidOperationException("FIXTURE_BUTTON_GEOMETRY_UNAVAILABLE");
 
             // Two separate workers prove the modifier/key and mouse-down/drag prefix paths.
-            foreach (var scenario in new[] { (Operation: "chord", OwnerPipeDeath: false), (Operation: "drag", OwnerPipeDeath: false), (Operation: "chord", OwnerPipeDeath: true) })
+            foreach (var scenario in new[] {
+                (Operation: "chord", Barrier: "first-down", OwnerPipeDeath: false),
+                (Operation: "drag", Barrier: "move-only", OwnerPipeDeath: false),
+                (Operation: "drag", Barrier: "first-down", OwnerPipeDeath: false),
+                (Operation: "drag", Barrier: "first-down", OwnerPipeDeath: true),
+                (Operation: "drag", Barrier: "mid-drag", OwnerPipeDeath: false),
+                (Operation: "drag", Barrier: "complete", OwnerPipeDeath: false),
+                (Operation: "chord", Barrier: "first-down", OwnerPipeDeath: true) })
             {
-                string operation = scenario.Operation;
-                stage = $"scenario-{operation}-{(scenario.OwnerPipeDeath ? "owner-pipe-death" : "worker-kill")}-start";
+                string operation = scenario.Operation, barrier = scenario.Barrier;
+                stage = $"scenario-{operation}-{barrier}-{(scenario.OwnerPipeDeath ? "owner-pipe-death" : "worker-kill")}-start";
                 string owner = Guid.NewGuid().ToString("N").PadLeft(64, '0');
                 string session = "native-crash-" + Guid.NewGuid().ToString("N");
                 long generation = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -93,7 +133,7 @@ internal static class NativeCrashFixture
                 // Start the worker before the guardian handshake, then send it the fresh frame
                 // only after READY/ARM. A frame captured before the handshake can exceed the
                 // 5 s native input lifetime and be refused as STALE_INPUT_FRAME.
-                worker = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--crash-worker {fixture.Id} {fixtureStart} {window.Identity.Handle} {frame.Bounds.X} {frame.Bounds.Y} {frame.Bounds.Width} {frame.Bounds.Height} {frame.Monitor!.DpiX} {frame.Monitor.DpiY} {frame.FrameId} {frame.CapturedAtUtcTicks} {operation} {buttonX} {buttonY}") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true }) ?? throw new InvalidOperationException("WORKER_START_FAILED");
+                worker = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, $"--crash-worker {fixture.Id} {fixtureStart} {window.Identity.Handle} {frame.Bounds.X} {frame.Bounds.Y} {frame.Bounds.Width} {frame.Bounds.Height} {frame.Monitor!.DpiX} {frame.Monitor.DpiY} {frame.FrameId} {frame.CapturedAtUtcTicks} {operation} {buttonX} {buttonY} {barrier}") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true }) ?? throw new InvalidOperationException("WORKER_START_FAILED");
                 long ownerStart = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
                 guardian = Process.Start(new ProcessStartInfo(helperExe, "--input-guardian") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true }) ?? throw new InvalidOperationException("GUARDIAN_START_FAILED");
                 var control = new GuardianControl(NativeWire.Version, "arm", owner, session, generation, Environment.ProcessId, NativeWire.Decimal(ownerStart), worker.Id, NativeWire.Decimal(worker.StartTime.ToUniversalTime().Ticks));
@@ -124,12 +164,17 @@ internal static class NativeCrashFixture
                 {
                     string stderr = ""; string exit = "running"; string guardianState = guardian.HasExited ? $"exited:{guardian.ExitCode}" : "running";
                     string guardianReply = "";
-                    if (!guardian.HasExited) { try { guardianReply = await guardian.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(500)) ?? ""; } catch { } }
+                    if (!guardian.HasExited) { try { var framed = await ReadReply(guardian.StandardOutput.BaseStream, TimeSpan.FromMilliseconds(500)); guardianReply = $"{framed.Status}:{framed.Code}"; } catch { } }
                     if (worker.HasExited) { exit = worker.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture); try { stderr = worker.StandardError.ReadToEnd(); } catch { } }
                     throw new InvalidOperationException($"WORKER_DID_NOT_FORWARD_NATIVE_EVENT(marker={marker ?? "eof"}, exit={exit}, guardian={guardianState}, guardianReply={guardianReply}, stderr={stderr[..Math.Min(160, stderr.Length)]})");
                 }
-                stage = $"scenario-{operation}-effect";
-                await WaitForObservedEffect(root, operation, TimeSpan.FromSeconds(3));
+                stage = $"scenario-{operation}-{barrier}-effect";
+                if (barrier == "complete")
+                {
+                    await WaitForObservedEffect(root, operation, TimeSpan.FromSeconds(3));
+                    await WaitForObservedRelease(root, operation, barrier, TimeSpan.FromSeconds(3));
+                }
+                else if (barrier != "move-only") await WaitForObservedEffect(root, operation, TimeSpan.FromSeconds(3));
 
                 // Worker is intentionally blocked inside IInputPlatform.Send before returning the accepted count.
                 if (scenario.OwnerPipeDeath)
@@ -137,9 +182,9 @@ internal static class NativeCrashFixture
                     guardian.StandardInput.Close();
                     await guardian.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
                     if (guardian.ExitCode != 0) throw new InvalidOperationException("OWNER_PIPE_CLEANUP_UNCERTAIN");
-                    await WaitForObservedKeyUp(root, TimeSpan.FromSeconds(3));
+                    if (barrier != "move-only") await WaitForObservedRelease(root, operation, barrier, TimeSpan.FromSeconds(3));
                     await worker.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
-                    Console.WriteLine("PASS: owner control-pipe EOF released the actual tagged key, guardian exited certain, and blocked worker was stopped without replay");
+                    Console.WriteLine($"PASS: owner control-pipe EOF after {operation}/{barrier} barrier released the owned input, guardian exited certain, and blocked worker was stopped without replay");
                 }
                 else
                 {
@@ -148,9 +193,10 @@ internal static class NativeCrashFixture
                     GuardianReply stopped = await ReadReply(guardian.StandardOutput.BaseStream, TimeSpan.FromSeconds(5));
                     cleanupCertain = stopped.Status == "stopped" && stopped.Code == "WORKER_DIED_CLEANUP_COMPLETE" && stopped.Held == 0;
                     if (!cleanupCertain) throw new InvalidOperationException($"GUARDIAN_CLEANUP_UNCERTAIN:{stopped.Code}:held={stopped.Held}");
+                    if (barrier != "move-only") await WaitForObservedRelease(root, operation, barrier, TimeSpan.FromSeconds(3));
                     await guardian.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3));
                     if (guardian.ExitCode != 0) throw new InvalidOperationException("GUARDIAN_EXIT_UNCERTAIN");
-                    Console.WriteLine($"PASS: real {operation} down reached fixture, worker died before accepted-count return, guardian observed/released owned hold and acknowledged Held=0");
+                    Console.WriteLine($"PASS: real {operation}/{barrier} reached fixture, worker died before accepted-count return, guardian observed/released owned hold and acknowledged Held=0");
                 }
                 worker.Dispose(); worker = null; guardian.Dispose(); guardian = null;
             }
@@ -230,7 +276,8 @@ internal static class NativeCrashFixture
                 : target;
             InputRequest request = a[12] == "chord" ? new("chord", frame, Chord: ["CTRL", "A"]) : new("drag", frame, int.Parse(a[13]), int.Parse(a[14]), frame.Bounds.X + frame.Bounds.Width - 40, frame.Bounds.Y + frame.Bounds.Height - 40);
             ForceForeground(new IntPtr(hwnd));
-            var dispatch = DispatchSignedInput(request, binding, new FirstEventBarrierPlatform());
+            string barrier = a.Length > 15 ? a[15] : "first-down";
+            var dispatch = DispatchSignedInput(request, binding, new FirstEventBarrierPlatform(barrier));
             Console.Out.WriteLine($"WORKER_DISPATCH_RETURNED:{dispatch.Delivery}:{dispatch.Code}"); Console.Out.Flush();
             return 3; // Reaching this means the barrier unexpectedly returned.
         }
@@ -338,7 +385,7 @@ internal static class NativeCrashFixture
         } catch { }
         throw new InvalidOperationException($"FIXTURE_WINDOW_NOT_ENUMERABLE(pid={processId}, handle={handle}, enumerated={lastCount}, start={(start == liveStart ? "same" : $"expected={start},live={liveStart}")}, app={(string.Equals(app, liveApp, StringComparison.OrdinalIgnoreCase) ? "same" : "different")}, package={package}, surface=[{surface}]{(lastError.Length > 0 ? $", error={lastError}" : "")})");
     }
-    private static async Task WaitForObservedKeyUp(AutomationElement root, TimeSpan timeout)
+    private static async Task WaitForObservedRelease(AutomationElement root, string operation, string barrier, TimeSpan timeout)
     {
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < timeout)
@@ -346,12 +393,21 @@ internal static class NativeCrashFixture
             try
             {
                 string? text = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "fixture-effects"))?.Current.Name;
-                if (text is not null && text.Contains("observed-keyup=Control", StringComparison.Ordinal)) return;
+                if (operation == "chord")
+                {
+                    if (text is not null && text.Contains("observed-keyup=Control", StringComparison.Ordinal)) return;
+                }
+                else if (text is not null && text.Contains("observed-mouseup", StringComparison.Ordinal))
+                {
+                    // A mid-drag release after the moved prefix must complete the drag; an early
+                    // release at the source control must remain an honest no-drag state.
+                    if (barrier is not ("mid-drag" or "complete") || text.Contains("drag=done", StringComparison.Ordinal)) return;
+                }
             }
             catch { }
             await Task.Delay(50);
         }
-        throw new TimeoutException("FIXTURE_DID_NOT_OBSERVE_GUARDIAN_KEY_UP");
+        throw new TimeoutException($"FIXTURE_DID_NOT_OBSERVE_GUARDIAN_RELEASE({operation}/{barrier})");
     }
     private static async Task WaitForObservedEffect(AutomationElement root, string operation, TimeSpan timeout)
     {

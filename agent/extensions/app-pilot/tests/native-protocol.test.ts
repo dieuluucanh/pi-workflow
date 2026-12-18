@@ -5,11 +5,11 @@ import { PassThrough } from "node:stream";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { AppPilotClient, encodeFrame, FrameDecoder, GUARDIAN_START_DEADLINE_MS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
+import { AppPilotClient, encodeFrame, FrameDecoder, GUARDIAN_START_DEADLINE_MS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest, startupRefusalGuidance } from "../protocol.ts";
 import { buildNative } from "../native-build.ts";
 import { NativeGuardianClient } from "../native-guardian-client.ts";
 import { NativeGrantWireVerifier, type NativeGrantWire } from "../native-grant-wire.ts";
-import { decodeInputFrameProbe, NATIVE_PROTOCOL_VERSION, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
+import { decodeGuardianReply, decodeInputFrameProbe, NATIVE_PROTOCOL_VERSION, type GrantInitialization, type GuardianArm } from "../native-wire.ts";
 
 const req = (overrides: Record<string, unknown> = {}) => ({ version: NATIVE_PROTOCOL_VERSION, id: "id_1", operation: "status", sessionId: "session", owner: "a".repeat(64), ...overrides });
 const requestBytes = (value: unknown) => { const frame = encodeFrame(value); return frame.subarray(4); };
@@ -97,6 +97,7 @@ class FakeGuardianChild extends EventEmitter {
         assert.equal(control.ownerStartUtcTicks, "0");
         assert.equal(typeof control.workerStartUtcTicks, "string");
         if (this.readyFault === "registration") { send({ status: "error", code: "EMERGENCY_HOTKEY_REGISTRATION_FAILED" }); return; }
+        if (this.readyFault === "baseline") { send({ status: "error", code: "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12" }); return; }
         send({ status: "ready", code: "GUARDIAN_READY", generation: this.readyFault === "generation" ? control.generation + 1 : control.generation,
           tag: this.readyFault === "tag" ? "bad" : "0123456789abcdef", guardianPid: this.readyFault === "pid" ? this.pid + 1 : this.pid,
           guardianStartUtcTicks: this.readyFault === "start" ? "0" : "638999999999999999", ownerStartUtcTicks: "638999999999999991",
@@ -331,6 +332,19 @@ test("guardian startup reports bounded timeout/refusal diagnostics", async () =>
     (error: any) => error.startupCode === "EMERGENCY_HOTKEY_REGISTRATION_FAILED" && error.startupOwnership === "unproven" && typeof error.retryable === "boolean",
   );
   assert.equal(refusal.killed, true, "refused guardian process is discarded");
+  const baseline = new FakeGuardianChild(false, false, false, false, false, false, "baseline");
+  await assert.rejects(
+    startGuardian("session-a", "c".repeat(64), 92, baseline),
+    (error: any) => error.startupCode === "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12" && error.startupOwnership === "unproven",
+  );
+  assert.equal(baseline.killed, true, "baseline-conflict guardian process is discarded");
+  assert.match(startupRefusalGuidance("GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12") ?? "", /release every held keyboard key and mouse button/u);
+  const identity = { version: NATIVE_PROTOCOL_VERSION, owner: "a".repeat(64), session: "session-a", generation: 7, ownerPid: 1, ownerStartUtcTicks: "1", workerPid: 42, workerStartUtcTicks: "9223372036854775807" } as const;
+  const baseReply = { version: NATIVE_PROTOCOL_VERSION, status: "error", code: "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12", owner: identity.owner, session: identity.session, generation: identity.generation };
+  assert.equal(decodeGuardianReply(Buffer.from(JSON.stringify(baseReply)), identity).code, "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12");
+  for (const bad of ["BAD:COLON", "A".repeat(65), "lowercase_code"]) {
+    assert.throws(() => decodeGuardianReply(Buffer.from(JSON.stringify({ ...baseReply, code: bad })), identity), /GUARDIAN_REPLY_CODE_INVALID/);
+  }
 });
 
 test("guardian startup budget is independent and a proved worker exit closes cleanly without a guardian", async () => {

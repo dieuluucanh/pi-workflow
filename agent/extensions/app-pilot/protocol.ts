@@ -31,9 +31,19 @@ export function startupCodeOf(error: unknown, fallback = "HELPER_START_FAILED"):
   return known && STARTUP_CODE_RE.test(known) ? known : fallback;
 }
 
+/** Input actions that inject tagged SendInput records and therefore require a guardian arm. */
+const GUARDIAN_ARMED_INPUT_ACTIONS = new Set(["move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord"]);
+/** Signed host lifecycle operations with no tagged input stream. */
+const HOST_LIFECYCLE_INPUT_ACTIONS = new Set(["focus", "wait", "close", "detach"]);
+
+/** True for both the bare baseline conflict code and the native GUARDIAN_SETUP_* held-code family. */
+export function isHeldInputConflictCode(code: string | undefined): boolean {
+  return typeof code === "string" && /(?:^|_)(?:BASELINE_INPUT_CONFLICT)(?:_[0-9A-F]{2})*$/u.test(code);
+}
+
 /** Bounded human remedy for a native startup refusal code; never a path or payload. */
 export function startupRefusalGuidance(code: string | undefined): string | undefined {
-  if (code === "BASELINE_INPUT_CONFLICT") return "release every held keyboard key and mouse button (and stop other input-injection tools), then retry";
+  if (isHeldInputConflictCode(code)) return "release every held keyboard key and mouse button (and stop other input-injection tools), then retry";
   return undefined;
 }
 
@@ -184,14 +194,22 @@ export class AppPilotClient {
         const guardian = this.#cleanupGuardian;
         let action: unknown;
         try { action = JSON.parse(message.payload).operation; } catch { throw new NativeInputNotDispatched("signed input payload is malformed"); }
-        const sequence = this.#guardianSequence + 1;
-        const ready = !signal?.aborted && guardian?.armSequence && guardian.isReady() && typeof action === "string" && /^[a-zA-Z]{1,32}$/.test(action) && message.frameId && await guardian.armSequence(sequence, action, message.frameId, message.payloadDigest, message.sequence, 1000).catch(() => false);
-        if (!ready || !guardian?.isReady() || signal?.aborted || this.#closed || this.#guardianStop) {
-          await this.#prepareStop("worker-error"); this.invalidateGrantChannel();
-          throw new NativeInputNotDispatched("independent guardian did not acknowledge exact signed input arm");
+        if (typeof action !== "string" || !/^[a-zA-Z]{1,32}$/.test(action)) throw new NativeInputNotDispatched("signed input action is not bounded");
+        const injected = GUARDIAN_ARMED_INPUT_ACTIONS.has(action);
+        if (injected) {
+          const sequence = this.#guardianSequence + 1;
+          const ready = !signal?.aborted && guardian?.armSequence && guardian.isReady() && message.frameId && await guardian.armSequence(sequence, action, message.frameId, message.payloadDigest, message.sequence, 1000).catch(() => false);
+          if (!ready || !guardian?.isReady() || signal?.aborted || this.#closed || this.#guardianStop) {
+            await this.#prepareStop("worker-error"); this.invalidateGrantChannel();
+            throw new NativeInputNotDispatched("independent guardian did not acknowledge exact signed input arm");
+          }
+          this.#guardianSequence = sequence;
+          guardianArm = { generation: guardian.generation!, sequence, grantSequence: message.sequence, action, frameId: message.frameId, payloadDigest: message.payloadDigest, tag: guardian.injectionTag! };
+        } else if (!HOST_LIFECYCLE_INPUT_ACTIONS.has(action)) {
+          throw new NativeInputNotDispatched("signed input action is unsupported");
+        } else if (!guardian?.isReady() || signal?.aborted || this.#closed || this.#guardianStop) {
+          throw new NativeInputNotDispatched("independent cleanup guardian is not ready for this worker generation");
         }
-        this.#guardianSequence = sequence;
-        guardianArm = { generation: guardian.generation!, sequence, grantSequence: message.sequence, action: action as string, frameId: message.frameId, payloadDigest: message.payloadDigest, tag: guardian.injectionTag! };
       }
       const result = await this.request("grant-admission", { message, signature, ...(guardianArm ? { guardianArm } : {}) }, signal);
       const receipt = result.admission!;
@@ -245,6 +263,8 @@ export class AppPilotClient {
       this.#terminateWorker(); throw e;
     } finally { clearTimeout(timeout); this.#requestActive = false; }
   }
+  /** True only when a real or injected cleanup guardian is bound to this worker generation. */
+  hasCleanupGuardian(): boolean { return this.#cleanupGuardian !== undefined; }
   /** Await the independent cleanup owner before terminating the helper. A failed/missing ack is surfaced and never treated as a clean stop. */
   async armShield(target: Readonly<{ windowHandle: string; processId: number; processStartUtcTicks: string }>): Promise<boolean> {
     const guardian = this.#cleanupGuardian;

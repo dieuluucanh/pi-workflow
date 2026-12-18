@@ -688,6 +688,8 @@ test("a failed single-instance launch refuses and app-directed selection attache
     const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(launched.details.status, "blocked");
     assert.match(launched.content[0].text, /LAUNCH_WINDOW_NOT_FOUND/);
+    assert.equal(launched.details.delivery, "created-and-stopped", "post-create failure preserves proved stop delivery instead of none");
+    assert.equal(launched.details.cleanupProved, true);
     assert.equal(host.ctx.ui.prompts.length, 0, "no post-binding confirmation is shown without a unique window");
     const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(selected.details.status, "ok");
@@ -697,8 +699,39 @@ test("a failed single-instance launch refuses and app-directed selection attache
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+test("a post-launch failure with unproved stop preserves created-cleanup-uncertain delivery", async () => {
+  const f = attachFixture("notepad.exe");
+  const entry = { id: "notepad", revision: 1, descriptor: { appId: "notepad", kind: "registered-app", executable: f.record.executable, args: [] }, executable: f.record.executable, fileDigest: "a".repeat(64), signature: { mode: "authenticode", publisher: "CN=Test", signer: "THUMB" } };
+  const catalog = resolveAppPilotLaunchCatalog({ version: 1, revision: 1, entries: [entry] });
+  assert.equal(catalog.ok, true);
+  const launchIdentity = {
+    async openIdentity(e: any) { return { descriptor: e.descriptor, executable: e.executable, fileDigest: e.fileDigest, authenticode: { valid: true, publisher: "CN=Test", signer: "THUMB" }, elevated: false, sessionId: "console" }; },
+    async holdExclusion() { return { proof: "test-hold", async release() {} }; },
+  };
+  let stops = 0;
+  const launchProcess = {
+    async create() { return { processId: 4242, processStartUtcTicks: f.record.processStartTime }; },
+    async inspect(pid: number) { return { processId: pid, processStartUtcTicks: f.record.processStartTime, imagePath: f.record.executable, fileDigest: "a".repeat(64), authenticode: { valid: true, publisher: "CN=Test", signer: "THUMB" }, sessionId: "console", contained: true, elevated: false }; },
+    async windows() { return []; },
+    async stop() { stops += 1; },
+    async proveStopped() { return false; },
+  };
+  const host = setupExtension({ attachProbe: async () => [f.record], targetProbe: async () => [f.record], launchCatalog: catalog.ok ? catalog.value : undefined, launchIdentity, launchProcess });
+  try {
+    const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
+    assert.equal(launched.details.status, "blocked");
+    assert.match(launched.content[0].text, /LAUNCH_WINDOW_NOT_FOUND/);
+    assert.equal(launched.details.delivery, "created-cleanup-uncertain");
+    assert.equal(launched.details.launchDelivery, "created-cleanup-uncertain");
+    assert.equal(launched.details.cleanupProved, false);
+    assert.equal(stops, 1);
+  } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test("a baseline input conflict names the held-input remedy and other codes stay silent", () => {
   assert.match(startupRefusalGuidance("BASELINE_INPUT_CONFLICT") ?? "", /release every held keyboard key and mouse button/u);
+  assert.match(startupRefusalGuidance("GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12") ?? "", /release every held keyboard key and mouse button/u);
+  assert.equal(startupRefusalGuidance("GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_COLON_INVALID"), undefined, "malformed non-hex suffix stays silent");
   assert.equal(startupRefusalGuidance("GUARDIAN_EXITED"), undefined);
 });
 

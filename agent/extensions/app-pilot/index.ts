@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_ADVERTISED_PLAN_ACTIONS, APP_PILOT_MODEL_GUIDANCE, createAppPilotProviderDescriptor } from "./contracts.ts";
-import { AppPilotSessionRuntime, parseConsentProposal, type AppPilotNativeInputExpectation, type RuntimeHost } from "./runtime.ts";
+import { AppPilotSessionRuntime, focusRefusalCode, parseConsentProposal, type AppPilotNativeInputExpectation, type RuntimeHost } from "./runtime.ts";
 import { AppPilotStandaloneTaskService, type AppPilotStandaloneDiagnosticsInput } from "./standalone-task.ts";
 import type { LifecycleStage } from "./task-lifecycle.ts";
 import { ScreenshotProvenanceLedger } from "./screenshot-provenance.ts";
@@ -18,7 +18,7 @@ import { beginConnectedSettings, listConnectedUndoManifests, restoreConnectedSet
 import { resolveConnectedVision } from "./connected-vision.ts";
 import { EMPTY_APP_PILOT_LAUNCH_CATALOG, buildLaunchCatalogEntry, discoverPackagedLaunchCandidates, launchCandidateEntryId, probeExecutionAlias, probeLaunchFile, probePackagedLaunchIdentity, replaceLaunchCatalogEntry, resolveLaunchCandidates, restoreLaunchCatalog, selectPackagedCandidateForApp, writeLaunchCatalog, type AliasForwarder, type LaunchCandidate, type LaunchFileIdentity, type LaunchPackageIdentity, type PackagedDiscoveryResult } from "./launch-candidates.ts";
 import { resolveLaunchEntryForRequest, type AppPilotLaunchCatalog } from "./launch-catalog.ts";
-import { startupRefusalGuidance } from "./protocol.ts";
+import { isHeldInputConflictCode, startupRefusalGuidance } from "./protocol.ts";
 import { launchGrantPrompt, type ConfirmedGrantApproval, type ConsentScope } from "./consent.ts";
 import { createWindowsLaunchIdentityGuard, createWindowsLaunchProcessPort, createWindowsPackagedLaunchPort, windowsProcessStartTicks } from "./windows-launch.ts";
 import { readJournalQualification } from "./journal-qualification.ts";
@@ -557,9 +557,13 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
 
   const textResult = (text: string, details: unknown = {}) => ({ content: [{ type: "text" as const, text }], details });
   /** Bounded, path-free target kind for refusal details; never an AUMID or executable. */
-  const targetKindOf = (scope: any): "win32" | "packaged" | undefined => scope ? (scope.packageFamily || scope.applicationUserModelId || scope.identityKind === "packaged" ? "packaged" : "win32") : undefined;
+  const targetKindOf = (scope: any): "win32" | "packaged" | undefined => {
+    if (!scope) return undefined;
+    return scope.packageFamily || scope.applicationUserModelId || scope.identityKind === "packaged" ? "packaged" : "win32";
+  };
   /** One plain remedy per bounded refusal code; never a path, payload or authority. */
   const boundedNextAction = (code: string): string => {
+    if (isHeldInputConflictCode(code)) return "release held keys and mouse buttons, then retry";
     switch (code) {
       case "LAUNCH_CREATE_UNCERTAIN": return "do not retry the launch; call app_pilot_select_target for the app or inspect app_pilot_report";
       case "LAUNCH_HANDOFF_REQUIRES_ATTACH": return "call app_pilot_select_target for the same app; never launch it again";
@@ -723,7 +727,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     } catch { attachSelection = undefined; return blocked("trusted host identity or confirmation UI is unavailable.", "ATTACH_DENIED"); }
   } });
   pi.registerTool({ name: "app_pilot_launch", label: "AppPilot launch", description: "Launch one saved, human-approved app from the catalog, bind its unique visible window, and ask one post-binding confirmation for the exact capture/input scope. The model supplies only the app name.", parameters: Type.Object({ app: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Use the app name from the human's request; if it is already open, call app_pilot_select_target instead. Never ask the human to pre-open it."], annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
-    const blocked = (message: string, code: string) => textResult(`AppPilot launch blocked [${code}]: ${message}`, refusalDetails(code));
+    const blocked = (message: string, code: string, extra: Record<string, unknown> = {}) => textResult(`AppPilot launch blocked [${code}]: ${message}`, refusalDetails(code, undefined, extra));
     if (!enabled(ctx)) return blocked("AppPilot is disabled or its configuration is invalid.", "APP_PILOT_DISABLED");
     if (!connectedValid(ctx) && !(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) return blocked("interactive human confirmation is unavailable.", "LAUNCH_BACKEND_UNAVAILABLE");
     if (!ctx.model) return blocked("the active model is unavailable.", "APP_PILOT_BACKEND_UNAVAILABLE");
@@ -741,18 +745,29 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (connectedCapBlocked(ctx)) return blocked("the connected session reached its hard action cap; disconnect and reconnect.", "SESSION_ACTION_CAP");
     const launched = await launchForConfirmation({ catalog, entryId: entry.id, identity, process, packaged: packagedPort });
     if (!launched.ok) {
+      const launchDelivery = launched.delivery ?? "not-created";
+      const delivery = launchDelivery === "not-created" ? "none" : launchDelivery;
+      const extra = { delivery, launchDelivery, cleanupProved: launchDelivery === "created-and-stopped", launched: launchDelivery !== "not-created" };
       const repairable = ["LAUNCH_ALIAS_FORWARDER", "LAUNCH_DIGEST_MISMATCH", "LAUNCH_SIGNER_MISMATCH", "LAUNCH_TARGET_SUBSTITUTED", "LAUNCH_PACKAGED_IDENTITY", "LAUNCH_PACKAGE_QUERY_FAILED"].includes(launched.code);
-      if (repairable) return blocked(`${launched.error}; run /app-pilot apps repair ${entry.id}`, "LAUNCH_ENTRY_NEEDS_REPAIR");
-      if (launched.code === "LAUNCH_HANDOFF_REQUIRES_ATTACH") return blocked(`${launched.error}; call app_pilot_select_target with ${requested}.`, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
-      if (launched.code === "LAUNCH_APP_RUNNING_NO_WINDOW") return blocked(`${launched.error}; open a window first, then call app_pilot_select_target with ${requested}.`, "LAUNCH_APP_RUNNING_NO_WINDOW");
-      return blocked(launched.error, launched.code);
+      if (repairable) return blocked(`${launched.error}; run /app-pilot apps repair ${entry.id}`, "LAUNCH_ENTRY_NEEDS_REPAIR", extra);
+      if (launched.code === "LAUNCH_HANDOFF_REQUIRES_ATTACH") return blocked(`${launched.error}; call app_pilot_select_target with ${requested}.`, "LAUNCH_HANDOFF_REQUIRES_ATTACH", extra);
+      if (launched.code === "LAUNCH_APP_RUNNING_NO_WINDOW") return blocked(`${launched.error}; open a window first, then call app_pilot_select_target with ${requested}.`, "LAUNCH_APP_RUNNING_NO_WINDOW", extra);
+      return blocked(launched.error, launched.code, extra);
     }
     const receipt = launched.launch;
-    const stopExact = async () => {
-      if (receipt.identityKind === "packaged") { await packagedPort.stop(receipt.processId, receipt.processStartUtcTicks).catch(() => undefined); await packagedPort.proveStopped(receipt.processId, receipt.processStartUtcTicks).catch(() => false); }
-      else await stopOwnedLaunch({ process, processId: receipt.processId, processStartUtcTicks: receipt.processStartUtcTicks }).catch(() => undefined);
+    const stopExact = async (): Promise<"created-and-stopped" | "created-cleanup-uncertain"> => {
+      if (receipt.identityKind === "packaged") {
+        const stopped = await packagedPort.stop(receipt.processId, receipt.processStartUtcTicks).then(() => true).catch(() => false);
+        const proved = await packagedPort.proveStopped(receipt.processId, receipt.processStartUtcTicks).catch(() => false);
+        return stopped && proved ? "created-and-stopped" : "created-cleanup-uncertain";
+      }
+      const result = await stopOwnedLaunch({ process, processId: receipt.processId, processStartUtcTicks: receipt.processStartUtcTicks }).catch(() => undefined);
+      return result?.ok && result.value.proved ? "created-and-stopped" : "created-cleanup-uncertain";
     };
-    const failAfterLaunch = async (message: string, code: string) => { await stopExact(); return blocked(message, code); };
+    const failAfterLaunch = async (message: string, code: string) => {
+      const cleanup = await stopExact();
+      return blocked(message, code, { delivery: cleanup, launchDelivery: cleanup, cleanupProved: cleanup === "created-and-stopped" });
+    };
     const resolved = await resolveTargetIdentity({ processId: receipt.processId, windowHandle: receipt.windowHandle }, targetProbe() ? { probe: targetProbe() } : {});
     if (!resolved.ok) return failAfterLaunch(resolved.message, resolved.code);
     const client = await clientRectFor(resolved.identity);
@@ -881,13 +896,20 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     }
     const exactAction = params.exactAction ?? hostExactAction;
     if ((pendingInput || (params.effect === "capture" && params.operation === "capture")) && !exactAction) return taskText("AppPilot effect refused [APPROVAL_ACTION_REQUIRED]: the concrete effect arguments do not match an approved step", "APPROVAL_ACTION_REQUIRED");
+    const approvalOwner = runtime, approvalGrant = grant, approvalTask = task;
     const proposed = await obtained.task.proposeEffect({ effect: params.effect, operation: params.operation, ...(params.stepId ? { stepId: params.stepId } : {}), ...(exactAction ? { exactAction } : {}), ...(pendingInput ? { input: pendingInput } : {}) });
     if (!proposed.ok) return taskText(`AppPilot effect refused [${proposed.code}]: ${proposed.message}`, proposed.code);
-    return taskText({ status: "proposed", receipt: proposed.value.receipt }, "EFFECT_PROPOSED");
+    // A human confirmation may outlive the runtime, grant or task it was requested under.
+    // Never present a live proposal after losing that binding; report the first bounded cause.
+    if (!approvalOwner || runtime !== approvalOwner || !approvalOwner.isCurrent() || !approvalGrant || grant !== approvalGrant || approvalTask !== task) {
+      const cause = approvalOwner?.lastRefusalCode?.() ?? (approvalGrant && grant !== approvalGrant ? "TARGET_APPROVAL_STALE" : "STALE_RUNTIME_IDENTITY");
+      return taskText(`AppPilot effect refused [${cause}]: the runtime, target grant or task was lost while the confirmation was pending; the plan state is kept separately from runtime executability and no live proposal is reported.`, cause);
+    }
+    return taskText({ status: "proposed", receipt: proposed.value.receipt, planLive: !!obtained.task.plan && obtained.task.status().phase === "running", runtimeExecutable: approvalOwner.isCurrent() }, "EFFECT_PROPOSED");
   } });
   pi.registerTool({ name: "app_pilot_step", label: "AppPilot step", description: "Begin the approved next step or complete the active step only with a host-recorded verified postcondition, or delivered for a capture-only observe/capture step. The host owns advancement; a refusal or unknown postcondition is not completion.", parameters: Type.Object({ action: Type.Union([Type.Literal("start"), Type.Literal("complete")]), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
-    if (params.action === "start" && connectedValid(ctx) && runtime?.hasNativeClient()) {
+    if (params.action === "start" && runtime?.hasNativeClient()) {
       if (!await armConnectedShield(ctx)) return taskText("AppPilot step refused [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no step started.", "TARGET_SHIELD_UNAVAILABLE");
     }
     const result = params.action === "complete"
@@ -898,7 +920,20 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     return taskText({ status: obtained.task.status(), progress: result.value }, obtained.task.status().phase);
   } });
   pi.registerTool({ name: "app_pilot_report", label: "AppPilot report", description: "Report bounded plan progress, remaining steps, receipts, approval state and passive diagnostics. Never claims a refused or uncertain effect as completion.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { ensurePassiveRuntime(ctx); return taskText({ report: task?.report() ?? null, session: connected ? connectedSummary(connected.session) : null, grantSource, diagnostics: passiveSnapshot(ctx) }, task?.status().phase ?? "idle"); } });
-  pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. It does not close the launched app (closing a window is a planned native action and may lose unsaved work). No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: "clean" as const }; task = undefined; taskKey = undefined; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone"; runtime?.revoke(); grant = undefined; clearConnectedTarget(); provenance.revoke(); ctx?.ui?.notify?.("AppPilot stopped: plan authority revoked and runtime cleanup requested; the launched app is not closed; no replay.", "warning"); return taskText(stopped, "STOPPED"); } });
+  pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. It does not close the launched app (closing a window is a planned native action and may lose unsaved work). No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) {
+    const activeRuntime = runtime;
+    const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: activeRuntime ? "pending" as const : "clean" as const };
+    task = undefined; taskKey = undefined; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone";
+    activeRuntime?.revoke(); grant = undefined; clearConnectedTarget(); provenance.revoke();
+    const lifecycle = activeRuntime?.lifecycleStatus();
+    let cleanup: "clean" | "pending" | "uncertain" = stopped.cleanup;
+    if (lifecycle?.ownershipUncertain) cleanup = "uncertain";
+    else if (lifecycle && lifecycle.phase !== "clean" && cleanup !== "uncertain") cleanup = "pending";
+    const journalRead = await readJournalForStatus(ctx);
+    const result = { ...stopped, cleanup, runtime: lifecycle ? { phase: lifecycle.phase, ownershipUncertain: lifecycle.ownershipUncertain, pendingOperations: lifecycle.pendingOperations, pendingHooks: lifecycle.pendingHooks } : null, journalRead };
+    ctx?.ui?.notify?.("AppPilot stopped: plan authority revoked and runtime cleanup requested; the launched app is not closed; no replay.", "warning");
+    return taskText(result, "STOPPED");
+  } });
   pi.registerTool({ name: "app_pilot_apps", label: "AppPilot enabled apps", description: "List the enabled-app allowlist and the active target for the connected session. Returns no executable paths or window handles.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) {
     if (!enabled(ctx)) return textResult("AppPilot is disabled or configuration is invalid.", { status: "blocked", code: "APP_PILOT_DISABLED" });
     if (connectedValid(ctx)) {
@@ -955,6 +990,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     try {
       ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
       await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
+      if (!await armConnectedShield(ctx)) return block("the target interaction shield could not be established; no observation was sent.", "blocked", "TARGET_SHIELD_UNAVAILABLE");
       const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
       const result = await currentCapabilities(current).observeUi(approved.handle, context, "app-pilot-observe");
       if (signal?.aborted) return block("observation was cancelled; no replay.", "blocked", "OBSERVE_CANCELLED");
@@ -1057,6 +1093,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (signal?.aborted) { retire(); return block("request was cancelled; AppPilot evidence cleanup requested."); }
         ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
         await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
+        if (!await armConnectedShield(ctx)) return block("the target interaction shield could not be established; no capture was sent.", "blocked", "TARGET_SHIELD_UNAVAILABLE");
         const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
         const result = await currentCapabilities(current).observeNative(approved.handle, context, "app-pilot-capture", async (image) => image, signal);
         if (signal?.aborted || !result.allowed || !result.delivered || !current.isCurrent() || runtime !== current || grant !== approved) {
@@ -1114,7 +1151,17 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const current = runtime, approved = grant, scope: any = approved?.scope;
     if (!enabled(ctx)) return textResult("AppPilot input blocked: AppPilot is disabled or configuration is invalid.", { status: "blocked" });
     if (attachSelection && !(await verifyAttached())) { retire(); return textResult("AppPilot input blocked: the attached target identity changed; reattach explicitly.", { status: "blocked", code: "REFRESH_REQUIRED" }); }
-    if (!current || !approved || !ctx.hasUI || !ctx.model || !current.isCurrentFor(ctx.model.provider, ctx.model.id)) return textResult("AppPilot input blocked: no current interactive grant.", { status: "blocked" });
+    if (!current || !approved || !ctx.hasUI || !ctx.model || !current.isCurrentFor(ctx.model.provider, ctx.model.id)) {
+      let cause = current?.lastRefusalCode?.();
+      if (!cause) {
+        if (!approved) cause = "TARGET_NOT_APPROVED";
+        else if (!current) cause = "NO_LIVE_RUNTIME";
+        else if (!ctx.hasUI) cause = "INTERACTIVE_UI_UNAVAILABLE";
+        else if (!ctx.model) cause = "MODEL_UNAVAILABLE";
+        else cause = "STALE_RUNTIME_IDENTITY";
+      }
+      return textResult(`AppPilot input blocked [${cause}]: ${humanReason(cause, cause)}`, { status: "blocked", code: cause });
+    }
     if (signal?.aborted || !scope?.processStartTime || !scope.operations?.includes(params.action)) return textResult("AppPilot input blocked: action is not explicitly authorized or request was cancelled.", { status: "blocked" });
     const obtained = task ? { task } : await getTask(ctx);
     if ("error" in obtained) return textResult(`AppPilot input blocked [${obtained.error}]: ${obtained.message}`, { status: "blocked", code: obtained.error });
@@ -1158,7 +1205,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     try {
       ctx.ui?.notify?.("AppPilot: bring the approved window to the front now; waiting up to 10 seconds for it.", "info");
       await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
-      if (connectedValid(ctx) && !await armConnectedShield(ctx)) return textResult("AppPilot input blocked [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no input was sent.", { status: "blocked", code: "TARGET_SHIELD_UNAVAILABLE" });
+      if (!await armConnectedShield(ctx)) return textResult("AppPilot input blocked [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no input was sent.", { status: "blocked", code: "TARGET_SHIELD_UNAVAILABLE" });
       const target = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
       // Bring the approved window forward before the one-use view is consumed. This is a
       // bounded host-minted focus (no app content, no text/point), audited in the result.
@@ -1166,8 +1213,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (!scope.operations?.includes("focus")) return textResult("AppPilot input blocked [FOCUS_NOT_AUTHORIZED]: the grant does not include focus.", { status: "blocked", code: "FOCUS_NOT_AUTHORIZED", targetKind: targetKindOf(scope), nextAction: "select the target again with focus enabled" });
         const focused = await currentCapabilities(current).focusTarget?.(approved.handle, target);
         if (!focused || !focused.ok) {
-          const code = focused?.reason === "FOCUS_NOT_CONFIRMED" ? "FOCUS_NOT_CONFIRMED" : "FOCUS_NOT_AUTHORIZED";
-          return textResult(`AppPilot input blocked [${code}]: the approved window could not be brought to the foreground (${focused?.reason ?? "no focus capability"}); no input was sent.`, { status: "blocked", code, targetKind: targetKindOf(scope), nextAction: "bring the approved window to the front, then retry" });
+          const code = focusRefusalCode(focused?.reason);
+          let remedy = "bring the approved window to the front, then retry";
+          if (code === "FOCUS_NOT_AUTHORIZED") remedy = "the grant does not include focus; authorize the target again with focus enabled";
+          else if (["APPROVED_TARGET_WINDOW_NOT_FOUND", "AMBIGUOUS_APPROVED_TARGET_WINDOW", "APPROVED_TARGET_IDENTITY_MISMATCH", "STALE_OR_REUSED_WINDOW_HANDLE"].includes(code)) remedy = "the approved target is no longer current; observe or select the exact target again";
+          return textResult(`AppPilot input blocked [${code}]: the approved window could not be brought to the foreground (${focused?.reason ?? "no focus capability"}); no input was sent.`, { status: "blocked", code, reason: focused?.reason, targetKind: targetKindOf(scope), nextAction: remedy });
         }
       }
       // After focus (which can reflow layout), re-resolve a UIA node click against a fresh
@@ -1199,13 +1249,23 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       // Direct work has no sealed goal: record dispatch, target hit and effect separately so
       // the report can never project a verified goal from delivery alone.
       if (!hasPlan) activeTask.noteDirectAttempt({ action: params.action, operation: params.action, delivery: result.delivery, postcondition: result.postcondition ?? "not-applicable", code: result.reason ?? (result.allowed ? "DELIVERED" : "INPUT_BLOCKED") });
-      if (inputReceiptId && result.allowed && result.delivery === "delivered") { const stepId = activeTask.progress?.activeStepId; if (stepId) activeTask.notePostcondition(inputReceiptId, stepId, result.postcondition === "verified" ? "verified" : result.postcondition === "failed" ? "failed" : "delivered"); }
+      if (inputReceiptId && result.allowed && result.delivery === "delivered") {
+        const stepId = activeTask.progress?.activeStepId;
+        if (stepId) {
+          let state: "verified" | "failed" | "delivered" = "delivered";
+          if (result.postcondition === "verified") state = "verified";
+          else if (result.postcondition === "failed") state = "failed";
+          activeTask.notePostcondition(inputReceiptId, stepId, state);
+        }
+      }
       if (result.allowed) approvedViews.delete(params.viewId);
       if (result.allowed && connectedValid(ctx)) bumpConnectedActions();
       if (!result.allowed && result.reason) current.logRefusal(result.reason);
       let inputStatus = "blocked";
-      if (result.allowed) inputStatus = result.postcondition === "verified" ? (params.action === "click" ? "delivered-target-hit" : "verified") : "delivered-unverified";
-      else if (result.delivery === "uncertain") inputStatus = "uncertain; do not replay";
+      if (result.allowed) {
+        if (result.postcondition === "verified") inputStatus = params.action === "click" ? "delivered-target-hit" : "verified";
+        else inputStatus = "delivered-unverified";
+      } else if (result.delivery === "uncertain") inputStatus = "uncertain; do not replay";
       if (result.delivery === "uncertain") {
         approvedViews.clear();
         current.invalidate();
@@ -1221,11 +1281,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       let verifiedText = "";
       // A verified read-back proves the action's own postcondition, never a business goal:
       // a click only proves the target was hit; type proves the observed text changed.
-      const verifiedLabel = params.action === "type"
-        ? "the host read-back verified the entered text"
-        : params.action === "click"
-          ? "the host confirmed the click hit the intended target; this is target-hit evidence, not proof of the expected effect"
-          : `the host read-back verified the ${params.action} action`;
+      let verifiedLabel = `the host read-back verified the ${params.action} action`;
+      if (params.action === "type") verifiedLabel = "the host read-back verified the entered text";
+      else if (params.action === "click") verifiedLabel = "the host confirmed the click hit the intended target; this is target-hit evidence, not proof of the expected effect";
       if (result.allowed && result.postcondition === "verified") verifiedText = ` — ${verifiedLabel}.`;
       else if (result.allowed && result.postcondition) verifiedText = " — the action was delivered but its effect was not verified; the step was not completed.";
       return textResult(`AppPilot input ${inputStatus}: ${humanReason(result.reason, result.reason)}${verifiedText}`, { ...result });
@@ -1294,12 +1352,17 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     // bound to this exact capture and mapped through an explicit transform; they stay
     // advisory and are revalidated before any click.
     const grounding = capturedFrame ? bindVisualGrounding(capturedFrame, result.text) : undefined;
-    const groundingLine = grounding?.ok
-      ? describeGrounding(grounding.value)
-      : capturedFrame
-        ? `[host] No usable advisory grounding point was bound (${grounding && !grounding.ok ? grounding.code : "GROUNDING_UNAVAILABLE"}); do not infer coordinates from the broker prose.`
-        : "";
-    return textResult(groundingLine ? `${result.text}\n\n${groundingLine}` : result.text, { status: "ok", source: "vision-broker", receipt: result.receipt, ...(grounding ? { grounding: grounding.ok ? grounding.value : { advisory: true as const, refused: grounding.code } } : {}) });
+    let groundingLine = "";
+    if (grounding?.ok) groundingLine = describeGrounding(grounding.value);
+    else if (capturedFrame) {
+      const code = grounding && !grounding.ok ? grounding.code : "GROUNDING_UNAVAILABLE";
+      groundingLine = `[host] No usable advisory grounding point was bound (${code}); do not infer coordinates from the broker prose.`;
+    }
+    let groundingDetail: unknown;
+    if (grounding) groundingDetail = grounding.ok ? grounding.value : { advisory: true as const, refused: grounding.code };
+    const details: Record<string, unknown> = { status: "ok", source: "vision-broker", receipt: result.receipt };
+    if (groundingDetail) details.grounding = groundingDetail;
+    return textResult(groundingLine ? `${result.text}\n\n${groundingLine}` : result.text, details);
   } });
 
   pi.registerTool({ name: "app_pilot_evidence", label: "AppPilot evidence", description: "Read one run-local redacted evidence item by opaque capture ID only; requires the current matching grant/provider, and accepts no paths or URLs.", parameters: Type.Object({ captureId: Type.String({ minLength: 1, maxLength: 64 }) }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, params: { captureId: string }, _signal, _update, ctx) {
@@ -1359,10 +1422,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       return await ctx.ui.confirm(title, message, { timeout: 60_000, signal: ctx.signal });
     } catch { return false; }
   };
-  const armConnectedShield = async (ctx: any): Promise<boolean> => {
-    if (!connectedValid(ctx) || !runtime || !attachSelection) return true;
-    const target = attachSelection.target;
-    const armed = await runtime.armTargetShield({ windowHandle: target.windowHandle, processId: target.processId, processStartUtcTicks: target.processStartUtcTicks });
+  const armConnectedShield = async (_ctx: any): Promise<boolean> => {
+    if (!runtime || !grant) return true;
+    if (!runtime.hasNativeClient()) return true;
+    const attached = attachSelection?.target;
+    const scope: any = grant.scope;
+    let target: { windowHandle: string; processId: number; processStartUtcTicks: string } | undefined;
+    if (attached) target = { windowHandle: attached.windowHandle, processId: attached.processId, processStartUtcTicks: attached.processStartUtcTicks };
+    else if (scope?.capturePolicy?.windowHandle && scope.processId && scope.processStartTime !== undefined) target = { windowHandle: String(scope.capturePolicy.windowHandle), processId: Number(scope.processId), processStartUtcTicks: String(scope.processStartTime) };
+    if (!target) return true;
+    const armed = await runtime.armTargetShield(target);
     if (connected) updateConnectedSession(connected.token, { shield: armed ? "armed" : "lost" });
     return armed;
   };

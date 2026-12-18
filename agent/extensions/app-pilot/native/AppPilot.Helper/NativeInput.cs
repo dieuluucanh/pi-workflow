@@ -15,9 +15,11 @@ internal interface IInputAuthorization
 internal sealed record InputFrame(WindowIdentity Target, PhysicalRect Bounds, uint DpiX, uint DpiY, string FrameId, long CapturedAtUtcTicks);
 internal sealed record InputRequest(string Operation, InputFrame Frame, int X = 0, int Y = 0, int EndX = 0, int EndY = 0, int Amount = 0, string? Text = null, string[]? Chord = null, int WaitMs = 0);
 
-internal sealed record PostconditionPreparation(bool FocusAllowed, string? BeforeText = null, string? Failure = null)
+internal sealed record PostconditionPreparation(bool FocusAllowed, string? BeforeText = null, string? Failure = null, string? Recipient = null)
 {
     public static readonly PostconditionPreparation Allow = new(true);
+    internal static bool SameContext(PostconditionPreparation a, PostconditionPreparation b) =>
+        a.FocusAllowed == b.FocusAllowed && a.Recipient == b.Recipient && string.Equals(a.BeforeText, b.BeforeText, StringComparison.Ordinal);
 }
 
 internal interface IPostconditionProbe
@@ -28,7 +30,7 @@ internal interface IPostconditionProbe
 
 internal sealed class WindowsPostconditionProbe : IPostconditionProbe
 {
-    internal sealed record FocusedElementSnapshot(int ProcessId, long Handle, long TopLevelWindowHandle, bool IsPassword, bool IsOffscreen);
+    internal sealed record FocusedElementSnapshot(int ProcessId, long Handle, long TopLevelWindowHandle, bool IsPassword, bool IsOffscreen, string? RuntimeId = null);
 
     public PostconditionPreparation Prepare(InputRequest request)
     {
@@ -37,18 +39,27 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
         {
             var focused = System.Windows.Automation.AutomationElement.FocusedElement;
             if (focused is null) return new(false, Failure: "FOCUS_UNVERIFIED");
-            var snapshot = new FocusedElementSnapshot(focused.Current.ProcessId, focused.Current.NativeWindowHandle, TopLevelHandle(focused), focused.Current.IsPassword, focused.Current.IsOffscreen);
-            return EvaluateFocus(request.Frame.Target.Handle, snapshot, () => ReadText(focused));
+            var snapshot = new FocusedElementSnapshot(focused.Current.ProcessId, focused.Current.NativeWindowHandle, TopLevelHandle(focused), focused.Current.IsPassword, focused.Current.IsOffscreen, RuntimeIdOf(focused));
+            return EvaluateFocus(request.Frame.Target.Handle, snapshot, () => ReadText(focused), snapshot.RuntimeId);
         }
         catch { return new(false, Failure: "FOCUS_UNVERIFIED"); }
     }
 
-    internal static PostconditionPreparation EvaluateFocus(long targetHandle, FocusedElementSnapshot focused, Func<string?> readText)
+    internal static PostconditionPreparation EvaluateFocus(long targetHandle, FocusedElementSnapshot focused, Func<string?> readText, string? runtimeId = null)
     {
         if (focused.IsPassword || focused.IsOffscreen) return new(false, Failure: "FOCUS_OUTSIDE_TARGET");
         if (focused.TopLevelWindowHandle == 0) return new(false, Failure: "FOCUS_UNVERIFIED");
         if (focused.TopLevelWindowHandle != targetHandle) return new(false, Failure: "FOCUS_OUTSIDE_TARGET");
-        try { return new(true, readText()); } catch { return new(false, Failure: "FOCUS_UNVERIFIED"); }
+        string recipient = RecipientOf(focused, runtimeId);
+        try { return new(true, readText(), null, recipient); } catch { return new(false, Failure: "FOCUS_UNVERIFIED"); }
+    }
+
+    internal static string RecipientOf(FocusedElementSnapshot focused, string? runtimeId = null) =>
+        $"{focused.ProcessId}:{focused.Handle}:{focused.TopLevelWindowHandle}:{runtimeId ?? focused.RuntimeId ?? ""}";
+
+    private static string RuntimeIdOf(System.Windows.Automation.AutomationElement element)
+    {
+        try { return string.Join(".", element.GetRuntimeId() ?? Array.Empty<int>()); } catch { return ""; }
     }
 
     private static long TopLevelHandle(System.Windows.Automation.AutomationElement element)
@@ -76,6 +87,14 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
 
     private static string NormalizeNewlines(string value) => value.Replace("\r\n", "\n").Replace('\r', '\n');
 
+    /// <summary>Pure typed-text read-back comparison: full equality, never a substring or duplicate hit.</summary>
+    internal static PostconditionState EvaluateTypedText(string? before, string? typed, string? after)
+    {
+        if (after is null) return PostconditionState.Unverified;
+        var expected = NormalizeNewlines((before ?? "") + (typed ?? ""));
+        return string.Equals(NormalizeNewlines(after), expected, StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
+    }
+
     public PostconditionState Verify(InputRequest request, PostconditionPreparation prepared)
     {
         try
@@ -94,10 +113,13 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
                 var topLevel = TopLevelHandle(focused);
                 if (topLevel == 0) return PostconditionState.Unverified;
                 if (topLevel != request.Frame.Target.Handle) return PostconditionState.Failed;
+                if (!string.IsNullOrEmpty(prepared.Recipient))
+                {
+                    var currentRecipient = RecipientOf(new FocusedElementSnapshot(focused.Current.ProcessId, focused.Current.NativeWindowHandle, topLevel, focused.Current.IsPassword, focused.Current.IsOffscreen), RuntimeIdOf(focused));
+                    if (!string.Equals(currentRecipient, prepared.Recipient, StringComparison.Ordinal)) return PostconditionState.Failed;
+                }
                 var after = ReadText(focused);
-                if (after is null) return PostconditionState.Unverified;
-                var expected = NormalizeNewlines((prepared.BeforeText ?? "") + (request.Text ?? ""));
-                return string.Equals(NormalizeNewlines(after), expected, StringComparison.Ordinal) ? PostconditionState.Verified : PostconditionState.Failed;
+                return EvaluateTypedText(prepared.BeforeText, request.Text, after);
             }
             return PostconditionState.Unverified;
         }
@@ -177,6 +199,14 @@ internal sealed class NativeInput
             var prepared = _postcondition.Prepare(request);
             if (!prepared.FocusAllowed) return new(InputDelivery.NotDelivered, prepared.Failure ?? "FOCUS_OUTSIDE_TARGET");
             if (!_guardian.Arm(request) || !_guardian.IsReady) return new(InputDelivery.NotDelivered, "GUARDIAN_ARM_FAILED");
+            // UIA focus can move between preparation and the send boundary; never inject into a
+            // different recipient even inside the same top-level HWND.
+            var reconfirmed = _postcondition.Prepare(request);
+            if (!reconfirmed.FocusAllowed || !PostconditionPreparation.SameContext(prepared, reconfirmed))
+            {
+                _guardian.Disarm();
+                return new(InputDelivery.NotDelivered, reconfirmed.FocusAllowed ? "RECIPIENT_CHANGED_BEFORE_SEND" : reconfirmed.Failure ?? "FOCUS_OUTSIDE_TARGET");
+            }
             ulong tag = _guardian.VerifiedTag;
             if (tag == 0) { _guardian.Disarm(); return new(InputDelivery.NotDelivered, "GUARDIAN_TAG_INVALID"); }
             records = records.Select(r => r with { ExtraInfo = tag }).ToList();

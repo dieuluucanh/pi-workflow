@@ -1,0 +1,532 @@
+[
+  {
+    "id": "06-19-launch-corroboration",
+    "sessionPrefix": "01a287ce",
+    "description": "Launch corroboration failed, selection followed, journal store became the terminal blocker.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "GUARDIAN_READY",
+      "LAUNCH_CORROBORATION_FAILED",
+      "JOURNAL_PRE_ESTABLISHED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 5,
+        "category": "startup",
+        "kind": "GUARDIAN_READY",
+        "stage": "GUARDIAN",
+        "reservation": "reserved"
+      },
+      {
+        "offsetMs": 10,
+        "category": "action",
+        "kind": "LAUNCH_CORROBORATION_FAILED",
+        "stage": "LAUNCH",
+        "code": "LAUNCH_CREATE_UNCERTAIN",
+        "failed": true,
+        "delivery": "uncertain",
+        "invalidationCause": "LAUNCH_CREATE_UNCERTAIN"
+      },
+      {
+        "offsetMs": 15,
+        "category": "journal",
+        "kind": "JOURNAL_PRE_ESTABLISHED",
+        "stage": "JOURNAL",
+        "journalSequence": 1
+      }
+    ]
+  },
+  {
+    "id": "07-17-direct-and-planned-probe-approval",
+    "sessionPrefix": "01a28803",
+    "description": "Direct path observed UIA then probe enumeration failed; a later planned correction met delayed approval overlap and input without grant.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "OBSERVATION_COMPLETED",
+      "PROBE_DENIED",
+      "INPUT_BLOCKED",
+      "APPROVAL_PROMPT",
+      "APPROVAL_RESOLVED",
+      "EFFECT_PROPOSED",
+      "SIMULTANEOUS_STOP"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "startup",
+        "kind": "GUARDIAN_READY",
+        "stage": "GUARDIAN",
+        "reservation": "reserved"
+      },
+      {
+        "offsetMs": 20,
+        "category": "observation",
+        "kind": "OBSERVATION_COMPLETED",
+        "stage": "OBSERVATION",
+        "delivery": "delivered",
+        "verification": "none"
+      },
+      {
+        "offsetMs": 30,
+        "category": "authority",
+        "kind": "PROBE_DENIED",
+        "stage": "FOCUS",
+        "authority": "denied",
+        "authorityCode": "FOCUS_NOT_AUTHORIZED",
+        "code": "FOCUS_NOT_AUTHORIZED",
+        "failed": true,
+        "invalidationCause": "PROBE_ENUMERATION_DENIED"
+      },
+      {
+        "offsetMs": 31,
+        "category": "delivery",
+        "kind": "INPUT_BLOCKED",
+        "stage": "INPUT",
+        "delivery": "not-delivered",
+        "code": "FOCUS_NOT_AUTHORIZED",
+        "failed": true
+      },
+      {
+        "offsetMs": 100,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 110,
+        "category": "approval",
+        "kind": "APPROVAL_PROMPT",
+        "stage": "APPROVAL"
+      },
+      {
+        "offsetMs": 5100,
+        "category": "approval",
+        "kind": "APPROVAL_RESOLVED",
+        "stage": "APPROVAL",
+        "authority": "allowed"
+      },
+      {
+        "offsetMs": 5100,
+        "category": "drain",
+        "kind": "SIMULTANEOUS_STOP",
+        "stage": "DRAIN",
+        "drain": "complete",
+        "workerExit": "exited",
+        "code": "GUARDIAN_TAKEOVER"
+      },
+      {
+        "offsetMs": 5110,
+        "category": "action",
+        "kind": "EFFECT_PROPOSED",
+        "stage": "PROPOSAL",
+        "action": "click"
+      },
+      {
+        "offsetMs": 5120,
+        "category": "delivery",
+        "kind": "INPUT_BLOCKED",
+        "stage": "INPUT",
+        "authority": "denied",
+        "authorityCode": "NO_LIVE_GRANT",
+        "code": "NO_LIVE_GRANT",
+        "failed": true,
+        "invalidationCause": "GUARDIAN_TAKEOVER"
+      }
+    ]
+  },
+  {
+    "id": "08-05-confirmation-plan-mismatch",
+    "sessionPrefix": "01a2882f",
+    "description": "Human confirmation and plan validation refusals followed by a corrected focus proposal and missing grant.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "CONFIRMATION_PROMPT",
+      "PLAN_STEP_NOT_VERIFIABLE",
+      "OBSERVATION_COMPLETED",
+      "EFFECT_PROPOSED",
+      "INPUT_BLOCKED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 5,
+        "category": "approval",
+        "kind": "CONFIRMATION_PROMPT",
+        "stage": "APPROVAL"
+      },
+      {
+        "offsetMs": 15,
+        "category": "authority",
+        "kind": "PLAN_STEP_NOT_VERIFIABLE",
+        "stage": "PLAN",
+        "authority": "denied",
+        "code": "PLAN_STEP_NOT_VERIFIABLE",
+        "failed": true
+      },
+      {
+        "offsetMs": 25,
+        "category": "observation",
+        "kind": "OBSERVATION_COMPLETED",
+        "stage": "OBSERVATION",
+        "delivery": "delivered"
+      },
+      {
+        "offsetMs": 35,
+        "category": "action",
+        "kind": "EFFECT_PROPOSED",
+        "stage": "PROPOSAL",
+        "action": "focus"
+      },
+      {
+        "offsetMs": 40,
+        "category": "delivery",
+        "kind": "INPUT_BLOCKED",
+        "stage": "INPUT",
+        "authority": "denied",
+        "authorityCode": "NO_LIVE_GRANT",
+        "code": "NO_LIVE_GRANT",
+        "failed": true,
+        "invalidationCause": "SESSION_APPROVAL_CONSUMED"
+      }
+    ]
+  },
+  {
+    "id": "09-18-guardian-desktop-setup",
+    "sessionPrefix": "01a28871",
+    "description": "Acknowledged held run and fresh selection stopped at guardian desktop setup.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "GUARDIAN_SETUP_FAILED",
+      "JOURNAL_HELD"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "guardian",
+        "kind": "GUARDIAN_SETUP_FAILED",
+        "stage": "GUARDIAN",
+        "code": "GUARDIAN_SETUP_SECURE_DESKTOP",
+        "failed": true,
+        "invalidationCause": "GUARDIAN_SETUP_SECURE_DESKTOP"
+      },
+      {
+        "offsetMs": 15,
+        "category": "journal",
+        "kind": "JOURNAL_HELD",
+        "stage": "JOURNAL",
+        "journalSequence": 1,
+        "drain": "blocked"
+      }
+    ]
+  },
+  {
+    "id": "09-36-guardian-identity-mismatch",
+    "sessionPrefix": "01a28882",
+    "description": "Repeated guardian identity mismatch while a separate raw handshake worked.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "GUARDIAN_IDENTITY_MISMATCH",
+      "SESSION_BLOCKED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "guardian",
+        "kind": "GUARDIAN_IDENTITY_MISMATCH",
+        "stage": "GUARDIAN",
+        "code": "GUARDIAN_IDENTITY_MISMATCH",
+        "failed": true,
+        "invalidationCause": "GUARDIAN_IDENTITY_MISMATCH"
+      },
+      {
+        "offsetMs": 15,
+        "category": "drain",
+        "kind": "SESSION_BLOCKED",
+        "stage": "DRAIN",
+        "drain": "blocked",
+        "workerExit": "lost"
+      }
+    ]
+  },
+  {
+    "id": "09-42-guardian-identity-repeat",
+    "sessionPrefix": "01a28887",
+    "description": "Repeated guardian identity mismatch could not expose the underlying bounded cause.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "GUARDIAN_IDENTITY_MISMATCH",
+      "SESSION_BLOCKED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "guardian",
+        "kind": "GUARDIAN_IDENTITY_MISMATCH",
+        "stage": "GUARDIAN",
+        "code": "GUARDIAN_IDENTITY_MISMATCH",
+        "failed": true,
+        "invalidationCause": "GUARDIAN_IDENTITY_OWNER_START"
+      },
+      {
+        "offsetMs": 15,
+        "category": "drain",
+        "kind": "SESSION_BLOCKED",
+        "stage": "DRAIN",
+        "drain": "blocked",
+        "workerExit": "lost"
+      }
+    ]
+  },
+  {
+    "id": "09-56-guardian-reply-code-invalid",
+    "sessionPrefix": "01a28894",
+    "description": "A diagnostic colon crossed the restricted guardian reply code format.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "GUARDIAN_REPLY_CODE_INVALID",
+      "SESSION_BLOCKED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "guardian",
+        "kind": "GUARDIAN_REPLY_CODE_INVALID",
+        "stage": "GUARDIAN",
+        "code": "GUARDIAN_REPLY_CODE_INVALID",
+        "failed": true,
+        "invalidationCause": "GUARDIAN_REPLY_CODE_INVALID"
+      },
+      {
+        "offsetMs": 15,
+        "category": "drain",
+        "kind": "SESSION_BLOCKED",
+        "stage": "DRAIN",
+        "drain": "blocked"
+      }
+    ]
+  },
+  {
+    "id": "10-00-baseline-input-conflict",
+    "sessionPrefix": "01a28898",
+    "description": "Repeated guardian baseline input conflicts including reported idle use.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT",
+      "SESSION_BLOCKED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "guardian",
+        "kind": "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT",
+        "stage": "GUARDIAN",
+        "code": "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12",
+        "failed": true,
+        "invalidationCause": "BASELINE_INPUT_CONFLICT"
+      },
+      {
+        "offsetMs": 15,
+        "category": "drain",
+        "kind": "SESSION_BLOCKED",
+        "stage": "DRAIN",
+        "drain": "blocked"
+      }
+    ]
+  },
+  {
+    "id": "10-04-target-not-running-uncertain-create",
+    "sessionPrefix": "01a2889c",
+    "description": "Target not running and uncertain launch creation after baseline conflict.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "TARGET_NOT_RUNNING",
+      "LAUNCH_CREATE_UNCERTAIN",
+      "JOURNAL_HELD"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "action",
+        "kind": "TARGET_NOT_RUNNING",
+        "stage": "LAUNCH",
+        "code": "TARGET_NOT_RUNNING",
+        "failed": true
+      },
+      {
+        "offsetMs": 20,
+        "category": "action",
+        "kind": "LAUNCH_CREATE_UNCERTAIN",
+        "stage": "LAUNCH",
+        "code": "LAUNCH_CREATE_UNCERTAIN",
+        "delivery": "uncertain",
+        "failed": true,
+        "invalidationCause": "LAUNCH_CREATE_UNCERTAIN"
+      },
+      {
+        "offsetMs": 25,
+        "category": "journal",
+        "kind": "JOURNAL_HELD",
+        "stage": "JOURNAL",
+        "journalSequence": 2,
+        "drain": "blocked"
+      }
+    ]
+  },
+  {
+    "id": "10-11-refresh-required-launch-corroboration",
+    "sessionPrefix": "01a288a2",
+    "description": "Packaged target observe preflight changed attachment, selection saw no visible target, launch failed corroboration.",
+    "build": {
+      "actual": "fixture-build-a",
+      "expected": "fixture-build-a"
+    },
+    "role": "standalone",
+    "requiredKinds": [
+      "TRACE_START",
+      "OBSERVE_PREFLIGHT_FAILED",
+      "REFRESH_REQUIRED",
+      "SELECT_NO_VISIBLE_TARGET",
+      "LAUNCH_CORROBORATION_FAILED"
+    ],
+    "events": [
+      {
+        "offsetMs": 0,
+        "category": "lifecycle",
+        "kind": "TRACE_START",
+        "stage": "PREFLIGHT"
+      },
+      {
+        "offsetMs": 10,
+        "category": "observation",
+        "kind": "OBSERVE_PREFLIGHT_FAILED",
+        "stage": "ATTACH",
+        "authority": "unavailable",
+        "code": "APPROVED_TARGET_SET_CHANGED",
+        "failed": true,
+        "invalidationCause": "TARGET_ATTACHMENT_CHANGED"
+      },
+      {
+        "offsetMs": 15,
+        "category": "authority",
+        "kind": "REFRESH_REQUIRED",
+        "stage": "ATTACH",
+        "authority": "denied",
+        "code": "REFRESH_REQUIRED"
+      },
+      {
+        "offsetMs": 20,
+        "category": "action",
+        "kind": "SELECT_NO_VISIBLE_TARGET",
+        "stage": "SELECT",
+        "code": "TARGET_NOT_RUNNING",
+        "failed": true
+      },
+      {
+        "offsetMs": 25,
+        "category": "action",
+        "kind": "LAUNCH_CORROBORATION_FAILED",
+        "stage": "LAUNCH",
+        "code": "LAUNCH_CREATE_UNCERTAIN",
+        "failed": true,
+        "delivery": "uncertain"
+      }
+    ]
+  }
+]

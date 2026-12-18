@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import {
   AppPilotSessionCapabilities,
   HOSTED_RUNTIME_BACKEND,
+  concurrentUseRefusal,
   createUnavailableAppPilotBackend,
   platformBackendDescriptor,
   type AppPilotBackendErrorCode,
@@ -115,6 +116,9 @@ test("backend descriptors expose only qualified capabilities; an absent tuple ex
   assert.equal(available.assets?.helper, "AppPilot.Helper.exe");
   assert.equal(available.assets?.bundle, "native/artifacts/win-x64");
   assert.equal(available.resolution?.pathSearch, false);
+  assert.deepEqual(available.operationSupport, { localBackgroundControl: "unsupported", isolatedControl: "unsupported", targetOnlyObservation: "unverified", keyboardFidelity: "unverified" });
+  assert.equal(concurrentUseRefusal(available), "CONCURRENT_USE_UNSUPPORTED", "the foreground driver advertises its missing concurrent-use contract");
+  assert.equal(concurrentUseRefusal({ available: true, operationSupport: { localBackgroundControl: "qualified", isolatedControl: "unsupported", targetOnlyObservation: "qualified", keyboardFidelity: "qualified" } }), undefined);
 
   const unavailable = createWindowsAppPilotBackend({ platform: "linux", arch: "x64" }).describe();
   assert.equal(unavailable.available, false);
@@ -123,6 +127,8 @@ test("backend descriptors expose only qualified capabilities; an absent tuple ex
   assert.deepEqual(unavailable.effects, { observation: false, capture: false, input: false, launch: false });
   assert.equal(unavailable.assets, null);
   assert.equal(unavailable.resolution, null);
+  assert.deepEqual(unavailable.operationSupport, { localBackgroundControl: "unsupported", isolatedControl: "unsupported", targetOnlyObservation: "unsupported", keyboardFidelity: "unsupported" });
+  assert.equal(concurrentUseRefusal(unavailable), "CONCURRENT_USE_UNSUPPORTED");
 
   const direct = platformBackendDescriptor("managed", selectNativePlatform({ platform: "win32", arch: "arm64" }));
   assert.equal(direct.available, false);

@@ -11,9 +11,12 @@ internal static class InputPolicyTests
         internal bool Allowed = allow;
         public bool Allows(InputRequest request) => Allowed && request.Frame.Target.ProcessId == Identity.ProcessId && request.Frame.Target.ProcessStartUtcTicks == Identity.ProcessStartUtcTicks && request.Operation is "focus" or "move" or "click" or "doubleClick" or "rightClick" or "drag" or "scroll" or "type" or "chord" or "wait" or "close" or "detach";
     }
-    private sealed class FakePostcondition(PostconditionState state, PostconditionPreparation? preparation = null) : IPostconditionProbe
+    private sealed class FakePostcondition(PostconditionState state, PostconditionPreparation? preparation = null, PostconditionPreparation? reconfirmedPreparation = null) : IPostconditionProbe
     {
-        public PostconditionPreparation Prepare(InputRequest request) => preparation ?? PostconditionPreparation.Allow;
+        private int _preparations;
+        public PostconditionPreparation Prepare(InputRequest request) => _preparations++ == 0
+            ? preparation ?? PostconditionPreparation.Allow
+            : reconfirmedPreparation ?? preparation ?? PostconditionPreparation.Allow;
         public PostconditionState Verify(InputRequest request, PostconditionPreparation prepared) => state;
     }
     private sealed class FakeGuardian : IGuardianInputBinding
@@ -70,14 +73,82 @@ internal static class InputPolicyTests
         var overflow = new GuardianLedger(1);
         overflow.Observe(1, true, false, true, true);
         if (!overflow.Observe(2, true, false, true, true) || overflow.ReleaseSnapshot().Length != 0) throw new Exception("ledger cap did not fail closed");
-        Console.WriteLine("PASS: guardian ledger tracks tagged down/up, distinguishes physical/foreign injection from own tagged movement, and fails closed at capacity");
+        foreach (int button in new[] { GuardianInputCodes.LeftButton, GuardianInputCodes.RightButton, GuardianInputCodes.MiddleButton, GuardianInputCodes.XButton1, GuardianInputCodes.XButton2 })
+        {
+            var mouse = new GuardianLedger(4);
+            if (mouse.Observe(button, true, false, true, true) || mouse.HeldCount != 1 || mouse.Conflicted || !mouse.ReleaseSnapshot().SequenceEqual([button])) throw new Exception($"owned mouse button 0x{button:X2} hold was not accountable");
+            if (mouse.Observe(button, false, true, true, true) || mouse.HeldCount != 0 || mouse.Conflicted) throw new Exception($"owned mouse button 0x{button:X2} release was not cleared");
+        }
+        var mixedHolds = new GuardianLedger(4);
+        mixedHolds.Observe(GuardianInputCodes.LeftButton, true, false, true, true);
+        mixedHolds.Observe(0x11, true, false, true, true);
+        if (!mixedHolds.ReleaseSnapshot().SequenceEqual([0x11, GuardianInputCodes.LeftButton]) || mixedHolds.HeldCount != 2) throw new Exception("mixed keyboard/mouse holds were not both tracked for release");
+        var outOfOrder = new GuardianLedger(4);
+        if (outOfOrder.Observe(GuardianInputCodes.LeftButton, false, true, true, true) || outOfOrder.HeldCount != 0 || outOfOrder.Conflicted) throw new Exception("out-of-order release fabricated or conflicted a hold");
+        var tagMismatch = new GuardianLedger(4);
+        if (!tagMismatch.Observe(GuardianInputCodes.LeftButton, true, false, true, false) || tagMismatch.ReleaseSnapshot().Length != 0) throw new Exception("wrong tag on a mouse hold was claimed for release");
+        var transient = new GuardianLedger(4);
+        if (transient.Observe(GuardianInputCodes.Wheel, false, false, true, true) || transient.Observe(GuardianInputCodes.HorizontalWheel, false, false, true, true) || transient.Observe(GuardianInputCodes.Motion, false, false, true, true) || transient.HeldCount != 0 || transient.Conflicted) throw new Exception("own tagged transient mouse events became holds or conflicts");
+        if (!GuardianInputCodes.IsLateOwnEvent(true, true, false, 100, 101) || GuardianInputCodes.IsLateOwnEvent(true, true, false, 100, 100) || GuardianInputCodes.IsLateOwnEvent(true, true, true, 100, 101) || GuardianInputCodes.IsLateOwnEvent(true, false, false, 100, 101)) throw new Exception("one-second arm expiry classification widened or narrowed late own events");
+        (int Code, bool Down, bool Up)[] routes =
+        [
+            (GuardianInputCodes.Motion, false, false), (GuardianInputCodes.LeftButton, true, false), (GuardianInputCodes.LeftButton, false, true),
+            (GuardianInputCodes.RightButton, true, false), (GuardianInputCodes.RightButton, false, true), (GuardianInputCodes.MiddleButton, true, false),
+            (GuardianInputCodes.MiddleButton, false, true), (GuardianInputCodes.XButton1, true, false), (GuardianInputCodes.XButton2, true, false),
+            (GuardianInputCodes.XButton2, false, true), (GuardianInputCodes.Wheel, false, false), (GuardianInputCodes.HorizontalWheel, false, false)
+        ];
+        int[] messages = [0x0200, 0x0201, 0x0202, 0x0204, 0x0205, 0x0207, 0x0208, 0x020B, 0x020B, 0x020C, 0x020A, 0x020E];
+        int[] mouseData = [0, 0, 0, 0, 0, 0, 0, 1 << 16, 2 << 16, 2 << 16, 120 << 16, 120 << 16];
+        for (int i = 0; i < messages.Length; i++)
+        {
+            var route = GuardianInputCodes.MapMouseMessage(messages[i], mouseData[i]);
+            if ((route.Code, route.Down, route.Up) != routes[i]) throw new Exception($"mouse message 0x{messages[i]:X4} mapped to wrong identity");
+        }
+        if (GuardianInputCodes.MapMouseMessage(0x0299, 0).Code != 0) throw new Exception("unknown mouse message mapped to a hold identity");
+        Console.WriteLine("PASS: guardian ledger tracks tagged down/up (keyboard and mouse buttons), separates scan domain from mouse identities, maps wheel/motion/X buttons, expires late own events, and fails closed at capacity");
 
         if (!InputBaseline.ScanCodes().SequenceEqual(Enumerable.Range(0x01, 0xFE))) throw new Exception("baseline scan domain is not exactly 0x01..0xFE");
         if (InputBaseline.Conflict([0xFF]) is not null || InputBaseline.Conflict([0x10]) != 0x10) throw new Exception("baseline conflict classification accepted an out-of-domain code or missed a real key");
+        var syntheticKeys = new Dictionary<int, short> { [0x10] = unchecked((short)0x8000), [0x11] = 0x0001, [0xFF] = unchecked((short)0x8000) };
+        if (!InputBaseline.DownCodes(vk => syntheticKeys.GetValueOrDefault(vk, (short)0)).SequenceEqual([0x10])) throw new Exception("baseline scan did not isolate the high currently-down bit or leaked 0xFF/low-bit state");
         var oddCode = new GuardianLedger(2);
         if (oddCode.Observe(0xFF, true, false, false, false) || oddCode.HeldCount != 0 || oddCode.ReleaseSnapshot().Length != 0) throw new Exception("out-of-domain 0xFF was tracked as held input");
         foreach (int invalid in new[] { 0, 0xFF }) { try { new GuardianLedger(2).SetBaseline([invalid]); throw new Exception($"baseline accepted out-of-domain {invalid}"); } catch (ArgumentOutOfRangeException) { } }
         Console.WriteLine("PASS: baseline scans exactly 0x01..0xFE; 0xFF is never a held key; ledger refuses out-of-domain baselines");
+
+        if (!GuardianControl.RequiresGuardianArm("click") || !GuardianControl.RequiresGuardianArm("type") || GuardianControl.RequiresGuardianArm("focus") || GuardianControl.RequiresGuardianArm("wait") || GuardianControl.RequiresGuardianArm("close") || GuardianControl.RequiresGuardianArm("detach")) throw new Exception("guardian arm action classification does not separate injected input from signed host lifecycle actions");
+        foreach (string lifecycle in new[] { "focus", "wait", "close", "detach" })
+        {
+            if (!GuardianControl.InputActions.Contains(lifecycle) || GuardianControl.RequiresGuardianArm(lifecycle)) throw new Exception($"host lifecycle action {lifecycle} is not consistently classified");
+        }
+        foreach (string injected in new[] { "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord" })
+        {
+            if (!GuardianControl.InputActions.Contains(injected) || !GuardianControl.RequiresGuardianArm(injected)) throw new Exception($"injected action {injected} is not consistently classified");
+        }
+        var colonSetup = GuardianDispatcher.SetupFailureCode(new InvalidOperationException("BASELINE_INPUT_CONFLICT_11_12: raw:detail"));
+        if (colonSetup != "GUARDIAN_SETUP_BASELINE_INPUT_CONFLICT_11_12" || !System.Text.RegularExpressions.Regex.IsMatch(colonSetup, "^[A-Z0-9_]{1,64}$")) throw new Exception($"guardian setup code did not survive colon/bounded formatting: {colonSetup}");
+        var rawSetup = GuardianDispatcher.SetupFailureCode(new InvalidOperationException("raw detail: with colon"));
+        if (rawSetup != "GUARDIAN_SETUP_INVALIDOPERATIONEXCEPTION" || !System.Text.RegularExpressions.Regex.IsMatch(rawSetup, "^[A-Z0-9_]{1,64}$")) throw new Exception($"raw setup exception was not reduced to a bounded code: {rawSetup}");
+        var longSetup = GuardianDispatcher.SetupFailureCode(new System.ComponentModel.Win32Exception(5, new string('A', 48) + ": detail"));
+        if (longSetup.Length != 64 || !System.Text.RegularExpressions.Regex.IsMatch(longSetup, "^[A-Z0-9_]{1,64}$") || !longSetup.StartsWith("GUARDIAN_SETUP_", StringComparison.Ordinal) || !longSetup.EndsWith("_W32_5", StringComparison.Ordinal)) throw new Exception($"long setup code exceeded the bounded frame code: len={longSetup.Length}");
+        var win32Setup = GuardianDispatcher.SetupFailureCode(new System.ComponentModel.Win32Exception(5, "access: denied"));
+        if (win32Setup != "GUARDIAN_SETUP_WIN32EXCEPTION_W32_5" || !System.Text.RegularExpressions.Regex.IsMatch(win32Setup, "^[A-Z0-9_]{1,64}$")) throw new Exception($"win32 setup suffix was not preserved: {win32Setup}");
+        Console.WriteLine("PASS: guardian action classification matches advertised injected/lifecycle operations and setup refusals stay bounded upstream");
+
+        if (!GuardianShieldPolicy.IsShieldBypassKey(0x13, true, true) || !GuardianShieldPolicy.IsShieldBypassKey(0x5B, false, false) || !GuardianShieldPolicy.IsShieldBypassKey(0x5C, false, false) || !GuardianShieldPolicy.IsShieldBypassKey(0x09, false, false) || !GuardianShieldPolicy.IsShieldBypassKey(0x1B, true, false)) throw new Exception("shield swallowed the emergency hotkey or system bypass shortcut");
+        if (GuardianShieldPolicy.IsShieldBypassKey(0x0D, false, false) || GuardianShieldPolicy.IsShieldBypassKey(0x1B, false, false) || GuardianShieldPolicy.IsShieldBypassKey(0x41, false, false)) throw new Exception("shield bypass classification whitelisted an ordinary key");
+        if (GuardianShieldPolicy.Evaluate(armed: true, own: false, injected: false, targetsShield: false) != ShieldAction.PassThrough) throw new Exception("shielded operator input outside the target was not passed through (or was classified as takeover)");
+        if (GuardianShieldPolicy.Evaluate(armed: true, own: false, injected: false, targetsShield: true) != ShieldAction.Suppress || GuardianShieldPolicy.Evaluate(armed: true, own: false, injected: true, targetsShield: true) != ShieldAction.Suppress) throw new Exception("shielded target intervention was not suppressed");
+        if (GuardianShieldPolicy.Evaluate(armed: false, own: false, injected: false, targetsShield: false) != ShieldAction.Observe || GuardianShieldPolicy.Evaluate(armed: true, own: true, injected: true, targetsShield: false) != ShieldAction.Observe) throw new Exception("shield decision hid unshielded or own tagged events from the ledger");
+        var outsideOperator = new GuardianLedger(4);
+        // Simulated hook path: shield classification passes unrelated physical input without consulting the ledger.
+        var outsideAction = GuardianShieldPolicy.Evaluate(armed: true, own: false, injected: false, targetsShield: false);
+        if (outsideAction != ShieldAction.PassThrough || outsideOperator.Conflicted || outsideOperator.HeldCount != 0) throw new Exception("operator key outside the reserved target caused a guardian conflict");
+        var targetIntervention = new GuardianLedger(4);
+        if (!targetIntervention.Observe(0x0D, true, false, false, false) || targetIntervention.ReleaseSnapshot().Length != 0) throw new Exception("unshielded physical target intervention was not reported as takeover");
+        var emergencyOperator = new GuardianLedger(4);
+        if (!GuardianShieldPolicy.IsShieldBypassKey(0x13, true, true) || emergencyOperator.Conflicted) throw new Exception("emergency hotkey was not independent of the shield/ledger policy");
+        Console.WriteLine("PASS: shielded operator input outside the target passes without takeover, target intervention is suppressed, and emergency/system shortcuts stay available");
 
         string processTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         using (var binding = new PrivateGuardianBinding(new string('a', 64), "fixture", 9, "123456789abcdef0", Environment.ProcessId, processTicks, Environment.ProcessId, processTicks))
@@ -193,6 +264,34 @@ internal static class InputPolicyTests
         if (result.Code != "FOCUS_UNVERIFIED" || platform.Sends != 0)
             throw new Exception($"bounded focus failure did not propagate before SendInput: {result.Code}, sends={platform.Sends}");
         Console.WriteLine("PASS: type focus containment requires the target top-level HWND (not PID), refuses password/offscreen/foreign focus, and returns FOCUS_UNVERIFIED when UIA focus is unavailable");
+
+        var editorA = new WindowsPostconditionProbe.FocusedElementSnapshot(999, 701, target, false, false, "42.1");
+        var editorB = new WindowsPostconditionProbe.FocusedElementSnapshot(999, 702, target, false, false, "42.2");
+        var prepA = WindowsPostconditionProbe.EvaluateFocus(target, editorA, () => "alpha");
+        var prepB = WindowsPostconditionProbe.EvaluateFocus(target, editorB, () => "alpha");
+        if (prepA.Recipient == prepB.Recipient || !PostconditionPreparation.SameContext(prepA, prepA) || PostconditionPreparation.SameContext(prepA, prepB)) throw new Exception("two editors in the same top-level HWND were not bound to distinct recipients");
+        var focusPlatform = new FakePlatform(Entry());
+        var focusGuardian = new FakeGuardian();
+        var focusChanged = new NativeInput(new Permit(), focusPlatform, focusGuardian, new FakePostcondition(PostconditionState.Unverified, new(true, "before", null, "7:701:700:42.1"), new(true, "before", null, "7:702:700:42.2"))).Execute(new("type", Frame(), Text: "x"));
+        if (focusChanged.Delivery != InputDelivery.NotDelivered || focusChanged.Code != "RECIPIENT_CHANGED_BEFORE_SEND" || focusPlatform.Sends != 0 || focusGuardian.Arms != 1 || focusGuardian.Disarms != 1) throw new Exception($"focus change between preparation and dispatch was not refused cleanly: {focusChanged.Delivery}/{focusChanged.Code}, sends={focusPlatform.Sends}");
+        var textChanged = new NativeInput(new Permit(), new FakePlatform(Entry()), new FakeGuardian(), new FakePostcondition(PostconditionState.Unverified, new(true, "alpha", null, "7:701:700:42.1"), new(true, "alphabeta", null, "7:701:700:42.1"))).Execute(new("type", Frame(), Text: "x"));
+        if (textChanged.Delivery != InputDelivery.NotDelivered || textChanged.Code != "RECIPIENT_CHANGED_BEFORE_SEND") throw new Exception("changed read-back baseline between preparation and dispatch was not refused");
+        Console.WriteLine("PASS: two editors in one top-level window have distinct recipient identity; a focus/read-back change before send refuses with zero input");
+
+        if (WindowsPostconditionProbe.EvaluateTypedText("", "token", "token") != PostconditionState.Verified ||
+            WindowsPostconditionProbe.EvaluateTypedText("a", "b", "ab") != PostconditionState.Verified ||
+            WindowsPostconditionProbe.EvaluateTypedText("before", "héllo 漢字", "beforehéllo 漢字") != PostconditionState.Verified ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "a\n\tb", "a\n\tb") != PostconditionState.Verified ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "a\nb", "a\r\nb") != PostconditionState.Verified ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "x", null) != PostconditionState.Unverified ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "token", "token\ntoken") != PostconditionState.Failed ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "token", "token\nsecond-token-different") != PostconditionState.Failed ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "token", "") != PostconditionState.Failed ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "token", "tok") != PostconditionState.Failed ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "token", "prefix-token-suffix") != PostconditionState.Failed ||
+            WindowsPostconditionProbe.EvaluateTypedText("", "token", "token\u00a0") != PostconditionState.Failed)
+            throw new Exception("typed-text read-back accepted a duplicate/truncated/reverted/extra-text state or rejected Unicode/multiline exact equality");
+        Console.WriteLine("PASS: exact full read-back equality rejects duplicate token, truncation, reverted edit and substring/suffix drift while accepting Unicode and multiline input");
 
         var surfaceEntry = Entry();
         if (WindowObservation.EvaluateInputSurface(surfaceEntry, true, Array.Empty<WindowObservation.InputPoint>(), false) is not null) throw new Exception("keyboard input with no full-window occlusion check was refused");

@@ -463,6 +463,45 @@ test("app_pilot_observe uses the signed non-pixel discovery path on a broker-off
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+test("a pending human confirmation that loses its runtime never returns EFFECT_PROPOSED", async () => {
+  const host = setupExtension({ mode: "off" });
+  try {
+    await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
+    const sealed = await host.tools.app_pilot_plan.execute("seal", { plan: capturePlanInput() }, undefined, undefined, host.ctx);
+    assert.equal(sealed.details.code, "approved");
+    const started = await host.tools.app_pilot_step.execute("start", { action: "start", stepId: "step-observe" }, undefined, undefined, host.ctx);
+    assert.equal(started.details.code, "running");
+    const original = host.ctx.ui.confirm.bind(host.ctx.ui);
+    let stopped = false;
+    host.ctx.ui.confirm = async (title: string, message: string) => {
+      if (!stopped && message.includes("one-use disclosure confirmation")) {
+        stopped = true;
+        await host.tools.app_pilot_stop.execute("stop", {}, undefined, undefined, host.ctx);
+      }
+      return original(title, message);
+    };
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "capture", stepId: "step-observe" }, undefined, undefined, host.ctx);
+    assert.equal(stopped, true, "the confirmation prompt was actually displayed");
+    assert.notEqual(proposed.details.code, "EFFECT_PROPOSED", "a proposal must not be presented as live after the runtime/grant was lost");
+    assert.match(proposed.details.code, /^(?:TARGET_APPROVAL_STALE|STALE_RUNTIME_IDENTITY|HUMAN_APPROVAL_DENIED|HUMAN_APPROVAL_UNAVAILABLE)$/u);
+    assert.match(proposed.content[0].text, /refused \[/u);
+  } finally { host.dispose(); }
+});
+
+test("stop reports runtime cleanup and journal read state separately instead of assuming a clean task", async () => {
+  const host = setupExtension({ mode: "off" });
+  try {
+    await host.commands["app-pilot"].handler(`authorize ${JSON.stringify(SCOPE)}`, host.ctx);
+    const stopped = await host.tools.app_pilot_stop.execute("stop", {}, undefined, undefined, host.ctx);
+    assert.equal(stopped.details.code, "STOPPED");
+    const payload = JSON.parse(stopped.content[0].text);
+    assert.ok(["clean", "pending", "uncertain"].includes(payload.cleanup));
+    assert.ok(payload.runtime, "runtime lifecycle facts are reported separately");
+    assert.ok(payload.journalRead, "journal status read is reported explicitly, including skipped/unavailable states");
+    assert.ok(["read", "skipped", "unavailable", "busy", "timeout", "acl"].includes(payload.journalRead.status));
+  } finally { host.dispose(); }
+});
+
 test("planless input is not blocked by PLAN_REQUIRED and a planless proposal is refused", async () => {
   const host = setupExtension();
   try {

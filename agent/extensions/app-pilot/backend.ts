@@ -36,6 +36,33 @@ export type AppPilotBackendAssetPlan = Readonly<{
   source: "verified-package-bundle" | "injected-test-transport";
 }>;
 
+/** Honest per-operation execution support; missing proof is never permission. */
+export type AppPilotExecutionSupport = Readonly<{
+  localBackgroundControl: "qualified" | "unsupported";
+  isolatedControl: "qualified" | "unsupported";
+  targetOnlyObservation: "qualified" | "unverified" | "unsupported";
+  keyboardFidelity: "qualified" | "unverified" | "unsupported";
+}>;
+const NO_EXECUTION_SUPPORT: AppPilotExecutionSupport = Object.freeze({
+  localBackgroundControl: "unsupported",
+  isolatedControl: "unsupported",
+  targetOnlyObservation: "unsupported",
+  keyboardFidelity: "unsupported",
+});
+const NATIVE_FOREGROUND_EXECUTION_SUPPORT: AppPilotExecutionSupport = Object.freeze({
+  localBackgroundControl: "unsupported",
+  isolatedControl: "unsupported",
+  targetOnlyObservation: "unverified",
+  keyboardFidelity: "unverified",
+});
+
+/** A route that cannot keep unrelated operator activity usable and reserve only the target must refuse first. */
+export function concurrentUseRefusal(descriptor: Pick<AppPilotBackendDescriptor, "available" | "operationSupport">): "CONCURRENT_USE_UNSUPPORTED" | undefined {
+  if (!descriptor.available) return "CONCURRENT_USE_UNSUPPORTED";
+  return descriptor.operationSupport.localBackgroundControl === "qualified" || descriptor.operationSupport.isolatedControl === "qualified"
+    ? undefined : "CONCURRENT_USE_UNSUPPORTED";
+}
+
 export type AppPilotBackendDescriptor = Readonly<{
   contract: typeof APP_PILOT_BACKEND_CONTRACT_VERSION;
   mode: AppPilotBackendMode;
@@ -47,6 +74,8 @@ export type AppPilotBackendDescriptor = Readonly<{
   capabilities: NativeCapabilityList;
   unavailableCapabilities: readonly Readonly<{ capability: string; code: string }>[];
   effects: Readonly<Record<AppPilotBackendEffect, boolean>>;
+  /** Per-operation execution support; verifies the concurrent-use contract rather than implying it. */
+  operationSupport: AppPilotExecutionSupport;
   resolution: NativePlatformDescriptor["resolution"] | null;
   assets: Readonly<{ bundle: string; helper: string; executableFormat: string }> | null;
 }>;
@@ -144,6 +173,7 @@ export function platformBackendDescriptor(
       capabilities: Object.freeze([] as NativeCapability[]),
       unavailableCapabilities: Object.freeze(NATIVE_CAPABILITIES.map((capability) => Object.freeze({ capability, code: "NATIVE_PLATFORM_UNAVAILABLE" }))),
       effects: unavailableEffects(),
+      operationSupport: NO_EXECUTION_SUPPORT,
       resolution: null,
       assets: null,
     });
@@ -167,6 +197,7 @@ export function platformBackendDescriptor(
     capabilities,
     unavailableCapabilities: Object.freeze(selection.descriptor.unavailableCapabilities.map((capability) => Object.freeze({ capability, code: "NATIVE_CAPABILITY_UNAVAILABLE" }))),
     effects: resolvedEffects,
+    operationSupport: capabilities.length > 0 ? NATIVE_FOREGROUND_EXECUTION_SUPPORT : NO_EXECUTION_SUPPORT,
     resolution: selection.descriptor.resolution,
     assets: Object.freeze({ bundle: selection.descriptor.bundle, helper: selection.descriptor.helper, executableFormat: selection.descriptor.executableFormat }),
   });
@@ -264,6 +295,7 @@ export function createUnavailableAppPilotBackend(code: string, message: string, 
     capabilities: Object.freeze([] as NativeCapability[]),
     unavailableCapabilities: Object.freeze(NATIVE_CAPABILITIES.map((capability) => Object.freeze({ capability, code }))),
     effects: unavailableEffects(),
+    operationSupport: NO_EXECUTION_SUPPORT,
     resolution: null,
     assets: null,
   });
@@ -287,6 +319,7 @@ export const HOSTED_RUNTIME_BACKEND: AppPilotBackendDescriptor = Object.freeze({
   capabilities: Object.freeze([] as NativeCapability[]),
   unavailableCapabilities: Object.freeze(NATIVE_CAPABILITIES.map((capability) => Object.freeze({ capability, code: "HOSTED_PAYLOAD_HAS_NO_NATIVE_BACKEND" }))),
   effects: unavailableEffects(),
+  operationSupport: NO_EXECUTION_SUPPORT,
   resolution: null,
   assets: null,
 });

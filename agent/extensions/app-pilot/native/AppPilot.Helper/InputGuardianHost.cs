@@ -92,7 +92,7 @@ internal static class InputGuardianHost
         {
             lock (_gate)
             {
-                if (!_ready || _stopping || Volatile.Read(ref _cleanupStarted) != 0 || _conflict || sequence != _lastSequence + 1 || sequence < 1 || grantSequence < 1 || !System.Text.RegularExpressions.Regex.IsMatch(payloadDigest, "^[a-f0-9]{64}$") || !GuardianControl.InputActions.Contains(action) || string.IsNullOrWhiteSpace(frameId) || frameId.Length > 256) return false;
+                if (!_ready || _stopping || Volatile.Read(ref _cleanupStarted) != 0 || _conflict || sequence != _lastSequence + 1 || sequence < 1 || grantSequence < 1 || !System.Text.RegularExpressions.Regex.IsMatch(payloadDigest, "^[a-f0-9]{64}$") || !GuardianControl.RequiresGuardianArm(action) || string.IsNullOrWhiteSpace(frameId) || frameId.Length > 256) return false;
                 if (!IsOwnerAndWorkerCurrent()) return false;
                 _lastSequence = sequence;
                 _armedUntilUtcTicks = DateTime.UtcNow.AddSeconds(1).Ticks;
@@ -138,7 +138,7 @@ internal static class InputGuardianHost
             var deadline = DateTime.UtcNow.AddSeconds(5);
             while (true)
             {
-                down = InputBaseline.ScanCodes().Where(vk => (GetAsyncKeyState(vk) & 0x8000) != 0).ToArray();
+                down = InputBaseline.DownCodes(GetAsyncKeyState);
                 if (InputBaseline.Conflict(down) is null) break;
                 if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT_" + string.Join("_", down.Take(6).Select(vk => vk.ToString("X2"))));
                 Thread.Sleep(50);
@@ -200,8 +200,8 @@ internal static class InputGuardianHost
             if (code >= 0)
             {
                 var e = Marshal.PtrToStructure<MouseHook>(lParam);
-                int vk = wParam.ToInt32() switch { 0x200 => 0x200, 0x201 or 0x202 => 0x101, 0x204 or 0x205 => 0x102, 0x207 or 0x208 => 0x104, 0x20B or 0x20C => 0x105, 0x20A => 0, _ => -1 };
-                if (vk > 0 && Observe(vk, wParam.ToInt32() is 0x201 or 0x204 or 0x207 or 0x20B, wParam.ToInt32() is 0x202 or 0x205 or 0x208 or 0x20C, (e.Flags & 1) != 0, e.Extra == _tag, false, e.Point.X, e.Point.Y)) return (IntPtr)1;
+                var route = GuardianInputCodes.MapMouseMessage(wParam.ToInt32(), unchecked((int)e.MouseData));
+                if (route.Code > 0 && Observe(route.Code, route.Down, route.Up, (e.Flags & 1) != 0, e.Extra == _tag, false, e.Point.X, e.Point.Y)) return (IntPtr)1;
             }
             return CallNextHookEx(_mouse, code, wParam, lParam);
         }
@@ -212,15 +212,18 @@ internal static class InputGuardianHost
             if (_shieldArmed && !own)
             {
                 bool target = keyboard ? KeyboardTargetsShield(code) : MouseTargetsShield(x, y);
-                if (target) return true;
-                // Physical input outside the target is allowed and is not a takeover while shielded.
-                if (!injected) return false;
+                switch (GuardianShieldPolicy.Evaluate(_shieldArmed, own, injected, target))
+                {
+                    case ShieldAction.Suppress: return true;
+                    // Physical input outside the target passes and is not a takeover while shielded.
+                    case ShieldAction.PassThrough: return false;
+                }
             }
             lock (_gate)
             {
                 // A late event from our own injection after the short arm window is a
                 // retryable refusal, not a takeover: do not tear the guardian down.
-                if (injected && ours && !_cleanupReleaseMode && DateTime.UtcNow.Ticks > _armedUntilUtcTicks) return false;
+                if (GuardianInputCodes.IsLateOwnEvent(injected, ours, _cleanupReleaseMode, _armedUntilUtcTicks, DateTime.UtcNow.Ticks)) return false;
                 if (_ledger.Observe(code, down, up, injected, ours)) { _conflict = true; _takeoverOrContextLost.TrySetResult(); }
             }
             return false;
@@ -228,9 +231,9 @@ internal static class InputGuardianHost
         private bool KeyboardTargetsShield(int vk)
         {
             // Never swallow the emergency release or focus-switch keys.
-            if (vk == 0x13 && (GetAsyncKeyState(0x11) & 0x8000) != 0 && (GetAsyncKeyState(0x12) & 0x8000) != 0) return false;
-            if (vk is 0x5B or 0x5C or 0x09) return false;
-            if (vk == 0x1B && (GetAsyncKeyState(0x11) & 0x8000) != 0) return false;
+            bool ctrlDown = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+            bool altDown = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+            if (GuardianShieldPolicy.IsShieldBypassKey(vk, ctrlDown, altDown)) return false;
             return GetForegroundWindow() == new IntPtr(_shieldHwnd);
         }
         private bool MouseTargetsShield(int x, int y)
@@ -302,7 +305,8 @@ internal static class InputGuardianHost
                 0x101 => new INPUT { Type = 0, Data = new InputUnion { Mouse = new MOUSEINPUT { Flags = 0x0004, Extra = (UIntPtr)_tag } } },
                 0x102 => new INPUT { Type = 0, Data = new InputUnion { Mouse = new MOUSEINPUT { Flags = 0x0010, Extra = (UIntPtr)_tag } } },
                 0x104 => new INPUT { Type = 0, Data = new InputUnion { Mouse = new MOUSEINPUT { Flags = 0x0040, Extra = (UIntPtr)_tag } } },
-                0x105 => new INPUT { Type = 0, Data = new InputUnion { Mouse = new MOUSEINPUT { Flags = 0x0080, Extra = (UIntPtr)_tag } } },
+                0x105 => new INPUT { Type = 0, Data = new InputUnion { Mouse = new MOUSEINPUT { Data = 0x0001, Flags = 0x0100, Extra = (UIntPtr)_tag } } },
+                0x106 => new INPUT { Type = 0, Data = new InputUnion { Mouse = new MOUSEINPUT { Data = 0x0002, Flags = 0x0100, Extra = (UIntPtr)_tag } } },
                 _ => new INPUT { Type = 1, Data = new InputUnion { Key = new KEYBDINPUT { Vk = checked((ushort)code), Scan = 0, Flags = 2, Extra = (UIntPtr)_tag } } }
             };
             return SendInput(1, [input], Marshal.SizeOf<INPUT>()) == 1;

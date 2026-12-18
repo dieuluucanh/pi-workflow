@@ -112,6 +112,7 @@ function hasDosMzHeader(bytes) {
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.HOSTED_RUNTIME_BACKEND = exports.AppPilotSessionCapabilities = exports.capabilityForEffect = exports.isNativeCapability = exports.AppPilotBackendError = exports.APP_PILOT_ACTION_LIMIT_MAX = exports.APP_PILOT_ACTION_LIMIT_DEFAULT = exports.APP_PILOT_BACKEND_EFFECTS = exports.APP_PILOT_BACKEND_CONTRACT_VERSION = void 0;
+exports.concurrentUseRefusal = concurrentUseRefusal;
 exports.effectsForCapabilities = effectsForCapabilities;
 exports.platformBackendDescriptor = platformBackendDescriptor;
 exports.createUnavailableAppPilotBackend = createUnavailableAppPilotBackend;
@@ -131,6 +132,25 @@ exports.APP_PILOT_BACKEND_CONTRACT_VERSION = 1;
 exports.APP_PILOT_BACKEND_EFFECTS = Object.freeze(["observation", "capture", "input", "launch"]);
 exports.APP_PILOT_ACTION_LIMIT_DEFAULT = 1000;
 exports.APP_PILOT_ACTION_LIMIT_MAX = 10_000;
+const NO_EXECUTION_SUPPORT = Object.freeze({
+    localBackgroundControl: "unsupported",
+    isolatedControl: "unsupported",
+    targetOnlyObservation: "unsupported",
+    keyboardFidelity: "unsupported",
+});
+const NATIVE_FOREGROUND_EXECUTION_SUPPORT = Object.freeze({
+    localBackgroundControl: "unsupported",
+    isolatedControl: "unsupported",
+    targetOnlyObservation: "unverified",
+    keyboardFidelity: "unverified",
+});
+/** A route that cannot keep unrelated operator activity usable and reserve only the target must refuse first. */
+function concurrentUseRefusal(descriptor) {
+    if (!descriptor.available)
+        return "CONCURRENT_USE_UNSUPPORTED";
+    return descriptor.operationSupport.localBackgroundControl === "qualified" || descriptor.operationSupport.isolatedControl === "qualified"
+        ? undefined : "CONCURRENT_USE_UNSUPPORTED";
+}
 class AppPilotBackendError extends Error {
     code;
     constructor(code, message) { super(`${code}: ${message}`); this.code = code; this.name = "AppPilotBackendError"; }
@@ -165,6 +185,7 @@ function platformBackendDescriptor(mode, selection, effects) {
             capabilities: Object.freeze([]),
             unavailableCapabilities: Object.freeze(native_platforms_ts_1.NATIVE_CAPABILITIES.map((capability) => Object.freeze({ capability, code: "NATIVE_PLATFORM_UNAVAILABLE" }))),
             effects: unavailableEffects(),
+            operationSupport: NO_EXECUTION_SUPPORT,
             resolution: null,
             assets: null,
         });
@@ -188,6 +209,7 @@ function platformBackendDescriptor(mode, selection, effects) {
         capabilities,
         unavailableCapabilities: Object.freeze(selection.descriptor.unavailableCapabilities.map((capability) => Object.freeze({ capability, code: "NATIVE_CAPABILITY_UNAVAILABLE" }))),
         effects: resolvedEffects,
+        operationSupport: capabilities.length > 0 ? NATIVE_FOREGROUND_EXECUTION_SUPPORT : NO_EXECUTION_SUPPORT,
         resolution: selection.descriptor.resolution,
         assets: Object.freeze({ bundle: selection.descriptor.bundle, helper: selection.descriptor.helper, executableFormat: selection.descriptor.executableFormat }),
     });
@@ -285,6 +307,7 @@ function createUnavailableAppPilotBackend(code, message, mode = "standalone") {
         capabilities: Object.freeze([]),
         unavailableCapabilities: Object.freeze(native_platforms_ts_1.NATIVE_CAPABILITIES.map((capability) => Object.freeze({ capability, code }))),
         effects: unavailableEffects(),
+        operationSupport: NO_EXECUTION_SUPPORT,
         resolution: null,
         assets: null,
     });
@@ -307,6 +330,7 @@ exports.HOSTED_RUNTIME_BACKEND = Object.freeze({
     capabilities: Object.freeze([]),
     unavailableCapabilities: Object.freeze(native_platforms_ts_1.NATIVE_CAPABILITIES.map((capability) => Object.freeze({ capability, code: "HOSTED_PAYLOAD_HAS_NO_NATIVE_BACKEND" }))),
     effects: unavailableEffects(),
+    operationSupport: NO_EXECUTION_SUPPORT,
     resolution: null,
     assets: null,
 });
