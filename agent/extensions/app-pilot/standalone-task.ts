@@ -238,6 +238,23 @@ export type AppPilotDirectRecord = Readonly<{
   goal: Readonly<{ outcome: "unknown" | "partial"; detail: string }>;
 }>;
 
+export type AppPilotRunRecord = Readonly<{
+  version: 1;
+  requestId: string;
+  attemptId: string;
+  route: Readonly<{ provider: string; model: string; origin: string | null; verified: boolean }>;
+  targetAlias: string | null;
+  expectedPredicates: readonly string[];
+  budgets: Readonly<{ maxActions: number; planTimeCeilingMs: number | null; cooldownRemainingMs: number }>;
+  actionReceipts: readonly Readonly<{ receiptId: string; effect: string; operation: string; status: string; code: string; stepId: string | null }>[];
+  postconditions: readonly AppPilotStandalonePostcondition[];
+  finalState: Readonly<{ phase: string; planStatus: string; goalOutcome: string; goalVerified: boolean; completedSteps: number; verifiedSteps: number; deliveredUnverifiedSteps: number; totalSteps: number | null }>;
+  evidenceExpiry: Readonly<{ approvalExpiresAt: number | null; observedAt: number }>;
+  cleanup: Readonly<{ state: "clean" | "pending" | "uncertain"; detail: string }>;
+  lastOutcome: string;
+  stopped: boolean;
+}>;
+
 export type AppPilotStandaloneReport = Readonly<{
   version: typeof APP_PILOT_STANDALONE_SERVICE_VERSION;
   status: string;
@@ -259,6 +276,8 @@ export type AppPilotStandaloneReport = Readonly<{
   goal: Readonly<{ outcome: "verified" | "partial" | "failed" | "unknown"; verifiedSteps: number; deliveredUnverifiedSteps: number; detail: string }>;
   /** Host-owned record for the planless/direct path, which has no sealed goal to project. */
   direct: AppPilotDirectRecord;
+  /** Bounded sanitized run record for direct and planned work; never computes a verified goal from step count alone. */
+  runRecord: AppPilotRunRecord;
   outcome: string;
   remainingSteps: readonly string[];
 }>;
@@ -330,6 +349,8 @@ export class AppPilotStandaloneTaskService {
   #cooldownReason = "";
   #cleanup: "clean" | "pending" | "uncertain" = "clean";
   #lastOutcome = "none";
+  #approvalEpoch = 0;
+  readonly #requestId = `req-${randomBytes(8).toString("hex")}`;
   /** Session-scoped approval for per-effect exact actions; never plan/scope/revision or broker consent. */
   #session: { bindingDigest: string; scopeDigest: string; planRevisionKey: string; stepId: string; destination: string; expiresAt: number; maxActions: number; used: number; consumed: Set<string> } | undefined;
 
@@ -341,7 +362,7 @@ export class AppPilotStandaloneTaskService {
     this.#approval = new AppPilotApprovalAuthority(confirm, now);
   }
 
-  #invalidateSession(): void { this.#session = undefined; }
+  #invalidateSession(): void { this.#session = undefined; this.#approvalEpoch += 1; }
   #destinationKey(): string { return `${this.#host.destination.provider}/${this.#host.destination.model}/${this.#host.destination.origin ?? ""}`; }
   #armSession(): void {
     if (!this.#host.beta || this.#host.beta.mode !== "beta" || this.#host.beta.approval !== "session") return;
@@ -437,8 +458,16 @@ export class AppPilotStandaloneTaskService {
     if (!built.ok) return built;
     const activated = this.#approval.activate(built.value, this.#plan, this.#scopeDigest!);
     if (!activated.ok) return refusal(activated.code, activated.message);
+    const approvalEpoch = this.#approvalEpoch;
+    const approvalPlan = this.#plan;
+    const approvalBinding = built.value;
     const decision = await this.#approval.requestHumanApproval({ kind: input.kind, binding: built.value, plan: this.#plan, scopeDigest: this.#scopeDigest!, ...(input.lifetimeMs ? { lifetimeMs: input.lifetimeMs } : {}) });
     if (!decision.approved) return refusal(decision.reason, "the actual human did not approve this exact plan/scope; no grant was taken");
+    // Recheck the plan, binding, approval epoch and target/route after every awaited prompt.
+    if (this.#approvalEpoch !== approvalEpoch || this.#plan !== approvalPlan || this.#binding !== approvalBinding || !this.#targetLive() || !this.#approvalLive()) {
+      if (decision.handle) this.#approval.revoke(decision.handle);
+      return refusal("APPROVAL_STALE", "the plan, binding, target or approval context changed while the human prompt was pending; the approval was discarded");
+    }
     const recordExpiry = this.#now() + (input.lifetimeMs ?? 15 * 60_000);
     this.#approvalExpiresAt = this.#approvalExpiresAt === undefined ? recordExpiry : Math.min(this.#approvalExpiresAt, recordExpiry);
     if (input.kind === "scope") this.#scopeApproved = true;
@@ -625,8 +654,18 @@ export class AppPilotStandaloneTaskService {
       if (this.#sessionValid(stepId, canonical, operation)) {
         this.#sensitive.set(kind, Object.freeze({ handle: SESSION_APPROVAL_HANDLE, exactAction: canonical, operation }));
       } else {
-        const decision = await this.#approval.requestHumanApproval({ kind, binding: this.#binding, plan: this.#plan, scopeDigest: this.#scopeDigest!, exactAction: canonical });
+        const approvalEpoch = this.#approvalEpoch;
+        const approvalPlan = this.#plan;
+        const approvalBinding = this.#binding;
+        const approvalStep = this.#progress.activeStepId;
+        const approvalScope = this.#scopeDigest;
+        const decision = await this.#approval.requestHumanApproval({ kind, binding: approvalBinding, plan: approvalPlan, scopeDigest: approvalScope!, exactAction: canonical });
         if (!decision.approved) return refusal(decision.reason, "the actual human did not approve this exact effect");
+        if (this.#approvalEpoch !== approvalEpoch || this.#plan !== approvalPlan || this.#binding !== approvalBinding || this.#progress?.activeStepId !== approvalStep || this.#scopeDigest !== approvalScope || !this.#targetLive() || !this.#approvalLive()) {
+          if (decision.handle) this.#approval.revoke(decision.handle);
+          return refusal("APPROVAL_STALE", "the plan, binding, route, active step or target changed while the one-use confirmation was pending; the approval was discarded");
+        }
+        if (this.canonicalAction(input) !== canonical) { if (decision.handle) this.#approval.revoke(decision.handle); return refusal("APPROVAL_ACTION_MISMATCH", "the canonical action changed while the confirmation was pending; no approval was stored"); }
         this.#sensitive.set(kind, Object.freeze({ handle: decision.handle, exactAction: canonical, operation }));
       }
     }
@@ -701,6 +740,7 @@ export class AppPilotStandaloneTaskService {
   /** Ordinary cancellation: terminal, releases in-memory authority. */
   cancel(reason = "cancelled by the human or host"): AppPilotStandaloneResult<AppPilotPlanProgress | null> {
     this.#invalidateSession();
+    this.#approvalEpoch += 1;
     this.#approval.revoke();
     this.#sensitive.clear();
     this.#cleanup = "pending";
@@ -719,6 +759,7 @@ export class AppPilotStandaloneTaskService {
    *  generic stopped/pending claim. */
   stop(reason = "emergency stop requested by the human or host"): Readonly<{ stopped: true; reason: string; cleanup: "clean" | "pending" | "uncertain" }> {
     this.#invalidateSession();
+    this.#approvalEpoch += 1;
     this.#approval.revoke();
     this.#sensitive.clear();
     if (this.#lastOutcome === "none" || this.#lastOutcome === "stopped") {
@@ -732,6 +773,34 @@ export class AppPilotStandaloneTaskService {
     this.#phase = "stopped";
     this.#reason = reason;
     return Object.freeze({ stopped: true as const, reason, cleanup: this.#cleanup });
+  }
+
+  /** Bounded sanitized run record: expected predicates, route, ids, budgets, receipts, final state, expiry and cleanup. */
+  runRecord(): AppPilotRunRecord {
+    const plan = this.#plan;
+    const target = this.#host.target();
+    const goalVerified = !!plan && this.#progress?.status === "completed" && this.#deliveredStepCount === 0 && this.#verifiedStepCount === plan.steps.length && plan.steps.length > 0;
+    return Object.freeze({
+      version: 1 as const,
+      requestId: this.#requestId,
+      attemptId: this.#host.identity.attemptId,
+      route: Object.freeze({ provider: this.#host.destination.provider, model: this.#host.destination.model, origin: this.#host.destination.origin, verified: !!this.#binding }),
+      targetAlias: target ? `${target.target.appId}`.slice(0, 128) : null,
+      expectedPredicates: Object.freeze((plan?.steps ?? []).map((step) => ((step.expectedPostconditions && step.expectedPostconditions.length ? step.expectedPostconditions.join("; ") : step.targetIntent ?? step.stepId) as string).slice(0, 256))),
+      budgets: Object.freeze({ maxActions: this.#host.config.maxActionsPerSession, planTimeCeilingMs: plan?.timeCeilingMs ?? null, cooldownRemainingMs: Math.max(0, this.#cooldownUntil - this.#now()) }),
+      actionReceipts: Object.freeze(this.#receipts.map((receipt) => Object.freeze({ receiptId: receipt.receiptId, effect: receipt.effect, operation: receipt.operation, status: receipt.status, code: receipt.code, stepId: receipt.stepId }))),
+      postconditions: Object.freeze([...this.#postconditions.values()]),
+      finalState: Object.freeze({
+        phase: this.#phase, planStatus: this.#progress?.status ?? "none",
+        goalOutcome: !plan ? "unknown" : this.#progress?.status === "completed" ? (this.#deliveredStepCount > 0 ? "partial" : "verified") : this.#progress?.status === "failed" ? "failed" : "unknown",
+        goalVerified, completedSteps: this.#progress?.completedStepIds.length ?? 0,
+        verifiedSteps: this.#verifiedStepCount, deliveredUnverifiedSteps: this.#deliveredStepCount, totalSteps: plan ? plan.steps.length : null,
+      }),
+      evidenceExpiry: Object.freeze({ approvalExpiresAt: this.#approvalExpiry(), observedAt: this.#now() }),
+      cleanup: Object.freeze({ state: this.#cleanup, detail: cleanupDetail(this.#cleanup) }),
+      lastOutcome: this.#lastOutcome,
+      stopped: this.#phase === "stopped",
+    });
   }
 
   report(): AppPilotStandaloneReport {
@@ -763,6 +832,7 @@ export class AppPilotStandaloneTaskService {
       postcondition: this.#lastPostcondition,
       goal: Object.freeze({ outcome: goalOutcome, verifiedSteps: this.#verifiedStepCount, deliveredUnverifiedSteps: this.#deliveredStepCount, detail: goalDetail }),
       direct: this.#directRecord(),
+      runRecord: this.runRecord(),
       outcome: this.#lastOutcome,
       remainingSteps: Object.freeze(this.#progress?.remainingStepIds ?? []),
     });
@@ -815,6 +885,7 @@ export class AppPilotStandaloneTaskService {
   }
 
   #replacePlan(plan: AppPilotSealedPlan): void {
+    this.#approvalEpoch += 1;
     this.#plan = plan;
     const created = createAppPilotPlanProgress(plan, this.#now());
     this.#progress = created.ok ? created.progress : undefined;

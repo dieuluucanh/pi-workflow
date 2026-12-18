@@ -17,7 +17,9 @@ import type { AppPilotConfigValues } from "./config.ts";
 import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 import { AppPilotTaskLifecycle, type LifecycleHost, type LifecycleStage, type TaskCustodyOutcome } from "./task-lifecycle.ts";
 import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, openAppPilotExecutionJournal, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
-import { AppPilotSupportTrace, type SupportTraceReport } from "./support-trace.ts";
+import { AppPilotSupportTrace, SupportDiagnosticsStore, type SupportTraceEventInput, type SupportTraceReport } from "./support-trace.ts";
+import { ExecutionRouteAuthority, ExecutionRouteRefusal, createDefaultExecutionRouteLedger, semanticsForInputAction, type Decision as ExecutionRouteDecision, type Need as ExecutionRouteNeed, type RouteFacts as ExecutionRouteFacts, type Semantics as ExecutionRouteSemantics } from "./execution-route.ts";
+import { TargetReservation, createUnavailableReservationDriver, type ReservationDriver, type ReservationGrant, type ReservationState, type ReservationTarget, type ReservationDescriptor } from "./target-reservation.ts";
 
 /** The signed wire identity is the host-observed packaged id or the classic path. */
 function wireAppFor(context: AppPilotLiveContext): { ok: true; app: string } | { ok: false; reason: string } {
@@ -45,6 +47,18 @@ export type RuntimeHost = {
   supportTrace?: AppPilotSupportTrace;
   /** Optional bounded build identity recorded by the opt-in support trace. */
   buildId?: string;
+  /** Host-owned strict execution-route authority. Absent => production default denies native dispatch. */
+  executionRoute?: ExecutionRouteAuthority | ((generation: string) => ExecutionRouteAuthority);
+  /** Host-supplied route facts (builds, OS, exclusion mechanism) merged into the default authority. */
+  routeFacts?: Partial<ExecutionRouteFacts>;
+  /** Worker build identity used in route facts. */
+  workerBuild?: string;
+  /** Host-owned reservation driver (cross-process owner, native exclusion, watchdog). */
+  reservationDriver?: ReservationDriver;
+  /** Reservation lifetime in monotonic ms. */
+  reservationLifetimeMs?: number;
+  /** Injectable monotonic clock for reservation tests. */
+  reservationNow?: () => number;
 };
 type Snapshot = { sessionId: string; cwd: string; model: string; provider: string; branch: string | null; epoch: string; generation: string };
 export type AppPilotGuardedAdapter = Readonly<{
@@ -92,6 +106,13 @@ export class AppPilotSessionRuntime {
   #lastStartupOwnership: "no-spawn" | "closed" | "unproven" | null = null;
   #lastStartupRetryable: boolean | null = null;
   readonly #supportTrace: AppPilotSupportTrace | undefined;
+  readonly #diagnosticsStore = new SupportDiagnosticsStore();
+  #pendingInvalidationCause: string | undefined;
+  #firstInvalidationCause: string | undefined;
+  readonly #executionRoute: ExecutionRouteAuthority;
+  readonly #reservation: TargetReservation;
+  #reservationAcquired = false;
+  #reservationReleased = false;
 
   constructor(host: RuntimeHost, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling?: LiveRoleCeiling, trustedTask?: AppPilotTaskIdentity, config?: AppPilotConfigValues, backend?: AppPilotBackend) {
     this.#host = host;
@@ -100,6 +121,30 @@ export class AppPilotSessionRuntime {
     const identity = trustedTask ?? { rootId: this.generation, taskId: "standalone-app-pilot", attemptId: this.generation, sessionId: this.#snapshot.sessionId, environmentId: environmentId(this.#snapshot.cwd) };
     if (![identity.rootId, identity.taskId, identity.attemptId, identity.sessionId, identity.environmentId].every((value) => typeof value === "string" && value.length > 0 && value.length <= 128) || identity.sessionId !== this.#snapshot.sessionId) throw new TypeError("trusted AppPilot task identity must match the live host session");
     this.identity = Object.freeze({ ...identity });
+    const suppliedRoute = typeof host.executionRoute === "function" ? host.executionRoute(this.generation) : host.executionRoute;
+    if (suppliedRoute && suppliedRoute.generation !== this.generation) throw new TypeError("execution route authority generation must match the runtime");
+    this.#executionRoute = suppliedRoute ?? new ExecutionRouteAuthority({
+      ledger: createDefaultExecutionRouteLedger(),
+      generation: this.generation,
+      facts: {
+        hostBuild: host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported",
+        workerBuild: host.workerBuild ?? (host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported"),
+        os: `${process.platform}-${process.arch}`,
+        app: "unknown",
+        controlClass: "window",
+        controlVersion: "1",
+        exclusionMethod: "none",
+        liveAuthority: false,
+        environmentId: this.identity.environmentId,
+        generation: this.generation,
+        ...host.routeFacts,
+      },
+    });
+    this.#reservation = new TargetReservation({
+      driver: host.reservationDriver ?? createUnavailableReservationDriver(),
+      ...(host.reservationNow ? { now: host.reservationNow } : {}),
+      ...(host.reservationLifetimeMs !== undefined ? { maxLifetimeMs: host.reservationLifetimeMs } : {}),
+    });
     const envTrace = process.env.APP_PILOT_SUPPORT_TRACE === "1";
     const buildId = host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported";
     this.#supportTrace = host.supportTrace ?? (envTrace ? new AppPilotSupportTrace({ enabled: true, runId: identity.taskId, attemptId: identity.attemptId, buildId }) : undefined);
@@ -140,7 +185,7 @@ export class AppPilotSessionRuntime {
     this.authority = new AppPilotConsentAuthority({ confirm }, role);
     this.#lifecycleHost = {
       isLive: () => this.#active && sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation)),
-      fence: () => { this.#active = false; this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
+      fence: () => { this.#active = false; this.#executionRoute.invalidate(); this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
       onStage: (stage) => {
         // Drain reports cleanup, not the failure boundary; keep the attempt stage.
         if (stage === "drain") return;
@@ -155,7 +200,7 @@ export class AppPilotSessionRuntime {
         const binding = this.#helperBinding;
         if (!binding || descriptor.path !== binding.path) throw markStartupFailure(new Error("AppPilot helper binding changed"), "no-spawn");
         if (!binding.executable) throw markStartupFailure(new Error("AppPilot helper preflight did not resolve an executable"), "no-spawn");
-        return AppPilotClient.start({ executable: binding.executable, sessionId: this.identity.sessionId, ...(binding.spawnProcess ? { spawnProcess: binding.spawnProcess } : {}), ...(binding.platform ? { platform: binding.platform } : {}), ...(binding.arch ? { arch: binding.arch } : {}), ...(binding.cleanupGuardian ? { cleanupGuardian: binding.cleanupGuardian } : {}), onGuardianStop: () => this.invalidate(), onStage: (stage) => { this.#workerStage = stage; this.#startupStage = stage; } });
+        return AppPilotClient.start({ executable: binding.executable, sessionId: this.identity.sessionId, ...(binding.spawnProcess ? { spawnProcess: binding.spawnProcess } : {}), ...(binding.platform ? { platform: binding.platform } : {}), ...(binding.arch ? { arch: binding.arch } : {}), ...(binding.cleanupGuardian ? { cleanupGuardian: binding.cleanupGuardian } : {}), onGuardianStop: () => { this.recordGuardianLost("GUARDIAN_LOST"); this.invalidate(); }, onStage: (stage) => { this.#workerStage = stage; this.#startupStage = stage; } });
       },
       initialize: async (client) => {
         await client.initializeGrantChannel(this.identity, this.generation);
@@ -164,6 +209,16 @@ export class AppPilotSessionRuntime {
       },
     };
     this.#lifecycle = this.#newLifecycle();
+    // Registered before any acquisition can take effect: the lifecycle drains the worker
+    // first, then releases only target state this reservation owns and verifies it.
+    this.registerStopHook(async () => {
+      const state = this.#reservation.state();
+      if (state === "acquiring" || state === "reserved" || state === "acting" || state === "verifying" || state === "releasing" || state === "uncertain") {
+        const released = await this.#reservation.releaseAndVerify("shutdown");
+        if (!released.ok) throw new Error(`RESERVATION_RELEASE_UNCERTAIN:${released.code}`);
+        this.#reservationReleased = true;
+      }
+    });
     this.registerStopHook(() => { this.#privacyMaps.clear(); });
     this.registerStopHook(() => this.#evidence.cleanup());
     const gate = createAppPilotProviderGate(this.authority);
@@ -290,6 +345,20 @@ export class AppPilotSessionRuntime {
   lastRefusalCode(): string | null { return this.#lastRefusal; }
   /** Host-only local support diagnostics; never returned from a model-facing tool. */
   supportTraceReport(requiredKinds: readonly string[] = []): SupportTraceReport | undefined { return this.#supportTrace?.report(requiredKinds); }
+  /** Record one bounded, redacted support event. Raw text/titles/paths/images/credentials are never accepted by the trace. */
+  traceSupport(input: SupportTraceEventInput): void { this.#supportTrace?.record(input); }
+  recordGuardianLost(category = "GUARDIAN_LOST"): void {
+    const bounded = /^[A-Z][A-Z0-9_]{0,63}$/u.test(category) ? category : "GUARDIAN_LOST";
+    this.#pendingInvalidationCause ??= bounded;
+    this.#supportTrace?.record({ category: "guardian", kind: "GUARDIAN_LOST", stage: "GUARDIAN", code: bounded, failed: true, workerExit: "lost" });
+  }
+  /** Human-only local diagnostics export; bounded retention and already-redacted events only. */
+  exportSupportDiagnostics(): Readonly<{ schemaVersion: 2; localOnly: true; retainedReports: number; report: SupportTraceReport | null; enabled: boolean }> {
+    const report = this.#supportTrace?.report();
+    if (report) this.#diagnosticsStore.append(report);
+    const exported = this.#diagnosticsStore.exportLast();
+    return Object.freeze({ ...exported, enabled: report?.enabled === true });
+  }
   /** Last refusal stage even after the runtime was fenced, or null. */
   lastRefusalStage(): LifecycleStage | null { return this.#lastRefusalStage; }
   lastStartupCode(): string | null { return this.#lastStartupCode; }
@@ -317,6 +386,72 @@ export class AppPilotSessionRuntime {
     // The probe reports only NO_LIVE_GRANT vs STALE_RUNTIME_IDENTITY; a live grant can never survive this fence.
     const probe = await this.authority.authorize(handle, { ...input, effect: input.effect ?? "capture", operation: input.operation ?? "capture", task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "" }).catch(() => undefined);
     return probe && probe.allowed === false && probe.reason === "NO_LIVE_GRANT" ? "NO_LIVE_GRANT" : "STALE_RUNTIME_IDENTITY";
+  }
+
+  /** Strict route gate: one closed decision bound to environment, target, operation, semantics and generation. */
+  #routeDecision(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>): ExecutionRouteDecision {
+    const targetRef = target
+      ? `${String(target.appId ?? "target")}:${String(target.processId ?? 0)}:${String(target.processStartTime ?? 0)}:${String(target.windowHandle ?? "window")}`
+      : `runtime:${this.identity.environmentId}:${this.identity.taskId}`;
+    const need: ExecutionRouteNeed = {
+      place: "existing-local",
+      operation: /^[A-Za-z0-9_.:-]{1,64}$/u.test(operation) ? operation : "operation",
+      semantics,
+      targetRef: /^[A-Za-z0-9_.:+/-]{1,160}$/u.test(targetRef) ? targetRef : "runtime:target",
+      environmentId: this.identity.environmentId,
+      generation: this.generation,
+    };
+    return this.#executionRoute.decide(need);
+  }
+  /** Task-owned reservation: acquisition persists intent before exclusion and is cleaned by stopAndDrain. */
+  reservationStatus(): Readonly<{ state: ReservationState; descriptor: ReservationDescriptor | undefined; recovery: ReturnType<TargetReservation["recoveryRecord"]>; lastCode: string | undefined; acquired: boolean; released: boolean }> {
+    return Object.freeze({ state: this.#reservation.state(), descriptor: this.#reservation.descriptor(), recovery: this.#reservation.recoveryRecord(), lastCode: this.#reservation.lastCode(), acquired: this.#reservationAcquired, released: this.#reservationReleased });
+  }
+  /** Acquire one exclusive reservation for this runtime generation; returns a sanitized descriptor. */
+  async acquireTargetReservation(grant: ReservationGrant, target: ReservationTarget) {
+    if (!this.isCurrent()) return Object.freeze({ ok: false as const, code: "STALE_RUNTIME_IDENTITY", state: this.#reservation.state() });
+    if (grant.generation !== this.generation) return Object.freeze({ ok: false as const, code: "RESERVATION_GENERATION_MISMATCH", state: this.#reservation.state() });
+    if (grant.environmentId !== this.identity.environmentId) return Object.freeze({ ok: false as const, code: "RESERVATION_ENVIRONMENT_MISMATCH", state: this.#reservation.state() });
+    const result = await this.#reservation.acquire(grant, target);
+    if (result.ok) {
+      this.#reservationAcquired = true;
+      this.#reservationReleased = false;
+      this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_RESERVED", stage: "RESERVATION", reservation: "reserved", code: "RESERVATION_RESERVED" });
+    } else {
+      this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_REFUSED", stage: "RESERVATION", reservation: result.state, code: result.code, failed: true });
+    }
+    return result;
+  }
+  async runReserved<T>(expected: Parameters<TargetReservation["assertCurrent"]>[0], operation: Parameters<TargetReservation["runExclusive"]>[0], options?: Parameters<TargetReservation["runExclusive"]>[1]) {
+    const result = await this.#reservation.runExclusive(operation, { ...(options ?? {}), ...(expected ? { expected } : {}) });
+    if (!result.ok) this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_ACTION_REFUSED", stage: "RESERVATION", reservation: this.#reservation.state(), code: result.code, failed: true });
+    else this.#supportTrace?.record({ category: "reservation", kind: "RESERVATION_ACTION_COMPLETED", stage: "RESERVATION", reservation: this.#reservation.state() });
+    return result;
+  }
+  async releaseTargetReservation(reason: Parameters<TargetReservation["releaseAndVerify"]>[0] = "release") {
+    const result = await this.#reservation.releaseAndVerify(reason);
+    if (result.ok) this.#reservationReleased = true;
+    this.#supportTrace?.record({ category: "reservation", kind: result.ok ? "RESERVATION_RELEASED" : "RESERVATION_RELEASE_UNCERTAIN", stage: "RESERVATION", reservation: this.#reservation.state(), ...(result.ok ? {} : { code: result.code, failed: true }) });
+    return result;
+  }
+  fenceTargetReservation(reason: Parameters<TargetReservation["fence"]>[0] = "cancel"): void { this.#reservation.fence(reason); }
+  reservationInstance(): TargetReservation { return this.#reservation; }
+
+  /** Host-only route inspection used by the registered tools before starting a helper. */
+  executionRouteDecision(input: Readonly<{ operation: string; semantics?: ExecutionRouteSemantics; place?: "existing-local" | "approved-worker"; target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> }>): ExecutionRouteDecision {
+    return this.#routeDecision(input.semantics ?? "inspect", input.operation, input.target);
+  }
+  /** Host/tool path may add bounded facts after a target or environment change. */
+  updateExecutionRouteFacts(partial: Partial<ExecutionRouteFacts>): void { this.#executionRoute.updateFacts(partial); }
+  executionRouteFacts(): ExecutionRouteFacts { return this.#executionRoute.facts(); }
+  #routeRefusal(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>): ExecutionRouteDecision {
+    const decision = this.#routeDecision(semantics, operation, target);
+    if (!decision.allowed) {
+      this.#supportTrace?.record({ category: "authority", kind: "EXECUTION_ROUTE_REFUSED", stage: "EXECUTION_ROUTE", code: decision.code, authority: "denied", failed: true });
+      this.#lastRefusal = decision.code;
+      this.#lastRefusalStage = "operation";
+    }
+    return decision;
   }
 
   /** One native effect gate; the ledger owns both capability and per-session cap accounting. */
@@ -514,8 +649,16 @@ export class AppPilotSessionRuntime {
     return this.authority.scopeFor(handle);
   }
   /** Lazily launch the known helper only for an explicit runtime operation; never used by import/status/authorize. */
-  async startNativeHelper(executable: string, testTransport?: Pick<HelperOptions, "spawnProcess" | "platform" | "arch" | "cleanupGuardian">): Promise<void> {
+  async startNativeHelper(executable: string, testTransport?: Pick<HelperOptions, "spawnProcess" | "platform" | "arch" | "cleanupGuardian">, routeRequest?: Readonly<{ operation?: string; semantics?: ExecutionRouteSemantics; target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> }>): Promise<void> {
     if (!this.isCurrent()) throw new Error("AppPilot runtime is inactive");
+    const route = this.#routeRefusal(routeRequest?.semantics ?? "lifecycle", routeRequest?.operation ?? "startNativeHelper", routeRequest?.target);
+    if (!route.allowed) {
+      if (testTransport) throw new ExecutionRouteRefusal(route);
+      const descriptor = this.#backend.describe();
+      if (!descriptor.available) throw new AppPilotBackendError(descriptor.code, `${descriptor.platform}/${descriptor.arch} exposes no verified AppPilot native assets`);
+      await this.#backend.resolveAssets(executable);
+      throw new ExecutionRouteRefusal(route);
+    }
     const binding = { path: executable, ...testTransport, transportIdentity: windowsHelperTransportIdentity(testTransport) };
     if (this.#helperBinding) {
       if (this.#helperBinding.path !== binding.path || this.#helperBinding.transportIdentity !== binding.transportIdentity) throw new Error("AppPilot helper cannot be rebound");
@@ -556,14 +699,15 @@ export class AppPilotSessionRuntime {
     if (!this.isCurrent()) return false;
     const client = this.#nativeClient;
     if (!client) return false;
-    // An injected test transport has no OS guardian; there is no physical input stream
-    // to protect or tag. Production always binds a real guardian before returning a client.
-    if (!client.hasCleanupGuardian()) return true;
+    // A test transport without an OS guardian has no physical input stream to tag; it is
+    // admitted only inside an explicit experimental test host. Production requires a real guardian.
+    if (!client.hasCleanupGuardian()) return this.#executionRoute.facts().experimental === true;
     return client.armShield(target);
   }
   async disarmTargetShield(): Promise<boolean> {
     const client = this.#nativeClient;
     if (!client) return false;
+    if (!client.hasCleanupGuardian()) return this.#executionRoute.facts().experimental === true;
     return client.disarmShield();
   }
   async admitNativeInput(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle">, frame: string, target: ExactObservedTarget, intent: InputIntent): Promise<NativeInputOutcome> {
@@ -575,6 +719,12 @@ export class AppPilotSessionRuntime {
     const client = this.#nativeClient;
     const action = intent.action;
     if (!client || !this.isCurrent() || input.effect !== "native-action" || input.operation !== action || !windowsHumanInputAction(action) || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE", delivery: "not-delivered" };
+    const route = this.#routeRefusal(semanticsForInputAction(intent?.action ?? "type"), input?.operation ?? "input", {
+      ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
+      ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}), ...(target?.windowHandle ? { windowHandle: target.windowHandle } : {}),
+    });
+    if (!route.allowed) return { allowed: false, reason: route.code, delivery: "not-delivered" };
+
     const context: AppPilotLiveContext = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
     const checked = await this.authority.authorize(handle, context);
     if (!checked.allowed || !this.isCurrent()) return { allowed: false, reason: this.isCurrent() ? checked.reason : "STALE_RUNTIME_IDENTITY", delivery: "not-delivered" };
@@ -619,6 +769,12 @@ export class AppPilotSessionRuntime {
     if (custodyDecision && !custodyDecision.allowed) return { allowed: false, reason: custodyDecision.reason };
     const client = this.#nativeClient;
     if (!client || !this.isCurrent() || input.effect !== "capture" || input.operation !== (observedTarget ? "capture" : "observe") || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE" };
+    const route = this.#routeRefusal("inspect", input?.operation ?? (observedTarget ? "capture" : "observe"), {
+      ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
+      ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}), ...(observedTarget?.windowHandle ? { windowHandle: observedTarget.windowHandle } : {}),
+    });
+    if (!route.allowed) return { allowed: false, reason: route.code };
+
     const context: AppPilotLiveContext = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
     const check = await this.adapter.authorize(input, handle);
     if (!check.allowed || !this.isCurrent()) return check.allowed ? { allowed: false, reason: "STALE_RUNTIME_IDENTITY" } : check;
@@ -665,6 +821,12 @@ export class AppPilotSessionRuntime {
     if (custodyDecision && !custodyDecision.allowed) return { allowed: false, reason: custodyDecision.reason };
     const client = this.#nativeClient;
     if (!client || !this.isCurrent() || input.effect !== "capture" || input.operation !== "observe" || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE" };
+    const route = this.#routeRefusal("inspect", "probe", {
+      ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
+      ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}),
+    });
+    if (!route.allowed) return { allowed: false, reason: route.code };
+
     const context: AppPilotLiveContext = { ...input, task: this.identity, provider: this.#host.model?.provider ?? "", model: this.#host.model?.id ?? "", handle };
     const check = await this.adapter.authorize(input, handle);
     if (!check.allowed || !this.isCurrent()) return { allowed: false, reason: check.allowed ? "STALE_RUNTIME_IDENTITY" : check.reason };
@@ -709,6 +871,8 @@ export class AppPilotSessionRuntime {
    */
   async focusTarget(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ ok: boolean; reason: string }> {
     if (!this.isCurrent()) return { ok: false, reason: "STALE_RUNTIME_IDENTITY" };
+    const route = this.#routeRefusal("lifecycle", "focus", { ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}), ...(input?.processStartTime !== undefined ? { processStartTime: input.processStartTime } : {}) });
+    if (!route.allowed) return { ok: false, reason: route.code };
     const probe = await this.admitNativeProbe(handle, { ...input, effect: "capture", operation: "observe" }, "app-pilot-focus-probe");
     if (!probe.allowed || !probe.probe) return { ok: false, reason: probe.reason || "FOCUS_PROBE_DENIED" };
     if (probe.probe.foreground) return { ok: true, reason: "ALREADY_FOREGROUND" };
@@ -732,14 +896,21 @@ export class AppPilotSessionRuntime {
   revoke(handle?: NonNullable<AppPilotLiveContext["handle"]>, reason: TaskCustodyOutcome = "shutdown"): void {
     if (handle && !this.#handles.has(handle)) return;
     this.#supportTrace?.record({ category: "authority", kind: "GRANT_REVOKED", stage: "LIFECYCLE", reservation: "releasing" });
+    this.#reservation.fence(reason === "shutdown" ? "shutdown" : "stop");
     this.authority.revoke(handle);
+    this.#executionRoute.invalidate();
     if (handle) this.#handles.delete(handle); else this.#handles.clear();
     void this.stopAndDrain(reason).catch(() => {});
   }
   invalidate(reason: TaskCustodyOutcome = "shutdown"): void {
     if (!this.#active) return;
-    this.#supportTrace?.record({ category: "authority", kind: "RUNTIME_INVALIDATED", stage: "LIFECYCLE", reservation: "lost", invalidationCause: String(reason).toUpperCase().replace(/[^A-Z0-9_]/gu, "_").slice(0, 64) || "SHUTDOWN" });
+    const cause = this.#pendingInvalidationCause ?? (String(reason).toUpperCase().replace(/[^A-Z0-9_]/gu, "_").slice(0, 64) || "SHUTDOWN");
+    this.#pendingInvalidationCause = undefined;
+    this.#firstInvalidationCause ??= cause;
+    this.#supportTrace?.record({ category: "authority", kind: "RUNTIME_INVALIDATED", stage: "LIFECYCLE", reservation: "lost", invalidationCause: cause });
     this.#active = false;
+    this.#reservation.fence("stop");
+    this.#executionRoute.invalidate();
     this.authority.revoke(); this.#handles.clear();
     this.#capabilities?.retire("SESSION_RETIRED");
     void this.stopAndDrain(reason).catch(() => {});
@@ -838,6 +1009,8 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
   return Object.freeze({
     focusTarget: (handle, target) => runtime.focusTarget(handle, target),
     observeNative: (handle, target, frame, deliver, signal) => runtime.runOwnedForLifecycle<{ allowed: boolean; reason: string; delivered?: unknown }>(async () => {
+      const route = runtime.executionRouteDecision({ operation: "capture", semantics: "inspect", target });
+      if (!route.allowed) return { allowed: false, reason: route.code };
       const context = { ...target, effect: "capture" as const, operation: "capture" as const };
       const allowed = async () => {
         if (runtime.isCurrent()) return runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
@@ -890,6 +1063,8 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
       }
     }, async () => ({ allowed: false, reason: await runtime.retiredReason(handle, target) })),
     observeUi: (handle, target, frame) => runtime.runOwnedForLifecycle<{ allowed: boolean; reason: string; discovery?: unknown }>(async () => {
+      const route = runtime.executionRouteDecision({ operation: "observe", semantics: "inspect", target });
+      if (!route.allowed) return { allowed: false, reason: route.code };
       const context = { ...target, effect: "capture" as const, operation: "observe" as const };
       const authorize = async () => runtime.isCurrent()
         ? runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }))
@@ -913,6 +1088,8 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
     actNative: (handle, target, frame, intent, expected) => runtime.runOwnedForLifecycle<NativeInputOutcome>(async () => {
       const action = intent?.action;
       if (!windowsHumanInputAction(action)) return { allowed: false, reason: "INPUT_ACTION_UNSUPPORTED", delivery: "not-delivered" };
+      const route = runtime.executionRouteDecision({ operation: action, semantics: semanticsForInputAction(action), target });
+      if (!route.allowed) return { allowed: false, reason: route.code, delivery: "not-delivered" };
       const context = { ...target, effect: "native-action" as const, operation: action };
       const authorize = () => runtime.adapter.authorize(context, handle).catch(() => ({ allowed: false, reason: "AUTHORITY_RECHECK_FAILED" }));
       let decision = await authorize();

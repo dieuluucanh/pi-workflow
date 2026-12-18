@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { createAppPilotExtensionForTest } from "../index.ts";
 import { APP_PILOT_RUNTIME_VERSION, AppPilotSessionRuntime, createAppPilotNodeCapabilityFactory, createTrustedAppPilotTaskRuntime, focusRefusalCode } from "../runtime.ts";
 import { AppPilotSupportTrace } from "../support-trace.ts";
+import { createExperimentalTestRouteAuthority } from "../execution-route.ts";
 import type { RuntimeHost } from "../runtime.ts";
 import type { AppPilotOperation } from "../consent.ts";
 import { encodeFrame, FrameDecoder, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, parseRequest } from "../protocol.ts";
@@ -33,7 +34,7 @@ function setup(hasUI = true) {
   writeFileSync(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { enabled: true, vision: { endpoint: "https://broker.test/v1/chat/completions", provider: "provider-b", model: "vision-b" } } } }));
   let session = "session-a", cwd = "C:/project", branch: string | null = "branch-a";
   const ctx: any = { hasUI, cwd, model: { provider: "provider-a", id: "vision-a", input: ["text", "image"] }, modelRegistry: { async getApiKeyForProvider() { return "test-auth"; } }, signal: undefined, sessionManager: { getSessionId: () => session, getCwd: () => cwd, getBranchId: () => branch, getEntries: () => [], getBranch: () => [] }, ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, notify(message: string) { this.notices.push(message); } } };
-  const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath: path.join(root, "helper.exe"), spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as any, humanUI: { hasUI, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } } as any });
+  const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath: path.join(root, "helper.exe"), experimentalRoute: true, spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as any, humanUI: { hasUI, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } } as any });
   extension({ registerTool(t: any) { tools[t.name] = t; }, registerCommand(n: string, c: any) { commands[n] = c; }, on(n: string, cb: Function) { events[n] = cb; } } as never);
   return { tools, commands, events, ctx, root, settingsPaths, setSession(v: string) { session = v; }, setCwd(v: string) { cwd = v; }, setBranch(v: string) { branch = v; } };
 }
@@ -67,7 +68,7 @@ test("persisted enabled=false blocks authorization and native factory launch", a
     let spawned = 0;
     const native = FakeNativeCaptureProcess as any;
     const tools: Record<string, any> = {}, commands: Record<string, any> = {};
-    const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath: path.join(root, "unused.exe"), spawnProcess: (() => { spawned++; return new native(); }) as any, humanUI: { hasUI: true, async confirm() { throw new Error("must not prompt"); } } });
+    const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath: path.join(root, "unused.exe"), experimentalRoute: true, spawnProcess: (() => { spawned++; return new native(); }) as any, humanUI: { hasUI: true, async confirm() { throw new Error("must not prompt"); } } });
     extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on() {} } as never);
     const host = setup();
     await commands["app-pilot"].handler(cmd(), host.ctx);
@@ -140,7 +141,7 @@ test("actual registered capture/evidence tools keep redacted bytes in owned evid
     await import("node:fs/promises").then(({ mkdir }) => Promise.all([mkdir(path.dirname(settingsPaths.global), { recursive: true }), mkdir(path.dirname(settingsPaths.project), { recursive: true })]));
     await writeFile(settingsPaths.project, JSON.stringify({ workflow: { appPilot: { enabled: true, evidenceRetentionDays: 1, evidenceMaxMiB: 1 } } }));
     await writeFile(settingsPaths.global, JSON.stringify({ workflow: { appPilot: { enabled: true, vision: { endpoint: "https://broker.test/v1/chat/completions", provider: "provider-b", model: "vision-b" } } } }));
-    const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath, spawnProcess: (() => native) as any, humanUI: { hasUI: true, async confirm() { return true; } } });
+    const extension = createAppPilotExtensionForTest({ settingsPaths, helperPath, experimentalRoute: true, spawnProcess: (() => native) as any, humanUI: { hasUI: true, async confirm() { return true; } } });
     extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on() {}, appendEntry(type: string, data: unknown) { entries.push({ type: "custom", customType: type, data }); } } as never);
     const ctx: any = { hasUI: true, cwd: dir, model: { provider: "provider-a", id: "vision-a", input: ["text", "image"] }, modelRegistry: { async getApiKeyForProvider() { return "test-auth"; } }, sessionManager: { getSessionId: () => "registered-session", getCwd: () => dir, getBranchId: () => "branch-a", getRuntimeEpoch: () => "1", getEntries: () => entries }, ui: { async confirm() { return true; }, notify() {} } };
     await commands["app-pilot"].handler(cmd({ ...scope, capturePolicy: { windowHandle: "42", bounds: { x: -1, y: 2, width: 2, height: 2, dpiX: 96, dpiY: 96 }, regions: [{ x: 0, y: 2, width: 1, height: 1 }], coverage: "human-defined-app-regions" } }), ctx);
@@ -172,7 +173,7 @@ test("actual registered capture/evidence tools keep redacted bytes in owned evid
 
 function runtimeHost(): { host: RuntimeHost; append(): void; setBranch(value: string): void } {
   let session = "s", cwd = "C:/work", branch: string | null = "b", leaf = "tip-1";
-  const host: RuntimeHost = { sessionManager: { getSessionId: () => session, getCwd: () => cwd, getBranchId: () => branch, getLeafId: () => leaf } as any, cwd: "C:/work", model: { provider: "p", id: "m" } };
+  const host: RuntimeHost = { sessionManager: { getSessionId: () => session, getCwd: () => cwd, getBranchId: () => branch, getLeafId: () => leaf } as any, cwd: "C:/work", model: { provider: "p", id: "m" }, executionRoute: (generation) => createExperimentalTestRouteAuthority({ generation }).authority };
   return { host, append() { leaf = `tip-${Number(leaf.slice(4)) + 1}`; }, setBranch(value) { branch = value; } };
 }
 

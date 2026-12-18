@@ -65,7 +65,7 @@ function setupExtension() {
   };
   const target = { processId: 700, processStartTime: TICKS, processStartIso: ISO, executable: "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad\\Notepad.exe", identityKind: "packaged" as const, packageFullName: FULL_NAME, packageFamily: FAMILY, applicationUserModelId: AUMID, packagePublisher: "CN=Microsoft", elevated: false, windows: [{ windowHandle: "42", x: 100, y: 120, width: 800, height: 600, dpiX: 96, dpiY: 96 }] };
   const extension = createAppPilotExtensionForTest({
-    settingsPaths, helperPath, executableDigest: DIGEST,
+    settingsPaths, helperPath, experimentalRoute: true, executableDigest: DIGEST,
     spawnProcess: (() => new FakeNativeCaptureProcess()) as never,
     humanUI: { hasUI: true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
     attachProbe: async () => [target],

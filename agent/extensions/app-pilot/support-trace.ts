@@ -371,3 +371,25 @@ export function replaySupportTraceFixture(fixture: SupportTraceFixture, baseUtcM
   for (const event of fixture.events) trace.record(event);
   return trace.report(fixture.requiredKinds ?? []);
 }
+
+/** Human-only local diagnostics archive: bounded retention, redacted reports only. */
+export const SUPPORT_DIAGNOSTICS_RETENTION = 5 as const;
+export class SupportDiagnosticsStore {
+  readonly #reports: SupportTraceReport[] = [];
+  readonly #max: number;
+  constructor(max: number = SUPPORT_DIAGNOSTICS_RETENTION) { this.#max = Math.max(1, Math.min(max, 16)); }
+  append(report: SupportTraceReport): void {
+    if (!report || typeof report !== "object") return;
+    this.#reports.push(Object.freeze({ ...report, events: Object.freeze([...report.events]) }));
+    while (this.#reports.length > this.#max) this.#reports.shift();
+  }
+  size(): number { return this.#reports.length; }
+  last(): SupportTraceReport | undefined { return this.#reports[this.#reports.length - 1]; }
+  exportLast(): Readonly<{ schemaVersion: 2; localOnly: true; retainedReports: number; report: SupportTraceReport | null }> {
+    return Object.freeze({ schemaVersion: 2 as const, localOnly: true as const, retainedReports: this.#reports.length, report: this.last() ?? null });
+  }
+}
+/** Redacted local diagnostics export for a human command; never a model tool result. */
+export function formatSupportDiagnosticsLast(store: SupportDiagnosticsStore): string {
+  return `${JSON.stringify(store.exportLast(), null, 2)}\n`;
+}

@@ -116,6 +116,7 @@ function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: stri
   const extension = createAppPilotExtensionForTest({
     settingsPaths,
     helperPath,
+    experimentalRoute: true,
     executableDigest: DIGEST,
     spawnProcess,
     humanUI: { hasUI: true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
@@ -483,7 +484,7 @@ test("a pending human confirmation that loses its runtime never returns EFFECT_P
     const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "capture", operation: "capture", stepId: "step-observe" }, undefined, undefined, host.ctx);
     assert.equal(stopped, true, "the confirmation prompt was actually displayed");
     assert.notEqual(proposed.details.code, "EFFECT_PROPOSED", "a proposal must not be presented as live after the runtime/grant was lost");
-    assert.match(proposed.details.code, /^(?:TARGET_APPROVAL_STALE|STALE_RUNTIME_IDENTITY|HUMAN_APPROVAL_DENIED|HUMAN_APPROVAL_UNAVAILABLE)$/u);
+    assert.match(proposed.details.code, /^(?:TARGET_APPROVAL_STALE|STALE_RUNTIME_IDENTITY|HUMAN_APPROVAL_DENIED|HUMAN_APPROVAL_UNAVAILABLE|APPROVAL_STALE)$/u);
     assert.match(proposed.content[0].text, /refused \[/u);
   } finally { host.dispose(); }
 });

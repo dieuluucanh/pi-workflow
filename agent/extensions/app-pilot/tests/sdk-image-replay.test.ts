@@ -43,7 +43,7 @@ test("SDK registered AppPilot capture stays in owned evidence: tool output/histo
     };
     const settings = () => SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: dir, agentDir: path.join(dir, "isolated-agent"), settingsManager: settings(), extensionFactories: [
-      createAppPilotExtensionForTest({ settingsPaths, evidenceDirectory, helperPath: path.join(dir, "fake-helper.exe"), spawnProcess: (() => native) as any, humanUI: { hasUI: true, async confirm() { return true; } } }),
+      createAppPilotExtensionForTest({ settingsPaths, evidenceDirectory, experimentalRoute: true, helperPath: path.join(dir, "fake-helper.exe"), spawnProcess: (() => native) as any, humanUI: { hasUI: true, async confirm() { return true; } } }),
       (pi: any) => pi.registerTool({ name: "test_capture", label: "test capture", description: "test-only nested dispatcher", parameters: Type.Object({}, { additionalProperties: false }), async execute(_id: string, _args: unknown, _signal: AbortSignal, _update: unknown, ctx: any) { const outcome = await ctx.executeTool("app_pilot_capture", {}); return outcome.result; } }),
     ] });
     await writeFile(path.join(dir, "fake-helper.exe"), "MZ fake helper"); await loader.reload();

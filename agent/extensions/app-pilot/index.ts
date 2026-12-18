@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_ADVERTISED_PLAN_ACTIONS, APP_PILOT_MODEL_GUIDANCE, createAppPilotProviderDescriptor } from "./contracts.ts";
+import { createExperimentalTestRouteAuthority, semanticsForInputAction, type ExecutionRouteAuthority, type RouteFacts } from "./execution-route.ts";
 import { AppPilotSessionRuntime, focusRefusalCode, parseConsentProposal, type AppPilotNativeInputExpectation, type RuntimeHost } from "./runtime.ts";
 import { AppPilotStandaloneTaskService, type AppPilotStandaloneDiagnosticsInput } from "./standalone-task.ts";
 import type { LifecycleStage } from "./task-lifecycle.ts";
@@ -165,6 +166,10 @@ export type AppPilotTestDependencies = Readonly<{
   executableDigest?: string;
   /** Passive diagnostics supplied by a trusted test host. */
   diagnostics?: AppPilotStandaloneDiagnosticsInput;
+  /** Optional host-owned support trace supplied by a trusted test host. */
+  supportTrace?: import("./support-trace.ts").AppPilotSupportTrace;
+  /** Optional build identity recorded by the opt-in support trace. */
+  buildId?: string;
   spawnProcess: NonNullable<Parameters<AppPilotSessionRuntime["startNativeHelper"]>[1]>["spawnProcess"];
   humanUI: Readonly<{ hasUI: boolean; confirm(prompt: Parameters<ConstructorParameters<typeof AppPilotSessionRuntime>[1]>[0]): Promise<boolean> }>;
   /** Trusted test probes for the bounded attach inventory and re-probe. */
@@ -182,6 +187,12 @@ export type AppPilotTestDependencies = Readonly<{
   packagedDiscovery?: () => Promise<PackagedDiscoveryResult>;
   /** Test-only execution-alias probe so connect validation stays hermetic. */
   launchAliasProbe?: (executable: string) => Promise<AliasForwarder | undefined>;
+  /** Optional explicit test-host execution-route authority (never a production bypass). */
+  executionRoute?: (generation: string) => ExecutionRouteAuthority;
+  /** Explicit separate test host with disposable targets and recorded consent. */
+  experimentalRoute?: boolean;
+  /** Host route facts supplied by an explicit test host. */
+  routeFacts?: Partial<RouteFacts>;
   /** Test-only launch catalog and ports for the model-facing launch tool. */
   launchCatalog?: AppPilotLaunchCatalog;
   launchIdentity?: LaunchIdentityGuard;
@@ -333,7 +344,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   };
   const getRuntime = (ctx: any): AppPilotSessionRuntime => {
     if (!enabled(ctx)) throw new Error("AppPilot is disabled or its user-owned configuration is invalid");
-    const host = { sessionManager: ctx.sessionManager, cwd: ctx.cwd, ...(testDependencies?.evidenceDirectory ? { evidenceDirectory: testDependencies.evidenceDirectory } : {}), ...(testDependencies ? {} : { journalDirectory: path.join(getAgentDir(), "runtime", "app-pilot", "journal"), ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { journalHostPath: JOURNAL_HOST_PATH } : {}), journalQualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }) }), ...(testDependencies?.journalDirectory ? { journalDirectory: testDependencies.journalDirectory, ...(testDependencies.journalNativePort ? { journalNativePort: testDependencies.journalNativePort } : {}) } : {}), get model() { return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined; } } as RuntimeHost;
+    const host = { sessionManager: ctx.sessionManager, cwd: ctx.cwd, ...(testDependencies?.evidenceDirectory ? { evidenceDirectory: testDependencies.evidenceDirectory } : {}), ...(testDependencies?.supportTrace ? { supportTrace: testDependencies.supportTrace } : {}), ...(testDependencies?.buildId ? { buildId: testDependencies.buildId } : {}), ...(testDependencies?.executionRoute ? { executionRoute: testDependencies.executionRoute } : testDependencies?.experimentalRoute ? { executionRoute: (generation: string) => createExperimentalTestRouteAuthority({ generation, ...(testDependencies.routeFacts ? { facts: testDependencies.routeFacts } : {}) }).authority } : {}), ...(testDependencies ? {} : { journalDirectory: path.join(getAgentDir(), "runtime", "app-pilot", "journal"), ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { journalHostPath: JOURNAL_HOST_PATH } : {}), journalQualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }) }), ...(testDependencies?.journalDirectory ? { journalDirectory: testDependencies.journalDirectory, ...(testDependencies.journalNativePort ? { journalNativePort: testDependencies.journalNativePort } : {}) } : {}), get model() { return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined; } } as RuntimeHost;
     if (!runtime?.isCurrent()) {
       retire({ keepConnectedTarget: true });
       if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) throw new Error("interactive AppPilot authorization UI is unavailable");
@@ -563,7 +574,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   };
   /** One plain remedy per bounded refusal code; never a path, payload or authority. */
   const boundedNextAction = (code: string): string => {
-    if (isHeldInputConflictCode(code)) return "release held keys and mouse buttons, then retry";
+    if (isHeldInputConflictCode(code)) return "the shared input guardian route is unavailable; no input was sent and a qualified target-addressed route is required";
     switch (code) {
       case "LAUNCH_CREATE_UNCERTAIN": return "do not retry the launch; call app_pilot_select_target for the app or inspect app_pilot_report";
       case "LAUNCH_HANDOFF_REQUIRES_ATTACH": return "call app_pilot_select_target for the same app; never launch it again";
@@ -576,12 +587,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       case "TARGET_NOT_APPROVED": return "call app_pilot_launch for the named app, or app_pilot_select_target if it is already open";
       case "TARGET_APPROVAL_STALE": return "select the exact target again";
       case "JOURNAL_CUSTODY_HELD": return "run /app-pilot journal recover";
-      case "BASELINE_INPUT_CONFLICT": return "release held keys and mouse buttons, then retry";
+      case "BASELINE_INPUT_CONFLICT": return "the shared input guardian route is unavailable; no input was sent and a qualified target-addressed route is required";
+      case "CONCURRENT_USE_UNSUPPORTED": return "no qualified target-addressed execution route is available; nothing was sent and the operator's desktop was not taken";
+      case "EXPERIMENTAL_ROUTE_NOT_AUTHORIZED": return "experimental routes are only admitted in an explicit disposable test host";
+      case "EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED": return "the route lacks live host authority; no desktop effect was dispatched";
+      case "WORKER_ISOLATION_UNVERIFIED": return "the isolated worker's separation could not be verified; no action was dispatched";
       case "NODE_REQUIRED": return "observe again and pass a nodeId, or pass coordinates inside the approved bounds";
       case "NODE_CHANGED": case "NODE_GONE": case "NODE_AMBIGUOUS": return "observe again and select the exact element; AppPilot never retargets a nearby control";
-      case "FRESH_GROUNDING_UNAVAILABLE": return "bring the approved window forward and observe again; no input was sent";
+      case "FRESH_GROUNDING_UNAVAILABLE": return "no target-addressed observation route is available; no input was sent";
       case "REFRESH_REQUIRED": return "call app_pilot_observe again and use its fresh viewId";
-      case "FOREGROUND_DRIFT": return "bring the approved window to the front, then retry";
+      case "FOREGROUND_DRIFT": return "the existing-local foreground route is unavailable; no input was sent";
       case "SESSION_ACTION_CAP": return "disconnect and reconnect to start a new action budget";
       case "CONNECTED_SESSION_TOKEN_REQUIRED": return "run /app-pilot connect again";
       case "TARGET_SHIELD_UNAVAILABLE": return "retry once; if it persists run /app-pilot disconnect and connect again";
@@ -743,6 +758,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const process = testDependencies?.launchProcess ?? createWindowsLaunchProcessPort();
     const packagedPort = testDependencies?.launchPackaged ?? createWindowsPackagedLaunchPort();
     if (connectedCapBlocked(ctx)) return blocked("the connected session reached its hard action cap; disconnect and reconnect.", "SESSION_ACTION_CAP");
+    let launchRuntime: AppPilotSessionRuntime;
+    try { launchRuntime = getRuntime(ctx); } catch (error) { return blocked(error instanceof Error ? error.message : "the AppPilot runtime preflight failed.", "APP_PILOT_BACKEND_UNAVAILABLE"); }
+    const launchRoute = launchRuntime.executionRouteDecision({ operation: "launch", semantics: "lifecycle", target: { appId: entry.id } });
+    if (!launchRoute.allowed) return blocked(`launch requires a qualified isolated worker or target-addressed route; the existing-local launch path is not qualified [${launchRoute.code}]. No process was created and delivery is none.`, launchRoute.code, { delivery: "none" });
     const launched = await launchForConfirmation({ catalog, entryId: entry.id, identity, process, packaged: packagedPort });
     if (!launched.ok) {
       const launchDelivery = launched.delivery ?? "not-created";
@@ -861,10 +880,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     // A standing plan/scope approval may never outlive the exact target grant that grounds it.
     const grantRemaining = grant && runtime ? Math.max(0, (runtime.grantLifetime(grant.handle) ?? 0) - Date.now()) : undefined;
     const approvalLifetime = grantRemaining === undefined ? undefined : Math.max(1_000, Math.min(15 * 60_000, grantRemaining));
-    for (const kind of kinds) { const approved = await obtained.task.approve({ kind, ...(approvalLifetime === undefined ? {} : { lifetimeMs: approvalLifetime }) }); if (!approved.ok) return taskText(`AppPilot plan approval refused [${approved.code}]: ${approved.message}`, approved.code); }
+    for (const kind of kinds) {
+      runtime?.traceSupport({ category: "approval", kind: "APPROVAL_REQUESTED", stage: "APPROVAL", action: kind, authority: "not-checked" });
+      const approved = await obtained.task.approve({ kind, ...(approvalLifetime === undefined ? {} : { lifetimeMs: approvalLifetime }) });
+      runtime?.traceSupport({ category: "approval", kind: approved.ok ? "APPROVAL_RESULT" : "APPROVAL_REFUSED", stage: "APPROVAL", action: kind, authority: approved.ok ? "allowed" : "denied", ...(approved.ok ? {} : { code: /^[A-Z][A-Z0-9_]{0,63}$/u.test(approved.code) ? approved.code : "APPROVAL_REFUSED", failed: true }) });
+      if (!approved.ok) return taskText(`AppPilot plan approval refused [${approved.code}]: ${approved.message}`, approved.code);
+    }
     return taskText(obtained.task.report(), obtained.task.status().phase);
   } });
   pi.registerTool({ name: "app_pilot_propose", label: "AppPilot effect proposal", description: "Propose one effect inside the active approved step. A sensitive input/disclosure effect requires an exact one-use human confirmation; native input must include the concrete text/coordinates/chord arguments so the exactAction can bind them. This never dispatches a native effect.", parameters: Type.Object({ effect: Type.Union([Type.Literal("status"), Type.Literal("safe-control"), Type.Literal("capture"), Type.Literal("native-action")]), operation: Type.String({ minLength: 1, maxLength: 64 }), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), exactAction: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
+    runtime?.traceSupport({ category: "lifecycle", kind: "TOOL_ENTRY", stage: "PROPOSE", action: "propose" });
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
     if (!obtained.task.plan) return taskText("AppPilot effect: a sealed plan is not required for the planless flow; call app_pilot_observe then app_pilot_input directly.", "PLAN_NOT_REQUIRED");
     let pendingInput = params.effect === "native-action" || params.effect === "safe-control" ? nativeInputIntent(params) : undefined;
@@ -909,8 +934,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   } });
   pi.registerTool({ name: "app_pilot_step", label: "AppPilot step", description: "Begin the approved next step or complete the active step only with a host-recorded verified postcondition, or delivered for a capture-only observe/capture step. The host owns advancement; a refusal or unknown postcondition is not completion.", parameters: Type.Object({ action: Type.Union([Type.Literal("start"), Type.Literal("complete")]), stepId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, async execute(_id, params: any, _signal, _update, ctx) {
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
-    if (params.action === "start" && runtime?.hasNativeClient()) {
-      if (!await armConnectedShield(ctx)) return taskText("AppPilot step refused [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no step started.", "TARGET_SHIELD_UNAVAILABLE");
+    if (params.action === "start" && runtime) {
+      const stepRoute = runtime.executionRouteDecision({ operation: "step-start", semantics: "lifecycle" });
+      if (!stepRoute.allowed) { runtime.logRefusal(stepRoute.code); return taskText(`AppPilot step refused [${stepRoute.code}]: no qualified target-addressed route is available; no step started and no native effect was dispatched.`, stepRoute.code); }
+      if (runtime.hasNativeClient() && !await armConnectedShield(ctx)) return taskText("AppPilot step refused [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no step started.", "TARGET_SHIELD_UNAVAILABLE");
     }
     const result = params.action === "complete"
       ? obtained.task.completeStep(params.stepId)
@@ -922,6 +949,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   pi.registerTool({ name: "app_pilot_report", label: "AppPilot report", description: "Report bounded plan progress, remaining steps, receipts, approval state and passive diagnostics. Never claims a refused or uncertain effect as completion.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { ensurePassiveRuntime(ctx); return taskText({ report: task?.report() ?? null, session: connected ? connectedSummary(connected.session) : null, grantSource, diagnostics: passiveSnapshot(ctx) }, task?.status().phase ?? "idle"); } });
   pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. It does not close the launched app (closing a window is a planned native action and may lose unsaved work). No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) {
     const activeRuntime = runtime;
+    activeRuntime?.traceSupport({ category: "lifecycle", kind: "TERMINAL_STOP", stage: "TERMINAL", authority: "denied", failed: true });
     const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: activeRuntime ? "pending" as const : "clean" as const };
     task = undefined; taskKey = undefined; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone";
     activeRuntime?.revoke(); grant = undefined; clearConnectedTarget(); provenance.revoke();
@@ -987,9 +1015,15 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
       observeReceiptId = gate.value.receipt?.receiptId ?? null;
     }
+    const observeTarget = { appId: scope.appId, ...(typeof scope.processId === "number" ? { processId: scope.processId } : {}), ...(scope.processStartTime !== undefined ? { processStartTime: scope.processStartTime } : {}), ...(scope.capturePolicy?.windowHandle ? { windowHandle: String(scope.capturePolicy.windowHandle) } : {}) };
+    const observeRoute = current.executionRouteDecision({ operation: "observe", semantics: "inspect", target: observeTarget });
+    if (!observeRoute.allowed) {
+      if (observeReceiptId) task?.noteOutcome(observeReceiptId, "blocked", observeRoute.code);
+      current.logRefusal(observeRoute.code);
+      return block(`no qualified target-addressed observation route is available [${observeRoute.code}]; the existing foreground path would disturb the operator, so nothing was read and no helper was started.`, "blocked", observeRoute.code, { delivery: "none" });
+    }
     try {
-      ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
-      await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
+      await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined, { operation: "observe", semantics: "inspect", target: observeTarget });
       if (!await armConnectedShield(ctx)) return block("the target interaction shield could not be established; no observation was sent.", "blocked", "TARGET_SHIELD_UNAVAILABLE");
       const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
       const result = await currentCapabilities(current).observeUi(approved.handle, context, "app-pilot-observe");
@@ -1089,10 +1123,16 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         }
         captureReceiptId = gate.value.receipt?.receiptId ?? null;
       }
+      const captureTarget = { appId: scope.appId, ...(typeof scope.processId === "number" ? { processId: scope.processId } : {}), ...(scope.processStartTime !== undefined ? { processStartTime: scope.processStartTime } : {}), ...(scope.capturePolicy?.windowHandle ? { windowHandle: String(scope.capturePolicy.windowHandle) } : {}) };
+      const captureRoute = current.executionRouteDecision({ operation: "capture", semantics: "inspect", target: captureTarget });
+      if (!captureRoute.allowed) {
+        task?.noteOutcome(captureReceiptId, "blocked", captureRoute.code);
+        current.logRefusal(captureRoute.code);
+        return block(`no qualified target-addressed capture route is available [${captureRoute.code}]; the existing foreground path would disturb the operator, so no capture was taken and no helper was started.`, "blocked", captureRoute.code, undefined, { delivery: "none" });
+      }
       try {
         if (signal?.aborted) { retire(); return block("request was cancelled; AppPilot evidence cleanup requested."); }
-        ctx.ui?.notify?.("AppPilot: bring the approved window to the front; one bounded foreground check follows.", "info");
-        await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
+        await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined, { operation: "capture", semantics: "inspect", target: captureTarget });
         if (!await armConnectedShield(ctx)) return block("the target interaction shield could not be established; no capture was sent.", "blocked", "TARGET_SHIELD_UNAVAILABLE");
         const context = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
         const result = await currentCapabilities(current).observeNative(approved.handle, context, "app-pilot-capture", async (image) => image, signal);
@@ -1202,9 +1242,17 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
     }
     if (connectedCapBlocked(ctx)) return textResult("AppPilot input blocked [SESSION_ACTION_CAP]: the connected session reached its hard action cap; disconnect and reconnect.", { status: "blocked", code: "SESSION_ACTION_CAP" });
+    const inputRouteTarget = { appId: scope.appId, ...(typeof scope.processId === "number" ? { processId: scope.processId } : {}), ...(scope.processStartTime !== undefined ? { processStartTime: scope.processStartTime } : {}), ...(scope.capturePolicy?.windowHandle ? { windowHandle: String(scope.capturePolicy.windowHandle) } : {}) };
+    const inputSemantics = semanticsForInputAction(params.action);
+    const inputRoute = current.executionRouteDecision({ operation: params.action, semantics: inputSemantics, target: inputRouteTarget });
+    if (!inputRoute.allowed) {
+      if (!hasPlan) activeTask.noteDirectAttempt({ action: params.action, operation: params.action, delivery: "not-delivered", postcondition: "not-applicable", code: inputRoute.code });
+      activeTask.noteOutcome(inputReceiptId, "blocked", inputRoute.code);
+      current.logRefusal(inputRoute.code);
+      return textResult(`AppPilot input blocked [${inputRoute.code}]: no qualified target-addressed route can deliver ${params.action} with the requested semantics; no input was sent and delivery is none.`, { status: "blocked", code: inputRoute.code, delivery: "none" });
+    }
     try {
-      ctx.ui?.notify?.("AppPilot: bring the approved window to the front now; waiting up to 10 seconds for it.", "info");
-      await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined);
+      await current.startNativeHelper(testDependencies?.helperPath ?? HELPER_PATH, testDependencies ? { platform: "win32", arch: "x64", spawnProcess: testDependencies.spawnProcess } : undefined, { operation: params.action, semantics: inputSemantics, target: inputRouteTarget });
       if (!await armConnectedShield(ctx)) return textResult("AppPilot input blocked [TARGET_SHIELD_UNAVAILABLE]: the target interaction shield could not be established; no input was sent.", { status: "blocked", code: "TARGET_SHIELD_UNAVAILABLE" });
       const target = { appId: scope.appId, executable: scope.executable, processId: scope.processId, processStartTime: scope.processStartTime, origin: scope.origins?.[0], data: scope.data, ...identityContext(scope) };
       // Bring the approved window forward before the one-use view is consumed. This is a
@@ -1245,7 +1293,9 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         });
         if (check.status !== "matched") return textResult(`AppPilot input blocked [${check.code}]: the intended element could not be re-resolved exactly (${check.status}); observe again. No input was sent.`, { status: "blocked", code: check.code });
       }
+      current.traceSupport({ category: "delivery", kind: "DISPATCH", stage: "DISPATCH", action: params.action });
       const result = await currentCapabilities(current).actNative(approved.handle, target, "app-pilot-input", intent, expected);
+      current.traceSupport({ category: "verification", kind: "VERIFICATION_RESULT", stage: "VERIFICATION", action: params.action, delivery: result.delivery === "uncertain" ? "uncertain" : result.delivery === "delivered" ? "delivered" : "not-delivered", verification: result.postcondition === "verified" ? "verified" : result.postcondition === "failed" ? "failed" : "unverified", ...(result.allowed ? {} : { failed: true, code: /^[A-Z][A-Z0-9_]{0,63}$/u.test(result.reason ?? "") ? result.reason : "INPUT_REFUSED" }) });
       // Direct work has no sealed goal: record dispatch, target hit and effect separately so
       // the report can never project a verified goal from delivery alone.
       if (!hasPlan) activeTask.noteDirectAttempt({ action: params.action, operation: params.action, delivery: result.delivery, postcondition: result.postcondition ?? "not-applicable", code: result.reason ?? (result.allowed ? "DELIVERED" : "INPUT_BLOCKED") });
@@ -1423,22 +1473,22 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     } catch { return false; }
   };
   const armConnectedShield = async (_ctx: any): Promise<boolean> => {
-    if (!runtime || !grant) return true;
-    if (!runtime.hasNativeClient()) return true;
+    if (!runtime || !grant) return false;
+    if (!runtime.hasNativeClient()) return false;
     const attached = attachSelection?.target;
     const scope: any = grant.scope;
     let target: { windowHandle: string; processId: number; processStartUtcTicks: string } | undefined;
     if (attached) target = { windowHandle: attached.windowHandle, processId: attached.processId, processStartUtcTicks: attached.processStartUtcTicks };
     else if (scope?.capturePolicy?.windowHandle && scope.processId && scope.processStartTime !== undefined) target = { windowHandle: String(scope.capturePolicy.windowHandle), processId: Number(scope.processId), processStartUtcTicks: String(scope.processStartTime) };
-    if (!target) return true;
+    if (!target) return false;
     const armed = await runtime.armTargetShield(target);
     if (connected) updateConnectedSession(connected.token, { shield: armed ? "armed" : "lost" });
     return armed;
   };
   const disarmConnectedShield = async (_ctx: any): Promise<void> => {
     if (!runtime) return;
-    await runtime.disarmTargetShield().catch(() => false);
-    if (connected) updateConnectedSession(connected.token, { shield: "idle" });
+    const released = await runtime.disarmTargetShield().catch(() => false);
+    if (connected) updateConnectedSession(connected.token, { shield: released ? "idle" : "lost" });
   };
   const readJournalForStatus = async (ctx: any): Promise<JournalStatusRead> => {
     const current = runtime;
@@ -1840,6 +1890,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       if (parsed.kind === "disconnect") { await disconnectSession(ctx, parsed.recoverOrphan === true); return; }
       if (parsed.kind === "authorize-hint") { ctx.ui.notify("AppPilot: /app-pilot authorize requires a JSON scope; use /app-pilot connect for the supported session flow.", "warning"); return; }
       if (parsed.kind === "attach-hint") { ctx.ui.notify("AppPilot: /app-pilot attach requires a pid, for example /app-pilot attach 1234.", "warning"); return; }
+      if (parsed.kind === "diagnostics") {
+        const exported = runtime?.exportSupportDiagnostics() ?? { schemaVersion: 2 as const, localOnly: true as const, retainedReports: 0, report: null, enabled: false };
+        ctx.ui.notify(JSON.stringify(exported, null, 2), "info");
+        return;
+      }
       if (parsed.kind === "journal-abandon") { await journalAbandon(ctx, parsed.target); return; }
       if (parsed.kind === "journal-recover") { await journalRecover(ctx, parsed.target); return; }
       if (parsed.kind === "apps-repair") { await appsRepair(ctx, parsed.id); return; }

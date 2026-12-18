@@ -95,6 +95,7 @@ function setupExtension(options: Readonly<{ model?: Model; apiKey?: () => Promis
   const extension = createAppPilotExtensionForTest({
     settingsPaths,
     helperPath: path.join(root, "helper.exe"),
+    experimentalRoute: true,
     executableDigest: DIGEST,
     spawnProcess: (() => { throw new Error("fixture helper unavailable"); }) as never,
     humanUI: { hasUI: options.hasUI ?? true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },

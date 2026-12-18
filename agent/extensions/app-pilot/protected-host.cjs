@@ -19,6 +19,7 @@ const CLOSURE = Object.freeze([
   "enforcement.ts",
   "evidence-store.ts",
   "execution-journal.ts",
+  "execution-route.ts",
   "input-binding.ts",
   "input.ts",
   "launch-catalog.ts",
@@ -35,6 +36,7 @@ const CLOSURE = Object.freeze([
   "screenshot-provenance.ts",
   "support-trace.ts",
   "target-identity.ts",
+  "target-reservation.ts",
   "task-lifecycle.ts",
   "windows-backend.ts"
 ]);

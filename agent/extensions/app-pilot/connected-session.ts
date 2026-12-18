@@ -250,6 +250,7 @@ export type AppPilotCommand =
   | { kind: "attach"; pid: number }
   | { kind: "attach-hint" }
   | { kind: "evidence" }
+  | { kind: "diagnostics"; which: "last" }
   | { kind: "help" };
 
 /** Parse the bounded command surface. Unknown/legacy JSON is never interpreted as a new command. */
@@ -292,7 +293,8 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
     return Number.isSafeInteger(pid) && pid > 0 ? { kind: "attach", pid } : { kind: "help" };
   }
   if (text === "evidence") return { kind: "evidence" };
+  if (text === "diagnostics" || text === "diagnostics last") return { kind: "diagnostics", which: "last" };
   return { kind: "help" };
 }
 
-export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|repair [id]|undo]|evidence. connect is the primary flow; advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>].";
+export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|repair [id]|undo]|evidence|diagnostics last. connect is the primary flow; advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>].";

@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "key": "0707070707070707070707070707070707070707070707070707070707070707",
+  "requests": [
+    {
+      "name": "inspect",
+      "request": {
+        "version": 1,
+        "session": "s1",
+        "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sequence": 2,
+        "command": "inspect",
+        "method": "local-uia",
+        "environment": "env1",
+        "operation": "inspect",
+        "target": {
+          "app": "notepad",
+          "processId": 42,
+          "processStartUtcTicks": "1234",
+          "windowHandle": "10"
+        },
+        "documentRef": "doc-1",
+        "controlRef": "editor-1",
+        "deadlineMonoMs": 5000
+      },
+      "canonical": "[1,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",2,\"inspect\",\"local-uia\",\"env1\",\"inspect\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",null,null,null,5000,null]",
+      "signature": "8e22bf2a4483bf9f3ccdb4770be52c278462eedf67af8ec04b512faede18e6d8"
+    },
+    {
+      "name": "hello",
+      "request": {
+        "version": 1,
+        "session": "s1",
+        "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sequence": 1,
+        "command": "hello",
+        "method": "local-uia",
+        "environment": "env1",
+        "operation": "handshake",
+        "target": {
+          "app": "notepad",
+          "processId": 42,
+          "processStartUtcTicks": "1234",
+          "windowHandle": "10"
+        },
+        "documentRef": "doc",
+        "controlRef": "editor",
+        "deadlineMonoMs": 5000
+      },
+      "canonical": "[1,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",1,\"hello\",\"local-uia\",\"env1\",\"handshake\",[\"notepad\",42,\"1234\",\"10\"],\"doc\",\"editor\",null,null,null,5000,null]"
+    }
+  ]
+}
