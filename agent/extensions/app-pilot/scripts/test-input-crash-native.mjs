@@ -7,8 +7,8 @@ if (process.platform !== "win32" || process.arch !== "x64") {
   console.log("BLOCKED: native input crash fixture requires Windows x64"); process.exit(2);
 }
 const sdk = spawnSync("dotnet", ["--list-sdks"], { cwd: root, encoding: "utf8", shell: false });
-if (sdk.error || sdk.status !== 0 || !/^10\.0\.404\s/m.test(sdk.stdout ?? "")) {
-  console.log("BLOCKED: pinned .NET SDK 10.0.404 is required (not installed or dotnet unavailable)"); process.exit(2);
+if (sdk.error || sdk.status !== 0 || !/^10\.0\.405\s/m.test(sdk.stdout ?? "")) {
+  console.log("BLOCKED: pinned .NET SDK 10.0.405 is required (not installed or dotnet unavailable)"); process.exit(2);
 }
 if (process.env.APP_PILOT_LIVE_UI_CONSENT !== "1") {
   console.log("BLOCKED: opt-in fixture sends real input to its visible disposable AppPilot Fixture.App; set APP_PILOT_LIVE_UI_CONSENT=1 only after consenting"); process.exit(2);

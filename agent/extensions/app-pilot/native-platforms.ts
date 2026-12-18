@@ -29,7 +29,7 @@ export type NativePlatformDescriptor = Readonly<{
   /** PE machine field the verified helper must carry. */
   architectureMachine: "AMD64";
   protocol: NativeProtocolVersion;
-  sdk: "10.0.404";
+  sdk: "10.0.405";
   /** Package-relative bundle directory, POSIX separators in the table. */
   bundle: "native/artifacts/win-x64";
   helper: "AppPilot.Helper.exe";
@@ -49,7 +49,7 @@ export const WINDOWS_X64_PLATFORM: NativePlatformDescriptor = Object.freeze({
   architecture: "x64",
   architectureMachine: "AMD64",
   protocol: 2 as NativeProtocolVersion,
-  sdk: "10.0.404",
+  sdk: "10.0.405",
   bundle: "native/artifacts/win-x64",
   helper: "AppPilot.Helper.exe",
   journalHost: "AppPilot.JournalHost.exe",

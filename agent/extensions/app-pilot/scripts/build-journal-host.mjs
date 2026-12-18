@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const PINNED_SDK = "10.0.404";
+const PINNED_SDK = "10.0.405";
 const SOURCES = ["AppPilot.JournalHost.csproj", "Program.cs"];
 
 function fail(message) {
@@ -52,7 +52,7 @@ const publish = spawnSync(dotnet, [
   "--runtime", "win-x64",
   "--self-contained", "true",
   "--output", path.join(output, "bin"),
-  "-p:PublishSingleFile=" + (singleFile ? "true" : "false"),
+  `-p:PublishSingleFile=${singleFile ? "true" : "false"}`,
   ...(singleFile ? ["-p:IncludeNativeLibrariesForSelfExtract=true"] : []),
   "-p:Deterministic=true",
   "-p:ContinuousIntegrationBuild=true",

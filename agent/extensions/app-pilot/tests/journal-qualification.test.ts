@@ -26,7 +26,7 @@ function setup() {
   };
   const record = {
     version: 1, qualification,
-    bundle: { helperSha256: sha(helper), journalHostSha256: sha(journal), protocol: 2, sdk: "10.0.404" },
+    bundle: { helperSha256: sha(helper), journalHostSha256: sha(journal), protocol: 2, sdk: "10.0.405" },
     host: { osBuild: qualification.osBuild, filesystem: "NTFS", storage: "local-fixed", elevation: "non-elevated", volume: qualification.volume },
     provedAt: 1, evidenceRef: "jr_testevidence1",
   };

@@ -40,8 +40,289 @@ export function boundSnapshot<T extends { depth: number; text?: string; password
   }
   return result;
 }
+/**
+ * One model-visible UIA node. `id` is an opaque, view-generation-scoped handle and is
+ * the only way the model may refer to the node later; the host keeps the mapping.
+ * Labels/values are absent because the native projection is deliberately non-text.
+ */
+export type ObservationNodeEntry = Readonly<{
+  id: string;
+  depth: number;
+  controlType: string;
+  bounds: Rect | null;
+  password: boolean;
+  offscreen: boolean;
+}>;
+
+export const OBSERVATION_PAGE_LIMITS = Object.freeze({ defaultLimit: 40, maxLimit: 120, minBudget: 256 });
+
+export interface ObservationPageOptions {
+  /** Case-insensitive substring matched against the control type only; never a label or value. */
+  query?: string;
+  /** Offset into the filtered list. Invalid or stale offsets are clamped, never guessed. */
+  cursor?: number;
+  limit?: number;
+  /** Maximum characters the rendered node lines may occupy. */
+  budget: number;
+}
+
+export interface ObservationPage {
+  lines: readonly string[];
+  /** Index of the first returned node in the filtered list. */
+  offset: number;
+  returned: number;
+  /** Nodes in this view. */
+  total: number;
+  /** Nodes matching the query. */
+  matched: number;
+  /** Offset of the next page, or null when this page reaches the end of the filtered list. */
+  nextCursor: number | null;
+  /** True when the query was applied to every node in the view. */
+  queryComplete: boolean;
+  /** True when every matching node was returned within the text budget and limit. */
+  modelTextComplete: boolean;
+}
+
+const clampInt = (value: unknown, min: number, max: number, fallback: number): number =>
+  typeof value === "number" && Number.isSafeInteger(value) ? Math.min(max, Math.max(min, value)) : fallback;
+
+export function matchesObservationQuery(entry: ObservationNodeEntry, query: string | undefined): boolean {
+  const needle = query?.trim().toLowerCase();
+  return !needle || entry.controlType.toLowerCase().includes(needle);
+}
+
+/**
+ * Deterministic, bounded page over one already-authorized observation view. It never
+ * generates a partial node id: a line is either emitted whole or left for the next page.
+ * Filtering and paging are pure; completeness flags describe this projection only, not
+ * native traversal or privacy coverage.
+ */
+export function renderObservationPage(entries: readonly ObservationNodeEntry[], options: ObservationPageOptions): ObservationPage {
+  const matchedEntries = entries.filter((entry) => matchesObservationQuery(entry, options.query));
+  const limit = clampInt(options.limit, 1, OBSERVATION_PAGE_LIMITS.maxLimit, OBSERVATION_PAGE_LIMITS.defaultLimit);
+  const offset = clampInt(options.cursor, 0, matchedEntries.length, 0);
+  const budget = Math.max(OBSERVATION_PAGE_LIMITS.minBudget, Math.floor(options.budget));
+  const lines: string[] = [];
+  let index = offset;
+  let used = 0;
+  while (index < matchedEntries.length && lines.length < limit) {
+    const node = matchedEntries[index];
+    const line = `${node.id} ${node.controlType}@d${node.depth}${node.bounds ? ` ${node.bounds.x},${node.bounds.y} ${node.bounds.width}x${node.bounds.height}` : ""}${node.offscreen ? " offscreen" : ""}${node.password ? " password" : ""}`;
+    // Always allow one line so a tiny budget cannot produce an empty, non-advancing page.
+    if (lines.length > 0 && used + line.length + 2 > budget) break;
+    lines.push(line);
+    used += line.length + 2;
+    index += 1;
+  }
+  const nextCursor = index < matchedEntries.length ? index : null;
+  return Object.freeze({
+    lines: Object.freeze(lines),
+    offset,
+    returned: lines.length,
+    total: entries.length,
+    matched: matchedEntries.length,
+    nextCursor,
+    queryComplete: true,
+    modelTextComplete: nextCursor === null,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Explicit projection coverage                                        */
+/* ------------------------------------------------------------------ */
+
+export const OBSERVATION_COVERAGE_VERSION = 1 as const;
+/** Fields the non-text UIA projection never carries, by design. */
+export const OBSERVATION_OMITTED_FIELDS = Object.freeze(["name", "value", "states", "focused"] as const);
+export type ObservationCoverage = Readonly<{
+  version: typeof OBSERVATION_COVERAGE_VERSION;
+  schemaVersion: AppPilotUiObservation["version"];
+  nativeTree: "complete" | "truncated" | "blocked";
+  modelText: "complete" | "paged";
+  query: "complete" | "partial";
+  returned: number;
+  matched: number;
+  total: number;
+  /** Never projected: names, values, per-node states and per-node focus. */
+  omittedFields: readonly string[];
+  /** Cut short by the native traversal budget. */
+  truncatedFields: readonly string[];
+  /** Could not be read at all because native traversal was blocked. */
+  unavailableFields: readonly string[];
+  privacyCoverage: "non-text-uia-limited";
+}>;
+
+/**
+ * Describe one observation projection honestly. Omission by design, truncation
+ * by a native limit and unavailability because of a blocked tree are reported
+ * in separate fields; a paged model text is not truncation because every page is
+ * reachable through the same view.
+ */
+export function reportObservationCoverage(
+  observation: Readonly<{ truncated: boolean; blockedReason: string | null }>,
+  page: Pick<ObservationPage, "queryComplete" | "modelTextComplete" | "returned" | "matched" | "total">,
+): ObservationCoverage {
+  const nativeTree = observation.blockedReason !== null ? "blocked" as const : observation.truncated ? "truncated" as const : "complete" as const;
+  return Object.freeze({
+    version: OBSERVATION_COVERAGE_VERSION,
+    schemaVersion: 1 as const,
+    nativeTree,
+    modelText: page.modelTextComplete ? "complete" as const : "paged" as const,
+    query: page.queryComplete ? "complete" as const : "partial" as const,
+    returned: page.returned,
+    matched: page.matched,
+    total: page.total,
+    omittedFields: OBSERVATION_OMITTED_FIELDS,
+    truncatedFields: Object.freeze(nativeTree === "truncated" ? ["native-tree-tail"] : []),
+    unavailableFields: Object.freeze(nativeTree === "blocked" ? ["native-tree"] : []),
+    privacyCoverage: "non-text-uia-limited" as const,
+  });
+}
+
 export function validateImageBounds(width: number, height: number, byteLength: number): void {
   if (![width, height, byteLength].every(Number.isSafeInteger) || width <= 0 || height <= 0 || width * height > OBSERVATION_LIMITS.maxImagePixels || byteLength <= 0 || byteLength > OBSERVATION_LIMITS.maxImageBytes) throw new Error("image exceeds safe bounds");
+}
+
+export type FreshObservationMatch =
+  | Readonly<{ status: "matched" }>
+  | Readonly<{ status: "gone"; code: "NODE_GONE" }>
+  | Readonly<{ status: "changed"; code: "NODE_CHANGED" }>
+  | Readonly<{ status: "ambiguous"; code: "NODE_AMBIGUOUS"; count: number }>;
+
+/**
+ * Re-resolve one previously seen node against a fresh observation of the same approved
+ * window. Matching is exact on every model-visible structural field; the function never
+ * retargets to a nearby control. Zero exact matches is `changed` when a same-role,
+ * same-depth node moved and `gone` otherwise; more than one exact match is ambiguous.
+ */
+export function matchFreshObservationNode(
+  fresh: readonly AppPilotUiNode[],
+  target: Readonly<Pick<AppPilotUiNode, "controlType" | "depth" | "bounds" | "password" | "offscreen">>,
+): FreshObservationMatch {
+  const same = (node: AppPilotUiNode): boolean =>
+    node.controlType === target.controlType && node.depth === target.depth && node.password === target.password && node.offscreen === target.offscreen &&
+    ((node.bounds === null && target.bounds === null) ||
+      (node.bounds !== null && target.bounds !== null && node.bounds.x === target.bounds.x && node.bounds.y === target.bounds.y && node.bounds.width === target.bounds.width && node.bounds.height === target.bounds.height));
+  const exact = fresh.filter(same);
+  if (exact.length === 1) return Object.freeze({ status: "matched" as const });
+  if (exact.length > 1) return Object.freeze({ status: "ambiguous" as const, code: "NODE_AMBIGUOUS" as const, count: exact.length });
+  const moved = fresh.some((node) => node.controlType === target.controlType && node.depth === target.depth);
+  return moved ? Object.freeze({ status: "changed" as const, code: "NODE_CHANGED" as const }) : Object.freeze({ status: "gone" as const, code: "NODE_GONE" as const });
+}
+
+/* ------------------------------------------------------------------ */
+/* Target/frame/expiry-bound node verification                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One verified node handle. The handle is opaque to the model; the host keeps the
+ * ancestry, the exact target identity and the observation time so a later fresh
+ * view can be checked against the same control.
+ */
+export const OBSERVATION_BINDING_VERSION = 1;
+export type ObservationAncestryEntry = Readonly<{ depth: number; controlType: string }>;
+export type ObservationAncestry = readonly ObservationAncestryEntry[];
+
+/**
+ * Infer the pre-order ancestor chain of every node from the flat, depth-tagged
+ * native traversal. A depth gap leaves that entry's ancestry undefined rather than
+ * inventing a parent; an undefined ancestry is never used to accept a match.
+ */
+export function inferObservationAncestry(
+  nodes: readonly Readonly<{ depth: number; controlType: string }>[],
+): readonly (ObservationAncestry | undefined)[] {
+  const stack: ObservationAncestryEntry[] = [];
+  return nodes.map((node) => {
+    while (stack.length > 0 && stack[stack.length - 1]!.depth >= node.depth) stack.pop();
+    const contiguous = node.depth === 0 ? stack.length === 0 : stack.length > 0 && stack[stack.length - 1]!.depth === node.depth - 1;
+    const ancestry = contiguous ? Object.freeze(stack.map((entry) => Object.freeze({ depth: entry.depth, controlType: entry.controlType }))) : undefined;
+    stack.push(Object.freeze({ depth: node.depth, controlType: node.controlType }));
+    return ancestry;
+  });
+}
+
+export type ObservationBindingTarget = Readonly<{
+  controlType: string;
+  depth: number;
+  bounds: Rect | null;
+  password: boolean;
+  offscreen: boolean;
+  ancestry: ObservationAncestry | undefined;
+}>;
+
+export type ObservationBindingCheck =
+  | Readonly<{ status: "matched" }>
+  | Readonly<{ status: "expired"; code: "BINDING_EXPIRED" }>
+  | Readonly<{ status: "target-changed"; code: "TARGET_CHANGED" }>
+  | Readonly<{ status: "geometry-changed"; code: "WINDOW_GEOMETRY_CHANGED" }>
+  | Readonly<{ status: "mode-changed"; code: "WINDOW_MODE_CHANGED" }>
+  | Readonly<{ status: "occluded"; code: "WINDOW_OCCLUDED" }>
+  | Readonly<{ status: "incomplete"; code: "OBSERVATION_INCOMPLETE" }>
+  | Readonly<{ status: "gone"; code: "NODE_GONE" }>
+  | Readonly<{ status: "changed"; code: "NODE_CHANGED" }>
+  | Readonly<{ status: "ambiguous"; code: "NODE_AMBIGUOUS"; count: number }>;
+
+export type ObservationBindingInput = Readonly<{
+  /** Fresh bounded observation of the same approved window, taken immediately before dispatch. */
+  fresh: AppPilotUiObservation;
+  target: ObservationBindingTarget;
+  /** Identity that grounded the original view. */
+  expectedIdentity: Readonly<{ appId: string; processStartTime: string }>;
+  /** Identity of the fresh observation; must be the same live process lifetime. */
+  freshIdentity: Readonly<{ appId: string; processStartTime: string }>;
+  expectedWindow: Readonly<{ bounds: Rect; dpiX: number; dpiY: number }>;
+  observedAt: number;
+  now: number;
+  maxAgeMs: number;
+}>;
+
+const sameRect = (a: Rect, b: Rect): boolean => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+const sameAncestry = (a: ObservationAncestry, b: ObservationAncestry): boolean =>
+  a.length === b.length && a.every((entry, index) => entry.depth === b[index]!.depth && entry.controlType === b[index]!.controlType);
+
+/**
+ * Verify one previously seen node immediately before dispatch. The check is
+ * fail-closed: expired, retargeted, moved, resized, minimized, cloaked, occluded or
+ * incomplete observations never yield `matched`, and a duplicate is resolved only by
+ * an ancestry chain that is present and equal on both sides.
+ */
+export function checkObservationBinding(input: ObservationBindingInput): ObservationBindingCheck {
+  const { fresh, target } = input;
+  const age = input.now - input.observedAt;
+  if (!Number.isSafeInteger(age) || age < 0 || age > input.maxAgeMs) return Object.freeze({ status: "expired" as const, code: "BINDING_EXPIRED" as const });
+  if (input.expectedIdentity.appId !== input.freshIdentity.appId || input.expectedIdentity.processStartTime !== input.freshIdentity.processStartTime) {
+    return Object.freeze({ status: "target-changed" as const, code: "TARGET_CHANGED" as const });
+  }
+  if (fresh.window.minimized || fresh.window.cloaked) return Object.freeze({ status: "mode-changed" as const, code: "WINDOW_MODE_CHANGED" as const });
+  if (!fresh.window.visible || !fresh.window.foreground) return Object.freeze({ status: "occluded" as const, code: "WINDOW_OCCLUDED" as const });
+  if (!sameRect(fresh.window.bounds, input.expectedWindow.bounds) || fresh.window.dpiX !== input.expectedWindow.dpiX || fresh.window.dpiY !== input.expectedWindow.dpiY) {
+    return Object.freeze({ status: "geometry-changed" as const, code: "WINDOW_GEOMETRY_CHANGED" as const });
+  }
+  if (fresh.truncated || fresh.blockedReason !== null) return Object.freeze({ status: "incomplete" as const, code: "OBSERVATION_INCOMPLETE" as const });
+
+  const ancestries = inferObservationAncestry(fresh.nodes);
+  const exact = fresh.nodes
+    .map((node, index) => ({ node, ancestry: ancestries[index] }))
+    .filter(({ node }) =>
+      node.controlType === target.controlType && node.depth === target.depth && node.password === target.password && node.offscreen === target.offscreen &&
+      ((node.bounds === null && target.bounds === null) ||
+        (node.bounds !== null && target.bounds !== null && sameRect(node.bounds, target.bounds))));
+  if (exact.length === 1) {
+    const candidate = exact[0]!;
+    if (target.ancestry && candidate.ancestry && !sameAncestry(target.ancestry, candidate.ancestry)) {
+      return Object.freeze({ status: "changed" as const, code: "NODE_CHANGED" as const });
+    }
+    return Object.freeze({ status: "matched" as const });
+  }
+  if (exact.length > 1) {
+    if (target.ancestry) {
+      const byAncestry = exact.filter(({ ancestry }) => ancestry && sameAncestry(target.ancestry!, ancestry));
+      if (byAncestry.length === 1) return Object.freeze({ status: "matched" as const });
+    }
+    return Object.freeze({ status: "ambiguous" as const, code: "NODE_AMBIGUOUS" as const, count: exact.length });
+  }
+  const moved = fresh.nodes.some((node) => node.controlType === target.controlType && node.depth === target.depth);
+  return moved ? Object.freeze({ status: "changed" as const, code: "NODE_CHANGED" as const }) : Object.freeze({ status: "gone" as const, code: "NODE_GONE" as const });
 }
 
 /** The row-6 grant provider is absent. A transport handshake is not observation authority. */

@@ -103,11 +103,14 @@ internal static class InputGuardianHost
         internal static async Task<Guardian> StartAsync(GuardianControl c)
         {
             Process owner = Process.GetProcessById(c.OwnerPid), worker = Process.GetProcessById(c.WorkerPid);
-            if (owner.HasExited || worker.HasExited || worker.SessionId != Process.GetCurrentProcess().SessionId || owner.SessionId != Process.GetCurrentProcess().SessionId)
-                throw new InvalidOperationException("PROCESS_IDENTITY_INVALID");
+            if (owner.HasExited) throw new InvalidOperationException("GUARDIAN_IDENTITY_OWNER_EXITED");
+            if (worker.HasExited) throw new InvalidOperationException("GUARDIAN_IDENTITY_WORKER_EXITED");
+            int guardianSession = Process.GetCurrentProcess().SessionId;
+            if (worker.SessionId != guardianSession) throw new InvalidOperationException("GUARDIAN_IDENTITY_WORKER_SESSION");
+            if (owner.SessionId != guardianSession) throw new InvalidOperationException("GUARDIAN_IDENTITY_OWNER_SESSION");
             long workerStart = worker.StartTime.ToUniversalTime().Ticks, ownerStart = owner.StartTime.ToUniversalTime().Ticks;
-            if (c.WorkerStartUtcTicks != NativeWire.Decimal(workerStart) || (c.OwnerStartUtcTicks != "0" && c.OwnerStartUtcTicks != NativeWire.Decimal(ownerStart)))
-                throw new InvalidOperationException("PROCESS_IDENTITY_INVALID");
+            if (c.WorkerStartUtcTicks != NativeWire.Decimal(workerStart)) throw new InvalidOperationException("GUARDIAN_IDENTITY_WORKER_START");
+            if (c.OwnerStartUtcTicks != "0" && c.OwnerStartUtcTicks != NativeWire.Decimal(ownerStart)) throw new InvalidOperationException("GUARDIAN_IDENTITY_OWNER_START");
             c = c with { OwnerStartUtcTicks = NativeWire.Decimal(ownerStart) };
             WindowObservation.EnsureSafeContext(new WindowIdentity(worker.Id, workerStart, 0, new AppIdentity("win32", "GUARDIAN_WORKER", null, null)));
             var guardian = new Guardian(c, owner, worker);
@@ -128,15 +131,16 @@ internal static class InputGuardianHost
         private void CheckDesktopAndBaseline()
         {
             CheckActiveDesktop();
-            // A held key is usually transient (the human is still releasing it). Wait a
-            // bounded two seconds, then name the exact held codes instead of failing blind.
+            // A held key is usually transient (the human is still releasing it, or a previous
+            // injected chord is unwinding). Wait a bounded five seconds, then name the exact
+            // held codes instead of failing blind.
             int[] down;
-            var deadline = DateTime.UtcNow.AddSeconds(2);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
             while (true)
             {
                 down = InputBaseline.ScanCodes().Where(vk => (GetAsyncKeyState(vk) & 0x8000) != 0).ToArray();
                 if (InputBaseline.Conflict(down) is null) break;
-                if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT: held " + string.Join(",", down.Select(vk => "0x" + vk.ToString("X2"))));
+                if (DateTime.UtcNow >= deadline) throw new InvalidOperationException("BASELINE_INPUT_CONFLICT_" + string.Join("_", down.Take(6).Select(vk => vk.ToString("X2"))));
                 Thread.Sleep(50);
             }
             _ledger.SetBaseline([]);

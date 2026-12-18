@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 export const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 export const project = "native/Protocol.Contract.Tests/Protocol.Contract.Tests.csproj";
 export const output = "native/Protocol.Contract.Tests/bin/contract-test";
-const sdk = "10.0.404";
-const runtime = "10.0.15";
+const sdk = "10.0.405";
+const runtime = "10.0.16";
 export const assembly = path.join(packageRoot, output, "Protocol.Contract.Tests.dll");
 
 function isRegular(file) {

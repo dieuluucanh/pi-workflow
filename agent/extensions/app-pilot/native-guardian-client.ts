@@ -11,7 +11,8 @@ type StopReason = "cancel" | "deadline" | "worker-error" | "owner-close";
 function guardianStartupFailure(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error ?? "");
   const explicit = message.match(/native guardian startup failed: ([A-Z][A-Z0-9_]{0,63})/u)?.[1];
-  const code = explicit ?? (/deadline|timeout/u.test(message) ? "GUARDIAN_ACK_TIMEOUT" : /identity|mismatch/u.test(message) ? "GUARDIAN_IDENTITY_MISMATCH" : /exited|EOF|closed/u.test(message) ? "GUARDIAN_EXITED" : startupCodeOf(error, "GUARDIAN_START_FAILED"));
+  const diagnostic = message.match(/GUARDIAN_REPLY_[A-Z_]+/u)?.[0];
+  const code = explicit ?? diagnostic ?? (/deadline|timeout/u.test(message) ? "GUARDIAN_ACK_TIMEOUT" : /identity|mismatch/u.test(message) ? "GUARDIAN_IDENTITY_MISMATCH" : /exited|EOF|closed/u.test(message) ? "GUARDIAN_EXITED" : startupCodeOf(error, "GUARDIAN_START_FAILED"));
   return markStartupFailure(error, "unproven", code, /deadline|timeout|exited|EOF|lease|hotkey|hook/iu.test(message));
 }
 
@@ -42,7 +43,8 @@ export class NativeGuardianClient {
       proc.stdin.write(encodeFrame({ ...identity, command: "arm" }, 4096));
       const reply = await ready;
       if (reply.status === "error") throw new ProtocolError(`native guardian startup failed: ${reply.code}`);
-      if (reply.status !== "ready" || reply.guardianPid !== proc.pid) throw new ProtocolError("native guardian READY identity/casing mismatch");
+      if (reply.status !== "ready") throw new ProtocolError("GUARDIAN_REPLY_STATUS_INVALID");
+      if (reply.guardianPid !== proc.pid) throw new ProtocolError("GUARDIAN_REPLY_PID_MISMATCH");
       identity.ownerStartUtcTicks = reply.ownerStartUtcTicks!;
       client.#tag = reply.tag; client.#guardianStartUtcTicks = reply.guardianStartUtcTicks!; client.#ready = true;
       client.#startHeartbeat();

@@ -16,7 +16,7 @@ async function fixture(t: any) {
   await mkdir(bundle, { recursive: true });
   const bytes = pe(), hash = createHash("sha256").update(bytes).digest("hex"), files = [{ path: "AppPilot.Helper.exe", size: bytes.length, sha256: hash, kind: "helper" as const }];
   await writeFile(path.join(bundle, files[0]!.path), bytes);
-  const manifest = { schema: 1 as const, package: "@dieulc/app-pilot" as const, platform: "win-x64" as const, protocol: 2 as const, sdk: "10.0.404" as const, selfContained: true as const, helper: "AppPilot.Helper.exe" as const, files };
+  const manifest = { schema: 1 as const, package: "@dieulc/app-pilot" as const, platform: "win-x64" as const, protocol: 2 as const, sdk: "10.0.405" as const, selfContained: true as const, helper: "AppPilot.Helper.exe" as const, files };
   const metadata = { schema: 1, package: manifest.package, platform: manifest.platform, architecture: "AMD64", sdk: manifest.sdk, configuration: "Release", runtime: manifest.platform, selfContained: true, protocol: manifest.protocol, helper: manifest.helper, integrity: "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation", files: files.map(({ path: file, size, sha256 }) => ({ path: file, size, sha256 })) };
   await writeFile(path.join(bundle, "app-pilot-native-assets.json"), JSON.stringify(manifest)); await writeFile(path.join(bundle, "app-pilot-build-metadata.json"), JSON.stringify(metadata));
   t.after(() => rm(root, { recursive: true, force: true })); return { root, bundle, manifest, metadata, executable: path.join(bundle, "AppPilot.Helper.exe"), bytes };
@@ -52,7 +52,7 @@ test("a built package bundle validates against its own manifest and build metada
   try { await lstat(executable); } catch { t.skip("native/artifacts/win-x64 is not built in this checkout"); return; }
   const { manifest } = await validateNativeBundle(executable, packageRoot);
   assert.equal(manifest.platform, "win-x64");
-  assert.equal(manifest.sdk, "10.0.404");
+  assert.equal(manifest.sdk, "10.0.405");
   assert.equal(manifest.helper, "AppPilot.Helper.exe");
   assert.equal(manifest.files.filter(file => file.kind === "helper").length, 1);
 });

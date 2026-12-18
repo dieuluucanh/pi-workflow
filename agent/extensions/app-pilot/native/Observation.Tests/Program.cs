@@ -122,7 +122,7 @@ internal static class Program
         var buttonRect = button.Current.BoundingRectangle;
         int bx = (int)(buttonRect.Left + buttonRect.Width / 2), by = (int)(buttonRect.Top + buttonRect.Height / 2);
         Run(new InputRequest("click", Frame(Fresh()), bx, by));
-        var effect = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Fixture effects")) ?? throw new Exception("fixture effect label unavailable");
+        var effect = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "fixture-effects")) ?? throw new Exception("fixture effect label unavailable");
         await ReadEffect(effect, "clicks=1", "click did not reach the fixture button");
         Run(new InputRequest("drag", Frame(Fresh()), bx, by, (int)(window.Bounds.X + window.Bounds.Width - 45), (int)(window.Bounds.Y + window.Bounds.Height - 45)));
         await ReadEffect(effect, "drag=done", "drag did not reach the fixture button");
@@ -364,15 +364,17 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        // Child modes speak only their own bounded protocol/markers. Dispatching them before
+        // the shared source-test preamble keeps their stdout parseable by the parent.
+        if (args.Length >= 1 && args[0] == "--crash-worker") return NativeCrashFixture.RunWorker(args);
+        if (args.Length == 1 && args[0] == "--guardian-idle-worker") return NativeCrashFixture.RunIdleWorker();
+        if (args.Length == 1 && args[0] == "--lease-abandon-worker") return DesktopOwnershipTests.RunAbandonWorker();
+        if (args.Length == 1 && args[0] == "--lease-contender") return DesktopOwnershipTests.RunContenderWorker();
         try { TestAuthenticatedGrantGoldenVector(); TestNativeObservationAuthorizationSource(); TestPixelClassification(); TestCaptureFidelity(); TestInjectableAuthenticatedDispatcher(); TestObservationAttackCases(); }
         catch (Exception ex) { Console.Error.WriteLine($"FAIL: native grant verifier source test: {ex.Message}"); return 1; }
         if (args.Length == 1 && args[0] == "--source-only") return 0;
         if (args.Length == 2 && args[0] == "--fidelity") return Fidelity(args[1]);
         if (args.Length == 3 && args[0] == "--native-crash-fixture") return await NativeCrashFixture.RunAsync(args[1], args[2]);
-        if (args.Length >= 1 && args[0] == "--crash-worker") return NativeCrashFixture.RunWorker(args);
-        if (args.Length == 1 && args[0] == "--guardian-idle-worker") return NativeCrashFixture.RunIdleWorker();
-        if (args.Length == 1 && args[0] == "--lease-abandon-worker") return DesktopOwnershipTests.RunAbandonWorker();
-        if (args.Length == 1 && args[0] == "--lease-contender") return DesktopOwnershipTests.RunContenderWorker();
         if (!OperatingSystem.IsWindows()) { Console.WriteLine("SKIP: Windows-only observation fixture"); return 0; }
         bool inputPolicyOnly = args is ["--input-policy-only"];
         bool observeOnly = args is ["--observe-only", _];

@@ -337,6 +337,12 @@ function icacls(args) {
   }
 }
 
+// icacls resolves bare names, not bare numeric SIDs: without the leading `*`
+// it treats `S-1-5-...` as an account name and fails with error 1332.
+function icaclsPrincipal(sid) {
+  return sid.startsWith("*") ? sid : `*${sid}`;
+}
+
 function lockReadOnly(target) {
   if (process.platform === "win32") {
     const sid = currentUserSid();
@@ -345,7 +351,8 @@ function lockReadOnly(target) {
     // fs.accessSync(W_OK) on Windows reads the read-only attribute, not the ACL;
     // set it BEFORE the deny ACE (WA is denied, so chmod afterwards would fail).
     if (!info.isDirectory()) chmodSync(target, 0o444);
-    icacls([target, "/deny", info.isDirectory() ? `${sid}:(OI)(CI)(WD,AD,WEA,WA)` : `${sid}:(WD,AD,WEA,WA)`]);
+    const principal = icaclsPrincipal(sid);
+    icacls([target, "/deny", info.isDirectory() ? `${principal}:(OI)(CI)(WD,AD,WEA,WA)` : `${principal}:(WD,AD,WEA,WA)`]);
     return;
   }
   const info = lstatSync(target);
@@ -356,7 +363,7 @@ function unlockWritable(target) {
   try {
     if (process.platform === "win32") {
       const sid = currentUserSid();
-      if (sid) spawnSync("icacls", [target, "/remove:d", sid], { encoding: "utf8", windowsHide: true });
+      if (sid) spawnSync("icacls", [target, "/remove:d", icaclsPrincipal(sid)], { encoding: "utf8", windowsHide: true });
       if (!lstatSync(target).isDirectory()) chmodSync(target, 0o666);
       return;
     }

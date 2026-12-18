@@ -55,7 +55,21 @@ function binding(overrides: Partial<JournalBinding> = {}): JournalBinding {
 async function tempRoot(t: { after(fn: () => Promise<void> | void): void }): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "app-pilot-journal-native-"));
   t.after(() => rm(root, { recursive: true, force: true }));
+  // The protected-store tests require an owner-only root. A shared temp directory may
+  // inherit write grants for other principals, which the host correctly refuses, so
+  // establish the documented precondition explicitly rather than assuming it.
+  if (process.platform === "win32") {
+    const sid = await currentUserSid();
+    await execFileAsync("icacls", [root, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`]);
+  }
   return root;
+}
+
+async function currentUserSid(): Promise<string> {
+  const { stdout } = await execFileAsync("whoami", ["/user", "/fo", "csv", "/nh"]);
+  const sid = /"(S-1-5-[\d-]+)"/u.exec(stdout)?.[1];
+  assert.ok(sid, "the current user SID is resolvable");
+  return sid;
 }
 async function rejectsCode(promise: Promise<unknown>, code: string): Promise<void> {
   await assert.rejects(promise, (error: unknown) => {
@@ -91,6 +105,19 @@ test("host probe reports the local NTFS tuple and all four primitives", timeout,
     assert.equal(native.kind, "win32");
     assert.equal(native.description.lockFilePersistent, true);
     assert.equal(native.description.ownerAclVerified, false);
+  } finally { await native.close?.(); }
+});
+
+test("a foreign read-only ACE is not a write grant", timeout, async (t) => {
+  const root = await tempRoot(t);
+  const sid = await currentUserSid();
+  // Replace inheritance with an explicit owner ACE plus a foreign principal that has
+  // only read/execute. Read bits (FILE_READ_DATA, FILE_READ_ATTRIBUTES) must never be
+  // classified as a write grant.
+  await execFileAsync("icacls", [root, "/inheritance:r", "/grant:r", `*${sid}:(OI)(CI)F`, "*S-1-1-0:(OI)(CI)(RX)"]);
+  const native = port(root);
+  try {
+    assert.deepEqual(await native.verifyOwnerAcl?.(root), { verified: true, code: "OWNER_ONLY_DACL" });
   } finally { await native.close?.(); }
 });
 

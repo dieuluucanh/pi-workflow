@@ -21,7 +21,7 @@ function files(root: string, relative = ""): string[] {
 /** The target tuple comes from the one selector table; no other build target exists. */
 export function buildNative(options: NativeBuildOptions): { status: number; message: string } {
   const selection = selectNativePlatform({ platform: options.platform, arch: options.arch });
-  if (!selection.available) return { status: 2, message: `AppPilot native publish target is ${selection.code}; build requires Windows x64 and pinned .NET SDK 10.0.404.` };
+  if (!selection.available) return { status: 2, message: `AppPilot native publish target is ${selection.code}; build requires Windows x64 and the pinned .NET SDK.` };
   const target = selection.descriptor;
   const run = options.run ?? spawnSync;
   const version = run("dotnet", ["--version"], { cwd: options.cwd, encoding: "utf8", shell: false } as SpawnSyncOptions);

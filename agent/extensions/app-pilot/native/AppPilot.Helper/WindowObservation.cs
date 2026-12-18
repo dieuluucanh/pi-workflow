@@ -462,7 +462,8 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
     internal static WindowEntry ValidateCurrent(WindowIdentity expected)
     {
         var current = Describe(new IntPtr(expected.Handle));
-        if (current is null || current.Identity.ProcessId != expected.ProcessId || current.Identity.ProcessStartUtcTicks != expected.ProcessStartUtcTicks || current.Identity.App.CanonicalId != expected.App.CanonicalId) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
+        if (current is null || current.Identity.ProcessId != expected.ProcessId || current.Identity.ProcessStartUtcTicks != expected.ProcessStartUtcTicks ||
+            !StringComparer.OrdinalIgnoreCase.Equals(current.Identity.App.CanonicalId, expected.App.CanonicalId)) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
         return current;
     }
     private static PhysicalRect GetRect(IntPtr hwnd) { if (!GetWindowRect(hwnd, out var r) || r.Right <= r.Left || r.Bottom <= r.Top) throw new InvalidOperationException("WINDOW_GEOMETRY_UNVERIFIABLE"); return new PhysicalRect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top); }

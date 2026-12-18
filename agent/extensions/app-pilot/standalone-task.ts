@@ -215,6 +215,29 @@ export type AppPilotStandaloneDiagnostics = Readonly<{
 
 export type AppPilotStandalonePostcondition = Readonly<{ stepId: string; receiptId: string; state: "verified" | "failed" | "unverified" | "delivered" }>;
 
+export const APP_PILOT_DIRECT_RECORD_VERSION = 1 as const;
+export const APP_PILOT_DIRECT_RECORD_MAX = 32 as const;
+export type AppPilotDirectAttempt = Readonly<{
+  version: typeof APP_PILOT_DIRECT_RECORD_VERSION;
+  sequence: number;
+  action: string;
+  operation: string;
+  /** Whether anything was sent; an uncertain delivery is never reported as delivered. */
+  dispatch: "not-dispatched" | "delivered" | "uncertain";
+  /** A hit is only recorded when the host's own click read-back proved the target hit. */
+  targetHit: "hit" | "not-delivered" | "unknown";
+  effect: "verified" | "failed" | "unverified" | "not-applicable";
+  /** A direct run has no sealed goal; delivery never projects a verified goal. */
+  goal: "unknown";
+  code: string;
+  at: number;
+}>;
+export type AppPilotDirectRecord = Readonly<{
+  version: typeof APP_PILOT_DIRECT_RECORD_VERSION;
+  attempts: readonly AppPilotDirectAttempt[];
+  goal: Readonly<{ outcome: "unknown" | "partial"; detail: string }>;
+}>;
+
 export type AppPilotStandaloneReport = Readonly<{
   version: typeof APP_PILOT_STANDALONE_SERVICE_VERSION;
   status: string;
@@ -232,6 +255,10 @@ export type AppPilotStandaloneReport = Readonly<{
   receipts: readonly AppPilotEffectReceipt[];
   postconditions: readonly AppPilotStandalonePostcondition[];
   postcondition: AppPilotStandalonePostcondition | null;
+  /** Goal outcome is never inferred from delivery alone; capture/delivered steps stay partial. */
+  goal: Readonly<{ outcome: "verified" | "partial" | "failed" | "unknown"; verifiedSteps: number; deliveredUnverifiedSteps: number; detail: string }>;
+  /** Host-owned record for the planless/direct path, which has no sealed goal to project. */
+  direct: AppPilotDirectRecord;
   outcome: string;
   remainingSteps: readonly string[];
 }>;
@@ -292,6 +319,12 @@ export class AppPilotStandaloneTaskService {
   /** Host-recorded postconditions bound to one exact receipt/step; a model claim is never accepted. */
   readonly #postconditions = new Map<string, AppPilotStandalonePostcondition>();
   #lastPostcondition: AppPilotStandalonePostcondition | null = null;
+  /** Per-step completion provenance; delivery-only completion is never counted as verified. */
+  #verifiedStepCount = 0;
+  #deliveredStepCount = 0;
+  /** Bounded host-owned record of the direct path; never mints a goal or authority. */
+  readonly #directAttempts: AppPilotDirectAttempt[] = [];
+  #directSequence = 0;
   readonly #receipts: AppPilotEffectReceipt[] = [];
   #cooldownUntil = 0;
   #cooldownReason = "";
@@ -451,18 +484,67 @@ export class AppPilotStandaloneTaskService {
     this.#lastPostcondition = recorded;
   }
 
+  /**
+   * Record one direct (planless) attempt. Dispatch, target hit and effect stay
+   * separate, the record is bounded, and the goal is always `unknown`: a direct
+   * run has no sealed goal, so neither delivery nor a target hit can verify one.
+   */
+  noteDirectAttempt(input: Readonly<{ action: string; operation?: string; delivery: "not-delivered" | "no-input" | "delivered" | "uncertain"; postcondition?: "verified" | "failed" | "unverified" | "not-applicable"; code?: string }>): AppPilotDirectAttempt {
+    const bounded = (value: unknown, fallback: string): string => typeof value === "string" && value.length > 0 && value.length <= 64 ? value.replace(/[^A-Za-z0-9_.:-]/gu, "_") : fallback;
+    const dispatch: AppPilotDirectAttempt["dispatch"] = input.delivery === "delivered" ? "delivered" : input.delivery === "uncertain" ? "uncertain" : "not-dispatched";
+    const effect: AppPilotDirectAttempt["effect"] = input.postcondition ?? "not-applicable";
+    const action = bounded(input.action, "unknown");
+    const attempt: AppPilotDirectAttempt = Object.freeze({
+      version: APP_PILOT_DIRECT_RECORD_VERSION,
+      sequence: ++this.#directSequence,
+      action,
+      operation: bounded(input.operation ?? input.action, "unknown"),
+      dispatch,
+      targetHit: dispatch === "delivered" ? (action === "click" && effect === "verified" ? "hit" : "unknown") : "not-delivered",
+      effect,
+      goal: "unknown",
+      code: bounded(input.code, dispatch === "delivered" ? "DELIVERED" : "INPUT_BLOCKED"),
+      at: this.#now(),
+    });
+    this.#directAttempts.push(attempt);
+    if (this.#directAttempts.length > APP_PILOT_DIRECT_RECORD_MAX) this.#directAttempts.splice(0, this.#directAttempts.length - APP_PILOT_DIRECT_RECORD_MAX);
+    return attempt;
+  }
+
+  #directRecord(): AppPilotDirectRecord {
+    const attempts = Object.freeze([...this.#directAttempts]);
+    const anyVerified = attempts.some((attempt) => attempt.effect === "verified");
+    return Object.freeze({
+      version: APP_PILOT_DIRECT_RECORD_VERSION,
+      attempts,
+      goal: Object.freeze({
+        outcome: anyVerified ? "partial" as const : "unknown" as const,
+        detail: anyVerified
+          ? "a direct attempt verified its own effect; a direct run has no sealed goal, so the goal stays unverified"
+          : "a direct run has no sealed goal; delivery and target hit never project a verified goal",
+      }),
+    });
+  }
+
   /** Complete only on verified, or delivered for a capture-only observe/capture step. */
   completeStep(stepId: string): AppPilotStandaloneResult<AppPilotPlanProgress> {
     if (!this.#plan || !this.#progress) return refusal("PLAN_MISSING", "no sealed plan exists");
     const recorded = this.#postconditions.get(stepId);
+    const receipt = recorded ? this.#receipts.find((candidate) => candidate.receiptId === recorded.receiptId) : undefined;
     const step = this.#plan.steps.find((candidate) => candidate.stepId === stepId);
     const captureOnly = !!step && step.effectCeiling.length === 1 && step.effectCeiling[0] === "capture" && step.actionCeiling.every((action) => action === "observe" || action === "capture");
     // Text entry cannot always be read back (custom-drawn controls). A delivered keystroke
-    // batch may complete a type/chord-only step as unverified; a click or a mixed step still
-    // needs the host-verified postcondition.
+    // batch may complete a type/chord/wait-only step as unverified; a click or a mixed step
+    // still needs the host-verified postcondition.
     const inputOnly = !!step && step.actionCeiling.every((action) => action === "type" || action === "chord" || action === "wait" || action === "observe");
-    const accepted = !!recorded && recorded.stepId === stepId && this.#receipts.some((receipt) => receipt.receiptId === recorded.receiptId) && (recorded.state === "verified" || (recorded.state === "delivered" && (captureOnly || inputOnly)));
-    if (!accepted) return refusal("POSTCONDITION_UNVERIFIED", captureOnly || inputOnly ? "this step needs a host-recorded delivered or verified postcondition; receipt and postcondition stay separate" : "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
+    // A delivered observe receipt can never stand in for a typing step: only the receipt's
+    // own effect/operation may justify delivery-only completion.
+    const deliveryBacksStep = !!receipt && (captureOnly
+      ? receipt.effect === "capture"
+      : inputOnly && receipt.effect === "native-action" && (receipt.operation === "type" || receipt.operation === "chord" || receipt.operation === "wait"));
+    const accepted = !!recorded && recorded.stepId === stepId && !!receipt && (recorded.state === "verified" || (recorded.state === "delivered" && deliveryBacksStep));
+    if (!accepted) return refusal("POSTCONDITION_UNVERIFIED", captureOnly || inputOnly ? "this step needs a host-recorded delivered or verified postcondition from the step's own action; receipt and postcondition stay separate" : "a step is never completed without a host-recorded verified postcondition; receipt and postcondition stay separate");
+    if (recorded.state === "verified") this.#verifiedStepCount += 1; else this.#deliveredStepCount += 1;
     this.#postconditions.delete(stepId);
     this.#invalidateSession();
     const completed = completeAppPilotPlanStep(this.#progress, this.#plan, stepId, this.#now());
@@ -654,6 +736,15 @@ export class AppPilotStandaloneTaskService {
 
   report(): AppPilotStandaloneReport {
     const plan = this.#plan;
+    const goalOutcome: "verified" | "partial" | "failed" | "unknown" = !plan ? "unknown"
+      : this.#progress?.status === "completed" ? (this.#deliveredStepCount > 0 ? "partial" : "verified")
+        : this.#progress?.status === "failed" ? "failed"
+          : this.#progress?.status === "cancelled" ? (this.#verifiedStepCount + this.#deliveredStepCount > 0 ? "partial" : "unknown")
+            : "unknown";
+    const goalDetail = goalOutcome === "verified" ? "every completed step had a host-verified postcondition"
+      : goalOutcome === "partial" ? "some steps completed on delivery only; their effects remain unverified"
+        : goalOutcome === "failed" ? "the plan failed; delivered effects may still be unverified"
+          : plan ? "the plan has not reached a conclusive goal state" : "no sealed plan exists";
     return Object.freeze({
       version: APP_PILOT_STANDALONE_SERVICE_VERSION,
       status: this.#phase,
@@ -670,6 +761,8 @@ export class AppPilotStandaloneTaskService {
       receipts: Object.freeze([...this.#receipts]),
       postconditions: Object.freeze([...this.#postconditions.values()]),
       postcondition: this.#lastPostcondition,
+      goal: Object.freeze({ outcome: goalOutcome, verifiedSteps: this.#verifiedStepCount, deliveredUnverifiedSteps: this.#deliveredStepCount, detail: goalDetail }),
+      direct: this.#directRecord(),
       outcome: this.#lastOutcome,
       remainingSteps: Object.freeze(this.#progress?.remainingStepIds ?? []),
     });

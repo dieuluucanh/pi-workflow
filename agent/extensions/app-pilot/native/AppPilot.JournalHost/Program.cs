@@ -262,7 +262,11 @@ internal static class Program
             if (!GetAclInformation(dacl, out var info, (uint)Marshal.SizeOf<AclSizeInformation>(), 2)) return new(false, owner, "DACL_UNREADABLE");
             if (info.AceCount == 0) return new(false, owner, "DACL_EMPTY");
             var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { owner, "S-1-5-18", "S-1-5-32-544", "S-1-5-19", "S-1-5-20" };
-            const uint writeBits = 0x1 | 0x2 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x10000;
+            // Mutating rights only. 0x1 (FILE_READ_DATA / FILE_LIST_DIRECTORY) and 0x80
+            // (FILE_READ_ATTRIBUTES) are part of ordinary read/execute access and must never
+            // classify a foreign principal as a write grant. Include DELETE_CHILD, DELETE,
+            // WRITE_DAC and WRITE_OWNER, which are mutating even when data write is absent.
+            const uint writeBits = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000;
             for (uint i = 0; i < info.AceCount; i++)
             {
                 if (!GetAce(dacl, i, out var ace) || ace == IntPtr.Zero) return new(false, owner, "DACL_UNREADABLE");

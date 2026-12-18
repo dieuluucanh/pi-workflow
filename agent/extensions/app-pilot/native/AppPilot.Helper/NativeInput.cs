@@ -213,7 +213,12 @@ internal sealed class NativeInput
         _platform.EnsureSafeDesktop(frame.Target);
         _platform.EnsureNoUnapprovedModal(frame.Target);
         var current = _platform.Current(frame.Target);
-        if (current is null || current.Identity != frame.Target) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
+        // A canonical app id is a Windows path or package identity: compare it case-insensitively,
+        // exactly as enumeration and the authenticated dispatcher do. The record's default
+        // equality is case-sensitive and would reject the same live target on casing alone.
+        if (current is null || current.Identity.Handle != frame.Target.Handle || current.Identity.ProcessId != frame.Target.ProcessId ||
+            current.Identity.ProcessStartUtcTicks != frame.Target.ProcessStartUtcTicks ||
+            !StringComparer.OrdinalIgnoreCase.Equals(current.Identity.App.CanonicalId, frame.Target.App.CanonicalId)) throw new InvalidOperationException("STALE_OR_REUSED_WINDOW_HANDLE");
         if (!current.Visible || current.Minimized || current.Cloaked || (!allowForegroundDrift && !current.Foreground)) throw new InvalidOperationException("FOREGROUND_OR_WINDOW_STATE_DRIFT");
         if (current.Bounds != frame.Bounds || current.Monitor?.DpiX != frame.DpiX || current.Monitor?.DpiY != frame.DpiY) throw new InvalidOperationException("INPUT_GEOMETRY_CHANGED");
         if (!allowForegroundDrift) _platform.EnsureInteractionSurface(current, request);

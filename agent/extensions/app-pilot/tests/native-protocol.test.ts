@@ -286,11 +286,11 @@ test("production guardian client validates native READY identity/casing and boun
   await assert.rejects(startGuardian("session-5", "d".repeat(64), 88, failedRegistration), /EMERGENCY_HOTKEY_REGISTRATION_FAILED/);
   assert.equal(failedRegistration.killed, true, "global emergency-stop registration failure is reported and helper guardian is discarded");
   const mismatch = new FakeGuardianChild(true);
-  await assert.rejects(startGuardian("session-5", "a".repeat(64), 6, mismatch), /version, identity or fields mismatch/);
+  await assert.rejects(startGuardian("session-5", "a".repeat(64), 6, mismatch), /GUARDIAN_REPLY_/);
   assert.equal(mismatch.killed, true);
   for (const fault of ["generation", "tag", "pid", "start", "worker"]) {
     const badReady = new FakeGuardianChild(false, false, false, false, false, false, fault);
-    await assert.rejects(startGuardian("session-5", "a".repeat(64), 82, badReady), /version, identity or fields mismatch|READY identity\/casing mismatch/);
+    await assert.rejects(startGuardian("session-5", "a".repeat(64), 82, badReady), /GUARDIAN_REPLY_/);
     assert.equal(badReady.killed, true);
   }
   const wrongContext = await startGuardian("session-5", "a".repeat(64), 83, new FakeGuardianChild(false, false, false, false, false, true));
@@ -359,8 +359,8 @@ test("development native build reports unsupported host, missing SDK, and publis
   assert.match(buildNative({ cwd: ".", project: "p", output: "o", platform: "linux", arch: "x64" }).message, /Windows x64/);
   let prepared = false;
   const missing = buildNative({ cwd: ".", project: "p", output: "o", platform: "win32", arch: "x64", prepareOutput: () => { prepared = true; }, run: (() => ({ error: Object.assign(new Error("not found"), { code: "ENOENT" }), status: null, signal: null, pid: 1, output: [] })) as any });
-  assert.equal(missing.status, 2); assert.match(missing.message, /SDK 10\.0\.404/); assert.equal(prepared, false, "missing SDK does not clear generated output");
-  const failed = buildNative({ cwd: ".", project: "p", output: "o", platform: "win32", arch: "x64", run: ((_command: string, args: string[]) => args[0] === "--version" ? { status: 0, stdout: "10.0.404", signal: null, pid: 1, output: [] } : { status: 1, signal: null, pid: 1, output: [] }) as any });
+  assert.equal(missing.status, 2); assert.match(missing.message, /SDK 10\.0\.405/); assert.equal(prepared, false, "missing SDK does not clear generated output");
+  const failed = buildNative({ cwd: ".", project: "p", output: "o", platform: "win32", arch: "x64", run: ((_command: string, args: string[]) => args[0] === "--version" ? { status: 0, stdout: "10.0.405", signal: null, pid: 1, output: [] } : { status: 1, signal: null, pid: 1, output: [] }) as any });
   assert.equal(failed.status, 1); assert.match(failed.message, /publish failed/);
 });
 

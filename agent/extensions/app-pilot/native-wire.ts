@@ -155,27 +155,44 @@ export type GuardianIdentity = { version: typeof NATIVE_PROTOCOL_VERSION; owner:
 export type GuardianReply = { version: typeof NATIVE_PROTOCOL_VERSION; status: "ready" | "alive" | "armed" | "shielded" | "stopped" | "error"; code: string; owner: string; session: string; generation: number; tag?: string; held?: number; consumedSequence?: number; action?: string; frameId?: string; grantSequence?: number; payloadDigest?: string; guardianPid?: number; guardianStartUtcTicks?: string; ownerStartUtcTicks?: string; workerStartUtcTicks?: string };
 export function decodeGuardianReply(bytes: Buffer, identity: GuardianIdentity): GuardianReply {
   const v = json(bytes, "guardian reply");
-  const fail = (): never => { throw new ProtocolError("guardian reply version, identity or fields mismatch"); };
+  // Each refusal is a closed, bounded code so a startup failure names the exact field
+  // instead of collapsing into one generic identity mismatch.
+  const fail = (code: string): never => { throw new ProtocolError(code); };
   const base = ["version", "status", "code", "owner", "session", "generation"];
-  if (!object(v) || v.version !== NATIVE_PROTOCOL_VERSION || v.owner !== identity.owner || v.session !== identity.session || v.generation !== identity.generation || !closedCode(v.code)) return fail();
+  if (!object(v)) return fail("GUARDIAN_REPLY_MALFORMED");
+  if (v.version !== NATIVE_PROTOCOL_VERSION) return fail("GUARDIAN_REPLY_VERSION_MISMATCH");
+  if (v.owner !== identity.owner) return fail("GUARDIAN_REPLY_OWNER_MISMATCH");
+  if (v.session !== identity.session) return fail("GUARDIAN_REPLY_SESSION_MISMATCH");
+  if (v.generation !== identity.generation) return fail("GUARDIAN_REPLY_GENERATION_MISMATCH");
+  if (!closedCode(v.code)) return fail("GUARDIAN_REPLY_CODE_INVALID");
   switch (v.status) {
     case "ready":
-      if (!fields(v, [...base, "tag", "guardianPid", "guardianStartUtcTicks", "ownerStartUtcTicks", "workerStartUtcTicks"]) || v.code !== "GUARDIAN_READY" || !tag(v.tag) || !safePositive(v.guardianPid, 0x7fffffff) || !nativeTicksString(v.guardianStartUtcTicks) || !nativeTicksString(v.ownerStartUtcTicks) || v.workerStartUtcTicks !== identity.workerStartUtcTicks) return fail();
+      if (!fields(v, [...base, "tag", "guardianPid", "guardianStartUtcTicks", "ownerStartUtcTicks", "workerStartUtcTicks"])) return fail("GUARDIAN_REPLY_FIELDS_MISMATCH");
+      if (v.code !== "GUARDIAN_READY") return fail("GUARDIAN_REPLY_CODE_INVALID");
+      if (!tag(v.tag)) return fail("GUARDIAN_REPLY_TAG_INVALID");
+      if (!safePositive(v.guardianPid, 0x7fffffff)) return fail("GUARDIAN_REPLY_PID_INVALID");
+      if (!nativeTicksString(v.guardianStartUtcTicks)) return fail("GUARDIAN_REPLY_GUARDIAN_START_INVALID");
+      if (!nativeTicksString(v.ownerStartUtcTicks)) return fail("GUARDIAN_REPLY_OWNER_START_INVALID");
+      if (v.workerStartUtcTicks !== identity.workerStartUtcTicks) return fail("GUARDIAN_REPLY_WORKER_START_MISMATCH");
       break;
     case "armed":
-      if (!fields(v, [...base, "consumedSequence", "action", "frameId", "grantSequence", "payloadDigest"]) || v.code !== "INPUT_ARMED" || !safePositive(v.consumedSequence) || !text(v.action, 32) || !text(v.frameId, 256) || !safePositive(v.grantSequence, 0x7fffffff) || !hex64(v.payloadDigest)) return fail();
+      if (!fields(v, [...base, "consumedSequence", "action", "frameId", "grantSequence", "payloadDigest"])) return fail("GUARDIAN_REPLY_FIELDS_MISMATCH");
+      if (v.code !== "INPUT_ARMED" || !safePositive(v.consumedSequence) || !text(v.action, 32) || !text(v.frameId, 256) || !safePositive(v.grantSequence, 0x7fffffff) || !hex64(v.payloadDigest)) return fail("GUARDIAN_REPLY_ARMED_INVALID");
       break;
     case "stopped":
-      if (!fields(v, [...base, "held"]) || (v.held !== 0 && !safePositive(v.held, 16))) return fail();
+      if (!fields(v, [...base, "held"])) return fail("GUARDIAN_REPLY_FIELDS_MISMATCH");
+      if (v.held !== 0 && !safePositive(v.held, 16)) return fail("GUARDIAN_REPLY_HELD_INVALID");
       break;
     case "shielded":
-      if (!fields(v, base) || !["SHIELD_ARMED", "SHIELD_DISARMED"].includes(v.code as string)) return fail();
+      if (!fields(v, base)) return fail("GUARDIAN_REPLY_FIELDS_MISMATCH");
+      if (!["SHIELD_ARMED", "SHIELD_DISARMED"].includes(v.code as string)) return fail("GUARDIAN_REPLY_CODE_INVALID");
       break;
     case "alive":
     case "error":
-      if (!fields(v, base) || (v.status === "alive" && v.code !== "GUARDIAN_HEARTBEAT")) return fail();
+      if (!fields(v, base)) return fail("GUARDIAN_REPLY_FIELDS_MISMATCH");
+      if (v.status === "alive" && v.code !== "GUARDIAN_HEARTBEAT") return fail("GUARDIAN_REPLY_CODE_INVALID");
       break;
-    default: return fail();
+    default: return fail("GUARDIAN_REPLY_STATUS_INVALID");
   }
   return v as GuardianReply;
 }

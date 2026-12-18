@@ -13,6 +13,17 @@ internal static class NativeCrashFixture
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool AttachThreadInput(uint attach, uint attachTo, bool doAttach);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] private static extern int GetPackageFamilyName(IntPtr process, ref uint length, System.Text.StringBuilder? name);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
 
     private sealed class FixtureAuthorization(int pid, long start) : IObservationAuthorization, IInputAuthorization
     {
@@ -33,8 +44,8 @@ internal static class NativeCrashFixture
         {
             // Forward an actual tagged SendInput down, then deliberately never return its accepted count.
             uint accepted = _real.Send(records.Take(1).ToArray());
+            if (accepted == 0) { Console.Out.WriteLine($"FIRST_NATIVE_EVENT_REJECTED err={System.Runtime.InteropServices.Marshal.GetLastWin32Error()}"); Console.Out.Flush(); return 0; }
             Console.Out.WriteLine("FIRST_NATIVE_EVENT_FORWARDED"); Console.Out.Flush();
-            if (accepted == 0) return 0;
             Thread.Sleep(Timeout.Infinite);
             return accepted;
         }
@@ -47,6 +58,7 @@ internal static class NativeCrashFixture
         DesktopOwnershipTests.Run();
         Process? fixture = null; Process? worker = null; Process? guardian = null;
         bool cleanupCertain = false;
+        string stage = "start";
         try
         {
             fixture = Process.Start(new ProcessStartInfo(fixtureExe, "--no-sensitive") { UseShellExecute = false }) ?? throw new InvalidOperationException("FIXTURE_START_FAILED");
@@ -54,11 +66,16 @@ internal static class NativeCrashFixture
             long fixtureStart = fixture.StartTime.ToUniversalTime().Ticks;
             var observation = new WindowObservation(new FixtureAuthorization(fixture.Id, fixtureStart));
             string app = Path.GetFullPath(fixture.MainModule!.FileName!).ToUpperInvariant();
-            var window = observation.Enumerate(app).Single(w => w.Identity.ProcessId == fixture.Id);
-            if (!SetForegroundWindow(new IntPtr(window.Identity.Handle))) throw new InvalidOperationException("FOREGROUND_FIXTURE_FOCUS_FAILED");
-            await Task.Delay(150);
-            if (GetForegroundWindow() != new IntPtr(window.Identity.Handle)) throw new InvalidOperationException("FOREGROUND_FIXTURE_FOCUS_UNCONFIRMED");
-            var frame = observation.Capture(window.Identity);
+            fixture.Refresh();
+            var window = EnumerateFixtureWindow(observation, app, fixture.Id, fixture.MainWindowHandle.ToInt64(), fixtureStart);
+            Console.WriteLine("PASS: crash fixture parent window resolved for exact PID and process lifetime");
+            stage = "foreground";
+            // The disposable fixture owns the screen for this test: topmost removes unrelated
+            // desktop windows from the z-order above it without granting it any authority.
+            SetWindowPos(new IntPtr(window.Identity.Handle), new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002);
+            stage = "capture";
+            var frame = CaptureWithFocus(observation, window.Identity);
+            stage = "button";
             var root = AutomationElement.FromHandle(new IntPtr(window.Identity.Handle));
             var button = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Fixture button")) ?? throw new InvalidOperationException("FIXTURE_BUTTON_UNAVAILABLE");
             var buttonRect = button.Current.BoundingRectangle;
@@ -68,6 +85,7 @@ internal static class NativeCrashFixture
             foreach (var scenario in new[] { (Operation: "chord", OwnerPipeDeath: false), (Operation: "drag", OwnerPipeDeath: false), (Operation: "chord", OwnerPipeDeath: true) })
             {
                 string operation = scenario.Operation;
+                stage = $"scenario-{operation}-{(scenario.OwnerPipeDeath ? "owner-pipe-death" : "worker-kill")}-start";
                 string owner = Guid.NewGuid().ToString("N").PadLeft(64, '0');
                 string session = "native-crash-" + Guid.NewGuid().ToString("N");
                 long generation = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -79,11 +97,13 @@ internal static class NativeCrashFixture
                 long ownerStart = Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks;
                 guardian = Process.Start(new ProcessStartInfo(helperExe, "--input-guardian") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true }) ?? throw new InvalidOperationException("GUARDIAN_START_FAILED");
                 var control = new GuardianControl(NativeWire.Version, "arm", owner, session, generation, Environment.ProcessId, NativeWire.Decimal(ownerStart), worker.Id, NativeWire.Decimal(worker.StartTime.ToUniversalTime().Ticks));
+                stage = $"scenario-{operation}-guardian-handshake";
                 await NativeWire.WriteFrame(guardian.StandardInput.BaseStream, control, NativeWire.MaxGuardianFrame);
                 GuardianReply ready = await ReadReply(guardian.StandardOutput.BaseStream, TimeSpan.FromSeconds(8));
                 if (ready.Status != "ready" || ready.Code != "GUARDIAN_READY" || ready.Tag is null || ready.Version != NativeWire.Version || ready.Owner != owner || ready.Session != session || ready.Generation != generation || ready.GuardianPid != guardian.Id || ready.OwnerStartUtcTicks != control.OwnerStartUtcTicks || ready.WorkerStartUtcTicks != control.WorkerStartUtcTicks) throw new InvalidOperationException($"GUARDIAN_NOT_READY:{ready.Code}");
-                frame = observation.Capture(window.Identity);
+                frame = CaptureWithFocus(observation, window.Identity);
                 (buttonX, buttonY) = ((int)(buttonRect.Left + buttonRect.Width / 2), (int)(buttonRect.Top + buttonRect.Height / 2));
+                stage = $"scenario-{operation}-worker-initial-frame";
                 await WriteFrame(worker.StandardInput.BaseStream, new Frame(1, owner, session, generation, Tag: ready.Tag, WorkerPid: worker.Id, WorkerStartUtcTicks: worker.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), GuardianPid: guardian.Id, GuardianStartUtcTicks: guardian.StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture), X: frame.Bounds.X, Y: frame.Bounds.Y, Width: frame.Bounds.Width, Height: frame.Bounds.Height, DpiX: frame.Monitor!.DpiX, DpiY: frame.Monitor.DpiY, FrameId: frame.FrameId, CapturedAtUtcTicks: frame.CapturedAtUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)));
 
                 string action = operation == "chord" ? "chord" : "drag";
@@ -91,12 +111,24 @@ internal static class NativeCrashFixture
                 var fixtureRequest = operation == "chord" ? new SignedInputPayload("chord", Chord: ["CTRL", "A"]) : new SignedInputPayload("drag", buttonX, buttonY, window.Bounds.X + window.Bounds.Width - 40, window.Bounds.Y + window.Bounds.Height - 40);
                 string fixturePayload = JsonSerializer.Serialize(fixtureRequest, new JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
                 string fixtureDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(fixturePayload))).ToLowerInvariant();
+                stage = $"scenario-{operation}-guardian-arm";
                 await NativeWire.WriteFrame(guardian.StandardInput.BaseStream, control with { Command = "arm-sequence", Sequence = 1, Action = action, FrameId = frameId, GrantSequence = 1, PayloadDigest = fixtureDigest }, NativeWire.MaxGuardianFrame);
                 GuardianReply armed = await ReadReply(guardian.StandardOutput.BaseStream, TimeSpan.FromSeconds(3));
-                if (armed.Status != "armed" || armed.Code != "INPUT_ARMED" || armed.ConsumedSequence != 1 || armed.GrantSequence != 1 || armed.Action != action || armed.FrameId != frameId || armed.PayloadDigest != fixtureDigest) throw new InvalidOperationException("GUARDIAN_ARM_REJECTED");
+                if (armed.Status != "armed" || armed.Code != "INPUT_ARMED" || armed.ConsumedSequence != 1 || armed.GrantSequence != 1 || armed.Action != action || armed.FrameId != frameId || armed.PayloadDigest != fixtureDigest)
+                    throw new InvalidOperationException($"GUARDIAN_ARM_REJECTED(status={armed.Status}, code={armed.Code}, sequence={armed.ConsumedSequence}, grant={armed.GrantSequence}, action={armed.Action == action}, frame={armed.FrameId == frameId}, digest={armed.PayloadDigest == fixtureDigest})");
+                stage = $"scenario-{operation}-worker-arm-frame";
                 await WriteFrame(worker.StandardInput.BaseStream, new Frame(1, owner, session, generation, 1, action, frameId, ready.Tag, GrantSequence: 1, PayloadDigest: fixtureDigest, X: frame.Bounds.X, Y: frame.Bounds.Y, Width: frame.Bounds.Width, Height: frame.Bounds.Height, DpiX: frame.Monitor!.DpiX, DpiY: frame.Monitor.DpiY, CapturedAtUtcTicks: frame.CapturedAtUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                string marker = await worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)) ?? throw new InvalidOperationException("WORKER_DID_NOT_REACH_SEND_BARRIER");
-                if (marker != "FIRST_NATIVE_EVENT_FORWARDED") throw new InvalidOperationException("WORKER_DID_NOT_FORWARD_NATIVE_EVENT");
+                stage = $"scenario-{operation}-barrier";
+                string? marker = await worker.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                if (marker != "FIRST_NATIVE_EVENT_FORWARDED")
+                {
+                    string stderr = ""; string exit = "running"; string guardianState = guardian.HasExited ? $"exited:{guardian.ExitCode}" : "running";
+                    string guardianReply = "";
+                    if (!guardian.HasExited) { try { guardianReply = await guardian.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromMilliseconds(500)) ?? ""; } catch { } }
+                    if (worker.HasExited) { exit = worker.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture); try { stderr = worker.StandardError.ReadToEnd(); } catch { } }
+                    throw new InvalidOperationException($"WORKER_DID_NOT_FORWARD_NATIVE_EVENT(marker={marker ?? "eof"}, exit={exit}, guardian={guardianState}, guardianReply={guardianReply}, stderr={stderr[..Math.Min(160, stderr.Length)]})");
+                }
+                stage = $"scenario-{operation}-effect";
                 await WaitForObservedEffect(root, operation, TimeSpan.FromSeconds(3));
 
                 // Worker is intentionally blocked inside IInputPlatform.Send before returning the accepted count.
@@ -122,13 +154,14 @@ internal static class NativeCrashFixture
                 }
                 worker.Dispose(); worker = null; guardian.Dispose(); guardian = null;
             }
+            stage = "global-stop";
             await TestGlobalEmergencyStop(helperExe);
             Console.WriteLine("PASS: actual worker-process termination; production guardian hooks, ledger, tagged SendInput release, global-stop registration, and cleanup acknowledgement exercised");
             return 0;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"BLOCKED/FAIL: native crash fixture: {ex.GetType().Name}: {ex.Message}");
+            Console.Error.WriteLine($"BLOCKED/FAIL: native crash fixture at [{stage}]: {ex.GetType().Name}: {ex.Message}");
             return 1;
         }
         finally
@@ -183,7 +216,7 @@ internal static class NativeCrashFixture
             int pid = int.Parse(a[1]); long start = long.Parse(a[2]); long hwnd = long.Parse(a[3]);
             string app = Path.GetFullPath(Process.GetProcessById(pid).MainModule!.FileName!).ToUpperInvariant();
             var observer = new WindowObservation(new FixtureAuthorization(pid, start));
-            var identity = observer.Enumerate(app).Single(w => w.Identity.Handle == hwnd).Identity;
+            var identity = EnumerateFixtureWindow(observer, app, pid, hwnd, start).Identity;
             var target = new InputFrame(identity, new PhysicalRect(int.Parse(a[4]), int.Parse(a[5]), int.Parse(a[6]), int.Parse(a[7])), uint.Parse(a[8]), uint.Parse(a[9]), a[10], long.Parse(a[11]));
             using var control = Console.OpenStandardInput();
             var ready = ReadControlFrame(control);
@@ -196,7 +229,9 @@ internal static class NativeCrashFixture
                 ? new InputFrame(identity, new PhysicalRect(armed.X, armed.Y, armed.Width, armed.Height), armed.DpiX, armed.DpiY, armed.FrameId, long.Parse(armed.CapturedAtUtcTicks, System.Globalization.CultureInfo.InvariantCulture))
                 : target;
             InputRequest request = a[12] == "chord" ? new("chord", frame, Chord: ["CTRL", "A"]) : new("drag", frame, int.Parse(a[13]), int.Parse(a[14]), frame.Bounds.X + frame.Bounds.Width - 40, frame.Bounds.Y + frame.Bounds.Height - 40);
-            _ = DispatchSignedInput(request, binding, new FirstEventBarrierPlatform());
+            ForceForeground(new IntPtr(hwnd));
+            var dispatch = DispatchSignedInput(request, binding, new FirstEventBarrierPlatform());
+            Console.Out.WriteLine($"WORKER_DISPATCH_RETURNED:{dispatch.Delivery}:{dispatch.Code}"); Console.Out.Flush();
             return 3; // Reaching this means the barrier unexpectedly returned.
         }
         catch { return 4; }
@@ -232,6 +267,76 @@ internal static class NativeCrashFixture
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < timeout) { p.Refresh(); if (p.HasExited) throw new InvalidOperationException("FIXTURE_EXITED_EARLY"); if (p.MainWindowHandle != IntPtr.Zero) return; await Task.Delay(100); }
         throw new TimeoutException("FIXTURE_WINDOW_NOT_READY");
+    }
+
+    /// <summary>
+    /// A background task process is subject to the foreground lock, so a bare
+    /// SetForegroundWindow is best-effort. Attach to the current foreground thread for the
+    /// duration of the bounded focus attempt, then detach.
+    /// </summary>
+    private static bool ForceForeground(IntPtr hwnd)
+    {
+        var foreground = GetForegroundWindow();
+        uint foregroundThread = foreground == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, out _);
+        uint currentThread = GetCurrentThreadId();
+        bool attached = foregroundThread != 0 && foregroundThread != currentThread && AttachThreadInput(currentThread, foregroundThread, true);
+        try
+        {
+            ShowWindow(hwnd, 9);
+            return SetForegroundWindow(hwnd) && GetForegroundWindow() == hwnd;
+        }
+        finally { if (attached) AttachThreadInput(currentThread, foregroundThread, false); }
+    }
+
+    /// <summary>Capture requires both foreground and a clear z-order; retry the bounded focus
+    /// attempt instead of failing on a transient focus change from another desktop window.</summary>
+    private static CapturedFrame CaptureWithFocus(WindowObservation observation, WindowIdentity window)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(20))
+        {
+            ForceForeground(new IntPtr(window.Handle));
+            try { return observation.Capture(window); }
+            catch (InvalidOperationException ex) when (ex.Message is "FOREGROUND_DRIFT" or "WINDOW_OCCLUDED") { Thread.Sleep(100); }
+        }
+        throw new InvalidOperationException("CAPTURE_SURFACE_NOT_STABLE");
+    }
+
+    /// <summary>
+    /// A main handle can exist before the window is eligible for exact native discovery
+    /// (visible, titled, unminimised, uncloaked, bounded geometry). Retry the same exact
+    /// filter instead of accepting a nearby window or failing on the first race.
+    /// </summary>
+    private static WindowEntry EnumerateFixtureWindow(WindowObservation observation, string app, int processId, long handle, long start)
+    {
+        var deadline = Stopwatch.StartNew();
+        int lastCount = 0; string lastError = "";
+        while (deadline.Elapsed < TimeSpan.FromSeconds(8))
+        {
+            WindowEntry[] all;
+            try { all = observation.EnumerateProcess(app, processId, start).ToArray(); lastCount = all.Length; }
+            catch (InvalidOperationException ex) { lastError = ex.Message; Thread.Sleep(100); continue; }
+            var matches = all.Where(w => w.Identity.ProcessId == processId && (handle == 0 || w.Identity.Handle == handle)).ToArray();
+            if (matches.Length == 1) return matches[0];
+            if (matches.Length > 1) throw new InvalidOperationException("FIXTURE_WINDOW_AMBIGUOUS");
+            Thread.Sleep(100);
+        }
+        long liveStart = 0; string liveApp = ""; string package = "unavailable";
+        try {
+            using var live = Process.GetProcessById(processId);
+            liveStart = live.StartTime.ToUniversalTime().Ticks;
+            liveApp = Path.GetFullPath(live.MainModule!.FileName!).ToUpperInvariant();
+            uint length = 0;
+            int rc = GetPackageFamilyName(live.Handle, ref length, null);
+            package = rc == 15700 ? "none" : $"rc={rc},length={length}";
+        } catch { }
+        string surface = "unavailable";
+        try {
+            var hwnd = new IntPtr(handle);
+            int cloaked = 0; int cloakedRc = DwmGetWindowAttribute(hwnd, 14, out cloaked, sizeof(int));
+            surface = $"visible={IsWindowVisible(hwnd)},iconic={IsIconic(hwnd)},title={GetWindowTextLength(hwnd)},owner={GetWindow(hwnd, 4) != IntPtr.Zero},cloaked={cloakedRc}:{cloaked}";
+        } catch { }
+        throw new InvalidOperationException($"FIXTURE_WINDOW_NOT_ENUMERABLE(pid={processId}, handle={handle}, enumerated={lastCount}, start={(start == liveStart ? "same" : $"expected={start},live={liveStart}")}, app={(string.Equals(app, liveApp, StringComparison.OrdinalIgnoreCase) ? "same" : "different")}, package={package}, surface=[{surface}]{(lastError.Length > 0 ? $", error={lastError}" : "")})");
     }
     private static async Task WaitForObservedKeyUp(AutomationElement root, TimeSpan timeout)
     {

@@ -183,6 +183,8 @@ test("capture-only steps complete on delivered, while a mixed step with a delive
   assert.equal(completed.ok, true);
   assert.equal(captureOnly.service.report().status, "completed");
   assert.equal(captureOnly.service.report().postcondition?.state, "delivered");
+  assert.equal(captureOnly.service.report().goal.outcome, "partial", "a delivered capture is never a verified goal");
+  assert.equal(captureOnly.service.report().goal.deliveredUnverifiedSteps, 1);
 
   const mixed = setup();
   const mixedStep = { stepId: "step-mixed", targetIntent: "Observe and click.", expectedPostconditions: ["Result is visible"], actionCeiling: ["observe", "click"], effectCeiling: ["capture", "native-action"], timeCeilingMs: 30_000 };
@@ -198,6 +200,38 @@ test("capture-only steps complete on delivered, while a mixed step with a delive
   const refused = mixed.service.completeStep("step-mixed");
   assert.equal(refused.ok, false);
   if (!refused.ok) assert.equal(refused.code, "POSTCONDITION_UNVERIFIED");
+});
+
+test("a delivered observe cannot complete a typing step; only the step's own delivered input can", async () => {
+  const fixture = setup();
+  const step = { stepId: "step-typed", targetIntent: "Observe then type.", expectedPostconditions: ["Text is visible"], actionCeiling: ["observe", "type"], effectCeiling: ["capture", "native-action"], timeCeilingMs: 30_000 };
+  assert.equal(fixture.service.propose(planInput({ steps: [step], timeCeilingMs: 30_000 })).ok, true);
+  assert.equal((await fixture.service.approve({ kind: "scope" })).ok, true);
+  assert.equal((await fixture.service.approve({ kind: "plan" })).ok, true);
+  assert.equal(fixture.service.startStep("step-typed").ok, true);
+
+  const observe = fixture.service.gateEffect({ effect: "capture", operation: "observe" });
+  assert.equal(observe.ok, true);
+  const observeReceipt = observe.ok ? observe.value.receipt?.receiptId : undefined;
+  assert.ok(observeReceipt);
+  fixture.service.notePostcondition(observeReceipt!, "step-typed", "delivered");
+  const observeOnly = fixture.service.completeStep("step-typed");
+  assert.equal(observeOnly.ok, false, "a delivered observe does not stand in for the typing step");
+
+  const text = { action: "type" as const, text: "alpha" };
+  const canonical = canonicalEffectAction(fixture.service.plan!, "native-action", "type", "step-typed", text);
+  assert.ok(canonical);
+  assert.equal((await fixture.service.proposeEffect({ effect: "native-action", operation: "type", exactAction: canonical, input: text })).ok, true);
+  const typed = fixture.service.gateEffect({ effect: "native-action", operation: "type", input: text });
+  assert.equal(typed.ok, true);
+  const typeReceipt = typed.ok ? typed.value.receipt?.receiptId : undefined;
+  assert.ok(typeReceipt);
+  fixture.service.notePostcondition(typeReceipt!, "step-typed", "delivered");
+  assert.equal(fixture.service.completeStep("step-typed").ok, true);
+  const report = fixture.service.report();
+  assert.equal(report.goal.outcome, "partial");
+  assert.equal(report.goal.deliveredUnverifiedSteps, 1);
+  assert.equal(report.goal.verifiedSteps, 0);
 });
 
 function ics(value: boolean): void { assert.equal(value, true); }
@@ -518,4 +552,46 @@ test("a live target change after plan approval refuses with TARGET_APPROVAL_STAL
   const stale = fixture.service.gateEffect({ effect: "capture", operation: "observe", stepId: "step-open" });
   assert.equal(stale.ok, false);
   if (!stale.ok) assert.equal(stale.code, "TARGET_APPROVAL_STALE");
+});
+
+test("a direct run records dispatch, target hit and effect separately and never projects a verified goal", () => {
+  const { service } = setup();
+  assert.deepEqual(service.report().direct, {
+    version: 1,
+    attempts: [],
+    goal: { outcome: "unknown", detail: "a direct run has no sealed goal; delivery and target hit never project a verified goal" },
+  });
+
+  const delivered = service.noteDirectAttempt({ action: "click", operation: "click", delivery: "delivered", postcondition: "unverified", code: "DELIVERED" });
+  assert.deepEqual([delivered.sequence, delivered.dispatch, delivered.targetHit, delivered.effect, delivered.goal], [1, "delivered", "unknown", "unverified", "unknown"]);
+  assert.equal(delivered.at, 1_000);
+
+  const hit = service.noteDirectAttempt({ action: "click", operation: "click", delivery: "delivered", postcondition: "verified", code: "TARGET_HIT" });
+  assert.equal(hit.targetHit, "hit", "only a host-verified click read-back records a hit");
+  assert.equal(hit.goal, "unknown", "a target hit is not a goal");
+
+  const typed = service.noteDirectAttempt({ action: "type", operation: "type", delivery: "delivered", postcondition: "verified", code: "TEXT_CONFIRMED" });
+  assert.equal(typed.targetHit, "unknown", "only a click read-back proves a target hit");
+  assert.equal(typed.effect, "verified");
+
+  const uncertain = service.noteDirectAttempt({ action: "type", delivery: "uncertain", code: "NATIVE_INPUT_UNCERTAIN" });
+  assert.deepEqual([uncertain.dispatch, uncertain.targetHit, uncertain.effect], ["uncertain", "not-delivered", "not-applicable"]);
+
+  const refused = service.noteDirectAttempt({ action: "", delivery: "not-delivered", code: "INPUT_BLOCKED" });
+  assert.equal(refused.action, "unknown");
+  assert.equal(refused.dispatch, "not-dispatched");
+
+  const report = service.report();
+  assert.deepEqual(report.direct.attempts.map((attempt) => attempt.sequence), [1, 2, 3, 4, 5]);
+  assert.equal(report.direct.goal.outcome, "partial", "a verified effect is partial progress, never a verified goal");
+  assert.equal(report.goal.outcome, "unknown", "the direct record does not touch the sealed-plan goal projection");
+});
+
+test("the direct record is bounded and keeps the newest attempts", () => {
+  const { service } = setup();
+  for (let index = 0; index < 40; index += 1) service.noteDirectAttempt({ action: "wait", delivery: "delivered", postcondition: "unverified" });
+  const attempts = service.report().direct.attempts;
+  assert.equal(attempts.length, 32);
+  assert.equal(attempts[0]!.sequence, 9);
+  assert.equal(attempts[31]!.sequence, 40);
 });

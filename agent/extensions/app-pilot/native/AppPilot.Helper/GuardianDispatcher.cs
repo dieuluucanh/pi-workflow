@@ -99,16 +99,36 @@ internal sealed class GuardianDispatcher(int guardianPid, string guardianStartUt
             {
                 string code = guardian is not null ? "INPUT_CLEANUP_UNCERTAIN" : ex.Message switch
                 {
+                    _ when ex.Message.StartsWith("BASELINE_INPUT_CONFLICT", StringComparison.Ordinal) => "GUARDIAN_SETUP_" + ex.Message,
                     "DESKTOP_LEASE_HELD_BY_LIVE_OWNER" or "EMERGENCY_HOTKEY_REGISTRATION_FAILED" or
                     "GUARDIAN_INDICATOR_OR_HOTKEY_TIMEOUT" or "INPUT_DESKTOP_UNAVAILABLE" or
-                    "SECURE_DESKTOP_OR_UNVERIFIABLE" or "SESSION_DISCONNECTED" or "BASELINE_INPUT_CONFLICT" => ex.Message,
-                    _ => "GUARDIAN_DESKTOP_SETUP_FAILED"
+                    "SECURE_DESKTOP_OR_UNVERIFIABLE" or "SESSION_DISCONNECTED" => ex.Message,
+                    _ when ex.Message.StartsWith("GUARDIAN_IDENTITY_", StringComparison.Ordinal) => ex.Message,
+                    _ => SetupFailureCode(ex)
                 };
                 try { await Write(Reply("error", code)); } catch { }
             }
             return 4;
         }
         finally { guardian?.Dispose(); }
+    }
+
+    /// <summary>
+    /// Bounded, content-free setup refusal. The leading token of a native refusal is kept when it
+    /// is already a closed code (for example BASELINE_INPUT_CONFLICT with held key codes, or
+    /// GUARDIAN_HOOK_START_FAILED); otherwise only the exception type and Win32 error number are
+    /// reported. No path, window title, UI text or user data is copied.
+    /// </summary>
+    private static string SetupFailureCode(Exception ex)
+    {
+        string head = ex.Message.Split(':', 2)[0];
+        string token = head.Length is >= 3 and <= 48 && head[0] is >= 'A' and <= 'Z' && head.All(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_')
+            ? head
+            : string.Concat(ex.GetType().Name.ToUpperInvariant().Select(c => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' ? c : '_'));
+        string suffix = ex is System.ComponentModel.Win32Exception win32 ? $"_W32_{win32.NativeErrorCode}" : "";
+        const string prefix = "GUARDIAN_SETUP_";
+        int room = 64 - prefix.Length - suffix.Length;
+        return prefix + (token.Length > room ? token[..room] : token) + suffix;
     }
 
     private static async Task<byte[]?> ReadFrame(Stream stream)

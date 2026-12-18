@@ -71,7 +71,7 @@ test("the selector table is the one frozen source of native tuples and carries n
   assert.equal(entry.architecture, "x64");
   assert.equal(entry.architectureMachine, "AMD64");
   assert.equal(entry.protocol, NATIVE_PROTOCOL_VERSION);
-  assert.equal(entry.sdk, "10.0.404");
+  assert.equal(entry.sdk, "10.0.405");
   assert.equal(entry.bundle, "native/artifacts/win-x64");
   assert.equal(entry.helper, "AppPilot.Helper.exe");
   assert.deepEqual([...entry.capabilities], ["observe", "capture", "input", "cleanup"]);
@@ -248,7 +248,7 @@ test("hosted closure grows from the shared core and exposes no native effect", a
 
 test("asset schema migration is explicit and both directions refuse incompatible bundles", () => {
   const files = [{ path: "AppPilot.Helper.exe", size: PE.length, sha256: "a".repeat(64), kind: "helper" as const }, { path: "AppPilot.JournalHost.exe", size: PE.length, sha256: "b".repeat(64), kind: "journal-host" as const }];
-  const current = { schema: 3, package: "@dieulc/app-pilot", platform: "win-x64", architecture: "AMD64", protocol: NATIVE_PROTOCOL_VERSION, sdk: "10.0.404", selfContained: true, helper: "AppPilot.Helper.exe", journalHost: "AppPilot.JournalHost.exe", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], files };
+  const current = { schema: 3, package: "@dieulc/app-pilot", platform: "win-x64", architecture: "AMD64", protocol: NATIVE_PROTOCOL_VERSION, sdk: "10.0.405", selfContained: true, helper: "AppPilot.Helper.exe", journalHost: "AppPilot.JournalHost.exe", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], files };
   const migrated = migrateNativeAssetManifest(current);
   assert.equal(migrated.migratedFrom, null);
   assert.equal(migrated.sourceSchema, 3);
@@ -294,8 +294,10 @@ async function bundleFixture(t: { after(fn: () => Promise<void>): void }, option
   if (schema === 3) await writeFile(path.join(bundle, "AppPilot.JournalHost.exe"), PE);
   if (options.extraFile) await writeFile(path.join(bundle, "unexpected.dll"), PE);
   const protocol = options.protocol ?? NATIVE_PROTOCOL_VERSION;
-  const base = { schema, package: "@dieulc/app-pilot", platform: "win-x64", protocol, sdk: "10.0.404", selfContained: true, helper: "AppPilot.Helper.exe", files };
-  const manifest = schema === 3 ? { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], journalHost: "AppPilot.JournalHost.exe" } : schema === 2 ? { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities] } : base;
+  const base = { schema, package: "@dieulc/app-pilot", platform: "win-x64", protocol, sdk: "10.0.405", selfContained: true, helper: "AppPilot.Helper.exe", files };
+  let manifest: Record<string, unknown> = base;
+  if (schema === 2) manifest = { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities] };
+  else if (schema === 3) manifest = { ...base, architecture: "AMD64", capabilities: [...WINDOWS_X64_PLATFORM.capabilities], journalHost: "AppPilot.JournalHost.exe" };
   const metadataSchema = options.metadataSchema ?? schema;
   const metadataBase = { schema: metadataSchema, package: base.package, platform: base.platform, architecture: "AMD64", sdk: base.sdk, configuration: "Release", runtime: "win-x64", selfContained: true, protocol, helper: base.helper, ...(metadataSchema === 3 ? { journalHost: "AppPilot.JournalHost.exe" } : {}), integrity: "SHA-256 over raw file bytes; package integrity only, not code-signing/remote attestation", files: files.map(({ path: file, size, sha256 }) => ({ path: file, size, sha256 })) };
   const metadata = metadataSchema >= 2 ? { ...metadataBase, capabilities: options.metadataCapabilities ?? [...WINDOWS_X64_PLATFORM.capabilities] } : metadataBase;

@@ -21,7 +21,7 @@ exports.WINDOWS_X64_PLATFORM = Object.freeze({
     architecture: "x64",
     architectureMachine: "AMD64",
     protocol: 2,
-    sdk: "10.0.404",
+    sdk: "10.0.405",
     bundle: "native/artifacts/win-x64",
     helper: "AppPilot.Helper.exe",
     journalHost: "AppPilot.JournalHost.exe",

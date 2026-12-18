@@ -17,7 +17,9 @@ internal static class Program
         // Every interactive surface is disjoint and uniquely identifiable so a click can
         // never be intercepted by an overlapping label or land in the password field.
         var input = new TextBox { Name = "fixture-input", AccessibleName = "Fixture input", Location = new Point(30, 110), Width = 260, TabIndex = 0 };
-        var effects = new Label { Name = "fixture-effects", AccessibleName = "Fixture effects", Text = "clicks=0;scrolls=0;drag=none", AutoSize = true, ForeColor = Color.White, Location = new Point(30, 150) };
+        // No AccessibleName: a Label's UIA Name must track its Text so the native harness can
+        // observe the actual effect instead of a constant accessible label.
+        var effects = new Label { Name = "fixture-effects", Text = "clicks=0;scrolls=0;drag=none", AutoSize = true, ForeColor = Color.White, Location = new Point(30, 150) };
         int clicks = 0, scrolls = 0;
         form.KeyPreview = true;
         form.KeyDown += (_, e) => { effects.Text = $"observed-keydown={e.KeyCode};clicks={clicks};scrolls={scrolls};drag=none"; };
