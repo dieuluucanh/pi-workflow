@@ -93,3 +93,39 @@ Expand the UI task library to expert workflows, browser and multi-app journeys w
 ## Evidence to leave after each milestone
 
 Publish a local dated record of source and artifact identities, exact tests and environment, failures with first causal stage, independent observations, unresolved risks and the supported scope. Mark each result **passed**, **failed**, **blocked**, **unsupported** or **not run**. Later builds inherit test cases and history. They must earn their own results.
+
+---
+
+## Implementation status — 19 December 2026
+
+Status record for the revised architecture implementation
+([architecture](architecture-2026-12-19.md),
+[evidence](implementation-evidence-2026-12-19.md),
+[provisioning](worker-provisioning.md),
+[real-session testing](real-session-testing-2026-12-19.md)).
+The review supersedes the earlier delivery order where they conflict; the
+isolated interactive worker is the primary general-purpose backend.
+
+| Milestone | Implementation status | Automated verification | Live / external status |
+| --- | --- | --- | --- |
+| M0 · Reproduce failures | **Implemented** — route place binding, honest `missing`/`mismatched` diagnostics, earliest `firstCause` vs `firstUnavailable`, separate `grantedOperations`/`executableOperations`/`route`/`readiness`, launch guidance no longer suggests manual open without a route; receipt/payload conflict and cold connector fixed. | Typecheck, route/diagnostics/local suites, worker/qualification suites passed. | Historical session only; no new live Pi session run. |
+| M1 · Prove independent use | **Implemented, awaiting real-environment verification** — C# guest worker with separate desktop protocol, real `SendInput` keyboard/pointer, UIA, bounded PNG capture, lease watchdog; pinned transport + operator worker environment registry + `WorkerSessionController` wired into registered tools; local semantic path fixed for tab/document identity and write-boundary recipient checks. | Native Concurrency.Tests, Observation.Tests input policy, real native guest handshake over pinned framed transport, worker-production/transport/concurrent-use tests passed. | **Blocked external infrastructure**: no provisioned interactive worker/VM/bridge configured; no live two-app trial; local Notepad unqualified. |
+| M2 · First standalone journey | **Partially implemented; awaiting live qualification** — worker launch/observe/act/verify/release wired through Pi tools; local semantic setText path preserved behind human-installed qualification manifest; unsaved indicator remains explicitly unavailable. | Offline production-tool composition tests (fake pinned transport) passed; native build rebuilt. | Not run: no live Notepad/worker/Pi session; any live positive manifest must be observed by the operator (`/app-pilot route qualify`) — never auto-generated. |
+| M3 · Generalize interaction loop | **Implemented core, awaiting live trials** — exhaustive worker act schema (type/key/chord/click variants/drag/scroll/move/focus/wait/set-empty-text), bounded capture transport, direct PrintWindow fallback for visual-only surfaces, fresh scene revisions, verification. | Action schema/receipt conflict/capture validation tests passed; native guest protocol tests passed. | Live notepad/multi-control/browser/canvas/unseen-app trials not run; host guarded vision disclosure for worker captures is **not implemented** yet. |
+| M4 · Planned / Orchestrator paths | **Partially implemented (shared runtime/route)** — direct/planned/child routes use the same runtime route authority; no separate worker child handoff live-tested. | Route-path agreement covered offline (standalone/connected surfaces, worker-production). | Live planned and Orchestrator child journeys not run. |
+| M5 · Standalone readiness | **Hold** — no live acceptance matrix, scorecard or installed production qualification has been run; provisioner ACL tests fail only in this sandbox (`icacls` 1337). | Offline package/closure/protected-host/typecheck/native build passed. | Release held; requires real worker provisioning/qualification and M5 matrix. |
+| M6 · Director User | **Not implemented** in this tree (future approved design required). | Fixture-only role ceiling/feedback groundwork remains from prior rows. | Blocked by design approval and live M5. |
+| M7 · Expand coverage | Not started beyond generic worker operations. | — | — |
+
+### Non-negotiable concurrency status
+
+- Host focus/cursor/clipboard are never touched by the worker route: the real
+  driver runs inside the guest worker and the host transport carries only closed
+  framed messages.
+- Existing-local shared-foreground launch and local physical keyboard remain
+  explicitly unsupported; no silent fallback or weakening was introduced.
+- Simulated fixtures cannot qualify production; worker qualification evidence
+  comes only from the operator-owned environment record and reviewed qualification
+  run.
+- Live operator-productivity proof (sustained typing/drag in another app while the
+  worker acts) remains **awaiting real-environment verification**.

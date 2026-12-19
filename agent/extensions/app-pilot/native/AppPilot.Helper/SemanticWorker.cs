@@ -405,6 +405,33 @@ internal static class SemanticWorkerHost
         return result;
     }
 
+    private static string AncestryPath(AutomationElement element)
+    {
+        var parts = new List<string>();
+        try
+        {
+            var node = element;
+            for (int depth = 0; depth < 16 && node is not null; depth++)
+            {
+                string rid = string.Join(".", node.GetRuntimeId() ?? Array.Empty<int>());
+                string type = "unknown";
+                bool selected = false;
+                try { type = node.Current.ControlType?.ProgrammaticName ?? "unknown"; } catch { }
+                try
+                {
+                    if (node.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
+                        selected = ((SelectionItemPattern)selection).Current.IsSelected;
+                }
+                catch { }
+                parts.Add($"{rid}:{type}:{(selected ? "selected" : "")}");
+                try { node = TreeWalker.ControlViewWalker.GetParent(node); } catch { break; }
+                if (node is null || Equals(node, AutomationElement.RootElement)) break;
+            }
+        }
+        catch { }
+        return string.Join("/", parts);
+    }
+
     private static LocalSemanticEditorSnapshot? ObserveLocalEditor(LocalSemanticRequest request)
     {
         ValidateBoundTarget(request.Target);
@@ -448,9 +475,12 @@ internal static class SemanticWorkerHost
         string value = valuePattern.Current.Value ?? "";
         int[] runtimeId = control.GetRuntimeId() ?? [];
         string runtimeText = string.Join(".", runtimeId);
-        string controlRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{runtimeText}:{c.ControlType?.ProgrammaticName}");
-        string documentRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{c.ControlType?.ProgrammaticName}:{request.Target.ProcessStartUtcTicks}");
-        string ancestry = LocalSemanticProtocol.Sha256Hex($"{request.Target.App.ToUpperInvariant()}:{request.Target.WindowHandle}:{runtimeText}");
+        // Empty runtime identity cannot bind a recipient across writes; refuse rather than write blind.
+        if (runtimeId.Length == 0 || string.IsNullOrEmpty(runtimeText)) throw new InvalidOperationException("LOCAL_EDITOR_IDENTITY_MISSING");
+        string ancestryPath = AncestryPath(control);
+        string ancestry = LocalSemanticProtocol.Sha256Hex($"{request.Target.App.ToUpperInvariant()}:{request.Target.WindowHandle}:{ancestryPath}");
+        string controlRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{runtimeText}:{c.ControlType?.ProgrammaticName}:{ancestry}");
+        string documentRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{c.ControlType?.ProgrammaticName}:{ancestryPath}");
         bool writable = c.IsEnabled && !valuePattern.Current.IsReadOnly;
         return new LocalSemanticEditorSnapshot { DocumentRef = documentRef, ControlRef = controlRef, ControlType = c.ControlType?.ProgrammaticName ?? "Edit", Unique = true, Writable = writable, Value = value, Password = password || c.IsPassword, Modal = modal, AncestryDigest = ancestry };
     }
@@ -476,6 +506,16 @@ internal static class SemanticWorkerHost
         if (controls.Count != 1) throw new InvalidOperationException("LOCAL_EDITOR_AMBIGUOUS");
         var control = controls[0];
         var info = control.Current;
+        // Re-resolve the exact recipient at the write boundary: a swapped control, tab
+        // switch or changed document identity refuses before any value is written.
+        int[] runtimeId = control.GetRuntimeId() ?? [];
+        string runtimeText = string.Join(".", runtimeId);
+        if (runtimeId.Length == 0 || string.IsNullOrEmpty(runtimeText)) throw new InvalidOperationException("LOCAL_EDITOR_IDENTITY_MISSING");
+        string ancestryPath = AncestryPath(control);
+        string ancestry = LocalSemanticProtocol.Sha256Hex($"{request.Target.App.ToUpperInvariant()}:{request.Target.WindowHandle}:{ancestryPath}");
+        string controlRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{runtimeText}:{info.ControlType?.ProgrammaticName}:{ancestry}");
+        string documentRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{info.ControlType?.ProgrammaticName}:{ancestryPath}");
+        if (controlRef != before.ControlRef || documentRef != before.DocumentRef) throw new InvalidOperationException("LOCAL_DOCUMENT_IDENTITY_CHANGED");
         if (info.IsPassword || !info.IsEnabled) throw new InvalidOperationException("LOCAL_EDITOR_NOT_WRITABLE");
         var pattern = (ValuePattern)control.GetCurrentPattern(ValuePattern.Pattern);
         if (pattern.Current.IsReadOnly || pattern.Current.Value != "") throw new InvalidOperationException("SET_TEXT_REQUIRES_CONFIRMED_EMPTY");

@@ -161,3 +161,23 @@ test("a fake qualified route reaches only its own driver once and cannot be reus
   runtime.revoke(grant.handle);
   assert.equal(runtime.executionRouteDecision({ operation: "observe", semantics: "inspect" }).allowed, false);
 });
+
+test("runtime never discards the requested worker place and selects separate executable operations after target selection", async () => {
+  let holder: ExecutionRouteAuthority | undefined;
+  const host: any = {
+    sessionManager: { getSessionId: () => "s-place", getCwd: () => "C:/work" }, cwd: "C:/work",
+    model: { provider: "p", id: "m" },
+    executionRoute: (generation: string) => { holder = createExperimentalTestRouteAuthority({ generation }).authority; return holder; },
+  };
+  const runtime = new AppPilotSessionRuntime(host, async () => true);
+  assert.equal(runtime.executionRouteDecision({ operation: "observe", semantics: "inspect" }).allowed, true);
+  const localAllowed = runtime.executionRouteDecision({ operation: "observe", semantics: "inspect" }).allowed;
+  assert.equal(localAllowed, true);
+  // No worker authority configured: a worker request must refuse, never reinterpret as local.
+  const worker = runtime.executionRouteDecision({ operation: "inspect", semantics: "inspect", place: "approved-worker", environmentId: "worker-env-1" });
+  assert.equal(worker.allowed, false);
+  if (!worker.allowed) assert.equal(worker.code, "WORKER_ENVIRONMENT_UNAVAILABLE");
+  // Earliest actual refusal is recorded separately from the static unavailable action list.
+  assert.equal(runtime.firstRouteRefusal()?.operation, "inspect");
+  runtime.invalidate();
+});

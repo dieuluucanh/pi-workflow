@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url";
 import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_ADVERTISED_PLAN_ACTIONS, APP_PILOT_MODEL_GUIDANCE, createAppPilotProviderDescriptor, type AppPilotRouteAvailability, type AppPilotRouteFirstCause, type AppPilotRouteOperationAvailability, type AppPilotRouteRefusalDetail } from "./contracts.ts";
 import { createExperimentalTestRouteAuthority, type ExecutionRouteAuthority, type RouteFacts } from "./execution-route.ts";
 import { localRouteForToolOperation } from "./local-route-mapping.ts";
+import { WorkerSessionController, createDefaultWorkerTransport, workerEnvironmentDiagnosticView } from "./worker-session.ts";
+import { createWorkerRouteAuthority, loadWorkerEnvironments, primaryWorkerEnvironment, type WorkerEnvironmentConfig, type WorkerEnvironmentLoadResult, type WorkerTransportFactory } from "./worker-environment.ts";
+import type { WorkerTransport } from "./worker-transport.ts";
 import type { LocalUiaExecutionPort } from "./local-uia-backend.ts";
 import type { ReservationDriver } from "./target-reservation.ts";
 import { installRouteQualificationManifest, loadRouteQualificationLedger, readRouteQualificationManifestSource, routeFactsForGrant } from "./route-qualification.ts";
@@ -255,6 +258,10 @@ export type AppPilotTestDependencies = Readonly<{
   localSemanticPort?: LocalUiaExecutionPort | ((options: Readonly<{ executable: string; session: string; environment: string }>) => LocalUiaExecutionPort);
   /** Test-host helper executable supplied to the lazy semantic worker seam. */
   semanticWorkerExecutable?: string;
+  /** Explicit test-host worker environment override (closed operator-config shape; never model input). */
+  workerEnvironmentsOverride?: readonly WorkerEnvironmentConfig[];
+  /** Test-only transport factory so production worker composition can be exercised with a fake pinned transport. */
+  workerTransportFactory?: WorkerTransportFactory;
 }>;
 /** Narrow deterministic test seam; production entrypoint always uses the packaged Windows helper. */
 export function createAppPilotExtensionForTest(dependencies: AppPilotTestDependencies) {
@@ -279,6 +286,67 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   };
   let task: AppPilotStandaloneTaskService | undefined;
   let taskKey: string | undefined;
+  /** Active isolated worker session (host-owned; no local foreground fallback). */
+  let workerSession: WorkerSessionController | undefined;
+  let workerEnvironmentLoad: WorkerEnvironmentLoadResult | undefined;
+  /** Model-seen worker observation views bound to the active session and scene revision. */
+  const workerViews = new Map<string, Readonly<{ createdAt: number; session: WorkerSessionController; appId: string; sceneRevision: string; observation: Readonly<Record<string, unknown>>; nodes: ReadonlyMap<string, Readonly<{ controlType: string; bounds: Readonly<{ x: number; y: number; width: number; height: number }> | null; password: boolean; offscreen: boolean }>> }>>();
+  let workerSubject = "worker";
+  const workerEnvironments = (): WorkerEnvironmentLoadResult => {
+    if (workerEnvironmentLoad) return workerEnvironmentLoad;
+    if (testDependencies?.workerEnvironmentsOverride) {
+      const environments = Object.freeze([...testDependencies.workerEnvironmentsOverride]);
+      workerEnvironmentLoad = { environments, diagnostics: Object.freeze({ status: "loaded", reason: "WORKER_ENVIRONMENTS_LOADED", environmentCount: environments.length }) };
+    } else {
+      workerEnvironmentLoad = loadWorkerEnvironments(settingsAgentDir());
+    }
+    return workerEnvironmentLoad;
+  };
+  const primaryWorker = (): WorkerEnvironmentConfig | undefined => primaryWorkerEnvironment(workerEnvironments().environments);
+  const workerTransportFor = (environment: WorkerEnvironmentConfig, generation: string): WorkerTransport => {
+    const session = `sess-${generation.slice(0, 8)}-${randomBytes(4).toString("hex")}`;
+    const hostId = `host-${createHash("sha256").update(generation).digest("hex").slice(0, 16)}`;
+    const workerId = `worker-${environment.id}`;
+    const channelKey = Uint8Array.from(Buffer.from(environment.channelKeyHex, "hex"));
+    if (testDependencies?.workerTransportFactory) {
+      return testDependencies.workerTransportFactory(environment, { session, hostId, workerId, channelKey, timeoutMs: 8_000 });
+    }
+    return createDefaultWorkerTransport(environment, { session, hostId, workerId, channelKey, timeoutMs: 8_000 });
+  };
+  const ensureWorkerSession = async (ctx: any, appId: string): Promise<{ ok: true; session: WorkerSessionController; launched: Readonly<Record<string, unknown>> } | { ok: false; code: string; delivery: "none" | "uncertain"; nextAction?: string }> => {
+    const environment = primaryWorker();
+    if (!environment) return { ok: false, code: "WORKER_ENVIRONMENT_UNAVAILABLE", delivery: "none" };
+    const config = currentConfig(ctx);
+    if (!config?.value.enabled || config.value.mode !== "beta") return { ok: false, code: "APP_PILOT_DISABLED", delivery: "none" };
+    if (typeof ctx?.ui?.confirm !== "function" && !testDependencies?.humanUI) return { ok: false, code: "WORKER_APPROVAL_UI_UNAVAILABLE", delivery: "none" };
+    const prompt = {
+      title: "AppPilot isolated worker disclosure",
+      message: `App: ${appId}\nEnvironment: ${environment.id} (separate interactive worker; no operator keyboard/mouse/focus/clipboard is shared)\nData: disposable test data only\nLimits: one bounded task session; stop is always available in Pi\nDo you approve launching ${appId} inside the isolated worker environment?`,
+    };
+    const confirmed = testDependencies?.humanUI ? await testDependencies.humanUI.confirm(prompt as never) : await ctx.ui.confirm(prompt.title, prompt.message, { timeout: 60_000, signal: ctx.signal });
+    if (!confirmed) return { ok: false, code: "WORKER_LAUNCH_DENIED", delivery: "none" };
+    const generation = `worker-gen-${randomBytes(8).toString("hex")}`;
+    const transport = workerTransportFor(environment, generation);
+    const authority = createWorkerRouteAuthority({ environment, generation });
+    const session = new WorkerSessionController({ environment, transport, generation, authority });
+    const launch = await session.launch(appId);
+    if (!launch.ok) {
+      await session.close().catch(() => {});
+      return { ok: false, code: launch.code, delivery: launch.uncertain ? "uncertain" : "none" };
+    }
+    workerSession = session;
+    workerSubject = appId;
+    workerViews.clear();
+    return { ok: true, session, launched: launch.value };
+  };
+  const stopWorkerSession = async (reason = "stop"): Promise<{ present: boolean; cancelled: boolean; released: boolean; code?: string }> => {
+    const session = workerSession;
+    workerViews.clear();
+    workerSession = undefined;
+    if (!session) return { present: false, cancelled: true, released: true };
+    const stopped = await session.stop(reason);
+    return { present: true, ...stopped };
+  };
   /** Model-seen views from an approved capture; opacity IDs only, never authority. */
   const approvedViews = new Map<string, Readonly<{ view: AppPilotTargetView; runtime: AppPilotSessionRuntime; grant: Grant; createdAt: number; nodes?: ReadonlyMap<string, UiaNode>; pageEntries?: readonly ObservationNodeEntry[]; nativeFacts?: Readonly<{ truncated: boolean; blockedReason: string | null }> }>>();
   /** Host-owned per-runtime broker disclosure consumption; survives per-call broker construction. */
@@ -453,16 +521,22 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       if (!mapped) continue;
       let decisionTarget: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> | undefined = target;
       if (action === "launch") decisionTarget = target?.appId ? { appId: target.appId } : undefined;
-      const decision = owner.executionRouteDecision({ ...mapped, ...(decisionTarget ? { target: decisionTarget } : {}) });
+      const decision = owner.peekExecutionRouteDecision({ ...mapped, ...(decisionTarget ? { target: decisionTarget } : {}) });
       if (decision.allowed) {
-        operations.push(Object.freeze({ action, operation: mapped.operation, semantics: mapped.semantics, state: "available" as const, available: true, refusal: null }));
+        operations.push(Object.freeze({ action, operation: mapped.operation, semantics: mapped.semantics, state: "available" as const, available: true, route: decision.method, refusal: null }));
       } else {
-        const refusal = parseRouteRefusal(decision);
-        operations.push(Object.freeze({ action, operation: mapped.operation, semantics: mapped.semantics, state: "unavailable" as const, available: false, refusal }));
+        const workerEnv = primaryWorker();
+        const workerDecision = workerEnv ? owner.peekExecutionRouteDecision({ ...mapped, place: "approved-worker", environmentId: workerEnv.id, ...(decisionTarget ? { target: decisionTarget } : {}) }) : undefined;
+        if (workerDecision?.allowed) {
+          operations.push(Object.freeze({ action, operation: mapped.operation, semantics: mapped.semantics, state: "available" as const, available: true, route: workerDecision.method, refusal: null }));
+        } else {
+          const refusal = parseRouteRefusal(workerDecision && !workerDecision.allowed && workerDecision.code !== "WORKER_ENVIRONMENT_UNAVAILABLE" ? workerDecision : decision);
+          operations.push(Object.freeze({ action, operation: mapped.operation, semantics: mapped.semantics, state: "unavailable" as const, available: false, refusal }));
+        }
       }
     }
     const first = operations.find((item) => !item.available);
-    const firstCause: AppPilotRouteFirstCause | null = first?.refusal ? Object.freeze({
+    const firstUnavailable: AppPilotRouteFirstCause | null = first?.refusal ? Object.freeze({
       action: first.action,
       operation: first.operation,
       semantics: first.semantics,
@@ -473,7 +547,28 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       ...(first.refusal.expected ? { expected: first.refusal.expected } : {}),
       ...(first.refusal.actual ? { actual: first.refusal.actual } : {}),
     }) : null;
-    return Object.freeze({ operations: Object.freeze(operations), firstCause });
+    // The earliest actually-refused call is the first cause; the first unavailable
+    // operation in the static list is reported separately and is never mislabeled.
+    const recorded = owner.firstRouteRefusal();
+    let firstCause: AppPilotRouteFirstCause | null = null;
+    if (recorded) {
+      const refusal = parseRouteRefusal(recorded);
+      const mapped = localRouteForToolOperation(recorded.operation);
+      firstCause = Object.freeze({
+        action: recorded.operation,
+        operation: mapped?.operation ?? recorded.operation,
+        semantics: mapped?.semantics ?? recorded.semantics,
+        code: refusal.code,
+        stage: refusal.stage,
+        missing: refusal.missing,
+        mismatched: refusal.mismatched,
+        ...(refusal.expected ? { expected: refusal.expected } : {}),
+        ...(refusal.actual ? { actual: refusal.actual } : {}),
+      });
+    } else if (firstUnavailable) {
+      firstCause = firstUnavailable;
+    }
+    return Object.freeze({ operations: Object.freeze(operations), firstCause, firstUnavailable });
   };
   const getRuntime = async (ctx: any): Promise<AppPilotSessionRuntime> => {
     if (!enabled(ctx)) throw new Error("AppPilot is disabled or its user-owned configuration is invalid");
@@ -495,7 +590,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const semanticWorkerExecutable = testDependencies
       ? (testDependencies.semanticWorkerExecutable ?? testDependencies.helperPath)
       : (manifestDigest !== undefined && existsSync(HELPER_PATH) ? HELPER_PATH : undefined);
-    const host = { sessionManager: ctx.sessionManager, cwd: ctx.cwd, routeLedger: routeQualification.ledger, routeQualification: routeQualification.diagnostics, ...executionRouteHost, ...(reservationDriver ? { reservationDriver } : {}), ...(testDependencies?.localSemanticPort ? { localSemanticPort: testDependencies.localSemanticPort } : {}), ...(semanticWorkerExecutable ? { semanticWorkerExecutable } : {}), ...(testDependencies?.evidenceDirectory ? { evidenceDirectory: testDependencies.evidenceDirectory } : {}), ...(testDependencies?.supportTrace ? { supportTrace: testDependencies.supportTrace } : {}), ...(testDependencies?.buildId ? { buildId: testDependencies.buildId } : {}), ...(manifestDigest ? { nativeAssetManifestDigest: manifestDigest } : {}), ...(testDependencies ? {} : { journalDirectory: path.join(getAgentDir(), "runtime", "app-pilot", "journal"), ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { journalHostPath: JOURNAL_HOST_PATH } : {}), journalQualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }) }), ...(testDependencies?.journalDirectory ? { journalDirectory: testDependencies.journalDirectory, ...(testDependencies.journalNativePort ? { journalNativePort: testDependencies.journalNativePort } : {}) } : {}), get model() { return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined; } } as RuntimeHost;
+    const workerEnvForRoute = primaryWorker();
+    const host = { sessionManager: ctx.sessionManager, cwd: ctx.cwd, routeLedger: routeQualification.ledger, routeQualification: routeQualification.diagnostics, ...executionRouteHost, ...(workerEnvForRoute ? { workerExecutionRoute: (generation: string) => createWorkerRouteAuthority({ environment: workerEnvForRoute, generation }) } : {}), ...(reservationDriver ? { reservationDriver } : {}), ...(testDependencies?.localSemanticPort ? { localSemanticPort: testDependencies.localSemanticPort } : {}), ...(semanticWorkerExecutable ? { semanticWorkerExecutable } : {}), ...(testDependencies?.evidenceDirectory ? { evidenceDirectory: testDependencies.evidenceDirectory } : {}), ...(testDependencies?.supportTrace ? { supportTrace: testDependencies.supportTrace } : {}), ...(testDependencies?.buildId ? { buildId: testDependencies.buildId } : {}), ...(manifestDigest ? { nativeAssetManifestDigest: manifestDigest } : {}), ...(testDependencies ? {} : { journalDirectory: path.join(getAgentDir(), "runtime", "app-pilot", "journal"), ...(process.platform === "win32" && existsSync(JOURNAL_HOST_PATH) ? { journalHostPath: JOURNAL_HOST_PATH } : {}), journalQualification: readJournalQualification({ agentDir: getAgentDir(), artifactRoot: EXTENSION_ROOT }) }), ...(testDependencies?.journalDirectory ? { journalDirectory: testDependencies.journalDirectory, ...(testDependencies.journalNativePort ? { journalNativePort: testDependencies.journalNativePort } : {}) } : {}), get model() { return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined; } } as RuntimeHost;
     if (!runtime?.isCurrent()) {
       retire({ keepConnectedTarget: true });
       if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) throw new Error("interactive AppPilot authorization UI is unavailable");
@@ -741,7 +837,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       case "TARGET_APPROVAL_STALE": return "select the exact target again";
       case "JOURNAL_CUSTODY_HELD": return "run /app-pilot journal recover";
       case "BASELINE_INPUT_CONFLICT": return "the shared input guardian route is unavailable; no input was sent and a qualified target-addressed route is required";
-      case "CONCURRENT_USE_UNSUPPORTED": return operation === "launch" ? "ask the human to open the app, then call app_pilot_select_target" : "no qualified target-addressed execution route is available; nothing was sent and the operator's desktop was not taken";
+      case "CONCURRENT_USE_UNSUPPORTED": return operation === "launch" ? "launch needs a qualified isolated worker environment or a qualified target-addressed route; nothing was created. For an already-open app, use app_pilot_select_target only if status reports a qualified observation/control route; otherwise provision and qualify an isolated worker" : "no qualified target-addressed execution route is available; nothing was sent and the operator's desktop was not taken";
       case "EXPERIMENTAL_ROUTE_NOT_AUTHORIZED": return "experimental routes are only admitted in an explicit disposable test host";
       case "EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED": return "the route lacks live host authority; no desktop effect was dispatched";
       case "WORKER_ISOLATION_UNVERIFIED": return "the isolated worker's separation could not be verified; no action was dispatched";
@@ -794,7 +890,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const routeAvailability = routeAvailabilityFor(runtime);
     if (routeAvailability?.firstCause) {
       const firstCause = routeAvailability.firstCause;
-      let keys = "no support entry";
+      let keys = "no qualified support entry";
       if (firstCause.missing.length > 0) keys = `missing ${firstCause.missing.join(", ")}`;
       else if (firstCause.mismatched.length > 0) keys = `mismatched ${firstCause.mismatched.join(", ")}`;
       const unavailable = routeAvailability.operations.filter((item) => !item.available).length;
@@ -807,7 +903,10 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     }
     return "describe the task in plain language; AppPilot asks before any action";
   };
-  const statusTool = pi.registerTool({ name: "app_pilot_status", label: "AppPilot status", description: "Report trusted AppPilot capability availability and passive plan/approval diagnostics; performs no desktop access.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "If the human names an app, call app_pilot_launch with that app (or app_pilot_select_target if it is already open). If launch refuses with CONCURRENT_USE_UNSUPPORTED, ask the human to open the app, then call app_pilot_select_target; if it is not in the catalog, ask them to run /app-pilot apps add."], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { await ensurePassiveRuntime(ctx); const routeAvailability = routeAvailabilityFor(runtime); const descriptor = createAppPilotProviderDescriptor(routeAvailability); const diagnostics = passiveSnapshot(ctx, routeAvailability); const journalRead = await readJournalForStatus(ctx); const nextAction = nextActionFor(ctx, journalRead); const diagnosticsWithJournal = { ...diagnostics, journalRead }; const launchCatalog = (currentConfig(ctx)?.value.launchCatalog?.entries ?? []).map((entry) => ({ id: entry.id, appId: entry.descriptor.appId })); return textResult(JSON.stringify({ ...descriptor, task: task?.status() ?? null, grantSource, nextAction, launchCatalog, diagnostics: diagnosticsWithJournal }, null, 2), { descriptor, diagnostics: diagnosticsWithJournal, grantSource, nextAction, launchCatalog }); } });
+  const statusTool = pi.registerTool({ name: "app_pilot_status", label: "AppPilot status", description: "Report trusted AppPilot capability availability and passive plan/approval diagnostics; performs no desktop access.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "If the human names an app, call app_pilot_launch with that app (or app_pilot_select_target if it is already open). Report grantedOperations, executableOperations, route and readiness separately. If launch refuses with CONCURRENT_USE_UNSUPPORTED, only suggest opening the app when status reports a qualified existing-local observation/control route; otherwise explain that an isolated worker environment must be provisioned and qualified. If it is not in the catalog, ask them to run /app-pilot apps add."], annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) { await ensurePassiveRuntime(ctx); const routeAvailability = routeAvailabilityFor(runtime); const descriptor = createAppPilotProviderDescriptor(routeAvailability); const diagnostics = passiveSnapshot(ctx, routeAvailability); const journalRead = await readJournalForStatus(ctx); const nextAction = nextActionFor(ctx, journalRead); const diagnosticsWithJournal = { ...diagnostics, journalRead }; const launchCatalog = (currentConfig(ctx)?.value.launchCatalog?.entries ?? []).map((entry) => ({ id: entry.id, appId: entry.descriptor.appId })); const workerEnvs = workerEnvironments();
+    const workerDiagnostics = { ...workerEnvs.diagnostics, environments: workerEnvs.environments.map(workerEnvironmentDiagnosticView), activeSession: workerSession ? workerSession.status() : null };
+    const effectiveNextAction = workerSession ? "worker environment active; observe or act within the approved worker session" : nextAction;
+    return textResult(JSON.stringify({ ...descriptor, task: task?.status() ?? null, grantSource, nextAction: effectiveNextAction, launchCatalog, workerDiagnostics, diagnostics: { ...diagnosticsWithJournal, workerEnvironments: workerEnvs.diagnostics, workerSession: workerSession?.status() ?? null } }, null, 2), { descriptor, diagnostics: { ...diagnosticsWithJournal, workerEnvironments: workerEnvs.diagnostics, workerSession: workerSession?.status() ?? null }, grantSource, nextAction: effectiveNextAction, launchCatalog, workerDiagnostics }); } });
   void statusTool;
   /** Human-owned target selection. The model can open the picker but never names a pid, path, title or region. */
   pi.registerTool({ name: "app_pilot_select_target", label: "AppPilot select target", description: "Select one running app window by the app the human named (notepad, vscode, paint, or another exact app id), or ask the human to choose one. The model supplies no pid, path, title, coordinates or region. Attaching needs no vision broker; capture/describe keep their own separate broker requirement.", parameters: Type.Object({ app: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Pass the app name from the human's request so AppPilot can resolve it without a PID picker."], annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
@@ -903,10 +1002,23 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       if (approved && expiresAt && hostSessionId) { unpublishHostLiveScope?.(); try { unpublishHostLiveScope = publishHostLiveScope({ sessionId: hostSessionId, scope: hostScopeFor(approved, ctx), expiresAt, release: async () => { const captured = runtime; retire(); if (captured) await captured.stopAndDrain(); } }); } catch { unpublishHostLiveScope = undefined; } }
       ctx.ui.notify(`AppPilot attached ${selected.value.target.appId}. Only the approved content area is visible to AppPilot; the rest of the window stays masked.`, "info");
       const planTemplate = { target: { appId: selected.value.target.appId, targetId: selected.value.target.appId }, destination: { provider: ctx.model.provider, model: ctx.model.id } };
-      return textResult(JSON.stringify({ status: "selected", appId: selected.value.target.appId, surface: "client-area", operations: APP_PILOT_DEFAULT_OPERATIONS, lifetimeMinutes: 15, planTemplate, next: "propose a short plan; AppPilot asks before any action" }, null, 2), { status: "ok", appId: selected.value.target.appId, planTemplate });
+      const grantedOperations = Array.isArray(scopeResult.scope.operations) ? [...scopeResult.scope.operations] : [...APP_PILOT_DEFAULT_OPERATIONS];
+      const executableOperations: string[] = [];
+      let executableRoute: string | null = null;
+      for (const action of grantedOperations) {
+        const mapped = localRouteForToolOperation(action);
+        if (!mapped) continue;
+        const decision = owner.peekExecutionRouteDecision({ ...mapped, target: { appId: selected.value.target.appId, processId: selected.value.target.processId, processStartTime: selected.value.target.processStartUtcTicks, windowHandle: selected.value.target.windowHandle } });
+        if (decision.allowed) { executableOperations.push(action); executableRoute ??= decision.method; }
+      }
+      const readiness = executableOperations.length > 0 ? "executable" : "no-qualified-route";
+      const next = executableOperations.length > 0
+        ? "describe the task in plain language or propose a short plan; AppPilot asks before any action"
+        : "the target is attached and permission is granted, but no execution route is qualified for it; run /app-pilot diagnostics last and see the route qualification instructions; nothing was sent";
+      return textResult(JSON.stringify({ status: "selected", appId: selected.value.target.appId, surface: "client-area", operations: grantedOperations, grantedOperations, executableOperations, route: executableRoute, readiness, lifetimeMinutes: 15, planTemplate, next }, null, 2), { status: "ok", appId: selected.value.target.appId, grantedOperations, executableOperations, route: executableRoute, readiness, next, planTemplate });
     } catch { attachSelection = undefined; return blocked("trusted host identity or confirmation UI is unavailable.", "ATTACH_DENIED"); }
   } });
-  pi.registerTool({ name: "app_pilot_launch", label: "AppPilot launch", description: "Launch one saved, human-approved app from the catalog, bind its unique visible window, and ask one post-binding confirmation for the exact capture/input scope. The model supplies only the app name.", parameters: Type.Object({ app: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Use the app name from the human's request; if it is already open, call app_pilot_select_target instead. If launch refuses with CONCURRENT_USE_UNSUPPORTED, ask the human to open the app, then call app_pilot_select_target."], annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_launch", label: "AppPilot launch", description: "Launch one saved, human-approved app from the catalog, bind its unique visible window, and ask one post-binding confirmation for the exact capture/input scope. The model supplies only the app name.", parameters: Type.Object({ app: Type.String({ minLength: 1, maxLength: 128 }) }, { additionalProperties: false }), executionMode: "sequential", promptGuidelines: [APP_PILOT_MODEL_GUIDANCE, "Use the app name from the human's request; if it is already open, call app_pilot_select_target instead. If launch refuses with CONCURRENT_USE_UNSUPPORTED, only suggest opening the app when status reports a qualified existing-local observation/control route; otherwise state that a qualified isolated worker environment is required and nothing was launched."], annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, _signal, _update, ctx) {
     const blocked = (message: string, code: string, extra: Record<string, unknown> = {}, operation?: string) => textResult(`AppPilot launch blocked [${code}]: ${message}`, refusalDetails(code, undefined, extra, operation));
     if (!enabled(ctx)) return blocked("AppPilot is disabled or its configuration is invalid.", "APP_PILOT_DISABLED");
     if (!connectedValid(ctx) && !(testDependencies?.humanUI?.hasUI ?? ctx.hasUI)) return blocked("interactive human confirmation is unavailable.", "LAUNCH_BACKEND_UNAVAILABLE");
@@ -928,7 +1040,43 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const launchNeed = localRouteForToolOperation("launch");
     if (!launchNeed) return blocked("launch operation has no centralized existing-local route mapping.", "EXECUTION_ROUTE_NEED_INVALID", { delivery: "none" });
     const launchRoute = launchRuntime.executionRouteDecision({ ...launchNeed, target: { appId: entry.id } });
-    if (!launchRoute.allowed) return blocked(`launch requires a qualified isolated worker or target-addressed route; the existing-local launch path is not qualified [${launchRoute.code}]. No process was created and delivery is none; ask the human to open the app, then call app_pilot_select_target.`, launchRoute.code, { delivery: "none" }, "launch");
+    if (!launchRoute.allowed) {
+      // A qualified isolated worker environment is the primary general-purpose launch path.
+      const workerEnv = primaryWorker();
+      const workerDecision = workerEnv ? launchRuntime.peekExecutionRouteDecision({ ...launchNeed, place: "approved-worker", environmentId: workerEnv.id, target: { appId: entry.descriptor.appId } }) : undefined;
+      if (workerEnv && workerDecision?.allowed) {
+        if (connectedCapBlocked(ctx)) return blocked("the connected session reached its hard action cap; disconnect and reconnect.", "SESSION_ACTION_CAP", { delivery: "none" }, "launch");
+        const established = await ensureWorkerSession(ctx, entry.descriptor.appId);
+        if (!established.ok) {
+          const next = established.code === "WORKER_LAUNCH_DENIED" ? "the human did not approve the isolated worker launch; nothing was created" : "the isolated worker launch was refused; nothing was created unless delivery is uncertain";
+          return blocked(`isolated worker launch refused [${established.code}]; delivery is ${established.delivery}.`, established.code, { delivery: established.delivery, route: "worker-ui", environmentId: workerEnv.id, nextAction: next }, "launch");
+        }
+        const grantedOperations = ["observe", "capture", "setText", "type", "key", "chord", "click", "doubleClick", "rightClick", "drag", "scroll", "move", "focus", "wait", "close", "detach", "release", "cancel"];
+        const planTemplate = { target: { appId: entry.descriptor.appId, targetId: entry.descriptor.appId }, destination: { provider: ctx.model.provider, model: ctx.model.id }, environmentId: workerEnv.id };
+        const launchedPayload = {
+          status: "launched",
+          appId: entry.descriptor.appId,
+          environmentId: workerEnv.id,
+          route: "worker-ui",
+          surface: "worker-client-area",
+          grantedOperations,
+          executableOperations: grantedOperations,
+          readiness: "executable",
+          lifetimeMinutes: 15,
+          planTemplate,
+          next: "describe the task in plain language or call app_pilot_observe; physical keyboard, pointer and literal text are available in the isolated worker",
+        };
+        ctx.ui.notify?.(`AppPilot launched ${entry.descriptor.appId} in isolated worker ${workerEnv.id}. The operator's desktop was not touched.`, "info");
+        return textResult(JSON.stringify(launchedPayload, null, 2), { ...launchedPayload, launched: established.launched, delivery: "created" });
+      }
+      const observeNeed = localRouteForToolOperation("observe");
+      const observeRoute = observeNeed ? launchRuntime.peekExecutionRouteDecision({ ...observeNeed, target: { appId: entry.id } }) : undefined;
+      const attachCanAdvance = observeRoute?.allowed === true;
+      const guidance = attachCanAdvance
+        ? "No process was created and delivery is none; ask the human to open the app, then call app_pilot_select_target."
+        : "No process was created and delivery is none. No qualified existing-local observation/control route is available either, so opening the app would not advance the task; an approved isolated worker environment must be provisioned and qualified.";
+      return blocked(`launch requires a qualified isolated worker or target-addressed route [${launchRoute.code}]. ${guidance}`, launchRoute.code, { delivery: "none", attachCanAdvance }, "launch");
+    }
     const launched = await launchForConfirmation({ catalog, entryId: entry.id, identity, process, packaged: packagedPort });
     if (!launched.ok) {
       const launchDelivery = launched.delivery ?? "not-created";
@@ -1113,6 +1261,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   pi.registerTool({ name: "app_pilot_stop", label: "AppPilot emergency stop", description: "Emergency human/model-independent stop: revoke the active plan/approval and request runtime cleanup. It does not close the launched app (closing a window is a planned native action and may lose unsaved work). No approval dialog and no replay.", parameters: Type.Object({}, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, async execute(_id, _params, _signal, _update, ctx) {
     const activeRuntime = runtime;
     activeRuntime?.traceSupport({ category: "lifecycle", kind: "TERMINAL_STOP", stage: "TERMINAL", authority: "denied", failed: true });
+    const workerStopped = await stopWorkerSession("emergency stop tool");
     const stopped = task?.stop("emergency stop tool") ?? { stopped: true as const, reason: "no task was active", cleanup: activeRuntime ? "pending" as const : "clean" as const };
     task = undefined; taskKey = undefined; unpublishHostLiveScope?.(); unpublishHostLiveScope = undefined; grantSource = "standalone";
     activeRuntime?.revoke(); grant = undefined; clearConnectedTarget(); provenance.revoke();
@@ -1121,7 +1270,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (lifecycle?.ownershipUncertain) cleanup = "uncertain";
     else if (lifecycle && lifecycle.phase !== "clean" && cleanup !== "uncertain") cleanup = "pending";
     const journalRead = await readJournalForStatus(ctx);
-    const result = { ...stopped, cleanup, runtime: lifecycle ? { phase: lifecycle.phase, ownershipUncertain: lifecycle.ownershipUncertain, pendingOperations: lifecycle.pendingOperations, pendingHooks: lifecycle.pendingHooks } : null, journalRead };
+    const result = { ...stopped, cleanup: workerStopped.present && (!workerStopped.cancelled || !workerStopped.released) ? "uncertain" as const : cleanup, runtime: lifecycle ? { phase: lifecycle.phase, ownershipUncertain: lifecycle.ownershipUncertain, pendingOperations: lifecycle.pendingOperations, pendingHooks: lifecycle.pendingHooks } : null, worker: workerStopped.present ? workerStopped : null, journalRead };
     ctx?.ui?.notify?.("AppPilot stopped: plan authority revoked and runtime cleanup requested; the launched app is not closed; no replay.", "warning");
     return taskText(result, "STOPPED");
   } });
@@ -1146,6 +1295,28 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       task?.stop("observation failed; runtime and grant fenced");
     };
     if (!enabled(ctx)) return block("AppPilot is disabled or configuration is invalid; no desktop access was attempted.");
+    if (workerSession) {
+      if (!ctx.model) return block("active model is unavailable.", "blocked", "MODEL_UNAVAILABLE");
+      if (signal?.aborted) return block("request was cancelled; no observation was dispatched.", "blocked", "OBSERVE_CANCELLED");
+      const observed = await workerSession.observe();
+      if (!observed.ok) return block(`isolated worker observation was refused [${observed.code}]; nothing was read from the host desktop.`, "blocked", observed.code, { delivery: "none", method: "worker-ui" });
+      const value = observed.value;
+      const sceneRevision = String(value.sceneRevision ?? "");
+      const viewId = `wv_${randomBytes(12).toString("hex")}`;
+      const nodes = Array.isArray(value.nodes) ? (value.nodes as ReadonlyArray<Record<string, unknown>>) : [];
+      const nodeMap = new Map<string, Readonly<{ controlType: string; bounds: Readonly<{ x: number; y: number; width: number; height: number }> | null; password: boolean; offscreen: boolean }>>();
+      const lines = nodes.map((node, index) => {
+        const id = `n_${index}`;
+        const bounds = node.bounds && typeof node.bounds === "object" ? node.bounds as Record<string, number> : null;
+        nodeMap.set(id, Object.freeze({ controlType: String(node.controlType ?? "unknown"), bounds: bounds ? Object.freeze({ x: bounds.x!, y: bounds.y!, width: bounds.width!, height: bounds.height! }) : null, password: node.password === true, offscreen: node.offscreen === true }));
+        return `${id}:${String(node.controlType ?? "unknown")}${typeof node.name === "string" && node.name ? ` "${node.name.slice(0, 64)}"` : ""}${bounds ? ` @${bounds.x},${bounds.y} ${bounds.width}x${bounds.height}` : ""}${node.editable === true ? " editable" : ""}${node.focused === true ? " focused" : ""}${node.enabled === false ? " disabled" : ""}${node.password === true ? " password" : ""}${node.offscreen === true ? " offscreen" : ""}`;
+      });
+      workerViews.set(viewId, Object.freeze({ createdAt: Date.now(), session: workerSession, appId: workerSubject, sceneRevision, observation: value, nodes: nodeMap }));
+      return {
+        content: [{ type: "text" as const, text: `AppPilot worker observe (${workerSession.environment.id}): sceneRevision=${sceneRevision}; uniqueEditor=${String(value.unique)}, writable=${String(value.writable)}, empty=${String(value.empty)}; viewId=${viewId}; nodes=${lines.length}${lines.length ? `; ${lines.slice(0, 48).join("; ")}` : ""}` }],
+        details: { status: "ok", method: "worker-ui", environmentId: workerSession.environment.id, viewId, sceneRevision, observation: value },
+      };
+    }
     if (attachSelection && !(await verifyAttached())) { retire(); return block("the attached target identity changed or became unverifiable; reattach explicitly.", "blocked", "REFRESH_REQUIRED"); }
     if (!current || !approved || !current.isCurrent()) return block("no live human grant or runtime.");
     if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI) || !ctx.model) return block("interactive UI or active model is unavailable.");
@@ -1291,6 +1462,18 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         task?.stop("capture failed; runtime and grant fenced");
       };
       if (!enabled(ctx)) return block("AppPilot is disabled or configuration is invalid; no desktop access was attempted.");
+      if (workerSession) {
+        if (!ctx.model) return block("active model is unavailable.", "blocked", "MODEL_UNAVAILABLE");
+        if (!await captureCapable(ctx)) return block("capture requires a configured, credentialed vision broker; no image-model fallback was attempted.", "blocked", "VISION_UNCONFIGURED");
+        const captured = await workerSession.capture();
+        if (!captured.ok) return block(`isolated worker capture was refused [${captured.code}]; nothing was read from the host desktop.`, "blocked", captured.code, undefined, { delivery: "none", method: "worker-ui" });
+        const v = captured.value;
+        const captureId = `wcap_${createHash("sha256").update(String(v.sha256)).digest("hex").slice(0, 24)}`;
+        return {
+          content: [{ type: "text" as const, text: `AppPilot worker capture (${workerSession.environment.id}): ${String(v.width)}x${String(v.height)} ${String(v.mime)}; sha256=${String(v.sha256)}; sceneRevision=${String(v.sceneRevision ?? "")}; captureId=${captureId}. Pixels are held by the isolated worker observation channel and are not projected into tool output.` }],
+          details: { status: "ok", method: "worker-ui", environmentId: workerSession.environment.id, captureId, sha256: v.sha256, width: v.width, height: v.height, mime: v.mime, bytes: v.bytes, sceneRevision: v.sceneRevision ?? workerSession.status().sceneRevision, transport: "bounded-authenticated-frame", protectedRegions: v.protectedRegions ?? [] },
+        };
+      }
       if (attachSelection && !(await verifyAttached())) { retire(); return block("the attached target identity changed or became unverifiable; reattach explicitly.", "blocked", "REFRESH_REQUIRED"); }
       if (!current || !approved || !current.isCurrent()) return block("no live human grant or runtime.");
       if (!(testDependencies?.humanUI?.hasUI ?? ctx.hasUI) || !ctx.model) return block("interactive UI or active model is unavailable.");
@@ -1382,6 +1565,65 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
   pi.registerTool({ name: "app_pilot_input", label: "AppPilot native input", description: "Perform one bounded human-path native action on the currently authorized exact target. setText is the exact literal-text action and is routed only through the target-addressed local semantic path after observe in the same step; it never uses native keyboard input. With an active plan, the concrete arguments must match the approved canonical one-use action and a fresh model-seen viewId from app_pilot_capture/app_pilot_observe.", parameters: Type.Object({ action: Type.Union(APP_PILOT_INPUT_ACTIONS.map((action) => Type.Literal(action))), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, signal, _update, ctx) {
     const current = runtime, approved = grant, scope: any = approved?.scope;
     if (!enabled(ctx)) return textResult("AppPilot input blocked: AppPilot is disabled or configuration is invalid.", { status: "blocked" });
+    if (workerSession) {
+      const session = workerSession;
+      if (!ctx.model) return textResult("AppPilot worker input blocked: the active model is unavailable.", { status: "blocked", code: "MODEL_UNAVAILABLE" });
+      if (signal?.aborted) return textResult("AppPilot worker input blocked: request was cancelled; nothing was sent.", { status: "blocked", code: "INPUT_CANCELLED", delivery: "none" });
+      const view = typeof params.viewId === "string" ? workerViews.get(params.viewId) : undefined;
+      if (!view || view.session !== session || Date.now() - view.createdAt > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS) {
+        return textResult("AppPilot worker input blocked [REFRESH_REQUIRED]: observe the worker target again and pass its fresh viewId.", { status: "blocked", code: "REFRESH_REQUIRED", delivery: "none" });
+      }
+      const action = String(params.action ?? "");
+      const operationMap: Record<string, string> = { setText: "set-empty-text", type: "type", chord: "chord", click: "click", doubleClick: "doubleClick", rightClick: "rightClick", drag: "drag", scroll: "scroll", move: "move", focus: "focus", wait: "wait" };
+      const operation = operationMap[action];
+      if (!operation) return textResult(`AppPilot worker input blocked [OPERATION_NOT_SUPPORTED]: ${action} is not supported by the worker action schema.`, { status: "blocked", code: "OPERATION_NOT_SUPPORTED", delivery: "none" });
+      const resolvePoint = (x: unknown, y: unknown, nodeId: unknown): { ok: true; x: number; y: number } | { ok: false; code: string } => {
+        if (typeof nodeId === "string") {
+          const node = view.nodes.get(nodeId);
+          if (!node?.bounds) return { ok: false, code: "REFRESH_REQUIRED" };
+          if (node.password || node.offscreen) return { ok: false, code: "NODE_UNUSABLE" };
+          return { ok: true, x: Math.floor(node.bounds.x + node.bounds.width / 2), y: Math.floor(node.bounds.y + node.bounds.height / 2) };
+        }
+        if (Number.isSafeInteger(x) && Number.isSafeInteger(y)) return { ok: true, x: x as number, y: y as number };
+        return { ok: false, code: "NODE_REQUIRED" };
+      };
+      const request: { operation: string; text?: string; x?: number; y?: number; endX?: number; endY?: number; amount?: number; chord?: readonly string[] } = { operation };
+      if (operation === "set-empty-text" || operation === "type") {
+        if (typeof params.text !== "string" || params.text.length < (operation === "type" ? 1 : 0) || params.text.length > APP_PILOT_SET_TEXT_MAX || params.text.includes("\u0000")) return textResult("AppPilot worker input blocked [INPUT_PROPOSAL_INVALID]: bounded text is required.", { status: "blocked", code: "INPUT_PROPOSAL_INVALID", delivery: "none" });
+        request.text = params.text;
+      } else if (operation === "chord") {
+        if (!Array.isArray(params.chord) || params.chord.length < 1 || params.chord.length > 4 || params.chord.some((key: unknown) => typeof key !== "string" || key.length > 32)) return textResult("AppPilot worker input blocked [INPUT_PROPOSAL_INVALID]: bounded chord is required.", { status: "blocked", code: "INPUT_PROPOSAL_INVALID", delivery: "none" });
+        request.chord = params.chord;
+      } else if (operation === "wait") {
+        const waitMs = Number(params.waitMs ?? 0);
+        if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 30_000) return textResult("AppPilot worker input blocked [INPUT_PROPOSAL_INVALID]: waitMs must be bounded.", { status: "blocked", code: "INPUT_PROPOSAL_INVALID", delivery: "none" });
+        request.amount = waitMs;
+      } else if (operation === "focus") {
+        // focus has no coordinates
+      } else if (operation === "scroll") {
+        const point = resolvePoint(params.x, params.y, params.nodeId);
+        if (!point.ok) return textResult(`AppPilot worker input blocked [${point.code}]: a usable target point is required.`, { status: "blocked", code: point.code, delivery: "none" });
+        const amount = Number(params.amount ?? 0);
+        if (!Number.isSafeInteger(amount) || amount === 0 || Math.abs(amount) > 1200) return textResult("AppPilot worker input blocked [INPUT_PROPOSAL_INVALID]: bounded scroll amount is required.", { status: "blocked", code: "INPUT_PROPOSAL_INVALID", delivery: "none" });
+        request.x = point.x; request.y = point.y; request.amount = amount;
+      } else if (operation === "drag") {
+        const start = resolvePoint(params.x, params.y, params.nodeId);
+        if (!start.ok) return textResult(`AppPilot worker input blocked [${start.code}]: a usable drag start point is required.`, { status: "blocked", code: start.code, delivery: "none" });
+        if (!Number.isSafeInteger(params.endX) || !Number.isSafeInteger(params.endY)) return textResult("AppPilot worker input blocked [INPUT_PROPOSAL_INVALID]: endX/endY are required for drag.", { status: "blocked", code: "INPUT_PROPOSAL_INVALID", delivery: "none" });
+        request.x = start.x; request.y = start.y; request.endX = params.endX; request.endY = params.endY;
+      } else {
+        const point = resolvePoint(params.x, params.y, params.nodeId);
+        if (!point.ok) return textResult(`AppPilot worker input blocked [${point.code}]: a usable target point is required.`, { status: "blocked", code: point.code, delivery: "none" });
+        request.x = point.x; request.y = point.y;
+      }
+      const acted = await session.act(request);
+      if (!acted.ok) {
+        return textResult(`AppPilot worker input blocked [${acted.code}]: the isolated worker refused ${action}; delivery is ${acted.uncertain ? "uncertain" : "none"}.`, { status: "blocked", code: acted.code, delivery: acted.uncertain ? "uncertain" : "none", method: "worker-ui", environmentId: session.environment.id, ...(acted.operationId ? { operationId: acted.operationId } : {}) });
+      }
+      if (connectedValid(ctx)) bumpConnectedActions();
+      const receipt = acted.receipt ?? acted.value;
+      return textResult(`AppPilot worker input delivered: ${action} settled in isolated worker ${session.environment.id} (operationId=${acted.operationId}); no host desktop input was used.`, { status: "ok", action, operation, method: "worker-ui", semantics: "worker-ui", environmentId: session.environment.id, route: "worker-ui", delivery: "worker-accepted", operationId: acted.operationId, receipt, verified: receipt?.postcondition === "verified", duplicate: acted.duplicate === true });
+    }
     if (attachSelection && !(await verifyAttached())) { retire(); return textResult("AppPilot input blocked: the attached target identity changed; reattach explicitly.", { status: "blocked", code: "REFRESH_REQUIRED" }); }
     if (!current || !approved || !ctx.hasUI || !ctx.model || !current.isCurrentFor(ctx.model.provider, ctx.model.id)) {
       let cause = current?.lastRefusalCode?.();

@@ -53,6 +53,8 @@ export type RuntimeHost = {
   buildId?: string;
   /** Host-owned strict execution-route authority. Absent => production default denies native dispatch. */
   executionRoute?: ExecutionRouteAuthority | ((generation: string) => ExecutionRouteAuthority);
+  /** Host-owned isolated worker route authority (approved-worker place). Absent => worker requests refuse. */
+  workerExecutionRoute?: ExecutionRouteAuthority | ((generation: string) => ExecutionRouteAuthority);
   /** Verified native asset manifest digest supplied by index.ts after bundle verification. */
   nativeAssetManifestDigest?: string;
   /** Host-supplied route facts (test seam only) merged into the default authority. */
@@ -123,7 +125,10 @@ export class AppPilotSessionRuntime {
   readonly #diagnosticsStore = new SupportDiagnosticsStore();
   #pendingInvalidationCause: string | undefined;
   readonly #executionRoute: ExecutionRouteAuthority;
+  readonly #workerExecutionRoute: ExecutionRouteAuthority | undefined;
   readonly #routeQualification: RouteQualificationDiagnostics;
+  #firstRouteRefusal: Readonly<{ operation: string; semantics: string; place: "existing-local" | "approved-worker"; code: string; stage: string; detail?: string }> | undefined;
+  #lastRouteRefusal: Readonly<{ operation: string; semantics: string; place: "existing-local" | "approved-worker"; code: string; stage: string; detail?: string }> | undefined;
   readonly #reservation: TargetReservation;
   #reservationAcquired = false;
   #reservationReleased = false;
@@ -151,6 +156,9 @@ export class AppPilotSessionRuntime {
       liveAuthority: false,
     });
     if (!suppliedRoute && host.routeFacts) this.#executionRoute.updateFacts(host.routeFacts);
+    const suppliedWorkerRoute = typeof host.workerExecutionRoute === "function" ? host.workerExecutionRoute(this.generation) : host.workerExecutionRoute;
+    if (suppliedWorkerRoute && suppliedWorkerRoute.generation !== this.generation) throw new TypeError("worker execution route authority generation must match the runtime");
+    this.#workerExecutionRoute = suppliedWorkerRoute;
     this.#routeQualification = host.routeQualification ?? Object.freeze({ status: "missing" as const, reason: "ROUTE_QUALIFICATION_MISSING", entryCount: 0 });
     this.#reservation = new TargetReservation({
       driver: reservationDriver,
@@ -415,22 +423,36 @@ export class AppPilotSessionRuntime {
     return probe && probe.allowed === false && probe.reason === "NO_LIVE_GRANT" ? "NO_LIVE_GRANT" : "STALE_RUNTIME_IDENTITY";
   }
 
-  /** Strict route gate: one closed decision bound to environment, target, operation, semantics and generation. */
-  #routeDecision(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>): ExecutionRouteDecision {
+  /** Strict route gate: one closed decision bound to environment, target, operation, semantics, place and generation. */
+  #routeDecision(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>, place: "existing-local" | "approved-worker" = "existing-local", environmentId?: string): ExecutionRouteDecision {
     const targetRef = target
       ? routeTargetRef(target)
-      : `runtime:${this.identity.environmentId}:${this.identity.taskId}`;
-    const mapped = localRouteForOperation(operation);
+      : place === "approved-worker"
+        ? `worker:${environmentId ?? "unresolved"}:${this.identity.taskId}`
+        : `runtime:${this.identity.environmentId}:${this.identity.taskId}`;
+    const mapped = place === "existing-local" ? localRouteForOperation(operation) : undefined;
     const need: ExecutionRouteNeed = {
-      place: "existing-local",
-      operation: mapped?.operation ?? (/^[A-Za-z0-9_.:-]{1,64}$/u.test(operation) ? operation : "operation"),
+      place,
+      operation: mapped?.operation ?? (/^[A-Za-z0-9_.:+-]{1,64}$/u.test(operation) ? operation : "operation"),
       semantics: mapped?.semantics ?? semantics,
       targetRef: /^[A-Za-z0-9_.:+/-]{1,160}$/u.test(targetRef) ? targetRef : "runtime:target",
-      environmentId: this.identity.environmentId,
+      environmentId: place === "approved-worker" ? (environmentId ?? this.#workerExecutionRoute?.facts().environmentId ?? "worker:unresolved") : this.identity.environmentId,
       generation: this.generation,
     };
+    if (place === "approved-worker") {
+      if (!this.#workerExecutionRoute) return { allowed: false, code: "WORKER_ENVIRONMENT_UNAVAILABLE", stage: "execution-route" };
+      return this.#workerExecutionRoute.decide(need);
+    }
     return this.#executionRoute.decide(need);
   }
+  #recordRouteRefusal(operation: string, semantics: string, place: "existing-local" | "approved-worker", decision: Exclude<ExecutionRouteDecision, { allowed: true }>): void {
+    const record = Object.freeze({ operation, semantics, place, code: decision.code, stage: decision.stage, ...(decision.detail === undefined ? {} : { detail: decision.detail }) });
+    if (!this.#firstRouteRefusal) this.#firstRouteRefusal = record;
+    this.#lastRouteRefusal = record;
+  }
+  /** Earliest host-observed route refusal in this runtime generation; passive diagnostics only. */
+  firstRouteRefusal(): Readonly<{ operation: string; semantics: string; place: "existing-local" | "approved-worker"; code: string; stage: string; detail?: string }> | undefined { return this.#firstRouteRefusal; }
+  lastRouteRefusal(): Readonly<{ operation: string; semantics: string; place: "existing-local" | "approved-worker"; code: string; stage: string; detail?: string }> | undefined { return this.#lastRouteRefusal; }
   /** Task-owned reservation: acquisition persists intent before exclusion and is cleaned by stopAndDrain. */
   reservationStatus(): Readonly<{ state: ReservationState; descriptor: ReservationDescriptor | undefined; recovery: ReturnType<TargetReservation["recoveryRecord"]>; lastCode: string | undefined; acquired: boolean; released: boolean }> {
     return Object.freeze({ state: this.#reservation.state(), descriptor: this.#reservation.descriptor(), recovery: this.#reservation.recoveryRecord(), lastCode: this.#reservation.lastCode(), acquired: this.#reservationAcquired, released: this.#reservationReleased });
@@ -466,17 +488,32 @@ export class AppPilotSessionRuntime {
   reservationInstance(): TargetReservation { return this.#reservation; }
 
   /** Host-only route inspection used by the registered tools before starting a helper. */
-  executionRouteDecision(input: Readonly<{ operation: string; semantics?: ExecutionRouteSemantics; place?: "existing-local" | "approved-worker"; target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> }>): ExecutionRouteDecision {
-    return this.#routeDecision(input.semantics ?? "inspect", input.operation, input.target);
+  executionRouteDecision(input: Readonly<{ operation: string; semantics?: ExecutionRouteSemantics; place?: "existing-local" | "approved-worker"; environmentId?: string; target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> }>): ExecutionRouteDecision {
+    const place = input.place ?? "existing-local";
+    const decision = this.#routeDecision(input.semantics ?? "inspect", input.operation, input.target, place, input.environmentId);
+    if (!decision.allowed) this.#recordRouteRefusal(input.operation, input.semantics ?? "inspect", place, decision);
+    return decision;
+  }
+  /** Passive route probe used by status/selection reporting; never records a refusal as an actual call. */
+  peekExecutionRouteDecision(input: Readonly<{ operation: string; semantics?: ExecutionRouteSemantics; place?: "existing-local" | "approved-worker"; environmentId?: string; target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }> }>): ExecutionRouteDecision {
+    return this.#routeDecision(input.semantics ?? "inspect", input.operation, input.target, input.place ?? "existing-local", input.environmentId);
+  }
+  /** Host-internal place-aware route decision for worker dispatch; never exposed as a model capability claim. */
+  decideRouteForPlace(input: Readonly<{ place: "existing-local" | "approved-worker"; operation: string; semantics: ExecutionRouteSemantics; targetRef: string; environmentId: string }>): ExecutionRouteDecision {
+    const target = input.place === "existing-local" ? undefined : { appId: input.targetRef };
+    const decision = this.#routeDecision(input.semantics, input.operation, input.place === "existing-local" ? undefined : target, input.place, input.environmentId);
+    if (!decision.allowed) this.#recordRouteRefusal(input.operation, input.semantics, input.place, decision);
+    return decision;
   }
   /** Host/tool path may add bounded facts after a target or environment change. */
   updateExecutionRouteFacts(partial: Partial<ExecutionRouteFacts>): void { this.#executionRoute.updateFacts(partial); }
   executionRouteFacts(): ExecutionRouteFacts { return this.#executionRoute.facts(); }
   /** Bounded host loader status for the fixed qualification manifest; passive diagnostics only. */
   routeQualificationStatus(): RouteQualificationDiagnostics { return this.#routeQualification; }
-  #routeRefusal(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>): ExecutionRouteDecision {
-    const decision = this.#routeDecision(semantics, operation, target);
+  #routeRefusal(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>, place: "existing-local" | "approved-worker" = "existing-local"): ExecutionRouteDecision {
+    const decision = this.#routeDecision(semantics, operation, target, place);
     if (!decision.allowed) {
+      this.#recordRouteRefusal(operation, semantics, place, decision);
       this.#supportTrace?.record({ category: "authority", kind: "EXECUTION_ROUTE_REFUSED", stage: "EXECUTION_ROUTE", code: decision.code, authority: "denied", failed: true });
       this.#lastRefusal = decision.code;
       this.#lastRefusalStage = "operation";

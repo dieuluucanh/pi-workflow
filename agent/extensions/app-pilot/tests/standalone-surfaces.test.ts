@@ -986,8 +986,8 @@ test("16:08 unqualified standalone order: truthful status, launch refusal, ungat
     assert.equal(launched.details.status, "blocked");
     assert.equal(launched.details.code, "CONCURRENT_USE_UNSUPPORTED");
     assert.equal(launched.details.delivery, "none");
-    assert.equal(launched.details.nextAction, "ask the human to open the app, then call app_pilot_select_target");
-    assert.match(launched.content[0].text, /app_pilot_select_target/u);
+    assert.match(String(launched.details.nextAction), /qualified isolated worker environment/u);
+    assert.match(launched.content[0].text, /No qualified existing-local observation\/control route is available/u);
     assert.equal(created, 0, "launch creates no process");
     assert.equal(factories, 0, "launch starts no semantic worker");
     assert.deepEqual(portCalls, []);
@@ -995,6 +995,15 @@ test("16:08 unqualified standalone order: truthful status, launch refusal, ungat
 
     const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(selected.details.status, "ok", selected.content[0].text);
+    // Granted permission and executable route are reported separately; defaults are not advertised as executable.
+    assert.ok(Array.isArray(selected.details.grantedOperations) && selected.details.grantedOperations.includes("observe"));
+    assert.deepEqual(selected.details.executableOperations, []);
+    assert.equal(selected.details.route, null);
+    assert.equal(selected.details.readiness, "no-qualified-route");
+    assert.match(String(selected.details.next), /no execution route is qualified/u);
+    const statusAfterLaunch = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
+    assert.equal(statusAfterLaunch.details.descriptor.routeAvailability.firstCause?.action, "launch", "earliest refused call is launch");
+    assert.equal(statusAfterLaunch.details.descriptor.routeAvailability.firstUnavailable?.action, "observe", "static first unavailable operation stays separate");
     const planned = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "Set literal text", steps: [{ description: "Observe then set literal text", actions: ["observe", "setText"], postcondition: "literal text is present" }] } }, undefined, undefined, host.ctx);
     assert.equal(planned.details.code, "approved", planned.content[0].text);
 

@@ -235,8 +235,9 @@ test("denial detail carries bounded missing key fields and actual/mismatched fac
   if (!missing.allowed) {
     assert.equal(missing.code, "CONCURRENT_USE_UNSUPPORTED");
     const detail = JSON.parse(missing.detail ?? "{}");
-    assert.ok(detail.missing.includes("hostBuild"));
-    assert.ok(detail.missing.includes("controlClass"));
+    assert.ok(detail.missing.includes("qualifiedSupportEntry"));
+    assert.deepEqual(detail.mismatched ?? [], []);
+    assert.equal(detail.expected.state, "qualified");
     assert.equal(detail.actual.app, "notepad");
     assert.equal(detail.actual.controlClass, "window-root");
     assert.equal(detail.actual.controlVersion, "1");

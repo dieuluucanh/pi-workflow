@@ -27,10 +27,16 @@ if (live && !consent) {
   process.exit(2);
 }
 if (live) {
-  console.error("LIVE_TRIAL_REQUIRES_HUMAN_OPERATOR: this offline candidate does not automate live third-party windows. Run the documented manual trial steps and collect the redacted /app-pilot diagnostics last report.");
-  process.exit(3);
+  // Live concurrency qualification now runs the separate consent-gated qualification
+  // executable against the operator-configured isolated worker environment instead of
+  // refusing unconditionally. It runs only the built-in synthetic journey.
+  const qualify = path.join(root, "scripts", "qualify-apppilot.mjs");
+  const forwarded = process.argv.slice(2).filter((arg) => arg !== "--live" && arg !== "--consent-disposable");
+  const result = spawnSync(process.execPath, [qualify, "--consent-disposable", ...forwarded], { cwd: root, stdio: "inherit", shell: false });
+  process.exit(result.status ?? 1);
 }
 const test = path.join(root, "tests", "concurrent-use.test.ts");
 const transport = path.join(root, "tests", "worker-transport.test.ts");
-const result = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-timeout=60000", test, transport], { cwd: root, stdio: "inherit", shell: false });
+const worker = path.join(root, "tests", "worker-production.test.ts");
+const result = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-timeout=60000", test, transport, worker], { cwd: root, stdio: "inherit", shell: false });
 process.exit(result.status ?? 1);

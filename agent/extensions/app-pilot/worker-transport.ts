@@ -14,7 +14,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 export const WORKER_TRANSPORT_VERSION = 1 as const;
 export const WORKER_MAX_FRAME_BYTES = 64 * 1024;
 export const WORKER_MAX_PAYLOAD_BYTES = 32 * 1024;
-export const WORKER_COMMANDS = Object.freeze(["hello", "capabilities", "reserve", "launch", "attach", "inspect", "act", "verify", "release", "cancel", "receipt", "heartbeat"] as const);
+/** Bounded visual observation replies travel separately from small control messages. */
+export const WORKER_MAX_REPLY_FRAME_BYTES = 1024 * 1024;
+export const WORKER_MAX_REPLY_PAYLOAD_BYTES = 512 * 1024;
+export const WORKER_COMMANDS = Object.freeze(["hello", "capabilities", "reserve", "launch", "attach", "inspect", "capture", "act", "verify", "release", "cancel", "receipt", "heartbeat"] as const);
 export type WorkerCommand = (typeof WORKER_COMMANDS)[number];
 export type WorkerTransportKind = "loopback-simulated" | "pinned-guest";
 
@@ -62,13 +65,24 @@ const PAYLOAD_FIELDS: Readonly<Record<WorkerCommand, readonly string[]>> = Objec
   launch: ["targetRef", "appId", "environmentId", "disposableData"],
   attach: ["targetRef", "environmentId"],
   inspect: ["targetRef", "documentRef", "controlRef"],
-  act: ["targetRef", "documentRef", "controlRef", "operation", "text", "x", "y", "endX", "endY", "chord", "leaseGeneration"],
+  capture: ["targetRef", "documentRef", "controlRef"],
+  act: ["targetRef", "documentRef", "controlRef", "operation", "text", "x", "y", "endX", "endY", "amount", "chord", "leaseGeneration"],
   verify: ["targetRef", "documentRef", "controlRef", "expectedText", "predicate"],
   release: ["targetRef", "leaseGeneration"],
   cancel: ["targetRef", "leaseGeneration", "reason"],
   receipt: ["operationId"],
   heartbeat: ["leaseGeneration"],
 });
+/** Exhaustive closed act-operation -> semantics mapping; unknown operations never dispatch. */
+export const WORKER_ACT_OPERATION_SEMANTICS: Readonly<Record<string, "inspect" | "set-empty-text" | "keystrokes" | "pointer" | "lifecycle">> = Object.freeze({
+  "set-empty-text": "set-empty-text",
+  type: "keystrokes", key: "keystrokes", chord: "keystrokes", keys: "keystrokes",
+  click: "pointer", doubleClick: "pointer", rightClick: "pointer", drag: "pointer", scroll: "pointer", move: "pointer",
+  focus: "lifecycle", wait: "lifecycle",
+});
+export function isWorkerActOperation(value: unknown): value is string {
+  return typeof value === "string" && Object.hasOwn(WORKER_ACT_OPERATION_SEMANTICS, value);
+}
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const has = (value: unknown, re: RegExp): value is string => typeof value === "string" && re.test(value);
 const int = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value);
@@ -80,9 +94,11 @@ const validatePayload = (command: WorkerCommand, payload: unknown): boolean => {
   for (const [key, value] of Object.entries(payload)) {
     if (value === undefined) continue;
     if (key === "x" || key === "y" || key === "endX" || key === "endY" || key === "leaseGeneration") { if (!int(value) || Math.abs(value as number) > 100_000) return false; continue; }
+    if (key === "amount") { if (!int(value) || value === 0 || Math.abs(value as number) > 1200) return false; continue; }
     if (key === "disposableData") { if (typeof value !== "boolean") return false; continue; }
     if (key === "text" || key === "expectedText" || key === "predicate" || key === "operation" || key === "reason" || key === "appId" || key === "targetRef" || key === "environmentId" || key === "documentRef" || key === "controlRef" || key === "operationId") {
       if (typeof value !== "string" || value.length === 0 || value.length > 4096) return false;
+      if (key === "operation" && !isWorkerActOperation(value)) return false;
       continue;
     }
     if (key === "chord") { if (!Array.isArray(value) || value.length > 4 || value.some((item) => typeof item !== "string" || item.length > 32)) return false; continue; }
@@ -111,7 +127,8 @@ export function validateWorkerReply(value: unknown, request?: Pick<WorkerRequest
   if (!has(value.session, TEXT) || !has(value.sender, TEXT) || !has(value.recipient, TEXT) || !has(value.operationId, OPID) || !int(value.sequence) || (value.sequence as number) < 1) return { ok: false, code: "REPLY_IDENTITY_INVALID" };
   if (!["ok", "accepted", "denied", "error", "unresolved"].includes(value.status as string) || !has(value.code, CODE)) return { ok: false, code: "REPLY_STATUS_INVALID" };
   if (typeof value.command !== "string" || !(WORKER_COMMANDS as readonly string[]).includes(value.command)) return { ok: false, code: "UNKNOWN_COMMAND" };
-  if (value.payload !== undefined && (!isObject(value.payload) || Buffer.byteLength(JSON.stringify(value.payload), "utf8") > 128 * 1024)) return { ok: false, code: "REPLY_PAYLOAD_INVALID" };
+  if (value.payload !== undefined && (!isObject(value.payload) || Buffer.byteLength(JSON.stringify(value.payload), "utf8") > WORKER_MAX_REPLY_PAYLOAD_BYTES)) return { ok: false, code: "REPLY_PAYLOAD_INVALID" };
+  if (value.command === "capture" && value.payload && typeof value.payload.imageBase64 === "string" && value.payload.imageBase64.length > 700_000) return { ok: false, code: "REPLY_PAYLOAD_INVALID" };
   if (value.receipt !== undefined && !isObject(value.receipt)) return { ok: false, code: "REPLY_RECEIPT_INVALID" };
   if (request) {
     if (value.session !== request.session || value.sender !== request.recipient || value.recipient !== request.sender || value.sequence !== request.sequence || value.operationId !== request.operationId || value.command !== request.command) return { ok: false, code: "REPLY_BINDING_MISMATCH" };
@@ -167,7 +184,7 @@ export function decodeWorkerFrame(bytes: Buffer, maximum = WORKER_MAX_FRAME_BYTE
 export class WorkerFrameDecoder {
   #buffer = Buffer.alloc(0);
   readonly #maximum: number;
-  constructor(maximum = WORKER_MAX_FRAME_BYTES) { this.#maximum = maximum; }
+  constructor(maximum = WORKER_MAX_REPLY_FRAME_BYTES) { this.#maximum = maximum; }
   push(chunk: Buffer): Buffer[] {
     if (chunk.length > this.#maximum + 4 || this.#buffer.length + chunk.length > this.#maximum + 4) { this.#buffer = Buffer.alloc(0); throw new WorkerTransportError("UNSOLICITED_OR_OVERSIZED_OUTPUT"); }
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
@@ -188,6 +205,8 @@ export interface WorkerTransport {
   readonly kind: WorkerTransportKind;
   readonly identity: Readonly<{ session: string; hostId: string; workerId: string; workerIdentityDigest?: string; packageDigest?: string; pinned: boolean }>;
   request(command: WorkerCommand, payload: Readonly<Record<string, unknown>>, operationId: string, attempt: string): Promise<{ reply: WorkerReply; raw: SignedWorkerReply }>;
+  /** Optional automatic handshake trigger used by transports that perform hello before the first request. */
+  ensureHandshake?(): Promise<void>;
   queryReceipt(operationId: string): Promise<{ reply: WorkerReply; raw: SignedWorkerReply }>;
   close(): Promise<void>;
   /** True only when the transport is a separately provisioned pinned guest. */
@@ -219,7 +238,7 @@ export class FramedWorkerTransport implements WorkerTransport {
   #sequence = 0;
   #busy = false;
   #closed = false;
-  #decoder = new WorkerFrameDecoder();
+  #decoder = new WorkerFrameDecoder(WORKER_MAX_REPLY_FRAME_BYTES);
   #stderr = "";
   #workerIdentityDigest: string | undefined;
   #packageDigest: string | undefined;
@@ -332,6 +351,7 @@ export class FramedWorkerTransport implements WorkerTransport {
     this.#helloDone = true;
   }
 
+  async ensureHandshake(): Promise<void> { await this.#handshake(); }
   async request(command: WorkerCommand, payload: Readonly<Record<string, unknown>>, operationId: string, attempt: string): Promise<{ reply: WorkerReply; raw: SignedWorkerReply }> {
     if (command === "hello") throw new WorkerTransportError("HELLO_IS_AUTOMATIC");
     await this.#handshake();
@@ -380,14 +400,23 @@ export function createPinnedGuestTransport(config: PinnedGuestConfig): WorkerTra
   return new (class PinnedBridge implements WorkerTransport {
     readonly kind = "pinned-guest" as const;
     #inner: FramedWorkerTransport | undefined;
-    get identity() { return this.#inner!.identity; }
+    // Configured identity is known before any connection; qualification must not
+    // dereference an uninitialized inner transport.
+    readonly #configuredIdentity = Object.freeze({
+      session: config.session, hostId: config.hostId, workerId: config.workerId, pinned: true,
+    });
+    get identity() { return this.#inner ? this.#inner.identity : this.#configuredIdentity; }
     isPinnedGuest() { return true; }
     async #ensure() {
       if (this.#inner) return this.#inner;
-      const proc = await config.connect(config.endpoint);
+      let proc: ChildProcessWithoutNullStreams;
+      try { proc = await config.connect(config.endpoint); }
+      catch (error) { throw new WorkerTransportError("WORKER_CONNECT_FAILED", error instanceof Error ? error.message : "configured guest connection failed", true); }
+      if (!proc || !proc.stdin || !proc.stdout) throw new WorkerTransportError("WORKER_CONNECT_FAILED", "configured guest connection returned no framed streams", true);
       this.#inner = new FramedWorkerTransport({ kind: "pinned-guest", executable: config.endpoint, args: [], spawnProcess: (() => proc) as any, channelKey: config.channelKey, session: config.session, hostId: config.hostId, workerId: config.workerId, pinnedWorkerDigest: config.pinnedWorkerDigest, ...(config.expectedPackageDigest ? { expectedPackageDigest: config.expectedPackageDigest } : {}), ...(config.timeoutMs ? { timeoutMs: config.timeoutMs } : {}), ...(config.now ? { now: config.now } : {}) });
       return this.#inner;
     }
+    async ensureHandshake() { await (await this.#ensure()).ensureHandshake(); }
     async request(command: WorkerCommand, payload: Readonly<Record<string, unknown>>, operationId: string, attempt: string) { return (await this.#ensure()).request(command, payload, operationId, attempt); }
     async queryReceipt(operationId: string) { return (await this.#ensure()).queryReceipt(operationId); }
     async close() { await this.#inner?.close(); }

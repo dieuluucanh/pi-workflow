@@ -93,6 +93,7 @@ const PLACES: readonly Place[] = ["existing-local", "approved-worker"];
 const SEMANTICS: readonly Semantics[] = ["inspect", "set-empty-text", "keystrokes", "pointer", "lifecycle"];
 const STATES: readonly SupportState[] = ["unsupported", "experimental", "qualified"];
 const factString = (value: unknown): value is string => typeof value === "string" && FIELD.test(value) && value.length <= 160;
+const appFactString = (value: unknown): value is string => value === "*" || factString(value);
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 const SUPPORT_KEY_FIELDS = [
@@ -110,7 +111,7 @@ export function supportKeyOf(entry: Partial<SupportKey>): string | undefined {
   if (!SEMANTICS.includes(entry.semantics as Semantics)) return undefined;
   for (const key of SUPPORT_KEY_FIELDS) {
     if (key === "method" || key === "semantics") continue;
-    if (!factString(entry[key])) return undefined;
+    if (key === "app" ? !appFactString(entry[key]) : !factString(entry[key])) return undefined;
   }
   return JSON.stringify(SUPPORT_KEY_FIELDS.map((key) => entry[key]));
 }
@@ -121,7 +122,7 @@ export function validateSupportEntry(input: unknown): { ok: true; entry: Support
   if (Object.keys(input).some((key) => !(SUPPORT_ENTRY_FIELDS as readonly string[]).includes(key))) return { ok: false, code: "SUPPORT_ENTRY_UNKNOWN_FIELD" };
   if (Object.keys(input).length !== SUPPORT_ENTRY_FIELDS.length) return { ok: false, code: "SUPPORT_ENTRY_MISSING_FIELD" };
   if (!METHODS.includes(input.method as Method) || !SEMANTICS.includes(input.semantics as Semantics)) return { ok: false, code: "SUPPORT_ENTRY_INVALID" };
-  for (const key of SUPPORT_KEY_FIELDS) if (!factString(input[key])) return { ok: false, code: "SUPPORT_ENTRY_INVALID" };
+  for (const key of SUPPORT_KEY_FIELDS) if (key === "app" ? !appFactString(input[key]) : !factString(input[key])) return { ok: false, code: "SUPPORT_ENTRY_INVALID" };
   if (!STATES.includes(input.state as SupportState)) return { ok: false, code: "SUPPORT_STATE_INVALID" };
   const proof = input.proof;
   if (!isObject(proof)) return { ok: false, code: "SUPPORT_PROOF_MISSING" };
@@ -183,7 +184,16 @@ export class ExecutionRouteLedger {
   entries(): readonly SupportEntry[] { return Object.freeze([...this.#entries.values()]); }
   lookup(key: SupportKey): SupportEntry | undefined {
     const normalized = supportKeyOf(key);
-    return normalized ? this.#entries.get(normalized) : undefined;
+    if (!normalized) return undefined;
+    const exact = this.#entries.get(normalized);
+    if (exact) return exact;
+    // A generic adapter support entry (app: "*") applies only when no exact
+    // app-specific entry exists. Local semantic entries remain app-specific.
+    if (key.app !== "*") {
+      const generic = supportKeyOf({ ...key, app: "*" });
+      if (generic) return this.#entries.get(generic);
+    }
+    return undefined;
   }
 }
 
@@ -254,7 +264,7 @@ function nearestSupportEntry(key: SupportKey, ledger: ExecutionRouteLedger): { e
  */
 export function decideExecutionRoute(need: Need, context: RouteContext, ledger: ExecutionRouteLedger): Decision {
   if (!isObject(context)) return routeDenial("EXECUTION_ROUTE_CONTEXT_MISSING", { missing: ["context"], actual: actualRouteFacts(need, context) });
-  const missingContext = CONTEXT_FACT_FIELDS.filter((key) => !factString(context[key]));
+  const missingContext = CONTEXT_FACT_FIELDS.filter((key) => key === "app" ? !appFactString(context[key]) : !factString(context[key]));
   if (missingContext.length) return routeDenial("EXECUTION_ROUTE_CONTEXT_MISSING", { missing: missingContext, actual: actualRouteFacts(need, context) });
   if (!isObject(need)) return routeDenial("EXECUTION_ROUTE_NEED_INVALID", { missing: ["need"], actual: actualRouteFacts(need, context) });
   const missingNeed: string[] = [];
@@ -284,7 +294,16 @@ export function decideExecutionRoute(need: Need, context: RouteContext, ledger: 
   const entry = ledger.lookup(key);
   if (!entry) {
     const nearest = nearestSupportEntry(key, ledger);
-    if (!nearest) return routeDenial("CONCURRENT_USE_UNSUPPORTED", { missing: [...SUPPORT_KEY_FIELDS], actual: actualWithMethod });
+    if (!nearest) {
+      // The actual host facts are present and validated above; what is missing is a
+      // qualified support entry for this exact key. Never claim every key field is
+      // absent when the actual values were observed.
+      return routeDenial("CONCURRENT_USE_UNSUPPORTED", {
+        missing: ["qualifiedSupportEntry"],
+        expected: { state: "qualified", method, operation: need.operation, semantics: need.semantics },
+        actual: actualWithMethod,
+      });
+    }
     const expected: Record<string, DetailFact> = {};
     for (const field of nearest.mismatched) {
       const value = detailFact((nearest.entry as Record<string, unknown>)[field]);

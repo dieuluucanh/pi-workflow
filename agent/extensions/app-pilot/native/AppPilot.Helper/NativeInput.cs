@@ -40,9 +40,16 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
             var focused = System.Windows.Automation.AutomationElement.FocusedElement;
             if (focused is null) return new(false, Failure: "FOCUS_UNVERIFIED");
             var snapshot = new FocusedElementSnapshot(focused.Current.ProcessId, focused.Current.NativeWindowHandle, TopLevelHandle(focused), focused.Current.IsPassword, focused.Current.IsOffscreen, RuntimeIdOf(focused));
-            return EvaluateFocus(request.Frame.Target.Handle, snapshot, () => ReadText(focused), snapshot.RuntimeId);
+            return EvaluatePreparedFocus(request.Frame.Target.Handle, snapshot, () => ReadText(focused));
         }
         catch { return new(false, Failure: "FOCUS_UNVERIFIED"); }
+    }
+
+    /// <summary>Preparation requires a non-empty runtime identity so a swapped control in the same HWND is distinguishable.</summary>
+    internal static PostconditionPreparation EvaluatePreparedFocus(long targetHandle, FocusedElementSnapshot focused, Func<string?> readText)
+    {
+        if (string.IsNullOrEmpty(focused.RuntimeId)) return new(false, Failure: "RECIPIENT_IDENTITY_MISSING");
+        return EvaluateFocus(targetHandle, focused, readText, focused.RuntimeId);
     }
 
     internal static PostconditionPreparation EvaluateFocus(long targetHandle, FocusedElementSnapshot focused, Func<string?> readText, string? runtimeId = null)
@@ -78,10 +85,17 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
         return 0;
     }
 
+    internal const int TextReadCap = 65536;
     private static string? ReadText(System.Windows.Automation.AutomationElement focused)
     {
         if (focused.TryGetCurrentPattern(System.Windows.Automation.ValuePattern.Pattern, out var valuePattern)) return ((System.Windows.Automation.ValuePattern)valuePattern).Current.Value ?? "";
-        if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern)) return ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(8192) ?? "";
+        if (focused.TryGetCurrentPattern(System.Windows.Automation.TextPattern.Pattern, out var textPattern))
+        {
+            // A capped TextPattern read cannot prove full-document equality; mark truncation
+            // as unverifiable instead of comparing a prefix.
+            string text = ((System.Windows.Automation.TextPattern)textPattern).DocumentRange.GetText(TextReadCap) ?? "";
+            return text.Length >= TextReadCap ? null : text;
+        }
         return null;
     }
 

@@ -11,9 +11,10 @@ import {
 } from "../worker-transport.ts";
 import { createIsolatedWorkerBackend, qualifyIsolatedWorker, type IsolationEvidence } from "../isolated-backend.ts";
 import { createExperimentalTestRouteAuthority } from "../execution-route.ts";
+import { FakePinnedTransport } from "./fixtures/fake-pinned-transport.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const RUNNER = path.join(ROOT, "isolated-guest-runner.ts");
+const RUNNER = path.join(ROOT, "tests", "fixtures", "simulated-guest-runner.ts");
 const workerDigest = createHash("sha256").update("apppilot-simulated-guest-worker-v1").digest("hex");
 const packageDigest = createHash("sha256").update("apppilot-simulated-guest-package-v1").digest("hex");
 const key = Uint8Array.from(randomBytes(32));
@@ -34,12 +35,10 @@ function loopbackTransport(extra: Partial<ConstructorParameters<typeof FramedWor
     channelKey: key, session: "sess-iso", hostId: "host-1", workerId: "simulated-worker", timeoutMs: 4_000, now: () => Date.now(), ...extra,
   });
 }
-function pinnedTransport(extra: Partial<ConstructorParameters<typeof FramedWorkerTransport>[0]> = {}) {
-  return new FramedWorkerTransport({
-    kind: "pinned-guest", executable: process.execPath, args: ["--experimental-strip-types", RUNNER],
-    channelKey: key, session: "sess-pin", hostId: "host-1", workerId: "pinned-worker", pinnedWorkerDigest: workerDigest,
-    expectedPackageDigest: packageDigest, timeoutMs: 4_000, env: { APP_PILOT_GUEST_PINNED: "1" }, ...extra,
-  });
+function pinnedTransport() {
+  // Test-only in-memory pinned transport fixture; production pinned qualification
+  // still requires a real separate worker + operator evidence.
+  return new FakePinnedTransport({ workerDigest, packageDigest });
 }
 function routeAuthority(generation = "gen-iso") {
   return createExperimentalTestRouteAuthority({
@@ -228,4 +227,51 @@ test("backend refuses simulated loopback operations while qualified route enforc
   if (!denied.ok) assert.equal(denied.code, "EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED");
   await pinned.close();
   void WORKER_TRANSPORT_VERSION;
+});
+
+test("cold pinned guest connector has configured identity and returns a typed unavailable result before connection", async () => {
+  const cold = createPinnedGuestTransport({
+    session: "s-cold", hostId: "h-cold", workerId: "w-cold", endpoint: "guest://worker-1",
+    allowedEndpoints: ["guest://worker-1"], pinnedWorkerDigest: workerDigest, channelKey: key,
+    connect: async () => { throw new Error("guest transport not connected in offline test"); },
+  });
+  assert.equal(cold.kind, "pinned-guest");
+  assert.equal(cold.isPinnedGuest(), true);
+  assert.equal(cold.identity.pinned, true);
+  assert.equal(qualifyIsolatedWorker(cold, evidence(), 2000).qualified, true, "cold config must not throw TypeError");
+  const backend = createIsolatedWorkerBackend({ transport: cold, route: routeAuthority("gen-cold"), evidence: evidence(), environmentId: "guest-env-1", now: () => 1000 });
+  const hello = await backend.hello();
+  assert.equal(hello.ok, false);
+  if (!hello.ok) assert.equal(hello.code, "WORKER_CONNECT_FAILED");
+  await cold.close();
+});
+
+test("real native guest worker process authenticates over the pinned framed transport without touching the desktop", async (t) => {
+  const { existsSync } = await import("node:fs");
+  const exe = path.join(ROOT, "native", "AppPilot.Helper", "bin", "Debug", "net10.0-windows", "AppPilot.Helper.exe");
+  const dll = path.join(ROOT, "native", "AppPilot.Helper", "bin", "Debug", "net10.0-windows", "AppPilot.Helper.dll");
+  if (!existsSync(exe) || !existsSync(dll)) { t.skip("native debug guest worker not built in this checkout"); return; }
+  const exeDigest = createHash("sha256").update(readFileSync(exe)).digest("hex");
+  const dllDigest = createHash("sha256").update(readFileSync(dll)).digest("hex");
+  const transport = new FramedWorkerTransport({
+    kind: "pinned-guest", executable: exe, args: ["--guest-worker"], channelKey: key,
+    session: "sess-native-guest", hostId: "host-native", workerId: "worker-native",
+    pinnedWorkerDigest: exeDigest, expectedPackageDigest: dllDigest, timeoutMs: 8_000,
+  });
+  try {
+    // The transport performs the authenticated hello handshake automatically before this command.
+    const caps = await transport.request("capabilities", {}, "caps-native-0002", "a-native");
+    assert.equal(caps.reply.status, "ok", caps.reply.code);
+    const payload = caps.reply.payload ?? {};
+    assert.equal(payload.simulated, false, "real native guest worker never reports simulated");
+    const capabilities = (payload.capabilities ?? {}) as Record<string, unknown>;
+    assert.equal(capabilities.keyboard, true);
+    assert.equal(capabilities.screenshots, true);
+    assert.equal(transport.identity.pinned, true);
+    assert.equal(transport.identity.workerIdentityDigest, exeDigest);
+    assert.equal(transport.identity.packageDigest, dllDigest);
+    const reserve = await transport.request("reserve", { targetRef: "worker-app:none", environmentId: "guest-env-1" }, "rsv-native-0003", "a-native");
+    assert.equal(reserve.reply.status, "denied");
+    assert.equal(reserve.reply.code, "TARGET_NOT_IN_CATALOG");
+  } finally { await transport.close(); }
 });

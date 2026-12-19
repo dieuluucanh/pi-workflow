@@ -67,7 +67,10 @@ export interface AppPilotRouteFirstCause {
 
 export interface AppPilotRouteAvailability {
   operations: readonly AppPilotRouteOperationAvailability[];
+  /** Earliest host-observed route refusal (actual refused call), when one occurred. */
   firstCause: AppPilotRouteFirstCause | null;
+  /** First unavailable operation in the static action list; distinct from the earliest actual refusal. */
+  firstUnavailable?: AppPilotRouteFirstCause | null;
 }
 
 export interface AppPilotProviderDescriptor {

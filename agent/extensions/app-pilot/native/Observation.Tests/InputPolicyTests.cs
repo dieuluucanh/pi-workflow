@@ -258,6 +258,11 @@ internal static class InputPolicyTests
         if (unreadable.FocusAllowed || unreadable.Failure != "FOCUS_UNVERIFIED")
             throw new Exception("unreadable UIA focus did not return bounded FOCUS_UNVERIFIED");
 
+        var noRuntimeId = new WindowsPostconditionProbe.FocusedElementSnapshot(999, 701, target, false, false);
+        var refusedIdentity = WindowsPostconditionProbe.EvaluatePreparedFocus(target, noRuntimeId, () => "before");
+        if (refusedIdentity.FocusAllowed || refusedIdentity.Failure != "RECIPIENT_IDENTITY_MISSING")
+            throw new Exception("empty runtime identity was not refused at the write boundary");
+
         var platform = new FakePlatform(Entry());
         var input = new NativeInput(new Permit(), platform, new FakeGuardian(), new FakePostcondition(PostconditionState.Unverified, new(false, Failure: "FOCUS_UNVERIFIED")));
         var result = input.Execute(new("type", Frame(), Text: "x"));

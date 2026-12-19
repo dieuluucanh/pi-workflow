@@ -324,8 +324,8 @@ test("16:08 qualified connected order: status truthful, launch refusal points to
     assert.equal(launched.details.status, "blocked");
     assert.equal(launched.details.code, "CONCURRENT_USE_UNSUPPORTED");
     assert.equal(launched.details.delivery, "none");
-    assert.equal(launched.details.nextAction, "ask the human to open the app, then call app_pilot_select_target");
-    assert.match(launched.content[0].text, /app_pilot_select_target/u);
+    assert.match(String(launched.details.nextAction), /qualified isolated worker environment/u);
+    assert.match(launched.content[0].text, /No qualified existing-local observation\/control route is available/u);
     assert.equal(host.counters.created, 0, "launch creates no process");
     assert.equal(host.counters.factories, 0, "launch starts no semantic worker");
     assert.equal(host.ctx.ui.prompts.length, 1, "launch refusal asks no human confirmation");

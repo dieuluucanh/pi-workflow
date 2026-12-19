@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import {
   WORKER_TRANSPORT_VERSION, encodeWorkerFrame, signWorkerReply, validateWorkerRequest, verifyWorkerRequest,
   type SignedWorkerReply, type WorkerCommand, type WorkerReply, type WorkerRequest,
-} from "./worker-transport.ts";
+} from "../../worker-transport.ts";
 
 const keyText = process.env.APP_PILOT_GUEST_CHANNEL_KEY ?? "";
 if (!/^[a-f0-9]{64}$/u.test(keyText)) process.exit(3);
@@ -24,7 +24,8 @@ let lease: { leaseId: string; targetRef: string; expiresAtMonoMs: number; genera
 const receipts = new Map<string, Record<string, unknown>>();
 const state = { targetRef: "simulated-target-1" as string | undefined, documentRef: "simulated-document-1", controlRef: "simulated-editor-1", value: "", open: true, clicks: 0, lastOperationId: undefined as string | undefined };
 const now = () => Date.now();
-const pinnedTestHost = process.env.APP_PILOT_GUEST_PINNED === "1";
+// Production simulation is always reported as simulated; no test flag can turn it into a pinned guest.
+const pinnedTestHost = false;
 const writeFrame = (value: unknown) => { process.stdout.write(encodeWorkerFrame(value)); };
 
 function expireIfNeeded(): void { if (lease && lease.expiresAtMonoMs <= now()) { lease = undefined; state.value = ""; state.open = true; } }
@@ -104,16 +105,23 @@ function handleFrame(bytes: Buffer): void {
       if (!state.targetRef) { reply("verify", request, "denied", "TARGET_NOT_ATTACHED"); return; }
       reply("verify", request, "ok", "WORKER_VERIFIED", { verified: state.value === String(request.payload.expectedText ?? ""), valueLength: [...state.value].length, valueDigest: createHash("sha256").update(state.value).digest("hex"), open: state.open, simulated: true });
       return;
+    case "capture": {
+      if (!state.targetRef) { reply("capture", request, "denied", "TARGET_NOT_ATTACHED"); return; }
+      const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7n0AAAAASUVORK5CYII=";
+      reply("capture", request, "ok", "WORKER_CAPTURE", { targetRef: state.targetRef, documentRef: state.documentRef, controlRef: state.controlRef, mime: "image/png", imageBase64: tinyPng, width: 1, height: 1, bytes: Buffer.from(tinyPng, "base64").length, sha256: createHash("sha256").update(Buffer.from(tinyPng, "base64")).digest("hex"), sceneRevision: `${state.value.length}:${state.clicks}`, protectedRegions: [], simulated: true });
+      return;
+    }
     case "act": {
       const operationId = request.operationId;
-      if (receipts.has(operationId)) { const existing = receipts.get(operationId)!; reply("act", request, "ok", "DUPLICATE_OPERATION_RECEIPT", { duplicate: true }, existing); return; }
+      if (receipts.has(operationId)) { const existing = receipts.get(operationId)!; const digest = createHash("sha256").update(JSON.stringify(request.payload)).digest("hex"); if (existing.requestDigest !== digest) { reply("act", request, "denied", "OPERATION_ID_CONFLICT"); return; } reply("act", request, "ok", "DUPLICATE_OPERATION_RECEIPT", { duplicate: true }, existing); return; }
       if (!lease || lease.expiresAtMonoMs <= now() || lease.generation !== Number(request.payload.leaseGeneration ?? 0)) { reply("act", request, "denied", "WORKER_LEASE_REQUIRED"); return; }
       const operation = String(request.payload.operation ?? "");
-      if (operation !== "set-empty-text" && operation !== "type" && operation !== "click") { reply("act", request, "denied", "OPERATION_NOT_SUPPORTED"); return; }
+      if (operation !== "set-empty-text" && operation !== "type" && operation !== "click" && operation !== "doubleClick" && operation !== "rightClick" && operation !== "key" && operation !== "chord" && operation !== "drag" && operation !== "scroll" && operation !== "move" && operation !== "focus" && operation !== "wait") { reply("act", request, "denied", "OPERATION_NOT_SUPPORTED"); return; }
       if (operation === "set-empty-text" && state.value !== "") { reply("act", request, "denied", "SET_TEXT_REQUIRES_CONFIRMED_EMPTY"); return; }
       if (operation === "set-empty-text" || operation === "type") state.value = String(request.payload.text ?? "");
-      if (operation === "click") state.clicks += 1;
-      const receipt = { operationId, attempt: request.attempt, operation, outcome: "settled", simulated: true, postcondition: "verified", valueDigest: createHash("sha256").update(state.value).digest("hex"), valueLength: [...state.value].length, clicks: state.clicks };
+      if (operation === "key" || operation === "chord") state.value += String(request.payload.text ?? request.payload.chord?.join("+") ?? "");
+      if (operation === "click" || operation === "doubleClick" || operation === "rightClick") state.clicks += operation === "doubleClick" ? 2 : 1;
+      const receipt = { operationId, attempt: request.attempt, operation, requestDigest: createHash("sha256").update(JSON.stringify(request.payload)).digest("hex"), outcome: "settled", simulated: true, postcondition: "verified", valueDigest: createHash("sha256").update(state.value).digest("hex"), valueLength: [...state.value].length, clicks: state.clicks };
       receipts.set(operationId, receipt);
       state.lastOperationId = operationId;
       reply("act", request, "accepted", "WORKER_ACTION_SETTLED", { simulated: true, postcondition: "verified" }, receipt);

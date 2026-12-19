@@ -11,19 +11,10 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { FramedWorkerTransport } from "../worker-transport.ts";
 import { createIsolatedWorkerBackend, type IsolationEvidence } from "../isolated-backend.ts";
 import { createExperimentalTestRouteAuthority } from "../execution-route.ts";
 import { TargetReservation, type ReservationDriver, type ReservationGrant, type ReservationTarget } from "../target-reservation.ts";
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const RUNNER = path.join(ROOT, "isolated-guest-runner.ts");
-const workerDigest = createHash("sha256").update("apppilot-simulated-guest-worker-v1").digest("hex");
-const packageDigest = createHash("sha256").update("apppilot-simulated-guest-package-v1").digest("hex");
-const key = Uint8Array.from(randomBytes(32));
+import { FakePinnedTransport } from "./fixtures/fake-pinned-transport.ts";
 
 class FakeClock {
   nowMs = Date.now();
@@ -179,12 +170,7 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
   // Sustained operator drag and held modifier span the whole reservation/action interval.
   operator.dragStart(); operator.keyDown("Shift"); operator.char("S");
 
-  const underlying = new FramedWorkerTransport({
-    kind: "pinned-guest", executable: process.execPath, args: ["--experimental-strip-types", RUNNER],
-    channelKey: key, session: "sess-concurrent", hostId: "host-concurrent", workerId: "worker-concurrent",
-    pinnedWorkerDigest: workerDigest, expectedPackageDigest: packageDigest, timeoutMs: 4_000,
-    env: { APP_PILOT_GUEST_PINNED: "1" }, now: clock.now,
-  });
+  const underlying = new FakePinnedTransport({ now: clock.now });
   let duplicateWrites = 0;
   let reservationStart = 0, reservationEnd = 0, actionStart = 0, actionEnd = 0, stopRequestedAt: number | null = null;
   // Real process transport wrapper injects operator activity at dispatch/verify/release transitions.

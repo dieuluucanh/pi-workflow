@@ -349,8 +349,8 @@ test("unqualified app_pilot_launch keeps CONCURRENT_USE_UNSUPPORTED, creates no 
     assert.equal(launched.details.status, "blocked");
     assert.equal(launched.details.code, "CONCURRENT_USE_UNSUPPORTED");
     assert.equal(launched.details.delivery, "none");
-    assert.equal(launched.details.nextAction, "ask the human to open the app, then call app_pilot_select_target");
-    assert.match(launched.content[0].text, /ask the human to open the app, then call app_pilot_select_target/u);
+    assert.match(String(launched.details.nextAction), /qualified isolated worker environment/u);
+    assert.match(launched.content[0].text, /No qualified existing-local observation\/control route is available/u);
     assert.equal(created, 0, "launch creates no process");
     assert.equal(host.counters.foregroundSpawns, 0, "launch activates/spawns nothing");
     assert.equal(host.counters.portFactories, 0, "launch starts no semantic worker");
@@ -441,7 +441,7 @@ test("registered observe + setText routes literal text through the local semanti
     assert.equal(host.port.state.calls.filter((call) => call === "act-set-empty-text").length, 1, "no substituted value assignment for physical typing");
     assert.equal(host.counters.foregroundSpawns, 0);
     assert.doesNotMatch(host.tools.app_pilot_status.promptGuidelines.join("\n"), /Never ask the human to pre-open it/u);
-    assert.match(host.tools.app_pilot_launch.promptGuidelines.join("\n"), /ask the human to open the app, then call app_pilot_select_target/u);
+    assert.match(host.tools.app_pilot_launch.promptGuidelines.join("\n"), /qualified isolated worker environment/u);
     await host.tools.app_pilot_stop.execute("stop", {}, undefined, undefined, host.ctx);
     for (let i = 0; i < 100 && host.port.state.closed === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(host.port.state.closed, 1, "worker cleanup closes the semantic port");

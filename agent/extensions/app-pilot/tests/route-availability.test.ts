@@ -66,7 +66,7 @@ test("unqualified status is route-aware and diagnostics identify the missing key
       const capability = descriptor.capabilities.find((item: any) => item.id === id);
       assert.equal(capability?.state, "unavailable", `${id} must not advertise an unavailable local effect as available`);
       assert.match(capability?.reason ?? "", /CONCURRENT_USE_UNSUPPORTED/u);
-      assert.match(capability?.reason ?? "", /missing [a-zA-Z0-9_, ]*hostBuild/u);
+      assert.match(capability?.reason ?? "", /missing [a-zA-Z0-9_, ]*qualifiedSupportEntry/u);
     }
     assert.equal(descriptor.capabilities.find((item: any) => item.id === "desktop.status")?.state, "available");
     assert.equal(descriptor.capabilities.find((item: any) => item.id === "desktop.evidence")?.state, "available");
@@ -74,19 +74,22 @@ test("unqualified status is route-aware and diagnostics identify the missing key
     assert.ok(routeAvailability, "route-aware status includes per-operation availability");
     assert.equal(routeAvailability.firstCause?.action, "observe");
     assert.equal(routeAvailability.firstCause?.code, "CONCURRENT_USE_UNSUPPORTED");
-    assert.ok(routeAvailability.firstCause?.missing.includes("hostBuild"));
+    assert.ok(routeAvailability.firstCause?.missing.includes("qualifiedSupportEntry"));
+    assert.equal(routeAvailability.firstCause?.actual?.hostBuild, DIGEST);
+    assert.equal(routeAvailability.firstUnavailable?.action, "observe");
     assert.equal(status.details.diagnostics.routeAvailability.firstCause.code, "CONCURRENT_USE_UNSUPPORTED");
-    assert.match(status.details.nextAction, /execution route refused for observe \[CONCURRENT_USE_UNSUPPORTED\]: missing [a-zA-Z0-9_, ]*hostBuild/u);
+    assert.match(status.details.nextAction, /execution route refused for observe \[CONCURRENT_USE_UNSUPPORTED\]: missing qualifiedSupportEntry/u);
     assert.match(status.details.nextAction, /diagnostics last/u);
 
     await host.commands["app-pilot"].handler("diagnostics last", host.ctx);
     const exported = JSON.parse(host.ctx.ui.notices.at(-1));
     assert.equal(exported.routeAvailability.firstCause.code, "CONCURRENT_USE_UNSUPPORTED");
-    assert.ok(exported.routeAvailability.firstCause.missing.includes("hostBuild"));
+    assert.ok(exported.routeAvailability.firstCause.missing.includes("qualifiedSupportEntry"));
     const observe = exported.routeAvailability.operations.find((item: any) => item.action === "observe");
     assert.equal(observe.available, false);
     assert.equal(observe.refusal.code, "CONCURRENT_USE_UNSUPPORTED");
-    assert.ok(observe.refusal.missing.includes("hostBuild"));
+    assert.ok(observe.refusal.missing.includes("qualifiedSupportEntry"));
+    assert.equal(observe.refusal.actual?.hostBuild, DIGEST);
     assert.equal(JSON.stringify(exported).includes(host.root), false, "diagnostics remain path-free");
   } finally {
     host.dispose();

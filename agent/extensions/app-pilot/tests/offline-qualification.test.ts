@@ -14,13 +14,14 @@ const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as
 test("R10 package assets register every new runtime module, native worker/watchdog, concurrency tests and runner script", () => {
   for (const file of [
     "execution-route.ts", "target-reservation.ts", "local-protocol.ts", "local-uia-backend.ts", "local-notepad-proof.ts",
-    "worker-transport.ts", "isolated-backend.ts", "isolated-guest-runner.ts", "support-trace.ts",
-    "native/AppPilot.Helper/SemanticWorker.cs", "native/AppPilot.Helper/ReservationWatchdog.cs",
-    "native/Concurrency.Tests/Concurrency.Tests.csproj", "native/Concurrency.Tests/Program.cs", "scripts/test-concurrent-use.mjs",
+    "worker-transport.ts", "isolated-backend.ts", "worker-environment.ts", "worker-session.ts", "support-trace.ts",
+    "native/AppPilot.Helper/SemanticWorker.cs", "native/AppPilot.Helper/ReservationWatchdog.cs", "native/AppPilot.Helper/GuestWorker.cs",
+    "native/Concurrency.Tests/Concurrency.Tests.csproj", "native/Concurrency.Tests/Program.cs", "scripts/test-concurrent-use.mjs", "scripts/qualify-apppilot.mjs",
   ]) assert.ok(pkg.files.includes(file), `package files missing ${file}`);
   assert.equal(pkg.files.some((file) => /\.test\.ts$/.test(file)), false, "tests are never packed");
   assert.match(pkg.scripts["test:concurrent-use:offline"] ?? "", /test-concurrent-use\.mjs --offline/u);
   assert.match(pkg.scripts["test:concurrent-use:live"] ?? "", /--live --consent-disposable/u);
+  assert.match(pkg.scripts["qualify:worker"] ?? "", /qualify-apppilot\.mjs/u);
 });
 
 test("R5/R6 launch catalog remains exact and refuses stale/unknown entries without creating effects", () => {
@@ -69,8 +70,10 @@ test("local semantic and isolated backends never import the foreground driver or
     assert.equal(local.includes(forbidden), false);
     assert.equal(isolated.includes(forbidden), false);
   }
-  const runner = readFileSync(path.join(ROOT, "isolated-guest-runner.ts"), "utf8");
+  for (const file of ["worker-environment.ts", "worker-session.ts"]) assert.ok(pkg.files.includes(file), `package files missing ${file}`);
+  const runner = readFileSync(path.join(ROOT, "tests", "fixtures", "simulated-guest-runner.ts"), "utf8");
   assert.equal(runner.includes("SetForegroundWindow"), false);
   assert.equal(runner.includes("SendInput"), false);
   assert.equal(runner.includes("child_process"), false);
+  assert.equal(runner.includes("APP_PILOT_GUEST_PINNED"), false, "no test flag may simulate a pinned guest");
 });

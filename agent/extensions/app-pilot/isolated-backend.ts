@@ -8,7 +8,7 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { ExecutionRouteAuthority } from "./execution-route.ts";
-import { WorkerTransportError, type WorkerCommand, type WorkerReply, type WorkerTransport, type WorkerTransportKind } from "./worker-transport.ts";
+import { WORKER_ACT_OPERATION_SEMANTICS, WORKER_MAX_REPLY_PAYLOAD_BYTES, WorkerTransportError, isWorkerActOperation, type WorkerCommand, type WorkerReply, type WorkerTransport, type WorkerTransportKind } from "./worker-transport.ts";
 
 export const ISOLATED_BACKEND_VERSION = 1 as const;
 
@@ -106,7 +106,7 @@ export class IsolatedWorkerBackend {
   readonly #journal: IsolatedJournalPort | undefined;
   readonly #attempt: string;
   readonly localForegroundFallback = false;
-  readonly #receipts = new Map<string, Record<string, unknown>>();
+  readonly #receipts = new Map<string, Readonly<{ receipt: Record<string, unknown>; command: WorkerCommand; payloadDigest: string; attempt: string }>>();
   readonly #intents = new Map<string, Readonly<{ operationId: string; command: WorkerCommand; payloadDigest: string; attempt: string }>>();
   #progress = "idle";
 
@@ -132,12 +132,17 @@ export class IsolatedWorkerBackend {
 
   #routeDecision(command: WorkerCommand, payload: Readonly<Record<string, unknown>>): { ok: true } | { ok: false; code: string } {
     if (!this.#route) return { ok: false, code: "ISOLATED_ROUTE_AUTHORITY_REQUIRED" };
-    const semantics = command === "inspect" || command === "verify" || command === "receipt"
-      ? "inspect"
-      : command === "act" && payload.operation === "type" ? "keystrokes" : command === "act" && payload.operation === "click" ? "pointer" : command === "act" ? "set-empty-text" : "lifecycle";
+    if (command === "act") {
+      if (!isWorkerActOperation(payload.operation)) return { ok: false, code: "OPERATION_NOT_SUPPORTED" };
+    }
+    const semantics = command === "act"
+      ? WORKER_ACT_OPERATION_SEMANTICS[payload.operation as string]!
+      : command === "inspect" || command === "capture" || command === "verify" || command === "receipt"
+        ? "inspect"
+        : "lifecycle";
     const targetRef = typeof payload.targetRef === "string" && /^[A-Za-z0-9_.:+/-]{1,160}$/u.test(payload.targetRef) ? payload.targetRef : "worker:target";
-    const operation = command === "act" && typeof payload.operation === "string" ? payload.operation
-      : command === "launch" || command === "attach" || command === "reserve" || command === "inspect" || command === "verify" || command === "release" || command === "cancel" || command === "capabilities" || command === "receipt" || command === "heartbeat" || command === "hello"
+    const operation = command === "act" ? String(payload.operation)
+      : command === "launch" || command === "attach" || command === "reserve" || command === "inspect" || command === "capture" || command === "verify" || command === "release" || command === "cancel" || command === "capabilities" || command === "receipt" || command === "heartbeat" || command === "hello"
         ? command : "operation";
     const decision = this.#route.decide({ place: "approved-worker", operation, semantics, targetRef, environmentId: this.#environmentId ?? "worker:environment", generation: this.#route.generation });
     return decision.allowed ? { ok: true } : { ok: false, code: decision.code };
@@ -148,12 +153,31 @@ export class IsolatedWorkerBackend {
     if (!qualification.qualified) return { ok: false, code: qualification.code };
     const operationId = `hello-${randomBytes(8).toString("hex")}`;
     try {
+      // Transports that own an automatic authenticated hello handshake expose ensureHandshake;
+      // the hello command itself is not sent twice through the closed request path.
+      if (typeof this.#transport.ensureHandshake === "function") {
+        await this.#transport.ensureHandshake();
+        const identity = this.#transport.identity;
+        if (typeof identity.workerIdentityDigest !== "string" || typeof identity.packageDigest !== "string") {
+          return { ok: false, code: "WORKER_HANDSHAKE_INVALID", operationId };
+        }
+        return {
+          ok: true,
+          value: Object.freeze({
+            protocol: 1,
+            workerIdentityDigest: identity.workerIdentityDigest,
+            packageDigest: identity.packageDigest,
+          }),
+          operationId,
+          receipt: undefined,
+        };
+      }
       const { reply } = await this.#transport.request("hello", {}, operationId, this.#attempt);
       if (reply.status !== "ok") return { ok: false, code: reply.code, operationId, reply };
       const payload = reply.payload ?? {};
       if (payload.protocol !== 1 || typeof payload.workerIdentityDigest !== "string" || typeof payload.packageDigest !== "string") return { ok: false, code: "WORKER_HANDSHAKE_INVALID", operationId, reply };
       return { ok: true, value: payload, operationId, receipt: reply.receipt };
-    } catch (error) { return { ok: false, code: error instanceof WorkerTransportError ? error.code : "WORKER_TRANSPORT_FAILED", operationId }; }
+    } catch (error) { return { ok: false, code: error instanceof WorkerTransportError ? error.code : (error instanceof TypeError ? "WORKER_CONNECTOR_NOT_INITIALIZED" : "WORKER_TRANSPORT_FAILED"), operationId }; }
   }
 
   async capabilityReport(): Promise<IsolatedResult<Readonly<Record<string, unknown>>>> {
@@ -174,6 +198,19 @@ export class IsolatedWorkerBackend {
   }
   async inspect(payload: Readonly<Record<string, unknown>>): Promise<IsolatedResult<Readonly<Record<string, unknown>>>> {
     return this.execute("inspect", payload, `inspect-${randomBytes(8).toString("hex")}`);
+  }
+  /** Bounded visual observation; the image travels in its own authenticated reply frame. */
+  async capture(payload: Readonly<Record<string, unknown>>): Promise<IsolatedResult<Readonly<Record<string, unknown>>>> {
+    const result = await this.execute("capture", payload, `capture-${randomBytes(8).toString("hex")}`);
+    if (!result.ok) return result;
+    const value = result.value;
+    if (typeof value.imageBase64 !== "string" || value.mime !== "image/png" || typeof value.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(value.sha256) || !Number.isSafeInteger(value.width) || !Number.isSafeInteger(value.height) || (value.width as number) <= 0 || (value.height as number) <= 0) {
+      return { ok: false, code: "WORKER_CAPTURE_INVALID", operationId: result.operationId };
+    }
+    if (Buffer.byteLength(value.imageBase64, "utf8") > WORKER_MAX_REPLY_PAYLOAD_BYTES) return { ok: false, code: "WORKER_CAPTURE_TOO_LARGE", operationId: result.operationId };
+    const bytes = Buffer.from(value.imageBase64, "base64");
+    if (bytes.length === 0 || createHash("sha256").update(bytes).digest("hex") !== value.sha256) return { ok: false, code: "WORKER_CAPTURE_DIGEST_MISMATCH", operationId: result.operationId };
+    return result;
   }
   async act(payload: Readonly<Record<string, unknown>>, operationId = `act-${randomBytes(8).toString("hex")}`): Promise<IsolatedResult<Readonly<Record<string, unknown>>>> {
     return this.execute("act", payload, operationId);
@@ -197,7 +234,8 @@ export class IsolatedWorkerBackend {
       const { reply } = await this.#transport.queryReceipt(operationId);
       if (reply.receipt) {
         const receipt = Object.freeze({ ...reply.receipt });
-        this.#receipts.set(operationId, receipt);
+        const intent = this.#intents.get(operationId);
+        if (intent) this.#receipts.set(operationId, Object.freeze({ receipt, command: intent.command, payloadDigest: intent.payloadDigest, attempt: intent.attempt }));
         return { ok: true, value: receipt, operationId, receipt };
       }
       if (reply.status === "unresolved") return { ok: false, code: reply.code, operationId, uncertain: true, reply };
@@ -214,14 +252,22 @@ export class IsolatedWorkerBackend {
     if (!/^[A-Za-z0-9_.:-]{8,128}$/u.test(operationId)) return { ok: false, code: "OPERATION_ID_INVALID", operationId };
     const route = this.#routeDecision(command, payload);
     if (!route.ok) return { ok: false, code: route.code, operationId };
-    const payloadDigest = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
-    // A duplicate submission returns the recorded receipt/status and is never dispatched again.
-    const existing = this.#receipts.get(operationId);
-    if (existing) return { ok: true, value: existing, operationId, receipt: existing, duplicate: true };
+    const canonicalPayload = JSON.stringify(Object.fromEntries(Object.keys(payload).sort().map((key) => [key, payload[key]])));
+    const payloadDigest = createHash("sha256").update(canonicalPayload).digest("hex");
+    // Request identity (command + canonical payload digest + attempt) is compared BEFORE
+    // any cached receipt is returned: reusing an operation id for a different payload
+    // must conflict, not silently replay success.
     const pending = this.#intents.get(operationId);
-    if (pending) {
-      if (pending.payloadDigest !== payloadDigest || pending.command !== command || pending.attempt !== this.#attempt) return { ok: false, code: "OPERATION_ID_CONFLICT", operationId };
-      return { ok: false, code: "OPERATION_IN_FLIGHT_UNRESOLVED", operationId, uncertain: true };
+    const existing = this.#receipts.get(operationId);
+    if (pending || existing) {
+      if (pending) {
+        if (pending.payloadDigest !== payloadDigest || pending.command !== command || pending.attempt !== this.#attempt) return { ok: false, code: "OPERATION_ID_CONFLICT", operationId };
+        if (!existing) return { ok: false, code: "OPERATION_IN_FLIGHT_UNRESOLVED", operationId, uncertain: true };
+      }
+      if (existing) {
+        if (existing.payloadDigest !== payloadDigest || existing.command !== command || existing.attempt !== this.#attempt) return { ok: false, code: "OPERATION_ID_CONFLICT", operationId };
+        return { ok: true, value: existing.receipt, operationId, receipt: existing.receipt, duplicate: true };
+      }
     }
     this.#intents.set(operationId, Object.freeze({ operationId, command, payloadDigest, attempt: this.#attempt }));
     this.#progress = `dispatching:${command}`;
@@ -231,7 +277,7 @@ export class IsolatedWorkerBackend {
       this.#progress = `settled:${command}`;
       if (reply.receipt) {
         const receipt = Object.freeze({ ...reply.receipt });
-        this.#receipts.set(operationId, receipt);
+        this.#receipts.set(operationId, Object.freeze({ receipt, command, payloadDigest, attempt: this.#attempt }));
         await this.#journal?.recordReceipt({ operationId, attempt: this.#attempt, command, outcome: String(receipt.outcome ?? reply.status), code: reply.code, at: this.#now() });
         return { ok: reply.status === "ok" || reply.status === "accepted", ...(reply.status === "ok" || reply.status === "accepted" ? { value: receipt } : {}), code: reply.code, operationId, receipt, reply } as IsolatedResult<Readonly<Record<string, unknown>>>;
       }
