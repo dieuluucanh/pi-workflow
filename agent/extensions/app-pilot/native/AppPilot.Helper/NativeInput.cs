@@ -113,7 +113,7 @@ internal sealed class WindowsPostconditionProbe : IPostconditionProbe
     {
         try
         {
-            if (request.Operation == "click")
+            if (request.Operation is "click" or "doubleClick" or "rightClick")
             {
                 var hit = System.Windows.Automation.AutomationElement.FromPoint(new System.Windows.Point(request.X, request.Y));
                 if (hit is null || hit.Current.ProcessId != request.Frame.Target.ProcessId || hit.Current.IsPassword || hit.Current.IsOffscreen) return PostconditionState.Failed;
@@ -183,7 +183,13 @@ internal sealed class NativeInput
             if (cancellationToken.IsCancellationRequested) return new(InputDelivery.NotDelivered, "CANCELLED_BEFORE_INPUT");
             ValidateRequest(request);
             Demand(request);
-            if (request.Operation == "wait") { _platform.Wait(request.WaitMs, cancellationToken); Demand(request); return cancellationToken.IsCancellationRequested ? new(InputDelivery.NotDelivered, "CANCELLED") : new(InputDelivery.NoInput, "WAITED"); }
+            if (request.Operation == "wait")
+            {
+                try { _platform.Wait(request.WaitMs, cancellationToken); }
+                catch (OperationCanceledException) { return new(InputDelivery.NotDelivered, "CANCELLED"); }
+                Demand(request);
+                return cancellationToken.IsCancellationRequested ? new(InputDelivery.NotDelivered, "CANCELLED") : new(InputDelivery.NoInput, "WAITED");
+            }
             ValidateObservedTarget(request.Frame, request, allowForegroundDrift: request.Operation is "focus" or "detach");
             if (request.Operation == "focus")
             {
@@ -301,10 +307,11 @@ internal sealed class NativeInput
             case "doubleClick": Click(list, r.Frame.Bounds, r.X, r.Y, 0x0002, 0x0004); Click(list, r.Frame.Bounds, r.X, r.Y, 0x0002, 0x0004); break;
             case "rightClick": Click(list, r.Frame.Bounds, r.X, r.Y, 0x0008, 0x0010); break;
             case "drag":
-                // Explicit move-to-start, press, move, release: the midpoint must be a real
-                // movement event or the drag never leaves the source control.
+                // Explicit move-to-start, press, mid-drag move, end move, release: a real
+                // midpoint movement event keeps drags observable by the target control.
                 list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0));
                 list.Add(MouseAt(r.Frame.Bounds, r.X, r.Y, 0x0002));
+                list.Add(MouseAt(r.Frame.Bounds, r.X + (r.EndX - r.X) / 2, r.Y + (r.EndY - r.Y) / 2, 0));
                 list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0));
                 list.Add(MouseAt(r.Frame.Bounds, r.EndX, r.EndY, 0x0004));
                 break;
@@ -323,12 +330,20 @@ internal sealed class NativeInput
         return list;
     }
     private static void Click(List<InputRecord> l, PhysicalRect b, int x, int y, uint down, uint up) { l.Add(MouseAt(b, x, y, down)); l.Add(MouseAt(b, x, y, up)); }
+    /// <summary>Pure virtual-desktop absolute coordinate mapping, preserving negative
+    /// multi-monitor origins and the 0..65535 absolute pointer normalization range.</summary>
+    internal static (int X, int Y) VirtualDesktopAbsolute(int left, int top, int width, int height, int x, int y)
+    {
+        if (width <= 0 || height <= 0 || x < left || y < top || (long)x >= (long)left + width || (long)y >= (long)top + height) throw new InvalidOperationException("VIRTUAL_DESKTOP_GEOMETRY_UNVERIFIABLE");
+        long relativeX = (long)x - left, relativeY = (long)y - top;
+        int absoluteX = (int)Math.Clamp(Math.Round(relativeX * 65535d / Math.Max(1, width - 1)), 0, 65535);
+        int absoluteY = (int)Math.Clamp(Math.Round(relativeY * 65535d / Math.Max(1, height - 1)), 0, 65535);
+        return (absoluteX, absoluteY);
+    }
     private static InputRecord MouseAt(PhysicalRect b, int x, int y, uint flags, uint data = 0)
     {
         int left = GetSystemMetrics(76), top = GetSystemMetrics(77), width = GetSystemMetrics(78), height = GetSystemMetrics(79);
-        if (width <= 0 || height <= 0 || x < left || y < top || (long)x >= (long)left + width || (long)y >= (long)top + height) throw new InvalidOperationException("VIRTUAL_DESKTOP_GEOMETRY_UNVERIFIABLE");
-        int absoluteX = (int)Math.Clamp(Math.Round((x - left) * 65535d / Math.Max(1, width - 1)), 0, 65535);
-        int absoluteY = (int)Math.Clamp(Math.Round((y - top) * 65535d / Math.Max(1, height - 1)), 0, 65535);
+        var (absoluteX, absoluteY) = VirtualDesktopAbsolute(left, top, width, height, x, y);
         // Every coordinate-bearing record must actually move the pointer. Without
         // MOUSEEVENTF_MOVE an absolute down/up (and the drag midpoint) applies at the
         // current cursor position, so a click/drag/scroll can land on the wrong target.

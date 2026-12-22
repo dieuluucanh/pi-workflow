@@ -1,8 +1,9 @@
 /**
- * Experimental local-app proof adapter for the existing-window literal text
- * requirement. The cooperative fixture can demonstrate the adapter contract;
- * it can never qualify a third-party app. Real stock Notepad remains unqualified
- * until an authorized live trial proves every required column.
+ * Off-default-path experimental proof adapter for the cooperative fixture only.
+ * LOCAL_APP_CAPABILITY_TABLE is NOT consulted by the runtime route authority,
+ * status or tool gates; default local route support is derived from the verified
+ * native bundle capabilities and native-platforms selector in route-qualification.ts.
+ * These rows must never gate normal local AppPilot use.
  */
 import { LocalUiaBackend, type LocalSemanticObservation, type LocalUiaExecutionPort, type LocalUiaResult } from "./local-uia-backend.ts";
 import type { ExecutionRouteAuthority } from "./execution-route.ts";

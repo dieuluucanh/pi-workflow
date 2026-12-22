@@ -2,6 +2,7 @@
 import type { Rect } from "./observation.ts";
 
 export type HumanInputAction = "focus" | "move" | "click" | "doubleClick" | "rightClick" | "drag" | "scroll" | "type" | "chord" | "setText" | "wait" | "close" | "detach";
+export type SemanticPlanAction = "invoke" | "toggle" | "select" | "expand" | "collapse" | "setValue";
 /** Native human-path actions only. setText is a local semantic action and is deliberately excluded. */
 export const HUMAN_INPUT_ACTIONS: readonly HumanInputAction[] = Object.freeze(["focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "wait", "close", "detach"]);
 export interface InputProbe {
@@ -12,7 +13,7 @@ export interface InputProbe {
   foreground: boolean; modal: "none" | "approved-target" | "unapproved" | "unknown";
   visible: boolean; minimized: boolean;
 }
-export interface InputIntent { action: HumanInputAction; point?: { x: number; y: number }; end?: { x: number; y: number }; text?: string; chord?: string[]; amount?: number; waitMs?: number }
+export interface InputIntent { action: HumanInputAction | SemanticPlanAction; point?: { x: number; y: number }; end?: { x: number; y: number }; text?: string; chord?: string[]; amount?: number; waitMs?: number; nodeId?: string; value?: string; option?: string }
 export type InputDecision = { allowed: boolean; code: string };
 const pointInside = (p: { x: number; y: number }, r: Rect) => Number.isFinite(p.x) && Number.isFinite(p.y) && p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height;
 const chords = new Set(["CTRL+A", "CTRL+C", "CTRL+N", "CTRL+V", "CTRL+X", "CTRL+Z", "CTRL+Y", "SHIFT+TAB"]);

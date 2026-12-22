@@ -47,8 +47,8 @@ function entryFor(mapping: LocalRouteMapping) {
 
 test("tool gate and LocalUiaBackend needs produce the same qualified local support key", () => {
   const pairs = [
-    { tool: "observe", backend: "inspect", expected: { operation: "inspect", semantics: "inspect" } },
-    { tool: "setText", backend: "act-set-empty-text", expected: { operation: "act-set-empty-text", semantics: "set-empty-text" } },
+    { tool: "observe", backend: "inspect", expected: { operation: "inspect", semantics: "inspect", mode: "background-uia" } },
+    { tool: "setText", backend: "act-set-empty-text", expected: { operation: "act-set-empty-text", semantics: "set-empty-text", mode: "background-uia" } },
   ] as const;
   for (const pair of pairs) {
     const toolMapping = localRouteForToolOperation(pair.tool);
@@ -78,42 +78,58 @@ test("tool gate and LocalUiaBackend needs produce the same qualified local suppo
     const backendDecision = decideExecutionRoute(backendNeed, FACTS, ledger);
     assert.equal(toolDecision.allowed, true, `qualified entry must admit tool ${pair.tool}`);
     assert.equal(backendDecision.allowed, true, `qualified entry must admit backend ${pair.backend}`);
+    if (toolDecision.allowed) {
+      assert.equal(toolDecision.mode, "background-uia");
+      assert.equal(toolDecision.needsForegroundApproval, false);
+    }
   }
 });
 
 test("physical, pointer and lifecycle actions map explicitly without collapsing their support keys", () => {
   const toolRoutes = [
-    ["observe", "inspect", "inspect"],
-    ["setText", "act-set-empty-text", "set-empty-text"],
-    ["type", "type", "keystrokes"],
-    ["chord", "chord", "keystrokes"],
-    ["move", "move", "pointer"],
-    ["click", "click", "pointer"],
-    ["doubleClick", "doubleClick", "pointer"],
-    ["rightClick", "rightClick", "pointer"],
-    ["drag", "drag", "pointer"],
-    ["scroll", "scroll", "pointer"],
-    ["focus", "focus", "lifecycle"],
-    ["wait", "wait", "lifecycle"],
-    ["close", "close", "lifecycle"],
-    ["detach", "detach", "lifecycle"],
-    ["capture", "capture", "inspect"],
-    ["launch", "launch", "lifecycle"],
+    ["observe", "inspect", "inspect", "background-uia"],
+    ["setText", "act-set-empty-text", "set-empty-text", "background-uia"],
+    ["type", "type", "keystrokes", "foreground-takeover"],
+    ["chord", "chord", "keystrokes", "foreground-takeover"],
+    ["move", "move", "pointer", "foreground-takeover"],
+    ["click", "click", "pointer", "foreground-takeover"],
+    ["doubleClick", "doubleClick", "pointer", "foreground-takeover"],
+    ["rightClick", "rightClick", "pointer", "foreground-takeover"],
+    ["drag", "drag", "pointer", "foreground-takeover"],
+    ["scroll", "scroll", "pointer", "foreground-takeover"],
+    ["focus", "focus", "lifecycle", "foreground-takeover"],
+    ["wait", "wait", "lifecycle", "foreground-takeover"],
+    ["close", "close", "lifecycle", "foreground-takeover"],
+    ["detach", "detach", "lifecycle", "foreground-takeover"],
+    ["capture", "capture", "inspect", "background-uia"],
+    ["launch", "launch", "lifecycle", "foreground-takeover"],
   ] as const;
-  for (const [tool, operation, semantics] of toolRoutes) {
-    assert.deepEqual(localRouteForToolOperation(tool), { operation, semantics }, `mapping for ${tool}`);
+  for (const [tool, operation, semantics, mode] of toolRoutes) {
+    assert.deepEqual(localRouteForToolOperation(tool), { operation, semantics, mode }, `mapping for ${tool}`);
   }
   const backendRoutes = [
-    ["inspect", "inspect", "inspect"],
-    ["reserve", "reserve", "lifecycle"],
-    ["act-set-empty-text", "act-set-empty-text", "set-empty-text"],
-    ["compare", "compare", "inspect"],
-    ["verify", "verify", "inspect"],
+    ["inspect", "inspect", "inspect", "background-uia"],
+    ["reserve", "reserve", "lifecycle", "background-uia"],
+    ["act-set-empty-text", "act-set-empty-text", "set-empty-text", "background-uia"],
+    ["compare", "compare", "inspect", "background-uia"],
+    ["verify", "verify", "inspect", "background-uia"],
+    ["invoke", "invoke", "invoke", "background-uia"],
+    ["toggle", "toggle", "toggle", "background-uia"],
+    ["select", "select", "select", "background-uia"],
+    ["expand-collapse", "expand-collapse", "expand-collapse", "background-uia"],
+    ["set-value", "set-value", "set-value", "background-uia"],
+    ["act-scroll", "act-scroll", "scroll", "background-uia"],
+    ["read", "read", "read", "background-uia"],
+    ["act-wait", "act-wait", "wait", "background-uia"],
   ] as const;
-  for (const [backend, operation, semantics] of backendRoutes) {
-    assert.deepEqual(localRouteForBackendOperation(backend), { operation, semantics }, `backend mapping for ${backend}`);
+  for (const [backend, operation, semantics, mode] of backendRoutes) {
+    assert.deepEqual(localRouteForBackendOperation(backend), { operation, semantics, mode }, `backend mapping for ${backend}`);
   }
-  assert.deepEqual(LOCAL_BACKEND_ROUTE_OPERATIONS, ["inspect", "reserve", "act-set-empty-text", "compare", "verify"]);
+  assert.deepEqual(LOCAL_BACKEND_ROUTE_OPERATIONS, ["inspect", "reserve", "act-set-empty-text", "compare", "verify", "invoke", "toggle", "select", "expand-collapse", "set-value", "act-scroll", "read", "act-wait"]);
+  for (const tool of ["invoke", "toggle", "select", "expand", "collapse", "setValue", "semantic-scroll"]) {
+    const mapped = localRouteForToolOperation(tool);
+    assert.ok(mapped && mapped.mode === "background-uia", `semantic tool mapping for ${tool}`);
+  }
 });
 
 test("the mapping table is closed: unknown, isolated/worker and release/cancel names never infer a route", () => {

@@ -74,8 +74,11 @@ function isReceipt(v: unknown): v is AdmissionReceipt {
   if (!fields(v, ["kind", "outcome", "consumedSequence", "stagedGuardianSequence"], ["postcondition"]) || (v.postcondition !== undefined && !["verified", "failed", "unverified"].includes(v.postcondition as string)) || (v.consumedSequence !== null && !safePositive(v.consumedSequence, 0x7fffffff)) || (v.stagedGuardianSequence !== null && !safePositive(v.stagedGuardianSequence))) return false;
   if (v.kind === "unknown") return v.outcome === "refused" && v.consumedSequence === null && v.stagedGuardianSequence === null;
   if (v.kind === "observation") return v.stagedGuardianSequence === null && (v.outcome === "refused" || (v.consumedSequence !== null && (v.outcome === "observed" || v.outcome === "truncated")));
+  // A non-armed host lifecycle input (focus/wait/close/detach) legitimately carries a null
+  // staged guardian sequence; ProtocolClient separately rejects a null staged sequence
+  // whenever this input actually required a guardian arm (guardianArm present).
   return v.kind === "input" && (v.outcome === "refused" ? v.consumedSequence !== null || v.stagedGuardianSequence === null
-    : v.consumedSequence !== null && (v.outcome === "uncertain" || (v.stagedGuardianSequence !== null && (v.outcome === "delivered" || v.outcome === "no-input"))));
+    : v.consumedSequence !== null && (v.outcome === "uncertain" || (v.outcome === "delivered" || v.outcome === "no-input")));
 }
 export function decodeWorkerResponse(bytes: Buffer, request: Pick<Request, "id" | "owner" | "sessionId" | "operation">): Response {
   const v = json(bytes, "helper response");

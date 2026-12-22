@@ -131,9 +131,11 @@ test("16:08 regression: select target, approved plan and step start succeed with
     assert.equal(observed.details.delivery, "none");
     assert.equal(host.spawns.count, 0, "unqualified observe refuses before any helper spawn/UIA call");
 
+    // M4 zero-setup foreground typing still needs a fresh model-seen view; without one the
+    // input refuses before any helper spawn, focus, lease prompt or native admission.
     const input = await host.tools.app_pilot_input.execute("input", { action: "type", text: "token" }, undefined, undefined, host.ctx);
     assert.equal(input.details.status, "blocked");
-    assert.equal(input.details.code, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING", "physical typing refuses with the explicit missing keyboard facility code");
+    assert.equal(input.details.code, "REFRESH_REQUIRED", "typed input requires a fresh model-seen view before foreground dispatch");
     assert.equal(input.details.delivery, "none");
     assert.equal(host.spawns.count, 0, "unqualified input refuses before any helper spawn/focus call");
     assert.equal(host.ctx.ui.prompts.length, promptsBeforeStart, "unqualified effects ask no human confirmation");
@@ -141,7 +143,7 @@ test("16:08 regression: select target, approved plan and step start succeed with
     const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
     const payload = JSON.parse(report.content[0].text);
     assert.equal(payload.report.plan.activeStepId, "step-run", "the approved active step is preserved after the refused effects");
-    assert.equal(payload.diagnostics.beta.lastRefusal, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING");
+    assert.equal(payload.diagnostics.beta.lastRefusal, "CONCURRENT_USE_UNSUPPORTED", "the unqualified observe refusal remains the last logged refusal");
   } finally {
     host.dispose();
     rmSync(root, { recursive: true, force: true });
@@ -175,7 +177,7 @@ test("an unqualified typed input still refuses at its route boundary after a qua
     assert.equal(proposed.details.code, "EFFECT_PROPOSED", proposed.content[0].text);
     const input = await host.tools.app_pilot_input.execute("input", { action: "type", text: "token", viewId: observed.details.viewId }, undefined, undefined, host.ctx);
     assert.equal(input.details.status, "blocked");
-    assert.equal(input.details.code, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING");
+    assert.equal(input.details.code, "CONCURRENT_USE_UNSUPPORTED", "the unqualified foreground route refuses typed input at its route boundary");
     assert.equal(input.details.delivery, "none");
     assert.equal(host.spawns.count, 1, "typed input does not spawn a second helper or reach focus");
     assert.equal(process?.admissions.length ?? 0, admissionsAfterObserve, "no native input admission was dispatched");

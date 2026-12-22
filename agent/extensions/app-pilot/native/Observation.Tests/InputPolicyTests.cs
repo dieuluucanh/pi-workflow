@@ -180,7 +180,7 @@ internal static class InputPolicyTests
         platform.Modal = false;
         Expect("INPUT_POINT_OUT_OF_BOUNDS", () => input.Execute(new("click", Frame(), 300, 30)));
         Expect("CHORD_NOT_APPROVED", () => input.Execute(new("chord", Frame(), Chord: ["CTRL", "ALT", "DELETE"])));
-        AssertPartialSingleSend(new("drag", Frame(), 0, 30, 50, 40), expectedRecords: 4);
+        AssertPartialSingleSend(new("drag", Frame(), 0, 30, 50, 40), expectedRecords: 5);
         AssertPartialSingleSend(new("chord", Frame(), Chord: ["CTRL", "V"]), expectedRecords: 4);
         Console.WriteLine("PASS: partial drag and chord each send one armed, tagged batch, return uncertain, and leave release to the guardian");
         guardian.Ready = false; platform.Sends = 0;
@@ -199,6 +199,7 @@ internal static class InputPolicyTests
         TestFocusContainment();
         TestTextAndChordSupport();
         TestAuthenticatedDispatcherInput();
+        ForegroundPolicyTests.Run();
     }
 
     private static void TestTextAndChordSupport()
@@ -342,20 +343,23 @@ internal static class InputPolicyTests
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         const string payload = "{\"operation\":\"click\",\"x\":0,\"y\":30,\"endX\":0,\"endY\":0,\"amount\":0,\"text\":null,\"chord\":null,\"waitMs\":0}";
         string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
-        var wire = new AuthenticatedGrantVerifier.GrantWire(2, "session", "task", "attempt", "env", "runtime-generation", 7, "9223372036854775807", Identity.App.CanonicalId, Identity.ProcessId, Identity.ProcessStartUtcTicks.ToString(), "provider", "model", "input", "input", "0123456789abcdef0123456789abcdef", 1, now, now + 5000, "input", Identity.Handle.ToString(), "signed-frame", -100, 20, 300, 200, 144, 144, (DateTime.UtcNow.Ticks).ToString(), payload, digest);
+        var wire = new AuthenticatedGrantVerifier.GrantWire(2, "session", "task", "attempt", "env", "runtime-generation", 7, "9223372036854775807", Identity.App.CanonicalId, Identity.ProcessId, Identity.ProcessStartUtcTicks.ToString(), "provider", "model", "input", "input", "0123456789abcdef0123456789abcdef", 1, now, now + 30_000, "input", Identity.Handle.ToString(), "signed-frame", -100, 20, 300, 200, 144, 144, (DateTime.UtcNow.Ticks).ToString(), payload, digest);
         var init = wire with { App = "init", ProcessId = 1, ProcessStartUtcTicks = "1", Provider = "provider", Model = "model", Operation = "capture", Frame = "init", Nonce = "00000000000000000000000000000000", Sequence = 1, IssuedAtMs = 1, ExpiresAtMs = 2 };
         string Sign(AuthenticatedGrantVerifier.GrantWire value) => Convert.ToHexString(HMACSHA256.HashData(key, AuthenticatedGrantVerifier.Canonical(value))).ToLowerInvariant();
-        var frame = new InputFrame(Identity, new PhysicalRect(-100, 20, 300, 200), 144, 144, "signed-frame", long.Parse(wire.CapturedAtUtcTicks));
-        var request = new InputRequest("click", frame, 0, 30);
         var platform = new FakePlatform(Entry());
         using var verifier = new AuthenticatedGrantVerifier(key, init);
-        if (!verifier.Accept(wire, Sign(wire))) throw new Exception("exact signed input request failed native verifier admission");
         string currentProcessTicks = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         using var guardianBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks);
         if (!guardianBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "signed-frame", digest, "123456789abcdef0")) throw new Exception("matching guardian arm was rejected");
+        // Refresh the capture timestamp immediately before admission/dispatch so process setup
+        // latency cannot turn the bounded 5-second input frame into an accidental stale fixture.
+        wire = wire with { CapturedAtUtcTicks = DateTime.UtcNow.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) };
+        var frame = new InputFrame(Identity, new PhysicalRect(-100, 20, 300, 200), 144, 144, "signed-frame", long.Parse(wire.CapturedAtUtcTicks));
+        var request = new InputRequest("click", frame, 0, 30);
+        if (!verifier.Accept(wire, Sign(wire))) throw new Exception("exact signed input request failed native verifier admission");
         // Production now requires the helper to have observed/captured this exact frame first.
-        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(verifier, wire, now);
-        var delivered = AuthenticatedInputDispatcher.Dispatch(verifier, wire, guardianBinding, platform);
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(verifier, wire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var delivered = AuthenticatedInputDispatcher.Dispatch(verifier, wire, guardianBinding, platform, new FakePostcondition(PostconditionState.Unverified));
         if (delivered.Delivery != InputDelivery.Delivered || platform.Sends != 1 || platform.Last.Any(r => r.ExtraInfo != FakeGuardian.Tag)) throw new Exception("exact signed request did not reach tagged injected native backend");
         Console.WriteLine("PASS: exact authenticated input dispatcher reached injected OS backend only with matching signed request and independently staged guardian arm");
         var exactAuthorization = new AuthenticatedInputAuthorization(verifier, wire, request);
@@ -370,7 +374,7 @@ internal static class InputPolicyTests
         DenyMutation("window", request with { Frame = frame with { Target = Identity with { Handle = Identity.Handle + 1 } } });
         DenyMutation("process lifetime", request with { Frame = frame with { Target = Identity with { ProcessStartUtcTicks = Identity.ProcessStartUtcTicks + 1 } } });
         DenyMutation("geometry", request with { Frame = frame with { Bounds = new PhysicalRect(-99, 20, 300, 200) } });
-        if (!exactAuthorization.Allows(request) || !guardianBinding.IsReady) throw new Exception("valid signed authorizer and independent guardian readiness were not simultaneously live");
+        if (!exactAuthorization.Allows(request) || !guardianBinding.IsReady) throw new Exception($"valid signed authorizer and independent guardian readiness were not simultaneously live (authorized={exactAuthorization.Allows(request)}, guardianReady={guardianBinding.IsReady})");
         var noGuardianPlatform = new FakePlatform(Entry());
         var noGuardian = new NativeInput(exactAuthorization, noGuardianPlatform).Execute(request);
         if (noGuardian.Code != "GUARDIAN_NOT_READY" || noGuardianPlatform.Sends != 0) throw new Exception("valid signed authorizer bypassed independent guardian readiness");
@@ -388,12 +392,12 @@ internal static class InputPolicyTests
         if (!wrongFrameBinding.Stage(new string('a', 64), "session", 4, 1, 1, "click", "wrong-frame", digest, "123456789abcdef0")) throw new Exception("wrong-frame test setup arm failed");
         // Register a distinct captured frame so this case reaches the guardian arm check instead
         // of being refused by the already-consumed one-use ledger entry.
-        var wrongFrameWire = wire with { FrameId = "other-signed-frame", Nonce = "4123456789abcdef0123456789abcdef", IssuedAtMs = now, ExpiresAtMs = now + 5000 };
+        var wrongFrameWire = wire with { FrameId = "other-signed-frame", Nonce = "4123456789abcdef0123456789abcdef", IssuedAtMs = now, ExpiresAtMs = now + 30_000 };
         using var wrongVerifier = new AuthenticatedGrantVerifier(key, init);
         if (!wrongVerifier.Accept(wrongFrameWire, Sign(wrongFrameWire))) throw new Exception("wrong-frame test admission failed");
-        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(wrongVerifier, wrongFrameWire, now);
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(wrongVerifier, wrongFrameWire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var pWrong = new FakePlatform(Entry());
-        var wrongFrame = AuthenticatedInputDispatcher.Dispatch(wrongVerifier, wrongFrameWire, wrongFrameBinding, pWrong);
+        var wrongFrame = AuthenticatedInputDispatcher.Dispatch(wrongVerifier, wrongFrameWire, wrongFrameBinding, pWrong, new FakePostcondition(PostconditionState.Unverified));
         if (wrongFrame.Code != "GUARDIAN_ARM_FAILED" || pWrong.Sends != 0) throw new Exception($"wrong guardian frame was not refused at arm: {wrongFrame.Code}");
         DateTime guardianClock = DateTime.UtcNow;
         using var expiringBinding = new PrivateGuardianBinding(new string('a', 64), "session", 4, "123456789abcdef0", Environment.ProcessId, currentProcessTicks, Environment.ProcessId, currentProcessTicks, () => guardianClock);
@@ -407,7 +411,7 @@ internal static class InputPolicyTests
         var generationPlatform = new FakePlatform(Entry());
         var generationDenied = new NativeInput(exactAuthorization, generationPlatform, wrongGenerationBinding).Execute(request);
         if (generationDenied.Code != "GUARDIAN_NOT_READY" || generationPlatform.Sends != 0) throw new Exception("wrong guardian generation reached SendInput");
-        var expired = new AuthenticatedGrantVerifier(key, init, () => now + 6000);
+        var expired = new AuthenticatedGrantVerifier(key, init, () => now + 31_000);
         if (expired.Accept(wire with { Nonce = "1123456789abcdef0123456789abcdef" }, Sign(wire with { Nonce = "1123456789abcdef0123456789abcdef" }))) throw new Exception("expired signed input verifier accepted stale request");
         var revoked = new AuthenticatedGrantVerifier(key, init);
         var revocable = wire with { Nonce = "2123456789abcdef0123456789abcdef" };
@@ -421,10 +425,10 @@ internal static class InputPolicyTests
         // for the same frame is refused by the helper-local input ledger before guardian arming.
         using var replayVerifier = new AuthenticatedGrantVerifier(key, init);
         if (!replayVerifier.Accept(wire, Sign(wire))) throw new Exception("replay-frame initial admission failed");
-        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(replayVerifier, wire, now);
-        var first = AuthenticatedInputDispatcher.Dispatch(replayVerifier, wire, guardianBinding, new FakePlatform(Entry()));
+        AuthenticatedObservationDispatcher.RegisterInputFrameForTests(replayVerifier, wire, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var first = AuthenticatedInputDispatcher.Dispatch(replayVerifier, wire, guardianBinding, new FakePlatform(Entry()), new FakePostcondition(PostconditionState.Unverified));
         if (first.Code != "GUARDIAN_ARM_FAILED" && first.Delivery == InputDelivery.Delivered) throw new Exception("replay-frame setup unexpectedly delivered");
-        var replayWire = wire with { Sequence = 2, Nonce = "3123456789abcdef0123456789abcdef", IssuedAtMs = now, ExpiresAtMs = now + 5000 };
+        var replayWire = wire with { Sequence = 2, Nonce = "3123456789abcdef0123456789abcdef", IssuedAtMs = now, ExpiresAtMs = now + 30_000 };
         if (!replayVerifier.Accept(replayWire, Sign(replayWire))) throw new Exception("replay-frame second admission failed");
         var replayPlatform = new FakePlatform(Entry());
         var replayedFrame = AuthenticatedInputDispatcher.Dispatch(replayVerifier, replayWire, guardianBinding, replayPlatform);

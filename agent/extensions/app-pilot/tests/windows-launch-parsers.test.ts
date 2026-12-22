@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  createWindowsLaunchProcessPort,
   parseInspectProcessQuery,
   parseInspectQuery,
   parseRunningQuery,
@@ -18,6 +19,12 @@ const entry: AppPilotLaunchCatalogEntry = {
   packageIdentityDigest: "b".repeat(64),
   signature: { mode: "authenticode", publisher, signer: "0123456789ABCDEF" },
 };
+
+test("a fresh port cannot stop or claim cleanup of an unowned process lifetime", async () => {
+  const port = createWindowsLaunchProcessPort();
+  await assert.rejects(port.stop(2147483647, "1"), /LAUNCH_STOP_IDENTITY_MISMATCH/);
+  assert.equal(await port.proveStopped(2147483647, "1"), false);
+});
 
 test("the packaged running/inspect parsers accept only bounded, corroborated facts", () => {
   assert.deepEqual(parseRunningQuery(JSON.stringify({ processId: 42, ticks: "638000000000000000" })), { processId: 42, processStartUtcTicks: "638000000000000000" });
@@ -45,6 +52,8 @@ test("the packaged running/inspect parsers accept only bounded, corroborated fac
   assert.equal(inspection?.packagePublisher, publisher);
   assert.equal(inspection?.contained, true);
   assert.equal(inspection?.aliasForwarder, undefined);
+  assert.equal(parseInspectQuery(inspectionText.replace("Valid", "NotSigned"), 42, entry, true), undefined);
+  assert.equal(parseInspectQuery(inspectionText.replace("0123456789ABCDEF", "other"), 42, entry, true), undefined);
   assert.equal(parseInspectQuery(inspectionText.replace(family, "Microsoft.Paint_8wekyb3d8bbwe"), 42, entry, true), undefined);
   assert.equal(parseInspectQuery(inspectionText.replace(publisher, "CN=Other"), 42, entry, true), undefined);
   assert.equal(parseInspectQuery(inspectionText.replace(aumid, `${family}!Other`), 42, entry, true), undefined);

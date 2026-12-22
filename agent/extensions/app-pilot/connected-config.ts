@@ -134,9 +134,9 @@ async function manifestOwnerIsLive(manifest: ConnectedSettingsManifest, ownerIde
 }
 
 const DEFAULT_SECTION = Object.freeze({
-  version: 4,
+  version: 5,
   enabled: true,
-  mode: "beta",
+  mode: "local",
   approval: "session",
   beta: { sessionMinutes: 15, sessionActions: 40 },
   maxActionsPerSession: 1000,

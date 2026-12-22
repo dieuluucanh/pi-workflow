@@ -103,6 +103,12 @@ test("observation paging filters by control type, clamps stale cursors and alway
   const filtered = renderObservationPage(entries, { query: "button", budget: 10_000 });
   assert.deepEqual([filtered.total, filtered.matched, filtered.returned], [3, 2, 2]);
   assert.equal(filtered.queryComplete, true);
+  const labelled = [{ ...entry(0, "ControlType.Button"), role: "button", label: "Save order", states: ["enabled"], patterns: ["invoke"], editable: false, readOnly: false }];
+  const byLabel = renderObservationPage(labelled, { query: "save order", budget: 10_000 });
+  assert.deepEqual([byLabel.matched, byLabel.returned], [1, 1]);
+  assert.match(byLabel.lines[0]!, /Save order/u);
+  assert.match(byLabel.lines[0]!, /\[enabled\]/u);
+  assert.match(byLabel.lines[0]!, /patterns=invoke/u);
   const clamped = renderObservationPage(entries, { cursor: 99, budget: 10_000 });
   assert.deepEqual([clamped.offset, clamped.returned, clamped.nextCursor], [3, 0, null]);
   const tiny = renderObservationPage(entries, { budget: 1 });
@@ -203,7 +209,7 @@ test("observation coverage separates omission by design, truncation and unavaila
   const page = { queryComplete: true, modelTextComplete: true, returned: 2, matched: 3, total: 5 };
   const complete = reportObservationCoverage({ truncated: false, blockedReason: null }, page);
   assert.equal(complete.nativeTree, "complete");
-  assert.deepEqual(complete.omittedFields, ["name", "value", "states", "focused"]);
+  assert.deepEqual(complete.omittedFields, ["raw-value-text", "raw-process-handles", "raw-window-handles", "password-values"]);
   assert.deepEqual(complete.truncatedFields, []);
   assert.deepEqual(complete.unavailableFields, []);
   assert.deepEqual([complete.returned, complete.matched, complete.total], [2, 3, 5]);
@@ -219,6 +225,6 @@ test("observation coverage separates omission by design, truncation and unavaila
   assert.equal(blocked.nativeTree, "blocked");
   assert.deepEqual(blocked.truncatedFields, []);
   assert.deepEqual(blocked.unavailableFields, ["native-tree"]);
-  assert.equal(blocked.privacyCoverage, "non-text-uia-limited");
+  assert.equal(blocked.privacyCoverage, "bounded-semantic-uia-redacted");
   assert.equal(OBSERVATION_OMITTED_FIELDS.includes("bounds" as never), false, "bounds are projected and are not reported as omitted");
 });

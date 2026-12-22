@@ -73,30 +73,32 @@ after the parity proof.
 
 ## Standalone AppPilot (Default/Build)
 
-AppPilot is dormant by default (`workflow.appPilot.enabled` is `false`). To use
-it against a real target:
+**Updated 2026-12-19 (zero-setup local posture, config schema 5).** In a normal
+Windows x64 Pi profile the installed extension is enabled by default with
+`mode: "local"`: no settings edit, manifest, worker or environment flag is
+needed, and stale `<agentDir>/runtime/app-pilot/route-qualification.json` or
+`worker-environments.json` files are ignored by the default local path.
 
-```bash
-# From the new worktree. Use the worktree's own agent dir so this code is what runs.
-export PI_CODING_AGENT_DIR="C:/Users/Lenovo/Projects/pi-worktrees/app-pilot/agent"
-# Temporarily set "workflow": { "appPilot": { "enabled": true } } in that agent/settings.json.
-# The worktree agent dir has no auth.json/models-store.json (gitignored): use a
-# temporary copy of the active agent's auth/model files or an env API key.
-pi
-```
+Just start Pi normally and ask for the task in natural language. The model calls
+`app_pilot_launch`/`app_pilot_select_target` with the app name; the host binds the
+exact window and asks for the normal human target/scope approval. Background UIA
+(`observe`, literal `setText` on a confirmed-empty editor, node-addressed semantic
+actions) is the default; physical typing/shortcuts, pointer input and canvas
+visual actions request explicit foreground-takeover approval. `app_pilot_stop`,
+`/app-pilot stop` and `Ctrl+Alt+Pause` stop and release; uncertain delivery is
+never replayed. Capture/describe use the active image-capable model with
+protected-region masking; text-only models keep semantic UIA operation and refuse
+visual-only actions.
 
-Then a human runs `/app-pilot authorize {...}` for the exact target/scope, and
-the model can use `app_pilot_status`, `app_pilot_plan`, `app_pilot_observe`,
-`app_pilot_capture`, `app_pilot_input`, `app_pilot_report`, `app_pilot_stop`,
-`app_pilot_apps`, and `app_pilot_evidence`.
-
-- The initial target/privacy-map grant is deliberately human-typed: target
-  identity and the capture privacy map are human authority.
-- Capture requires the active model to advertise image input.
-- `/app-pilot stop` and `/app-pilot revoke` are the emergency controls; revoke
-  suppresses future disclosure but cannot retract already-sent/persisted copies.
-- The temporary `agent/settings.json` edit and any copied auth files are an
-  acceptance-only change and must be reverted; nothing about them is committed.
+The previous explicit `/app-pilot authorize {...}`, `workflow.appPilot.enabled`
+edits, `apps add`, route-qualification and worker-provisioning flows remain only
+as optional advanced/legacy test tooling and are not needed for normal use. The
+configuration section can still be disabled explicitly with global
+`workflow.appPilot.enabled: false` or `mode: "off"`; mode/approval/beta/vision and
+launch catalog fields are global-only and a project override carrying them is
+refused. See
+[`docs/app-pilot/real-session-testing-2026-12-19.md`](app-pilot/real-session-testing-2026-12-19.md)
+for the zero-setup user guide and example prompts.
 
 ## Plan mode
 

@@ -18,7 +18,7 @@ import {
   updateConnectedSession,
 } from "../connected-session.ts";
 import { beginConnectedSettings, connectedUndoManifestPath, restoreConnectedSettings } from "../connected-config.ts";
-import { deriveConnectedVision } from "../connected-vision.ts";
+import { deriveConnectedVision, resolveActiveVision } from "../connected-vision.ts";
 import { AppPilotConsentAuthority } from "../consent.ts";
 
 const digest = "a".repeat(64);
@@ -130,7 +130,7 @@ test("connect settings write restores the exact prior section only while unchang
   if (!begun.ok || begun.written !== true) return;
   const live = JSON.parse(await readFile(settings, "utf8"));
   assert.equal(live.workflow.appPilot.enabled, true);
-  assert.equal(live.workflow.appPilot.mode, "beta");
+  assert.equal(live.workflow.appPilot.mode, "local");
   assert.equal(live.workflow.appPilot.launchCatalog.revision, 1);
   assert.equal(live.workflow.other, true);
   assert.equal(live.theme, "dark");
@@ -192,4 +192,27 @@ test("vision derivation only pins supported OpenAI-compatible image models", () 
   const derived = deriveConnectedVision(base, true);
   assert.equal(derived.ok, true);
   if (derived.ok) assert.equal(derived.vision.endpoint, "https://api.example/v1/chat/completions");
+});
+
+test("active-model vision resolves without workflow vision config and follows model/provider switches", async () => {
+  const keys = new Map([["p1", "k1"], ["p2", "k2"]]);
+  const getKey = async (provider: string) => keys.get(provider);
+  const base = { provider: "p1", id: "v1", input: ["text", "image"], api: "openai-completions", baseUrl: "https://one.example/v1" };
+  const active = await resolveActiveVision({ model: base, getApiKeyForProvider: getKey });
+  assert.equal(active.ok, true);
+  if (active.ok) {
+    assert.equal(active.source, "active-model");
+    assert.equal(active.vision.endpoint, "https://one.example/v1/chat/completions");
+  }
+  const switched = await resolveActiveVision({ model: { ...base, provider: "p2", id: "v2", baseUrl: "https://two.example/v1" }, getApiKeyForProvider: getKey });
+  assert.equal(switched.ok, true);
+  if (switched.ok) {
+    assert.equal(switched.source, "active-model");
+    assert.equal(switched.vision.provider, "p2");
+    assert.equal(switched.vision.model, "v2");
+    assert.equal(switched.vision.endpoint, "https://two.example/v1/chat/completions");
+  }
+  const textOnly = await resolveActiveVision({ model: { ...base, input: ["text"] }, getApiKeyForProvider: getKey });
+  assert.equal(textOnly.ok, false);
+  if (!textOnly.ok) assert.equal(textOnly.code, "VISION_MODEL_TEXT_ONLY");
 });

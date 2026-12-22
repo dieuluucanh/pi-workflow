@@ -6,9 +6,21 @@
  */
 export type DerivedVision = Readonly<{ endpoint: string; provider: string; model: string }>;
 
+export type VisionFailureCode = "VISION_MODEL_TEXT_ONLY" | "VISION_API_UNSUPPORTED" | "VISION_ENDPOINT_UNSUPPORTED" | "VISION_CREDENTIAL_UNAVAILABLE";
+
 export type VisionDerivation =
   | { ok: true; vision: DerivedVision }
-  | { ok: false; code: "VISION_MODEL_TEXT_ONLY" | "VISION_API_UNSUPPORTED" | "VISION_ENDPOINT_UNSUPPORTED" | "VISION_CREDENTIAL_UNAVAILABLE"; detail: string };
+  | { ok: false; code: VisionFailureCode; detail: string };
+
+/**
+ * Zero-config vision capability resolved from explicit operator configuration (advanced),
+ * a connected session's already-approved destination, or the active image-capable model.
+ * Credentials are only checked for presence through the host provider registry; no key,
+ * endpoint credential or tool argument is copied into the result.
+ */
+export type VisionCapability =
+  | Readonly<{ ok: true; vision: DerivedVision; source: "configured" | "connected" | "active-model" }>
+  | Readonly<{ ok: false; code: VisionFailureCode; detail: string }>;
 
 const OPENAI_CHAT_APIS = new Set(["openai-completions"]);
 
@@ -36,5 +48,34 @@ export async function resolveConnectedVision(model: any, getApiKeyForProvider: (
     try { credential = !!(await getApiKeyForProvider(model.provider)); } catch { credential = false; }
   }
   const derived = deriveConnectedVision(model, credential);
+  return derived;
+}
+
+export async function resolveActiveVision(input: {
+  configured?: { endpoint?: unknown; model?: unknown; provider?: unknown } | undefined;
+  connected?: DerivedVision | undefined;
+  model?: { provider?: unknown; id?: unknown; api?: unknown; baseUrl?: unknown; input?: unknown } | undefined;
+  getApiKeyForProvider: (provider: string) => Promise<string | undefined>;
+}): Promise<VisionCapability> {
+  const hasCredential = async (provider: string): Promise<boolean> => {
+    try { return !!(await input.getApiKeyForProvider(provider)); } catch { return false; }
+  };
+  if (input.configured !== undefined) {
+    const c = input.configured;
+    if (!c || typeof c.endpoint !== "string" || typeof c.model !== "string" || typeof c.provider !== "string" || !c.endpoint || !c.model || !c.provider) {
+      return { ok: false, code: "VISION_ENDPOINT_UNSUPPORTED", detail: "the configured vision destination is incomplete" };
+    }
+    const derived = deriveConnectedVision({ provider: c.provider, id: c.model, api: "openai-completions", baseUrl: c.endpoint, input: ["image"] }, await hasCredential(c.provider));
+    if (derived.ok) return Object.freeze({ ok: true as const, vision: derived.vision, source: "configured" as const });
+    return derived;
+  }
+  if (input.connected) {
+    if (!(await hasCredential(input.connected.provider))) {
+      return { ok: false, code: "VISION_CREDENTIAL_UNAVAILABLE", detail: "the active provider credential is unavailable" };
+    }
+    return Object.freeze({ ok: true as const, vision: Object.freeze({ ...input.connected }), source: "connected" as const });
+  }
+  const derived = await resolveConnectedVision(input.model, input.getApiKeyForProvider);
+  if (derived.ok) return Object.freeze({ ok: true as const, vision: derived.vision, source: "active-model" as const });
   return derived;
 }

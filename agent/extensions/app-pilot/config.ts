@@ -10,27 +10,32 @@ import {
 } from "./launch-catalog.ts";
 
 /**
- * Schema 4 adds the explicit beta contract: `mode`, `approval` and the beta
- * session window. Migration from schema 1/2/3 leaves `mode: "off"`; beta is
- * never enabled by an older file and never implied by `enabled: true`.
+ * Schema 5 makes the zero-setup local production posture the default: an
+ * installed/loaded profile is enabled with `mode: "local"` and requires no
+ * settings file, env flag, qualification manifest or worker environment.
+ * `off` is the single user-facing disable value. Schema 4's explicit `beta`
+ * value remains accepted for existing files (and the optional session approval
+ * window); schema 1/2/3 migrate with default local mode, an empty catalog and
+ * no vision broker. Mode/approval/beta remain global-only operator fields.
  */
-export const APP_PILOT_CONFIG_VERSION = 4 as const;
-export const APP_PILOT_CONFIG_LEGACY_VERSIONS = Object.freeze([1, 2, 3] as const);
+export const APP_PILOT_CONFIG_VERSION = 5 as const;
+export const APP_PILOT_CONFIG_LEGACY_VERSIONS = Object.freeze([1, 2, 3, 4] as const);
+export const APP_PILOT_CONFIG_PRE_POSTURE_VERSIONS = Object.freeze([1, 2, 3] as const);
 export const APP_PILOT_VISION_FIELD = "vision" as const;
 export const APP_PILOT_MODE_FIELD = "mode" as const;
 export const APP_PILOT_APPROVAL_FIELD = "approval" as const;
 export const APP_PILOT_BETA_FIELD = "beta" as const;
-export type AppPilotMode = "off" | "beta";
+export type AppPilotMode = "off" | "local" | "beta";
 export type AppPilotApprovalMode = "session" | "per-action";
 export type AppPilotBetaConfig = Readonly<{ sessionMinutes: number; sessionActions: number }>;
 export type AppPilotVisionConfig = Readonly<{ endpoint: string; model: string; provider: string }>;
 export const APP_PILOT_DEFAULTS = Object.freeze({
-  enabled: false,
+  enabled: true,
   maxActionsPerSession: 1000,
   evidenceRetentionDays: 7,
   evidenceMaxMiB: 500,
   launchCatalog: EMPTY_APP_PILOT_LAUNCH_CATALOG,
-  mode: "off" as AppPilotMode,
+  mode: "local" as AppPilotMode,
   approval: "per-action" as AppPilotApprovalMode,
   beta: Object.freeze({ sessionMinutes: 15, sessionActions: 40 }) as AppPilotBetaConfig,
 });
@@ -44,7 +49,7 @@ export type AppPilotConfigValues = {
   launchCatalog?: AppPilotLaunchCatalog;
   /** Optional global-only broker destination; absent means unconfigured, never a default. */
   vision?: AppPilotVisionConfig;
-  /** Explicit local beta mode; off means native effects stay production-gated. */
+  /** Local production mode (`local`), explicit legacy `beta`, or `off` to disable. */
   mode: AppPilotMode;
   /** Session approval auto-confirms only per-effect sensitive exact actions. */
   approval: AppPilotApprovalMode;
@@ -121,10 +126,12 @@ export function resolveAppPilotConfig(raw: unknown, options: ResolveAppPilotConf
   const input = raw as Record<string, unknown>;
   const version = input.version;
   const legacy = version !== undefined && (APP_PILOT_CONFIG_LEGACY_VERSIONS as readonly unknown[]).includes(version);
+  const prePosture = version !== undefined && (APP_PILOT_CONFIG_PRE_POSTURE_VERSIONS as readonly unknown[]).includes(version);
   if (version !== undefined && !legacy && version !== APP_PILOT_CONFIG_VERSION) return { ok: false, error: "unsupported AppPilot config version" };
-  if (legacy && Object.hasOwn(input, APP_PILOT_LAUNCH_CATALOG_FIELD)) return { ok: false, error: `AppPilot config version ${String(version)} cannot carry ${APP_PILOT_LAUNCH_CATALOG_FIELD}; it migrates with an empty catalog` };
-  if (legacy && Object.hasOwn(input, APP_PILOT_VISION_FIELD)) return { ok: false, error: `AppPilot config version ${String(version)} cannot carry ${APP_PILOT_VISION_FIELD}; it migrates unconfigured` };
-  if (legacy && BETA_FIELDS.some((field) => Object.hasOwn(input, field))) return { ok: false, error: `AppPilot config version ${String(version)} cannot carry ${APP_PILOT_MODE_FIELD}, ${APP_PILOT_APPROVAL_FIELD} or ${APP_PILOT_BETA_FIELD}; it migrates with mode off` };
+  // Schema 1-3 predate the launch catalog, vision broker and posture fields; schema 4 added them.
+  if (prePosture && Object.hasOwn(input, APP_PILOT_LAUNCH_CATALOG_FIELD)) return { ok: false, error: `AppPilot config version ${String(version)} cannot carry ${APP_PILOT_LAUNCH_CATALOG_FIELD}; it migrates with an empty catalog` };
+  if (prePosture && Object.hasOwn(input, APP_PILOT_VISION_FIELD)) return { ok: false, error: `AppPilot config version ${String(version)} cannot carry ${APP_PILOT_VISION_FIELD}; it migrates unconfigured` };
+  if (prePosture && BETA_FIELDS.some((field) => Object.hasOwn(input, field))) return { ok: false, error: `AppPilot config version ${String(version)} cannot carry ${APP_PILOT_MODE_FIELD}, ${APP_PILOT_APPROVAL_FIELD} or ${APP_PILOT_BETA_FIELD}; it migrates with local mode` };
   for (const key of Object.keys(input)) {
     if (!["version", "enabled", "maxActionsPerSession", "evidenceRetentionDays", "evidenceMaxMiB", APP_PILOT_LAUNCH_CATALOG_FIELD, APP_PILOT_VISION_FIELD, ...BETA_FIELDS].includes(key)) return { ok: false, error: `unsupported AppPilot config field: ${key}` };
   }
@@ -169,21 +176,25 @@ export function resolveAppPilotConfig(raw: unknown, options: ResolveAppPilotConf
   } else {
     provenance[APP_PILOT_VISION_FIELD] = "default";
   }
-  const modeInput = input[APP_PILOT_MODE_FIELD];
-  let mode: AppPilotMode = "off";
-  if (modeInput === undefined) provenance[APP_PILOT_MODE_FIELD] = "default";
-  else {
+  let modeInput = input[APP_PILOT_MODE_FIELD];
+  // Schema 1-3 have no posture field and migrate to zero-setup local mode. Schema 4's
+  // stored `mode: "off"` stays off; its explicit `mode: "beta"` stays beta.
+  if (modeInput === undefined) {
+    modeInput = "local";
+    provenance[APP_PILOT_MODE_FIELD] = "default";
+  } else {
     if (options.source !== undefined && options.source !== "global-settings") return { ok: false, error: GLOBAL_BETA_REQUIRED };
-    if (modeInput !== "off" && modeInput !== "beta") return { ok: false, error: "AppPilot mode must be off or beta" };
-    mode = modeInput; provenance[APP_PILOT_MODE_FIELD] = "settings";
+    if (modeInput !== "off" && modeInput !== "local" && modeInput !== "beta") return { ok: false, error: "AppPilot mode must be off, local or beta" };
+    provenance[APP_PILOT_MODE_FIELD] = "settings";
   }
+  const mode = modeInput as AppPilotMode;
   const approvalInput = input[APP_PILOT_APPROVAL_FIELD];
   let approval: AppPilotApprovalMode = mode === "beta" ? "session" : "per-action";
   if (approvalInput === undefined) provenance[APP_PILOT_APPROVAL_FIELD] = "default";
   else {
     if (options.source !== undefined && options.source !== "global-settings") return { ok: false, error: GLOBAL_BETA_REQUIRED };
     if (approvalInput !== "session" && approvalInput !== "per-action") return { ok: false, error: "AppPilot approval must be session or per-action" };
-    if (mode !== "beta") return { ok: false, error: "AppPilot approval may only be set in beta mode" };
+    if (mode === "off") return { ok: false, error: "AppPilot approval requires local or beta mode" };
     approval = approvalInput; provenance[APP_PILOT_APPROVAL_FIELD] = "settings";
   }
   const betaInput = input[APP_PILOT_BETA_FIELD];
@@ -191,6 +202,7 @@ export function resolveAppPilotConfig(raw: unknown, options: ResolveAppPilotConf
   if (betaInput === undefined) provenance[APP_PILOT_BETA_FIELD] = "default";
   else {
     if (options.source !== undefined && options.source !== "global-settings") return { ok: false, error: GLOBAL_BETA_REQUIRED };
+    if (mode === "off") return { ok: false, error: "AppPilot beta session window requires local or beta mode" };
     if (!betaInput || typeof betaInput !== "object" || Array.isArray(betaInput)) return { ok: false, error: "AppPilot beta must be an object" };
     const record = betaInput as Record<string, unknown>;
     if (Object.keys(record).length !== 2 || !["sessionMinutes", "sessionActions"].every((key) => Object.hasOwn(record, key))) return { ok: false, error: "AppPilot beta requires exactly sessionMinutes and sessionActions" };

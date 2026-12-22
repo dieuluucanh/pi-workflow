@@ -42,11 +42,20 @@ function rawProcess(overrides: Record<string, unknown> = {}): Record<string, unk
     processStartTime: TICKS,
     processStartIso: ISO,
     executable: EXE,
+    elevated: false,
     windows: [{ windowHandle: HANDLE, x: 100, y: 120, width: 800, height: 600, dpiX: 144, dpiY: 144 }],
     ...overrides,
   };
 }
 const probeOf = (...records: unknown[]): TargetIdentityProbe => async () => records;
+
+test("exact window resolution also requires a current non-elevated process", async () => {
+  for (const elevated of [undefined, true, "false"]) {
+    const resolved = await resolveTargetIdentity({ processId: 4242, windowHandle: HANDLE }, { probe: probeOf(rawProcess({ elevated })) });
+    assert.ok(!resolved.ok);
+    assert.equal(resolved.code, "TARGET_ELEVATION_UNVERIFIED");
+  }
+});
 const codes = (result: { ok: boolean; code?: string }): string => (result.ok ? "OK" : result.code ?? "REFUSED");
 
 async function resolvedIdentity(): Promise<Extract<TargetIdentityResult, { ok: true }>["identity"]> {

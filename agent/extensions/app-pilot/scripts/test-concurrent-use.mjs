@@ -38,5 +38,6 @@ if (live) {
 const test = path.join(root, "tests", "concurrent-use.test.ts");
 const transport = path.join(root, "tests", "worker-transport.test.ts");
 const worker = path.join(root, "tests", "worker-production.test.ts");
-const result = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-timeout=60000", test, transport, worker], { cwd: root, stdio: "inherit", shell: false });
+const m3 = path.join(root, "tests", "m3-background-reservation.test.ts");
+const result = spawnSync(process.execPath, ["--experimental-strip-types", "--test", "--test-timeout=60000", test, transport, worker, m3], { cwd: root, stdio: "inherit", shell: false });
 process.exit(result.status ?? 1);

@@ -1,4 +1,42 @@
-# Local existing-window capability table (offline build)
+# AppPilot capability table and known limitations
+
+The [22 December Notepad audit](notepad-session-audit-2026-12-22.md) adds read-only evidence from packaged Notepad and live Windows editor fixture results. The tables below describe the earlier verification baseline.
+
+Updated: **2026-12-19 (zero-setup local Windows, M1–M7)**. The sections below the historical marker record earlier offline/qualification-manifest evidence and are retained for provenance. The default zero-setup local path does **not** read `route-qualification.json` or `worker-environments.json` and does not require a qualification manifest.
+
+## Current zero-setup local capabilities (2026-12-19)
+
+Status vocabulary is explicit: **implemented + automated-verified** means production code exists and offline/unit/integration/native-policy tests pass, **not** a live desktop pass. **Implemented, awaiting live verification** means real Windows desktop capture/input/provider interaction has not been run in this workspace. **Simulated-only** means tests use fake native transports/ports/fixture PNGs and can never qualify real desktop evidence. **Blocked** requires external/OS capability. **Unsupported** is deliberately refused. **Not implemented** has no production path.
+
+| Capability | Status | Notes / limits |
+| --- | --- | --- |
+| Zero-setup local config (schema 5) | Implemented + automated-verified | Defaults `enabled: true`, `mode: "local"`; versions 1–4 migrate; `off`/`enabled:false` is the disable; mode/approval/beta/vision/catalog global-only; missing settings file is valid; stale route-qualification/worker-environment files ignored. |
+| Target selection by app name (`app_pilot_select_target`) | Implemented + automated-verified; awaiting live desktop verification | Model supplies only app name; host binds exact window; ambiguous/unknown/tampered assets refuse. |
+| Launch by app name (`app_pilot_launch`) | Implemented + automated-verified; awaiting live desktop verification | Auto-resolves installed packaged/Win32 identity against verified trust anchors, refuses ambiguity/untrusted signer, binds unique created window; no manual catalog required. Windows launch identity/COM availability is environment-dependent. |
+| Background UIA observe (`app_pilot_observe`) | Implemented + automated-verified; awaiting live app verification | Default mode; bounded semantic nodes with password/secret redaction; no focus/SendInput/capture; UIA-provider-dependent. |
+| Background literal `setText` (confirmed-empty unique editor) | Implemented + automated-verified; awaiting live app verification | Exact literal value, full read-back; never physical typing; refuses non-empty/ambiguous/password/changed editor. |
+| Background node semantic actions (`invoke`/`toggle`/`select`/`expand`/`collapse`/`setValue`/`scroll`) | Implemented + automated-verified; awaiting live app verification | UIA patterns only, fresh node/view/scene binding, full read-back; unsupported patterns/modal/read-only/password/hung provider refuse. |
+| Provider-preserving background reservation/exclusion (`ReservationExclusion`) | Implemented + automated-verified (policy/harness); awaiting live desktop verification | Target-scoped exclusion serialized with lease/generation fencing; failed cleanup reports uncertain and blocks automation until reconciled. |
+| Foreground takeover (`type`, `chord`, `click`, `doubleClick`, `rightClick`, `move`, `drag`, `scroll`, `focus`, `wait`, `close`, `detach`) | Implemented + automated-verified (fake transport); awaiting live desktop verification | Explicit Pi approval discloses target/window, real foreground keyboard/mouse, budget/duration, busy indicator and Stop channels; decline refuses with zero effects; operator physical input stops/fences; no replay on uncertainty. |
+| Visual-only/canvas path (capture + active-model vision + grounded foreground click/drag) | Implemented + automated-verified (fake transport/PNG/provider); awaiting live canvas verification | Uses foreground takeover because canvas has no UIA semantic surface; requires active image-capable model and verified privacy mask; text-only models refuse visual-only requests. |
+| Capture, masking, provenance and evidence | Implemented + automated-verified (fixture PNGs/native policy); awaiting live verification | Target window only; masks UIA-protected/password + approved regions before storage; opaque viewId stamped frame/scene/mask/DPI; pixels never in tool output/history; metadata-only evidence lookup, retention/caps, best-effort owned-file cleanup (not secure erasure). |
+| Active-model vision disclosure (`app_pilot_describe`) | Implemented + automated-verified; awaiting real provider/target verification | Derives destination from active image-capable model automatically; optional configured vision broker advanced-only; pinned out-of-band HTTPS Chat Completions request; bounded untrusted text answer only. |
+| Plan / direct / planned / Orchestrator routes | Implemented + automated-verified for tool/plan/lease/settlement behavior; live orchestration trials not run | Plan approval is optional for direct tasks; target/scope grant, foreground lease and exact one-use sensitive approvals remain authority gates; observation/proposal never grants authority. |
+| Stop, cancel, timeout, crash, model switch, `/reload` recovery | Implemented + automated-verified offline; awaiting live crash/recovery verification | `app_pilot_stop` / `/app-pilot stop` / `Ctrl+Alt+Pause`; independent of model; revokes and drains; uncertain delivery never replayed; cleanup uncertainty visible. |
+| Native packaging/closures | Automated-verified | Pinned .NET SDK 10.0.405 self-contained win-x64 helper + JournalHost, schema 3/protocol 2, hashed manifest; hosted/protected closures checked; pack/unpack/overlay/restore and helper zero-grant status smoke verified offline. No code signing/publisher attestation. |
+
+### Known limitations and non-goals
+
+- **Windows single input desktop.** Background UIA is the concurrent path. Foreground takeover uses the real foreground keyboard/mouse for the approved interval, so the operator cannot use keyboard/mouse normally during that interval; there is no simultaneous physical operator + agent input and no separate computer unless an operator opts into the optional advanced worker path.
+- **Elevated/UAC/secure-desktop/DRM/protected surfaces are unsupported and refused honestly.** AppPilot does not elevate, bypass UAC, capture protected content or operate secure desktops.
+- **Visual-only canvas requires foreground takeover plus an image-capable active model.** Text-only active models work in semantic UIA-only mode (`observe`/literal `setText`/node actions) and refuse visual-only capture/describe/foreground-visual actions with an explicit capability code.
+- **UIA dependence for background actions.** Apps exposing no usable UIA patterns/controls use explicit foreground takeover or refuse honestly; AppPilot never fakes success with hidden internals, raw window messages, clipboard delivery, file/database shortcuts or hardcoded coordinates.
+- **Unsaved indicator** remains unavailable generically (`UNSAVED_INDICATOR_UNAVAILABLE`); absence of a save call is never proof of unsaved state.
+- **Live desktop verification is not run in this workspace.** All zero-setup behavior is automated-verified with injected native ports/fake transports/fixture PNGs; actual stock Notepad, third-party apps, browser/Electron, canvas, multi-DPI/occluded/minimized windows, real provider vision and real crash/recovery remain awaiting live human/operator trials. No live Computer Use parity comparison has been run.
+- **Pre-existing environment-only ACL test failures:** two `provision-app-pilot-test` tests fail in this restricted sandbox with `icacls ... 1337 The security ID structure is invalid`; the real DACL provisioning code was not weakened.
+- **Not implemented / out of scope:** cross-platform support (Windows x64 only), app-specific adapters, Director User role/live Storybook loop, code signing/remote attestation, and an unqualified chat-product parity claim.
+
+## Historical/optional: Local existing-window capability table (offline build)
 
 Updated: 2026-12-18. This is an **offline capability table**, not a live qualification.
 A row may claim existing-window support only when every required column is `qualified`.
@@ -35,7 +73,9 @@ Separate status rows; `offline passed` never substitutes for `live passed`, and 
 - The first failed predicate is returned as a bounded code (for example `LOCAL_EXCLUSION_UNQUALIFIED`, `PROVIDER_UNAVAILABLE_WHILE_EXCLUDED`, `UNSAVED_INDICATOR_UNAVAILABLE`) together with the available facilities list.
 - Per-window `EnableWindow` exclusion is implemented by `ReservationWatchdog` with saved previous state, independent read-back, recovery on release/fence/expiry/pipe-close and a refusal when the app had already disabled the window. Watchdog-crash and modal/owner-change limits still require live qualification.
 
-## Host-owned qualification manifest (live-trial result)
+## Historical/optional: Host-owned qualification manifest flow (ignored by the default zero-setup local path)
+
+> **Superseded/optional (2026-12-19).** The default schema-5 local path derives route support at runtime from verified native assets and ignores `<agentDir>/runtime/app-pilot/route-qualification.json`. This manifest flow remains available only as advanced/legacy tooling.
 
 The production loader reads only the fixed host-owned path `<agentDir>/runtime/app-pilot/route-qualification.json` (never settings, model, config or environment overrides). A missing or malformed manifest yields an empty ledger plus a bounded diagnostics reason in status/`/app-pilot diagnostics last`. After a human-observed live trial, only the human-only Pi command `/app-pilot route qualify <path-to-manifest.json>` may atomically install a validated manifest; it requires interactive confirmation, refuses replay/older evidence and retires any current runtime/target/plan. No model tool can call it.
 

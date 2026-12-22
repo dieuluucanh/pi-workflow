@@ -35,7 +35,7 @@ function tempAgent({ settings, auth } = {}) {
 
 const OK_SETTINGS = {
   defaultProvider: "p",
-  workflow: { appPilot: { version: 4, enabled: true, mode: "beta", approval: "session", beta: { sessionMinutes: 15, sessionActions: 40 } } },
+  workflow: { appPilot: { version: 5, enabled: true, mode: "local", approval: "per-action" } },
 };
 
 test("buildLaunchArgs pins the tool surface and adds the explicit extension", () => {
@@ -67,16 +67,17 @@ test("neutralWorkingDirectory is inside the agent dir and is not the repo", () =
   assert.ok(!dir.toLowerCase().includes("pi-worktrees"));
 });
 
-test("checkReadiness reports the first actionable problem (missing settings)", async () => {
+test("checkReadiness accepts a fresh profile with zero setup and no settings file", async () => {
   const agent = tempAgent();
   const result = await checkReadiness({ agentDir: agent, cwd: agent, validateNativeBundle: async () => ({ manifest: { schema: 3, files: [1] } }) });
-  assert.equal(result.ok, false);
-  assert.match(result.errors.join("\n"), /app-pilot-profile-setup/);
+  assert.equal(result.ok, true, result.errors.join("\n"));
+  assert.ok(result.notes.some((note) => /zero-setup configuration resolved: enabled, mode=local/i.test(note)));
+  assert.doesNotMatch(result.errors.join("\n"), /profile-setup|mode.*beta/u);
 });
 
-test("checkReadiness accepts a beta section with a stored vision credential", async () => {
+test("checkReadiness accepts a legacy schema-4 beta section and a stored vision credential", async () => {
   const agent = tempAgent({
-    settings: { ...OK_SETTINGS, workflow: { appPilot: { ...OK_SETTINGS.workflow.appPilot, vision: { provider: "vp", model: "vm", endpoint: "https://x/v1/chat/completions" } } } },
+    settings: { ...OK_SETTINGS, workflow: { appPilot: { version: 4, enabled: true, mode: "beta", approval: "session", beta: { sessionMinutes: 15, sessionActions: 40 }, vision: { provider: "vp", model: "vm", endpoint: "https://x/v1/chat/completions" } } } },
     auth: { vp: { type: "api_key", key: "not-a-real-key" } },
   });
   const result = await checkReadiness({ agentDir: agent, cwd: agent, validateNativeBundle: async () => ({ manifest: { schema: 3, files: [1, 2] } }) });
@@ -85,7 +86,7 @@ test("checkReadiness accepts a beta section with a stored vision credential", as
   assert.ok(result.notes.some((note) => /vision broker credential/i.test(note)));
 });
 
-test("checkReadiness refuses a project appPilot override and a non-beta mode", async () => {
+test("checkReadiness refuses a project appPilot override and an explicitly disabled mode", async () => {
   const agent = tempAgent({ settings: OK_SETTINGS });
   const project = fs.mkdtempSync(path.join(os.tmpdir(), "app-pilot-project-"));
   fs.mkdirSync(path.join(project, ".pi"), { recursive: true });
@@ -95,12 +96,12 @@ test("checkReadiness refuses a project appPilot override and a non-beta mode", a
   assert.match(blocked.errors.join("\n"), /project/);
 
   const off = await checkReadiness({
-    agentDir: tempAgent({ settings: { workflow: { appPilot: { version: 4, enabled: true, mode: "off" } } } }),
+    agentDir: tempAgent({ settings: { workflow: { appPilot: { version: 5, enabled: true, mode: "off" } } } }),
     cwd: os.tmpdir(),
     validateNativeBundle: async () => ({ manifest: { schema: 3, files: [1] } }),
   });
   assert.equal(off.ok, false);
-  assert.match(off.errors.join("\n"), /beta/);
+  assert.match(off.errors.join("\n"), /disabled/u);
 });
 
 test("childEnvironment forwards one effective profile to the child", () => {

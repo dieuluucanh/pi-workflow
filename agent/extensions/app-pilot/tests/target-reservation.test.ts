@@ -44,10 +44,10 @@ function fakeDriver(now = () => 1000) {
       const descriptor = input.descriptor;
       const ack: ReservationAck = Object.freeze({
         leaseId: input.leaseId, generation: descriptor.generation, taskId: descriptor.taskId, attemptId: descriptor.attemptId, routeRef: descriptor.routeRef,
-        targetIdentity: descriptor.targetRef, environmentId: descriptor.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled",
-        ownedChanges: Object.freeze([{ kind: "window-disable" as const, ref: "w:10", previousState: "enabled", surfaces: input.surfaces, digest: "a".repeat(64) }]),
-        expiresAtMonoMs: input.deadlineMonoMs, ...state.ackOverride,
-      });
+        routeMode: descriptor.routeMode, targetIdentity: descriptor.targetRef, environmentId: descriptor.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled",
+        ownedChanges: Object.freeze([{ kind: "target-shield" as const, ref: "w:10", previousState: "enabled", surfaces: input.surfaces, digest: "a".repeat(64) }]),
+        expiresAtMonoMs: input.deadlineMonoMs, ...(state.ackOverride ?? {}),
+      } as ReservationAck);
       return { ok: true as const, ack };
     },
     async fence() { events.push("fence"); },
@@ -186,7 +186,7 @@ test("two independent reservation instances through the file owner port share th
         crossProcess: port,
         emergencyControlAvailable: () => true,
         persistIntent: async () => true,
-        reserve: async (input) => ({ ok: true, ack: { leaseId: input.leaseId, generation: grant.generation, taskId: grant.taskId, attemptId: grant.attemptId, routeRef: grant.routeRef, targetIdentity: grant.targetRef, environmentId: grant.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs } }),
+        reserve: async (input) => ({ ok: true, ack: { leaseId: input.leaseId, generation: grant.generation, taskId: grant.taskId, attemptId: grant.attemptId, routeRef: grant.routeRef, routeMode: "background-uia" as const, targetIdentity: grant.targetRef, environmentId: grant.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs } }),
         fence: async () => {},
         quiesce: async () => ({ ok: true }),
         release: async () => ({ ok: true, targetUsable: true, heldInput: false, verified: true }),

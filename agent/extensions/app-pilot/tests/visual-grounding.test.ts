@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bindVisualGrounding, checkGroundedPoint, describeGrounding, imagePointToPhysical, parseImagePoints, validateGroundingFrame, type GroundingFrame } from "../visual-grounding.ts";
+import { bindVisualGrounding, checkGroundedPoint, describeGrounding, imagePointToPhysical, parseImagePoints, validateGroundingFrame, verifyVisualChange, visualPointMasked, type GroundingFrame, type VisualCaptureIdentity } from "../visual-grounding.ts";
 
 const frame: GroundingFrame = Object.freeze({
   captureId: "ev_0123456789abcdef0123456789abcdef",
@@ -44,4 +44,16 @@ test("grounding binds one capture and refuses malformed or mismatched frames", (
   assert.deepEqual(checkGroundedPoint(point, 0, { frame: { ...frame, bounds: { ...frame.bounds, width: 201 } }, now: 2_000 }), { ok: false, code: "GROUNDING_CAPTURE_MISMATCH" });
   assert.deepEqual(checkGroundedPoint(point, 0, { frame, now: 2_000, maskRegions: [{ x: -1820, y: 45, width: 10, height: 10 }] }), { ok: false, code: "GROUNDING_POINT_MASKED" });
   assert.deepEqual(checkGroundedPoint(point, 3, { frame, now: 2_000 }), { ok: false, code: "GROUNDING_POINT_OUTSIDE" });
+});
+
+test("visual change proof compares the masked scene and refuses stale/geometry changes or unchanged frames", () => {
+  const base: VisualCaptureIdentity = { captureId: "ev_" + "1".repeat(32), frameId: "a".repeat(64), sceneDigest: "b".repeat(64), maskedSceneDigest: "c".repeat(64), bounds: { x: -1920, y: 0, width: 200, height: 100, dpiX: 144, dpiY: 144 }, capturedAt: 1_000 };
+  const fresh = { ...base, captureId: "ev_" + "2".repeat(32), sceneDigest: "d".repeat(64), maskedSceneDigest: "e".repeat(64), capturedAt: 2_000 };
+  assert.equal(verifyVisualChange(base, fresh, 2_500).ok, true);
+  assert.equal(verifyVisualChange(base, { ...fresh, maskedSceneDigest: base.maskedSceneDigest }, 2_500).ok, false);
+  assert.equal(verifyVisualChange(base, { ...fresh, bounds: { ...fresh.bounds, dpiX: 120 } }, 2_500).ok, false);
+  assert.equal(verifyVisualChange(base, fresh, 2_000 + 60_001).ok, false);
+  assert.equal(visualPointMasked({ x: -1900, y: 10 }, [{ x: -1920, y: 0, width: 50, height: 20 }]), true);
+  assert.equal(visualPointMasked({ x: -1850, y: 10 }, [{ x: -1920, y: 0, width: 50, height: 20 }]), false);
+  assert.equal(visualPointMasked({ x: 0, y: 0 }, [{ x: 0, y: 0, width: 0, height: 1 }]), true);
 });

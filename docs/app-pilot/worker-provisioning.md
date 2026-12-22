@@ -1,6 +1,8 @@
-# AppPilot isolated worker provisioning and setup
+# AppPilot isolated worker provisioning and setup (optional/legacy advanced path)
 
-Exact setup for the primary general-purpose backend: a separately provisioned
+> **Superseded for normal use (2026-12-19).** The zero-setup local Windows product needs no worker, VM, channel key or `worker-environments.json`; the default schema-5 local path ignores a stale `worker-environments.json`. This document is retained only for the optional advanced isolated-worker path and is not a setup step for normal use.
+
+Exact setup for the optional advanced isolated worker backend: a separately provisioned
 interactive Windows worker environment. AppPilot is provider-independent; this is
 one concrete adapter, not a requirement for a specific virtualization vendor.
 No part of these system-level steps is executed automatically by AppPilot.

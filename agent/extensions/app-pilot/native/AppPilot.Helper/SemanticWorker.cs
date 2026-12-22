@@ -3,31 +3,65 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows.Automation;
 
 namespace AppPilot.Helper;
 
-/// <summary>Closed local semantic protocol helpers shared with the TypeScript client and contract tests.</summary>
+/// <summary>Closed local semantic protocol v2 helpers shared with the TypeScript client and contract tests.</summary>
 internal static class LocalSemanticProtocol
 {
-    internal const int Version = 1;
+    internal const int Version = 2;
     internal const string Method = "local-uia";
-    internal static readonly string[] Commands = ["hello", "status", "reserve", "inspect", "act-set-empty-text", "compare", "verify", "release", "cancel"];
-    internal static readonly string[] ForegroundCommands = ["input", "type", "key", "chord", "click", "doubleClick", "rightClick", "drag", "scroll", "move", "focus", "pointer", "clipboard", "screenshot", "SetForegroundWindow", "window-message"];
-    private static readonly JsonSerializerOptions CanonicalJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, DefaultIgnoreCondition = JsonIgnoreCondition.Never };
+    internal static readonly string[] BackgroundActions = ["invoke", "toggle", "select", "expand-collapse", "set-value", "scroll", "read", "wait"];
+    internal static readonly string[] Commands = ["hello", "status", "reserve", "inspect", "act-set-empty-text", "compare", "verify", "release", "cancel", .. BackgroundActions];
+    internal static readonly string[] ForegroundCommands = ["input", "type", "key", "chord", "click", "doubleClick", "rightClick", "drag", "move", "focus", "pointer", "clipboard", "screenshot", "SetForegroundWindow", "window-message", "pointer-scroll", "wheelScroll"];
+    // The peer signs JSON.stringify of a fixed array. Even UnsafeRelaxedJsonEscaping
+    // escapes astral characters and some spaces, producing different UTF-8 bytes.
+    // Apply the peer's exact string escaping rules only to these canonical arrays.
+    private static readonly JsonSerializerOptions CanonicalJson = new() { Converters = { new CanonicalStringConverter() } };
+
+    private sealed class CanonicalStringConverter : JsonConverter<string>
+    {
+        public override string? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.GetString();
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+        {
+            var text = new StringBuilder(value.Length + 2).Append('"');
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                    case '"': text.Append("\\\""); break;
+                    case '\\': text.Append("\\\\"); break;
+                    case '\b': text.Append("\\b"); break;
+                    case '\f': text.Append("\\f"); break;
+                    case '\n': text.Append("\\n"); break;
+                    case '\r': text.Append("\\r"); break;
+                    case '\t': text.Append("\\t"); break;
+                    case < ' ': text.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture)); break;
+                    default: text.Append(c); break;
+                }
+            }
+            writer.WriteRawValue(text.Append('"').ToString());
+        }
+    }
 
     internal static string Canonical(LocalSemanticRequest request)
     {
-        object?[]? payload = request.Payload is null ? null : new object?[] { request.Payload.Text, request.Payload.ExpectedValue, request.Payload.CompareValue, request.Payload.Action };
+        object?[]? payload = request.Payload is null ? null : new object?[]
+        {
+            request.Payload.Text, request.Payload.ExpectedValue, request.Payload.CompareValue,
+            request.Payload.Action, request.Payload.Value, request.Payload.Option, request.Payload.Amount
+        };
         object?[] value =
         [
             request.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method,
             request.Environment, request.Operation,
             new object?[] { request.Target.App, request.Target.ProcessId, request.Target.ProcessStartUtcTicks, request.Target.WindowHandle },
-            request.DocumentRef, request.ControlRef, request.LeaseId, request.LeaseGeneration,
+            request.DocumentRef, request.ControlRef, request.SceneRevision, request.NodeRef, request.TargetIdentity,
+            request.LeaseId, request.LeaseGeneration,
             request.ActionDigest, request.DeadlineMonoMs, payload
         ];
         return JsonSerializer.Serialize(value, CanonicalJson);
@@ -44,6 +78,7 @@ internal static class LocalSemanticProtocol
         return Sha256Hex(JsonSerializer.Serialize(value, CanonicalJson));
     }
     internal static bool Text(string? value, int max = 256) => !string.IsNullOrEmpty(value) && value.Length <= max && value.All(c => c >= 0x20 && c != 0x7f);
+    internal static bool OptionalText(string? value, int max = 256) => value is null || Text(value, max);
     internal static bool Hex(string? value, int length) => value is not null && value.Length == length && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
     internal static bool SafePositive(long value, long max = int.MaxValue) => value > 0 && value <= max;
     internal static bool Handle(string value, out long handle)
@@ -54,6 +89,62 @@ internal static class LocalSemanticProtocol
         return true;
     }
     internal static bool Ticks(string value, out long ticks) => long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out ticks) && ticks > 0 && value == ticks.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>Bounded, control-character-free label/value text; passwords are always redacted.</summary>
+    internal static (string Text, bool Truncated) BoundedText(string? value, int maxChars, bool password)
+    {
+        if (password) return ("[REDACTED]", false);
+        if (string.IsNullOrEmpty(value)) return ("", false);
+        var builder = new StringBuilder(Math.Min(value.Length, maxChars));
+        int runes = 0;
+        bool truncated = false;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (rune.Value is < 0x20 or 0x7f) continue;
+            if (runes >= maxChars) { truncated = true; break; }
+            builder.Append(rune.ToString());
+            runes++;
+        }
+        return (builder.ToString(), truncated);
+    }
+
+    internal static string? ValidateCommandPayload(LocalSemanticRequest request)
+    {
+        var payload = request.Payload;
+        switch (request.Command)
+        {
+            case "act-set-empty-text":
+                if (payload is null || string.IsNullOrEmpty(payload.Text) || payload.Text.Length > 4096 || payload.Text.Contains('\0')) return "PAYLOAD_INVALID";
+                if (payload.ExpectedValue != "") return "SET_TEXT_REQUIRES_CONFIRMED_EMPTY";
+                return null;
+            case "set-value":
+                if (payload is null || payload.Value is null || payload.ExpectedValue is null || payload.Value.Length > 4096 || payload.ExpectedValue.Length > 4096) return "PAYLOAD_INVALID";
+                return null;
+            case "scroll":
+                if (payload is null || payload.Amount is null || payload.Amount == 0 || Math.Abs(payload.Amount.Value) > 10_000) return "PAYLOAD_INVALID";
+                if (payload.Action is not null && payload.Action is not ("vertical" or "horizontal")) return "PAYLOAD_INVALID";
+                return null;
+            case "wait":
+                if (payload?.Amount is < 0 or > 30_000) return "PAYLOAD_INVALID";
+                if (payload?.Action is not null && !Text(payload.Action, 32)) return "PAYLOAD_INVALID";
+                return null;
+            case "expand-collapse":
+                if (payload?.Action is not null && payload.Action is not ("expand" or "collapse" or "toggle")) return "PAYLOAD_INVALID";
+                return null;
+            case "select":
+                if (payload?.Option is not null && (payload.Option.Length == 0 || payload.Option.Length > 4096)) return "PAYLOAD_INVALID";
+                if (payload?.Value is not null && payload.Value.Length > 4096) return "PAYLOAD_INVALID";
+                if (payload?.Action is not null && !Text(payload.Action, 32)) return "PAYLOAD_INVALID";
+                return null;
+            case "invoke":
+            case "toggle":
+            case "read":
+                if (payload?.Action is not null && !Text(payload.Action, 32)) return "PAYLOAD_INVALID";
+                return null;
+            default:
+                return null;
+        }
+    }
 }
 
 internal sealed record LocalSemanticTargetDto(
@@ -65,7 +156,10 @@ internal sealed record LocalSemanticPayloadDto(
     [property: JsonPropertyName("text")] string? Text = null,
     [property: JsonPropertyName("expectedValue")] string? ExpectedValue = null,
     [property: JsonPropertyName("compareValue")] string? CompareValue = null,
-    [property: JsonPropertyName("action")] string? Action = null);
+    [property: JsonPropertyName("action")] string? Action = null,
+    [property: JsonPropertyName("value")] string? Value = null,
+    [property: JsonPropertyName("option")] string? Option = null,
+    [property: JsonPropertyName("amount")] long? Amount = null);
 internal sealed record LocalSemanticRequest(
     [property: JsonPropertyName("version")] int Version,
     [property: JsonPropertyName("session")] string Session,
@@ -78,6 +172,9 @@ internal sealed record LocalSemanticRequest(
     [property: JsonPropertyName("target")] LocalSemanticTargetDto Target,
     [property: JsonPropertyName("documentRef")] string DocumentRef,
     [property: JsonPropertyName("controlRef")] string ControlRef,
+    [property: JsonPropertyName("sceneRevision")] string? SceneRevision = null,
+    [property: JsonPropertyName("nodeRef")] string? NodeRef = null,
+    [property: JsonPropertyName("targetIdentity")] string? TargetIdentity = null,
     [property: JsonPropertyName("leaseId")] string? LeaseId = null,
     [property: JsonPropertyName("leaseGeneration")] long? LeaseGeneration = null,
     [property: JsonPropertyName("actionDigest")] string? ActionDigest = null,
@@ -103,6 +200,47 @@ internal sealed record LocalSemanticResponse(
     [property: JsonPropertyName("code")] string Code,
     [property: JsonPropertyName("receipt")] LocalSemanticReceiptDto? Receipt = null,
     [property: JsonPropertyName("payload")] object? Payload = null);
+internal sealed record LocalSemanticBoundsDto(
+    [property: JsonPropertyName("x")] int X,
+    [property: JsonPropertyName("y")] int Y,
+    [property: JsonPropertyName("width")] int Width,
+    [property: JsonPropertyName("height")] int Height);
+internal sealed record LocalSemanticNodeDto(
+    [property: JsonPropertyName("nodeRef")] string NodeRef,
+    [property: JsonPropertyName("parentRef")] string? ParentRef,
+    [property: JsonPropertyName("controlType")] string ControlType,
+    [property: JsonPropertyName("role")] string Role,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("nameTruncated")] bool NameTruncated,
+    [property: JsonPropertyName("bounds")] LocalSemanticBoundsDto? Bounds,
+    [property: JsonPropertyName("enabled")] bool Enabled,
+    [property: JsonPropertyName("offscreen")] bool Offscreen,
+    [property: JsonPropertyName("focused")] bool Focused,
+    [property: JsonPropertyName("password")] bool Password,
+    [property: JsonPropertyName("editable")] bool Editable,
+    [property: JsonPropertyName("readOnly")] bool ReadOnly,
+    [property: JsonPropertyName("patterns")] string[] Patterns,
+    [property: JsonPropertyName("toggleState")] string? ToggleState,
+    [property: JsonPropertyName("selectionState")] string? SelectionState,
+    [property: JsonPropertyName("expandState")] string? ExpandState,
+    [property: JsonPropertyName("modal")] bool Modal,
+    [property: JsonPropertyName("ownedDialog")] bool OwnedDialog,
+    [property: JsonPropertyName("documentRef")] string DocumentRef,
+    [property: JsonPropertyName("tabRef")] string? TabRef,
+    [property: JsonPropertyName("ancestryDigest")] string AncestryDigest,
+    [property: JsonPropertyName("depth")] int Depth,
+    [property: JsonPropertyName("value")] string? Value,
+    [property: JsonPropertyName("valueRedacted")] bool ValueRedacted,
+    [property: JsonPropertyName("valueTruncated")] bool ValueTruncated,
+    [property: JsonPropertyName("valueAccessible")] bool ValueAccessible,
+    [property: JsonPropertyName("valueLength")] int ValueLength,
+    [property: JsonPropertyName("valueDigest")] string ValueDigest);
+internal sealed record LocalSemanticTreeLimitsDto(
+    [property: JsonPropertyName("maxNodes")] int MaxNodes,
+    [property: JsonPropertyName("maxDepth")] int MaxDepth,
+    [property: JsonPropertyName("maxTextChars")] int MaxTextChars,
+    [property: JsonPropertyName("maxResponseBytes")] int MaxResponseBytes,
+    [property: JsonPropertyName("timeMs")] int TimeMs);
 internal sealed record LocalSemanticObservationDto(
     [property: JsonPropertyName("targetIdentity")] string TargetIdentity,
     [property: JsonPropertyName("documentRef")] string DocumentRef,
@@ -117,7 +255,15 @@ internal sealed record LocalSemanticObservationDto(
     [property: JsonPropertyName("valueDigest")] string ValueDigest,
     [property: JsonPropertyName("ancestryDigest")] string AncestryDigest,
     [property: JsonPropertyName("observedAtMonoMs")] long ObservedAtMonoMs,
-    [property: JsonPropertyName("expiresAtMonoMs")] long ExpiresAtMonoMs);
+    [property: JsonPropertyName("expiresAtMonoMs")] long ExpiresAtMonoMs,
+    [property: JsonPropertyName("sceneRevision")] string SceneRevision,
+    [property: JsonPropertyName("nodes")] LocalSemanticNodeDto[] Nodes,
+    [property: JsonPropertyName("nodeCount")] int NodeCount,
+    [property: JsonPropertyName("truncated")] bool Truncated,
+    [property: JsonPropertyName("truncation")] string[] Truncation,
+    [property: JsonPropertyName("modalPresent")] bool ModalPresent,
+    [property: JsonPropertyName("modalRef")] string? ModalRef,
+    [property: JsonPropertyName("limits")] LocalSemanticTreeLimitsDto Limits);
 internal sealed class LocalSemanticEditorSnapshot
 {
     internal required string DocumentRef { get; init; }
@@ -134,15 +280,41 @@ internal sealed class LocalSemanticEditorSnapshot
     internal bool Empty => Value.Length == 0;
 }
 
+internal sealed class SemanticTreeNode
+{
+    internal required AutomationElement Element { get; init; }
+    internal required LocalSemanticNodeDto Dto { get; init; }
+    internal required string RuntimeText { get; init; }
+    internal required string? Value { get; init; }
+    internal required bool ValueAccessible { get; init; }
+    internal required bool ValueTruncated { get; init; }
+    internal required bool InsideModal { get; init; }
+}
+
+internal sealed class SemanticTreeSnapshot
+{
+    internal required string SceneRevision { get; init; }
+    internal required IReadOnlyList<SemanticTreeNode> Nodes { get; init; }
+    internal required bool Truncated { get; init; }
+    internal required string[] Truncation { get; init; }
+    internal required bool ModalPresent { get; init; }
+    internal required string? ModalRef { get; init; }
+    internal required LocalSemanticObservationDto Observation { get; init; }
+    internal required LocalSemanticEditorSnapshot Legacy { get; init; }
+}
+
 /// <summary>Local semantic UIA worker. No input guardian, foreground activation, hooks, injected input or screenshots.</summary>
 internal static class SemanticWorkerHost
 {
-    private const int MaxNodes = 256, MaxDepth = 12;
-    private static readonly TimeSpan OperationBudget = TimeSpan.FromMilliseconds(2000);
+    internal const int MaxNodes = 256, MaxDepth = 12, MaxTextChars = 80, MaxValueChars = 256;
+    internal const int MaxTreeBytes = 128 * 1024;
+    internal static readonly TimeSpan OperationBudget = TimeSpan.FromMilliseconds(2000);
+    private static readonly string[] ClosedPatternNames = ["invoke", "toggle", "selection-item", "selection", "expand-collapse", "value", "scroll", "window", "text", "range-value"];
     private static readonly JsonSerializerOptions RequestJson = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true };
-    private static readonly JsonSerializerOptions ResponseJson = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+    private static readonly JsonSerializerOptions ResponseJson = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
 
     internal sealed class SessionState
     {
@@ -214,6 +386,8 @@ internal static class SemanticWorkerHost
                 return Refuse(session, owner, sequence, command, "IDENTITY_INVALID");
             if (!LocalSemanticProtocol.Text(request.Environment, 128) || !LocalSemanticProtocol.Text(request.Operation, 64) || !LocalSemanticProtocol.Text(request.DocumentRef, 160) || !LocalSemanticProtocol.Text(request.ControlRef, 160))
                 return Refuse(session, owner, sequence, command, "BINDING_INVALID");
+            if (!LocalSemanticProtocol.OptionalText(request.SceneRevision, 160) || !LocalSemanticProtocol.OptionalText(request.NodeRef, 160) || (request.TargetIdentity is not null && !LocalSemanticProtocol.Hex(request.TargetIdentity, 64)))
+                return Refuse(session, owner, sequence, command, "REFERENCE_INVALID");
             if (request.Target is null || !LocalSemanticProtocol.Text(request.Target.App, 256) || !LocalSemanticProtocol.SafePositive(request.Target.ProcessId) ||
                 !LocalSemanticProtocol.Ticks(request.Target.ProcessStartUtcTicks, out _) || !LocalSemanticProtocol.Handle(request.Target.WindowHandle, out _))
                 return Refuse(session, owner, sequence, command, "TARGET_INVALID");
@@ -227,7 +401,7 @@ internal static class SemanticWorkerHost
                 state.Key = Convert.FromHexString(keyEl.GetString()!);
                 state.Owner = request.Owner; state.SessionId = request.Session; state.LastSequence = request.Sequence;
                 return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "ok", "LOCAL_SEMANTIC_READY",
-                    Receipt(request), new { method = LocalSemanticProtocol.Method, version = LocalSemanticProtocol.Version, zeroGrant = true, capabilities = new { method = LocalSemanticProtocol.Method, inspect = true, setEmptyText = true, compare = true, verify = true, reserve = true, release = true, keyboardFidelity = false, pointer = false, foreground = false, clipboard = false, screenshots = false } });
+                    Receipt(request), new { method = LocalSemanticProtocol.Method, version = LocalSemanticProtocol.Version, zeroGrant = true, capabilities = new { method = LocalSemanticProtocol.Method, inspect = true, semanticTree = true, setEmptyText = true, invoke = true, toggle = true, select = true, expandCollapse = true, setValue = true, scroll = true, compare = true, verify = true, read = true, wait = true, reserve = true, release = true, keyboardFidelity = false, pointer = false, foreground = false, clipboard = false, screenshots = false } });
             }
             if (command == "status")
             {
@@ -248,14 +422,22 @@ internal static class SemanticWorkerHost
             {
                 if (!LocalSemanticProtocol.Hex(request.LeaseId, 64) || request.LeaseGeneration is not > 0 || !LocalSemanticProtocol.Hex(request.ActionDigest, 64)) return Refuse(session, owner, sequence, command, "LEASE_BINDING_REQUIRED");
             }
-            else if (command is "act-set-empty-text" or "compare" or "verify" or "release" or "cancel")
+            else if (command is "act-set-empty-text" or "compare" or "verify" or "release" or "cancel" || LocalSemanticProtocol.BackgroundActions.Contains(command))
             {
                 if (!LocalSemanticProtocol.Hex(request.LeaseId, 64) || request.LeaseGeneration is not > 0) return Refuse(session, owner, sequence, command, "LEASE_BINDING_REQUIRED");
                 if (state.Lease is null || state.Lease.LeaseId != request.LeaseId || state.Lease.LeaseGeneration != request.LeaseGeneration || state.Lease.ActionDigest != request.ActionDigest) return Refuse(session, owner, sequence, command, "LEASE_SCOPE_MISMATCH");
+                if (state.Lease.TargetIdentity != LocalSemanticProtocol.TargetIdentity(request.Target) ||
+                    state.Lease.DocumentRef != request.DocumentRef || state.Lease.ControlRef != request.ControlRef)
+                    return Refuse(session, owner, sequence, command, "LEASE_SCOPE_MISMATCH");
                 if (state.Lease.ExpiresAtMonoMs <= now) return Refuse(session, owner, sequence, command, "LEASE_EXPIRED");
             }
-            if (command == "act-set-empty-text" && (request.Payload is null || string.IsNullOrEmpty(request.Payload.Text) || request.Payload.Text.Length > 4096 || request.Payload.Text.Contains('\0'))) return Refuse(session, owner, sequence, command, "PAYLOAD_INVALID");
-            if (command == "act-set-empty-text" && request.Payload?.ExpectedValue != "") return Refuse(session, owner, sequence, command, "SET_TEXT_REQUIRES_CONFIRMED_EMPTY");
+            var payloadError = LocalSemanticProtocol.ValidateCommandPayload(request);
+            if (payloadError is not null) return Refuse(session, owner, sequence, command, payloadError);
+            if (LocalSemanticProtocol.BackgroundActions.Contains(command) && command is not ("wait" or "read"))
+            {
+                if (!LocalSemanticProtocol.Text(request.NodeRef, 160)) return Refuse(session, owner, sequence, command, "NODE_REFERENCE_REQUIRED");
+                if (!LocalSemanticProtocol.Text(request.SceneRevision, 160) || !LocalSemanticProtocol.Hex(request.TargetIdentity, 64)) return Refuse(session, owner, sequence, command, "SCENE_BINDING_REQUIRED");
+            }
             state.LastSequence = request.Sequence;
             return Execute(request, state, now);
         }
@@ -266,7 +448,7 @@ internal static class SemanticWorkerHost
 
     private static bool ValidateRequestShape(JsonElement element, out string code)
     {
-        string[] allowed = ["version", "session", "owner", "sequence", "command", "method", "environment", "operation", "target", "documentRef", "controlRef", "leaseId", "leaseGeneration", "actionDigest", "deadlineMonoMs", "payload"];
+        string[] allowed = ["version", "session", "owner", "sequence", "command", "method", "environment", "operation", "target", "documentRef", "controlRef", "sceneRevision", "nodeRef", "targetIdentity", "leaseId", "leaseGeneration", "actionDigest", "deadlineMonoMs", "payload"];
         string[] required = ["version", "session", "owner", "sequence", "command", "method", "environment", "operation", "target", "documentRef", "controlRef", "deadlineMonoMs"];
         var names = new HashSet<string>();
         foreach (var property in element.EnumerateObject())
@@ -286,8 +468,14 @@ internal static class SemanticWorkerHost
         if (element.TryGetProperty("payload", out var payload) && payload.ValueKind != JsonValueKind.Null)
         {
             if (payload.ValueKind != JsonValueKind.Object) { code = "PAYLOAD_INVALID"; return false; }
-            string[] payloadFields = ["text", "expectedValue", "compareValue", "action"];
-            foreach (var property in payload.EnumerateObject()) if (!payloadFields.Contains(property.Name)) { code = "PAYLOAD_INVALID"; return false; }
+            string[] payloadFields = ["text", "expectedValue", "compareValue", "action", "value", "option", "amount"];
+            var payloadNames = new HashSet<string>();
+            foreach (var property in payload.EnumerateObject())
+            {
+                if (!payloadFields.Contains(property.Name) || !payloadNames.Add(property.Name)) { code = "PAYLOAD_INVALID"; return false; }
+                if (property.Name != "amount" && property.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) { code = "PAYLOAD_INVALID"; return false; }
+                if (property.Name == "amount" && property.Value.ValueKind is not (JsonValueKind.Number or JsonValueKind.Null)) { code = "PAYLOAD_INVALID"; return false; }
+            }
             if (!payload.EnumerateObject().Any()) { code = "PAYLOAD_INVALID"; return false; }
         }
         code = ""; return true;
@@ -299,6 +487,8 @@ internal static class SemanticWorkerHost
 
     private static LocalSemanticResponse Ok(LocalSemanticRequest request, string code, object? payload) =>
         new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "ok", code, Receipt(request), payload);
+    private static LocalSemanticResponse Uncertain(LocalSemanticRequest request, string code) =>
+        new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", code, Receipt(request));
 
     private static LocalSemanticResponse Execute(LocalSemanticRequest request, SessionState state, long now)
     {
@@ -306,26 +496,32 @@ internal static class SemanticWorkerHost
         {
             case "inspect":
             {
-                var snapshot = RunUia(() => ObserveLocalEditor(request), out var error);
-                if (snapshot is null) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, error ?? "LOCAL_UI_UNAVAILABLE");
-                if (!ReferenceMatches(request, snapshot)) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "REFERENCE_MISMATCH");
-                return Ok(request, "LOCAL_SEMANTIC_OBSERVED", new { observation = Observation(request, snapshot, now) });
+                var tree = RunUia(() => ObserveSemanticTree(request, now), out var error);
+                if (tree is null) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, error ?? "LOCAL_UI_UNAVAILABLE");
+                if (!ReferenceMatches(request, tree.Legacy)) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "REFERENCE_MISMATCH");
+                return Ok(request, "LOCAL_SEMANTIC_OBSERVED", new { observation = tree.Observation });
             }
             case "reserve":
             {
-                var snapshot = RunUia(() => ObserveLocalEditor(request), out var error);
-                if (snapshot is null) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, error ?? "LOCAL_UI_UNAVAILABLE");
-                if (!ReferenceMatches(request, snapshot)) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "REFERENCE_MISMATCH");
-                if (!snapshot.Unique) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "LOCAL_EDITOR_AMBIGUOUS");
+                var tree = RunUia(() => ObserveSemanticTree(request, now), out var error);
+                if (tree is null) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, error ?? "LOCAL_UI_UNAVAILABLE");
+                bool semanticReserve = request.Payload?.Action == "semantic";
+                if (!semanticReserve)
+                {
+                    if (!ReferenceMatches(request, tree.Legacy)) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "REFERENCE_MISMATCH");
+                    if (!tree.Legacy.Unique) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "LOCAL_EDITOR_AMBIGUOUS");
+                }
                 long expires = Math.Min(request.DeadlineMonoMs, now + 30_000);
+                var documentRef = semanticReserve ? (IsDiscover(request.DocumentRef) ? tree.Observation.DocumentRef : request.DocumentRef) : tree.Legacy.DocumentRef;
+                var controlRef = semanticReserve ? (IsDiscover(request.ControlRef) ? tree.Observation.ControlRef : request.ControlRef) : tree.Legacy.ControlRef;
                 var lease = new ReservationState
                 {
                     LeaseId = request.LeaseId!, LeaseGeneration = request.LeaseGeneration!.Value, ActionDigest = request.ActionDigest!,
-                    TargetIdentity = LocalSemanticProtocol.TargetIdentity(request.Target), DocumentRef = snapshot.DocumentRef, ControlRef = snapshot.ControlRef,
+                    TargetIdentity = LocalSemanticProtocol.TargetIdentity(request.Target), DocumentRef = documentRef, ControlRef = controlRef,
                     ExpiresAtMonoMs = expires
                 };
                 state.Lease = lease;
-                return Ok(request, "LOCAL_SEMANTIC_RESERVED", new { ack = new { leaseId = lease.LeaseId, leaseGeneration = lease.LeaseGeneration, targetIdentity = lease.TargetIdentity, documentRef = lease.DocumentRef, controlRef = lease.ControlRef, expiresAtMonoMs = lease.ExpiresAtMonoMs, surfaces = new[] { "window", "editor" }, previousState = "enabled" } });
+                return Ok(request, "LOCAL_SEMANTIC_RESERVED", new { ack = new { leaseId = lease.LeaseId, leaseGeneration = lease.LeaseGeneration, targetIdentity = lease.TargetIdentity, documentRef = lease.DocumentRef, controlRef = lease.ControlRef, sceneRevision = tree.SceneRevision, expiresAtMonoMs = lease.ExpiresAtMonoMs, surfaces = semanticReserve ? new[] { "window", "semantic-tree" } : new[] { "window", "editor" }, previousState = "enabled" } });
             }
             case "act-set-empty-text":
             {
@@ -338,9 +534,9 @@ internal static class SemanticWorkerHost
                 if (!before.Writable) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "LOCAL_EDITOR_NOT_WRITABLE");
                 if (!before.Empty || before.Value.Length != 0) return Refuse(request.Session, request.Owner, request.Sequence, request.Command, "SET_TEXT_REQUIRES_CONFIRMED_EMPTY");
                 var applied = RunUia(() => SetLocalEditorText(request, before, request.Payload!.Text!), out var writeError);
-                if (applied is null) return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", writeError ?? "LOCAL_SEMANTIC_WRITE_UNCERTAIN", Receipt(request));
+                if (applied is null) return Uncertain(request, writeError ?? "LOCAL_SEMANTIC_WRITE_UNCERTAIN");
                 var after = RunUia(() => ObserveLocalEditor(request), out var verifyError);
-                if (after is null) return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", verifyError ?? "LOCAL_VERIFY_OBSERVATION_FAILED", Receipt(request));
+                if (after is null) return Uncertain(request, verifyError ?? "LOCAL_VERIFY_OBSERVATION_FAILED");
                 bool verified = after.Unique && after.ControlRef == before.ControlRef && after.DocumentRef == before.DocumentRef && after.Value == request.Payload!.Text;
                 string digest = LocalSemanticProtocol.Sha256Hex(after.Value);
                 return Ok(request, verified ? "LOCAL_TEXT_VERIFIED" : "LOCAL_TEXT_UNVERIFIED", new { dispatched = true, verified, valueDigest = digest, length = after.ValueLength, postcondition = verified ? "verified" : "failed" });
@@ -359,6 +555,15 @@ internal static class SemanticWorkerHost
                     documentRef = snapshot.DocumentRef, controlRef = snapshot.ControlRef, verified = matches && snapshot.Unique
                 });
             }
+            case "invoke":
+            case "toggle":
+            case "select":
+            case "expand-collapse":
+            case "set-value":
+            case "scroll":
+            case "read":
+            case "wait":
+                return ExecuteNodeAction(request, now);
             case "cancel":
             {
                 state.Lease = null;
@@ -367,7 +572,7 @@ internal static class SemanticWorkerHost
             case "release":
             {
                 if (state.Lease is null) return Ok(request, "LOCAL_SEMANTIC_RELEASED", new { released = true, targetUsable = true, heldInput = false, verified = true });
-                var snapshot = RunUia(() => ObserveLocalEditor(request), out _);
+                var snapshot = RunUia(() => ObserveSemanticTree(request, now), out _);
                 state.Lease = null;
                 bool usable = snapshot is not null;
                 return Ok(request, "LOCAL_SEMANTIC_RELEASED", new { released = true, targetUsable = usable, heldInput = false, verified = usable });
@@ -376,14 +581,259 @@ internal static class SemanticWorkerHost
         }
     }
 
+    private static bool IsDiscover(string value) => value is "discover" or "auto";
     private static bool ReferenceMatches(LocalSemanticRequest request, LocalSemanticEditorSnapshot snapshot) =>
-        (request.DocumentRef is "discover" or "auto" || request.DocumentRef == snapshot.DocumentRef) &&
-        (request.ControlRef is "discover" or "auto" || request.ControlRef == snapshot.ControlRef);
+        (IsDiscover(request.DocumentRef) || request.DocumentRef == snapshot.DocumentRef) &&
+        (IsDiscover(request.ControlRef) || request.ControlRef == snapshot.ControlRef);
 
-    private static object Observation(LocalSemanticRequest request, LocalSemanticEditorSnapshot snapshot, long now) => new LocalSemanticObservationDto(
-        LocalSemanticProtocol.TargetIdentity(request.Target), snapshot.DocumentRef, snapshot.ControlRef, snapshot.ControlType,
-        snapshot.Unique, snapshot.Writable, snapshot.Empty, snapshot.Password, snapshot.Modal, snapshot.ValueLength, snapshot.ValueDigest,
-        snapshot.AncestryDigest, now, now + 10_000);
+    private static LocalSemanticResponse ExecuteNodeAction(LocalSemanticRequest request, long now)
+    {
+        if (request.Command == "wait")
+        {
+            long waitMs = Math.Clamp(request.Payload?.Amount ?? 0, 0, 5_000);
+            var waited = RunUia(() => WaitForNode(request, now, waitMs), out var waitError);
+            if (waited is null) return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", waitError ?? "LOCAL_UI_UNAVAILABLE", Receipt(request));
+            return Ok(request, "LOCAL_SEMANTIC_WAIT_VERIFIED", waited);
+        }
+        var result = RunUia(() => ExecuteResolvedNodeAction(request, now), out var error);
+        if (result is null)
+        {
+            // A timed-out write may have reached UIA: never report success and never replay.
+            string code = error == "LOCAL_UI_TIMEOUT" && request.Command is "set-value" or "invoke" or "toggle" or "select" or "expand-collapse" or "scroll"
+                ? "LOCAL_SEMANTIC_ACTION_UNCERTAIN" : (error ?? "LOCAL_UI_UNAVAILABLE");
+            return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", code, Receipt(request));
+        }
+        if (!result.Dispatched && result.Refusal is not null)
+            return Refuse(request.Session, request.Owner, request.Sequence, request.Command, result.Refusal);
+        return Ok(request, result.Code, result.Payload);
+    }
+
+    internal sealed record ActionOutcome(bool Dispatched, string? Refusal, string Code, object? Payload);
+
+    private static ActionOutcome RefuseAction(string code) => new(false, code, code, null);
+
+    private static object WaitForNode(LocalSemanticRequest request, long now, long waitMs)
+    {
+        var deadline = Stopwatch.StartNew();
+        if (waitMs > 0) Thread.Sleep((int)waitMs);
+        var tree = ObserveSemanticTree(request, now);
+        if (!string.IsNullOrEmpty(request.NodeRef))
+        {
+            if (request.TargetIdentity is not null && request.TargetIdentity != LocalSemanticProtocol.TargetIdentity(request.Target)) throw new InvalidOperationException("TARGET_IDENTITY_MISMATCH");
+            var node = tree.Nodes.FirstOrDefault(candidate => candidate.Dto.NodeRef == request.NodeRef);
+            if (node is null) return new { waitedMs = waitMs, nodeResolved = false, sceneRevision = tree.SceneRevision, verified = false };
+            if (!string.IsNullOrEmpty(request.SceneRevision) && request.SceneRevision != tree.SceneRevision)
+                return new { waitedMs = waitMs, nodeResolved = true, sceneRevision = tree.SceneRevision, verified = false, changed = true };
+            return new { waitedMs = waitMs, nodeResolved = true, sceneRevision = tree.SceneRevision, verified = true, enabled = node.Dto.Enabled, elapsedMs = deadline.ElapsedMilliseconds };
+        }
+        return new { waitedMs = waitMs, nodeResolved = true, sceneRevision = tree.SceneRevision, verified = true, modalPresent = tree.ModalPresent };
+    }
+
+    private static (SemanticTreeSnapshot Tree, SemanticTreeNode Node) ResolveActionNode(LocalSemanticRequest request, long now)
+    {
+        if (request.TargetIdentity is not null && request.TargetIdentity != LocalSemanticProtocol.TargetIdentity(request.Target))
+            throw new InvalidOperationException("TARGET_IDENTITY_MISMATCH");
+        var tree = ObserveSemanticTree(request, now);
+        if (!string.IsNullOrEmpty(request.SceneRevision) && request.SceneRevision != tree.SceneRevision)
+            throw new InvalidOperationException("LOCAL_SCENE_STALE");
+        if (!string.IsNullOrEmpty(request.NodeRef))
+        {
+            var matches = tree.Nodes.Where(candidate => candidate.Dto.NodeRef == request.NodeRef).ToList();
+            if (matches.Count == 0) throw new InvalidOperationException("LOCAL_NODE_STALE");
+            if (matches.Count > 1) throw new InvalidOperationException("LOCAL_NODE_AMBIGUOUS");
+            var node = matches[0];
+            string zero = new('0', 64);
+            if (!IsDiscover(request.DocumentRef) && request.DocumentRef != zero && node.Dto.DocumentRef != request.DocumentRef) throw new InvalidOperationException("LOCAL_DOCUMENT_IDENTITY_CHANGED");
+            if (tree.ModalPresent && !node.InsideModal && node.Dto.NodeRef != tree.ModalRef) throw new InvalidOperationException("LOCAL_MODAL_PRESENT");
+            return (tree, node);
+        }
+        // read/wait may omit nodeRef and target the approved window root.
+        if (tree.Nodes.Count == 0) throw new InvalidOperationException("LOCAL_NODE_STALE");
+        return (tree, tree.Nodes[0]);
+    }
+
+    private static ActionOutcome ExecuteResolvedNodeAction(LocalSemanticRequest request, long now)
+    {
+        if (request.Command == "read")
+        {
+            var (_, readNode) = ResolveActionNode(request, now);
+            string? compareText = request.Payload?.CompareValue ?? request.Payload?.ExpectedValue;
+            bool? matches = compareText is null ? null : readNode.ValueAccessible && !readNode.ValueTruncated && readNode.Value == compareText;
+            return new ActionOutcome(false, null, "LOCAL_SEMANTIC_READ", new
+            {
+                nodeRef = readNode.Dto.NodeRef, controlType = readNode.Dto.ControlType, role = readNode.Dto.Role, name = readNode.Dto.Name,
+                valueRedacted = readNode.ValueAccessible == false, valueTruncated = readNode.ValueTruncated || readNode.Dto.ValueTruncated,
+                valueDigest = readNode.Dto.ValueDigest, valueLength = readNode.Dto.ValueLength, matches,
+                enabled = readNode.Dto.Enabled, patterns = readNode.Dto.Patterns, sceneRevision = ObserveSemanticTree(request, now).SceneRevision,
+                verified = matches ?? readNode.ValueAccessible
+            });
+        }
+        var (tree, node) = ResolveActionNode(request, now);
+        var element = node.Element;
+        var info = element.Current;
+        if (!info.IsEnabled && request.Command is not "read") return RefuseAction("LOCAL_CONTROL_DISABLED");
+        switch (request.Command)
+        {
+            case "invoke":
+            {
+                if (!element.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                ((InvokePattern)pattern).Invoke();
+                var after = RunUia(() => ObserveSemanticTree(request, now), out _);
+                bool verified = after is not null;
+                return new ActionOutcome(true, null, verified ? "LOCAL_SEMANTIC_ACTION_VERIFIED" : "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified, postcondition = verified ? "verified" : "unverified", nodeRef = node.Dto.NodeRef, action = "invoke", sceneRevision = after?.SceneRevision });
+            }
+            case "toggle":
+            {
+                if (!element.TryGetCurrentPattern(TogglePattern.Pattern, out var pattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                var toggle = (TogglePattern)pattern;
+                string beforeState = toggle.Current.ToggleState.ToString();
+                toggle.Toggle();
+                bool verified = VerifyStateByNodeRef(request, now, candidate => candidate.TryGetCurrentPattern(TogglePattern.Pattern, out var p) && ((TogglePattern)p).Current.ToggleState.ToString() != beforeState, out var afterState);
+                if (!verified && !VerifyStateByNodeRef(request, now, candidate => candidate.TryGetCurrentPattern(TogglePattern.Pattern, out var p) && ((TogglePattern)p).Current.ToggleState.ToString() == beforeState, out _))
+                    return new ActionOutcome(true, null, "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified = false, postcondition = "failed", nodeRef = node.Dto.NodeRef, action = "toggle", beforeState });
+                return new ActionOutcome(true, null, "LOCAL_SEMANTIC_ACTION_VERIFIED", new { dispatched = true, verified, postcondition = verified ? "verified" : "unverified", nodeRef = node.Dto.NodeRef, action = "toggle", toggleState = afterState ?? toggle.Current.ToggleState.ToString() });
+            }
+            case "select":
+            {
+                if (!string.IsNullOrEmpty(request.Payload?.Option) || !string.IsNullOrEmpty(request.Payload?.Value))
+                {
+                    string wanted = (request.Payload?.Option ?? request.Payload?.Value ?? "").Trim();
+                    var items = FindSelectionItems(tree, node);
+                    var matches = items.Where(item => !item.Dto.NameTruncated && !item.Dto.Password &&
+                        string.Equals(item.Dto.Name, wanted, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (matches.Count == 0) return RefuseAction("LOCAL_SELECT_OPTION_NOT_FOUND");
+                    if (matches.Count > 1) return RefuseAction("LOCAL_SELECT_OPTION_AMBIGUOUS");
+                    var target = matches[0].Element;
+                    if (!target.Current.IsEnabled || target.Current.IsPassword ||
+                        !string.Equals(target.Current.Name, wanted, StringComparison.OrdinalIgnoreCase)) return RefuseAction("LOCAL_NODE_STALE");
+                    if (!target.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var itemPattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                    ((SelectionItemPattern)itemPattern).Select();
+                    bool verified = VerifyStateByNodeRef(request, now, candidate => candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var p) &&
+                        ((SelectionItemPattern)p).Current.IsSelected && string.Equals(candidate.Current.Name, wanted, StringComparison.OrdinalIgnoreCase),
+                        out _, matches[0].Dto.NodeRef);
+                    return new ActionOutcome(true, null, verified ? "LOCAL_SEMANTIC_ACTION_VERIFIED" : "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified, postcondition = verified ? "verified" : "unverified", nodeRef = node.Dto.NodeRef, action = "select", option = wanted, selectionState = verified ? "selected" : "unselected" });
+                }
+                if (!element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                ((SelectionItemPattern)pattern).Select();
+                bool selected = VerifyStateByNodeRef(request, now, candidate => candidate.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var p) && ((SelectionItemPattern)p).Current.IsSelected, out _);
+                return new ActionOutcome(true, null, selected ? "LOCAL_SEMANTIC_ACTION_VERIFIED" : "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified = selected, postcondition = selected ? "verified" : "unverified", nodeRef = node.Dto.NodeRef, action = "select", selectionState = selected ? "selected" : "unselected" });
+            }
+            case "expand-collapse":
+            {
+                if (!element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var pattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                var expand = (ExpandCollapsePattern)pattern;
+                string action = request.Payload?.Action ?? (expand.Current.ExpandCollapseState == ExpandCollapseState.Expanded ? "collapse" : "expand");
+                if (action == "expand") expand.Expand(); else if (action == "collapse") expand.Collapse(); else
+                {
+                    if (expand.Current.ExpandCollapseState == ExpandCollapseState.Expanded) expand.Collapse(); else expand.Expand();
+                    action = expand.Current.ExpandCollapseState == ExpandCollapseState.Expanded ? "expand" : "collapse";
+                }
+                bool verified = VerifyStateByNodeRef(request, now, candidate => candidate.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var p) &&
+                    (action == "expand" ? ((ExpandCollapsePattern)p).Current.ExpandCollapseState == ExpandCollapseState.Expanded : ((ExpandCollapsePattern)p).Current.ExpandCollapseState == ExpandCollapseState.Collapsed), out _);
+                return new ActionOutcome(true, null, verified ? "LOCAL_SEMANTIC_ACTION_VERIFIED" : "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified, postcondition = verified ? "verified" : "unverified", nodeRef = node.Dto.NodeRef, action = "expand-collapse", expandAction = action });
+            }
+            case "set-value":
+            {
+                if (info.IsPassword || node.Dto.Password) return RefuseAction("LOCAL_EDITOR_PASSWORD_PROTECTED");
+                if (!node.ValueAccessible || node.ValueTruncated || node.Dto.ValueTruncated) return RefuseAction("LOCAL_VALUE_READBACK_UNAVAILABLE");
+                if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                var valuePattern = (ValuePattern)pattern;
+                if (valuePattern.Current.IsReadOnly || node.Dto.ReadOnly) return RefuseAction("LOCAL_EDITOR_NOT_WRITABLE");
+                string oldValue = valuePattern.Current.Value ?? "";
+                if (request.Payload?.ExpectedValue is null || oldValue != request.Payload.ExpectedValue) return RefuseAction("LOCAL_VALUE_BINDING_MISMATCH");
+                string newValue = request.Payload.Value ?? "";
+                valuePattern.SetValue(newValue);
+                // Fresh full read-back at the write boundary; compare the complete value. Never replay.
+                var readBack = RunUia(() => ReadValueExact(request, now, node.Dto.NodeRef), out var readError);
+                if (readBack is null) return new ActionOutcome(true, null, "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified = false, postcondition = "unverified", nodeRef = node.Dto.NodeRef, action = "set-value", error = readError ?? "LOCAL_VERIFY_OBSERVATION_FAILED" });
+                bool verified = readBack.Exact && readBack.Value == newValue;
+                return new ActionOutcome(true, null, verified ? "LOCAL_SEMANTIC_VALUE_VERIFIED" : "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new
+                {
+                    dispatched = true, verified, postcondition = verified ? "verified" : "failed", nodeRef = node.Dto.NodeRef, action = "set-value",
+                    oldValueDigest = LocalSemanticProtocol.Sha256Hex(oldValue), valueDigest = LocalSemanticProtocol.Sha256Hex(readBack.Value),
+                    expectedDigest = LocalSemanticProtocol.Sha256Hex(newValue), length = readBack.Value.EnumerateRunes().Count(),
+                    valueTruncated = readBack.Truncated, nodeRefAfter = readBack.NodeRef, sceneRevision = readBack.SceneRevision
+                });
+            }
+            case "scroll":
+            {
+                AutomationElement scrollTarget = element;
+                if (!scrollTarget.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern))
+                {
+                    var ancestor = TryFindAncestorPattern(element, ScrollPattern.Pattern);
+                    if (ancestor is null || !ancestor.TryGetCurrentPattern(ScrollPattern.Pattern, out pattern)) return RefuseAction("LOCAL_PATTERN_UNSUPPORTED");
+                    scrollTarget = ancestor;
+                }
+                var scroll = (ScrollPattern)pattern;
+                long amount = request.Payload?.Amount ?? 0;
+                bool horizontal = request.Payload?.Action == "horizontal";
+                double beforePercent = horizontal ? scroll.Current.HorizontalScrollPercent : scroll.Current.VerticalScrollPercent;
+                if (amount > 0) { if (horizontal) scroll.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeIncrement); else scroll.Scroll(ScrollAmount.LargeIncrement, ScrollAmount.NoAmount); }
+                else { if (horizontal) scroll.Scroll(ScrollAmount.NoAmount, ScrollAmount.LargeDecrement); else scroll.Scroll(ScrollAmount.LargeDecrement, ScrollAmount.NoAmount); }
+                double afterPercent = horizontal ? scroll.Current.HorizontalScrollPercent : scroll.Current.VerticalScrollPercent;
+                bool verified = !double.IsNaN(afterPercent) && afterPercent >= 0;
+                return new ActionOutcome(true, null, verified ? "LOCAL_SEMANTIC_ACTION_VERIFIED" : "LOCAL_SEMANTIC_ACTION_UNVERIFIED", new { dispatched = true, verified, postcondition = verified ? "verified" : "unverified", nodeRef = node.Dto.NodeRef, action = "scroll", amount, horizontal, beforePercent, afterPercent, sceneRevision = ObserveSemanticTree(request, now).SceneRevision });
+            }
+            default: return RefuseAction("UNKNOWN_COMMAND");
+        }
+    }
+
+    private sealed record ReadBack(string Value, bool Exact, bool Truncated, string NodeRef, string SceneRevision);
+
+    private static ReadBack? ReadValueExact(LocalSemanticRequest request, long now, string nodeRef)
+    {
+        var tree = ObserveSemanticTree(request, now);
+        var node = tree.Nodes.SingleOrDefault(candidate => candidate.Dto.NodeRef == nodeRef);
+        if (node is null) throw new InvalidOperationException("LOCAL_NODE_STALE");
+        // The serialized preview is sanitized and capped. Verify against the live
+        // full value and the digest taken during the independent tree walk.
+        if (tree.Observation.Truncated || !node.ValueAccessible || node.Dto.Password || node.Element.Current.IsPassword ||
+            !node.Element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern)) throw new InvalidOperationException("LOCAL_VALUE_READBACK_UNAVAILABLE");
+        string value = ((ValuePattern)pattern).Current.Value ?? throw new InvalidOperationException("LOCAL_VALUE_READBACK_UNAVAILABLE");
+        return new ReadBack(value, LocalSemanticProtocol.Sha256Hex(value) == node.Dto.ValueDigest, false, node.Dto.NodeRef, tree.SceneRevision);
+    }
+
+    private static bool VerifyStateByNodeRef(LocalSemanticRequest request, long now, Func<AutomationElement, bool> predicate, out string? state, string? nodeRef = null)
+    {
+        state = null;
+        var tree = ObserveSemanticTree(request, now);
+        var node = tree.Nodes.SingleOrDefault(candidate => candidate.Dto.NodeRef == (nodeRef ?? request.NodeRef));
+        if (node is null) return false;
+        try { state = node.Dto.ToggleState ?? node.Dto.SelectionState ?? node.Dto.ExpandState; return predicate(node.Element); }
+        catch { return false; }
+    }
+
+    private static IReadOnlyList<SemanticTreeNode> FindSelectionItems(SemanticTreeSnapshot tree, SemanticTreeNode container)
+    {
+        // Ancestry hashes cannot prove descent. Only accept the exact requested
+        // item or items whose UIA selection container is the requested element.
+        if (!container.Dto.Patterns.Contains("selection"))
+            return container.Dto.Patterns.Contains("selection-item") ? [container] : [];
+        var result = new List<SemanticTreeNode>();
+        foreach (var item in tree.Nodes.Where(candidate => candidate.Dto.Patterns.Contains("selection-item")))
+        {
+            if (!item.Element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern)) continue;
+            var owner = ((SelectionItemPattern)pattern).Current.SelectionContainer;
+            if (owner is not null && Automation.Compare(owner, container.Element)) result.Add(item);
+        }
+        return result;
+    }
+
+    private static AutomationElement? TryFindAncestorPattern(AutomationElement element, AutomationPattern pattern)
+    {
+        var current = element;
+        for (int depth = 0; depth < 12; depth++)
+        {
+            try
+            {
+                if (current.TryGetCurrentPattern(pattern, out _)) return current;
+                current = TreeWalker.ControlViewWalker.GetParent(current);
+                if (current is null || Equals(current, AutomationElement.RootElement)) return null;
+            }
+            catch { return null; }
+        }
+        return null;
+    }
 
     private static T? RunUia<T>(Func<T?> operation, out string? error) where T : class
     {
@@ -405,122 +855,272 @@ internal static class SemanticWorkerHost
         return result;
     }
 
-    private static string AncestryPath(AutomationElement element)
+    private static string RoleOf(ControlType? type)
     {
-        var parts = new List<string>();
-        try
-        {
-            var node = element;
-            for (int depth = 0; depth < 16 && node is not null; depth++)
-            {
-                string rid = string.Join(".", node.GetRuntimeId() ?? Array.Empty<int>());
-                string type = "unknown";
-                bool selected = false;
-                try { type = node.Current.ControlType?.ProgrammaticName ?? "unknown"; } catch { }
-                try
-                {
-                    if (node.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection))
-                        selected = ((SelectionItemPattern)selection).Current.IsSelected;
-                }
-                catch { }
-                parts.Add($"{rid}:{type}:{(selected ? "selected" : "")}");
-                try { node = TreeWalker.ControlViewWalker.GetParent(node); } catch { break; }
-                if (node is null || Equals(node, AutomationElement.RootElement)) break;
-            }
-        }
-        catch { }
-        return string.Join("/", parts);
+        string full = type?.ProgrammaticName ?? "ControlType.Custom";
+        int dot = full.LastIndexOf('.');
+        return dot >= 0 && dot < full.Length - 1 ? full[(dot + 1)..].ToLowerInvariant() : full.ToLowerInvariant();
     }
 
-    private static LocalSemanticEditorSnapshot? ObserveLocalEditor(LocalSemanticRequest request)
+    private static string[] SupportedPatterns(AutomationElement element)
+    {
+        var patterns = new List<string>();
+        void Add(string name, AutomationPattern pattern) { try { if (element.TryGetCurrentPattern(pattern, out _)) patterns.Add(name); } catch { } }
+        Add("invoke", InvokePattern.Pattern);
+        Add("toggle", TogglePattern.Pattern);
+        Add("selection-item", SelectionItemPattern.Pattern);
+        Add("selection", SelectionPattern.Pattern);
+        Add("expand-collapse", ExpandCollapsePattern.Pattern);
+        Add("value", ValuePattern.Pattern);
+        Add("scroll", ScrollPattern.Pattern);
+        Add("window", WindowPattern.Pattern);
+        Add("text", TextPattern.Pattern);
+        Add("range-value", RangeValuePattern.Pattern);
+        return patterns.ToArray();
+    }
+
+    private static string? ReadToggleState(AutomationElement element)
+    {
+        try { return element.TryGetCurrentPattern(TogglePattern.Pattern, out var p) ? ((TogglePattern)p).Current.ToggleState.ToString().ToLowerInvariant() : null; } catch { return null; }
+    }
+    private static string? ReadSelectionState(AutomationElement element)
+    {
+        try { return element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var p) ? (((SelectionItemPattern)p).Current.IsSelected ? "selected" : "unselected") : null; } catch { return null; }
+    }
+    private static string? ReadExpandState(AutomationElement element)
+    {
+        try
+        {
+            if (!element.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var p)) return null;
+            return ((ExpandCollapsePattern)p).Current.ExpandCollapseState switch
+            {
+                ExpandCollapseState.Expanded => "expanded",
+                ExpandCollapseState.Collapsed => "collapsed",
+                ExpandCollapseState.PartiallyExpanded => "partially-expanded",
+                ExpandCollapseState.LeafNode => "leaf",
+                _ => null
+            };
+        }
+        catch { return null; }
+    }
+
+    private static LocalSemanticBoundsDto? BoundsOf(AutomationElement element)
+    {
+        try
+        {
+            var rect = element.Current.BoundingRectangle;
+            if (rect.IsEmpty || double.IsInfinity(rect.X) || double.IsNaN(rect.X) || double.IsInfinity(rect.Y) || double.IsNaN(rect.Y) || double.IsInfinity(rect.Width) || double.IsNaN(rect.Width) || double.IsInfinity(rect.Height) || double.IsNaN(rect.Height)) return null;
+            int x = ClampInt(rect.X), y = ClampInt(rect.Y), width = ClampInt(rect.Width), height = ClampInt(rect.Height);
+            if (width <= 0 || height <= 0 || Math.Abs(x) > 1_000_000 || Math.Abs(y) > 1_000_000 || width > 100_000 || height > 100_000) return null;
+            return new LocalSemanticBoundsDto(x, y, width, height);
+        }
+        catch { return null; }
+    }
+    private static int ClampInt(double value) => (int)Math.Max(-1_000_000, Math.Min(1_000_000, Math.Round(value)));
+
+    internal static SemanticTreeSnapshot ObserveSemanticTree(LocalSemanticRequest request, long now)
     {
         ValidateBoundTarget(request.Target);
         var root = AutomationElement.FromHandle(new IntPtr(LocalSemanticProtocol.Handle(request.Target.WindowHandle, out long hwnd) ? hwnd : throw new InvalidOperationException("TARGET_INVALID")));
         if (root is null) throw new InvalidOperationException("APPROVED_TARGET_WINDOW_NOT_FOUND");
         if (root.Current.ProcessId != request.Target.ProcessId) throw new InvalidOperationException("APPROVED_TARGET_IDENTITY_MISMATCH");
-        var controls = new List<AutomationElement>();
-        bool password = false, modal = false, truncated = false;
+        string appUpper = request.Target.App.ToUpperInvariant();
         var timer = Stopwatch.StartNew();
-        int visited = 0;
-        void Walk(AutomationElement element, int depth)
+        int visited = 0, bytes = 0;
+        bool nodeLimit = false, depthLimit = false, timeLimit = false, byteLimit = false;
+        bool modalPresent = false, anyPassword = false;
+        string? modalRef = null;
+        var nodes = new List<SemanticTreeNode>();
+        var legacyControls = new List<SemanticTreeNode>();
+        // Keep the exact editor value in the worker only. The model-facing node value
+        // is a bounded, sanitized preview and cannot prove emptiness or exact equality.
+        string? editorValue = null;
+
+        SemanticTreeNode? Walk(AutomationElement element, int depth, string? parentRef, string parentPath, string? parentDocRef, string? parentTabRef, bool parentInsideModal)
         {
-            if (depth > MaxDepth || visited >= MaxNodes || timer.Elapsed > OperationBudget) { truncated = true; return; }
+            if (visited >= MaxNodes) { nodeLimit = true; return null; }
+            if (timer.Elapsed > OperationBudget) { timeLimit = true; return null; }
+            if (bytes >= MaxTreeBytes) { byteLimit = true; return null; }
+            AutomationElement.AutomationElementInformation info;
+            try { info = element.Current; } catch (ElementNotAvailableException) { throw new InvalidOperationException("STALE_WINDOW"); }
             visited++;
-            try
+            string runtimeText = RuntimeTextOf(element, $"{parentPath}/{visited}");
+            string controlType = info.ControlType?.ProgrammaticName ?? "ControlType.Custom";
+            string role = RoleOf(info.ControlType);
+            bool password = false;
+            try { password = info.IsPassword; } catch { }
+            if (password) anyPassword = true;
+            string rawName = ""; try { rawName = info.Name ?? ""; } catch { }
+            var (name, nameTruncated) = LocalSemanticProtocol.BoundedText(rawName, MaxTextChars, password);
+            var bounds = BoundsOf(element);
+            bool enabled = false, offscreen = false, focused = false, readOnly = false, editable = false;
+            try { enabled = info.IsEnabled; } catch { }
+            try { offscreen = info.IsOffscreen; } catch { }
+            try { focused = info.HasKeyboardFocus; } catch { }
+            var patterns = SupportedPatterns(element);
+            string? value = null; bool valueAccessible = false, valueTruncated = false; bool valueRedacted = false; int valueLength = 0; string valueDigest = LocalSemanticProtocol.Sha256Hex("");
+            if (patterns.Contains("value"))
             {
-                var info = element.Current;
-                if (info.IsPassword) password = true;
-                if (depth > 0 && info.ControlType == ControlType.Window && element.TryGetCurrentPattern(WindowPattern.Pattern, out var windowPattern))
+                try
                 {
-                    try { if (((WindowPattern)windowPattern).Current.IsModal) modal = true; } catch { }
+                    var vp = (ValuePattern)element.GetCurrentPattern(ValuePattern.Pattern);
+                    bool ro;
+                    try { ro = vp.Current.IsReadOnly; } catch { ro = true; }
+                    readOnly = ro; editable = !ro && enabled && !password;
+                    if (password)
+                    {
+                        valueRedacted = true; valueAccessible = false;
+                        // Never read or fingerprint a protected value.
+                    }
+                    else
+                    {
+                        string raw = vp.Current.Value ?? throw new InvalidOperationException("LOCAL_VALUE_READBACK_UNAVAILABLE");
+                        if (controlType is "ControlType.Edit" or "ControlType.Document") editorValue = raw;
+                        valueAccessible = true; valueLength = raw.EnumerateRunes().Count();
+                        valueDigest = LocalSemanticProtocol.Sha256Hex(raw);
+                        var bounded = LocalSemanticProtocol.BoundedText(raw, MaxValueChars, false);
+                        value = bounded.Text; valueTruncated = bounded.Truncated;
+                        if (valueLength > MaxValueChars) valueTruncated = true;
+                    }
                 }
-                if ((info.ControlType == ControlType.Edit || info.ControlType == ControlType.Document) && element.TryGetCurrentPattern(ValuePattern.Pattern, out _)) controls.Add(element);
-                var walker = TreeWalker.ControlViewWalker;
-                for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
-                {
-                    if (visited >= MaxNodes) { truncated = true; break; }
-                    Walk(child, depth + 1);
-                }
+                catch { valueAccessible = false; valueRedacted = password; }
             }
-            catch (ElementNotAvailableException) { truncated = true; }
+            else
+            {
+                readOnly = true;
+            }
+            string ownType = controlType;
+            string ownRuntime = runtimeText;
+            string ancestryPath = parentPath.Length == 0 ? ownRuntime + ":" + ownType : parentPath + "/" + ownRuntime + ":" + ownType;
+            string ancestryDigest = LocalSemanticProtocol.Sha256Hex($"{appUpper}:{request.Target.WindowHandle}:{ancestryPath}");
+            string? tabRef = controlType == "ControlType.TabItem" ? LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{ancestryPath}") : parentTabRef;
+            string documentRef = parentDocRef ?? LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{ancestryPath}");
+            if (controlType == "ControlType.Document" || controlType == "ControlType.TabItem") documentRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{ancestryPath}");
+            string nodeRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{documentRef}:{tabRef ?? "root"}:{ancestryDigest}:{ownRuntime}:{ownType}:{depth}");
+            bool modal = false, ownedDialog = false;
+            if (depth > 0 && controlType == "ControlType.Window")
+            {
+                bool isModal = false;
+                try { if (element.TryGetCurrentPattern(WindowPattern.Pattern, out var wp)) isModal = ((WindowPattern)wp).Current.IsModal; } catch { }
+                bool owned = false;
+                try { owned = GetWindow(new IntPtr((long)info.NativeWindowHandle), 4) == new IntPtr(hwnd); } catch { }
+                modal = isModal; ownedDialog = isModal || owned;
+                if (modal || owned) { modalPresent = modalPresent || isModal; modalRef ??= nodeRef; }
+            }
+            bool insideModal = parentInsideModal || modal || ownedDialog;
+            string toggleState = ReadToggleState(element) ?? "";
+            string selectionState = ReadSelectionState(element) ?? "";
+            string expandState = ReadExpandState(element) ?? "";
+            var dto = new LocalSemanticNodeDto(
+                nodeRef, parentRef, controlType, role, name, nameTruncated, bounds, enabled, offscreen, focused, password, editable, readOnly,
+                patterns, toggleState == "" ? null : toggleState, selectionState == "" ? null : selectionState, expandState == "" ? null : expandState,
+                modal, ownedDialog, documentRef, tabRef, ancestryDigest, depth, value, valueRedacted, valueTruncated, valueAccessible, valueLength, valueDigest);
+            bytes += 160 + name.Length * 2 + (value?.Length ?? 0) * 2 + patterns.Length * 12;
+            var capture = new SemanticTreeNode { Element = element, Dto = dto, RuntimeText = runtimeText, Value = value, ValueAccessible = valueAccessible, ValueTruncated = valueTruncated, InsideModal = insideModal };
+            nodes.Add(capture);
+            if ((controlType == "ControlType.Edit" || controlType == "ControlType.Document") && patterns.Contains("value")) legacyControls.Add(capture);
+            if (depth >= MaxDepth)
+            {
+                try
+                {
+                    if (TreeWalker.ControlViewWalker.GetFirstChild(element) is not null) depthLimit = true;
+                }
+                catch { }
+                return capture;
+            }
+            var walker = TreeWalker.ControlViewWalker;
+            for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
+            {
+                if (visited >= MaxNodes) { nodeLimit = true; break; }
+                if (timer.Elapsed > OperationBudget) { timeLimit = true; break; }
+                if (bytes >= MaxTreeBytes) { byteLimit = true; break; }
+                Walk(child, depth + 1, nodeRef, ancestryPath, documentRef, tabRef, insideModal);
+            }
+            return capture;
         }
-        Walk(root, 0);
-        if (truncated) throw new InvalidOperationException("LOCAL_UIA_BOUNDS_EXCEEDED");
+        Walk(root, 0, null, "", null, null, false);
+        var truncation = new List<string>();
+        if (nodeLimit) truncation.Add("node-limit");
+        if (depthLimit) truncation.Add("depth-limit");
+        if (timeLimit) truncation.Add("time-limit");
+        if (byteLimit) truncation.Add("byte-limit");
+        bool truncated = truncation.Count > 0;
+        var primary = !modalPresent && !truncated && legacyControls.Count == 1 ? legacyControls[0] : null;
         string zero = new('0', 64);
-        if (modal) return new LocalSemanticEditorSnapshot { DocumentRef = zero, ControlRef = zero, ControlType = "none", Unique = false, Writable = false, Value = "", Password = password, Modal = true, AncestryDigest = zero };
-        if (controls.Count != 1) return new LocalSemanticEditorSnapshot { DocumentRef = zero, ControlRef = zero, ControlType = "none", Unique = false, Writable = false, Value = "", Password = password, Modal = modal, AncestryDigest = zero };
-        var control = controls[0];
-        var c = control.Current;
-        var valuePattern = (ValuePattern)control.GetCurrentPattern(ValuePattern.Pattern);
-        string value = valuePattern.Current.Value ?? "";
-        int[] runtimeId = control.GetRuntimeId() ?? [];
-        string runtimeText = string.Join(".", runtimeId);
-        // Empty runtime identity cannot bind a recipient across writes; refuse rather than write blind.
-        if (runtimeId.Length == 0 || string.IsNullOrEmpty(runtimeText)) throw new InvalidOperationException("LOCAL_EDITOR_IDENTITY_MISSING");
-        string ancestryPath = AncestryPath(control);
-        string ancestry = LocalSemanticProtocol.Sha256Hex($"{request.Target.App.ToUpperInvariant()}:{request.Target.WindowHandle}:{ancestryPath}");
-        string controlRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{runtimeText}:{c.ControlType?.ProgrammaticName}:{ancestry}");
-        string documentRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{c.ControlType?.ProgrammaticName}:{ancestryPath}");
-        bool writable = c.IsEnabled && !valuePattern.Current.IsReadOnly;
-        return new LocalSemanticEditorSnapshot { DocumentRef = documentRef, ControlRef = controlRef, ControlType = c.ControlType?.ProgrammaticName ?? "Edit", Unique = true, Writable = writable, Value = value, Password = password || c.IsPassword, Modal = modal, AncestryDigest = ancestry };
+        var legacy = new LocalSemanticEditorSnapshot
+        {
+            DocumentRef = primary?.Dto.DocumentRef ?? zero,
+            ControlRef = primary?.Dto.NodeRef ?? zero,
+            ControlType = primary?.Dto.ControlType ?? "none",
+            Unique = primary is not null,
+            Writable = primary is not null && primary.ValueAccessible && primary.Dto.Editable && !primary.Dto.ReadOnly && !primary.Dto.Password,
+            Value = primary is not null && primary.ValueAccessible ? editorValue ?? "" : "",
+            Password = anyPassword || (primary?.Dto.Password ?? false),
+            Modal = modalPresent,
+            AncestryDigest = primary?.Dto.AncestryDigest ?? zero,
+        };
+        string sceneMaterial = string.Join("|", new object?[]
+        {
+            legacy.DocumentRef, legacy.ControlRef, modalPresent ? 1 : 0, modalRef ?? "",
+            string.Join(";", nodes.Select(node => $"{node.Dto.NodeRef}:{string.Join(",", node.Dto.Patterns)}:{node.Dto.Enabled}:{node.Dto.ToggleState}:{node.Dto.SelectionState}:{node.Dto.ExpandState}:{node.Dto.ValueDigest}:{node.Dto.Name}"))
+        }.Select(item => Convert.ToString(item, CultureInfo.InvariantCulture)));
+        string sceneRevision = LocalSemanticProtocol.Sha256Hex(sceneMaterial);
+        var limits = new LocalSemanticTreeLimitsDto(MaxNodes, MaxDepth, MaxTextChars, 256 * 1024, (int)OperationBudget.TotalMilliseconds);
+        var observation = new LocalSemanticObservationDto(
+            LocalSemanticProtocol.TargetIdentity(request.Target), legacy.DocumentRef, legacy.ControlRef, legacy.ControlType,
+            legacy.Unique, legacy.Writable, primary?.ValueAccessible == true && legacy.Empty, legacy.Password, legacy.Modal, legacy.ValueLength, legacy.ValueDigest,
+            legacy.AncestryDigest, now, now + 10_000, sceneRevision, nodes.Select(node => node.Dto).ToArray(), nodes.Count,
+            truncated, truncation.ToArray(), modalPresent, modalRef, limits);
+        return new SemanticTreeSnapshot
+        {
+            SceneRevision = sceneRevision, Nodes = nodes, Truncated = truncated, Truncation = truncation.ToArray(),
+            ModalPresent = modalPresent, ModalRef = modalRef, Observation = observation, Legacy = legacy
+        };
     }
 
-    private static LocalSemanticEditorSnapshot? SetLocalEditorText(LocalSemanticRequest request, LocalSemanticEditorSnapshot before, string text)
+    private static string RuntimeTextOf(AutomationElement element, string fallback)
     {
-        ValidateBoundTarget(request.Target);
-        var root = AutomationElement.FromHandle(new IntPtr(LocalSemanticProtocol.Handle(request.Target.WindowHandle, out long hwnd) ? hwnd : throw new InvalidOperationException("TARGET_INVALID")));
-        if (root.Current.ProcessId != request.Target.ProcessId) throw new InvalidOperationException("APPROVED_TARGET_IDENTITY_MISMATCH");
-        var controls = new List<AutomationElement>();
-        void Walk(AutomationElement element, int depth)
+        try
         {
-            if (depth > MaxDepth || controls.Count > 2) return;
-            try
-            {
-                if ((element.Current.ControlType == ControlType.Edit || element.Current.ControlType == ControlType.Document) && element.TryGetCurrentPattern(ValuePattern.Pattern, out _)) controls.Add(element);
-                var walker = TreeWalker.ControlViewWalker;
-                for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child)) Walk(child, depth + 1);
-            }
-            catch (ElementNotAvailableException) { throw new InvalidOperationException("STALE_WINDOW"); }
+            int[] runtimeId = element.GetRuntimeId() ?? [];
+            string runtimeText = string.Join(".", runtimeId);
+            return string.IsNullOrEmpty(runtimeText) ? fallback : runtimeText;
         }
-        Walk(root, 0);
-        if (controls.Count != 1) throw new InvalidOperationException("LOCAL_EDITOR_AMBIGUOUS");
-        var control = controls[0];
+        catch { return fallback; }
+    }
+
+    // Inspect, reserve, mutation and verification must derive exactly the same
+    // document/control identity. Rebuild the tree on each pass, never reuse a UIA object.
+    private static SemanticTreeSnapshot ResolveEditorTree(LocalSemanticRequest request)
+    {
+        var tree = ObserveSemanticTree(request, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (tree.Observation.Truncated) throw new InvalidOperationException("LOCAL_UIA_BOUNDS_EXCEEDED");
+        if (tree.Legacy.Modal) throw new InvalidOperationException("LOCAL_MODAL_PRESENT");
+        if (tree.Legacy.Password) throw new InvalidOperationException("LOCAL_EDITOR_PASSWORD_PROTECTED");
+        if (!tree.Legacy.Unique) throw new InvalidOperationException("LOCAL_EDITOR_AMBIGUOUS");
+        var editor = tree.Nodes.Single(n => n.Dto.NodeRef == tree.Legacy.ControlRef);
+        if (!editor.ValueAccessible) throw new InvalidOperationException("LOCAL_VALUE_READBACK_UNAVAILABLE");
+        if (RuntimeTextOf(editor.Element, "") != editor.RuntimeText) throw new InvalidOperationException("LOCAL_EDITOR_IDENTITY_MISSING");
+        return tree;
+    }
+
+    private static LocalSemanticEditorSnapshot ObserveLocalEditor(LocalSemanticRequest request) =>
+        ResolveEditorTree(request).Legacy;
+
+    private static LocalSemanticEditorSnapshot SetLocalEditorText(LocalSemanticRequest request, LocalSemanticEditorSnapshot before, string text)
+    {
+        var tree = ResolveEditorTree(request);
+        var current = tree.Legacy;
+        if (current.ControlRef != before.ControlRef || current.DocumentRef != before.DocumentRef ||
+            current.AncestryDigest != before.AncestryDigest) throw new InvalidOperationException("LOCAL_DOCUMENT_IDENTITY_CHANGED");
+        var control = tree.Nodes.Single(n => n.Dto.NodeRef == current.ControlRef).Element;
         var info = control.Current;
-        // Re-resolve the exact recipient at the write boundary: a swapped control, tab
-        // switch or changed document identity refuses before any value is written.
-        int[] runtimeId = control.GetRuntimeId() ?? [];
-        string runtimeText = string.Join(".", runtimeId);
-        if (runtimeId.Length == 0 || string.IsNullOrEmpty(runtimeText)) throw new InvalidOperationException("LOCAL_EDITOR_IDENTITY_MISSING");
-        string ancestryPath = AncestryPath(control);
-        string ancestry = LocalSemanticProtocol.Sha256Hex($"{request.Target.App.ToUpperInvariant()}:{request.Target.WindowHandle}:{ancestryPath}");
-        string controlRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{runtimeText}:{info.ControlType?.ProgrammaticName}:{ancestry}");
-        string documentRef = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{info.ControlType?.ProgrammaticName}:{ancestryPath}");
-        if (controlRef != before.ControlRef || documentRef != before.DocumentRef) throw new InvalidOperationException("LOCAL_DOCUMENT_IDENTITY_CHANGED");
-        if (info.IsPassword || !info.IsEnabled) throw new InvalidOperationException("LOCAL_EDITOR_NOT_WRITABLE");
+        if (!current.Writable || info.IsPassword || !info.IsEnabled) throw new InvalidOperationException("LOCAL_EDITOR_NOT_WRITABLE");
         var pattern = (ValuePattern)control.GetCurrentPattern(ValuePattern.Pattern);
-        if (pattern.Current.IsReadOnly || pattern.Current.Value != "") throw new InvalidOperationException("SET_TEXT_REQUIRES_CONFIRMED_EMPTY");
+        if (!current.Empty || pattern.Current.IsReadOnly || pattern.Current.Value != "") throw new InvalidOperationException("SET_TEXT_REQUIRES_CONFIRMED_EMPTY");
+        if (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= request.DeadlineMonoMs) throw new InvalidOperationException("DEADLINE_EXPIRED");
         pattern.SetValue(text);
-        return before;
+        return current;
     }
 
     private static void ValidateBoundTarget(LocalSemanticTargetDto target)

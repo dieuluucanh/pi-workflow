@@ -63,7 +63,7 @@ test("a retired runtime keeps the revoked-grant reason and never runs the fenced
   assert.equal(bodyRan, 0, "neither refusal executes the pipeline body");
 });
 
-test("unqualified production route refuses local semantic inspect/setText before any worker, reservation or foreground effect", { timeout: 5_000 }, async () => {
+test("missing/tampered native assets refuse local semantic inspect/setText before any worker, reservation or foreground effect", { timeout: 5_000 }, async () => {
   let factories = 0;
   const portCalls: string[] = [];
   const events: string[] = [];
@@ -99,7 +99,7 @@ test("unqualified production route refuses local semantic inspect/setText before
     sessionManager: { getSessionId: () => "session-route-refusal", getCwd: () => "C:/fixture" },
     cwd: "C:/fixture",
     model: { provider: "provider-a", id: "vision-a" },
-    nativeAssetManifestDigest: "b".repeat(64),
+    // Missing/tampered native bundle: no verified digest, so the runtime-derived ledger stays empty.
     reservationDriver: driver,
     localSemanticPort: () => { factories += 1; return port; },
   };

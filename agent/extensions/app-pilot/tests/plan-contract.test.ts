@@ -256,10 +256,11 @@ test("every advertised plan action has an explicit existing-local route mapping 
   for (const action of APP_PILOT_UNSUPPORTED_PLAN_ACTIONS) {
     assert.equal(localRouteForToolOperation(action), undefined, `unsupported plan action ${action} must not infer a route`);
   }
-  assert.deepEqual(localRouteForToolOperation("observe"), { operation: "inspect", semantics: "inspect" });
-  assert.deepEqual(localRouteForToolOperation("setText"), { operation: "act-set-empty-text", semantics: "set-empty-text" });
-  assert.deepEqual(localRouteForToolOperation("type"), { operation: "type", semantics: "keystrokes" });
-  assert.deepEqual(localRouteForToolOperation("chord"), { operation: "chord", semantics: "keystrokes" });
+  assert.deepEqual(localRouteForToolOperation("observe"), { operation: "inspect", semantics: "inspect", mode: "background-uia" });
+  assert.deepEqual(localRouteForToolOperation("setText"), { operation: "act-set-empty-text", semantics: "set-empty-text", mode: "background-uia" });
+  assert.deepEqual(localRouteForToolOperation("invoke"), { operation: "invoke", semantics: "invoke", mode: "background-uia" });
+  assert.deepEqual(localRouteForToolOperation("type"), { operation: "type", semantics: "keystrokes", mode: "foreground-takeover" });
+  assert.deepEqual(localRouteForToolOperation("chord"), { operation: "chord", semantics: "keystrokes", mode: "foreground-takeover" });
   assert.equal(localRouteForToolOperation("release"), undefined);
   assert.equal(localRouteForToolOperation("cancel"), undefined);
 });

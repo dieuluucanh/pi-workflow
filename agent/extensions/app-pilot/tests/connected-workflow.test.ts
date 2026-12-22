@@ -250,7 +250,7 @@ function setupQualifiedExtension() {
       reservationState.reserved = true; reservationState.disabled = true;
       return { ok: true as const, ack: {
         leaseId: input.leaseId, generation: input.descriptor.generation, taskId: input.descriptor.taskId, attemptId: input.descriptor.attemptId,
-        routeRef: input.descriptor.routeRef, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId,
+        routeRef: input.descriptor.routeRef, routeMode: input.descriptor.routeMode, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId,
         coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs,
       } };
     },
@@ -267,6 +267,14 @@ function setupQualifiedExtension() {
   const counters = { factories: 0, foregroundSpawns: 0, created: 0 };
   const launchProcess = {
     async create() { counters.created += 1; throw new Error("launch must create no process before select_target"); },
+    async inspect() { return undefined; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  const launchPackaged = {
+    async running() { return { processId: 9300, processStartUtcTicks: "638000000000000000" }; },
+    async activate() { counters.created += 1; throw new Error("already-running fixture must not activate"); },
     async inspect() { return undefined; },
     async windows() { return []; },
     async stop() {},
@@ -292,6 +300,7 @@ function setupQualifiedExtension() {
     attachProbe: async () => [target],
     targetProbe: async () => [target],
     launchProcess,
+    launchPackaged,
     journalDirectory: path.join(root, "journal"),
     journalNativePort: win32JournalPort(),
   });
@@ -306,12 +315,12 @@ test("16:08 qualified connected order: status truthful, launch refusal points to
     assert.equal(host.ctx.ui.prompts.length, 1, "connect is the only consent prompt");
 
     const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
-    assert.equal(status.details.diagnostics.routeQualification.status, "loaded");
-    assert.equal(status.details.diagnostics.routeQualification.entryCount, 5);
-    assert.equal(status.details.diagnostics.routeQualification.evidenceRevision, "row11-connected-2026-12-18");
+    assert.equal(status.details.diagnostics.localRouteSupport.status, "available");
+    assert.equal(status.details.diagnostics.localRouteSupport.reason, "RUNTIME_LOCAL_CAPABILITIES_VERIFIED");
+    assert.equal(status.details.diagnostics.routeQualification, undefined, "stale route-qualification.json is ignored by the default local path");
     const preObserve = status.details.descriptor.routeAvailability.operations.find((item: any) => item.action === "observe");
     assert.equal(preObserve.available, false, "status is truthful before a target grant exists");
-    assert.equal(preObserve.refusal.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(preObserve.refusal.code, "EXECUTION_ROUTE_LIVE_AUTHORITY_REQUIRED");
     assert.equal(status.details.descriptor.capabilities.find((item: any) => item.id === "desktop.observe")?.state, "unavailable");
 
     const apps = await host.tools.app_pilot_apps.execute("apps", {}, undefined, undefined, host.ctx);
@@ -322,10 +331,9 @@ test("16:08 qualified connected order: status truthful, launch refusal points to
 
     const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(launched.details.status, "blocked");
-    assert.equal(launched.details.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(launched.details.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
     assert.equal(launched.details.delivery, "none");
-    assert.match(String(launched.details.nextAction), /qualified isolated worker environment/u);
-    assert.match(launched.content[0].text, /No qualified existing-local observation\/control route is available/u);
+    assert.match(launched.content[0].text, /already running|select_target/u);
     assert.equal(host.counters.created, 0, "launch creates no process");
     assert.equal(host.counters.factories, 0, "launch starts no semantic worker");
     assert.equal(host.ctx.ui.prompts.length, 1, "launch refusal asks no human confirmation");
@@ -339,16 +347,19 @@ test("16:08 qualified connected order: status truthful, launch refusal points to
     const operations = afterSelect.details.descriptor.routeAvailability.operations;
     for (const action of ["observe", "setText"]) {
       const entry = operations.find((item: any) => item.action === action);
-      assert.equal(entry.available, true, `qualified route makes ${action} available after target selection`);
+      assert.equal(entry.available, true, `verified local route makes ${action} available after target selection`);
+      assert.equal(entry.mode, "background-uia");
+      assert.equal(entry.needsForegroundApproval, false);
       assert.equal(entry.operation, action === "observe" ? "inspect" : "act-set-empty-text");
       assert.equal(entry.semantics, action === "observe" ? "inspect" : "set-empty-text");
     }
-    for (const action of ["launch", "type"]) {
-      const entry = operations.find((item: any) => item.action === action);
-      assert.equal(entry.available, false, `${action} remains unavailable without a qualified entry`);
-      if (action === "type") assert.equal(entry.refusal.code, "CONCURRENT_USE_UNSUPPORTED");
-      else assert.match(entry.refusal.code, /CONCURRENT_USE_UNSUPPORTED|EXECUTION_ROUTE_TARGET_MISMATCH/u);
-    }
+    const typeEntry = operations.find((item: any) => item.action === "type");
+    assert.equal(typeEntry.available, true, "physical typing is classified as foreground-takeover");
+    assert.equal(typeEntry.mode, "foreground-takeover");
+    assert.equal(typeEntry.needsForegroundApproval, true);
+    const launchEntry = operations.find((item: any) => item.action === "launch");
+    assert.equal(launchEntry.available, false, "launch capability is declared unavailable by the native platform selector");
+    assert.match(launchEntry.refusal.code, /CONCURRENT_USE_UNSUPPORTED|EXECUTION_ROUTE_TARGET_MISMATCH/u);
 
     const planned = await host.tools.app_pilot_plan.execute("plan", { plan: { goal: "Set literal text", steps: [{ description: "Observe then set literal text", actions: ["observe", "setText"], postcondition: "literal text is present" }] } }, undefined, undefined, host.ctx);
     assert.equal(planned.details.code, "approved", planned.content[0].text);
@@ -381,6 +392,7 @@ test("16:08 qualified connected order: status truthful, launch refusal points to
     assert.equal(input.details.status, "ok", input.content[0].text);
     assert.equal(input.details.action, "setText");
     assert.equal(input.details.operation, "setText");
+    assert.equal(input.details.mode, "background-uia");
     assert.equal(input.details.semantics, "set-empty-text");
     assert.equal(input.details.method, "local-uia");
     assert.equal(input.details.verified, true);

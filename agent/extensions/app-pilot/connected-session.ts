@@ -303,4 +303,4 @@ export function parseAppPilotCommand(raw: unknown): AppPilotCommand {
   return { kind: "help" };
 }
 
-export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot connect|disconnect [--recover-orphan]|status|stop|apps [list|add|remove <id|name>|repair [id]|undo]|evidence|diagnostics last|route qualify <path-to-manifest.json>. connect is the primary flow; advanced: authorize <scope JSON>, attach <pid>, journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>].";
+export const APP_PILOT_COMMAND_USAGE = "Usage: /app-pilot status|stop|evidence|diagnostics last (zero-setup local use needs no command). Optional legacy connected session: connect|disconnect [--recover-orphan]; advanced/legacy: apps [list|add|remove <id|name>|repair [id]|undo]|route qualify <path-to-manifest.json>|authorize <scope JSON>|attach <pid>|journal [status|recover [run/attempt]|abandon [latest|run/attempt]|acknowledge <run> <attempt> <recordDigest> ACKNOWLEDGE UNKNOWN <run>/<attempt>]. Zero-setup normal use requires no manifest, worker setup or environment flag.";

@@ -332,14 +332,22 @@ internal sealed class WindowObservation(IObservationAuthorization authorization)
         return entry.Monitor.DpiX is >= 48 and <= 960 && entry.Monitor.DpiY is >= 48 and <= 960;
     }
 
+    /// <summary>Pure capture preconditions: visible/minimised/cloaked, positive geometry and exact on-monitor containment including negative multi-DPI origins.</summary>
+    internal static string? EvaluateCaptureWindow(WindowEntry w)
+    {
+        if (!w.Visible) return "WINDOW_NOT_VISIBLE";
+        if (w.Minimized) return "WINDOW_MINIMIZED";
+        if (w.Cloaked) return "WINDOW_CLOAKED";
+        if (w.Monitor is null || w.Bounds.Width <= 0 || w.Bounds.Height <= 0) return "GEOMETRY_UNVERIFIABLE";
+        var monitorBounds = w.Monitor.Bounds;
+        if (w.Bounds.X < monitorBounds.X || w.Bounds.Y < monitorBounds.Y || (long)w.Bounds.X + w.Bounds.Width > (long)monitorBounds.X + monitorBounds.Width || (long)w.Bounds.Y + w.Bounds.Height > (long)monitorBounds.Y + monitorBounds.Height) return "WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR";
+        return null;
+    }
+
     internal static void EnsureCaptureSurface(WindowEntry w)
     {
-        if (!w.Visible) throw new InvalidOperationException("WINDOW_NOT_VISIBLE");
-        if (w.Minimized) throw new InvalidOperationException("WINDOW_MINIMIZED");
-        if (w.Cloaked) throw new InvalidOperationException("WINDOW_CLOAKED");
-        if (w.Monitor is null || w.Bounds.Width <= 0 || w.Bounds.Height <= 0) throw new InvalidOperationException("GEOMETRY_UNVERIFIABLE");
-        var monitorBounds = w.Monitor.Bounds;
-        if (w.Bounds.X < monitorBounds.X || w.Bounds.Y < monitorBounds.Y || (long)w.Bounds.X + w.Bounds.Width > (long)monitorBounds.X + monitorBounds.Width || (long)w.Bounds.Y + w.Bounds.Height > (long)monitorBounds.Y + monitorBounds.Height) throw new InvalidOperationException("WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR");
+        var precondition = EvaluateCaptureWindow(w);
+        if (precondition is not null) throw new InvalidOperationException(precondition);
         // PrintWindow does not prove visibility or exclude overlays. Reject any visible top-level
         // window above the target whose frame intersects it; API errors make coverage unknown.
         var target = new IntPtr(w.Identity.Handle);

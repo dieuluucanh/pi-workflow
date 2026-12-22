@@ -30,12 +30,12 @@ function tempDir(prefix = "app-pilot-profile-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("buildAppPilotSection writes a schema-4 beta section with bounded session defaults", () => {
+test("buildAppPilotSection writes a schema-5 local section with bounded defaults", () => {
   const section = buildAppPilotSection();
-  assert.equal(section.version, 4);
+  assert.equal(section.version, 5);
   assert.equal(section.enabled, true);
-  assert.equal(section.mode, "beta");
-  assert.equal(section.approval, "session");
+  assert.equal(section.mode, "local");
+  assert.equal(section.approval, "per-action");
   assert.deepEqual(section.beta, { sessionMinutes: 15, sessionActions: 40 });
   assert.equal(section.vision, undefined);
 });
@@ -62,7 +62,7 @@ test("planSetup adds the section and preserves every unrelated key", () => {
   assert.deepEqual(plan.next.workflow.reviewMode, { enabled: true });
   assert.equal(plan.next.defaultProvider, "x");
   assert.deepEqual(plan.next.packages, ["npm:y"]);
-  assert.equal(plan.next.workflow.appPilot.mode, "beta");
+  assert.equal(plan.next.workflow.appPilot.mode, "local");
   assert.equal(plan.previousPresent, false);
 });
 
@@ -122,7 +122,7 @@ test("CLI preview writes nothing; --apply writes and --undo --apply restores the
   const applied = spawnSync(process.execPath, [SCRIPT, "--setup", "--apply", "--agent-dir", agent, "--cwd", project], { encoding: "utf8" });
   assert.equal(applied.status, 0, applied.stderr);
   const written = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-  assert.equal(written.workflow.appPilot.mode, "beta");
+  assert.equal(written.workflow.appPilot.mode, "local");
   assert.deepEqual(written.workflow.reviewMode, { enabled: true });
   assert.equal(written.defaultProvider, "keep-me");
   const result = JSON.parse(applied.stdout);

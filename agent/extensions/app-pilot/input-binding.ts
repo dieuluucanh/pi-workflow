@@ -137,6 +137,8 @@ export interface AppPilotTargetView {
   readonly dpiY: number;
   /** `uia` only for a win32 window view minted from non-pixel observation. */
   readonly grounding?: "uia";
+  /** Selected host route mode for this view; never an authority claim. */
+  readonly mode?: "background-uia" | "foreground-takeover";
   /** False when the UIA snapshot was truncated; pointer actions require a complete view. */
   readonly complete: boolean;
   /** `proven` only from the pinned Edge probe over a verified window lifetime. */
@@ -193,7 +195,7 @@ export interface AppPilotInputBindRequest {
 }
 
 const PROPOSAL_REQUEST_KEYS = new Set(["plan", "binding", "scopeDigest", "activeStepId", "view", "intent", "payload", "policy", "now", "proposalId"]);
-const VIEW_KEYS = new Set(["viewId", "surface", "surfaceId", "surfaceGeneration", "stepId", "frameId", "capturedAt", "appId", "targetId", "processId", "processStartTime", "origin", "contentRect", "dpiX", "dpiY", "containment", "grounding", "complete"]);
+const VIEW_KEYS = new Set(["viewId", "surface", "surfaceId", "surfaceGeneration", "stepId", "frameId", "capturedAt", "appId", "targetId", "processId", "processStartTime", "origin", "contentRect", "dpiX", "dpiY", "containment", "grounding", "complete", "mode"]);
 const POLICY_KEYS = new Set(["allowedSurfaces", "browserOrigin", "backend", "guardian", "maxViewAgeMs", "maxViewAuthorizationAgeMs"]);
 
 const digestOf = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
@@ -227,12 +229,16 @@ function validateView(view: unknown): AppPilotInputBindingRefusal | undefined {
   if (view.containment !== "proven" && view.containment !== "unproven") return refusal("VIEW_OUTSIDE_SCOPE", "target view must declare its containment proof state");
   if (typeof view.complete !== "boolean") return refusal("VIEW_OUTSIDE_SCOPE", "target view must declare whether its snapshot is complete");
   if (view.grounding !== undefined && (view.grounding !== "uia" || view.surface !== "win32-window")) return refusal("VIEW_OUTSIDE_SCOPE", "uia grounding is valid only for a win32-window view");
+  if (view.mode !== undefined && view.mode !== "background-uia" && view.mode !== "foreground-takeover") return refusal("VIEW_OUTSIDE_SCOPE", "target view mode must be the exact selected route mode");
   return undefined;
 }
 
 export function validateInputIntent(intent: unknown): AppPilotInputBindingRefusal | undefined {
   if (!isRecord(intent) || typeof intent.action !== "string") return refusal("INPUT_PROPOSAL_INVALID", "input intent requires a bounded action");
   if (intent.action === "setText") return refusal("INPUT_PROPOSAL_INVALID", "setText is handled by the target-addressed local semantic path, not the native input binding");
+  if (!["focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "wait", "close", "detach"].includes(intent.action)) {
+    return refusal("INPUT_PROPOSAL_INVALID", "node-addressed semantic actions are handled by the local semantic path, not the native input binding");
+  }
   const extra = Object.keys(intent).find((key) => !["action", "point", "end", "text", "chord", "amount", "waitMs"].includes(key));
   if (extra) return refusal("INPUT_PROPOSAL_FIELD_UNKNOWN", `unsupported input field: ${extra}`);
   return undefined;
@@ -267,7 +273,7 @@ export function bindInputToApprovedStep(raw: AppPilotInputBindRequest): AppPilot
   if (!step) return refusal("STEP_NOT_ACTIVE", "the requested step is not part of the approved plan");
   if (raw.view.stepId !== step.stepId) return refusal("STEP_NOT_ACTIVE", "the model-seen view belongs to a different plan step");
   if (!step.effectCeiling.includes("native-action")) return refusal("EFFECT_OUTSIDE_STEP", "the approved step does not allow a native action");
-  const operation = raw.intent.action;
+  const operation = raw.intent.action as HumanInputAction;
   if (!step.actionCeiling.includes(operation)) return refusal("OPERATION_OUTSIDE_STEP", `the approved step does not allow ${operation}`);
 
   // The immutable binding target is the only target this attempt can touch.

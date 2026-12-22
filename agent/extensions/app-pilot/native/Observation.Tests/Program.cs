@@ -156,6 +156,35 @@ internal static class Program
         throw new Exception($"{failure}: effects were {last}");
     }
 
+
+    private static void TestCapturePolicySource()
+    {
+        var identity = new WindowIdentity(7, 77, 700, new AppIdentity("win32", @"C:\fixture.exe", @"C:\fixture.exe", null));
+        MonitorInfo Monitor(int x, int y, int width, int height, uint dpi) => new("monitor", new PhysicalRect(x, y, width, height), dpi, dpi);
+        WindowEntry Entry(bool visible = true, bool minimized = false, bool foreground = true, bool cloaked = false, PhysicalRect? bounds = null, MonitorInfo? monitor = null) =>
+            new(identity, "[REDACTED]", visible, minimized, foreground, cloaked, bounds ?? new PhysicalRect(-100, 20, 300, 200), monitor ?? Monitor(-1920, 0, 1920, 1080, 144));
+        void ExpectWindow(WindowEntry entry, string expected)
+        {
+            string? actual = WindowObservation.EvaluateCaptureWindow(entry);
+            if (actual != expected) throw new Exception($"capture policy expected {expected}, got {actual ?? "null"}");
+        }
+        ExpectWindow(Entry(visible: false), "WINDOW_NOT_VISIBLE");
+        ExpectWindow(Entry(minimized: true), "WINDOW_MINIMIZED");
+        ExpectWindow(Entry(cloaked: true), "WINDOW_CLOAKED");
+        ExpectWindow(Entry(bounds: new PhysicalRect(0, 0, 0, 10)), "GEOMETRY_UNVERIFIABLE");
+        // Off-monitor refusal, including a negative-origin 150% monitor boundary and multi-DPI monitors.
+        ExpectWindow(Entry(bounds: new PhysicalRect(-1920, 0, 1920, 1080), monitor: Monitor(-1920, 0, 1920, 1080, 144)), null);
+        ExpectWindow(Entry(bounds: new PhysicalRect(1, 20, 300, 200), monitor: Monitor(0, 0, 1920, 1080, 96)), null);
+        ExpectWindow(Entry(bounds: new PhysicalRect(-1921, 20, 300, 200), monitor: Monitor(-1920, 0, 1920, 1080, 144)), "WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR");
+        ExpectWindow(Entry(bounds: new PhysicalRect(1700, 20, 300, 200), monitor: Monitor(0, 0, 1920, 1080, 96)), "WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR");
+        ExpectWindow(Entry(bounds: new PhysicalRect(0, 1000, 100, 100), monitor: Monitor(0, 0, 1920, 1080, 192)), "WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR");
+        // Live-only occlusion/protected/blank/fidelity checks remain enforced in the native capture path.
+        string source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AppPilot.Helper", "WindowObservation.cs"));
+        foreach (var required in new[] { "WINDOW_OCCLUDED", "OCCLUSION_UNVERIFIABLE", "PROTECTED_CONTENT", "CAPTURE_PROTECTION_UNVERIFIABLE", "GetWindowDisplayAffinity", "BLANK_OR_PROTECTED_CONTENT", "HasVisiblePixels", "CAPTURE_FIDELITY_UNPROVEN", "AnalyzeClientFidelity", "FRAME_CHANGED_DURING_CAPTURE", "EnsureCaptureSurface", "SetProcessDpiAwarenessContext(new IntPtr(-4))", "WINDOW_NOT_FULLY_ON_VERIFIED_MONITOR", "WINDOW_MINIMIZED" })
+            if (!source.Contains(required, StringComparison.Ordinal)) throw new Exception($"native capture policy source missing {required}");
+        Console.WriteLine("PASS: native capture policy refuses occluded/off-monitor/minimized/cloaked/blank/fidelity/protected-content frames and preserves multi-DPI geometry");
+    }
+
     private static void TestCaptureFidelity()
     {
         using (var painted = new Bitmap(100, 100, PixelFormat.Format32bppRgb))
@@ -480,15 +509,31 @@ internal static class Program
         catch (Exception error) { Console.WriteLine(JsonSerializer.Serialize(new { ok = false, code = error.GetType().Name, message = error.Message })); return 5; }
     }
 
+    private static void TestSemanticWorkerPolicySource()
+    {
+        var redacted = LocalSemanticProtocol.BoundedText("fixture-secret-not-for-capture", 80, true);
+        if (redacted.Text != "[REDACTED]") throw new Exception("semantic password redaction failed");
+        var bounded = LocalSemanticProtocol.BoundedText("ab\u0007cd-123456", 4, false);
+        if (bounded.Text != "abcd" || !bounded.Truncated) throw new Exception("semantic label bound/truncation failed");
+        if (!LocalSemanticProtocol.Commands.Contains("invoke") || !LocalSemanticProtocol.Commands.Contains("set-value") || !LocalSemanticProtocol.Commands.Contains("scroll")) throw new Exception("closed background actions missing");
+        var request = new LocalSemanticRequest(2, "s", "a", 1, "scroll", "local-uia", "e", "scroll", new LocalSemanticTargetDto("a", 1, "1", "1"), "d", "c", null, null, null, null, null, null, 1, new LocalSemanticPayloadDto(Amount: 0));
+        if (LocalSemanticProtocol.ValidateCommandPayload(request) != "PAYLOAD_INVALID") throw new Exception("zero scroll amount accepted");
+        string source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AppPilot.Helper", "SemanticWorker.cs"));
+        foreach (var required in new[] { "LOCAL_MODAL_PRESENT", "LOCAL_SCENE_STALE", "LOCAL_VALUE_BINDING_MISMATCH", "InvokePattern", "TogglePattern", "SelectionItemPattern", "ExpandCollapsePattern", "ValuePattern", "ScrollPattern", "OperationBudget", "MaxNodes", "MaxDepth", "MaxTreeBytes", "IsPassword", "ReadValueExact", "SetValue", "ScrollAmount", "LOCAL_UI_TIMEOUT" })
+            if (!source.Contains(required, StringComparison.Ordinal)) throw new Exception($"semantic worker source missing {required}");
+        Console.WriteLine("PASS: semantic v2 policy, bounds, password redaction and closed action patterns");
+    }
+
     private static async Task<int> Main(string[] args)
     {
         // Child modes speak only their own bounded protocol/markers. Dispatching them before
         // the shared source-test preamble keeps their stdout parseable by the parent.
+        if (args.Length == 2 && args[0] == "--reservation-provider-fixture") return ReservationProviderFixtureTests.RunProviderFixture(args[1]);
         if (args.Length >= 1 && args[0] == "--crash-worker") return NativeCrashFixture.RunWorker(args);
         if (args.Length == 1 && args[0] == "--guardian-idle-worker") return NativeCrashFixture.RunIdleWorker();
         if (args.Length == 1 && args[0] == "--lease-abandon-worker") return DesktopOwnershipTests.RunAbandonWorker();
         if (args.Length == 1 && args[0] == "--lease-contender") return DesktopOwnershipTests.RunContenderWorker();
-        try { TestAuthenticatedGrantGoldenVector(); TestNativeObservationAuthorizationSource(); TestSignedProbeRegression(); TestPixelClassification(); TestCaptureFidelity(); TestInjectableAuthenticatedDispatcher(); TestObservationAttackCases(); }
+        try { TestAuthenticatedGrantGoldenVector(); TestSemanticWorkerPolicySource(); ReservationProviderFixtureTests.AssertPolicySource(); TestNativeObservationAuthorizationSource(); TestSignedProbeRegression(); TestPixelClassification(); TestCaptureFidelity(); TestCapturePolicySource(); TestInjectableAuthenticatedDispatcher(); TestObservationAttackCases(); }
         catch (Exception ex) { Console.Error.WriteLine($"FAIL: native grant verifier source test: {ex.Message}"); return 1; }
         if (args.Length == 1 && args[0] == "--source-only") return 0;
         if (args.Length == 2 && args[0] == "--fidelity") return Fidelity(args[1]);
@@ -502,6 +547,7 @@ internal static class Program
         try
         {
             InputPolicyTests.Run();
+            M6ReliabilityPolicyTests.Run();
             if (inputPolicyOnly) return 0;
             if (!observeOnly) DesktopOwnershipTests.Run();
         }

@@ -82,13 +82,15 @@ export type AppPilotStandaloneHostFacts = Readonly<{
   generation: string;
   config: AppPilotBindingConfig;
   role: string;
-  /** Beta posture from the standalone composition; never a host-handoff field. */
-  beta?: Readonly<{ mode: "off" | "beta"; approval: "session" | "per-action"; sessionMinutes: number; sessionActions: number }>;
+  /** Approval posture from the standalone composition; never a host-handoff field. */
+  beta?: Readonly<{ mode: "off" | "local" | "beta"; approval: "session" | "per-action"; sessionMinutes: number; sessionActions: number }>;
   destination: Readonly<{ provider: string; model: string; origin: string | null }>;
   /** Resolves the currently human-approved target, or undefined when no human target grant exists. */
   target(): AppPilotStandaloneTarget | undefined;
   /** Live check: the exact target grant and runtime that grounded this plan are still current. */
   targetLive?(): boolean;
+  /** Live check: an explicit task-scoped foreground-takeover lease is recorded for the grant. */
+  foregroundTakeover?(): boolean;
 }>;
 
 export type AppPilotSimplePlanStep = Readonly<{ description: string; actions: readonly string[]; postcondition?: string }>;
@@ -151,8 +153,8 @@ export function hydrateAppPilotSimplePlan(
     if (actions.some((action) => action === "observe" || action === "capture")) effects.push("capture");
     if (actions.some((action) => action !== "observe" && action !== "capture")) effects.push("native-action");
     const inputActions = actions.some((action) => action !== "observe" && action !== "capture");
-    if (!actions.some((action) => action === "observe" || action === "capture" || action === "click" || action === "type" || action === "setText")) return refusal("PLAN_STEP_NOT_VERIFIABLE", `step ${index + 1} has no host-verifiable effect; combine wait/chord/close/detach with observe/capture/click/type/setText`);
-    if (inputActions && !actions.includes("observe")) return refusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${index + 1} has a native input action without observe; add observe to the same step (for example observe + type or observe + setText)`);
+    if (!actions.some((action) => action === "observe" || action === "capture" || action === "click" || action === "type" || action === "setText" || action === "invoke" || action === "toggle" || action === "select" || action === "expand" || action === "collapse" || action === "setValue")) return refusal("PLAN_STEP_NOT_VERIFIABLE", `step ${index + 1} has no host-verifiable effect; combine wait/chord/close/detach with observe/capture/click/type/setText/invoke/toggle/select/expand/collapse/setValue`);
+    if (inputActions && !actions.includes("observe")) return refusal("PLAN_STEP_VIEW_SOURCE_MISSING", `step ${index + 1} has a native input action without observe; add observe to the same step (for example observe + type, observe + setText or observe + invoke)`);
     steps.push(Object.freeze({ stepId: `step-${index + 1}`, targetIntent: description, expectedPostconditions: Object.freeze([postcondition]), actionCeiling: Object.freeze(actions), effectCeiling: Object.freeze(effects), timeCeilingMs: SIMPLE_PLAN_STEP_MS }));
   }
   const planId = value.planId === undefined ? `plan-${randomBytes(4).toString("hex")}` : value.planId;
@@ -181,6 +183,8 @@ export type AppPilotStandaloneEffectProposal = Readonly<{
   operation: string;
   stepId?: string;
   exactAction?: string;
+  /** Selected host route mode recorded on receipts; never a model authority claim. */
+  mode?: "background-uia" | "foreground-takeover";
   /** Concrete native-input arguments; required for a native input one-use confirmation. */
   input?: InputIntent;
 }>;
@@ -223,6 +227,8 @@ export type AppPilotDirectAttempt = Readonly<{
   sequence: number;
   action: string;
   operation: string;
+  /** Selected execution route mode recorded for this direct attempt. */
+  mode?: "background-uia" | "foreground-takeover";
   /** Whether anything was sent; an uncertain delivery is never reported as delivered. */
   dispatch: "not-dispatched" | "delivered" | "uncertain";
   /** A hit is only recorded when the host's own click read-back proved the target hit. */
@@ -247,7 +253,7 @@ export type AppPilotRunRecord = Readonly<{
   targetAlias: string | null;
   expectedPredicates: readonly string[];
   budgets: Readonly<{ maxActions: number; planTimeCeilingMs: number | null; cooldownRemainingMs: number }>;
-  actionReceipts: readonly Readonly<{ receiptId: string; effect: string; operation: string; status: string; code: string; stepId: string | null }>[];
+  actionReceipts: readonly Readonly<{ receiptId: string; effect: string; operation: string; status: string; code: string; stepId: string | null; mode?: "background-uia" | "foreground-takeover" }>[];
   postconditions: readonly AppPilotStandalonePostcondition[];
   finalState: Readonly<{ phase: string; planStatus: string; goalOutcome: string; goalVerified: boolean; completedSteps: number; verifiedSteps: number; deliveredUnverifiedSteps: number; totalSteps: number | null }>;
   evidenceExpiry: Readonly<{ approvalExpiresAt: number | null; observedAt: number }>;
@@ -319,11 +325,24 @@ function canonicalSetTextPayload(input: InputIntent): string {
   return JSON.stringify({ operation: "setText", text: input.text });
 }
 
+const SEMANTIC_NODE_ACTIONS = new Set(["invoke", "toggle", "select", "expand", "collapse", "setValue"]);
+function canonicalSemanticPayload(input: InputIntent): string {
+  if (!SEMANTIC_NODE_ACTIONS.has(input.action) && input.action !== "scroll") throw new TypeError("invalid semantic action");
+  if (typeof input.nodeId !== "string" || input.nodeId.length < 1 || input.nodeId.length > 160 || /[\u0000-\u001f\u007f]/u.test(input.nodeId)) throw new TypeError("semantic action requires a bounded nodeId");
+  const bounded = (value: unknown, max: number): string | undefined => typeof value === "string" && value.length <= max && !/[\u0000]/u.test(value) ? value : undefined;
+  const payload: Record<string, unknown> = { operation: input.action, nodeId: input.nodeId };
+  if (input.value !== undefined) { const value = bounded(input.value, APP_PILOT_PLAN_MAX_TEXT); if (value === undefined) throw new TypeError("invalid value"); payload.value = value; }
+  if (input.option !== undefined) { const option = bounded(input.option, 256); if (option === undefined || option.length === 0) throw new TypeError("invalid option"); payload.option = option; }
+  if (input.amount !== undefined) { if (!Number.isSafeInteger(input.amount) || input.amount === 0 || Math.abs(input.amount) > 10_000) throw new TypeError("invalid amount"); payload.amount = input.amount; }
+  return JSON.stringify(payload);
+}
+
 export function canonicalEffectAction(plan: AppPilotSealedPlan, effect: AppPilotEffect, operation: string, stepId: string, input?: InputIntent): string | undefined {
   if (effect === "capture" && operation === "capture") return `capture:${plan.destination.provider}/${plan.destination.model}`;
   if (!input || input.action !== operation) return undefined;
   try {
-    const payloadDigest = sha256(operation === "setText" ? canonicalSetTextPayload(input) : canonicalWindowsInputPayload(input));
+    const semantic = SEMANTIC_NODE_ACTIONS.has(operation) || (operation === "scroll" && typeof input.nodeId === "string");
+    const payloadDigest = sha256(semantic ? canonicalSemanticPayload(input) : operation === "setText" ? canonicalSetTextPayload(input) : canonicalWindowsInputPayload(input));
     return inputExactAction({ planRevisionKey: plan.revisionKey, stepId, payloadDigest });
   } catch { return undefined; }
 }
@@ -340,7 +359,7 @@ export class AppPilotStandaloneTaskService {
   #progress: AppPilotPlanProgress | undefined;
   #binding: AppPilotLiveBinding | undefined;
   #scopeDigest: string | undefined;
-  #phase: "idle" | "awaiting-approval" | "approved" | "running" | "completed" | "cancelled" | "stopped" | "blocked" = "idle";
+  #phase: "idle" | "awaiting-approval" | "approved" | "running" | "completed" | "cancelled" | "stopped" | "blocked" | "failed" = "idle";
   #reason = "no AppPilot task has been proposed; no grant exists";
   #revisionPending = false;
   #planApproved = false;
@@ -364,6 +383,11 @@ export class AppPilotStandaloneTaskService {
   #cleanup: "clean" | "pending" | "uncertain" = "clean";
   #lastOutcome = "none";
   #approvalEpoch = 0;
+  /** Bounded loop accounting: plan/step clocks and authorized effects per run. */
+  #planStartedAt: number | undefined;
+  #stepStartedAt = 0;
+  #startedStepId: string | undefined;
+  #authorizedEffectCount = 0;
   readonly #requestId = `req-${randomBytes(8).toString("hex")}`;
   /** Session-scoped approval for per-effect exact actions; never plan/scope/revision or broker consent. */
   #session: { bindingDigest: string; scopeDigest: string; planRevisionKey: string; stepId: string; destination: string; expiresAt: number; maxActions: number; used: number; consumed: Set<string> } | undefined;
@@ -379,7 +403,7 @@ export class AppPilotStandaloneTaskService {
   #invalidateSession(): void { this.#session = undefined; this.#approvalEpoch += 1; }
   #destinationKey(): string { return `${this.#host.destination.provider}/${this.#host.destination.model}/${this.#host.destination.origin ?? ""}`; }
   #armSession(): void {
-    if (!this.#host.beta || this.#host.beta.mode !== "beta" || this.#host.beta.approval !== "session") return;
+    if (!this.#host.beta || this.#host.beta.mode === "off" || this.#host.beta.approval !== "session") return;
     if (!this.#plan || !this.#binding || !this.#scopeDigest || !this.#progress) return;
     const maxActions = Math.min(this.#host.beta.sessionActions, this.#host.config.maxActionsPerSession);
     if (!Number.isSafeInteger(maxActions) || maxActions < 1) { this.#session = undefined; return; }
@@ -510,9 +534,22 @@ export class AppPilotStandaloneTaskService {
       this.#progress = next.progress;
       this.#phase = "running";
       this.#reason = "approved plan is running one step at a time";
+      this.#planStartedAt = this.#now();
+      this.#stepStartedAt = this.#now();
+      this.#startedStepId = this.#progress.activeStepId ?? undefined;
+      this.#authorizedEffectCount = 0;
       this.#armSession();
     } else if (this.#progress.status !== "running") {
       return refusal("PLAN_STATUS_OUT_OF_ORDER", `plan is ${this.#progress.status}, not approved/running`);
+    } else {
+      const active = this.#progress.activeStepId ?? undefined;
+      if (active && this.#startedStepId !== active) {
+        this.#stepStartedAt = this.#now();
+        this.#startedStepId = active;
+      } else {
+        const loopRefusal = this.#loopCeilingRefusal();
+        if (loopRefusal) return loopRefusal;
+      }
     }
     if (stepId !== undefined && stepId !== this.#progress.activeStepId) return refusal("PLAN_STEP_OUT_OF_ORDER", `active step is ${this.#progress.activeStepId ?? "none"}`);
     return ok(this.#progress);
@@ -532,7 +569,7 @@ export class AppPilotStandaloneTaskService {
    * separate, the record is bounded, and the goal is always `unknown`: a direct
    * run has no sealed goal, so neither delivery nor a target hit can verify one.
    */
-  noteDirectAttempt(input: Readonly<{ action: string; operation?: string; delivery: "not-delivered" | "no-input" | "delivered" | "uncertain"; postcondition?: "verified" | "failed" | "unverified" | "not-applicable"; code?: string }>): AppPilotDirectAttempt {
+  noteDirectAttempt(input: Readonly<{ action: string; operation?: string; mode?: "background-uia" | "foreground-takeover"; delivery: "not-delivered" | "no-input" | "delivered" | "uncertain"; postcondition?: "verified" | "failed" | "unverified" | "not-applicable"; code?: string }>): AppPilotDirectAttempt {
     const bounded = (value: unknown, fallback: string): string => typeof value === "string" && value.length > 0 && value.length <= 64 ? value.replace(/[^A-Za-z0-9_.:-]/gu, "_") : fallback;
     const dispatch: AppPilotDirectAttempt["dispatch"] = input.delivery === "delivered" ? "delivered" : input.delivery === "uncertain" ? "uncertain" : "not-dispatched";
     const effect: AppPilotDirectAttempt["effect"] = input.postcondition ?? "not-applicable";
@@ -542,6 +579,7 @@ export class AppPilotStandaloneTaskService {
       sequence: ++this.#directSequence,
       action,
       operation: bounded(input.operation ?? input.action, "unknown"),
+      ...(input.mode === "background-uia" || input.mode === "foreground-takeover" ? { mode: input.mode } : {}),
       dispatch,
       targetHit: dispatch === "delivered" ? (action === "click" && effect === "verified" ? "hit" : "unknown") : "not-delivered",
       effect,
@@ -599,6 +637,9 @@ export class AppPilotStandaloneTaskService {
       this.#progress = done.progress;
       this.#phase = "completed";
       this.#reason = "all approved steps completed with verified or delivered host postconditions";
+    } else {
+      // Completing a step is forward progress; the next step's window starts on startStep.
+      this.#startedStepId = undefined;
     }
     return ok(this.#progress);
   }
@@ -613,12 +654,21 @@ export class AppPilotStandaloneTaskService {
     if (!this.#approvalLive()) return refusal("APPROVAL_EXPIRED", "the plan/scope approval expired; approve the sealed plan again");
     if (!this.#targetLive()) return refusal("TARGET_APPROVAL_STALE", "the target grant or runtime changed; select the exact target again");
     if (!this.#progress || this.#phase !== "running" && this.#progress.status !== "running") return refusal("PLAN_NOT_RUNNING", "a plan exists but is not running; the effect is blocked");
+    const loopRefusal = this.#loopCeilingRefusal();
+    if (loopRefusal) return loopRefusal;
+    if (this.#authorizedEffectCount >= this.#host.config.maxActionsPerSession) return refusal("SESSION_ACTION_CAP", "the bounded per-run effect budget is exhausted; stop and start a new approved plan");
     const checked = this.#checkEffectInsideStep(input);
     if (checked) return checked;
+    // No silent mode flip: a foreground-takeover effect requires a live foreground lease;
+    // an approved background step must stop and request explicit foreground approval/budget.
+    if (input.mode === "foreground-takeover" && this.#host.foregroundTakeover?.() !== true) {
+      return refusal("FOREGROUND_APPROVAL_REQUIRED", "the approved step/background authority has no live foreground-takeover lease; stop and request explicit foreground approval/budget instead of stealing focus");
+    }
     const kind = requiredAppPilotApproval(input.effect, input.operation);
     if (!kind) {
       const receipt = this.#receipt("allowed", "EFFECT_AUTHORIZED", input);
       if (!receipt.ok) return receipt;
+      this.#authorizedEffectCount += 1;
       return ok(Object.freeze({ receipt: receipt.value, legacy: false }));
     }
     const sensitive = this.#sensitive.get(kind);
@@ -646,6 +696,7 @@ export class AppPilotStandaloneTaskService {
     }
     const receipt = this.#receipt("allowed", "EFFECT_AUTHORIZED", input);
     if (!receipt.ok) return receipt;
+    this.#authorizedEffectCount += 1;
     return ok(Object.freeze({ receipt: receipt.value, legacy: false }));
   }
 
@@ -655,6 +706,11 @@ export class AppPilotStandaloneTaskService {
     if (this.#progress.status !== "running") return refusal("PLAN_NOT_RUNNING", "the plan must be running before an effect can be proposed");
     const checked = this.#checkEffectInsideStep(input);
     if (checked) return checked;
+    // No silent mode flip: a foreground-takeover effect requires a live foreground lease;
+    // an approved background step must stop and request explicit foreground approval/budget.
+    if (input.mode === "foreground-takeover" && this.#host.foregroundTakeover?.() !== true) {
+      return refusal("FOREGROUND_APPROVAL_REQUIRED", "the approved step/background authority has no live foreground-takeover lease; stop and request explicit foreground approval/budget instead of stealing focus");
+    }
     const kind = requiredAppPilotApproval(input.effect, input.operation);
     if (kind === "input" || kind === "disclosure") {
       if (!input.exactAction) return refusal("APPROVAL_ACTION_REQUIRED", `exact ${kind} action is required for a one-use confirmation`);
@@ -802,7 +858,7 @@ export class AppPilotStandaloneTaskService {
       targetAlias: target ? `${target.target.appId}`.slice(0, 128) : null,
       expectedPredicates: Object.freeze((plan?.steps ?? []).map((step) => ((step.expectedPostconditions && step.expectedPostconditions.length ? step.expectedPostconditions.join("; ") : step.targetIntent ?? step.stepId) as string).slice(0, 256))),
       budgets: Object.freeze({ maxActions: this.#host.config.maxActionsPerSession, planTimeCeilingMs: plan?.timeCeilingMs ?? null, cooldownRemainingMs: Math.max(0, this.#cooldownUntil - this.#now()) }),
-      actionReceipts: Object.freeze(this.#receipts.map((receipt) => Object.freeze({ receiptId: receipt.receiptId, effect: receipt.effect, operation: receipt.operation, status: receipt.status, code: receipt.code, stepId: receipt.stepId }))),
+      actionReceipts: Object.freeze(this.#receipts.map((receipt) => Object.freeze({ receiptId: receipt.receiptId, effect: receipt.effect, operation: receipt.operation, status: receipt.status, code: receipt.code, stepId: receipt.stepId, ...(receipt.mode ? { mode: receipt.mode } : {}) }))),
       postconditions: Object.freeze([...this.#postconditions.values()]),
       finalState: Object.freeze({
         phase: this.#phase, planStatus: this.#progress?.status ?? "none",
@@ -887,6 +943,27 @@ export class AppPilotStandaloneTaskService {
 
   #targetLive(): boolean { return this.#host.targetLive ? this.#host.targetLive() : true; }
 
+  /** Bounded loop refusal: plan/step time ceilings are checked on active effect authorization. */
+  #loopCeilingRefusal(): Readonly<{ ok: false; code: string; message: string }> | undefined {
+    if (!this.#plan || !this.#progress || this.#progress.status !== "running") return undefined;
+    const now = this.#now();
+    const endLoop = (code: string, message: string): Readonly<{ ok: false; code: string; message: string }> => {
+      const failed = transitionAppPilotPlanStatus(this.#progress!, this.#plan!, "failed", now);
+      if (failed.ok) this.#progress = failed.progress;
+      this.#phase = "failed";
+      this.#reason = message;
+      return refusal(code, message);
+    };
+    if (this.#planStartedAt !== undefined && now - this.#planStartedAt > this.#plan.timeCeilingMs) {
+      return endLoop("PLAN_TIME_CEILING_EXCEEDED", "the bounded plan duration expired; the plan failed without replaying any effect");
+    }
+    const active = this.#plan.steps.find((step) => step.stepId === this.#progress!.activeStepId);
+    if (active && this.#startedStepId === active.stepId && this.#stepStartedAt > 0 && now - this.#stepStartedAt > active.timeCeilingMs) {
+      return endLoop("PLAN_NO_PROGRESS", "the active step made no progress within its bounded step time ceiling; the plan failed without replaying any effect");
+    }
+    return undefined;
+  }
+
   #approvalExpiry(): number | null { return this.#approvalExpiresAt ?? null; }
 
   /** A standing approval past its recorded expiry is no longer authority; clear it once. */
@@ -900,6 +977,10 @@ export class AppPilotStandaloneTaskService {
 
   #replacePlan(plan: AppPilotSealedPlan): void {
     this.#approvalEpoch += 1;
+    this.#planStartedAt = undefined;
+    this.#stepStartedAt = 0;
+    this.#startedStepId = undefined;
+    this.#authorizedEffectCount = 0;
     this.#plan = plan;
     const created = createAppPilotPlanProgress(plan, this.#now());
     this.#progress = created.ok ? created.progress : undefined;
@@ -955,6 +1036,7 @@ export class AppPilotStandaloneTaskService {
       plan: this.#plan, binding: this.#binding, scopeDigest: this.#scopeDigest,
       ...(input.stepId ? { stepId: input.stepId } : {}),
       ...(input.exactAction ? { exactAction: input.exactAction } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
     });
     if (!created.ok) return refusal(created.code, created.message);
     this.#receipts.push(created.receipt);

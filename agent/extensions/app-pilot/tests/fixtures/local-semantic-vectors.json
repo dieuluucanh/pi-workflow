@@ -1,11 +1,11 @@
 {
-  "version": 1,
+  "version": 2,
   "key": "0707070707070707070707070707070707070707070707070707070707070707",
   "requests": [
     {
       "name": "inspect",
       "request": {
-        "version": 1,
+        "version": 2,
         "session": "s1",
         "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "sequence": 2,
@@ -23,13 +23,13 @@
         "controlRef": "editor-1",
         "deadlineMonoMs": 5000
       },
-      "canonical": "[1,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",2,\"inspect\",\"local-uia\",\"env1\",\"inspect\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",null,null,null,5000,null]",
-      "signature": "8e22bf2a4483bf9f3ccdb4770be52c278462eedf67af8ec04b512faede18e6d8"
+      "canonical": "[2,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",2,\"inspect\",\"local-uia\",\"env1\",\"inspect\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",null,null,null,null,null,null,5000,null]",
+      "signature": "6dfb822ad9aa684f048ef2e785f36b9697dd2e1e0f10bffbc8764b8e31ec9aa4"
     },
     {
       "name": "hello",
       "request": {
-        "version": 1,
+        "version": 2,
         "session": "s1",
         "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "sequence": 1,
@@ -47,7 +47,71 @@
         "controlRef": "editor",
         "deadlineMonoMs": 5000
       },
-      "canonical": "[1,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",1,\"hello\",\"local-uia\",\"env1\",\"handshake\",[\"notepad\",42,\"1234\",\"10\"],\"doc\",\"editor\",null,null,null,5000,null]"
+      "canonical": "[2,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",1,\"hello\",\"local-uia\",\"env1\",\"handshake\",[\"notepad\",42,\"1234\",\"10\"],\"doc\",\"editor\",null,null,null,null,null,null,5000,null]"
+    },
+    {
+      "name": "invoke",
+      "request": {
+        "version": 2,
+        "session": "s1",
+        "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sequence": 3,
+        "command": "invoke",
+        "method": "local-uia",
+        "environment": "env1",
+        "operation": "invoke",
+        "target": {
+          "app": "notepad",
+          "processId": 42,
+          "processStartUtcTicks": "1234",
+          "windowHandle": "10"
+        },
+        "documentRef": "doc-1",
+        "controlRef": "editor-1",
+        "deadlineMonoMs": 5000,
+        "sceneRevision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "nodeRef": "2222222222222222222222222222222222222222222222222222222222222222",
+        "targetIdentity": "5f012410d2000e21821119bc39953c8534342169bacd8fc6dcd8fb18296d3a2b",
+        "leaseId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "leaseGeneration": 1,
+        "actionDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      },
+      "canonical": "[2,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",3,\"invoke\",\"local-uia\",\"env1\",\"invoke\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",\"1111111111111111111111111111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222222222222222222222222222\",\"5f012410d2000e21821119bc39953c8534342169bacd8fc6dcd8fb18296d3a2b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",1,\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",5000,null]",
+      "signature": "c4d694458b677708ee8068fd50fce85e66eea1a5d5122dbd69510262e8d2e4ee"
+    },
+    {
+      "name": "set-value",
+      "request": {
+        "version": 2,
+        "session": "s1",
+        "owner": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sequence": 4,
+        "command": "set-value",
+        "method": "local-uia",
+        "environment": "env1",
+        "operation": "set-value",
+        "target": {
+          "app": "notepad",
+          "processId": 42,
+          "processStartUtcTicks": "1234",
+          "windowHandle": "10"
+        },
+        "documentRef": "doc-1",
+        "controlRef": "editor-1",
+        "deadlineMonoMs": 5000,
+        "sceneRevision": "1111111111111111111111111111111111111111111111111111111111111111",
+        "nodeRef": "2222222222222222222222222222222222222222222222222222222222222222",
+        "targetIdentity": "5f012410d2000e21821119bc39953c8534342169bacd8fc6dcd8fb18296d3a2b",
+        "leaseId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "leaseGeneration": 1,
+        "actionDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "payload": {
+          "value": "new",
+          "expectedValue": "old"
+        }
+      },
+      "canonical": "[2,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",4,\"set-value\",\"local-uia\",\"env1\",\"set-value\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",\"1111111111111111111111111111111111111111111111111111111111111111\",\"2222222222222222222222222222222222222222222222222222222222222222\",\"5f012410d2000e21821119bc39953c8534342169bacd8fc6dcd8fb18296d3a2b\",\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",1,\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",5000,[null,\"old\",null,null,\"new\",null,null]]",
+      "signature": "9da3b1545ea5e9bc80a6b9daa9fda7fe2f5449350a356018f9e10fba2be3eea6"
     }
   ]
 }

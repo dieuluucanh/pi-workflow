@@ -92,7 +92,12 @@ function powershellExecutable(): string {
   return root ? path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
 }
 
+// A Node process hosted by PowerShell 7 can pass incompatible module paths to
+// Windows PowerShell. Load its own Authenticode cmdlet for every signature probe.
+export const WINDOWS_SIGNATURE_IMPORT = 'Import-Module "$PSHOME\\Modules\\Microsoft.PowerShell.Security" -ErrorAction Stop';
+
 async function defaultPowerShellRunner(script: string): Promise<string> {
+  if (script.includes("Get-AuthenticodeSignature")) script = WINDOWS_SIGNATURE_IMPORT + "\n" + script;
   const { stdout } = await execFileAsync(powershellExecutable(), ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], { encoding: "utf8", timeout: 15_000 });
   return String(stdout).trim();
 }
@@ -278,14 +283,18 @@ const PACKAGED_ENUMERATE_SCRIPT = String.raw`
 $ErrorActionPreference = 'SilentlyContinue'
 $limit = 200; $appLimit = 64
 $inspected = 0; $truncated = $false; $apps = @()
-foreach ($pkg in @(Get-AppxPackage)) {
+# Check the packaged counterparts of our built-in System32 candidates before
+# the inventory cap. Their signatures and package publishers still have to match.
+$packages = @(Get-AppxPackage | Sort-Object { $_.Name -notin @('Microsoft.WindowsNotepad','Microsoft.Paint') })
+foreach ($pkg in $packages) {
   if ($inspected -ge $limit) { $truncated = $true; break }
   $inspected++
   $m = Get-AppxPackageManifest $pkg
   if (-not $m) { continue }
   foreach ($app in @($m.Package.Applications.Application)) {
+    if (-not $app.Executable -or -not $app.Id -or -not $pkg.InstallLocation) { continue }
     $exe = Join-Path $pkg.InstallLocation $app.Executable
-    if (-not (Test-Path -LiteralPath $exe)) { continue }
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
     $apps += [pscustomobject]@{ packageFullName=[string]$pkg.PackageFullName; packageFamily=[string]$pkg.PackageFamilyName; applicationUserModelId=('{0}!{1}' -f $pkg.PackageFamilyName, $app.Id); packagePublisher=[string]$pkg.Publisher; executable=[string]$exe; displayName=[string]$app.DisplayName }
     if ($apps.Count -ge $appLimit) { $truncated = $true; break }
   }
@@ -357,10 +366,13 @@ export async function discoverPackagedLaunchCandidates(options: Readonly<{ runPo
     if (!signature || signature.status !== "Valid" || signature.publisher !== app.packagePublisher || !signature.signer) { rejected++; continue; }
     const base = logicalPackagedId(app.executable);
     let id = base; let suffix = 2;
-    while (used.has(id)) id = `${base}-${suffix++}`.slice(0, 64);
+    while (used.has(id)) {
+      const tail = "-" + suffix++;
+      id = base.slice(0, 64 - tail.length) + tail;
+    }
     used.add(id);
     candidates.push(Object.freeze({
-      id, entryId: id, appId: id,
+      id, entryId: id, appId: base,
       displayName: packagedDisplayName(app.displayName, id),
       identityKind: "packaged" as const,
       packageFullName: app.packageFullName,
@@ -436,6 +448,116 @@ export async function probeLaunchFile(executable: string, options: Readonly<{ ru
     signer: parsed.signer,
     ...(alias ? { aliasForwarder: true, packageFullName: alias.packageFullName, packageFamily: alias.packageFamily, applicationUserModelId: alias.applicationUserModelId } : {}),
   });
+}
+
+/**
+ * Bounded built-in trust anchors for host-resolved Win32 launches. A resolved
+ * classic executable must carry a valid Authenticode publisher/signer AND match
+ * the named app's trusted publisher anchor. Packaged apps are anchored on their
+ * verified package identity (package full name/family/AUMID/publisher digest)
+ * whose manifest signature was already verified by discovery.
+ */
+export const RESOLVED_LAUNCH_TRUST_ANCHORS: Readonly<Record<string, Readonly<{ publisher: RegExp }>>> = Object.freeze({
+  notepad: Object.freeze({ publisher: /microsoft/iu }),
+  mspaint: Object.freeze({ publisher: /microsoft/iu }),
+  code: Object.freeze({ publisher: /microsoft/iu }),
+});
+
+function packagedIdentityFromCandidate(candidate: LaunchCandidate): LaunchPackageIdentity | undefined {
+  if (!candidate.packageFullName || !candidate.packageFamily || !candidate.applicationUserModelId || !candidate.packagePublisher) return undefined;
+  if (!PACKAGE_FULL_NAME.test(candidate.packageFullName) || !PACKAGE_FAMILY.test(candidate.packageFamily) || !AUMID.test(candidate.applicationUserModelId)) return undefined;
+  if (!candidate.packagePublisher || candidate.packagePublisher.length > 512) return undefined;
+  const publisher = candidate.publisher ?? candidate.packagePublisher;
+  const signer = candidate.signer ?? "";
+  const digest = candidate.packageIdentityDigest ?? packageIdentityDigest(candidate.packageFullName, candidate.packageFamily, candidate.applicationUserModelId, candidate.packagePublisher);
+  if (!/^[a-f0-9]{64}$/u.test(digest)) return undefined;
+  return Object.freeze({ packageFullName: candidate.packageFullName, packageFamily: candidate.packageFamily, applicationUserModelId: candidate.applicationUserModelId, packagePublisher: candidate.packagePublisher, packageIdentityDigest: digest, publisher, signer });
+}
+
+export type ResolvedLaunchIdentity = Readonly<{ kind: "packaged-identity" | "win32-authenticode"; publisher: string; signer: string; detail: string }>;
+
+export type AutoLaunchResolution =
+  | Readonly<{ ok: true; candidate: LaunchCandidate; identity: LaunchFileIdentity | LaunchPackageIdentity; trustAnchor: ResolvedLaunchIdentity }>
+  | Readonly<{ ok: false; code: "LAUNCH_ENTRY_UNKNOWN" | "LAUNCH_APP_AMBIGUOUS" | "LAUNCH_PUBLISHER_UNTRUSTED" | "LAUNCH_ENTRY_NEEDS_REPAIR"; message: string }>;
+
+const normalizedAppName = (value: unknown): string => typeof value === "string" ? value.trim().toLowerCase() : "";
+function candidateMatchesApp(candidate: LaunchCandidate, requested: string): boolean {
+  const names = [candidate.id, candidate.appId, candidate.displayName].map(normalizedAppName).filter(Boolean);
+  if (names.includes(requested)) return true;
+  if (candidate.executable) {
+    const base = normalizedAppName(path.win32.basename(candidate.executable, path.win32.extname(candidate.executable)));
+    if (base && base === requested) return true;
+  }
+  return false;
+}
+function candidateIdentityKey(candidate: LaunchCandidate): string {
+  if (candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined) {
+    return `pkg:${(candidate.packageIdentityDigest ?? `${candidate.packageFullName ?? ""}|${candidate.packageFamily ?? ""}|${candidate.applicationUserModelId ?? ""}`).toLowerCase()}`;
+  }
+  return `exe:${(candidate.executable ?? candidate.id).toLowerCase()}`;
+}
+
+/**
+ * Operator-free local launch resolution. The model supplies only an app name; the host
+ * inspects packaged inventory and named Win32 candidates, verifies each resolved identity
+ * against the bounded trust anchor, and refuses ambiguous/duplicate names instead of
+ * picking the first match. Reuses existing discovery/probe primitives only.
+ */
+export async function resolveInstalledAppLaunch(input: Readonly<{
+  app: string;
+  packagedCandidates?: readonly LaunchCandidate[];
+  namedCandidates?: readonly LaunchCandidate[];
+  probeFile?: (executable: string) => Promise<LaunchFileIdentity>;
+  probePackaged?: (alias: AliasForwarder) => Promise<LaunchCandidate | undefined>;
+}>): Promise<AutoLaunchResolution> {
+  const requested = normalizedAppName(input?.app);
+  if (!requested || requested.length > 128) return Object.freeze({ ok: false, code: "LAUNCH_ENTRY_UNKNOWN", message: "the app name is not a bounded identifier" });
+  const probeFile = input.probeFile ?? ((executable: string) => probeLaunchFile(executable));
+  const probePackaged = input.probePackaged ?? ((alias: AliasForwarder) => probePackagedLaunchIdentity(alias));
+  const rawCandidates = [...(input.packagedCandidates ?? []), ...(input.namedCandidates ?? [])].filter((candidate) => candidate && typeof candidate === "object" && candidateMatchesApp(candidate, requested));
+  // Deduplicate identical identities (for example the same package reported by both inventory and named candidates).
+  const byIdentity = new Map<string, LaunchCandidate>();
+  for (const candidate of rawCandidates) {
+    const key = candidateIdentityKey(candidate);
+    if (!byIdentity.has(key)) byIdentity.set(key, candidate);
+  }
+  if (byIdentity.size === 0) return Object.freeze({ ok: false, code: "LAUNCH_ENTRY_UNKNOWN", message: `no installed app matches ${requested}` });
+  if (byIdentity.size > 1) return Object.freeze({ ok: false, code: "LAUNCH_APP_AMBIGUOUS", message: `more than one installed app identity matches ${requested}; refusing to pick one` });
+  let candidate = [...byIdentity.values()][0]!;
+  let identity: LaunchFileIdentity | LaunchPackageIdentity | undefined;
+  if (candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined) {
+    identity = packagedIdentityFromCandidate(candidate);
+    if (!identity && candidate.packageFamily && candidate.applicationUserModelId) {
+      const probed = await probePackaged({ alias: `${requested}.exe`, packageFullName: candidate.packageFullName ?? "", packageFamily: candidate.packageFamily, applicationUserModelId: candidate.applicationUserModelId }).catch(() => undefined);
+      if (probed) { candidate = probed; identity = packagedIdentityFromCandidate(probed); }
+    }
+  } else if (candidate.executable) {
+    try {
+      const observed = await probeFile(candidate.executable);
+      if (observed.aliasForwarder) {
+        const probed = await probePackaged({ alias: path.basename(candidate.executable), packageFullName: observed.packageFullName ?? "", packageFamily: observed.packageFamily ?? "", applicationUserModelId: observed.applicationUserModelId ?? "" }).catch(() => undefined);
+        if (probed) { candidate = probed; identity = packagedIdentityFromCandidate(probed); }
+      } else identity = observed;
+    } catch { identity = undefined; }
+  }
+  if (!identity) return Object.freeze({ ok: false, code: "LAUNCH_ENTRY_NEEDS_REPAIR", message: `could not auto-resolve a verified identity for ${requested}` });
+  const packaged = candidate.identityKind === "packaged" || candidate.packageFamily !== undefined || candidate.applicationUserModelId !== undefined;
+  if (packaged) {
+    // A packaged identity is anchored only by its complete verified package fields and signer publisher.
+    if (!("packageIdentityDigest" in identity) || !/^[a-f0-9]{64}$/u.test(identity.packageIdentityDigest) || !candidate.packageFullName || !candidate.packageFamily || !candidate.applicationUserModelId || !candidate.packagePublisher || !identity.publisher || identity.publisher !== candidate.packagePublisher) {
+      return Object.freeze({ ok: false, code: "LAUNCH_PUBLISHER_UNTRUSTED", message: "the resolved packaged identity is incomplete or its signer does not match the package publisher" });
+    }
+    return Object.freeze({ ok: true, candidate, identity, trustAnchor: Object.freeze({ kind: "packaged-identity", publisher: identity.publisher, signer: identity.signer, detail: "verified package identity and matching Authenticode publisher" }) });
+  }
+  if (!("fileDigest" in identity) || !/^[a-f0-9]{64}$/u.test(identity.fileDigest) || !identity.publisher || !identity.signer) {
+    return Object.freeze({ ok: false, code: "LAUNCH_ENTRY_NEEDS_REPAIR", message: "the resolved executable has no verified Authenticode identity" });
+  }
+  const logical = normalizedAppName(candidate.appId ?? candidate.id);
+  const anchor = RESOLVED_LAUNCH_TRUST_ANCHORS[logical] ?? RESOLVED_LAUNCH_TRUST_ANCHORS[logical.replace(/-win32$/u, "")];
+  if (!anchor || !anchor.publisher.test(identity.publisher)) {
+    return Object.freeze({ ok: false, code: "LAUNCH_PUBLISHER_UNTRUSTED", message: "the resolved executable publisher is not in the bounded built-in trust anchor" });
+  }
+  return Object.freeze({ ok: true, candidate, identity, trustAnchor: Object.freeze({ kind: "win32-authenticode", publisher: identity.publisher, signer: identity.signer, detail: "valid Authenticode publisher matching the built-in app trust anchor" }) });
 }
 
 /** The exact catalog entry shape the human-admin validator accepts. */

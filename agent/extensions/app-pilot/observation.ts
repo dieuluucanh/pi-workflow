@@ -41,9 +41,11 @@ export function boundSnapshot<T extends { depth: number; text?: string; password
   return result;
 }
 /**
- * One model-visible UIA node. `id` is an opaque, view-generation-scoped handle and is
- * the only way the model may refer to the node later; the host keeps the mapping.
- * Labels/values are absent because the native projection is deliberately non-text.
+ * One model-visible semantic UIA node. `id` is an opaque, view-generation-scoped
+ * handle and the only way the model may refer to the node later; the host keeps
+ * the mapping. Bounded labels/roles/states/capabilities are exposed as untrusted
+ * presentation data under the semantic disclosure policy below; password and
+ * secret values are always redacted and never rendered.
  */
 export type ObservationNodeEntry = Readonly<{
   id: string;
@@ -52,12 +54,27 @@ export type ObservationNodeEntry = Readonly<{
   bounds: Rect | null;
   password: boolean;
   offscreen: boolean;
+  role?: string;
+  label?: string;
+  states?: readonly string[];
+  patterns?: readonly string[];
+  editable?: boolean;
+  readOnly?: boolean;
+  valueRedacted?: boolean;
 }>;
+
+/** Semantic observation disclosure policy (replaces the earlier non-text-only contract). */
+export const SEMANTIC_OBSERVATION_DISCLOSURE = Object.freeze({
+  version: 2,
+  exposes: Object.freeze(["role", "controlType", "boundedLabel", "bounds", "states", "patterns", "editable", "readOnly", "modal", "sceneRevision", "truncation"]),
+  redacts: Object.freeze(["password-values", "secret-values", "raw-process-handles", "raw-window-handles"]),
+  untrusted: true,
+} as const);
 
 export const OBSERVATION_PAGE_LIMITS = Object.freeze({ defaultLimit: 40, maxLimit: 120, minBudget: 256 });
 
 export interface ObservationPageOptions {
-  /** Case-insensitive substring matched against the control type only; never a label or value. */
+  /** Case-insensitive substring matched against bounded role/control type/label presentation data only; never a value. */
   query?: string;
   /** Offset into the filtered list. Invalid or stale offsets are clamped, never guessed. */
   cursor?: number;
@@ -88,7 +105,8 @@ const clampInt = (value: unknown, min: number, max: number, fallback: number): n
 
 export function matchesObservationQuery(entry: ObservationNodeEntry, query: string | undefined): boolean {
   const needle = query?.trim().toLowerCase();
-  return !needle || entry.controlType.toLowerCase().includes(needle);
+  if (!needle) return true;
+  return entry.controlType.toLowerCase().includes(needle) || (entry.role?.toLowerCase().includes(needle) ?? false) || (entry.label?.toLowerCase().includes(needle) ?? false);
 }
 
 /**
@@ -107,7 +125,11 @@ export function renderObservationPage(entries: readonly ObservationNodeEntry[], 
   let used = 0;
   while (index < matchedEntries.length && lines.length < limit) {
     const node = matchedEntries[index];
-    const line = `${node.id} ${node.controlType}@d${node.depth}${node.bounds ? ` ${node.bounds.x},${node.bounds.y} ${node.bounds.width}x${node.bounds.height}` : ""}${node.offscreen ? " offscreen" : ""}${node.password ? " password" : ""}`;
+    const safeLabel = node.label === undefined ? "" : ` "${node.label.slice(0, OBSERVATION_LIMITS.maxTextChars).replaceAll('"', "'")}"`;
+    const stateText = node.states && node.states.length > 0 ? ` [${node.states.join(",")}]` : "";
+    const capabilityText = node.patterns && node.patterns.length > 0 ? ` patterns=${node.patterns.join(",")}` : "";
+    const editableText = node.editable === true ? " editable" : node.readOnly === true ? " readonly" : "";
+    const line = `${node.id} ${node.role ? `${node.role}:` : ""}${node.controlType}@d${node.depth}${safeLabel}${node.bounds ? ` ${node.bounds.x},${node.bounds.y} ${node.bounds.width}x${node.bounds.height}` : ""}${stateText}${capabilityText}${editableText}${node.offscreen ? " offscreen" : ""}${node.password ? " password" : ""}${node.valueRedacted ? " value=redacted" : ""}`;
     // Always allow one line so a tiny budget cannot produce an empty, non-advancing page.
     if (lines.length > 0 && used + line.length + 2 > budget) break;
     lines.push(line);
@@ -131,9 +153,9 @@ export function renderObservationPage(entries: readonly ObservationNodeEntry[], 
 /* Explicit projection coverage                                        */
 /* ------------------------------------------------------------------ */
 
-export const OBSERVATION_COVERAGE_VERSION = 1 as const;
-/** Fields the non-text UIA projection never carries, by design. */
-export const OBSERVATION_OMITTED_FIELDS = Object.freeze(["name", "value", "states", "focused"] as const);
+export const OBSERVATION_COVERAGE_VERSION = 2 as const;
+/** Fields the bounded semantic projection never carries, by design (password/secret values and raw handles are always redacted). */
+export const OBSERVATION_OMITTED_FIELDS = Object.freeze(["raw-value-text", "raw-process-handles", "raw-window-handles", "password-values"] as const);
 export type ObservationCoverage = Readonly<{
   version: typeof OBSERVATION_COVERAGE_VERSION;
   schemaVersion: AppPilotUiObservation["version"];
@@ -143,13 +165,13 @@ export type ObservationCoverage = Readonly<{
   returned: number;
   matched: number;
   total: number;
-  /** Never projected: names, values, per-node states and per-node focus. */
+  /** Never projected: raw value text, raw process/window handles and password values. */
   omittedFields: readonly string[];
   /** Cut short by the native traversal budget. */
   truncatedFields: readonly string[];
   /** Could not be read at all because native traversal was blocked. */
   unavailableFields: readonly string[];
-  privacyCoverage: "non-text-uia-limited";
+  privacyCoverage: "bounded-semantic-uia-redacted";
 }>;
 
 /**
@@ -175,7 +197,7 @@ export function reportObservationCoverage(
     omittedFields: OBSERVATION_OMITTED_FIELDS,
     truncatedFields: Object.freeze(nativeTree === "truncated" ? ["native-tree-tail"] : []),
     unavailableFields: Object.freeze(nativeTree === "blocked" ? ["native-tree"] : []),
-    privacyCoverage: "non-text-uia-limited" as const,
+    privacyCoverage: "bounded-semantic-uia-redacted" as const,
   });
 }
 

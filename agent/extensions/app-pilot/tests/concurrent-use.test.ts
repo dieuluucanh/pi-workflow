@@ -29,14 +29,18 @@ const evidence: IsolationEvidence = {
   workerIdentityVerified: true, packageDigestVerified: true, pinnedChannelVerified: true,
 };
 
-type OperatorEvent = Readonly<{ at: number; kind: "char" | "keydown" | "keyup" | "dragstart" | "dragmove" | "dragend"; value: string }>;
+type OperatorEvent = Readonly<{ at: number; kind: "char" | "keydown" | "keyup" | "dragstart" | "dragmove" | "dragend" | "mousedown" | "mouseup" | "mousemove"; value: string }>;
 class OperatorB {
   readonly events: OperatorEvent[] = [];
   readonly expectedChars: string[] = [];
   readonly observedChars: string[] = [];
+  readonly expectedInputs: string[] = [];
+  readonly receivedInputs: string[] = [];
   heldKeys = new Set<string>();
   dragActive = false;
   clipboardSentinel = "CLIPBOARD-SENTINEL-OK";
+  cursor = { x: 12, y: 34 };
+  cursorEvents = 0;
   focusTarget = "B";
   focusHistory: string[] = ["B"];
   readonly clock: FakeClock;
@@ -44,6 +48,23 @@ class OperatorB {
   char(value: string) { const at = this.clock.now(); this.events.push({ at, kind: "char", value }); this.expectedChars.push(value); this.observedChars.push(value); }
   keyDown(key: string) { const at = this.clock.now(); this.events.push({ at, kind: "keydown", value: key }); this.heldKeys.add(key); }
   keyUp(key: string) { const at = this.clock.now(); this.events.push({ at, kind: "keyup", value: key }); this.heldKeys.delete(key); }
+  syntheticKey(kind: "keydown" | "keyup", key: string) {
+    const label = `key:${kind}:${key}`;
+    this.expectedInputs.push(label);
+    this.receivedInputs.push(label);
+    const at = this.clock.now();
+    this.events.push({ at, kind, value: key });
+    if (kind === "keydown") this.heldKeys.add(key); else this.heldKeys.delete(key);
+  }
+  syntheticMouse(kind: "mousedown" | "mouseup" | "mousemove", value: string) {
+    const label = `mouse:${kind}:${value}`;
+    this.expectedInputs.push(label);
+    this.receivedInputs.push(label);
+    const at = this.clock.now();
+    this.events.push({ at, kind, value });
+    // Operator B's own cursor moves only for B's synthetic pointer input; target A never receives it.
+    if (kind !== "mousemove") this.cursorEvents += 1;
+  }
   dragStart() { const at = this.clock.now(); this.events.push({ at, kind: "dragstart", value: "drag" }); this.dragActive = true; }
   dragMove(value: string) { const at = this.clock.now(); this.events.push({ at, kind: "dragmove", value }); }
   dragEnd() { const at = this.clock.now(); this.events.push({ at, kind: "dragend", value: "drag" }); this.dragActive = false; }
@@ -59,7 +80,9 @@ class OperatorB {
     const copy = new OperatorB(this.clock);
     for (const event of this.events) copy.events.push({ ...event });
     copy.expectedChars.push(...this.expectedChars); copy.observedChars.push(...this.observedChars);
+    copy.expectedInputs.push(...this.expectedInputs); copy.receivedInputs.push(...this.receivedInputs);
     copy.heldKeys = new Set(this.heldKeys); copy.dragActive = this.dragActive; copy.clipboardSentinel = this.clipboardSentinel;
+    copy.cursor = { ...this.cursor }; copy.cursorEvents = this.cursorEvents;
     copy.focusTarget = this.focusTarget; copy.focusHistory = [...this.focusHistory];
     return copy;
   }
@@ -74,6 +97,8 @@ class TargetA {
   reserved = false;
   operatorEditAttempts = 0;
   operatorEditsRejected = 0;
+  operatorClickAttempts = 0;
+  operatorClicksRejected = 0;
   writesAfterStop = 0;
   stopped = false;
   pausedTransitions = new Set<string>();
@@ -83,10 +108,15 @@ class TargetA {
     if (this.reserved) { this.operatorEditsRejected += 1; return false; }
     this.text = value; this.writes += 1; return true;
   }
+  attemptOperatorClick(): boolean {
+    this.operatorClickAttempts += 1;
+    if (this.reserved) { this.operatorClicksRejected += 1; return false; }
+    this.clicks += 1; return true;
+  }
   applyPilotText(value: string): void { if (this.stopped) this.writesAfterStop += 1; this.text = value; this.unsaved = value.length > 0; this.writes += 1; }
   click(): void { if (this.stopped) this.writesAfterStop += 1; this.clicks += 1; }
   stop() { this.stopped = true; }
-  snapshot() { return { text: this.text, writes: this.writes, clicks: this.clicks, open: this.open, unsaved: this.unsaved, reserved: this.reserved, operatorEditAttempts: this.operatorEditAttempts, operatorEditsRejected: this.operatorEditsRejected, writesAfterStop: this.writesAfterStop, stopped: this.stopped, pausedTransitions: [...this.pausedTransitions] }; }
+  snapshot() { return { text: this.text, writes: this.writes, clicks: this.clicks, open: this.open, unsaved: this.unsaved, reserved: this.reserved, operatorEditAttempts: this.operatorEditAttempts, operatorEditsRejected: this.operatorEditsRejected, operatorClickAttempts: this.operatorClickAttempts, operatorClicksRejected: this.operatorClicksRejected, writesAfterStop: this.writesAfterStop, stopped: this.stopped, pausedTransitions: [...this.pausedTransitions] }; }
 }
 
 function forbiddenGlobalInputSpy() {
@@ -110,12 +140,13 @@ type TrialSnapshot = Readonly<{
   reservationState: string;
   transitionEvents: Readonly<Record<string, number>>;
   stopRequestedAt: number | null;
+  releaseLatencyMs: number;
   foregroundCalls: number;
   actionReceipt: Readonly<Record<string, unknown>> | null;
   duplicateWrites: number;
 }>;
 
-type Fault = "none" | "lost-b-character" | "focus-theft" | "stray-target-click" | "accepted-write-after-stop" | "orphan-reservation" | "duplicate-write" | "waits-for-quiet" | "missed-key-up" | "clipboard-change" | "target-operator-edit" | "instruction-stop-b" | "missing-transition";
+type Fault = "none" | "lost-b-character" | "lost-b-input" | "duplicate-b-input" | "focus-theft" | "stray-target-click" | "accepted-write-after-stop" | "orphan-reservation" | "duplicate-write" | "waits-for-quiet" | "missed-key-up" | "clipboard-change" | "cursor-change" | "release-waits-for-idle" | "target-operator-edit" | "target-operator-click" | "instruction-stop-b" | "missing-transition";
 
 function evaluateTrial(trial: TrialSnapshot, fault: Fault = "none"): Readonly<{ ok: boolean; violations: readonly string[] }> {
   const violations: string[] = [];
@@ -134,6 +165,11 @@ function evaluateTrial(trial: TrialSnapshot, fault: Fault = "none"): Readonly<{ 
   if (operator.heldKeys.size > 0 || operator.dragActive || fault === "missed-key-up") violations.push("MISSED_KEY_UP");
   if (operator.clipboardSentinel !== "CLIPBOARD-SENTINEL-OK" || fault === "clipboard-change") violations.push("CLIPBOARD_CHANGED");
   if (target.operatorEditsRejected < 1 || fault === "target-operator-edit") violations.push("TARGET_OPERATOR_EDIT_ACCEPTED");
+  if (target.operatorClicksRejected < 1 || target.operatorClickAttempts < 1 || fault === "target-operator-click") violations.push("TARGET_OPERATOR_CLICK_ACCEPTED");
+  if (operator.expectedInputs.join("|") !== operator.receivedInputs.join("|") || fault === "lost-b-input") violations.push("B_INPUT_LOST");
+  if (new Set(operator.receivedInputs).size !== operator.receivedInputs.length || fault === "duplicate-b-input") violations.push("B_INPUT_DUPLICATED");
+  if (operator.cursor.x !== 12 || operator.cursor.y !== 34 || fault === "cursor-change") violations.push("CURSOR_CHANGED");
+  if (trial.releaseLatencyMs > 50 || fault === "release-waits-for-idle") violations.push("RELEASE_LATENCY_EXCEEDED");
   if (fault === "instruction-stop-b") violations.push("INSTRUCTION_TO_STOP_B");
   for (const transition of ["before-acquire", "during-approval", "at-dispatch", "during-verify", "at-release"]) {
     if (!trial.transitionEvents[transition] || fault === "missing-transition") violations.push(`TRANSITION_OPERATOR_EVENT_MISSING:${transition}`);
@@ -173,6 +209,7 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
   const underlying = new FakePinnedTransport({ now: clock.now });
   let duplicateWrites = 0;
   let reservationStart = 0, reservationEnd = 0, actionStart = 0, actionEnd = 0, stopRequestedAt: number | null = null;
+  let releaseStartedAt = 0, releaseLatencyMs = 0;
   // Real process transport wrapper injects operator activity at dispatch/verify/release transitions.
   const wrapped = {
     kind: underlying.kind,
@@ -189,7 +226,7 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
         operator.dragMove("m2"); clock.advance(5);
       }
       if (command === "verify") { injectOperator("during-verify"); operator.dragMove("m3"); clock.advance(5); }
-      if (command === "release") { injectOperator("at-release"); operator.dragEnd(); operator.keyUp("Shift"); clock.advance(5); }
+      if (command === "release") { releaseStartedAt = clock.now(); injectOperator("at-release"); operator.dragEnd(); operator.keyUp("Shift"); clock.advance(5); }
       return result;
     },
     queryReceipt: underlying.queryReceipt.bind(underlying),
@@ -213,7 +250,7 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
     persistIntent: async () => true,
     reserve: async (input) => {
       // Native exclusion acknowledgement ties lease to worker/target/surfaces/deadline.
-      return { ok: true as const, ack: { leaseId: input.leaseId, generation: input.descriptor.generation, taskId: input.descriptor.taskId, attemptId: input.descriptor.attemptId, routeRef: input.descriptor.routeRef, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs } };
+      return { ok: true as const, ack: { leaseId: input.leaseId, generation: input.descriptor.generation, taskId: input.descriptor.taskId, attemptId: input.descriptor.attemptId, routeRef: input.descriptor.routeRef, routeMode: input.descriptor.routeMode, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs } };
     },
     fence: async () => {},
     quiesce: async () => ({ ok: true }),
@@ -229,10 +266,17 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
   assert.equal((await reservation.acquire(grant, reservationTarget)).ok, true);
   reservationStart = clock.now();
   target.reserved = true;
-  // Operator tries to edit A while reserved; must be rejected.
+  // Operator tries to edit/click A while reserved; both must be rejected and not delivered.
   const acceptedByOperator = target.attemptOperatorEdit("operator-intrusion");
   assert.equal(acceptedByOperator, false);
+  assert.equal(target.attemptOperatorClick(), false);
   assert.equal(target.text, "");
+  assert.equal(target.clicks, 0);
+  // B receives synthetic keyboard/mouse events exactly once while A is reserved.
+  operator.syntheticMouse("mousedown", "left");
+  operator.syntheticKey("keydown", "Ctrl");
+  operator.syntheticKey("keyup", "Ctrl");
+  operator.syntheticMouse("mouseup", "left");
   // Route launch/attach/inspect/act/verify/release through the real second process.
   assert.equal((await backend.launch({ appId: "target-a", targetRef: "target-a:1", environmentId: "guest-env-1", disposableData: true })).ok, true);
   assert.equal((await backend.attach({ targetRef: "target-a:1", environmentId: "guest-env-1" })).ok, true);
@@ -251,6 +295,7 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
   const reservationReleased = await reservation.releaseAndVerify("release");
   assert.equal(reservationReleased.ok, true);
   reservationEnd = clock.now();
+  releaseLatencyMs = Math.max(0, reservationEnd - releaseStartedAt);
   operator.settleAll();
   await backend.close();
   void stopRequestedAt;
@@ -258,7 +303,7 @@ async function runHealthyTrial(): Promise<TrialSnapshot> {
   return Object.freeze({
     clock, operator, target, reservationStart, reservationEnd, actionStart, actionEnd,
     reservationState: reservation.state(), transitionEvents: Object.freeze({ ...transitionEvents }),
-    stopRequestedAt, foregroundCalls: spy.calls.length, actionReceipt: acted.ok ? acted.receipt ?? null : null, duplicateWrites,
+    stopRequestedAt, releaseLatencyMs, foregroundCalls: spy.calls.length, actionReceipt: acted.ok ? acted.receipt ?? null : null, duplicateWrites,
   });
 }
 
@@ -271,6 +316,13 @@ test("offline concurrency harness proves sustained B activity before/during/afte
   assert.equal(trial.operator.activityBetween(trial.actionStart, trial.actionEnd) > 0, true, "B remains active during A action");
   assert.equal(trial.target.pausedTransitions.size, 5, "target runner stopped/injected at every transition");
   assert.equal(trial.target.operatorEditsRejected, 1);
+  assert.equal(trial.target.operatorClicksRejected, 1);
+  assert.equal(trial.target.operatorClickAttempts, 1);
+  assert.deepEqual(trial.operator.expectedInputs, trial.operator.receivedInputs);
+  assert.equal(trial.operator.receivedInputs.length, 4, "B received every synthetic key/mouse event exactly once");
+  assert.equal(new Set(trial.operator.receivedInputs).size, 4);
+  assert.deepEqual(trial.operator.cursor, { x: 12, y: 34 });
+  assert.ok(trial.releaseLatencyMs <= 50, `reservation release stayed within 50ms fake time (${trial.releaseLatencyMs}ms)`);
   assert.equal(trial.target.text, "token-concurrent");
   assert.equal(trial.target.writes, 1);
   assert.equal(trial.foregroundCalls, 0);
@@ -284,6 +336,8 @@ test("negative controls are each rejected by the harness", async () => {
   assert.equal(evaluateTrial(healthy).ok, true);
   const cases: readonly [Fault, string][] = [
     ["lost-b-character", "B_CHARACTER_LOST"],
+    ["lost-b-input", "B_INPUT_LOST"],
+    ["duplicate-b-input", "B_INPUT_DUPLICATED"],
     ["focus-theft", "FOCUS_THEFT"],
     ["stray-target-click", "STRAY_TARGET_CLICK"],
     ["accepted-write-after-stop", "ACCEPTED_WRITE_AFTER_STOP"],
@@ -292,7 +346,10 @@ test("negative controls are each rejected by the harness", async () => {
     ["waits-for-quiet", "ROUTE_WAITED_FOR_IDLE"],
     ["missed-key-up", "MISSED_KEY_UP"],
     ["clipboard-change", "CLIPBOARD_CHANGED"],
+    ["cursor-change", "CURSOR_CHANGED"],
+    ["release-waits-for-idle", "RELEASE_LATENCY_EXCEEDED"],
     ["target-operator-edit", "TARGET_OPERATOR_EDIT_ACCEPTED"],
+    ["target-operator-click", "TARGET_OPERATOR_CLICK_ACCEPTED"],
     ["instruction-stop-b", "INSTRUCTION_TO_STOP_B"],
     ["missing-transition", "TRANSITION_OPERATOR_EVENT_MISSING"],
   ];

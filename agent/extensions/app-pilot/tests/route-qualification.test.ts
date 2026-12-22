@@ -114,7 +114,7 @@ test("route facts derive from named host sources with fixed window-root control 
   assert.equal(grantFacts.app, "notepad");
   assert.equal(grantFacts.targetRef, "notepad:42:1234:10");
   assert.equal(grantFacts.controlClass, "window-root");
-  assert.equal(grantFacts.controlVersion, "1");
+  assert.equal(grantFacts.controlVersion, String(LOCAL_SEMANTIC_PROTOCOL_VERSION));
   assert.equal(grantFacts.liveAuthority, true);
 
   // The verified manifest digest is exported by native-assets.ts and returned after validation.
@@ -167,7 +167,7 @@ test("per-target grant and observation updates keep window-root fixed and replac
   assert.equal(observedFacts.documentRef, documentRef);
   assert.equal(observedFacts.controlRef, controlRef);
   assert.equal(observedFacts.controlClass, "window-root", "observed editor controlType never replaces window-root");
-  assert.equal(observedFacts.controlVersion, "1");
+  assert.equal(observedFacts.controlVersion, String(LOCAL_SEMANTIC_PROTOCOL_VERSION));
   assert.equal(Object.hasOwn(observedFacts, "controlType"), false);
   assert.equal(JSON.stringify(observedFacts).includes("Edit"), false, "controlType stays diagnostic evidence, not a route fact");
 
@@ -240,14 +240,14 @@ test("denial detail carries bounded missing key fields and actual/mismatched fac
     assert.equal(detail.expected.state, "qualified");
     assert.equal(detail.actual.app, "notepad");
     assert.equal(detail.actual.controlClass, "window-root");
-    assert.equal(detail.actual.controlVersion, "1");
+    assert.equal(detail.actual.controlVersion, String(LOCAL_SEMANTIC_PROTOCOL_VERSION));
     assert.equal(detail.actual.hostBuild, DIGEST);
   }
 
   const ledger = ledgerFor("notepad");
   const mismatchFacts: RouteFacts = {
     hostBuild: OTHER_DIGEST, workerBuild: OTHER_DIGEST, os: "win32-x64", app: "notepad",
-    controlClass: "window-root", controlVersion: "1", exclusionMethod: "per-window-enablewindow",
+    controlClass: "window-root", controlVersion: String(LOCAL_SEMANTIC_PROTOCOL_VERSION), exclusionMethod: "per-window-enablewindow",
     liveAuthority: true, environmentId: "env-route", generation: "gen-route",
   };
   const mismatch = decideExecutionRoute(need("notepad", "notepad:42:1234:10"), mismatchFacts, ledger);
@@ -262,7 +262,7 @@ test("denial detail carries bounded missing key fields and actual/mismatched fac
 
   const noLive = decideExecutionRoute(need("notepad", "notepad:42:1234:10"), {
     hostBuild: DIGEST, workerBuild: DIGEST, os: "win32-x64", app: "notepad",
-    controlClass: "window-root", controlVersion: "1", exclusionMethod: "per-window-enablewindow",
+    controlClass: "window-root", controlVersion: String(LOCAL_SEMANTIC_PROTOCOL_VERSION), exclusionMethod: "per-window-enablewindow",
     liveAuthority: false, environmentId: "env-route", generation: "gen-route",
   }, ledger);
   assert.equal(noLive.allowed, false);
@@ -278,7 +278,7 @@ test("denial detail carries bounded missing key fields and actual/mismatched fac
   assert.equal(evidenceLedger.register(entryFor("notepad", { proof: { verified: true, observedAt: 1, evidenceRevision: "rev-1" } })).ok, true);
   const staleEvidence = decideExecutionRoute(need("notepad", "notepad:42:1234:10"), {
     hostBuild: DIGEST, workerBuild: DIGEST, os: "win32-x64", app: "notepad",
-    controlClass: "window-root", controlVersion: "1", exclusionMethod: "per-window-enablewindow",
+    controlClass: "window-root", controlVersion: String(LOCAL_SEMANTIC_PROTOCOL_VERSION), exclusionMethod: "per-window-enablewindow",
     liveAuthority: true, evidenceRevision: "rev-2", environmentId: "env-route", generation: "gen-route",
   }, evidenceLedger);
   assert.equal(staleEvidence.allowed, false);
@@ -291,7 +291,7 @@ test("denial detail carries bounded missing key fields and actual/mismatched fac
 
   const invalidContext = decideExecutionRoute(need("notepad", "notepad:42:1234:10"), {
     hostBuild: DIGEST, workerBuild: DIGEST, os: "win32-x64", app: "C:\\secret\\token.txt",
-    controlClass: "window-root", controlVersion: "1", exclusionMethod: "per-window-enablewindow",
+    controlClass: "window-root", controlVersion: String(LOCAL_SEMANTIC_PROTOCOL_VERSION), exclusionMethod: "per-window-enablewindow",
     liveAuthority: true, environmentId: "env-route", generation: "gen-route",
   }, ledger);
   assert.equal(invalidContext.allowed, false);
@@ -405,9 +405,9 @@ test("qualification loader loads the closed five-pair Notepad manifest and fails
     const loaded = loadRouteQualificationLedger(root);
     assert.equal(loaded.diagnostics.status, "loaded");
     assert.equal(loaded.diagnostics.reason, "ROUTE_QUALIFICATION_LOADED");
-    assert.equal(loaded.diagnostics.entryCount, 5);
+    assert.equal(loaded.diagnostics.entryCount, LOCAL_BACKEND_REQUIRED_QUALIFICATION_PAIRS.length);
     assert.equal(loaded.diagnostics.evidenceRevision, NOTEPAD_REVISION);
-    assert.equal(loaded.ledger.entries().length, 5);
+    assert.equal(loaded.ledger.entries().length, LOCAL_BACKEND_REQUIRED_QUALIFICATION_PAIRS.length);
     assert.deepEqual(loaded.manifest?.entries.map((entry) => ({ operation: entry.operation, semantics: entry.semantics })), LOCAL_BACKEND_REQUIRED_QUALIFICATION_PAIRS.map((pair) => ({ ...pair })));
     for (const entry of loaded.manifest?.entries ?? []) {
       assert.equal(entry.method, "local-uia");
@@ -477,7 +477,7 @@ test("qualification install is atomic, validates before writing and refuses repl
     assert.equal(newer.ok, true, newer.ok ? "" : newer.code);
     const reloaded = loadRouteQualificationLedger(agentDir);
     assert.equal(reloaded.diagnostics.evidenceRevision, "rev-2");
-    assert.equal(reloaded.diagnostics.entryCount, 5);
+    assert.equal(reloaded.diagnostics.entryCount, LOCAL_BACKEND_REQUIRED_QUALIFICATION_PAIRS.length);
     assert.equal(readRouteQualificationManifestSource(newerSource).ok, true);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -556,9 +556,8 @@ test("human-only route qualify command parses, requires confirmation and install
 
     await handler("diagnostics last", ctx);
     const exported = JSON.parse(ctx.ui.notices.at(-1));
-    assert.equal(exported.routeQualification.status, "loaded");
-    assert.equal(exported.routeQualification.entryCount, 5);
-    assert.equal(exported.routeQualification.evidenceRevision, NOTEPAD_REVISION);
+    assert.equal(exported.routeQualification, undefined, "the default local path does not read qualification manifests");
+    assert.equal(exported.localRouteSupport.status, "available", "local routes derive from verified native assets");
     assert.equal(JSON.stringify(exported).includes(root), false, "diagnostics remain path-free");
 
     // Replaying the same recorded trial is refused with the previous manifest intact.
@@ -576,13 +575,7 @@ test("full recorded Notepad entry set allows inspect-reserve-set-empty-text-comp
     await writeFixedManifest(root, notepadManifest());
     const loaded = loadRouteQualificationLedger(root);
     assert.equal(loaded.diagnostics.status, "loaded");
-    const expectedFlowPairs = [
-      { operation: "inspect", semantics: "inspect" },
-      { operation: "reserve", semantics: "lifecycle" },
-      { operation: "act-set-empty-text", semantics: "set-empty-text" },
-      { operation: "compare", semantics: "inspect" },
-      { operation: "verify", semantics: "inspect" },
-    ];
+    const expectedFlowPairs = LOCAL_BACKEND_REQUIRED_QUALIFICATION_PAIRS.map((pair) => ({ ...pair }));
     assert.deepEqual(
       loaded.manifest?.entries.map((entry) => ({ operation: entry.operation, semantics: entry.semantics })),
       expectedFlowPairs,
@@ -590,7 +583,7 @@ test("full recorded Notepad entry set allows inspect-reserve-set-empty-text-comp
     );
     const flowKeys = (loaded.manifest?.entries ?? []).map((entry) => supportKeyOf(entry));
     assert.equal(flowKeys.every((key) => typeof key === "string"), true);
-    assert.equal(new Set(flowKeys).size, 5, "each qualified-flow pair has a distinct exact support key");
+    assert.equal(new Set(flowKeys).size, expectedFlowPairs.length, "each qualified-flow pair has a distinct exact support key");
     for (const entry of loaded.manifest?.entries ?? []) {
       assert.equal(entry.controlClass, "window-root");
       assert.equal(entry.controlVersion, String(LOCAL_SEMANTIC_PROTOCOL_VERSION));

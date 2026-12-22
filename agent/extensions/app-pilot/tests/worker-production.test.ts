@@ -90,6 +90,9 @@ test("registered worker launch/observe/act/capture/stop flow uses only the isola
     assert.equal(launched.details.readiness, "executable");
     assert.ok(launched.details.executableOperations.includes("type"));
     assert.ok(launched.details.executableOperations.includes("setText"));
+    for (const unsupported of ["invoke", "setValue", "key", "close", "cancel"]) {
+      assert.ok(!launched.details.executableOperations.includes(unsupported));
+    }
     assert.equal(host.prompts.length, 1, "launch required explicit human disclosure/approval");
     assert.match(host.prompts[0].message, /isolated worker environment/u);
 

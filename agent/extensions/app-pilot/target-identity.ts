@@ -148,7 +148,7 @@ const PACKAGE_PUBLISHER = /^[^\x00-\x1f\x7f]{1,512}$/u;
 export function packageIdentityDigest(packageFullName: string, packageFamily: string, applicationUserModelId: string, packagePublisher: string): string {
   return createHash("sha256").update(`${APP_PILOT_PACKAGE_DIGEST_DOMAIN}\0${packageFullName}\0${packageFamily}\0${applicationUserModelId}\0${packagePublisher}`, "utf8").digest("hex");
 }
-const OPERATIONS = new Set(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "setText", "wait", "close", "detach", "navigate", "submit", "delete", "download"]);
+const OPERATIONS = new Set(["observe", "capture", "focus", "move", "click", "doubleClick", "rightClick", "drag", "scroll", "type", "chord", "setText", "invoke", "toggle", "select", "expand", "collapse", "setValue", "wait", "close", "detach", "navigate", "submit", "delete", "download"]);
 /** Operations a bounded fixture may never authorize; the consent policy refuses them too. */
 const FORBIDDEN_OPERATIONS = new Set(["shell", "configuration"]);
 const AUTHORIZE_SCOPE_DEFAULTS = Object.freeze({
@@ -196,6 +196,7 @@ function parseProbeProcess(value: unknown): TargetProbeProcess | TargetIdentityR
   if (kind === "packaged" && packagePresent === 3 && record.packagePublisher === "") return refusal("TARGET_PACKAGE_IDENTITY_INCOMPLETE", "probe packaged identity has no resolvable publisher");
   if (kind === "packaged" && packagePresent !== 4) return refusal("TARGET_PROBE_INVALID", "probe packaged identity is incomplete");
   if (kind !== "packaged" && packagePresent !== 0) return refusal("TARGET_PROBE_INVALID", "probe package identity fields require identityKind packaged");
+  if (record.elevated !== false) return refusal("TARGET_ELEVATION_UNVERIFIED", "the target must be verified as non-elevated");
   return Object.freeze({ processId: record.processId as number, processStartTime: record.processStartTime as string, processStartIso: record.processStartIso, executable: record.executable, ...(kind === "packaged" || kind === "win32" ? { identityKind: kind } : {}), ...(kind === "packaged" ? { packageFullName: record.packageFullName as string, packageFamily: record.packageFamily as string, applicationUserModelId: record.applicationUserModelId as string, packagePublisher: record.packagePublisher as string } : {}), windows: Object.freeze(windows) });
 }
 
@@ -324,6 +325,15 @@ public static class AppPilotTargetProbe {
 }
 '@
 }
+function Get-AppPilotInventoryImage([System.Diagnostics.Process]$ProcessRecord) {
+  # Unrelated system processes can have a null handle or exit during enumeration.
+  # Restrict this tolerance to inventory filtering. Exact target queries stay strict.
+  try {
+    $handle = $ProcessRecord.Handle
+    if ($null -eq $handle -or $handle -eq [IntPtr]::Zero) { return '' }
+    return [AppPilotTargetProbe]::ImagePath($handle)
+  } catch { return '' }
+}
 $records = New-Object System.Collections.Generic.List[object]
 $pkgByFamily = @{}
 foreach ($pkg in @(Get-AppxPackage -ErrorAction SilentlyContinue)) { $familyName = [string]$pkg.PackageFamilyName; if ($familyName -and -not $pkgByFamily.ContainsKey($familyName)) { $pkgByFamily[$familyName] = [string]$pkg.Publisher } }
@@ -331,14 +341,14 @@ $processes = @()
 if ($env:APP_PILOT_PROBE_PID) { $processes = @(Get-Process -Id ([int]$env:APP_PILOT_PROBE_PID) -ErrorAction SilentlyContinue) }
 elseif ($env:APP_PILOT_PROBE_EXE) {
   $target = [string]$env:APP_PILOT_PROBE_EXE
-  $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $candidate = [AppPilotTargetProbe]::ImagePath($_.Handle); $candidate -and [string]::Equals($candidate, $target, [StringComparison]::OrdinalIgnoreCase) })
+  $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $candidate = Get-AppPilotInventoryImage $_; $candidate -and [string]::Equals($candidate, $target, [StringComparison]::OrdinalIgnoreCase) })
 }
 elseif ($env:APP_PILOT_PROBE_ALL) {
   $visible = @([AppPilotTargetProbe]::VisiblePids())
   $excluded = @('node.exe','pi.exe','pi-desktop.exe','windowsterminal.exe','conhost.exe','cmd.exe','powershell.exe','pwsh.exe')
   $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
     if (-not ($visible -contains [uint32]$_.Id)) { return $false }
-    $image = [AppPilotTargetProbe]::ImagePath($_.Handle); if (-not $image) { return $false }
+    $image = Get-AppPilotInventoryImage $_; if (-not $image) { return $false }
     $name = [System.IO.Path]::GetFileName($image)
     if (-not $name -or ($excluded -contains $name.ToLowerInvariant())) { return $false }
     return -not [AppPilotTargetProbe]::Elevated([uint32]$_.Id)
@@ -408,7 +418,6 @@ export function boundedAttachCandidates(records: readonly unknown[]): { ok: true
   for (const record of records) {
     const parsed = parseProbeProcess(record);
     if ("code" in parsed) return parsed;
-    if ((record as Record<string, unknown>).elevated !== false) return refusal("TARGET_ELEVATION_UNVERIFIED", "target elevation could not be verified; attach refused");
     for (const window of parsed.windows) {
       const appId = targetAppId({ executable: parsed.executable } as TargetIdentity);
       candidates.push(Object.freeze({ label: `${appId} pid ${parsed.processId} hwnd ${window.windowHandle}`.slice(0, 200), appId, kind: parsed.identityKind ?? "win32", processId: parsed.processId, processStartUtcTicks: parsed.processStartTime, windowHandle: window.windowHandle, elevated: false, ...(parsed.packageFamily ? { packageFamily: parsed.packageFamily } : {}), ...(parsed.applicationUserModelId ? { applicationUserModelId: parsed.applicationUserModelId } : {}), ...(parsed.packagePublisher ? { packagePublisher: parsed.packagePublisher } : {}) }));

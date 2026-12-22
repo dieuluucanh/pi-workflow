@@ -11,7 +11,7 @@ internal sealed record SignedInputPayload([property: JsonPropertyName("operation
 /// <summary>Consumes only a verifier-admitted, exact v2 input command. Guardian remains independent.</summary>
 internal static class AuthenticatedInputDispatcher
 {
-    internal static InputResult Dispatch(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire, IGuardianInputBinding? guardian = null, IInputPlatform? platform = null)
+    internal static InputResult Dispatch(AuthenticatedGrantVerifier verifier, AuthenticatedGrantVerifier.GrantWire wire, IGuardianInputBinding? guardian = null, IInputPlatform? platform = null, IPostconditionProbe? postcondition = null)
     {
         if (!verifier.TryGetLiveAdmission(out var live) || live is null || !Equals(live, wire) || wire.Purpose != "input" || wire.Operation != "input") return new(InputDelivery.NotDelivered, "NO_LIVE_INPUT_GRANT");
         SignedInputPayload payload;
@@ -29,7 +29,7 @@ internal static class AuthenticatedInputDispatcher
         var authorization = new AuthenticatedInputAuthorization(verifier, wire, request);
         // Expected validation errors are exclusively before delivery. NativeInput handles
         // failures after crossing the platform delivery boundary as uncertain outcomes.
-        try { return new NativeInput(authorization, platform, guardian).Execute(request); }
+        try { return new NativeInput(authorization, platform, guardian, postcondition).Execute(request); }
         catch (InvalidOperationException) { return new(InputDelivery.NotDelivered, "NATIVE_INPUT_BLOCKED"); }
     }
 }

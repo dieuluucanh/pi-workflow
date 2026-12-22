@@ -134,7 +134,7 @@ function cooperativeDriver(events: string[] = [], options: CooperativeDriverOpti
       state.reserved = true; state.disabled = true;
       return { ok: true as const, ack: {
         leaseId: input.leaseId, generation: input.descriptor.generation, taskId: input.descriptor.taskId, attemptId: input.descriptor.attemptId,
-        routeRef: input.descriptor.routeRef, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId,
+        routeRef: input.descriptor.routeRef, routeMode: input.descriptor.routeMode, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId,
         coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs,
       } };
     },
@@ -151,7 +151,7 @@ function cooperativeDriver(events: string[] = [], options: CooperativeDriverOpti
   return { driver, events, state };
 }
 
-function setupToolHost(options: Readonly<{ qualified?: boolean; launchCatalog?: any; launchProcess?: any; port?: CooperativePortOptions; driver?: CooperativeDriverOptions }> = {}) {
+function setupToolHost(options: Readonly<{ qualified?: boolean; launchCatalog?: any; launchProcess?: any; launchPackaged?: any; port?: CooperativePortOptions; driver?: CooperativeDriverOptions }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-row7-dispatch-"));
   const agentDir = path.join(root, "agent");
   const settingsPaths = { global: path.join(agentDir, "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
@@ -186,7 +186,7 @@ function setupToolHost(options: Readonly<{ qualified?: boolean; launchCatalog?: 
     settingsPaths,
     helperPath,
     executableDigest: DIGEST,
-    nativeAssetManifestDigest: DIGEST,
+    ...(options.qualified === false ? {} : { nativeAssetManifestDigest: DIGEST }),
     reservationDriver: reservation.driver,
     localSemanticPort: () => { counters.portFactories += 1; return fake.port; },
     spawnProcess: (() => { counters.foregroundSpawns += 1; throw new Error("foreground helper must not spawn on the local semantic route"); }) as never,
@@ -195,6 +195,7 @@ function setupToolHost(options: Readonly<{ qualified?: boolean; launchCatalog?: 
     targetProbe: async () => [target],
     ...(options.launchCatalog ? { launchCatalog: options.launchCatalog } : {}),
     ...(options.launchProcess ? { launchProcess: options.launchProcess } : {}),
+    ...(options.launchPackaged ? { launchPackaged: options.launchPackaged } : {}),
   });
   extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on(name: string, callback: Function) { events[name] = callback; }, appendEntry() {} } as never);
   return { root, agentDir, tools, commands, events, ctx, counters, port: fake, reservation, dispose() { rmSync(root, { recursive: true, force: true }); } };
@@ -205,7 +206,8 @@ test("qualified existing-local observe uses the lazy local semantic worker with 
   try {
     // Passive status/report/attach must never construct or spawn the semantic worker.
     const status = await host.tools.app_pilot_status.execute("status", {}, undefined, undefined, host.ctx);
-    assert.equal(status.details.diagnostics.routeQualification.status, "loaded");
+    assert.equal(status.details.diagnostics.localRouteSupport.status, "available");
+    assert.equal(status.details.diagnostics.routeQualification, undefined, "default path ignores qualification manifests");
     await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
     const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(selected.details.status, "ok", selected.content[0].text);
@@ -325,7 +327,7 @@ test("unqualified runtime and stock Notepad with no live manifest spawn no seman
   assert.equal(runtime.reservationStatus().state, "idle");
 });
 
-test("unqualified app_pilot_launch keeps CONCURRENT_USE_UNSUPPORTED, creates no process and points to select_target", async () => {
+test("zero-setup app_pilot_launch resolves the catalog, refuses an already-running packaged instance with zero creation and points to select_target", async () => {
   const FAMILY = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
   const AUMID = `${FAMILY}!App`;
   const FULL_NAME = "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe";
@@ -343,14 +345,21 @@ test("unqualified app_pilot_launch keeps CONCURRENT_USE_UNSUPPORTED, creates no 
     async proveStopped() { return true; },
   };
   let created = 0;
-  const host = setupToolHost({ launchCatalog: catalog, launchProcess });
+  const launchPackaged = {
+    async running() { return { processId: 9200, processStartUtcTicks: "638000000000000000" }; },
+    async activate() { created += 1; throw new Error("already-running fixture must not activate"); },
+    async inspect() { return undefined; },
+    async windows() { return []; },
+    async stop() {},
+    async proveStopped() { return true; },
+  };
+  const host = setupToolHost({ launchCatalog: catalog, launchProcess, launchPackaged });
   try {
     const launched = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(launched.details.status, "blocked");
-    assert.equal(launched.details.code, "CONCURRENT_USE_UNSUPPORTED");
+    assert.equal(launched.details.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
     assert.equal(launched.details.delivery, "none");
-    assert.match(String(launched.details.nextAction), /qualified isolated worker environment/u);
-    assert.match(launched.content[0].text, /No qualified existing-local observation\/control route is available/u);
+    assert.match(launched.content[0].text, /already running|select_target/u);
     assert.equal(created, 0, "launch creates no process");
     assert.equal(host.counters.foregroundSpawns, 0, "launch activates/spawns nothing");
     assert.equal(host.counters.portFactories, 0, "launch starts no semantic worker");
@@ -426,22 +435,26 @@ test("registered observe + setText routes literal text through the local semanti
 
     const before = host.port.state.value;
     const callsBeforeTyping = host.port.state.calls.length;
+    // Physical typing/chords are foreground-takeover actions: without an active step authorizing
+    // that foreground action they refuse before any helper/focus/input and never substitute setText.
     const typed = await host.tools.app_pilot_input.execute("input", { action: "type", text: "must-not-appear" }, undefined, undefined, host.ctx);
     assert.equal(typed.details.status, "blocked");
-    assert.equal(typed.details.code, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING");
+    assert.equal(typed.details.code, "FOREGROUND_APPROVAL_REQUIRED");
     assert.equal(typed.details.delivery, "none");
-    assert.match(String(typed.details.nextAction), /setText|keyboard|type/u);
+    assert.match(typed.content[0].text, /foreground/u);
     assert.equal(host.port.state.value, before, "physical typing refusal leaves the document untouched");
     const chorded = await host.tools.app_pilot_input.execute("input", { action: "chord", chord: ["CTRL", "A"] }, undefined, undefined, host.ctx);
     assert.equal(chorded.details.status, "blocked");
-    assert.equal(chorded.details.code, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING");
+    assert.equal(chorded.details.code, "FOREGROUND_APPROVAL_REQUIRED");
     assert.equal(chorded.details.delivery, "none");
     assert.equal(host.port.state.value, before);
     assert.equal(host.port.state.calls.length, callsBeforeTyping, "physical type/chord dispatch no semantic work");
     assert.equal(host.port.state.calls.filter((call) => call === "act-set-empty-text").length, 1, "no substituted value assignment for physical typing");
     assert.equal(host.counters.foregroundSpawns, 0);
     assert.doesNotMatch(host.tools.app_pilot_status.promptGuidelines.join("\n"), /Never ask the human to pre-open it/u);
-    assert.match(host.tools.app_pilot_launch.promptGuidelines.join("\n"), /qualified isolated worker environment/u);
+    assert.match(host.tools.app_pilot_launch.promptGuidelines.join("\n"), /auto-resolve|select_target/u);
+    assert.doesNotMatch(host.tools.app_pilot_status.promptGuidelines.join("\n"), /apps add|route qualify|worker environment active|worker-environments\.json|route-qualification\.json|profile-setup/u);
+    assert.match(host.tools.app_pilot_status.promptGuidelines.join("\n"), /Zero setup|no configuration, manifest, worker or environment flag/u);
     await host.tools.app_pilot_stop.execute("stop", {}, undefined, undefined, host.ctx);
     for (let i = 0; i < 100 && host.port.state.closed === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(host.port.state.closed, 1, "worker cleanup closes the semantic port");
@@ -461,6 +474,13 @@ test("simple blank-Notepad setText task verifies exact token once, open/unsaved 
     assert.equal(observed.details.observation.password, false);
     assert.equal(observed.details.observation.modal, false);
     const token = "AP-BLANK-NOTEPAD-ONCE";
+    const latest = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+    assert.equal(latest.details.status, "ok");
+    for (const stale of [{ viewId: observed.details.viewId }, { viewId: latest.details.viewId, nodeId: "other-editor" }]) {
+      const blocked = await host.tools.app_pilot_input.execute("input", { action: "setText", text: token, ...stale }, undefined, undefined, host.ctx);
+      assert.equal(blocked.details.code, "REFRESH_REQUIRED");
+      assert.equal(host.port.state.actCalls, 0);
+    }
     const input = await host.tools.app_pilot_input.execute("input", { action: "setText", text: token }, undefined, undefined, host.ctx);
     assert.equal(input.details.status, "ok", input.content[0].text);
     assert.equal(input.details.verified, true);
@@ -503,10 +523,8 @@ test("simple blank-Notepad setText task verifies exact token once, open/unsaved 
     const callsBeforeTyping = host.port.state.calls.length;
     const typed = await host.tools.app_pilot_input.execute("input", { action: "type", text: token }, undefined, undefined, host.ctx);
     const chorded = await host.tools.app_pilot_input.execute("input", { action: "chord", chord: ["CTRL", "S"] }, undefined, undefined, host.ctx);
-    assert.equal(typed.details.code, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING");
-    assert.equal(chorded.details.code, "TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING");
-    assert.equal(typed.details.delivery, "none");
-    assert.equal(chorded.details.delivery, "none");
+    assert.equal(typed.details.code, "REFRESH_REQUIRED");
+    assert.equal(chorded.details.code, "REFRESH_REQUIRED");
     assert.equal(host.port.state.value, token);
     assert.equal(host.port.state.calls.length, callsBeforeTyping, "physical typing refusal performs no semantic work");
     assert.equal(host.port.state.saves, 0);
@@ -566,7 +584,9 @@ test("blank-Notepad setText refuses non-empty, ambiguous, stale and reverted edi
       assert.equal((await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx)).details.status, "ok");
       assert.equal((await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx)).details.status, "ok");
       const refused = await host.tools.app_pilot_input.execute("input", { action: "setText", text: "REVERTED-TOKEN" }, undefined, undefined, host.ctx);
-      assert.equal(refused.details.status, "blocked");
+      assert.equal(refused.details.status, "uncertain");
+      assert.equal(refused.details.delivery, "uncertain");
+      assert.match(refused.content[0].text, /Do not repeat the write/u);
       assert.equal(refused.details.code, "LOCAL_TEXT_VERIFICATION_FAILED");
       assert.equal(host.port.state.value, "", "the reverted document remains unchanged");
       assert.equal(host.port.state.actCalls, 1, "verification failure never replays the write");

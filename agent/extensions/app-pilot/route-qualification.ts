@@ -32,6 +32,8 @@ import {
   type SupportEntry,
 } from "./execution-route.ts";
 import { LOCAL_SEMANTIC_PROTOCOL_VERSION } from "./local-protocol.ts";
+import { LOCAL_ROUTE_OPERATIONS, localRouteForOperation, type RouteMode } from "./local-route-mapping.ts";
+import { NATIVE_CAPABILITIES, WINDOWS_X64_PLATFORM, selectNativePlatform, type NativeCapability } from "./native-platforms.ts";
 import type { ReservationDriver } from "./target-reservation.ts";
 
 export const ROUTE_QUALIFICATION_VERSION = 1 as const;
@@ -46,12 +48,20 @@ export const LOCAL_BACKEND_REQUIRED_QUALIFICATION_PAIRS = Object.freeze([
   Object.freeze({ operation: "act-set-empty-text", semantics: "set-empty-text" }),
   Object.freeze({ operation: "compare", semantics: "inspect" }),
   Object.freeze({ operation: "verify", semantics: "inspect" }),
+  Object.freeze({ operation: "invoke", semantics: "invoke" }),
+  Object.freeze({ operation: "toggle", semantics: "toggle" }),
+  Object.freeze({ operation: "select", semantics: "select" }),
+  Object.freeze({ operation: "expand-collapse", semantics: "expand-collapse" }),
+  Object.freeze({ operation: "set-value", semantics: "set-value" }),
+  Object.freeze({ operation: "act-scroll", semantics: "scroll" }),
+  Object.freeze({ operation: "read", semantics: "read" }),
+  Object.freeze({ operation: "act-wait", semantics: "wait" }),
 ] as const);
 export const LOCAL_ROUTE_CONTROL_CLASS = "window-root" as const;
 export const LOCAL_ROUTE_CONTROL_VERSION = String(LOCAL_SEMANTIC_PROTOCOL_VERSION);
 /** Explicitly unverified build sentinel; it never matches a qualified support entry. */
 export const ROUTE_BUILD_UNVERIFIED = "native-assets-unverified" as const;
-export const ROUTE_EXCLUSION_METHODS = ["per-window-enablewindow", "cooperative-fixture", "none"] as const;
+export const ROUTE_EXCLUSION_METHODS = ["provider-preserving-shield", "per-window-enablewindow", "cooperative-fixture", "none"] as const;
 export type RouteExclusionMethod = (typeof ROUTE_EXCLUSION_METHODS)[number];
 
 const FIELD = /^[A-Za-z0-9_.:+/-]{1,160}$/u;
@@ -79,7 +89,7 @@ export type RouteObservationEvidence = Readonly<{
 /** The reservation driver's own host-declared exclusion capability. */
 export function exclusionMethodForDriver(driver?: Pick<ReservationDriver, "exclusionMethod"> | undefined): RouteExclusionMethod {
   const method = driver?.exclusionMethod;
-  return method === "per-window-enablewindow" || method === "cooperative-fixture" || method === "none" ? method : "none";
+  return method === "provider-preserving-shield" || method === "per-window-enablewindow" || method === "cooperative-fixture" || method === "none" ? method : "none";
 }
 
 /** Host build/worker build fact: only the verified manifest digest is accepted. */
@@ -127,16 +137,22 @@ export function deriveLocalRouteFacts(input: LocalRouteFactsInput): RouteFacts {
   const hostBuild = verifiedBuildFact(input.manifestDigest);
   const os = typeof input.os === "string" && FIELD.test(input.os) ? input.os.slice(0, 160) : `${process.platform}-${process.arch}`;
   const app = typeof input.appId === "string" && FIELD.test(input.appId) ? input.appId.slice(0, 160) : "unknown";
-  const targetRef = input.targetRef !== undefined
-    ? (typeof input.targetRef === "string" && FIELD.test(input.targetRef) ? input.targetRef.slice(0, 160) : "runtime:target")
-    : input.target ? routeTargetRef(input.target) : undefined;
+  let targetRef: string | undefined;
+  if (input.targetRef !== undefined) {
+    targetRef = typeof input.targetRef === "string" && FIELD.test(input.targetRef) ? input.targetRef.slice(0, 160) : "runtime:target";
+  } else if (input.target) {
+    targetRef = routeTargetRef(input.target);
+  }
   const documentRef = boundedField(input.documentRef, "documentRef");
   const controlRef = boundedField(input.controlRef, "controlRef");
-  const exclusionMethod = input.reservationDriver !== undefined
-    ? exclusionMethodForDriver(input.reservationDriver)
-    : input.exclusionMethod !== undefined && (ROUTE_EXCLUSION_METHODS as readonly string[]).includes(input.exclusionMethod)
-      ? input.exclusionMethod
-      : "none";
+  let exclusionMethod: RouteExclusionMethod;
+  if (input.reservationDriver !== undefined) {
+    exclusionMethod = exclusionMethodForDriver(input.reservationDriver);
+  } else if (input.exclusionMethod !== undefined && (ROUTE_EXCLUSION_METHODS as readonly string[]).includes(input.exclusionMethod)) {
+    exclusionMethod = input.exclusionMethod;
+  } else {
+    exclusionMethod = "none";
+  }
   const generation = typeof input.generation === "string" && FIELD.test(input.generation) ? input.generation.slice(0, 160) : input.generation;
   const environmentId = typeof input.environmentId === "string" && FIELD.test(input.environmentId) ? input.environmentId.slice(0, 160) : undefined;
   const evidenceRevision = typeof input.evidenceRevision === "string" && FIELD.test(input.evidenceRevision) ? input.evidenceRevision.slice(0, 160) : undefined;
@@ -206,6 +222,105 @@ export function routeFactsForGrant(input: GrantRouteFactsInput): Partial<RouteFa
 
 export function updateRouteFactsForGrant(authority: Pick<ExecutionRouteAuthority, "updateFacts">, input: GrantRouteFactsInput): void {
   authority.updateFacts(routeFactsForGrant(input));
+}
+
+/** Runtime-derived local route support. Never an operator-installed manifest or digest-keyed table. */
+export type LocalRouteSupportDiagnostics = Readonly<{
+  source: "runtime-native-assets";
+  status: "available" | "unavailable";
+  reason: string;
+  platform: string;
+  capabilities: readonly string[];
+  protocolVersion: number;
+  modes: Readonly<Record<RouteMode, readonly string[]>>;
+}>;
+
+export type RuntimeLocalRouteSupportInput = Readonly<{
+  /** Verified manifest digest from validateNativeBundle; missing/invalid leaves every route refused. */
+  manifestDigest?: string;
+  /** Capabilities returned by validateNativeBundle; absent uses the selector descriptor for a test host. */
+  capabilities?: readonly string[];
+  os?: string;
+  platform?: string;
+  arch?: string;
+  protocolVersion?: number;
+}>;
+
+const EMPTY_MODES: Readonly<Record<RouteMode, readonly string[]>> = Object.freeze({ "background-uia": Object.freeze([]), "foreground-takeover": Object.freeze([]) });
+const NATIVE_CAPABILITY_SET: readonly string[] = NATIVE_CAPABILITIES;
+
+function requiredNativeCapability(operation: string, semantics: string, mode: RouteMode): NativeCapability | undefined {
+  if (operation === "capture") return "capture";
+  if (operation === "launch") return "launch";
+  if (mode === "foreground-takeover") return "input";
+  if (mode === "background-uia" || semantics === "inspect" || semantics === "set-empty-text" || operation === "reserve") return "observe";
+  return undefined;
+}
+
+/**
+ * Build the closed runtime-derived local support ledger from verified native asset
+ * capabilities, the native-platforms selector descriptor, host OS/arch and the local
+ * semantic protocol version. A missing/tampered digest or unsupported platform yields
+ * an empty ledger, so every route refuses rather than falling back to a file or env.
+ */
+export function createRuntimeLocalRouteSupport(input: RuntimeLocalRouteSupportInput = {}): Readonly<{ ledger: ExecutionRouteLedger; diagnostics: LocalRouteSupportDiagnostics }> {
+  const os = typeof input.os === "string" && FIELD.test(input.os) ? input.os : `${process.platform}-${process.arch}`;
+  const [osPlatform, osArch] = os.includes("-") ? os.split("-", 2) : [input.platform ?? process.platform, input.arch ?? process.arch];
+  const platform = input.platform ?? osPlatform ?? process.platform;
+  const arch = input.arch ?? osArch ?? process.arch;
+  const protocolVersion = input.protocolVersion ?? WINDOWS_X64_PLATFORM.protocol;
+  const ledger = new ExecutionRouteLedger();
+  const unavailable = (reason: string, capabilities: readonly string[] = []): Readonly<{ ledger: ExecutionRouteLedger; diagnostics: LocalRouteSupportDiagnostics }> => Object.freeze({
+    ledger,
+    diagnostics: Object.freeze({ source: "runtime-native-assets" as const, status: "unavailable" as const, reason, platform: `${platform}-${arch}`, capabilities: Object.freeze([...capabilities]), protocolVersion, modes: EMPTY_MODES }),
+  });
+  const selection = selectNativePlatform({ platform, arch, protocol: protocolVersion });
+  if (!selection.available) return unavailable(selection.code);
+  const descriptor = selection.descriptor;
+  if (LOCAL_SEMANTIC_PROTOCOL_VERSION < 1) return unavailable("LOCAL_SEMANTIC_PROTOCOL_UNSUPPORTED");
+  const hostBuild = verifiedBuildFact(input.manifestDigest);
+  if (hostBuild === ROUTE_BUILD_UNVERIFIED) return unavailable("NATIVE_ASSET_UNVERIFIED");
+  const requested = input.capabilities === undefined ? descriptor.capabilities : input.capabilities.filter((item): item is NativeCapability => NATIVE_CAPABILITY_SET.includes(item));
+  const capabilities = descriptor.capabilities.filter((item) => requested.includes(item));
+  if (!capabilities.length) return unavailable("NATIVE_CAPABILITIES_UNAVAILABLE");
+  const availableByMode: Record<RouteMode, string[]> = { "background-uia": [], "foreground-takeover": [] };
+  const evidenceRevision = `runtime-local-v${String(LOCAL_SEMANTIC_PROTOCOL_VERSION)}`;
+  for (const operation of LOCAL_ROUTE_OPERATIONS) {
+    const mapping = localRouteForOperation(operation);
+    if (!mapping) continue;
+    const required = requiredNativeCapability(mapping.operation, mapping.semantics, mapping.mode);
+    // Zero-setup local app launch is host-owned process resolution/creation; it is
+    // qualified by the verified native bundle/platform rather than a helper capability.
+    if (mapping.operation !== "launch" && (!required || !capabilities.includes(required))) continue;
+    // The reservation driver is the live host exclusion fact; accept every closed host method
+    // here so the authority match never depends on a pre-installed qualification file.
+    for (const exclusionMethod of ROUTE_EXCLUSION_METHODS) {
+      const registered = ledger.register({
+        method: "local-uia",
+        hostBuild,
+        workerBuild: hostBuild,
+        os,
+        app: "*",
+        controlClass: LOCAL_ROUTE_CONTROL_CLASS,
+        controlVersion: LOCAL_ROUTE_CONTROL_VERSION,
+        operation: mapping.operation,
+        semantics: mapping.semantics,
+        exclusionMethod,
+        state: "qualified",
+        proof: Object.freeze({ verified: true, observedAt: 0, evidenceRevision }),
+      });
+      if (!registered.ok) throw new TypeError(`runtime local route entry refused: ${registered.code}`);
+    }
+    if (!availableByMode[mapping.mode].includes(operation)) availableByMode[mapping.mode].push(operation);
+  }
+  const modes = Object.freeze({
+    "background-uia": Object.freeze(availableByMode["background-uia"].slice().sort()),
+    "foreground-takeover": Object.freeze(availableByMode["foreground-takeover"].slice().sort()),
+  });
+  return Object.freeze({
+    ledger,
+    diagnostics: Object.freeze({ source: "runtime-native-assets" as const, status: "available" as const, reason: "RUNTIME_LOCAL_CAPABILITIES_VERIFIED", platform: `${platform}-${arch}`, capabilities: Object.freeze([...capabilities]), protocolVersion, modes }),
+  });
 }
 
 /** Validate observed editor evidence; controlType is diagnostics evidence, never a support key. */
@@ -373,7 +488,7 @@ export function loadRouteQualificationLedger(agentDir: string): RouteQualificati
 /** Read and validate one human-supplied manifest file before any install or confirmation. */
 export function readRouteQualificationManifestSource(sourcePath: string): RouteQualificationSourceResult {
   if (typeof sourcePath !== "string" || !sourcePath.trim()) return { ok: false, code: "ROUTE_QUALIFICATION_SOURCE_INVALID" };
-  let sourceInfo;
+  let sourceInfo: ReturnType<typeof statSync>;
   try { sourceInfo = statSync(sourcePath); } catch { return { ok: false, code: "ROUTE_QUALIFICATION_SOURCE_MISSING" }; }
   if (!sourceInfo.isFile()) return { ok: false, code: "ROUTE_QUALIFICATION_SOURCE_INVALID" };
   if (sourceInfo.size > ROUTE_QUALIFICATION_MAX_MANIFEST_BYTES) return { ok: false, code: "ROUTE_QUALIFICATION_MANIFEST_TOO_LARGE" };

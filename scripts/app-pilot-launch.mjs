@@ -27,6 +27,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { appPilotSettingsPaths, readAppPilotConfig } from "../agent/extensions/app-pilot/config.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const APP_PILOT_INDEX = path.join(ROOT, "agent", "extensions", "app-pilot", "index.ts");
@@ -145,7 +146,7 @@ export async function checkReadiness({
   if (!exists(APP_PILOT_INDEX)) errors.push(`The AppPilot extension entry is missing from this worktree (${APP_PILOT_INDEX}).`);
   if (!pi || (!pi.command && !pi.prefix?.length)) errors.push("The Pi CLI was not found. Install it or set PI_CLI to the CLI entry.");
   if (pi?.source === "PATH" || pi?.source === "pi.cmd") notes.push("Pi CLI resolved from PATH.");
-  if (!exists(NATIVE_HELPER)) errors.push("The packaged AppPilot helper is missing. Build the native bundle (see step 6) before launching.");
+  if (!exists(NATIVE_HELPER)) errors.push("The packaged AppPilot helper is missing. Build the native bundle with `npm run build:native` in agent/extensions/app-pilot before launching.");
   if (!exists(NATIVE_JOURNAL_HOST)) errors.push("The packaged AppPilot journal host is missing. Build the native bundle before launching.");
 
   let buildId;
@@ -161,31 +162,34 @@ export async function checkReadiness({
 
   const settingsPath = path.join(agentDir, "settings.json");
   const settings = readJson(settingsPath);
-  if (settings === undefined) errors.push(`No readable Pi settings file at ${settingsPath}. Run: node scripts/app-pilot-profile-setup.mjs --setup --apply`);
-  else {
-    const section = settings?.workflow?.appPilot;
-    if (!section || typeof section !== "object" || Array.isArray(section)) {
-      errors.push("AppPilot is not enabled. Run: node scripts/app-pilot-profile-setup.mjs --setup --apply");
-    } else if (section.enabled !== true) {
-      errors.push("AppPilot is present but not enabled. Run: node scripts/app-pilot-profile-setup.mjs --setup --apply");
-    } else if (section.mode !== "beta") {
-      errors.push('AppPilot is enabled but not in beta mode. Add "mode": "beta" to workflow.appPilot (step 1 setup does this).');
-    }
-    const projectPath = path.join(cwd, ".pi", "settings.json");
-    const project = readJson(projectPath);
-    if (project?.workflow && Object.hasOwn(project.workflow, "appPilot")) {
-      errors.push(`The project at ${cwd} carries its own workflow.appPilot; launch from a neutral directory instead.`);
-    }
-    const vision = section?.vision;
-    if (vision && typeof vision === "object") {
-      const auth = readJson(path.join(agentDir, "auth.json"));
-      if (providerCredentialPresent(auth, vision.provider)) {
-        notes.push(`Vision broker credential present for '${vision.provider}'.`);
-      } else {
-        errors.push(`The vision broker provider '${vision.provider}' has no stored credential in this profile. Capture requires a credentialed broker; without one it refuses with VISION_UNCONFIGURED.`);
-      }
+  const projectPath = path.join(cwd, ".pi", "settings.json");
+  const project = readJson(projectPath);
+  if (project?.workflow && Object.hasOwn(project.workflow, "appPilot")) {
+    errors.push(`The project at ${cwd} carries its own workflow.appPilot; launch from a neutral directory instead.`);
+  } else {
+    // Zero-setup local posture is the schema 5 default: a missing settings file is fine.
+    const resolved = readAppPilotConfig(appPilotSettingsPaths(cwd, agentDir));
+    if (!resolved.ok) {
+      errors.push(`AppPilot configuration is invalid: ${resolved.error}.`);
     } else {
-      notes.push("No vision broker configured; capture/describe will refuse with VISION_UNCONFIGURED.");
+      const value = resolved.config.value;
+      if (!value.enabled || value.mode === "off") {
+        errors.push('AppPilot is disabled in global settings; set workflow.appPilot.enabled true or remove "mode": "off" to use the zero-setup local default.');
+      } else {
+        notes.push(`AppPilot zero-setup configuration resolved: enabled, mode=${value.mode}.`);
+      }
+      const section = settings?.workflow?.appPilot;
+      const vision = section?.vision ?? value.vision;
+      if (vision && typeof vision === "object") {
+        const auth = readJson(path.join(agentDir, "auth.json"));
+        if (providerCredentialPresent(auth, vision.provider)) {
+          notes.push(`Vision broker credential present for '${vision.provider}'.`);
+        } else {
+          errors.push(`The configured vision broker provider '${vision.provider}' has no stored credential in this profile; remove the optional broker config to use the active image-capable model, or add the credential.`);
+        }
+      } else {
+        notes.push("No vision broker configured; capture/describe use the active image-capable model automatically, and text-only models refuse visual-only actions.");
+      }
     }
   }
   return { ok: errors.length === 0, errors, notes, buildId, pi: pi?.source ?? "unknown", settingsPath };

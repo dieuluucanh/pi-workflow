@@ -1,165 +1,364 @@
 using System.Buffers.Binary;
-using System.Runtime.InteropServices;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace AppPilot.Helper;
 
+internal sealed record ReservationWatchdogRequest(
+    [property: JsonPropertyName("version")] int Version,
+    [property: JsonPropertyName("owner")] string Owner,
+    [property: JsonPropertyName("sequence")] int Sequence,
+    [property: JsonPropertyName("command")] string Command,
+    [property: JsonPropertyName("leaseId")] string LeaseId,
+    [property: JsonPropertyName("actionDigest")] string ActionDigest,
+    [property: JsonPropertyName("deadlineMonoMs")] long DeadlineMonoMs,
+    [property: JsonPropertyName("ttlMs")] long TtlMs,
+    [property: JsonPropertyName("target")] ReservationExclusionTarget Target,
+    [property: JsonPropertyName("binding")] ReservationWatchdogBinding Binding,
+    [property: JsonPropertyName("surfaceSet")] string[] SurfaceSet,
+    [property: JsonPropertyName("disableTarget")] bool DisableTarget = false);
+
+internal sealed record ReservationWatchdogResponse(
+    [property: JsonPropertyName("version")] int Version,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("code")] string Code,
+    [property: JsonPropertyName("sequence")] int Sequence,
+    [property: JsonPropertyName("command")] string Command,
+    [property: JsonPropertyName("payload")] object? Payload = null);
+
 /// <summary>
-/// Independent reservation watchdog. It owns only the reversible per-window state
-/// it changed, restores that state on release/fence/expiry/pipe-close and never
-/// enables a window the application had already disabled by itself.
+/// Independent reservation watchdog state machine. It owns only a process-local
+/// provider-preserving target shield; it never calls EnableWindow, so restoration can
+/// never re-enable a window the application disabled itself or alter a replacement
+/// owner's window. Expiry uses a monotonic clock independent of the host's wall clock.
 /// </summary>
-internal static class ReservationWatchdog
+internal sealed class ReservationWatchdogEngine : IDisposable
 {
     internal const int Version = 1;
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool EnableWindow(IntPtr hWnd, bool enable);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool IsWindow(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr hWnd);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    internal const long MaxLeaseTtlMs = 60_000;
+    private static readonly JsonSerializerOptions Json = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
+    private static readonly string[] Commands = ["reserve", "heartbeat", "release", "fence", "status"];
 
-    private sealed record Target([property: JsonPropertyName("app")] string App, [property: JsonPropertyName("processId")] int ProcessId,
-        [property: JsonPropertyName("processStartUtcTicks")] string ProcessStartUtcTicks, [property: JsonPropertyName("windowHandle")] string WindowHandle);
-    private sealed record Request([property: JsonPropertyName("version")] int Version, [property: JsonPropertyName("owner")] string Owner,
-        [property: JsonPropertyName("sequence")] int Sequence, [property: JsonPropertyName("command")] string Command,
-        [property: JsonPropertyName("leaseId")] string LeaseId, [property: JsonPropertyName("actionDigest")] string ActionDigest,
-        [property: JsonPropertyName("deadlineMonoMs")] long DeadlineMonoMs, [property: JsonPropertyName("target")] Target Target,
-        [property: JsonPropertyName("surfaceSet")] string[] SurfaceSet, [property: JsonPropertyName("disableTarget")] bool DisableTarget = false);
-    private sealed record Response([property: JsonPropertyName("version")] int Version, [property: JsonPropertyName("status")] string Status,
-        [property: JsonPropertyName("code")] string Code, [property: JsonPropertyName("sequence")] int Sequence,
-        [property: JsonPropertyName("command")] string Command, [property: JsonPropertyName("payload")] object? Payload = null);
-    private sealed class Owned
+    private sealed class OwnedLease
     {
         internal required string LeaseId { get; init; }
         internal required string ActionDigest { get; init; }
-        internal required string TargetIdentity { get; init; }
-        internal required IntPtr Handle { get; init; }
-        internal required int ProcessId { get; init; }
-        internal required string ProcessStartUtcTicks { get; init; }
-        internal required bool PreviousEnabled { get; init; }
-        internal required bool ChangedByWatchdog { get; init; }
+        internal required ReservationWatchdogBinding Binding { get; init; }
+        internal required ReservationExclusionTarget Target { get; init; }
+        internal required IReservationExclusionGuard Guard { get; init; }
         internal required string[] Surfaces { get; init; }
-        internal required long ExpiresAtMonoMs { get; init; }
+        internal required string TargetIdentity { get; init; }
+        internal required string TargetRef { get; init; }
+        internal required string Digest { get; init; }
+        internal required bool PreviousEnabled { get; init; }
+        internal long ExpiresAtMonoMs { get; set; }
+        internal long DeadlineWallMs { get; set; }
     }
-    private static readonly JsonSerializerOptions Json = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
-    internal static async Task<int> RunAsync(Stream input, Stream output)
+    private readonly Func<long> _monotonicMs;
+    private readonly Func<long> _wallMs;
+    private readonly Func<ReservationExclusionTarget, TargetCheck> _verifyTarget;
+    private readonly Func<ReservationExclusionTarget, IReservationExclusionGuard> _guardFactory;
+    private OwnedLease? _owned;
+    private int _lastSequence;
+    private string? _pendingExpiryCode;
+    private string? _expiredLeaseId;
+    private string? _expiredBindingKey;
+    private bool _restoreUncertain;
+
+    internal ReservationWatchdogEngine(
+        Func<long> monotonicMs,
+        Func<long> wallMs,
+        Func<ReservationExclusionTarget, TargetCheck> verifyTarget,
+        Func<ReservationExclusionTarget, IReservationExclusionGuard> guardFactory)
     {
-        Owned? owned = null;
-        int lastSequence = 0;
-        try
+        _monotonicMs = monotonicMs;
+        _wallMs = wallMs;
+        _verifyTarget = verifyTarget;
+        _guardFactory = guardFactory;
+    }
+
+    internal static long DefaultMonotonicMs() => (long)(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
+    internal bool HasOwned => _owned is not null;
+    internal bool EmergencyStopRequested => _owned is { Guard.EmergencyStop.IsCompleted: true };
+
+    internal ReservationWatchdogResponse Handle(ReservationWatchdogRequest request)
+    {
+        if (request.Version != Version) return Deny(request, "PROTOCOL_VERSION_MISMATCH");
+        if (!LocalSemanticProtocol.Hex(request.Owner, 32) || !LocalSemanticProtocol.SafePositive(request.Sequence) || request.Sequence <= _lastSequence) return Deny(request, "SEQUENCE_INVALID");
+        if (request.Command is null || !Commands.Contains(request.Command, StringComparer.Ordinal)) return Deny(request, "UNKNOWN_COMMAND");
+        if (!LocalSemanticProtocol.Hex(request.LeaseId, 64) || !LocalSemanticProtocol.Hex(request.ActionDigest, 64)) return Deny(request, "LEASE_BINDING_REQUIRED");
+        if (request.Target is null || !LocalSemanticProtocol.Text(request.Target.App, 256) || !LocalSemanticProtocol.SafePositive(request.Target.ProcessId) ||
+            !LocalSemanticProtocol.Ticks(request.Target.ProcessStartUtcTicks, out _) || !LocalSemanticProtocol.Handle(request.Target.WindowHandle, out _))
+            return Deny(request, "TARGET_INVALID");
+        if (!ValidBinding(request.Binding)) return Deny(request, "BINDING_INVALID");
+        if (!ValidSurfaces(request.SurfaceSet)) return Deny(request, "SURFACES_INVALID");
+        if (!LocalSemanticProtocol.SafePositive(request.TtlMs, MaxLeaseTtlMs) || !LocalSemanticProtocol.SafePositive(request.DeadlineMonoMs, 9_007_199_254_740_991L)) return Deny(request, "DEADLINE_INVALID");
+        _lastSequence = request.Sequence;
+        if (request.DisableTarget) return Deny(request, "ENABLEWINDOW_EXCLUSION_FORBIDDEN");
+        long nowMono = _monotonicMs();
+        long wallNow = _wallMs();
+        Tick(nowMono);
+        if (request.Command == "status")
         {
-            while (await NativeWire.ReadFrame(input, 16 * 1024) is { } bytes)
+            if (_pendingExpiryCode is not null)
             {
-                Response response;
-                try
-                {
-                    using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
-                    var request = doc.RootElement.Deserialize<Request>(Json) ?? throw new InvalidOperationException("WATCHDOG_REQUEST_INVALID");
-                    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    if (owned is not null && owned.ExpiresAtMonoMs <= now)
-                    {
-                        var expired = Restore(owned);
-                        owned = null;
-                        if (request.Command == "status") { await WriteResponse(output, new Response(Version, "ok", expired ? "EXPIRED_RESTORED" : "EXPIRY_RESTORE_UNCERTAIN", request.Sequence, request.Command, new { reserved = false })); continue; }
-                    }
-                    response = Handle(request, ref owned, now, ref lastSequence);
-                }
-                catch (JsonException) { response = new Response(Version, "denied", "REQUEST_INVALID", 0, "unknown"); }
-                catch (InvalidOperationException ex) when (LocalSemanticProtocol.Text(ex.Message, 64)) { response = new Response(Version, "denied", ex.Message, 0, "unknown"); }
-                await WriteResponse(output, response);
+                string code = _pendingExpiryCode;
+                _pendingExpiryCode = null;
+                return new ReservationWatchdogResponse(Version, "ok", code, request.Sequence, request.Command, new { reserved = false });
             }
-            return 0;
+            if (_restoreUncertain && _owned is null)
+                return new ReservationWatchdogResponse(Version, "error", "RESTORE_UNCERTAIN", request.Sequence, request.Command, new { reserved = false });
+            return new ReservationWatchdogResponse(Version, "ok", _owned is null ? "IDLE" : "RESERVED", request.Sequence, request.Command, new { reserved = _owned is not null });
         }
-        catch (IOException) { return 0; }
-        catch (InvalidDataException) { return 4; }
-        finally { if (owned is not null) Restore(owned); }
-    }
-
-    private static Response Handle(Request request, ref Owned? owned, long now, ref int lastSequence)
-    {
-        if (request.Version != Version) return new Response(Version, "denied", "PROTOCOL_VERSION_MISMATCH", request.Sequence, request.Command);
-        if (LocalSemanticProtocol.Hex(request.Owner, 32) is false || !LocalSemanticProtocol.SafePositive(request.Sequence) || request.Sequence <= lastSequence) return new Response(Version, "denied", "SEQUENCE_INVALID", request.Sequence, request.Command);
-        if (request.Command is not ("reserve" or "heartbeat" or "release" or "fence" or "status")) return new Response(Version, "denied", "UNKNOWN_COMMAND", request.Sequence, request.Command);
-        if (!LocalSemanticProtocol.Hex(request.LeaseId, 64) || !LocalSemanticProtocol.Hex(request.ActionDigest, 64)) return new Response(Version, "denied", "LEASE_BINDING_REQUIRED", request.Sequence, request.Command);
-        if (request.Target is null || !LocalSemanticProtocol.Handle(request.Target.WindowHandle, out long hwnd) || !LocalSemanticProtocol.Ticks(request.Target.ProcessStartUtcTicks, out _) || !LocalSemanticProtocol.SafePositive(request.Target.ProcessId))
-            return new Response(Version, "denied", "TARGET_INVALID", request.Sequence, request.Command);
-        lastSequence = request.Sequence;
-        if (request.Command == "status") return new Response(Version, "ok", owned is null ? "IDLE" : "RESERVED", request.Sequence, request.Command, new { reserved = owned is not null });
         if (request.Command == "reserve")
         {
-            if (owned is not null) return new Response(Version, "denied", "RESERVATION_BUSY", request.Sequence, request.Command);
-            if (request.DeadlineMonoMs <= now || request.DeadlineMonoMs - now > 60_000) return new Response(Version, "denied", "DEADLINE_INVALID", request.Sequence, request.Command);
-            var handle = new IntPtr(hwnd);
-            if (!IsWindow(handle)) return new Response(Version, "denied", "APPROVED_TARGET_WINDOW_NOT_FOUND", request.Sequence, request.Command);
-            GetWindowThreadProcessId(handle, out uint pid);
-            if (pid != request.Target.ProcessId) return new Response(Version, "denied", "APPROVED_TARGET_IDENTITY_MISMATCH", request.Sequence, request.Command);
-            string identity = LocalSemanticProtocol.TargetIdentity(new LocalSemanticTargetDto(request.Target.App, request.Target.ProcessId, request.Target.ProcessStartUtcTicks, request.Target.WindowHandle));
-            bool previouslyEnabled = IsWindowEnabled(handle);
-            bool changed = false;
-            if (request.DisableTarget)
+            if (_restoreUncertain) return Deny(request, "RESERVATION_RESTORE_UNCERTAIN");
+            if (_owned is not null) return Deny(request, "RESERVATION_BUSY");
+            if (request.DeadlineMonoMs <= wallNow) return Deny(request, "DEADLINE_INVALID");
+            TargetCheck check;
+            try { check = _verifyTarget(request.Target); }
+            catch { check = new TargetCheck(false, false, "APPROVED_TARGET_IDENTITY_MISMATCH"); }
+            if (!check.Valid) return Deny(request, check.Code ?? "APPROVED_TARGET_IDENTITY_MISMATCH");
+            IReservationExclusionGuard? guard;
+            try { guard = _guardFactory(request.Target); }
+            catch { return Deny(request, "LOCAL_EXCLUSION_FAILED"); }
+            if (guard is null) return Deny(request, "LOCAL_EXCLUSION_FAILED");
+            string armCode;
+            bool armed;
+            try { armed = guard.Arm(out armCode); }
+            catch { armed = false; armCode = "LOCAL_EXCLUSION_FAILED"; }
+            if (!armed)
             {
-                if (!previouslyEnabled) return new Response(Version, "denied", "LOCAL_TARGET_ALREADY_DISABLED", request.Sequence, request.Command);
-                if (!EnableWindow(handle, false)) return new Response(Version, "denied", "LOCAL_EXCLUSION_FAILED", request.Sequence, request.Command);
-                // The return value describes the previous state; read the actual state independently.
-                if (IsWindowEnabled(handle)) { EnableWindow(handle, true); return new Response(Version, "denied", "LOCAL_EXCLUSION_UNVERIFIED", request.Sequence, request.Command); }
-                changed = true;
+                try { guard.Dispose(); } catch { }
+                return Deny(request, LocalSemanticProtocol.Text(armCode, 64) ? armCode : "LOCAL_EXCLUSION_FAILED");
             }
-            owned = new Owned
+            string identity = LocalSemanticProtocol.TargetIdentity(new LocalSemanticTargetDto(request.Target.App, request.Target.ProcessId, request.Target.ProcessStartUtcTicks, request.Target.WindowHandle));
+            string targetRef = $"{request.Target.App}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{request.Target.WindowHandle}";
+            string digest = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}:{ReservationExclusionPolicy.Method}");
+            string previousState = check.Enabled ? "enabled" : "disabled";
+            var owned = new OwnedLease
             {
-                LeaseId = request.LeaseId, ActionDigest = request.ActionDigest, TargetIdentity = identity, Handle = handle,
-                ProcessId = request.Target.ProcessId, ProcessStartUtcTicks = request.Target.ProcessStartUtcTicks,
-                PreviousEnabled = previouslyEnabled, ChangedByWatchdog = changed,
-                Surfaces = request.SurfaceSet ?? ["window"], ExpiresAtMonoMs = request.DeadlineMonoMs
+                LeaseId = request.LeaseId, ActionDigest = request.ActionDigest, Binding = request.Binding, Target = request.Target,
+                Guard = guard, Surfaces = request.SurfaceSet.ToArray(), TargetIdentity = identity, TargetRef = targetRef, Digest = digest,
+                PreviousEnabled = check.Enabled, ExpiresAtMonoMs = nowMono + request.TtlMs, DeadlineWallMs = request.DeadlineMonoMs,
             };
-            return new Response(Version, "ok", "RESERVATION_RESERVED", request.Sequence, request.Command, new
+            _owned = owned;
+            _pendingExpiryCode = null;
+            _expiredLeaseId = null;
+            _expiredBindingKey = null;
+            return new ReservationWatchdogResponse(Version, "ok", "RESERVATION_RESERVED", request.Sequence, request.Command, new
             {
-                leaseId = owned.LeaseId, targetIdentity = owned.TargetIdentity, expiresAtMonoMs = owned.ExpiresAtMonoMs,
-                surfaces = owned.Surfaces, previousState = owned.PreviousEnabled ? "enabled" : "disabled",
-                ownedChanges = owned.ChangedByWatchdog ? new[] { new { kind = "window-disable", @ref = request.Target.WindowHandle, previousState = "enabled", surfaces = owned.Surfaces, digest = LocalSemanticProtocol.Sha256Hex($"{request.Target.WindowHandle}:{request.Target.ProcessId}:{request.Target.ProcessStartUtcTicks}") } } : Array.Empty<object>()
+                leaseId = owned.LeaseId,
+                targetIdentity = owned.TargetIdentity,
+                targetRef = owned.TargetRef,
+                generation = owned.Binding.Generation,
+                taskId = owned.Binding.TaskId,
+                attemptId = owned.Binding.AttemptId,
+                routeRef = owned.Binding.RouteRef,
+                routeMode = owned.Binding.RouteMode,
+                environmentId = owned.Binding.EnvironmentId,
+                expiresAtMonoMs = owned.DeadlineWallMs,
+                ttlMs = owned.ExpiresAtMonoMs - nowMono,
+                surfaces = owned.Surfaces,
+                previousState,
+                ownedChanges = new[]
+                {
+                    new { kind = "target-shield", @ref = owned.Target.WindowHandle, previousState, surfaces = owned.Surfaces, digest = owned.Digest }
+                },
+                exclusionMethod = ReservationExclusionPolicy.Method,
+                enableWindowUsed = false,
             });
         }
-        if (owned is null || owned.LeaseId != request.LeaseId || owned.ActionDigest != request.ActionDigest) return new Response(Version, "denied", "LEASE_SCOPE_MISMATCH", request.Sequence, request.Command);
+        if (!MatchesOwnedInstance(request))
+        {
+            string bindingKey = BindingKey(request.Binding, request.Target, request.SurfaceSet);
+            if (_expiredLeaseId == request.LeaseId && _expiredBindingKey == bindingKey) return Deny(request, "LEASE_EXPIRED");
+            return Deny(request, "LEASE_SCOPE_MISMATCH");
+        }
+        var current = _owned!;
         if (request.Command == "heartbeat")
         {
-            if (request.DeadlineMonoMs <= now) { Restore(owned); owned = null; return new Response(Version, "denied", "LEASE_EXPIRED", request.Sequence, request.Command); }
-            owned = new Owned { LeaseId = owned.LeaseId, ActionDigest = owned.ActionDigest, TargetIdentity = owned.TargetIdentity, Handle = owned.Handle, ProcessId = owned.ProcessId, ProcessStartUtcTicks = owned.ProcessStartUtcTicks, PreviousEnabled = owned.PreviousEnabled, ChangedByWatchdog = owned.ChangedByWatchdog, Surfaces = owned.Surfaces, ExpiresAtMonoMs = request.DeadlineMonoMs };
-            return new Response(Version, "ok", "HEARTBEAT_ACCEPTED", request.Sequence, request.Command, new { reserved = true, expiresAtMonoMs = owned.ExpiresAtMonoMs });
+            if (request.DeadlineMonoMs <= wallNow || request.TtlMs <= 0)
+            {
+                RestoreOwned("expiry");
+                return Deny(request, "LEASE_EXPIRED");
+            }
+            current.ExpiresAtMonoMs = nowMono + request.TtlMs;
+            current.DeadlineWallMs = request.DeadlineMonoMs;
+            return new ReservationWatchdogResponse(Version, "ok", "HEARTBEAT_ACCEPTED", request.Sequence, request.Command, new { reserved = true, expiresAtMonoMs = current.DeadlineWallMs });
         }
         if (request.Command == "fence")
         {
-            bool restored = owned.ChangedByWatchdog ? Restore(owned) : true;
-            owned = null;
-            return new Response(Version, restored ? "ok" : "error", restored ? "FENCED_RESTORED" : "FENCE_RESTORE_UNCERTAIN", request.Sequence, request.Command, new { released = restored, verified = restored, targetUsable = restored, heldInput = false });
+            var restored = RestoreOwned("fence");
+            if (!restored.Verified)
+                return new ReservationWatchdogResponse(Version, "error", "FENCE_RESTORE_UNCERTAIN", request.Sequence, request.Command,
+                    new { released = false, verified = false, targetUsable = false, heldInput = false });
+            return new ReservationWatchdogResponse(Version, "ok", "FENCED_RESTORED", request.Sequence, request.Command,
+                new { released = true, verified = true, targetUsable = restored.TargetUsable, heldInput = restored.HeldInput });
         }
         if (request.Command == "release")
         {
-            bool restored = owned.ChangedByWatchdog ? Restore(owned) : true;
-            bool targetUsable = restored && IsWindow(owned.Handle);
-            owned = null;
-            return new Response(Version, restored ? "ok" : "error", restored ? "RELEASED_RESTORED" : "RELEASE_UNCERTAIN", request.Sequence, request.Command, new { released = restored, verified = restored, targetUsable, heldInput = false });
+            var restored = RestoreOwned("release");
+            if (!restored.Verified)
+                return new ReservationWatchdogResponse(Version, "error", "RELEASE_UNCERTAIN", request.Sequence, request.Command,
+                    new { released = false, verified = false, targetUsable = false, heldInput = false });
+            TargetCheck usable;
+            try { usable = _verifyTarget(current.Target); }
+            catch { usable = new TargetCheck(false, false, "APPROVED_TARGET_IDENTITY_MISMATCH"); }
+            if (!usable.Valid)
+                return new ReservationWatchdogResponse(Version, "error", "RELEASED_TARGET_REPLACED", request.Sequence, request.Command,
+                    new { released = true, verified = true, targetUsable = false, heldInput = false });
+            if (!restored.TargetUsable)
+                return new ReservationWatchdogResponse(Version, "error", "RELEASE_UNCERTAIN", request.Sequence, request.Command,
+                    new { released = false, verified = false, targetUsable = false, heldInput = false });
+            return new ReservationWatchdogResponse(Version, "ok", "RELEASED_RESTORED", request.Sequence, request.Command,
+                new { released = true, verified = true, targetUsable = true, heldInput = false });
         }
-        return new Response(Version, "denied", "UNKNOWN_COMMAND", request.Sequence, request.Command);
+        return Deny(request, "UNKNOWN_COMMAND");
     }
 
-    private static bool Restore(Owned owned)
+    /// <summary>Independent monotonic expiry restoration; safe to call while waiting on the owner pipe.</summary>
+    internal bool Tick(long? monotonicNowMs = null)
     {
-        if (!owned.ChangedByWatchdog || !owned.PreviousEnabled) return true;
-        if (!IsWindow(owned.Handle)) return true;
-        GetWindowThreadProcessId(owned.Handle, out uint pid);
-        if (pid != owned.ProcessId) return false;
+        if (_owned is null) return false;
+        long now = monotonicNowMs ?? _monotonicMs();
+        if (now >= _owned.ExpiresAtMonoMs)
+        {
+            RestoreOwned("expiry");
+            return true;
+        }
+        return false;
+    }
+
+    internal bool CheckTarget()
+    {
+        if (_owned is null) return false;
+        bool usable;
+        try { usable = _owned.Guard.VerifyTargetUsable(); }
+        catch { usable = false; }
+        if (usable) return false;
+        RestoreOwned("target-lost");
+        return true;
+    }
+
+    /// <summary>Owner pipe closed or watchdog is terminating: restore only state this watchdog owns.</summary>
+    internal bool OnPipeClosed()
+    {
+        if (_owned is null) return true;
+        var restored = RestoreOwned("pipe-close");
+        return restored.Verified;
+    }
+
+    private ExclusionRestoreResult RestoreOwned(string reason)
+    {
+        var owned = _owned;
+        if (owned is null) return new ExclusionRestoreResult(true, true, false, null);
+        _owned = null;
+        ExclusionRestoreResult result;
+        try { result = owned.Guard.Restore(); }
+        catch { result = new ExclusionRestoreResult(false, false, false, "EXCLUSION_RESTORE_UNCERTAIN"); }
+        try { owned.Guard.Dispose(); } catch { }
+        if (!result.Verified) _restoreUncertain = true;
+        if (reason is "expiry" or "target-lost")
+        {
+            _expiredLeaseId = owned.LeaseId;
+            _expiredBindingKey = BindingKey(owned.Binding, owned.Target, owned.Surfaces);
+            _pendingExpiryCode = result.Verified
+                ? (reason == "expiry" ? "EXPIRED_RESTORED" : "TARGET_LOST_RESTORED")
+                : "EXPIRY_RESTORE_UNCERTAIN";
+        }
+        return result;
+    }
+
+    private bool MatchesOwnedInstance(ReservationWatchdogRequest request) => _owned is { } owned &&
+        owned.LeaseId == request.LeaseId && owned.ActionDigest == request.ActionDigest &&
+        BindingEquals(owned.Binding, request.Binding) && TargetEquals(owned.Target, request.Target) &&
+        owned.Surfaces.SequenceEqual(request.SurfaceSet, StringComparer.Ordinal);
+
+    private static bool BindingEquals(ReservationWatchdogBinding a, ReservationWatchdogBinding b) =>
+        a.TaskId == b.TaskId && a.AttemptId == b.AttemptId && a.Generation == b.Generation &&
+        a.RouteRef == b.RouteRef && a.RouteMode == b.RouteMode && a.EnvironmentId == b.EnvironmentId;
+
+    private static bool TargetEquals(ReservationExclusionTarget a, ReservationExclusionTarget b) =>
+        a.App == b.App && a.ProcessId == b.ProcessId && a.ProcessStartUtcTicks == b.ProcessStartUtcTicks && a.WindowHandle == b.WindowHandle;
+
+    private static bool ValidBinding(ReservationWatchdogBinding? binding) =>
+        binding is not null && LocalSemanticProtocol.Text(binding.TaskId, 160) && LocalSemanticProtocol.Text(binding.AttemptId, 160) &&
+        LocalSemanticProtocol.Text(binding.Generation, 160) && LocalSemanticProtocol.Text(binding.RouteRef, 160) &&
+        binding.RouteMode is "background-uia" or "foreground-takeover" && LocalSemanticProtocol.Text(binding.EnvironmentId, 160);
+
+    private static bool ValidSurfaces(string[]? surfaces)
+    {
+        if (surfaces is null || surfaces.Length is 0 or > 32) return false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string surface in surfaces)
+            if (!LocalSemanticProtocol.Text(surface, 64) || !seen.Add(surface)) return false;
+        return true;
+    }
+
+    private static string BindingKey(ReservationWatchdogBinding binding, ReservationExclusionTarget target, string[] surfaces) =>
+        string.Join("|", binding.TaskId, binding.AttemptId, binding.Generation, binding.RouteRef, binding.RouteMode, binding.EnvironmentId,
+            target.App, target.ProcessId, target.ProcessStartUtcTicks, target.WindowHandle, string.Join(",", surfaces));
+
+    private static ReservationWatchdogResponse Deny(ReservationWatchdogRequest request, string code) =>
+        new(Version, "denied", code, request.Sequence, request.Command);
+
+    internal static async Task<int> RunAsync(Stream input, Stream output)
+    {
+        using var engine = new ReservationWatchdogEngine(
+            DefaultMonotonicMs,
+            () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            ReservationTargetVerify,
+            target => new TargetExclusionGuard(target));
         try
         {
-            using var process = System.Diagnostics.Process.GetProcessById(owned.ProcessId);
-            if (!LocalSemanticProtocol.Ticks(owned.ProcessStartUtcTicks, out long expected) || process.StartTime.ToUniversalTime().Ticks != expected) return false;
+            Task<byte[]?>? readTask = null;
+            while (true)
+            {
+                readTask ??= NativeWire.ReadFrame(input, 16 * 1024);
+                while (!readTask.IsCompleted)
+                {
+                    var wait = Task.WhenAny(readTask, Task.Delay(25));
+                    _ = await wait;
+                    engine.Tick();
+                    engine.CheckTarget();
+                    if (engine.EmergencyStopRequested)
+                    {
+                        engine.OnPipeClosed();
+                        return 0;
+                    }
+                    if (readTask.IsCompleted) break;
+                }
+                byte[]? bytes = await readTask;
+                readTask = null;
+                if (bytes is null) break;
+                ReservationWatchdogResponse response;
+                try
+                {
+                    using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 10, AllowDuplicateProperties = false });
+                    var request = doc.RootElement.Deserialize<ReservationWatchdogRequest>(Json) ?? throw new InvalidOperationException("WATCHDOG_REQUEST_INVALID");
+                    response = engine.Handle(request);
+                }
+                catch (JsonException) { response = new ReservationWatchdogResponse(Version, "denied", "REQUEST_INVALID", 0, "unknown"); }
+                catch (InvalidOperationException ex) when (LocalSemanticProtocol.Text(ex.Message, 64))
+                {
+                    response = new ReservationWatchdogResponse(Version, "denied", ex.Message, 0, "unknown");
+                }
+                await WriteResponse(output, response);
+            }
+            engine.OnPipeClosed();
+            return 0;
         }
-        catch { return false; }
-        if (IsWindowEnabled(owned.Handle)) return true;
-        EnableWindow(owned.Handle, true);
-        return IsWindowEnabled(owned.Handle);
+        catch (IOException) { engine.OnPipeClosed(); return 0; }
+        catch (InvalidDataException) { engine.OnPipeClosed(); return 4; }
+        finally { engine.OnPipeClosed(); }
     }
 
-    private static async Task WriteResponse(Stream output, Response response)
+    private static TargetCheck ReservationTargetVerify(ReservationExclusionTarget target) => ReservationTargetVerifier.Check(target);
+
+    internal static async Task WriteResponse(Stream output, ReservationWatchdogResponse response)
     {
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(response, Json);
         if (body.Length is 0 or > 64 * 1024) throw new InvalidDataException();
@@ -169,4 +368,11 @@ internal static class ReservationWatchdog
         await output.WriteAsync(body);
         await output.FlushAsync();
     }
+
+    public void Dispose() { OnPipeClosed(); }
+}
+
+internal static class ReservationWatchdog
+{
+    internal static Task<int> RunAsync(Stream input, Stream output) => ReservationWatchdogEngine.RunAsync(input, output);
 }

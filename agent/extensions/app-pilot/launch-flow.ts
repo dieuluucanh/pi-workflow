@@ -459,6 +459,8 @@ async function launchPackagedApprovedCatalogEntry(input: {
   try { created = await input.packaged.activate(entry); }
   catch (error) {
     const message = error instanceof Error ? error.message : "packaged activation failed";
+    if (message === "LAUNCH_PACKAGED_IDENTITY") return notCreated("LAUNCH_PACKAGED_IDENTITY", "installed package or signing identity changed before activation");
+    if (message === "LAUNCH_HANDOFF_REQUIRES_ATTACH") return notCreated("LAUNCH_HANDOFF_REQUIRES_ATTACH", "activation returned an existing lifetime. Attach to it without stopping it");
     // A COM activation that may have run is never downgraded to a proved no-create.
     if (message === "LAUNCH_CREATE_FAILED" || message.startsWith("LAUNCH_CREATE_FAILED:")) return { ok: false, code: "LAUNCH_CREATE_FAILED", error: message, delivery: "not-created" };
     return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery: "created-cleanup-uncertain" };
@@ -636,7 +638,8 @@ export async function launchApprovedCatalogEntry(input: {
       return { ok: false, code: "LAUNCH_CREATE_FAILED", error: message, delivery: "not-created" };
     }
     const delivery = error instanceof LaunchCreateUncertain ? error.delivery : "created-cleanup-uncertain";
-    const running = input.process.running ? await input.process.running(entry).catch(() => undefined) : undefined;
+    const packagedAfter = packagedVariant && input.packaged ? await input.packaged.running(packagedVariant).catch(() => undefined) : undefined;
+    const running = packagedAfter ?? await input.process.running?.(entry).catch(() => undefined);
     if (running && delivery === "created-and-stopped") return { ok: false, code: "LAUNCH_HANDOFF_REQUIRES_ATTACH", error: `${entry.descriptor.appId} handed off to an existing instance; attach with app_pilot_select_target`, delivery };
     return { ok: false, code: "LAUNCH_CREATE_UNCERTAIN", error: message, delivery };
   }

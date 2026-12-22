@@ -77,7 +77,7 @@ test("a manifest targeting a different settings file is foreign and is not resto
   const restored = await restoreConnectedSettings(begun.manifestPath, "", { allowOrphan: true, settingsPath: other });
   assert.equal(restored.status, "invalid");
   assert.equal(restored.status === "invalid" ? restored.code : "", "CONNECT_MANIFEST_FOREIGN");
-  assert.equal((await read()).workflow.appPilot.mode, "beta", "the current settings are not touched");
+  assert.equal((await read()).workflow.appPilot.mode, "local", "the current settings are not touched");
 });
 
 test("a live owner refuses requireDeadOwner and is the explicit --recover-orphan override", timeout, async (t) => {

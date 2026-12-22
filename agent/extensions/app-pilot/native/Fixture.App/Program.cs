@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -22,6 +23,9 @@ internal static class Program
         bool cooperative = args.Contains("--cooperative") || args.Contains("--documents");
         bool sibling = args.Contains("--sibling");
         bool modalOnStart = args.Contains("--modal");
+        // Opt-in fixture-only protected-content simulation via WDA_EXCLUDEFROMCAPTURE.
+        // Real elevation/UIPI cannot be simulated safely in-process; that remains a live-only test.
+        bool simulateProtected = args.Contains("--simulate-protected") || args.Contains("--protected");
         string? controlPipe = args.FirstOrDefault(a => a.StartsWith("--control-pipe=", StringComparison.Ordinal))?["--control-pipe=".Length..];
         var form = new Form { Text = cooperative ? "AppPilot Cooperative Fixture" : "AppPilot Observation Fixture", Name = "AppPilotFixture", Width = overlay ? 300 : cooperative ? 760 : 640, Height = overlay ? 220 : cooperative ? 680 : 520, StartPosition = FormStartPosition.CenterScreen, BackColor = overlay ? Color.Red : Color.FromArgb(30, 80, 140), TopMost = overlay };
         var title = new Label { Name = "fixture-title", Text = overlay ? "Covering fixture overlay" : "Visible deterministic fixture surface", AutoSize = true, Font = new Font("Segoe UI", 18, FontStyle.Bold), ForeColor = Color.White, Location = new Point(30, 20) };
@@ -43,6 +47,16 @@ internal static class Program
         form.Controls.Add(input);
         form.Controls.Add(effects);
         form.Controls.Add(button);
+        if (args.Contains("--selection-lists"))
+        {
+            var first = new ListBox { AccessibleName = "First list", Location = new Point(30, 330), Width = 170 };
+            var second = new ListBox { AccessibleName = "Second list", Location = new Point(225, 330), Width = 170 };
+            first.Items.AddRange(new object[] { "One", "Two" });
+            second.Items.AddRange(new object[] { "Three", "Other list only" });
+            first.SelectedIndex = second.SelectedIndex = 0;
+            form.Controls.Add(first);
+            form.Controls.Add(second);
+        }
         form.ActiveControl = input;
         if (!args.Contains("--no-sensitive"))
             form.Controls.Add(new TextBox { Name = "fixture-password", UseSystemPasswordChar = true, AccessibleName = "Fixture protected password", Location = new Point(30, 260), Width = 260, Text = "fixture-secret-not-for-capture" });
@@ -90,6 +104,63 @@ internal static class Program
             modalButton.Click += (_, _) => { if (RejectOperatorInput()) return; using var modal = new Form { Name = "fixture-modal", Text = "Fixture Modal", Width = 280, Height = 160, StartPosition = FormStartPosition.CenterParent }; modal.Controls.Add(new Label { Text = "Cooperative modal", AutoSize = true, Location = new Point(20, 20) }); modal.ShowDialog(form); };
             var viewingLabel = new Label { Name = "fixture-unrelated-surface", Text = "unrelated sibling surface", AutoSize = true, ForeColor = Color.White, Location = new Point(360, 160) };
             form.Controls.Add(selectedLabel); form.Controls.Add(status); form.Controls.Add(counters); form.Controls.Add(tabs); form.Controls.Add(modalButton); form.Controls.Add(viewingLabel);
+            // Closed background UIA semantic action matrix: buttons, checkboxes, radio/selection,
+            // combo/list selection, menus, editable/disabled/read-only controls, duplicate labels.
+            form.Height = 920;
+            var menu = new MenuStrip { Name = "fixture-menu" };
+            var fileMenu = new ToolStripMenuItem("File") { Name = "fixture-menu-file", AccessibleName = "File menu" };
+            fileMenu.DropDownItems.Add(new ToolStripMenuItem("Open") { Name = "fixture-menu-open", AccessibleName = "Open menu item" });
+            menu.Items.Add(fileMenu);
+            form.MainMenuStrip = menu;
+            form.Controls.Add(menu);
+            var checkbox = new CheckBox { Name = "fixture-checkbox", AccessibleName = "Fixture checkbox", Text = "Enable option", Location = new Point(30, 580), Width = 180 };
+            var radioA = new RadioButton { Name = "fixture-radio-a", AccessibleName = "Fixture option A", Text = "Option A", Location = new Point(220, 580), Width = 120 };
+            var radioB = new RadioButton { Name = "fixture-radio-b", AccessibleName = "Fixture option B", Text = "Option B", Location = new Point(350, 580), Width = 120 };
+            radioA.Checked = true;
+            var combo = new ComboBox { Name = "fixture-combo", AccessibleName = "Fixture combo", DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(30, 620), Width = 180 };
+            combo.Items.AddRange(new object[] { "Alpha", "Beta", "Gamma" }); combo.SelectedIndex = 0;
+            var list = new ListBox { Name = "fixture-list", AccessibleName = "Fixture list", Location = new Point(230, 620), Width = 180, Height = 80, IntegralHeight = false };
+            for (int item = 1; item <= 30; item++) list.Items.Add($"Item {item:D2}");
+            list.SelectedIndex = 0;
+            var singleLine = new TextBox { Name = "fixture-single-line", AccessibleName = "Fixture single line", Location = new Point(430, 620), Width = 220, Text = "initial-value" };
+            var readOnly = new TextBox { Name = "fixture-readonly", AccessibleName = "Fixture read-only", Location = new Point(430, 655), Width = 220, Text = "read-only-value", ReadOnly = true };
+            var disabledButton = new Button { Name = "fixture-disabled-button", AccessibleName = "Fixture disabled button", Text = "Disabled", Location = new Point(430, 690), Width = 140, Enabled = false };
+            var duplicateA = new Button { Name = "fixture-duplicate-a", AccessibleName = "Fixture duplicate action", Text = "Duplicate A", Location = new Point(30, 720), Width = 140 };
+            var duplicateB = new Button { Name = "fixture-duplicate-b", AccessibleName = "Fixture duplicate action", Text = "Duplicate B", Location = new Point(190, 720), Width = 140 };
+            var expander = new Button { Name = "fixture-expander", AccessibleName = "Fixture details expander", Text = "Advanced", Location = new Point(350, 720), Width = 140 };
+            expander.Click += (_, _) => { if (RejectOperatorInput()) return; checkbox.Checked = !checkbox.Checked; };
+            combo.SelectedIndexChanged += (_, _) => { if (RejectOperatorInput()) return; RefreshCoopStatus(); };
+            list.SelectedIndexChanged += (_, _) => { if (RejectOperatorInput()) return; RefreshCoopStatus(); };
+            form.Controls.Add(checkbox); form.Controls.Add(radioA); form.Controls.Add(radioB); form.Controls.Add(combo); form.Controls.Add(list);
+            form.Controls.Add(singleLine); form.Controls.Add(readOnly); form.Controls.Add(disabledButton); form.Controls.Add(duplicateA); form.Controls.Add(duplicateB); form.Controls.Add(expander);
+            // M6 multi-control matrix additions: custom-painted canvas, delayed UI, reverted token,
+            // duplicate token labels and test-only protected-content affinity. Existing controls keep
+            // their names, accessible names and geometry above.
+            form.Height = 1060;
+            var canvas = new Panel { Name = "fixture-canvas", AccessibleName = "Fixture canvas", Location = new Point(30, 770), Width = 220, Height = 120, BackColor = Color.FromArgb(18, 40, 70), AccessibleRole = AccessibleRole.Graphic };
+            canvas.Paint += (_, e) =>
+            {
+                using var brush = new SolidBrush(Color.FromArgb(230, 180, 40));
+                e.Graphics.FillEllipse(brush, 30, 25, 70, 70);
+                using var line = new Pen(Color.White, 3);
+                e.Graphics.DrawLine(line, 110, 30, 190, 90);
+            };
+            var delayedStatus = new Label { Name = "fixture-delayed-status", Text = "delayed=ready", AutoSize = true, ForeColor = Color.White, Location = new Point(270, 770) };
+            var delayedButton = new Button { Name = "fixture-delayed-button", AccessibleName = "Fixture delayed action", Text = "Delayed update", Location = new Point(270, 800), Width = 170, Height = 32 };
+            var delayTimer = new System.Windows.Forms.Timer { Interval = 700 };
+            delayTimer.Tick += (_, _) => { delayTimer.Stop(); delayedStatus.Text = "delayed=done"; };
+            delayedButton.Click += (_, _) => { if (RejectOperatorInput()) return; delayedStatus.Text = "delayed=pending"; delayTimer.Stop(); delayTimer.Start(); };
+            var revertStatus = new Label { Name = "fixture-revert-status", Text = "reverts=0;value=initial", AutoSize = true, ForeColor = Color.White, Location = new Point(270, 850) };
+            var revertEditor = new TextBox { Name = "fixture-revert-editor", AccessibleName = "Fixture revert editor", Location = new Point(270, 880), Width = 220, Text = "initial" };
+            int reverts = 0; bool reverting = false;
+            var revertTimer = new System.Windows.Forms.Timer { Interval = 350 };
+            revertTimer.Tick += (_, _) => { revertTimer.Stop(); reverting = true; revertEditor.Text = "initial"; reverting = false; reverts++; revertStatus.Text = $"reverts={reverts};value=initial"; };
+            revertEditor.TextChanged += (_, _) => { if (reverting || RejectOperatorInput()) return; revertTimer.Stop(); revertTimer.Start(); };
+            var tokenA = new Label { Name = "fixture-token-a", AccessibleName = "Fixture duplicate token", Text = "TOKEN-DUPLICATE", AutoSize = true, ForeColor = Color.Gold, Location = new Point(510, 770) };
+            var tokenB = new Label { Name = "fixture-token-b", AccessibleName = "Fixture duplicate token", Text = "TOKEN-DUPLICATE", AutoSize = true, ForeColor = Color.Gold, Location = new Point(510, 800) };
+            form.FormClosed += (_, _) => { delayTimer.Dispose(); revertTimer.Dispose(); };
+            form.Controls.Add(canvas); form.Controls.Add(delayedStatus); form.Controls.Add(delayedButton);
+            form.Controls.Add(revertStatus); form.Controls.Add(revertEditor); form.Controls.Add(tokenA); form.Controls.Add(tokenB);
             if (controlPipe is { Length: > 0 })
             {
                 var thread = new Thread(() => RunControlPipe(controlPipe, form, tabs, editorA, editorB, unsaved, RefreshCoopStatus)) { IsBackground = true };
@@ -98,6 +169,9 @@ internal static class Program
             if (modalOnStart) form.Shown += (_, _) => { using var modal = new Form { Name = "fixture-modal", Text = "Fixture Modal", Width = 280, Height = 160, StartPosition = FormStartPosition.CenterParent }; modal.Controls.Add(new Label { Text = "Cooperative modal", AutoSize = true, Location = new Point(20, 20) }); modal.ShowDialog(form); };
             RefreshCoopStatus();
         }
+
+        if (simulateProtected)
+            form.Shown += (_, _) => { try { _ = SetWindowDisplayAffinity(form.Handle, 0x00000011); } catch { } };
 
         if (sibling)
         {
@@ -112,6 +186,9 @@ internal static class Program
 
         Application.Run(form);
     }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
 
     private static bool RejectOperatorInput()
     {

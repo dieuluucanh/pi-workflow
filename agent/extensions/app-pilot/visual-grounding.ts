@@ -156,3 +156,64 @@ export function describeGrounding(grounding: VisualGrounding): string {
   const points = grounding.points.slice(0, VISUAL_GROUNDING_LIMITS.maxPoints).map((point) => `(${point.image.x},${point.image.y})->(${point.physical.x},${point.physical.y})`).join("; ");
   return `[host] Advisory grounding for ${grounding.frame.captureId}: ${points || "none"}; revalidate with a fresh observation before any click`.slice(0, VISUAL_GROUNDING_LIMITS.maxTextChars);
 }
+
+/** True when one physical desktop point falls inside any protected/masked rectangle. */
+export function visualPointMasked(
+  point: Readonly<{ x: number; y: number }>,
+  regions: readonly Readonly<{ x: number; y: number; width: number; height: number }>[],
+): boolean {
+  if (!point || !Number.isSafeInteger(point.x) || !Number.isSafeInteger(point.y) || !Array.isArray(regions)) return true;
+  return regions.some((mask) => {
+    if (!mask || ![mask.x, mask.y, mask.width, mask.height].every(Number.isSafeInteger) || mask.width <= 0 || mask.height <= 0) return true;
+    return point.x >= mask.x && point.y >= mask.y && point.x < mask.x + mask.width && point.y < mask.y + mask.height;
+  });
+}
+
+export type VisualCaptureIdentity = Readonly<{
+  captureId: string;
+  frameId: string;
+  sceneDigest: string;
+  maskedSceneDigest: string;
+  bounds: PhysicalRectWithDpi;
+  capturedAt: number;
+}>;
+
+export type VisualChangeVerification =
+  | Readonly<{ ok: true; changed: true; verifiedBy: "masked-scene-digest"; previousCaptureId: string; freshCaptureId: string; previousMaskedSceneDigest: string; freshMaskedSceneDigest: string }>
+  | Readonly<{ ok: false; code: "VISUAL_VERIFY_MALFORMED" | "VISUAL_VERIFY_STALE" | "VISUAL_VERIFY_GEOMETRY_CHANGED" | "VISIBLE_CHANGE_UNCONFIRMED" }>;
+
+/**
+ * Verify that a fresh capture visibly changed from the prior model-seen frame. Comparison
+ * uses the canonical masked pixel digest (what the model could actually see), never encoded
+ * PNG bytes. Missing/unchanged/changed-geometry/stale frames refuse rather than claim success.
+ */
+export function verifyVisualChange(
+  previous: VisualCaptureIdentity,
+  fresh: VisualCaptureIdentity,
+  now: number,
+  maxAgeMs: number = VISUAL_GROUNDING_LIMITS.maxAgeMs,
+): VisualChangeVerification {
+  const HEX64 = /^[a-f0-9]{64}$/u;
+  const CAPTURE_ID = /^[A-Za-z0-9._:-]{1,64}$/u;
+  if (!previous || !fresh || typeof previous.captureId !== "string" || !CAPTURE_ID.test(previous.captureId) || typeof fresh.captureId !== "string" || !CAPTURE_ID.test(fresh.captureId)
+    || typeof previous.sceneDigest !== "string" || !HEX64.test(previous.sceneDigest) || typeof fresh.sceneDigest !== "string" || !HEX64.test(fresh.sceneDigest)
+    || typeof previous.maskedSceneDigest !== "string" || !HEX64.test(previous.maskedSceneDigest) || typeof fresh.maskedSceneDigest !== "string" || !HEX64.test(fresh.maskedSceneDigest)
+    || !validBounds(previous.bounds) || !validBounds(fresh.bounds)
+    || !finiteInt(previous.capturedAt) || !finiteInt(fresh.capturedAt)) {
+    return Object.freeze({ ok: false as const, code: "VISUAL_VERIFY_MALFORMED" as const });
+  }
+  const age = now - fresh.capturedAt;
+  if (!Number.isFinite(age) || age < 0 || age > maxAgeMs || fresh.capturedAt < previous.capturedAt) {
+    return Object.freeze({ ok: false as const, code: "VISUAL_VERIFY_STALE" as const });
+  }
+  const a = previous.bounds, b = fresh.bounds;
+  if (a.x !== b.x || a.y !== b.y || a.width !== b.width || a.height !== b.height || a.dpiX !== b.dpiX || a.dpiY !== b.dpiY) {
+    return Object.freeze({ ok: false as const, code: "VISUAL_VERIFY_GEOMETRY_CHANGED" as const });
+  }
+  if (previous.maskedSceneDigest === fresh.maskedSceneDigest) {
+    return Object.freeze({ ok: false as const, code: "VISIBLE_CHANGE_UNCONFIRMED" as const });
+  }
+  return Object.freeze({ ok: true as const, changed: true as const, verifiedBy: "masked-scene-digest" as const,
+    previousCaptureId: previous.captureId, freshCaptureId: fresh.captureId,
+    previousMaskedSceneDigest: previous.maskedSceneDigest, freshMaskedSceneDigest: fresh.maskedSceneDigest });
+}

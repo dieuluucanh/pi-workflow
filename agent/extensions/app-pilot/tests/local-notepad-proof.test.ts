@@ -127,12 +127,21 @@ test("keyboard semantics, missing unsaved evidence and tab-switch identity chang
   assert.deepEqual(compareTabSwitchIdentity(before, before), { stable: true, code: "DOCUMENT_IDENTITY_STABLE" });
 });
 
-test("watchdog and cooperative fixture sources implement reversible exclusion, counters and closed control channel", () => {
+test("watchdog and cooperative fixture sources implement provider-preserving exclusion, counters and closed control channel", () => {
   const watchdog = readFileSync(path.join(ROOT, "native", "AppPilot.Helper", "ReservationWatchdog.cs"), "utf8");
-  assert.match(watchdog, /EnableWindow\(handle, false\)/u);
-  assert.match(watchdog, /IsWindowEnabled\(handle\)/u, "actual enabled state is read independently after EnableWindow");
+  const exclusion = readFileSync(path.join(ROOT, "native", "AppPilot.Helper", "ReservationExclusion.cs"), "utf8");
+  // M3 provider-preserving shield: the watchdog never toggles EnableWindow (which would
+  // disable the UIA provider), and reports the exclusion method truthfully.
+  assert.doesNotMatch(watchdog, /EnableWindow\s*\(/u, "the reservation watchdog must never call EnableWindow");
+  assert.match(watchdog, /ENABLEWINDOW_EXCLUSION_FORBIDDEN/u);
+  assert.match(watchdog, /ReservationExclusionPolicy\.Method/u);
+  assert.match(watchdog, /enableWindowUsed = false/u, "reservation receipts state EnableWindow was not used");
   assert.match(watchdog, /PreviousEnabled/u);
-  assert.match(watchdog, /LOCAL_TARGET_ALREADY_DISABLED/u);
+  assert.match(exclusion, /internal const string Method = "provider-preserving-shield";/u);
+  assert.match(exclusion, /internal const bool EnableWindowPreservesProvider = false;/u);
+  assert.match(exclusion, /IsWindowEnabled\(handle\)/u, "actual enabled state is read but never mutated");
+  assert.match(exclusion, /EnableWindowOnRestore\([^)]*\)\s*\{[^}]*return false;/u, "restoration never re-enables a target window");
+  assert.match(exclusion, /MayAlterNewOwnerWindow\([^)]*\)\s*\{[^}]*return false;/u, "a replacement owner's window is never altered");
   const fixture = readFileSync(path.join(ROOT, "native", "Fixture.App", "Program.cs"), "utf8");
   for (const expected of ["fixture-document-a", "fixture-document-b", "fixture-selected-document", "fixture-status", "fixture-modal", "AppPilot Sibling Surface", "operator-rejected", "unrelated-events", "UNKNOWN_CONTROL_COMMAND"]) {
     assert.ok(fixture.includes(expected), `fixture missing ${expected}`);

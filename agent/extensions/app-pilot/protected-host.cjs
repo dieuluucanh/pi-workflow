@@ -20,6 +20,7 @@ const CLOSURE = Object.freeze([
   "evidence-store.ts",
   "execution-journal.ts",
   "execution-route.ts",
+  "foreground-lease.ts",
   "input-binding.ts",
   "input.ts",
   "launch-catalog.ts",

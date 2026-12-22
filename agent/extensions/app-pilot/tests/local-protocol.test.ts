@@ -68,7 +68,7 @@ test("verifier enforces sequence replay, expiry, method, binding and signature",
 test("response validation rejects unsolicited extra fields, cross-route receipts and oversized frames", () => {
   const request: LocalSemanticRequest = base();
   const receipt = receiptFor(request);
-  const response = { version: 1, session: "s1", owner: request.owner, sequence: 2, command: "inspect", method: "local-uia", status: "ok", code: "LOCAL_SEMANTIC_OBSERVED", receipt };
+  const response = { version: LOCAL_SEMANTIC_PROTOCOL_VERSION, session: "s1", owner: request.owner, sequence: 2, command: "inspect", method: "local-uia", status: "ok", code: "LOCAL_SEMANTIC_OBSERVED", receipt };
   assert.equal(validateLocalSemanticResponse(response, request).ok, true);
   assert.equal((validateLocalSemanticResponse({ ...response, extra: 1 }, request) as any).code, "RESPONSE_INVALID");
   assert.equal((validateLocalSemanticResponse({ ...response, receipt: { ...receipt, environment: "other" } }, request) as any).code, "CROSS_ROUTE_RECEIPT");
@@ -82,4 +82,38 @@ test("response validation rejects unsolicited extra fields, cross-route receipts
   assert.throws(() => encodeLocalSemanticFrame({ big: "x".repeat(70 * 1024) }), /frame size/u);
   assert.throws(() => new LocalSemanticFrameDecoder(16).push(Buffer.alloc(30)), /exceeds frame limit/u);
   assert.ok(LOCAL_SEMANTIC_COMMANDS.includes("act-set-empty-text"));
+  for (const command of ["invoke", "toggle", "select", "expand-collapse", "set-value", "scroll", "read", "wait"]) assert.ok(LOCAL_SEMANTIC_COMMANDS.includes(command as never), `${command} is a closed v2 background command`);
+});
+
+test("v2 node-bound semantic commands enforce payload/node/scene binding, replay and receipts", () => {
+  const now = 1000;
+  const verifier = new LocalSemanticVerifier({ key, session: "s1", owner: "a".repeat(32), now: () => now });
+  assert.equal(verifier.accept({ request: { ...base(), sequence: 1, command: "hello", operation: "handshake", deadlineMonoMs: 5000 }, channelKey: Buffer.from(key).toString("hex") }).ok, true);
+  const nodeRequest = (overrides: Record<string, unknown> = {}): LocalSemanticRequest => ({
+    ...base(), sequence: 2, command: "set-value", operation: "set-value", documentRef: "doc-1", controlRef: "editor-1",
+    sceneRevision: "1".repeat(64), nodeRef: "2".repeat(64), targetIdentity: targetIdentityOf(target),
+    leaseId: "b".repeat(64), leaseGeneration: 1, actionDigest: "c".repeat(64), payload: { value: "new", expectedValue: "old" }, deadlineMonoMs: 5000, ...overrides,
+  } as LocalSemanticRequest);
+  const request = nodeRequest();
+  const signed = (r: LocalSemanticRequest) => ({ request: r, signature: signLocalSemanticRequest(r, key) });
+  assert.equal(verifier.accept(signed(request)).ok, true);
+  assert.equal((verifier.accept(signed(request)) as any).code, "REPLAY_REJECTED");
+  const missingNode = nodeRequest({ sequence: 3, nodeRef: undefined });
+  assert.equal((verifier.accept(signed(missingNode)) as any).code, "NODE_REFERENCE_REQUIRED");
+  const missingScene = nodeRequest({ sequence: 3, sceneRevision: undefined });
+  assert.equal((verifier.accept(signed(missingScene)) as any).code, "SCENE_BINDING_REQUIRED");
+  const missingOld = nodeRequest({ sequence: 3, payload: { value: "new" } });
+  assert.equal((validateLocalSemanticRequest(missingOld) as any).code, "PAYLOAD_INVALID");
+  const scrollRequest: LocalSemanticRequest = { ...nodeRequest({ sequence: 4, command: "scroll", operation: "act-scroll", payload: { amount: 120, action: "vertical" } }) } as LocalSemanticRequest;
+  assert.equal((validateLocalSemanticRequest(scrollRequest) as any).ok, true);
+  assert.equal((validateLocalSemanticRequest({ ...scrollRequest, payload: { amount: 0 } }) as any).code, "PAYLOAD_INVALID");
+  assert.equal((validateLocalSemanticRequest({ ...scrollRequest, extra: true }) as any).code, "EXTRA_FIELD");
+  const receipt = receiptFor(request);
+  const response = { version: LOCAL_SEMANTIC_PROTOCOL_VERSION, session: "s1", owner: request.owner, sequence: request.sequence, command: request.command, method: "local-uia", status: "ok", code: "LOCAL_SEMANTIC_VALUE_VERIFIED", receipt };
+  assert.equal(validateLocalSemanticResponse(response, request).ok, true);
+  assert.equal((validateLocalSemanticResponse({ ...response, receipt: undefined }, request) as any).code, "RECEIPT_INVALID");
+  assert.equal((validateLocalSemanticResponse({ ...response, receipt: { ...receipt, actionDigest: undefined } }, request) as any).code, "CROSS_ROUTE_RECEIPT");
+  assert.equal((validateLocalSemanticResponse({ ...response, receipt: { ...receipt, actionDigest: "d".repeat(64) } }, request) as any).code, "CROSS_ROUTE_RECEIPT");
+  assert.equal((validateLocalSemanticResponse({ ...response, command: "invoke" }, request) as any).code, "RESPONSE_BINDING_MISMATCH");
+  verifier.close();
 });

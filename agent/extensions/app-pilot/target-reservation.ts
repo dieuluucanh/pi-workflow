@@ -16,6 +16,7 @@ export const TARGET_RESERVATION_CONTRACT_VERSION = 1 as const;
 
 export type ReservationState = "idle" | "acquiring" | "reserved" | "acting" | "verifying" | "releasing" | "released" | "lost" | "uncertain";
 export type ReservationReason = "shutdown" | "stop" | "cancel" | "takeover" | "expiry" | "model-change" | "disconnect" | "child-handoff" | "release" | "cleanup-unknown";
+export type ReservationRouteMode = "background-uia" | "foreground-takeover";
 
 export type ReservationGrant = Readonly<{
   taskId: string;
@@ -23,6 +24,7 @@ export type ReservationGrant = Readonly<{
   generation: string;
   routeRef: string;
   method: "local-uia" | "worker-ui";
+  routeMode?: ReservationRouteMode;
   evidenceRevision: string;
   environmentId: string;
   targetRef: string;
@@ -44,7 +46,7 @@ export type ReservationTarget = Readonly<{
 }>;
 
 export type OwnedChangeDescriptor = Readonly<{
-  kind: "window-disable" | "worker-fence" | "none";
+  kind: "window-disable" | "target-shield" | "worker-fence" | "none";
   ref: string;
   previousState: string;
   surfaces: readonly string[];
@@ -58,6 +60,7 @@ export type ReservationAck = Readonly<{
   taskId: string;
   attemptId: string;
   routeRef: string;
+  routeMode: ReservationRouteMode;
   targetIdentity: string;
   environmentId: string;
   coveredSurfaces: readonly string[];
@@ -74,6 +77,7 @@ export type ReservationDescriptor = Readonly<{
   generation: string;
   routeRef: string;
   method: string;
+  routeMode: ReservationRouteMode;
   environmentId: string;
   targetRef: string;
   documentRef?: string;
@@ -99,7 +103,7 @@ export type CrossProcessOwnerPort = Readonly<{
   inspect(key: string): Promise<{ owned: boolean; ownerDigest?: string; descriptorId?: string }>;
 }>;
 
-export type ReservationExclusionMethod = "per-window-enablewindow" | "cooperative-fixture" | "none";
+export type ReservationExclusionMethod = "provider-preserving-shield" | "per-window-enablewindow" | "cooperative-fixture" | "none";
 
 export type ReservationDriver = Readonly<{
   now?: () => number;
@@ -107,6 +111,8 @@ export type ReservationDriver = Readonly<{
   exclusionMethod?: ReservationExclusionMethod;
   crossProcess: CrossProcessOwnerPort;
   emergencyControlAvailable: () => boolean | Promise<boolean>;
+  /** Dispose the runtime-owned watchdog after verified release, including failed preflights. */
+  close?(): Promise<void>;
   /** Persist reservation intent before any exclusion state changes. */
   persistIntent(descriptor: ReservationDescriptor): Promise<boolean>;
   /** Acquire native exclusion and return an acknowledged lease bound to all facts. */
@@ -133,6 +139,7 @@ function validateGrant(grant: ReservationGrant): string | undefined {
   if (![grant.taskId, grant.attemptId, grant.generation, grant.routeRef, grant.evidenceRevision, grant.environmentId, grant.targetRef].every((value) => bounded(value))) return "RESERVATION_GRANT_INVALID";
   if (!routeCode.test(grant.routeRef)) return "RESERVATION_GRANT_INVALID";
   if (grant.method !== "local-uia" && grant.method !== "worker-ui") return "RESERVATION_GRANT_INVALID";
+  if (grant.routeMode !== undefined && grant.routeMode !== "background-uia" && grant.routeMode !== "foreground-takeover") return "RESERVATION_GRANT_INVALID";
   if (grant.documentRef !== undefined && !bounded(grant.documentRef)) return "RESERVATION_GRANT_INVALID";
   if (grant.controlRef !== undefined && !bounded(grant.controlRef)) return "RESERVATION_GRANT_INVALID";
   return undefined;
@@ -202,6 +209,7 @@ export class TargetReservation {
     if (emergency !== true) return this.#fail("EMERGENCY_CONTROL_UNAVAILABLE");
 
     const nowMs = this.#now();
+    const routeMode: ReservationRouteMode = grant.routeMode ?? "background-uia";
     const descriptorId = `rsv_${randomBytes(16).toString("hex")}`;
     const descriptor: ReservationDescriptor = Object.freeze({
       contract: TARGET_RESERVATION_CONTRACT_VERSION,
@@ -211,6 +219,7 @@ export class TargetReservation {
       generation: grant.generation,
       routeRef: grant.routeRef,
       method: grant.method,
+      routeMode,
       environmentId: grant.environmentId,
       targetRef: grant.targetRef,
       ...(grant.documentRef ? { documentRef: grant.documentRef } : {}),
@@ -256,7 +265,7 @@ export class TargetReservation {
     }
     // Validate the acknowledgement binds every identity and is live now.
     const a = ack.ack;
-    if (!HEX.test(a.leaseId) || a.leaseId !== leaseId || a.generation !== grant.generation || a.taskId !== grant.taskId || a.attemptId !== grant.attemptId || a.routeRef !== grant.routeRef || a.environmentId !== grant.environmentId || a.targetIdentity !== grant.targetRef || !Number.isFinite(a.expiresAtMonoMs) || a.expiresAtMonoMs <= this.#now() || a.expiresAtMonoMs > deadline + 1000) {
+    if (!HEX.test(a.leaseId) || a.leaseId !== leaseId || a.generation !== grant.generation || a.taskId !== grant.taskId || a.attemptId !== grant.attemptId || a.routeRef !== grant.routeRef || a.routeMode !== routeMode || a.environmentId !== grant.environmentId || a.targetIdentity !== grant.targetRef || !Number.isFinite(a.expiresAtMonoMs) || a.expiresAtMonoMs <= this.#now() || a.expiresAtMonoMs > deadline + 1000) {
       const cleanup = await this.#driver.release({ leaseId, descriptor: this.#descriptor!, onlyOwned: true, verify: true }).catch(() => ({ ok: false as const, code: "RESERVATION_RELEASE_UNCERTAIN", uncertain: true as const }));
       await this.#driver.crossProcess.release(ownerKey, this.#ownerToken, this.#now()).catch(() => undefined);
       if (!cleanup.ok) {
@@ -292,17 +301,18 @@ export class TargetReservation {
   }
 
   /** Both synchronous fence state and live lease/expiry/grant binding are checked. */
-  assertCurrent(expected?: Partial<Pick<ReservationGrant, "generation" | "taskId" | "attemptId" | "routeRef" | "environmentId" | "targetRef" | "documentRef" | "controlRef">>): { ok: true } | { ok: false; code: string; state: ReservationState } {
+  assertCurrent(expected?: Partial<Pick<ReservationGrant, "generation" | "taskId" | "attemptId" | "routeRef" | "routeMode" | "environmentId" | "targetRef" | "documentRef" | "controlRef">>): { ok: true } | { ok: false; code: string; state: ReservationState } {
     if (this.#fenced) return { ok: false, code: "RESERVATION_FENCED", state: this.#state };
     if (this.#state !== "reserved" && this.#state !== "acting" && this.#state !== "verifying") return { ok: false, code: "RESERVATION_NOT_ACTIVE", state: this.#state };
     const descriptor = this.#descriptor;
     if (!descriptor || !this.#leaseId) return { ok: false, code: "RESERVATION_LOST", state: this.#state };
     if (this.#now() >= descriptor.expiresAtMonoMs) {
-      this.#transition("releasing", "RESERVATION_EXPIRED");
+      // Synchronously fence expiry so no later effect can dispatch while cleanup starts.
+      this.fence("expiry");
       return { ok: false, code: "RESERVATION_EXPIRED", state: this.#state };
     }
     if (expected) {
-      for (const key of ["generation", "taskId", "attemptId", "routeRef", "environmentId", "targetRef", "documentRef", "controlRef"] as const) {
+      for (const key of ["generation", "taskId", "attemptId", "routeRef", "routeMode", "environmentId", "targetRef", "documentRef", "controlRef"] as const) {
         if (expected[key] !== undefined && expected[key] !== (descriptor as Record<string, unknown>)[key]) return { ok: false, code: "RESERVATION_SCOPE_MISMATCH", state: this.#state };
       }
     }
@@ -423,8 +433,8 @@ export class TargetReservation {
 }
 
 /** A stale acknowledgement must never unlock a newer reservation generation. */
-export function acknowledgementsMatch(ack: ReservationAck, expected: Readonly<{ leaseId: string; generation: string; taskId: string; attemptId: string; routeRef: string; targetIdentity: string; environmentId: string; nowMonoMs: number; deadlineMonoMs: number }>): boolean {
-  return HEX.test(ack.leaseId) && ack.leaseId === expected.leaseId && ack.generation === expected.generation && ack.taskId === expected.taskId && ack.attemptId === expected.attemptId && ack.routeRef === expected.routeRef && ack.targetIdentity === expected.targetIdentity && ack.environmentId === expected.environmentId && Number.isFinite(ack.expiresAtMonoMs) && ack.expiresAtMonoMs > expected.nowMonoMs && ack.expiresAtMonoMs <= expected.deadlineMonoMs + 1000;
+export function acknowledgementsMatch(ack: ReservationAck, expected: Readonly<{ leaseId: string; generation: string; taskId: string; attemptId: string; routeRef: string; routeMode?: ReservationRouteMode; targetIdentity: string; environmentId: string; nowMonoMs: number; deadlineMonoMs: number }>): boolean {
+  return HEX.test(ack.leaseId) && ack.leaseId === expected.leaseId && ack.generation === expected.generation && ack.taskId === expected.taskId && ack.attemptId === expected.attemptId && ack.routeRef === expected.routeRef && (expected.routeMode === undefined || ack.routeMode === expected.routeMode) && ack.targetIdentity === expected.targetIdentity && ack.environmentId === expected.environmentId && Number.isFinite(ack.expiresAtMonoMs) && ack.expiresAtMonoMs > expected.nowMonoMs && ack.expiresAtMonoMs <= expected.deadlineMonoMs + 1000;
 }
 
 /**
@@ -432,6 +442,12 @@ export function acknowledgementsMatch(ack: ReservationAck, expected: Readonly<{ 
  * (or two reservation instances) target the same lock path and therefore hit the
  * same exclusion boundary; an in-process mutex is never sufficient.
  */
+function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
 export function createFileCrossProcessOwnerPort(root: string): CrossProcessOwnerPort {
   const dir = path.resolve(root);
   const lockPath = (key: string) => path.join(dir, `${key}.lock`);
@@ -440,15 +456,25 @@ export function createFileCrossProcessOwnerPort(root: string): CrossProcessOwner
       if (!HEX.test(key) || !HEX.test(ownerToken) || !bounded(descriptorId) || !Number.isFinite(nowMs)) return { ok: false as const, code: "RESERVATION_OWNER_INPUT_INVALID" };
       await mkdir(dir, { recursive: true });
       const target = lockPath(key);
-      try {
-        const handle = await open(target, "wx", 0o600);
-        try { await handle.writeFile(JSON.stringify({ ownerDigest: createHash("sha256").update(ownerToken).digest("hex"), descriptorId, createdAt: nowMs }), "utf8"); }
-        finally { await handle.close(); }
-        return { ok: true as const };
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") return { ok: false as const, code: "RESERVATION_BUSY" };
-        return { ok: false as const, code: "RESERVATION_OWNER_UNAVAILABLE" };
-      }
+      const tryCreate = async (): Promise<{ ok: true } | { ok: false; code: string }> => {
+        try {
+          const handle = await open(target, "wx", 0o600);
+          try { await handle.writeFile(JSON.stringify({ ownerDigest: createHash("sha256").update(ownerToken).digest("hex"), descriptorId, createdAt: nowMs, pid: process.pid }), "utf8"); }
+          finally { await handle.close(); }
+          return { ok: true as const };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") return { ok: false as const, code: "RESERVATION_BUSY" };
+          return { ok: false as const, code: "RESERVATION_OWNER_UNAVAILABLE" };
+        }
+      };
+      const first = await tryCreate();
+      if (first.ok || first.code !== "RESERVATION_BUSY") return first;
+      // A lock left by a dead owner process is stale; remove it once and retry.
+      let stalePid: unknown;
+      try { stalePid = (JSON.parse(await readFile(target, "utf8")) as { pid?: unknown }).pid; } catch { return first; }
+      if (typeof stalePid !== "number" || processAlive(stalePid)) return first;
+      await rm(target, { force: true }).catch(() => undefined);
+      return tryCreate();
     },
     async renew(key, ownerToken, nowMs) {
       try {

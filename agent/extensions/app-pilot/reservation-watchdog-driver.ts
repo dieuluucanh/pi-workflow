@@ -25,6 +25,7 @@ import {
   type ReservationDescriptor,
   type ReservationDriver,
   type ReservationReason,
+  type ReservationRouteMode,
 } from "./target-reservation.ts";
 
 export { createFileCrossProcessOwnerPort } from "./target-reservation.ts";
@@ -34,6 +35,8 @@ export const RESERVATION_WATCHDOG_ARG = "--reservation-watchdog" as const;
 export const RESERVATION_WATCHDOG_MAX_FRAME_BYTES = 16 * 1024;
 export const RESERVATION_WATCHDOG_MAX_RESPONSE_BYTES = 64 * 1024;
 export const RESERVATION_WATCHDOG_COMMANDS = Object.freeze(["reserve", "heartbeat", "release", "fence", "status"] as const);
+export const RESERVATION_WATCHDOG_EXCLUSION_METHOD = "provider-preserving-shield" as const;
+export const RESERVATION_WATCHDOG_MAX_TTL_MS = 60_000;
 export type ReservationWatchdogCommand = (typeof RESERVATION_WATCHDOG_COMMANDS)[number];
 
 export type ReservationWatchdogTarget = Readonly<{
@@ -41,6 +44,15 @@ export type ReservationWatchdogTarget = Readonly<{
   processId: number;
   processStartUtcTicks: string;
   windowHandle: string;
+}>;
+
+export type ReservationWatchdogBinding = Readonly<{
+  taskId: string;
+  attemptId: string;
+  generation: string;
+  routeRef: string;
+  routeMode: ReservationRouteMode;
+  environmentId: string;
 }>;
 
 export type ReservationWatchdogRequest = Readonly<{
@@ -51,7 +63,9 @@ export type ReservationWatchdogRequest = Readonly<{
   leaseId: string;
   actionDigest: string;
   deadlineMonoMs: number;
+  ttlMs: number;
   target: ReservationWatchdogTarget;
+  binding: ReservationWatchdogBinding;
   surfaceSet: readonly string[];
   disableTarget: boolean;
 }>;
@@ -143,6 +157,13 @@ export function parseReservationWatchdogTargetRef(targetRef: unknown): Reservati
   return validated.ok ? validated.target : undefined;
 }
 
+export function validateReservationWatchdogBinding(input: unknown): { ok: true; binding: ReservationWatchdogBinding } | { ok: false; code: string } {
+  if (!isObject(input) || !exactKeys(input, ["taskId", "attemptId", "generation", "routeRef", "routeMode", "environmentId"])) return { ok: false, code: "BINDING_INVALID" };
+  if (![input.taskId, input.attemptId, input.generation, input.routeRef, input.environmentId].every((value) => boundedText(value, 160))) return { ok: false, code: "BINDING_INVALID" };
+  if (input.routeMode !== "background-uia" && input.routeMode !== "foreground-takeover") return { ok: false, code: "BINDING_INVALID" };
+  return { ok: true, binding: Object.freeze({ taskId: input.taskId as string, attemptId: input.attemptId as string, generation: input.generation as string, routeRef: input.routeRef as string, routeMode: input.routeMode, environmentId: input.environmentId as string }) };
+}
+
 function parseSurfaces(value: unknown): readonly string[] | undefined {
   if (!Array.isArray(value) || value.length > 32) return undefined;
   const surfaces: string[] = [];
@@ -187,16 +208,19 @@ function uniqueBoundedKeys(source: string): boolean {
 
 /** Validate the closed request envelope before it can reach the helper. */
 export function validateReservationWatchdogRequest(input: unknown): { ok: true; request: ReservationWatchdogRequest } | { ok: false; code: string } {
-  if (!isObject(input) || !exactKeys(input, ["version", "owner", "sequence", "command", "leaseId", "actionDigest", "deadlineMonoMs", "target", "surfaceSet", "disableTarget"])) return { ok: false, code: "REQUEST_INVALID" };
+  if (!isObject(input) || !exactKeys(input, ["version", "owner", "sequence", "command", "leaseId", "actionDigest", "deadlineMonoMs", "ttlMs", "target", "binding", "surfaceSet", "disableTarget"])) return { ok: false, code: "REQUEST_INVALID" };
   if (input.version !== RESERVATION_WATCHDOG_PROTOCOL_VERSION) return { ok: false, code: "PROTOCOL_VERSION_MISMATCH" };
   if (!isHex32(input.owner) || !positiveInt(input.sequence, 0x7fffffff)) return { ok: false, code: "SEQUENCE_INVALID" };
   if (typeof input.command !== "string" || !(RESERVATION_WATCHDOG_COMMANDS as readonly string[]).includes(input.command)) return { ok: false, code: "UNKNOWN_COMMAND" };
   if (!isHex64(input.leaseId) || !isHex64(input.actionDigest)) return { ok: false, code: "LEASE_BINDING_REQUIRED" };
   if (!positiveInt(input.deadlineMonoMs)) return { ok: false, code: "DEADLINE_INVALID" };
+  if (!positiveInt(input.ttlMs, RESERVATION_WATCHDOG_MAX_TTL_MS)) return { ok: false, code: "DEADLINE_INVALID" };
   const target = validateReservationWatchdogTarget(input.target);
   if (!target.ok) return { ok: false, code: target.code };
+  const binding = validateReservationWatchdogBinding(input.binding);
+  if (!binding.ok) return { ok: false, code: binding.code };
   const surfaces = parseSurfaces(input.surfaceSet);
-  if (!surfaces || typeof input.disableTarget !== "boolean") return { ok: false, code: "REQUEST_INVALID" };
+  if (!surfaces || surfaces.length === 0 || typeof input.disableTarget !== "boolean") return { ok: false, code: "REQUEST_INVALID" };
   return {
     ok: true,
     request: Object.freeze({
@@ -207,7 +231,9 @@ export function validateReservationWatchdogRequest(input: unknown): { ok: true; 
       leaseId: input.leaseId,
       actionDigest: input.actionDigest,
       deadlineMonoMs: input.deadlineMonoMs,
+      ttlMs: input.ttlMs,
       target: target.target,
+      binding: binding.binding,
       surfaceSet: surfaces,
       disableTarget: input.disableTarget,
     }),
@@ -295,7 +321,9 @@ export type ReservationWatchdogRequestInput = Readonly<{
   leaseId: string;
   actionDigest: string;
   deadlineMonoMs: number;
+  ttlMs: number;
   target: ReservationWatchdogTarget;
+  binding: ReservationWatchdogBinding;
   surfaceSet?: readonly string[];
   disableTarget?: boolean;
 }>;
@@ -387,7 +415,9 @@ export class ReservationWatchdogClient {
       leaseId: input.leaseId,
       actionDigest: input.actionDigest,
       deadlineMonoMs: input.deadlineMonoMs,
+      ttlMs: input.ttlMs,
       target: input.target,
+      binding: input.binding,
       surfaceSet: surfaces,
       disableTarget: input.disableTarget === true,
     });
@@ -468,9 +498,10 @@ export function reservationWatchdogActionDigest(descriptor: ReservationDescripto
   if (!descriptor || typeof descriptor !== "object" || typeof descriptor.targetRef !== "string" || !isHex64(leaseId)) {
     throw new ReservationWatchdogError("RESERVATION_LEASE_BINDING_INVALID");
   }
+  if (descriptor.routeMode !== "background-uia" && descriptor.routeMode !== "foreground-takeover") throw new ReservationWatchdogError("RESERVATION_LEASE_BINDING_INVALID");
   return createHash("sha256").update(JSON.stringify([
     descriptor.contract, descriptor.descriptorId, descriptor.taskId, descriptor.attemptId, descriptor.generation,
-    descriptor.routeRef, descriptor.method, descriptor.environmentId, descriptor.targetRef,
+    descriptor.routeRef, descriptor.method, descriptor.routeMode, descriptor.environmentId, descriptor.targetRef,
     descriptor.documentRef ?? null, descriptor.controlRef ?? null, leaseId,
   ]), "utf8").digest("hex");
 }
@@ -503,12 +534,15 @@ export function parseReservationWatchdogRestorePayload(value: unknown): Reservat
 }
 
 function translateStatusResponse(response: ReservationWatchdogResponse): ReservationWatchdogStatusResult {
-  if (response.status !== "ok") return { ok: false, code: response.code };
+  if (response.status !== "ok") {
+    if (response.code === "RESTORE_UNCERTAIN") return { ok: false, code: "RESTORE_UNCERTAIN", restore: "uncertain" };
+    return { ok: false, code: response.code };
+  }
   const reserved = parseStatusPayload(response.payload);
   if (reserved === undefined) return { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID" };
   if (response.code === "IDLE") return reserved === false ? { ok: true, reserved: false } : { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID" };
   if (response.code === "RESERVED") return reserved === true ? { ok: true, reserved: true } : { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID" };
-  if (response.code === "EXPIRED_RESTORED") return reserved === false ? { ok: true, reserved: false, restore: "restored" } : { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID" };
+  if (response.code === "EXPIRED_RESTORED" || response.code === "TARGET_LOST_RESTORED") return reserved === false ? { ok: true, reserved: false, restore: "restored" } : { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID" };
   if (response.code === "EXPIRY_RESTORE_UNCERTAIN") return reserved === false ? { ok: false, code: "EXPIRY_RESTORE_UNCERTAIN", restore: "uncertain" } : { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID" };
   return { ok: false, code: response.code };
 }
@@ -530,6 +564,7 @@ function translateReleaseResponse(response: ReservationWatchdogResponse): Reserv
     if (!payload || payload.released !== true || payload.verified !== true || payload.heldInput !== false) return { ok: false, code: "RESERVATION_WATCHDOG_RESPONSE_INVALID", uncertain: true };
     return { ok: true, targetUsable: payload.targetUsable };
   }
+  if (response.code === "RELEASED_TARGET_REPLACED") return { ok: false, code: "RESERVATION_RELEASE_TARGET_REPLACED", uncertain: true };
   if (response.code === "RELEASE_UNCERTAIN") return { ok: false, code: "RELEASE_UNCERTAIN", uncertain: true };
   return { ok: false, code: response.code, uncertain: true };
 }
@@ -539,7 +574,7 @@ function parseOwnedChanges(value: unknown): readonly OwnedChangeDescriptor[] | u
   const changes: OwnedChangeDescriptor[] = [];
   for (const item of value) {
     if (!isObject(item) || !exactKeys(item, ["kind", "ref", "previousState", "surfaces", "digest"])) return undefined;
-    if (item.kind !== "window-disable" && item.kind !== "worker-fence" && item.kind !== "none") return undefined;
+    if (item.kind !== "window-disable" && item.kind !== "target-shield" && item.kind !== "worker-fence" && item.kind !== "none") return undefined;
     if (!boundedText(item.ref, 160) || !boundedText(item.previousState, 64) || !isHex64(item.digest)) return undefined;
     const surfaces = parseSurfaces(item.surfaces);
     if (!surfaces) return undefined;
@@ -550,20 +585,28 @@ function parseOwnedChanges(value: unknown): readonly OwnedChangeDescriptor[] | u
 
 function parseReserveAck(response: ReservationWatchdogResponse, descriptor: ReservationDescriptor, leaseId: string, target: ReservationWatchdogTarget, surfaces: readonly string[]): ReservationAck | undefined {
   const payload = response.payload;
-  if (!isObject(payload) || !exactKeys(payload, ["leaseId", "targetIdentity", "expiresAtMonoMs", "surfaces", "previousState", "ownedChanges"])) return undefined;
-  if (payload.leaseId !== leaseId || !isHex64(payload.targetIdentity) || !positiveInt(payload.expiresAtMonoMs)) return undefined;
+  if (!isObject(payload) || !exactKeys(payload, [
+    "leaseId", "targetIdentity", "targetRef", "generation", "taskId", "attemptId", "routeRef", "routeMode", "environmentId",
+    "expiresAtMonoMs", "ttlMs", "surfaces", "previousState", "ownedChanges", "exclusionMethod", "enableWindowUsed",
+  ])) return undefined;
+  if (payload.leaseId !== leaseId || !isHex64(payload.targetIdentity) || !positiveInt(payload.expiresAtMonoMs) || !positiveInt(payload.ttlMs, RESERVATION_WATCHDOG_MAX_TTL_MS)) return undefined;
   if (payload.targetIdentity !== reservationWatchdogTargetIdentity(target)) return undefined;
+  if (payload.targetRef !== descriptor.targetRef || payload.generation !== descriptor.generation || payload.taskId !== descriptor.taskId ||
+    payload.attemptId !== descriptor.attemptId || payload.routeRef !== descriptor.routeRef || payload.routeMode !== descriptor.routeMode ||
+    payload.environmentId !== descriptor.environmentId) return undefined;
+  if (payload.exclusionMethod !== RESERVATION_WATCHDOG_EXCLUSION_METHOD || payload.enableWindowUsed !== false) return undefined;
   const returnedSurfaces = parseSurfaces(payload.surfaces);
   if (!returnedSurfaces || JSON.stringify(returnedSurfaces) !== JSON.stringify(surfaces)) return undefined;
   if (payload.previousState !== "enabled" && payload.previousState !== "disabled") return undefined;
   const ownedChanges = parseOwnedChanges(payload.ownedChanges);
-  if (!ownedChanges) return undefined;
+  if (!ownedChanges || ownedChanges.length === 0 || ownedChanges.some((change) => change.kind !== "target-shield")) return undefined;
   return Object.freeze({
     leaseId,
     generation: descriptor.generation,
     taskId: descriptor.taskId,
     attemptId: descriptor.attemptId,
     routeRef: descriptor.routeRef,
+    routeMode: descriptor.routeMode,
     targetIdentity: descriptor.targetRef,
     environmentId: descriptor.environmentId,
     coveredSurfaces: returnedSurfaces,
@@ -598,6 +641,7 @@ export type ReservationWatchdogDriverOptions = Readonly<{
   spawnProcess?: ReservationWatchdogSpawnPort;
   now?: () => number;
   timeoutMs?: number;
+  /** Legacy option; EnableWindow is refused. Kept so callers get an explicit refusal instead of a silent switch. */
   disableTarget?: boolean;
   resolveTarget?: (descriptor: ReservationDescriptor) => ReservationWatchdogTarget | undefined;
   /** Test/host override for emergency-control availability; default is a live watchdog status preflight. */
@@ -605,7 +649,7 @@ export type ReservationWatchdogDriverOptions = Readonly<{
 }>;
 
 export type ReservationWatchdogDriver = ReservationDriver & Readonly<{
-  exclusionMethod: "per-window-enablewindow";
+  exclusionMethod: typeof RESERVATION_WATCHDOG_EXCLUSION_METHOD;
   watchdog: ReservationWatchdogClient;
   heartbeat(leaseId: string, descriptor: ReservationDescriptor, deadlineMonoMs?: number): Promise<ReservationWatchdogHeartbeatResult>;
   status(input?: Readonly<{ descriptor?: ReservationDescriptor; leaseId?: string }>): Promise<ReservationWatchdogStatusResult>;
@@ -623,7 +667,31 @@ type TrackedLease = {
 };
 
 const PREFLIGHT_TARGET: ReservationWatchdogTarget = Object.freeze({ app: "preflight", processId: 1, processStartUtcTicks: "1", windowHandle: "1" });
+const PREFLIGHT_BINDING: ReservationWatchdogBinding = Object.freeze({ taskId: "preflight", attemptId: "preflight", generation: "preflight", routeRef: "preflight", routeMode: "background-uia", environmentId: "preflight" });
 const ZERO_DIGEST = "0".repeat(64);
+
+function bindingForDescriptor(descriptor: ReservationDescriptor): ReservationWatchdogBinding | undefined {
+  if (!descriptor || typeof descriptor !== "object") return undefined;
+  const validated = validateReservationWatchdogBinding({
+    taskId: descriptor.taskId, attemptId: descriptor.attemptId, generation: descriptor.generation,
+    routeRef: descriptor.routeRef, routeMode: descriptor.routeMode, environmentId: descriptor.environmentId,
+  });
+  return validated.ok ? validated.binding : undefined;
+}
+
+function leaseTtlMs(now: () => number, deadlineMonoMs: number | undefined, fallback: number): number | undefined {
+  const deadline = deadlineMonoMs ?? now() + fallback;
+  const ttl = deadline - now();
+  if (!Number.isSafeInteger(ttl) || ttl <= 0 || ttl > RESERVATION_WATCHDOG_MAX_TTL_MS) return undefined;
+  return ttl;
+}
+
+function descriptorMatchesTrack(descriptor: ReservationDescriptor, track: TrackedLease): boolean {
+  return descriptor.descriptorId === track.descriptor.descriptorId && descriptor.generation === track.descriptor.generation &&
+    descriptor.taskId === track.descriptor.taskId && descriptor.attemptId === track.descriptor.attemptId &&
+    descriptor.routeRef === track.descriptor.routeRef && descriptor.routeMode === track.descriptor.routeMode &&
+    descriptor.environmentId === track.descriptor.environmentId && descriptor.targetRef === track.descriptor.targetRef;
+}
 
 /**
  * Production ReservationDriver: file lock for cross-process ownership, closed
@@ -670,6 +738,7 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
   async function fenceInternal(leaseId: string, descriptor: ReservationDescriptor, _reason: ReservationReason): Promise<ReservationWatchdogRestoreResult> {
     if (!isHex64(leaseId)) return { ok: false, code: "LEASE_BINDING_REQUIRED", uncertain: true };
     const track = leases.get(leaseId);
+    if (track && !descriptorMatchesTrack(descriptor, track)) return { ok: false, code: "RESERVATION_LEASE_SCOPE_MISMATCH", uncertain: true };
     if (track && track.state === "denied") return { ok: true, targetUsable: true };
     if (track && (track.state === "fenced" || track.state === "released")) {
       if (track.restore?.ok === true) return { ok: true, targetUsable: track.restore.targetUsable !== false };
@@ -677,13 +746,17 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
     }
     const target = track?.target ?? resolveTarget(descriptor);
     if (!target) return { ok: false, code: "RESERVATION_TARGET_BINDING_MISSING", uncertain: true };
+    const binding = bindingForDescriptor(track?.descriptor ?? descriptor);
+    if (!binding) return { ok: false, code: "RESERVATION_LEASE_BINDING_INVALID", uncertain: true };
+    const ttlMs = leaseTtlMs(now, undefined, leaseTimeoutMs);
+    if (ttlMs === undefined) return { ok: false, code: "DEADLINE_INVALID", uncertain: true };
     let actionDigest: string;
     try { actionDigest = track?.actionDigest ?? reservationWatchdogActionDigest(descriptor, leaseId); }
     catch { return { ok: false, code: "RESERVATION_LEASE_BINDING_INVALID", uncertain: true }; }
     const surfaces = track?.surfaces.length ? track.surfaces : surfacesForDescriptor(descriptor);
     let response: ReservationWatchdogResponse;
     try {
-      response = await client.request("fence", { leaseId, actionDigest, deadlineMonoMs: now() + leaseTimeoutMs, target, surfaceSet: surfaces, disableTarget: false });
+      response = await client.request("fence", { leaseId, actionDigest, deadlineMonoMs: now() + ttlMs, ttlMs, target, binding, surfaceSet: surfaces, disableTarget: false });
     } catch (error) {
       const code = watchdogErrorCode(error, "RESERVATION_WATCHDOG_UNAVAILABLE");
       if (track) { track.state = "uncertain"; track.restore = { ok: false, code }; }
@@ -699,7 +772,7 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
 
   const driver: ReservationWatchdogDriver = {
     now,
-    exclusionMethod: "per-window-enablewindow",
+    exclusionMethod: RESERVATION_WATCHDOG_EXCLUSION_METHOD,
     watchdog: client,
     crossProcess,
     async emergencyControlAvailable() {
@@ -728,7 +801,10 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
     },
     reserve(input) {
       return serial(async () => {
+        if (options.disableTarget === true) return { ok: false as const, code: "ENABLEWINDOW_EXCLUSION_FORBIDDEN" };
         if (!isHex64(input.leaseId)) return { ok: false as const, code: "RESERVATION_LEASE_BINDING_INVALID" };
+        const binding = bindingForDescriptor(input.descriptor);
+        if (!binding) return { ok: false as const, code: "RESERVATION_LEASE_BINDING_INVALID" };
         let actionDigest: string;
         try { actionDigest = reservationWatchdogActionDigest(input.descriptor, input.leaseId); }
         catch { return { ok: false as const, code: "RESERVATION_LEASE_BINDING_INVALID" }; }
@@ -744,8 +820,10 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
         const target = resolveTarget(input.descriptor);
         if (!target) return { ok: false as const, code: "RESERVATION_TARGET_BINDING_MISSING" };
         const surfaces = parseSurfaces(input.surfaces);
-        if (!surfaces) return { ok: false as const, code: "RESERVATION_SURFACES_INVALID" };
+        if (!surfaces || surfaces.length === 0) return { ok: false as const, code: "RESERVATION_SURFACES_INVALID" };
         if (!positiveInt(input.deadlineMonoMs)) return { ok: false as const, code: "DEADLINE_INVALID" };
+        const ttlMs = leaseTtlMs(now, input.deadlineMonoMs, leaseTimeoutMs);
+        if (ttlMs === undefined) return { ok: false as const, code: "DEADLINE_INVALID" };
         track.target = target;
         track.surfaces = surfaces;
         track.state = "attempted";
@@ -755,9 +833,11 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
             leaseId: input.leaseId,
             actionDigest,
             deadlineMonoMs: input.deadlineMonoMs,
+            ttlMs,
             target,
+            binding,
             surfaceSet: surfaces,
-            disableTarget: options.disableTarget ?? true,
+            disableTarget: false,
           });
         } catch (error) {
           track.state = "uncertain";
@@ -784,17 +864,22 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
       return serial(async (): Promise<ReservationWatchdogHeartbeatResult> => {
         if (!isHex64(leaseId)) return { ok: false, code: "LEASE_BINDING_REQUIRED" };
         const track = leases.get(leaseId);
+        if (track && !descriptorMatchesTrack(descriptor, track)) return { ok: false, code: "RESERVATION_LEASE_SCOPE_MISMATCH" };
         const target = track?.target ?? resolveTarget(descriptor);
         if (!target) return { ok: false, code: "RESERVATION_TARGET_BINDING_MISSING" };
+        const binding = bindingForDescriptor(track?.descriptor ?? descriptor);
+        if (!binding) return { ok: false, code: "RESERVATION_LEASE_BINDING_INVALID" };
         let actionDigest: string;
         try { actionDigest = track?.actionDigest ?? reservationWatchdogActionDigest(descriptor, leaseId); }
         catch { return { ok: false, code: "RESERVATION_LEASE_BINDING_INVALID" }; }
         const deadline = deadlineMonoMs ?? now() + leaseTimeoutMs;
         if (!positiveInt(deadline)) return { ok: false, code: "DEADLINE_INVALID" };
+        const ttlMs = leaseTtlMs(now, deadline, leaseTimeoutMs);
+        if (ttlMs === undefined) return { ok: false, code: "DEADLINE_INVALID" };
         const surfaces = track?.surfaces.length ? track.surfaces : surfacesForDescriptor(descriptor);
         let response: ReservationWatchdogResponse;
         try {
-          response = await client.request("heartbeat", { leaseId, actionDigest, deadlineMonoMs: deadline, target, surfaceSet: surfaces, disableTarget: false });
+          response = await client.request("heartbeat", { leaseId, actionDigest, deadlineMonoMs: deadline, ttlMs, target, binding, surfaceSet: surfaces, disableTarget: false });
         } catch (error) {
           if (track && track.state === "owned") track.state = "uncertain";
           return { ok: false, code: watchdogErrorCode(error, "RESERVATION_WATCHDOG_UNAVAILABLE") };
@@ -838,6 +923,7 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
         if (!isHex64(leaseId)) return { ok: false as const, code: "LEASE_BINDING_REQUIRED", uncertain: true as const };
         const track = leases.get(leaseId);
         if (!track) return { ok: false as const, code: "RESERVATION_LEASE_UNKNOWN", uncertain: true as const };
+        if (!descriptorMatchesTrack(descriptor, track)) return { ok: false as const, code: "RESERVATION_LEASE_SCOPE_MISMATCH", uncertain: true as const };
         if (track.state === "denied") return { ok: true as const, targetUsable: true as const, heldInput: false as const, verified: true as const };
         if (track.state === "fenced" || track.state === "released") {
           if (track.restore?.ok === true && track.restore.targetUsable === true) return { ok: true as const, targetUsable: true as const, heldInput: false as const, verified: true as const };
@@ -845,10 +931,14 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
         }
         const target = track.target ?? resolveTarget(descriptor);
         if (!target) return { ok: false as const, code: "RESERVATION_TARGET_BINDING_MISSING", uncertain: true as const };
+        const binding = bindingForDescriptor(track.descriptor);
+        if (!binding) return { ok: false as const, code: "RESERVATION_LEASE_BINDING_INVALID", uncertain: true as const };
+        const ttlMs = leaseTtlMs(now, undefined, leaseTimeoutMs);
+        if (ttlMs === undefined) return { ok: false as const, code: "DEADLINE_INVALID", uncertain: true as const };
         const surfaces = track.surfaces.length ? track.surfaces : surfacesForDescriptor(descriptor);
         let response: ReservationWatchdogResponse;
         try {
-          response = await client.request("release", { leaseId, actionDigest: track.actionDigest, deadlineMonoMs: now() + leaseTimeoutMs, target, surfaceSet: surfaces, disableTarget: false });
+          response = await client.request("release", { leaseId, actionDigest: track.actionDigest, deadlineMonoMs: now() + ttlMs, ttlMs, target, binding, surfaceSet: surfaces, disableTarget: false });
         } catch (error) {
           track.state = "uncertain";
           track.restore = { ok: false, code: watchdogErrorCode(error, "RESERVATION_WATCHDOG_UNAVAILABLE") };
@@ -877,15 +967,20 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
         const effectiveLease = isHex64(leaseToken) ? leaseToken : track?.leaseId;
         if (!effectiveLease) return { recovered: false as const, code: "RESERVATION_RECOVERY_UNVERIFIED", unknownFacts: Object.freeze(["watchdog-restore"]) };
         const effectiveTrack = leases.get(effectiveLease);
+        if (effectiveTrack && !descriptorMatchesTrack(descriptor, effectiveTrack)) return { recovered: false as const, code: "RESERVATION_LEASE_SCOPE_MISMATCH", unknownFacts: Object.freeze(["watchdog-restore"]) };
         const target = effectiveTrack?.target ?? track?.target ?? resolveTarget(descriptor);
         if (!target) return { recovered: false as const, code: "RESERVATION_TARGET_BINDING_MISSING", unknownFacts: Object.freeze(["watchdog-restore"]) };
+        const binding = bindingForDescriptor(effectiveTrack?.descriptor ?? track?.descriptor ?? descriptor);
+        if (!binding) return { recovered: false as const, code: "RESERVATION_LEASE_BINDING_INVALID", unknownFacts: Object.freeze(["watchdog-restore"]) };
+        const ttlMs = leaseTtlMs(now, undefined, leaseTimeoutMs);
+        if (ttlMs === undefined) return { recovered: false as const, code: "DEADLINE_INVALID", unknownFacts: Object.freeze(["watchdog-restore"]) };
         let actionDigest: string;
         try { actionDigest = effectiveTrack?.actionDigest ?? reservationWatchdogActionDigest(descriptor, effectiveLease); }
         catch { return { recovered: false as const, code: "RESERVATION_LEASE_BINDING_INVALID", unknownFacts: Object.freeze(["watchdog-restore"]) }; }
         const surfaces = effectiveTrack?.surfaces.length ? effectiveTrack.surfaces : surfacesForDescriptor(descriptor);
         let response: ReservationWatchdogResponse;
         try {
-          response = await client.request("fence", { leaseId: effectiveLease, actionDigest, deadlineMonoMs: now() + leaseTimeoutMs, target, surfaceSet: surfaces, disableTarget: false });
+          response = await client.request("fence", { leaseId: effectiveLease, actionDigest, deadlineMonoMs: now() + ttlMs, ttlMs, target, binding, surfaceSet: surfaces, disableTarget: false });
         } catch (error) {
           return { recovered: false as const, code: watchdogErrorCode(error, "RESERVATION_WATCHDOG_UNAVAILABLE"), unknownFacts: Object.freeze(["watchdog-restore"]) };
         }
@@ -918,9 +1013,12 @@ export function createReservationWatchdogDriver(options: ReservationWatchdogDriv
           }
         }
         const surfaces = track?.surfaces.length ? track.surfaces : Object.freeze(["window"]);
+        const binding = (track ? bindingForDescriptor(track.descriptor) : descriptor ? bindingForDescriptor(descriptor) : undefined) ?? PREFLIGHT_BINDING;
+        const ttlMs = leaseTtlMs(now, undefined, leaseTimeoutMs);
+        if (ttlMs === undefined) return { ok: false, code: "DEADLINE_INVALID" };
         let response: ReservationWatchdogResponse;
         try {
-          response = await client.request("status", { leaseId, actionDigest, deadlineMonoMs: now() + leaseTimeoutMs, target, surfaceSet: surfaces, disableTarget: false });
+          response = await client.request("status", { leaseId, actionDigest, deadlineMonoMs: now() + ttlMs, ttlMs, target, binding, surfaceSet: surfaces, disableTarget: false });
         } catch (error) {
           return { ok: false, code: watchdogErrorCode(error, "RESERVATION_WATCHDOG_UNAVAILABLE") };
         }

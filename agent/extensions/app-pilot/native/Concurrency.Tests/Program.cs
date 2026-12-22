@@ -14,7 +14,7 @@ internal static class Program
         _failures++; Console.WriteLine($"FAIL {name}");
     }
 
-    private static byte[] RequestBytes(string command, int version = 1, string method = "local-uia", bool extra = false)
+    private static byte[] RequestBytes(string command, int version = 2, string method = "local-uia", bool extra = false, string? payloadJson = null)
     {
         using var stream = new MemoryStream();
         using var writer = new Utf8JsonWriter(stream);
@@ -37,6 +37,7 @@ internal static class Program
         writer.WriteString("documentRef", "doc-1");
         writer.WriteString("controlRef", "editor-1");
         writer.WriteNumber("deadlineMonoMs", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5000);
+        if (payloadJson is not null) { writer.WritePropertyName("payload"); writer.WriteRawValue(payloadJson); }
         if (extra) writer.WriteString("extra", "field");
         writer.WriteEndObject();
         writer.WriteEndObject();
@@ -46,19 +47,39 @@ internal static class Program
 
     public static int Main()
     {
-        var vector = new LocalSemanticRequest(1, "s1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2, "inspect", "local-uia", "env1", "inspect",
-            new LocalSemanticTargetDto("notepad", 42, "1234", "10"), "doc-1", "editor-1", null, null, null, 5000, null);
-        const string expectedCanonical = "[1,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",2,\"inspect\",\"local-uia\",\"env1\",\"inspect\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",null,null,null,5000,null]";
-        Check(LocalSemanticProtocol.Canonical(vector) == expectedCanonical, "cross-language canonical vector");
+        var vector = new LocalSemanticRequest(2, "s1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 2, "inspect", "local-uia", "env1", "inspect",
+            new LocalSemanticTargetDto("notepad", 42, "1234", "10"), "doc-1", "editor-1", null, null, null, null, null, null, 5000, null);
+        const string expectedCanonical = "[2,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",2,\"inspect\",\"local-uia\",\"env1\",\"inspect\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",null,null,null,null,null,null,5000,null]";
+        Check(LocalSemanticProtocol.Canonical(vector) == expectedCanonical, "cross-language v2 canonical vector");
         var key = Enumerable.Repeat((byte)7, 32).ToArray();
-        Check(LocalSemanticProtocol.Sign(vector, key) == "8e22bf2a4483bf9f3ccdb4770be52c278462eedf67af8ec04b512faede18e6d8", "cross-language HMAC golden vector");
+        Check(LocalSemanticProtocol.Sign(vector, key) == "6dfb822ad9aa684f048ef2e785f36b9697dd2e1e0f10bffbc8764b8e31ec9aa4", "cross-language v2 HMAC golden vector");
+        var invokeVector = new LocalSemanticRequest(2, "s1", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 3, "invoke", "local-uia", "env1", "invoke",
+            new LocalSemanticTargetDto("notepad", 42, "1234", "10"), "doc-1", "editor-1", new string('1', 64), new string('2', 64),
+            LocalSemanticProtocol.TargetIdentity(new LocalSemanticTargetDto("notepad", 42, "1234", "10")), new string('b', 64), 1, new string('c', 64), 5000, null);
+        Check(LocalSemanticProtocol.Canonical(invokeVector) == "[2,\"s1\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",3,\"invoke\",\"local-uia\",\"env1\",\"invoke\",[\"notepad\",42,\"1234\",\"10\"],\"doc-1\",\"editor-1\",\"" + new string('1', 64) + "\",\"" + new string('2', 64) + "\",\"" + LocalSemanticProtocol.TargetIdentity(new LocalSemanticTargetDto("notepad", 42, "1234", "10")) + "\",\"" + new string('b', 64) + "\",1,\"" + new string('c', 64) + "\",5000,null]", "v2 node-bound invoke canonical vector");
+        Check(LocalSemanticProtocol.Sign(invokeVector, key) == "c4d694458b677708ee8068fd50fce85e66eea1a5d5122dbd69510262e8d2e4ee", "v2 node-bound invoke HMAC vector");
+        var setValueVector = invokeVector with { Sequence = 4, Command = "set-value", Operation = "set-value", Payload = new LocalSemanticPayloadDto(Value: "new", ExpectedValue: "old") };
+        Check(LocalSemanticProtocol.Canonical(setValueVector).EndsWith("[null,\"old\",null,null,\"new\",null,null]]", StringComparison.Ordinal), "v2 set-value payload canonical vector");
+        Check(LocalSemanticProtocol.Sign(setValueVector, key) == "9da3b1545ea5e9bc80a6b9daa9fda7fe2f5449350a356018f9e10fba2be3eea6", "v2 set-value HMAC vector");
         Check(LocalSemanticProtocol.Commands.All(c => !LocalSemanticProtocol.ForegroundCommands.Contains(c)), "local semantic commands contain no foreground input command");
+        Check(LocalSemanticProtocol.BackgroundActions.All(action => LocalSemanticProtocol.Commands.Contains(action)), "all closed background actions are commands");
+        Check(LocalSemanticProtocol.ForegroundCommands.Contains("pointer-scroll") && LocalSemanticProtocol.ForegroundCommands.Contains("type"), "foreground commands remain explicitly refused");
+        Check(LocalSemanticProtocol.BoundedText("fixture-secret", 80, true).Text == "[REDACTED]", "password text is always redacted");
+        var bounded = LocalSemanticProtocol.BoundedText("a\u0001bcdef", 3, false);
+        Check(bounded.Text == "abc" && bounded.Truncated, "bounded label strips control chars and truncates");
+        Check(LocalSemanticProtocol.ValidateCommandPayload(new LocalSemanticRequest(2, "s", "a", 1, "set-value", "local-uia", "e", "set-value", new LocalSemanticTargetDto("a", 1, "1", "1"), "d", "c", null, null, null, null, null, null, 1, new LocalSemanticPayloadDto(Value: "x"))) == "PAYLOAD_INVALID", "set-value requires the old value binding");
+        Check(LocalSemanticProtocol.ValidateCommandPayload(new LocalSemanticRequest(2, "s", "a", 1, "scroll", "local-uia", "e", "scroll", new LocalSemanticTargetDto("a", 1, "1", "1"), "d", "c", null, null, null, null, null, null, 1, new LocalSemanticPayloadDto(Amount: 0))) == "PAYLOAD_INVALID", "zero scroll amount refused");
+        Check(LocalSemanticProtocol.ValidateCommandPayload(new LocalSemanticRequest(2, "s", "a", 1, "expand-collapse", "local-uia", "e", "expand-collapse", new LocalSemanticTargetDto("a", 1, "1", "1"), "d", "c", null, null, null, null, null, null, 1, new LocalSemanticPayloadDto(Action: "bogus"))) == "PAYLOAD_INVALID", "unknown expand action refused");
 
         var dispatcherState = new SemanticWorkerHost.SessionState();
         var foreground = SemanticWorkerHost.Dispatch(RequestBytes("type"), dispatcherState);
         Check(foreground.Code == "FOREGROUND_INPUT_NOT_ALLOWED" && foreground.Status == "denied", "valid-shaped foreground command refused");
-        var oldVersion = SemanticWorkerHost.Dispatch(RequestBytes("inspect", version: 0), new SemanticWorkerHost.SessionState());
+        var pointerScroll = SemanticWorkerHost.Dispatch(RequestBytes("pointer-scroll"), new SemanticWorkerHost.SessionState());
+        Check(pointerScroll.Code == "FOREGROUND_INPUT_NOT_ALLOWED", "foreground pointer scroll refused");
+        var oldVersion = SemanticWorkerHost.Dispatch(RequestBytes("inspect", version: 1), new SemanticWorkerHost.SessionState());
         Check(oldVersion.Code == "PROTOCOL_VERSION_MISMATCH", "old protocol version refused");
+        var badPayload = SemanticWorkerHost.Dispatch(RequestBytes("scroll", payloadJson: "{\"amount\":\"bad\"}"), new SemanticWorkerHost.SessionState());
+        Check(badPayload.Code == "PAYLOAD_INVALID", "non-numeric scroll amount refused before handshake");
         var wrongMethod = SemanticWorkerHost.Dispatch(RequestBytes("inspect", method: "worker-ui"), new SemanticWorkerHost.SessionState());
         Check(wrongMethod.Code == "METHOD_MISMATCH", "wrong method refused");
         var extra = SemanticWorkerHost.Dispatch(RequestBytes("inspect", extra: true), new SemanticWorkerHost.SessionState());
@@ -66,6 +87,8 @@ internal static class Program
         var ungranted = SemanticWorkerHost.Dispatch(RequestBytes("inspect"), new SemanticWorkerHost.SessionState());
         Check(ungranted.Status == "denied" && ungranted.Code == "NOT_GREETED", "semantic action requires zero-grant-separate handshake/authentication");
         RunGuestWorkerProtocolTests();
+        try { ReservationExclusionTests.Run(); }
+        catch (Exception ex) { _failures++; Console.WriteLine("FAIL native reservation exclusion policy: " + ex.Message); }
         Console.WriteLine(_failures == 0 ? "ALL CONCURRENCY CONTRACT TESTS PASSED" : $"{_failures} CONCURRENCY CONTRACT TEST(S) FAILED");
         return _failures == 0 ? 0 : 1;
     }

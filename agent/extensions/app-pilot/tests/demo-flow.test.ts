@@ -184,7 +184,8 @@ test("a launch refusal is bounded and creates no process", async () => {
   try {
     const result = await host.tools.app_pilot_launch.execute("launch", { app: "Notepad" }, undefined, undefined, host.ctx);
     assert.equal(result.details.status, "blocked");
-    assert.equal(result.details.code, "LAUNCH_CATALOG_EMPTY");
+    assert.equal(result.details.code, "LAUNCH_ENTRY_UNKNOWN");
+    assert.match(result.content[0].text, /no installed app matches|select_target/u);
     assert.equal(result.details.stage, undefined, "a configuration refusal precedes any startup stage");
     assert.equal(created, 0, "no process port call is made");
   } finally { host.dispose(); }
@@ -460,7 +461,8 @@ test("app_pilot_observe uses the signed non-pixel discovery path on a broker-off
 
     // Capture and describe keep their separate gates in the same broker-off profile.
     const capture = await host.tools.app_pilot_capture.execute("capture", {}, undefined, undefined, host.ctx);
-    assert.match(capture.content[0].text, /capture requires a configured, credentialed vision broker/);
+    assert.equal(capture.details.code, "VISION_MODEL_TEXT_ONLY");
+    assert.match(capture.content[0].text, /does not advertise image input|semantic UIA observe\/actions remain available/);
   } finally { host.dispose(); rmSync(f.dir, { recursive: true, force: true }); }
 });
 

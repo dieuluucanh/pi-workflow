@@ -71,6 +71,7 @@ internal sealed class DesktopOwnershipLease : IDisposable
 /// <summary>Visible, non-foreground tray indicator and global Ctrl+Alt+Pause stop binding.</summary>
 internal sealed class GuardianDesktopUi : IDisposable
 {
+    internal const string BusyIndicatorText = "AppPilot foreground takeover active — real keyboard/mouse in use; Ctrl+Alt+Pause or /app-pilot stop";
     private NotifyIcon? _icon;
     private readonly Thread _thread;
     private readonly ManualResetEventSlim _ready = new(false);

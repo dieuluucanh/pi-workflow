@@ -10,10 +10,10 @@ import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "n
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
-import { probeLaunchFile } from "./launch-candidates.ts";
+import { probeLaunchFile, probePackagedLaunchIdentity, WINDOWS_SIGNATURE_IMPORT } from "./launch-candidates.ts";
 import type { AppPilotLaunchCatalogEntry, LaunchObservedIdentity } from "./launch-catalog.ts";
 import { LaunchCreateUncertain, type LaunchIdentityGuard, type LaunchProcessInspection, type LaunchProcessPort, type LaunchWindowRecord, type PackagedLaunchInspection, type PackagedLaunchPort } from "./launch-flow.ts";
-import { probeTargetIdentityOnWindows, probeWindowsForProcess } from "./target-identity.ts";
+import { probeLocalTargets, probeTargetIdentityOnWindows, probeWindowsForProcess } from "./target-identity.ts";
 
 const execFileAsync = promisify(execFile);
 const POWERSHELL = process.env.SystemRoot
@@ -64,6 +64,7 @@ async function inspectProcess(processId: number): Promise<LaunchProcessInspectio
     "$image = $p.Path",
     "if ([string]::IsNullOrWhiteSpace($image)) { throw 'LAUNCH_IMAGE_UNREADABLE' }",
     "$hash = (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant()",
+    WINDOWS_SIGNATURE_IMPORT,
     "$sig = Get-AuthenticodeSignature -LiteralPath $image",
     "$cert = $sig.SignerCertificate",
     "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $image; fileDigest = $hash; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } } | ConvertTo-Json -Compress",
@@ -141,17 +142,21 @@ async function awaitChildExit(child: ChildProcess, timeoutMs: number): Promise<b
 
 /** Real Win32 process port: no-shell creation, exact lifetime inspection, bounded window wait. */
 export function createWindowsLaunchProcessPort(): LaunchProcessPort {
-  const created = new Map<number, string>();
+  const created = new Map<number, { ticks: string; child: ChildProcess }>();
   return Object.freeze({
     async create(request: Readonly<{ executable: string; args: readonly string[]; appId: string; packageFamily?: string }>) {
       if (request.packageFamily !== undefined) throw new Error("LAUNCH_BACKEND_UNAVAILABLE: packaged launch is deferred");
       const child = spawn(request.executable, [...request.args], { shell: false, windowsHide: false, detached: false, stdio: "ignore" });
       const processId = child.pid;
-      if (!processId) { child.kill(); throw new Error("LAUNCH_CREATE_FAILED"); }
+      // A failed spawn emits an asynchronous error even when pid is undefined.
+      child.once("error", () => { /* creation/exit is corroborated independently below */ });
+      if (!processId) throw new Error("LAUNCH_CREATE_FAILED");
       const ticks = await (async (): Promise<string | undefined> => {
         for (let attempt = 0; attempt < 3; attempt++) {
           if (attempt > 0) await new Promise<void>((resolve) => { setTimeout(resolve, 100); });
+          if (child.exitCode !== null || child.signalCode !== null) break;
           const value = await processStartTicks(processId);
+          if (child.exitCode !== null || child.signalCode !== null) break;
           if (value) return value;
         }
         return undefined;
@@ -159,20 +164,18 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       if (!ticks) {
         let delivery: "created-and-stopped" | "created-cleanup-uncertain" = "created-cleanup-uncertain";
         try {
-          child.kill();
-          const exited = await awaitChildExit(child, 2_000);
-          const current = await inspectProcess(processId);
-          if (exited && (!current || current.imagePath.toLowerCase() !== request.executable.toLowerCase())) delivery = "created-and-stopped";
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+          if (await awaitChildExit(child, 2_000)) delivery = "created-and-stopped";
         } catch { /* keep uncertain */ }
         throw new LaunchCreateUncertain(delivery);
       }
-      created.set(processId, ticks);
+      created.set(processId, { ticks, child });
       return Object.freeze({ processId, processStartUtcTicks: ticks });
     },
     async inspect(processId: number) {
       const inspection = await inspectProcess(processId);
       if (!inspection) return undefined;
-      const expected = created.get(processId);
+      const expected = created.get(processId)?.ticks;
       return Object.freeze({ ...inspection, contained: expected === inspection.processStartUtcTicks });
     },
     async windows(processId: number): Promise<readonly LaunchWindowRecord[]> {
@@ -193,14 +196,16 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
       }
     },
     async stop(processId: number, processStartUtcTicks: string) {
-      const current = await inspectProcess(processId);
-      if (current && current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
-      if (current) process.kill(processId);
+      const owned = created.get(processId);
+      if (!owned || owned.ticks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
+      if (owned.child.exitCode === null && owned.child.signalCode === null) owned.child.kill();
     },
     async running(entry: AppPilotLaunchCatalogEntry) {
       if (!entry.executable) return undefined;
       let records: readonly unknown[];
-      try { records = await probeTargetIdentityOnWindows({ executable: entry.executable }); } catch { return undefined; }
+      // Even if the classic query fails, an independent packaged window probe
+      // can still prove that the operator should attach instead of relaunching.
+      try { records = await probeTargetIdentityOnWindows({ executable: entry.executable }); } catch { records = []; }
       // One app may own several processes (Electron/Office). Aggregate their windows instead
       // of letting a window-less sibling hide the instance that owns the real window.
       let first: Readonly<{ processId: number; processStartUtcTicks: string }> | undefined;
@@ -213,11 +218,26 @@ export function createWindowsLaunchProcessPort(): LaunchProcessPort {
         if (!first) first = { processId: row.processId as number, processStartUtcTicks: row.processStartTime };
         windowCount += Array.isArray(row.windows) ? row.windows.length : 0;
       }
-      return first ? Object.freeze({ ...first, windowCount }) : undefined;
+      if (first) return Object.freeze({ ...first, windowCount });
+      // System32 launchers can exit immediately after delegating to a Store app.
+      // This is only a reason to request a separate attach. It never transfers
+      // the launch grant, process ownership or stop rights to the other PID.
+      const app = entry.descriptor.appId;
+      const family = app === "notepad" ? "Microsoft.WindowsNotepad_8wekyb3d8bbwe"
+        : app === "mspaint" ? "Microsoft.Paint_8wekyb3d8bbwe" : undefined;
+      if (!family || !process.env.SystemRoot ||
+          entry.executable.toLowerCase() !== path.win32.join(process.env.SystemRoot, "System32", app + ".exe").toLowerCase()) return undefined;
+      const inventory = await probeLocalTargets();
+      if (!inventory.ok) return undefined;
+      const matches = inventory.value.filter(row => row.kind === "packaged" && row.appId === app &&
+        row.packageFamily === family && row.applicationUserModelId === family + "!App");
+      const match = matches[0];
+      return match ? { processId: match.processId, processStartUtcTicks: match.processStartUtcTicks, windowCount: matches.length } : undefined;
     },
     async proveStopped(processId: number, processStartUtcTicks: string) {
-      const current = await inspectProcess(processId);
-      return !current || current.processStartUtcTicks !== processStartUtcTicks;
+      // A failed signature or image query cannot establish that a process exited.
+      const owned = created.get(processId);
+      return !!owned && owned.ticks === processStartUtcTicks && await awaitChildExit(owned.child, 2_000);
     },
   });
 }
@@ -244,6 +264,7 @@ using System;
 using System.Runtime.InteropServices;
 [ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IApplicationActivationManager {
+  [PreserveSig]
   int ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appUserModelId, [MarshalAs(UnmanagedType.LPWStr)] string arguments, int options, out uint processId);
 }
 public static class AppPilotActivation {
@@ -256,9 +277,10 @@ public static class AppPilotActivation {
 }
 '@
 }
+$before = [DateTime]::UtcNow.Ticks
 $id = [AppPilotActivation]::Activate($env:APP_PILOT_PACKAGE_AUMID)
 $p = Get-Process -Id $id -ErrorAction Stop
-[pscustomobject]@{ processId = $id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress
+[pscustomobject]@{ processId = $id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; preexisting = ($p.StartTime.ToUniversalTime().Ticks -le $before) } | ConvertTo-Json -Compress
 `;
 
 /** Pure parser for the packaged "existing instance" query. */
@@ -288,6 +310,8 @@ export function parseInspectQuery(text: string, processId: number, entry: AppPil
   if (typeof parsed.packageFullName !== "string" || typeof parsed.packageFamily !== "string" || typeof parsed.packagePublisher !== "string") return undefined;
   if (parsed.packageFamily !== entry.descriptor.packageFamily || parsed.packagePublisher !== entry.descriptor.publisher) return undefined;
   if (typeof parsed.applicationUserModelId !== "string" || parsed.applicationUserModelId !== entry.descriptor.applicationUserModelId) return undefined;
+  if (entry.signature.mode !== "authenticode" || parsed.status !== "Valid" ||
+      parsed.publisher !== entry.signature.publisher || parsed.signer !== entry.signature.signer) return undefined;
   return Object.freeze({
     processId,
     processStartUtcTicks: parsed.ticks,
@@ -328,18 +352,26 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
   return Object.freeze({
     async running(entry: AppPilotLaunchCatalogEntry) {
       const aumid = entry.descriptor.applicationUserModelId;
-      if (!aumid) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      const family = entry.descriptor.packageFamily;
+      if (!aumid || !family) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      // AUMIDs may also be held by a non-window COM surrogate (dllhost).
+      // Only the registered application image counts as the running app.
       const script = [
         "$ErrorActionPreference = 'Stop'",
         PACKAGE_IDENTITY_PINVOKE,
         `$aumid = '${escapePowerShell(aumid)}'`,
+        `$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq '${escapePowerShell(family)}' } | Select-Object -First 1`,
+        "$manifest = Get-AppxPackageManifest $pkg",
+        "$app = @($manifest.Package.Applications.Application) | Where-Object { ('{0}!{1}' -f $pkg.PackageFamilyName, $_.Id) -eq $aumid } | Select-Object -First 1",
+        "if (-not $app.Executable) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
+        "$image = Join-Path $pkg.InstallLocation $app.Executable",
         "$found = @()",
         "foreach ($p in @(Get-Process)) {",
         "  try {",
         "    $sb = [System.Text.StringBuilder]::new(256)",
         "    $len = [uint32]256",
         "    $hr = [AppPilotProcessIdentity]::GetApplicationUserModelId($p.Handle, [ref]$len, $sb)",
-        "    if ($hr -eq 0 -and $sb.ToString() -ieq $aumid) { $found += $p }",
+        "    if ($hr -eq 0 -and $sb.ToString() -ieq $aumid -and $p.Path -ieq $image) { $found += $p }",
         "  } catch { }",
         "}",
         "if ($found.Count -gt 0) { $p = $found | Sort-Object StartTime | Select-Object -First 1; [pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; instances = $found.Count } | ConvertTo-Json -Compress }",
@@ -350,15 +382,21 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
     },
     async activate(entry: AppPilotLaunchCatalogEntry) {
       const aumid = entry.descriptor.applicationUserModelId;
-      if (!aumid) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      const family = entry.descriptor.packageFamily;
+      if (!aumid || !family) throw new Error("LAUNCH_PACKAGED_IDENTITY");
+      const verified = await probePackagedLaunchIdentity({ alias: entry.descriptor.appId + ".exe", packageFullName: "", packageFamily: family, applicationUserModelId: aumid });
+      if (!verified || verified.packageIdentityDigest !== entry.packageIdentityDigest || entry.signature.mode !== "authenticode" ||
+          verified.publisher !== entry.signature.publisher || verified.signer !== entry.signature.signer) throw new Error("LAUNCH_PACKAGED_IDENTITY");
       let stdout: string;
       try {
         const result = await execFileAsync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", PACKAGED_ACTIVATION_SCRIPT], { encoding: "utf8", timeout: 15_000, env: { ...process.env, APP_PILOT_PACKAGE_AUMID: aumid } });
         stdout = String(result.stdout).trim();
-      } catch { throw new Error("LAUNCH_CREATE_FAILED"); }
+      } catch { throw new Error("LAUNCH_CREATE_UNCERTAIN"); }
       let parsed: any;
       try { parsed = JSON.parse(stdout); } catch { throw new Error("LAUNCH_CREATE_UNCERTAIN"); }
       if (!Number.isSafeInteger(parsed?.processId) || parsed.processId < 1 || typeof parsed.ticks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(parsed.ticks)) throw new Error("LAUNCH_CREATE_UNCERTAIN");
+      if (parsed.preexisting === true) throw new Error("LAUNCH_HANDOFF_REQUIRES_ATTACH");
+      if (parsed.preexisting !== false) throw new Error("LAUNCH_CREATE_UNCERTAIN");
       created.set(parsed.processId, parsed.ticks);
       return Object.freeze({ processId: parsed.processId, processStartUtcTicks: parsed.ticks });
     },
@@ -377,6 +415,7 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
         "if ($hr -ne 0) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
         `$pkg = Get-AppxPackage | Where-Object { $_.PackageFamilyName -eq '${escapePowerShell(family)}' } | Select-Object -First 1`,
         "if (-not $pkg) { throw 'LAUNCH_PACKAGED_IDENTITY' }",
+        WINDOWS_SIGNATURE_IMPORT,
         "$sig = Get-AuthenticodeSignature -LiteralPath $path",
         "$cert = $sig.SignerCertificate",
         "[pscustomobject]@{ processId = $p.Id; ticks = [string]$p.StartTime.ToUniversalTime().Ticks; imagePath = $path; applicationUserModelId = $sb.ToString(); packageFullName = [string]$pkg.PackageFullName; packageFamily = [string]$pkg.PackageFamilyName; packagePublisher = [string]$pkg.Publisher; session = [string]$p.SessionId; status = [string]$sig.Status; publisher = if ($null -eq $cert) { '' } else { [string]$cert.Subject }; signer = if ($null -eq $cert) { '' } else { [string]$cert.Thumbprint } } | ConvertTo-Json -Compress",
@@ -400,6 +439,7 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
     },
     async stop(processId: number, processStartUtcTicks: string) {
       let current: Readonly<{ processId: number; processStartUtcTicks: string; imagePath: string }> | undefined;
+      if (created.get(processId) !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");
       try { current = await inspectPackagedProcess(processId); } catch { return; }
       if (!current) return;
       if (current.processStartUtcTicks !== processStartUtcTicks) throw new Error("LAUNCH_STOP_IDENTITY_MISMATCH");

@@ -107,10 +107,20 @@ function statefulWatchdog(overrides: Overrides = {}) {
         payload: {
           leaseId: request.leaseId,
           targetIdentity: reservationWatchdogTargetIdentity(request.target),
+          targetRef: `${request.target.app}:${request.target.processId}:${request.target.processStartUtcTicks}:${request.target.windowHandle}`,
+          generation: request.binding.generation,
+          taskId: request.binding.taskId,
+          attemptId: request.binding.attemptId,
+          routeRef: request.binding.routeRef,
+          routeMode: request.binding.routeMode,
+          environmentId: request.binding.environmentId,
           expiresAtMonoMs: request.deadlineMonoMs,
+          ttlMs: request.ttlMs,
           surfaces: request.surfaceSet,
           previousState: "enabled",
-          ownedChanges: request.disableTarget ? [{ kind: "window-disable", ref: request.target.windowHandle, previousState: "enabled", surfaces: request.surfaceSet, digest: "a".repeat(64) }] : [],
+          ownedChanges: [{ kind: "target-shield", ref: request.target.windowHandle, previousState: "enabled", surfaces: request.surfaceSet, digest: "a".repeat(64) }],
+          exclusionMethod: "provider-preserving-shield",
+          enableWindowUsed: false,
         },
       });
     }
@@ -143,6 +153,7 @@ function statefulWatchdog(overrides: Overrides = {}) {
 
 const TARGET: ReservationWatchdogTarget = Object.freeze({ app: "notepad", processId: 42, processStartUtcTicks: "1234", windowHandle: "10" });
 const TARGET_REF = "notepad:42:1234:10";
+const BINDING = Object.freeze({ taskId: "task-1", attemptId: "attempt-1", generation: "gen-1", routeRef: "route_ref_1", routeMode: "background-uia" as const, environmentId: "env-1" });
 const DOC = "d".repeat(64);
 const CONTROL = "e".repeat(64);
 const GRANT: ReservationGrant = Object.freeze({
@@ -155,7 +166,7 @@ const RESERVATION_TARGET: ReservationTarget = Object.freeze({
 });
 const DESCRIPTOR: ReservationDescriptor = Object.freeze({
   contract: 1 as const, descriptorId: "rsv_0123456789abcdef0123456789abcdef", taskId: "task-1", attemptId: "attempt-1",
-  generation: "gen-1", routeRef: "route_ref_1", method: "local-uia", environmentId: "env-1", targetRef: TARGET_REF,
+  generation: "gen-1", routeRef: "route_ref_1", method: "local-uia", routeMode: "background-uia", environmentId: "env-1", targetRef: TARGET_REF,
   documentRef: DOC, controlRef: CONTROL, state: "acquiring", createdAtMonoMs: 1000, expiresAtMonoMs: 6000,
   ownedChanges: Object.freeze([]), lastTransitionMonoMs: 1000,
 });
@@ -165,8 +176,8 @@ test("closed watchdog protocol validates requests, frames, responses and never s
   const leaseId = "c".repeat(64);
   const actionDigest = "d".repeat(64);
   const validRequest = {
-    version: 1 as const, owner, sequence: 1, command: "status" as const, leaseId, actionDigest, deadlineMonoMs: 5000,
-    target: TARGET, surfaceSet: ["window"], disableTarget: false,
+    version: 1 as const, owner, sequence: 1, command: "status" as const, leaseId, actionDigest, deadlineMonoMs: 5000, ttlMs: 1000,
+    target: TARGET, binding: BINDING, surfaceSet: ["window"], disableTarget: false,
   };
   const validated = validateReservationWatchdogRequest(validRequest);
   assert.equal(validated.ok, true);
@@ -197,21 +208,21 @@ test("closed watchdog protocol validates requests, frames, responses and never s
   const fake = fakeSpawn((_request, send) => send(goodReply));
   const client = new ReservationWatchdogClient({ executable: "C:/fake/AppPilot.Helper.exe", owner, spawnProcess: fake.spawnPort, timeoutMs: 300 });
   await assert.rejects(
-    client.request("status", { leaseId: "not-hex", actionDigest, deadlineMonoMs: 5000, target: TARGET }),
+    client.request("status", { leaseId: "not-hex", actionDigest, deadlineMonoMs: 5000, ttlMs: 1000, target: TARGET, binding: BINDING }),
     (error: unknown) => error instanceof ReservationWatchdogError && error.code === "LEASE_BINDING_REQUIRED",
   );
   assert.equal(fake.spawnCalls.length, 0, "invalid request refuses before any process spawn");
-  const reply = await client.request("status", { leaseId, actionDigest, deadlineMonoMs: 5000, target: TARGET });
+  const reply = await client.request("status", { leaseId, actionDigest, deadlineMonoMs: 5000, ttlMs: 1000, target: TARGET, binding: BINDING });
   assert.equal(reply.code, "IDLE");
   assert.equal(fake.spawnCalls.length, 1);
   assert.deepEqual(fake.spawnCalls[0]!.args, ["--reservation-watchdog"]);
   assert.equal(fake.requests[0]!.owner, owner);
   assert.equal(fake.requests[0]!.sequence, 1);
-  assert.deepEqual(Object.keys(fake.requests[0]!).sort(), ["actionDigest", "command", "deadlineMonoMs", "disableTarget", "leaseId", "owner", "sequence", "surfaceSet", "target", "version"].sort());
+  assert.deepEqual(Object.keys(fake.requests[0]!).sort(), ["actionDigest", "binding", "command", "deadlineMonoMs", "disableTarget", "leaseId", "owner", "sequence", "surfaceSet", "target", "ttlMs", "version"].sort());
   assert.equal(fake.requests[0]!.disableTarget, false);
   await client.close();
   assert.equal(fake.processes[0]!.killed, true);
-  await assert.rejects(client.request("status", { leaseId, actionDigest, deadlineMonoMs: 5000, target: TARGET }), ReservationWatchdogError);
+  await assert.rejects(client.request("status", { leaseId, actionDigest, deadlineMonoMs: 5000, ttlMs: 1000, target: TARGET, binding: BINDING }), ReservationWatchdogError);
 });
 
 test("driver lifecycle uses lazy spawn, file owner lock, persisted intent, reserve/heartbeat/fence translation and verified release", async () => {
@@ -228,7 +239,7 @@ test("driver lifecycle uses lazy spawn, file owner lock, persisted intent, reser
       timeoutMs: 500,
     });
     assert.equal(typeof createFileCrossProcessOwnerPort, "function");
-    assert.equal(driver.exclusionMethod, "per-window-enablewindow");
+    assert.equal(driver.exclusionMethod, "provider-preserving-shield");
     assert.equal(fake.spawnCalls.length, 0, "driver construction is passive");
     assert.equal(parseReservationWatchdogTargetRef(TARGET_REF)?.processId, 42);
     assert.equal(parseReservationWatchdogTargetRef("not a target"), undefined);
@@ -244,14 +255,16 @@ test("driver lifecycle uses lazy spawn, file owner lock, persisted intent, reser
     assert.equal(reserveRequest.version, 1);
     assert.equal(reserveRequest.owner, "a".repeat(32));
     assert.equal(reserveRequest.sequence, 2);
-    assert.equal(reserveRequest.disableTarget, true);
+    assert.equal(reserveRequest.disableTarget, false);
+    assert.equal(reserveRequest.ttlMs, 5000);
+    assert.deepEqual(reserveRequest.binding, BINDING);
     assert.deepEqual(reserveRequest.surfaceSet, ["window", "editor"]);
     assert.deepEqual(reserveRequest.target, TARGET);
     assert.equal(reserveRequest.leaseId.length, 64);
     assert.equal(reserveRequest.actionDigest.length, 64);
     assert.equal(reserveRequest.deadlineMonoMs, 6000);
     const descriptor = reservation.descriptor()!;
-    assert.equal(descriptor.ownedChanges[0]?.kind, "window-disable");
+    assert.equal(descriptor.ownedChanges[0]?.kind, "target-shield");
     assert.equal(descriptor.ownedChanges[0]?.surfaces.join(","), "window,editor");
 
     const intentFiles = await readdir(path.join(root, "intents"));
@@ -394,7 +407,7 @@ test("malformed, unsolicited or timed-out watchdog output terminates the child a
   const owner = "b".repeat(32);
   const leaseId = "c".repeat(64);
   const actionDigest = "d".repeat(64);
-  const validRequest = { leaseId, actionDigest, deadlineMonoMs: 5000, target: TARGET };
+  const validRequest = { leaseId, actionDigest, deadlineMonoMs: 5000, ttlMs: 1000, target: TARGET, binding: BINDING };
 
   const malformed = fakeSpawn((request, send) => send({ version: 1, sequence: request.sequence, command: request.command, status: "ok", code: "IDLE", payload: { reserved: false }, extra: true }));
   const malformedClient = new ReservationWatchdogClient({ executable: "C:/fake/AppPilot.Helper.exe", owner, spawnProcess: malformed.spawnPort, timeoutMs: 300 });
@@ -428,7 +441,7 @@ test("watchdog spawn failure fails closed once, marks the client unavailable and
       timeoutMs: 300,
       spawnProcess: () => { clientSpawns += 1; throw new Error("ENOENT"); },
     });
-    const request = { leaseId: "c".repeat(64), actionDigest: "d".repeat(64), deadlineMonoMs: 5000, target: TARGET };
+    const request = { leaseId: "c".repeat(64), actionDigest: "d".repeat(64), deadlineMonoMs: 5000, ttlMs: 1000, target: TARGET, binding: BINDING };
     await assert.rejects(
       client.request("status", request),
       (error: unknown) => error instanceof ReservationWatchdogError && error.code === "RESERVATION_WATCHDOG_SPAWN_FAILED",

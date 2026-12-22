@@ -1,4 +1,6 @@
-# Live two-app concurrent-use operator script
+# Live two-app concurrent-use operator script (historical/optional advanced qualification)
+
+> **Superseded for normal use (2026-12-19).** Normal zero-setup use is described in [real-session-testing-2026-12-19.md](real-session-testing-2026-12-19.md); it needs no qualification manifest, worker setup, profile setup or `apps add`, and background UIA is the default concurrent path while foreground takeover is explicitly approved. This script remains as optional advanced/legacy qualification context; the manifest flow it references is ignored by the default local path.
 
 Status: **not yet run live**. Offline implementation and negative controls are in `tests/concurrent-use.test.ts`, `tests/worker-transport.test.ts`, `tests/route-qualification.test.ts`, `tests/local-semantic-dispatch.test.ts`, `tests/route-availability.test.ts` and `native/Concurrency.Tests`. Run this only on a separately provisioned disposable Windows guest/desktop with informed consent. Never inject negative-control faults into your regular apps and never ask/require the operator to stop using B.
 

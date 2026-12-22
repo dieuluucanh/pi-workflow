@@ -96,7 +96,41 @@ Publish a local dated record of source and artifact identities, exact tests and 
 
 ---
 
-## Implementation status — 19 December 2026
+## Zero-setup local Windows product status — 19 December 2026 (current)
+
+**Current product path:** zero-setup local Windows x64. Ask Pi in a normal profile;
+config schema 5 defaults to `enabled: true`, `mode: "local"`; background UIA is the
+default; foreground takeover requires explicit approval; Stop and privacy/evidence
+are always available. No manifest, worker, environment file, env flag or setup
+command is required for normal use, and stale `route-qualification.json` /
+`worker-environments.json` files are ignored. See
+[architecture](architecture-2026-12-19.md),
+[capability table](local-app-capability-table.md),
+[evidence](implementation-evidence-2026-12-19.md), and
+[real-session user guide](real-session-testing-2026-12-19.md).
+
+| Plan milestone (zero-setup local Windows) | Implementation status | Automated verification | Live / external status |
+| --- | --- | --- | --- |
+| M1 · Zero-setup policy, defaults, route model | **Implemented** — schema 5 enabled/local defaults, versions 1–4 migration, global-only posture, runtime-derived local capability ledger, mode selection in existing route mapping/authority, status/next actions free of setup instructions. | Config/route/M1 zero-setup suites and native policy tests passed; default path ignores stale runtime files. | No live desktop trial run. |
+| M2 · Background UIA semantic action engine | **Implemented** — semantic observe tree, node-addressed invoke/toggle/select/expand/collapse/setValue/scroll, literal setText, stale/ambiguous/password/modal/read-back refusal, no mutation or replay. | TS local-protocol/backend/semantic tests and native Concurrency/Observation policy tests passed. | Awaiting live app verification (stock apps/UIA providers). |
+| M3 · Background reservation/exclusion | **Implemented** — target-scoped provider-preserving `ReservationExclusion`, lease/generation/task binding, synchronous fencing, uncertain-cleanup block, serialized stop/drain. | M3 tests and native reservation/exclusion policy tests passed; offline concurrent-use harness passed. | Awaiting live desktop crash/modal/owner-change verification. |
+| M4 · Foreground takeover + unified action routing | **Implemented** — explicit foreground lease/approval disclosure, decline zero-effect, physical-input interception/fence, real native action routing, zero-setup launch resolution with trusted identity anchors and ambiguity refusal, foreground crash/uncertain no-replay. | M4 tests and native foreground policy tests passed. | Awaiting live Windows Notepad/pointer/drag/launch verification. |
+| M5 · Visual observation + active-model vision | **Implemented** — active image-capable model derivation (zero vision config), bounded out-of-band guarded-vision describe, masking/provenance/stale-frame/DPI/replay refusal, text-only semantic-only refusal, owner cleanup. | M5 tests with fixture PNGs/fake HTTPS passed. | Awaiting live canvas/real provider verification. |
+| M6 · Reliability/recovery + acceptance harness | **Implemented** — bounded loop/budgets, mapped failure scenarios (app exit, target replacement, modal, DPI/monitor, model switch, stale view), second process/competing reservation, stop/cancel/timeout/crash, inert human zero-setup smoke script. | M6 reliability/smoke tests and native policy tests passed. | Awaiting live crash/recovery and human smoke execution. |
+| M7 · Packaging, UX, docs, release gate | **Implemented** — model guidance/status/errors/README zero-setup; schema-5 docs; package files[] updated; native rebuilt with pinned SDK 10.0.405 + JournalHost; generated closures checked; pack/unpack/overlay/restore and helper status smoke verified; docs/evidence/roadmap updated. | Typecheck, full unit suite (except documented sandbox ACL failures), offline concurrent-use, closure/package/native tests passed; see dated evidence for exact counts. | **Release/claim still held:** no live desktop trials, no real provider vision, no live Computer Use comparison; pre-existing sandbox icacls ACL tests fail (1337). |
+| Director User role | **Not implemented** (separate approved design required). | — | — |
+
+**Honest readiness:** implemented and automated-verified with injected native ports/fake
+transports/fixture PNGs; **not live-qualified** and **no unverified ChatGPT Computer
+Use parity claim**. Live verification is the remaining gate. Only the zero-setup
+local product path is primary; the isolated worker and qualification manifest flows
+are optional/legacy advanced tooling.
+
+---
+
+## Historical: worker-first implementation status — 19 December 2026
+
+> **Historical/optional (superseded by the zero-setup local product status above).** This table records the earlier worker-first architecture and its external worker provisioning blockers. It is not the current product path and requires no action for normal use.
 
 Status record for the revised architecture implementation
 ([architecture](architecture-2026-12-19.md),

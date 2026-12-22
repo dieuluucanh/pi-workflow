@@ -6,15 +6,22 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-test("AppPilot config defaults are finite, disabled, and carry provenance", () => {
+test("AppPilot config defaults are finite, default-enabled local, and carry provenance", () => {
   const result = resolveAppPilotConfig(undefined);
   assert.equal(result.ok, true);
-  if (result.ok) { assert.deepEqual(result.config.value, APP_PILOT_DEFAULTS); assert.equal(result.config.value.enabled, false); assert.equal(result.config.provenance.maxActionsPerSession, "default"); }
+  if (result.ok) {
+    assert.deepEqual(result.config.value, APP_PILOT_DEFAULTS);
+    assert.equal(result.config.value.enabled, true);
+    assert.equal(result.config.value.mode, "local");
+    assert.equal(result.config.provenance.maxActionsPerSession, "default");
+  }
 });
 
 test("AppPilot explicit settings validate version, type, bounds and unknown fields", () => {
-  assert.equal(resolveAppPilotConfig({ version: 5 }).ok, false);
-  assert.equal(APP_PILOT_CONFIG_VERSION, 4);
+  assert.equal(resolveAppPilotConfig({ version: 6 }).ok, false);
+  assert.equal(APP_PILOT_CONFIG_VERSION, 5);
+  assert.equal(resolveAppPilotConfig({ version: 5 }).ok, true);
+  assert.equal(resolveAppPilotConfig({ version: 4, enabled: true, mode: "off" }).ok, true, "schema 4 migrates safely");
   assert.equal(resolveAppPilotConfig({ enabled: "yes" }).ok, false);
   assert.equal(resolveAppPilotConfig({ evidenceMaxMiB: Number.MAX_SAFE_INTEGER }).ok, false);
   assert.equal(resolveAppPilotConfig({ extra: true }).ok, false);
@@ -109,40 +116,46 @@ test("persisted reader reads the launch catalog only from global settings and re
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("schema 4 beta is explicit, global-only, bounded, and never implied by enabled", () => {
-  const off = resolveAppPilotConfig({ enabled: true });
-  assert.equal(off.ok && off.config.value.mode, "off");
-  assert.equal(off.ok && off.config.value.approval, "per-action");
-  assert.equal(resolveAppPilotConfig({ version: 3, mode: "beta" }).ok, false, "legacy schema cannot carry beta");
+test("schema 5 defaults to local production, validates modes, and keeps posture global-only", () => {
+  const defaults = resolveAppPilotConfig(undefined);
+  assert.equal(defaults.ok && defaults.config.value.mode, "local");
+  assert.equal(defaults.ok && defaults.config.value.enabled, true);
+  assert.equal(defaults.ok && defaults.config.value.approval, "per-action");
+  assert.equal(resolveAppPilotConfig({ mode: "off" }).ok && resolveAppPilotConfig({ mode: "off" }).ok, true);
+  assert.equal(resolveAppPilotConfig({ version: 3, mode: "beta" }).ok, false, "legacy 1-3 schema cannot carry posture");
   const beta = resolveAppPilotConfig({ mode: "beta" }, { source: "global-settings" });
   assert.equal(beta.ok, true);
   assert.equal(beta.ok && beta.config.value.mode, "beta");
-  assert.equal(beta.ok && beta.config.value.approval, "session", "session is the beta default");
+  assert.equal(beta.ok && beta.config.value.approval, "session", "session is the legacy beta default");
   assert.equal(beta.ok && beta.config.value.beta.sessionMinutes, 15);
   assert.equal(beta.ok && beta.config.value.beta.sessionActions, 40);
-  const bounded = resolveAppPilotConfig({ mode: "beta", maxActionsPerSession: 10, beta: { sessionMinutes: 5, sessionActions: 10 } }, { source: "global-settings" });
+  const localSession = resolveAppPilotConfig({ mode: "local", approval: "session" }, { source: "global-settings" });
+  assert.equal(localSession.ok, true);
+  assert.equal(localSession.ok && localSession.config.value.approval, "session");
+  const bounded = resolveAppPilotConfig({ mode: "local", maxActionsPerSession: 10, beta: { sessionMinutes: 5, sessionActions: 10 } }, { source: "global-settings" });
   assert.equal(bounded.ok, true);
   assert.equal(bounded.ok && bounded.config.value.beta.sessionActions, 10);
   for (const source of ["project-settings", "model", "tool", "overlay"] as const) {
-    assert.equal(resolveAppPilotConfig({ mode: "beta" }, { source }).ok, false);
+    assert.equal(resolveAppPilotConfig({ mode: "local" }, { source }).ok, false);
   }
-  assert.equal(resolveAppPilotConfig({ approval: "session" }).ok, false, "approval without beta mode is refused");
-  assert.equal(resolveAppPilotConfig({ mode: "beta", maxActionsPerSession: 10, beta: { sessionMinutes: 5, sessionActions: 20 } }, { source: "global-settings" }).ok, false);
-  assert.equal(resolveAppPilotConfig({ mode: "beta", beta: { sessionMinutes: 0, sessionActions: 5 } }, { source: "global-settings" }).ok, false);
+  assert.equal(resolveAppPilotConfig({ approval: "session" }).ok, true, "schema 5 local mode may opt into session approval");
+  assert.equal(resolveAppPilotConfig({ mode: "off", approval: "session" }).ok, false);
+  assert.equal(resolveAppPilotConfig({ mode: "local", maxActionsPerSession: 10, beta: { sessionMinutes: 5, sessionActions: 20 } }, { source: "global-settings" }).ok, false);
+  assert.equal(resolveAppPilotConfig({ mode: "local", beta: { sessionMinutes: 0, sessionActions: 5 } }, { source: "global-settings" }).ok, false);
 });
 
-test("the persisted reader refuses a project beta posture and reads it only from global settings", async () => {
+test("the persisted reader refuses a project posture and reads it only from global settings", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "app-pilot-config-beta-"));
   try {
     const paths = appPilotSettingsPaths(path.join(root, "project"), path.join(root, "agent"));
     await Promise.all([mkdir(path.dirname(paths.global), { recursive: true }), mkdir(path.dirname(paths.project), { recursive: true })]);
-    await writeFile(paths.global, JSON.stringify({ workflow: { appPilot: { enabled: true, mode: "beta", approval: "session", beta: { sessionMinutes: 5, sessionActions: 10 } } } }));
+    await writeFile(paths.global, JSON.stringify({ workflow: { appPilot: { enabled: true, mode: "local", approval: "session", beta: { sessionMinutes: 5, sessionActions: 10 } } } }));
     const global = readAppPilotConfig(paths);
     assert.equal(global.ok, true);
-    assert.equal(global.ok && global.config.value.mode, "beta");
+    assert.equal(global.ok && global.config.value.mode, "local");
     assert.equal(global.ok && global.config.value.approval, "session");
     assert.equal(global.ok && global.config.provenance.mode, "global");
-    await writeFile(paths.project, JSON.stringify({ workflow: { appPilot: { mode: "beta" } } }));
+    await writeFile(paths.project, JSON.stringify({ workflow: { appPilot: { mode: "local" } } }));
     const project = readAppPilotConfig(paths);
     assert.equal(project.ok, false);
     assert.match(project.ok ? "" : project.error, /project settings may not contain/u);
@@ -150,7 +163,7 @@ test("the persisted reader refuses a project beta posture and reads it only from
 });
 
 test("vision broker endpoint accepts a pinned provider base path but refuses loose paths", () => {
-  const base = { version: 4, enabled: true, mode: "beta", approval: "session" };
+  const base = { version: 5, enabled: true, mode: "local", approval: "session" };
   const withEndpoint = (endpoint: string) => resolveAppPilotConfig({ ...base, vision: { endpoint, model: "deepseek/deepseek-v4.1-flash", provider: "command-code" } }, { source: "global-settings" });
   const prefixed = withEndpoint("https://api.commandcode.ai/provider/v1/chat/completions");
   assert.equal(prefixed.ok, true);

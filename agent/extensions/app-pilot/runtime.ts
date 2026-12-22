@@ -18,10 +18,11 @@ import { DEFAULT_EVIDENCE_POLICY } from "./evidence-store.ts";
 import { AppPilotTaskLifecycle, type LifecycleHost, type LifecycleStage, type TaskCustodyOutcome } from "./task-lifecycle.ts";
 import { AppPilotExecutionJournal, createJournalCustody, createWin32JournalNativePort, openAppPilotExecutionJournal, type AppPilotJournalCustody, type JournalNativePort } from "./execution-journal.ts";
 import { AppPilotSupportTrace, SupportDiagnosticsStore, type SupportTraceEventInput, type SupportTraceReport } from "./support-trace.ts";
-import { ExecutionRouteAuthority, ExecutionRouteRefusal, type Decision as ExecutionRouteDecision, type ExecutionRouteLedger, type Need as ExecutionRouteNeed, type RouteFacts as ExecutionRouteFacts, type Semantics as ExecutionRouteSemantics } from "./execution-route.ts";
-import { localRouteForOperation } from "./local-route-mapping.ts";
-import { createProductionRouteAuthority, routeTargetRef, type RouteQualificationDiagnostics } from "./route-qualification.ts";
-import { createLocalSemanticWorkerPort, LocalUiaBackend, type LocalSemanticObservation, type LocalUiaExecutionPort, type LocalUiaResult } from "./local-uia-backend.ts";
+import { ExecutionRouteAuthority, ExecutionRouteRefusal, type Decision as ExecutionRouteDecision, type ExecutionRouteLedger, type Need as ExecutionRouteNeed, type RouteFacts as ExecutionRouteFacts, type RouteMode, type Semantics as ExecutionRouteSemantics } from "./execution-route.ts";
+import { localRouteForOperation, routeModeForSemantics } from "./local-route-mapping.ts";
+import { FOREGROUND_INPUT_OPERATIONS, FOREGROUND_TAKEOVER_DEFAULT_MAX_ACTIONS, FOREGROUND_TAKEOVER_MAX_DURATION_MS, foregroundLeaseLive, foregroundTakeoverMessage, foregroundTakeoverPromptTitle, type ForegroundTakeoverScope } from "./foreground-lease.ts";
+import { createProductionRouteAuthority, createRuntimeLocalRouteSupport, routeTargetRef, type LocalRouteSupportDiagnostics, type RouteQualificationDiagnostics } from "./route-qualification.ts";
+import { LocalSemanticWorkerPort, createLocalSemanticWorkerPort, LocalUiaBackend, type LocalSemanticObservation, type LocalUiaExecutionPort, type LocalUiaResult } from "./local-uia-backend.ts";
 import { targetIdentityOf, type LocalSemanticTarget } from "./local-protocol.ts";
 import { TargetReservation, createUnavailableReservationDriver, type ReservationDriver, type ReservationGrant, type ReservationState, type ReservationTarget, type ReservationDescriptor } from "./target-reservation.ts";
 
@@ -57,11 +58,13 @@ export type RuntimeHost = {
   workerExecutionRoute?: ExecutionRouteAuthority | ((generation: string) => ExecutionRouteAuthority);
   /** Verified native asset manifest digest supplied by index.ts after bundle verification. */
   nativeAssetManifestDigest?: string;
+  /** Capabilities returned by validateNativeBundle for the verified bundle; absent uses the selector descriptor. */
+  nativeAssetCapabilities?: readonly string[];
   /** Host-supplied route facts (test seam only) merged into the default authority. */
   routeFacts?: Partial<ExecutionRouteFacts>;
-  /** Host-owned qualification ledger; absent => empty production ledger (no qualified route). */
+  /** Explicit advanced/test ledger; absent => runtime-derived local capabilities from verified native assets. */
   routeLedger?: ExecutionRouteLedger;
-  /** Bounded host loader diagnostics for the qualification manifest; never an authority claim. */
+  /** Dormant legacy qualification manifest diagnostics; never required by the default local path. */
   routeQualification?: RouteQualificationDiagnostics;
   /** Worker build identity used in route facts (test seam only). */
   workerBuild?: string;
@@ -71,6 +74,8 @@ export type RuntimeHost = {
   reservationLifetimeMs?: number;
   /** Injectable monotonic clock for reservation tests. */
   reservationNow?: () => number;
+  /** Injectable wall clock for deterministic lease/approval expiry tests. */
+  now?: () => number;
   /** Verified installed helper executable used lazily for a qualified existing-local semantic worker. */
   semanticWorkerExecutable?: string;
   /** Trusted test-host local semantic port seam; never a production config/model/env bypass. */
@@ -89,6 +94,8 @@ export class AppPilotSessionRuntime {
   readonly authority: AppPilotConsentAuthority;
   readonly adapter: AppPilotGuardedAdapter;
   readonly #host: RuntimeHost;
+  readonly #now: () => number;
+  readonly #confirm: (prompt: ConsentPrompt) => Promise<boolean>;
   readonly #snapshot: Snapshot;
   readonly #handles = new Set<object>();
   #active = true;
@@ -127,9 +134,12 @@ export class AppPilotSessionRuntime {
   readonly #executionRoute: ExecutionRouteAuthority;
   readonly #workerExecutionRoute: ExecutionRouteAuthority | undefined;
   readonly #routeQualification: RouteQualificationDiagnostics;
+  readonly #localRouteSupport: LocalRouteSupportDiagnostics;
+  #lastRouteMode: RouteMode | undefined;
   #firstRouteRefusal: Readonly<{ operation: string; semantics: string; place: "existing-local" | "approved-worker"; code: string; stage: string; detail?: string }> | undefined;
   #lastRouteRefusal: Readonly<{ operation: string; semantics: string; place: "existing-local" | "approved-worker"; code: string; stage: string; detail?: string }> | undefined;
-  readonly #reservation: TargetReservation;
+  readonly #newReservation: () => TargetReservation;
+  #reservation: TargetReservation;
   #reservationAcquired = false;
   #reservationReleased = false;
   #localSemanticPort: LocalUiaExecutionPort | undefined;
@@ -138,7 +148,9 @@ export class AppPilotSessionRuntime {
 
   constructor(host: RuntimeHost, confirm: (prompt: ConsentPrompt) => Promise<boolean>, roleCeiling?: LiveRoleCeiling, trustedTask?: AppPilotTaskIdentity, config?: AppPilotConfigValues, backend?: AppPilotBackend) {
     this.#host = host;
-    this.#betaEffects = config?.mode === "beta";
+    this.#now = host.now ?? (() => Date.now());
+    this.#confirm = confirm;
+    this.#betaEffects = config?.mode === "beta" || config?.mode === "local";
     this.#snapshot = snapshot(host, this.generation);
     const identity = trustedTask ?? { rootId: this.generation, taskId: "standalone-app-pilot", attemptId: this.generation, sessionId: this.#snapshot.sessionId, environmentId: environmentId(this.#snapshot.cwd) };
     if (![identity.rootId, identity.taskId, identity.attemptId, identity.sessionId, identity.environmentId].every((value) => typeof value === "string" && value.length > 0 && value.length <= 128) || identity.sessionId !== this.#snapshot.sessionId) throw new TypeError("trusted AppPilot task identity must match the live host session");
@@ -146,10 +158,16 @@ export class AppPilotSessionRuntime {
     const suppliedRoute = typeof host.executionRoute === "function" ? host.executionRoute(this.generation) : host.executionRoute;
     if (suppliedRoute && suppliedRoute.generation !== this.generation) throw new TypeError("execution route authority generation must match the runtime");
     const reservationDriver = host.reservationDriver ?? createUnavailableReservationDriver();
+    const runtimeLocalRouteSupport = createRuntimeLocalRouteSupport({
+      ...(host.nativeAssetManifestDigest ? { manifestDigest: host.nativeAssetManifestDigest } : {}),
+      ...(host.nativeAssetCapabilities ? { capabilities: host.nativeAssetCapabilities } : {}),
+      os: `${process.platform}-${process.arch}`,
+    });
+    this.#localRouteSupport = runtimeLocalRouteSupport.diagnostics;
     this.#executionRoute = suppliedRoute ?? createProductionRouteAuthority({
       generation: this.generation,
       ...(host.nativeAssetManifestDigest ? { manifestDigest: host.nativeAssetManifestDigest } : {}),
-      ...(host.routeLedger ? { ledger: host.routeLedger } : {}),
+      ledger: host.routeLedger ?? runtimeLocalRouteSupport.ledger,
       reservationDriver,
       os: `${process.platform}-${process.arch}`,
       environmentId: this.identity.environmentId,
@@ -160,11 +178,12 @@ export class AppPilotSessionRuntime {
     if (suppliedWorkerRoute && suppliedWorkerRoute.generation !== this.generation) throw new TypeError("worker execution route authority generation must match the runtime");
     this.#workerExecutionRoute = suppliedWorkerRoute;
     this.#routeQualification = host.routeQualification ?? Object.freeze({ status: "missing" as const, reason: "ROUTE_QUALIFICATION_MISSING", entryCount: 0 });
-    this.#reservation = new TargetReservation({
+    this.#newReservation = () => new TargetReservation({
       driver: reservationDriver,
       ...(host.reservationNow ? { now: host.reservationNow } : {}),
       ...(host.reservationLifetimeMs === undefined ? {} : { maxLifetimeMs: host.reservationLifetimeMs }),
     });
+    this.#reservation = this.#newReservation();
     const envTrace = process.env.APP_PILOT_SUPPORT_TRACE === "1";
     const buildId = host.buildId && /^[A-Za-z0-9_.:-]{1,128}$/u.test(host.buildId) ? host.buildId : "unreported";
     this.#supportTrace = host.supportTrace ?? (envTrace ? new AppPilotSupportTrace({ enabled: true, runId: identity.taskId, attemptId: identity.attemptId, buildId }) : undefined);
@@ -202,7 +221,7 @@ export class AppPilotSessionRuntime {
       descriptor: this.#helperBinding?.transportIdentity ?? "unbound",
     })) : undefined;
     const role = createAppPilotRoleCeiling(roleCeiling ?? (() => true));
-    this.authority = new AppPilotConsentAuthority({ confirm }, role);
+    this.authority = new AppPilotConsentAuthority({ confirm }, role, this.#now);
     this.#lifecycleHost = {
       isLive: () => this.#active && sameSnapshot(this.#snapshot, snapshot(this.#host, this.generation)),
       fence: () => { this.#active = false; this.#executionRoute.updateFacts({ liveAuthority: false }); this.#executionRoute.invalidate(); this.authority.revoke(); this.#handles.clear(); this.#privacyMaps.clear(); this.#capabilities?.retire("SESSION_RETIRED"); },
@@ -248,6 +267,7 @@ export class AppPilotSessionRuntime {
         this.#reservationReleased = true;
       }
     });
+    this.registerStopHook(() => reservationDriver.close?.());
     this.registerStopHook(() => { this.#privacyMaps.clear(); });
     this.registerStopHook(() => this.#evidence.cleanup());
     this.registerStopHook(async () => {
@@ -275,7 +295,7 @@ export class AppPilotSessionRuntime {
    *  Every capture is bound to one fresh, human-approved, view-bound privacy map. Missing,
    *  stale, incomplete or unknown coverage fails closed before any durable store write, and
    *  the exact geometry/protected regions/mask are rechecked again at provider use. */
-  async prepareRedactedCapture(image: { mimeType: string; bytes: string; frameId: string; capturedAtUtcTicks: string; width: number; height: number; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; privacyMap?: { version: 1; frameId: string; capturedAtUtcTicks: string; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; regions: readonly { x: number; y: number; width: number; height: number }[]; coverage?: "uia-only"; uncertainty?: "non-hwnd-overlay-and-custom-canvas-coverage-unknown" } }, observedFrameId: string, actionId?: string, signal?: AbortSignal, policy?: HumanCapturePolicy, view?: PrivacyViewIdentity): Promise<{ image: typeof image & { privacyMapTag: string }; evidence: EvidenceMetadata; privacyMap: ApprovedPrivacyMap; sceneDigest: string }> {
+  async prepareRedactedCapture(image: { mimeType: string; bytes: string; frameId: string; capturedAtUtcTicks: string; width: number; height: number; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; privacyMap?: { version: 1; frameId: string; capturedAtUtcTicks: string; bounds: { x: number; y: number; width: number; height: number; dpiX: number; dpiY: number }; regions: readonly { x: number; y: number; width: number; height: number }[]; coverage?: "uia-only"; uncertainty?: "non-hwnd-overlay-and-custom-canvas-coverage-unknown" } }, observedFrameId: string, actionId?: string, signal?: AbortSignal, policy?: HumanCapturePolicy, view?: PrivacyViewIdentity): Promise<{ image: typeof image & { privacyMapTag: string }; evidence: EvidenceMetadata; privacyMap: ApprovedPrivacyMap; sceneDigest: string; maskedSceneDigest: string }> {
     if (signal?.aborted || !this.isCurrent() || image.mimeType !== "image/png") throw new Error("UNSAFE_CAPTURE_BLOCKED: stale or unsupported capture");
     const map = image.privacyMap;
     if (!map || map.version !== 1 || map.frameId !== image.frameId || map.capturedAtUtcTicks !== image.capturedAtUtcTicks || JSON.stringify(map.bounds) !== JSON.stringify(image.bounds) || !Array.isArray(map.regions)) throw new Error("UNSAFE_CAPTURE_BLOCKED: required native privacy map missing, stale or mismatched");
@@ -306,12 +326,15 @@ export class AppPilotSessionRuntime {
     try {
       const redacted = redactPngRegions(original, image.width, image.height, regions);
       original.fill(0);
+      // What the model actually sees is the redacted frame; visible-change verification
+      // compares this canonical masked digest, never encoded PNG bytes or raw masked pixels.
+      const maskedSceneDigest = canonicalSceneDigest(redacted, image.width, image.height);
       const evidence = await this.#lifecycle.runOwned(() => this.#evidence.putRedacted({ bytes: redacted, width: image.width, height: image.height, frameId: image.frameId, observedFrameId, bounds: image.bounds, regions, actionId }));
       // Cancellation never awaits stop/cleanup from inside a tracked operation (self-deadlock) and never
       // deletes stored evidence before the owning lifecycle has drained its operations.
       if (signal?.aborted) { this.invalidate(); throw new Error("CAPTURE_CANCELLED: runtime retired; evidence cleanup is owned by the lifecycle drain"); }
       this.#privacyMaps.set(evidence.captureId, created.map);
-      return { image: { ...image, bytes: redacted.toString("base64"), privacyMapTag: created.map.maskTag }, evidence, privacyMap: created.map, sceneDigest };
+      return { image: { ...image, bytes: redacted.toString("base64"), privacyMapTag: created.map.maskTag }, evidence, privacyMap: created.map, sceneDigest, maskedSceneDigest };
     } finally { original.fill(0); }
   }
   /**
@@ -438,9 +461,12 @@ export class AppPilotSessionRuntime {
       targetRef: /^[A-Za-z0-9_.:+/-]{1,160}$/u.test(targetRef) ? targetRef : "runtime:target",
       environmentId: place === "approved-worker" ? (environmentId ?? this.#workerExecutionRoute?.facts().environmentId ?? "worker:unresolved") : this.identity.environmentId,
       generation: this.generation,
+      ...(mapped ? { mode: mapped.mode } : {}),
     };
+    const mode = mapped?.mode ?? routeModeForSemantics(semantics);
+    this.#lastRouteMode = mode;
     if (place === "approved-worker") {
-      if (!this.#workerExecutionRoute) return { allowed: false, code: "WORKER_ENVIRONMENT_UNAVAILABLE", stage: "execution-route" };
+      if (!this.#workerExecutionRoute) return { allowed: false, code: "WORKER_ENVIRONMENT_UNAVAILABLE", stage: "execution-route", mode };
       return this.#workerExecutionRoute.decide(need);
     }
     return this.#executionRoute.decide(need);
@@ -484,6 +510,12 @@ export class AppPilotSessionRuntime {
     this.#supportTrace?.record({ category: "reservation", kind: result.ok ? "RESERVATION_RELEASED" : "RESERVATION_RELEASE_UNCERTAIN", stage: "RESERVATION", reservation: this.#reservation.state(), ...(result.ok ? {} : { code: result.code, failed: true }) });
     return result;
   }
+  async reconcileTargetReservation(record?: Parameters<TargetReservation["recover"]>[0]) {
+    const result = await this.#reservation.recover(record);
+    if (result.ok) this.#reservationReleased = true;
+    this.#supportTrace?.record({ category: "reservation", kind: result.ok ? "RESERVATION_RECOVERED" : "RESERVATION_RECOVERY_UNCERTAIN", stage: "RESERVATION", reservation: this.#reservation.state(), ...(result.ok ? {} : { code: result.code, failed: true }) });
+    return result;
+  }
   fenceTargetReservation(reason: Parameters<TargetReservation["fence"]>[0] = "cancel"): void { this.#reservation.fence(reason); }
   reservationInstance(): TargetReservation { return this.#reservation; }
 
@@ -508,7 +540,11 @@ export class AppPilotSessionRuntime {
   /** Host/tool path may add bounded facts after a target or environment change. */
   updateExecutionRouteFacts(partial: Partial<ExecutionRouteFacts>): void { this.#executionRoute.updateFacts(partial); }
   executionRouteFacts(): ExecutionRouteFacts { return this.#executionRoute.facts(); }
-  /** Bounded host loader status for the fixed qualification manifest; passive diagnostics only. */
+  /** Runtime-derived local capability/route readiness; no manifest or worker setup is involved. */
+  localRouteSupportStatus(): LocalRouteSupportDiagnostics { return this.#localRouteSupport; }
+  /** Last selected route mode for passive diagnostics; mode changes invalidate prior route handles. */
+  lastRouteMode(): RouteMode | undefined { return this.#lastRouteMode; }
+  /** Dormant legacy qualification manifest diagnostics; never the default local route gate. */
   routeQualificationStatus(): RouteQualificationDiagnostics { return this.#routeQualification; }
   #routeRefusal(semantics: ExecutionRouteSemantics, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string; windowHandle?: string }>, place: "existing-local" | "approved-worker" = "existing-local"): ExecutionRouteDecision {
     const decision = this.#routeDecision(semantics, operation, target, place);
@@ -715,6 +751,70 @@ export class AppPilotSessionRuntime {
   approvedScope(handle: NonNullable<AppPilotLiveContext["handle"]>): ConsentScope | undefined {
     return this.authority.scopeFor(handle);
   }
+  /** Live task-scoped foreground-takeover lease, or undefined when absent/expired/revoked. */
+  foregroundLeaseFor(handle: NonNullable<AppPilotLiveContext["handle"]>): ForegroundTakeoverScope | undefined {
+    if (!this.isCurrent()) return undefined;
+    return this.authority.foregroundTakeoverFor(handle);
+  }
+  foregroundRemaining(handle: NonNullable<AppPilotLiveContext["handle"]>): number {
+    if (!this.isCurrent()) return 0;
+    return this.authority.foregroundRemaining(handle);
+  }
+  /**
+   * Request explicit Pi confirmation for a task-scoped foreground-takeover lease.
+   * Declining, no UI, or context drift after the awaited dialog refuses with zero
+   * focus/keyboard/pointer input. The lease is persisted on the live grant/task.
+   */
+  async requestForegroundTakeover(
+    handle: NonNullable<AppPilotLiveContext["handle"]>,
+    input: Readonly<{ operations: readonly string[]; maxActions?: number; windowHandle?: string }>,
+  ): Promise<{ ok: true; lease: ForegroundTakeoverScope } | { ok: false; code: string }> {
+    if (!this.isCurrent() || !this.#host.model) return { ok: false, code: "STALE_OR_MISSING_HOST_CONTEXT" };
+    const scope = this.authority.scopeFor(handle);
+    if (!scope) return { ok: false, code: "NO_LIVE_GRANT" };
+    const requested = [...new Set(input?.operations ?? [])];
+    if (requested.length === 0 || requested.some((operation) => !(FOREGROUND_INPUT_OPERATIONS as readonly string[]).includes(operation))) return { ok: false, code: "FOREGROUND_ACTION_NOT_APPROVED" };
+    if (requested.some((operation) => !scope.operations.includes(operation as never))) return { ok: false, code: "FOREGROUND_ACTION_NOT_APPROVED" };
+    const existing = this.authority.foregroundTakeoverFor(handle);
+    if (existing && requested.every((operation) => existing.operations.includes(operation)) && this.authority.foregroundRemaining(handle) > 0) return { ok: true, lease: existing };
+    const now = this.#now();
+    const expiresAt = Math.min(now + FOREGROUND_TAKEOVER_MAX_DURATION_MS, this.authority.nativeLifetime(handle) ?? (now + FOREGROUND_TAKEOVER_MAX_DURATION_MS));
+    const windowHandle = input.windowHandle ?? scope.capturePolicy?.windowHandle ?? "0";
+    const maxActions = input.maxActions ?? FOREGROUND_TAKEOVER_DEFAULT_MAX_ACTIONS;
+    const before = snapshot(this.#host, this.generation);
+    const promptScope: ConsentScope = Object.freeze({
+      ...scope,
+      foregroundTakeover: Object.freeze({
+        version: 1 as const, mode: "foreground-takeover" as const, appId: scope.appId, processId: scope.processId,
+        processStartTime: String(scope.processStartTime), windowHandle, operations: Object.freeze(requested),
+        maxActions, approvedAt: now, expiresAt, visibleBusyIndicator: true as const, exclusiveForegroundInput: true as const,
+        stopChannels: Object.freeze(["app_pilot_stop", "/app-pilot stop", "Ctrl+Alt+Pause emergency hotkey"] as const),
+      }),
+    });
+    let confirmed = false;
+    try {
+      confirmed = await this.#confirm(Object.freeze({ title: foregroundTakeoverPromptTitle(), scope: promptScope, message: foregroundTakeoverMessage({ appId: scope.appId, windowHandle, operations: requested, maxActions, approvedAt: now, expiresAt }) }));
+    } catch { confirmed = false; }
+    // Revalidate after the awaited dialog before persisting any lease.
+    if (!confirmed) return { ok: false, code: "FOREGROUND_APPROVAL_DENIED" };
+    if (!this.isCurrent() || !sameSnapshot(before, snapshot(this.#host, this.generation))) return { ok: false, code: "FOREGROUND_APPROVAL_STALE" };
+    const liveScope = this.authority.scopeFor(handle);
+    if (!liveScope || liveScope.appId !== scope.appId || liveScope.processId !== scope.processId || String(liveScope.processStartTime) !== String(scope.processStartTime)) return { ok: false, code: "FOREGROUND_APPROVAL_STALE" };
+    const approved = this.authority.approveForegroundTakeover(handle, { operations: requested, maxActions, windowHandle });
+    if (!approved.approved) return { ok: false, code: approved.reason };
+    return { ok: true, lease: approved.scope };
+  }
+  /** Revalidate the live foreground lease immediately before a native foreground dispatch. */
+  assertForegroundLease(handle: NonNullable<AppPilotLiveContext["handle"]>, operation: string, target?: Readonly<{ appId?: string; processId?: number; processStartTime?: number | string }>): { ok: true; lease: ForegroundTakeoverScope } | { ok: false; code: string } {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY" };
+    const scope = this.authority.scopeFor(handle);
+    const lease = this.authority.foregroundTakeoverFor(handle);
+    if (!scope || !lease) return { ok: false, code: "FOREGROUND_APPROVAL_REQUIRED" };
+    if (target && !foregroundLeaseLive(lease, { appId: target.appId ?? scope.appId, processId: target.processId ?? scope.processId, processStartTime: target.processStartTime ?? scope.processStartTime }, this.#now())) return { ok: false, code: "FOREGROUND_TARGET_CHANGED" };
+    if (!lease.operations.includes(operation)) return { ok: false, code: "FOREGROUND_ACTION_NOT_APPROVED" };
+    if (this.authority.foregroundRemaining(handle) < 1) return { ok: false, code: "FOREGROUND_BUDGET_EXHAUSTED" };
+    return { ok: true, lease };
+  }
   /** True when this runtime was given a host-verified semantic worker executable or trusted test port. */
   localSemanticTransportAvailable(): boolean { return this.#host.localSemanticPort !== undefined || (typeof this.#host.semanticWorkerExecutable === "string" && this.#host.semanticWorkerExecutable.length > 0); }
   /** Same closed existing-local decision LocalUiaBackend applies, used before any lazy worker spawn. */
@@ -728,6 +828,7 @@ export class AppPilotSessionRuntime {
       targetRef: routeTargetRef({ appId: target.app, processId: target.processId, processStartTime: target.processStartUtcTicks, windowHandle: target.windowHandle }),
       environmentId: this.identity.environmentId,
       generation: this.generation,
+      mode: mapped.mode,
     };
     return this.#executionRoute.decide(need);
   }
@@ -787,6 +888,15 @@ export class AppPilotSessionRuntime {
     if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
     const decision = this.#localSemanticRoute("inspect", semanticTarget);
     if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    // A released reservation is permanently fenced. A fresh authorized observe
+    // can start the next action with a new owner token, never the old lease.
+    if (this.#reservation.state() === "released" && !this.#localSemanticBackend?.hasLease()) {
+      this.#reservation = this.#newReservation();
+      this.#reservationAcquired = false;
+      this.#reservationReleased = false;
+      this.#localSemanticObservation = undefined;
+      this.#localSemanticBackend = undefined;
+    }
     const backend = this.#ensureLocalSemanticBackend();
     if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "local-uia" };
     const result = await backend.inspect(semanticTarget, documentRef, controlRef);
@@ -794,6 +904,11 @@ export class AppPilotSessionRuntime {
       this.#localSemanticObservation = Object.freeze({ targetIdentity: result.value.targetIdentity, observation: result.value });
     } else {
       this.#localSemanticObservation = undefined;
+      // A new explicit inspection may start a fresh transport. Never replay the failed call.
+      if (!backend.hasLease() && this.#localSemanticPort instanceof LocalSemanticWorkerPort && this.#localSemanticPort.closed) {
+        this.#localSemanticBackend = undefined;
+        this.#localSemanticPort = undefined;
+      }
     }
     return result;
   }
@@ -813,7 +928,7 @@ export class AppPilotSessionRuntime {
     const targetRef = routeTargetRef({ appId: semanticTarget.app, processId: semanticTarget.processId, processStartTime: semanticTarget.processStartUtcTicks, windowHandle: semanticTarget.windowHandle });
     const grant: ReservationGrant = {
       taskId: this.identity.taskId, attemptId: this.identity.attemptId, generation: this.generation,
-      routeRef: decision.routeRef, method: "local-uia", evidenceRevision: decision.evidenceRevision,
+      routeRef: decision.routeRef, method: "local-uia", routeMode: decision.mode, evidenceRevision: decision.evidenceRevision,
       environmentId: this.identity.environmentId, targetRef, documentRef: input.documentRef, controlRef: input.controlRef,
     };
     const reservationTarget: ReservationTarget = {
@@ -861,6 +976,65 @@ export class AppPilotSessionRuntime {
     const observationRefusal = this.#localSemanticObservationRefusal(semanticTarget, documentRef, controlRef);
     if (observationRefusal) return observationRefusal;
     return backend.verify(semanticTarget, documentRef, controlRef, expectedValue);
+  }
+  /** Reserve a document/scene scope for a closed background semantic action. */
+  async localSemanticReserveSemantic(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; sceneRevision?: string; nodeRef?: string }>): Promise<LocalUiaResult<Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; sceneRevision?: string; observation: LocalSemanticObservation }>>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(input?.target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const decision = this.#localSemanticRoute("reserve", semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const held = this.#localSemanticObservation;
+    if (!held) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_REQUIRED", stage: "verification" };
+    if (held.targetIdentity !== targetIdentityOf(semanticTarget)) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_MISMATCH", stage: "verification" };
+    if (held.observation.expiresAtMonoMs <= Date.now()) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_STALE", stage: "verification" };
+    if (input.documentRef !== held.observation.documentRef || input.controlRef !== held.observation.controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+    if (input.sceneRevision !== undefined && held.observation.sceneRevision !== undefined && input.sceneRevision !== held.observation.sceneRevision) return { ok: false, code: "LOCAL_SCENE_STALE", stage: "verification" };
+    const backend = this.#ensureLocalSemanticBackend();
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "local-uia" };
+    const targetRef = routeTargetRef({ appId: semanticTarget.app, processId: semanticTarget.processId, processStartTime: semanticTarget.processStartUtcTicks, windowHandle: semanticTarget.windowHandle });
+    const grant: ReservationGrant = {
+      taskId: this.identity.taskId, attemptId: this.identity.attemptId, generation: this.generation,
+      routeRef: decision.routeRef, method: "local-uia", routeMode: decision.mode, evidenceRevision: decision.evidenceRevision,
+      environmentId: this.identity.environmentId, targetRef, documentRef: input.documentRef, controlRef: input.controlRef,
+    };
+    const reservationTarget: ReservationTarget = {
+      targetRef, environmentId: this.identity.environmentId, appId: semanticTarget.app, processId: semanticTarget.processId,
+      processStartTime: semanticTarget.processStartUtcTicks, windowHandle: semanticTarget.windowHandle,
+      documentRef: input.documentRef, controlRef: input.controlRef, surfaces: ["window", "semantic-tree"],
+    };
+    const result = await backend.reserveSemantic(grant, reservationTarget, semanticTarget, input.documentRef, input.controlRef, { ...(input.sceneRevision ? { sceneRevision: input.sceneRevision } : {}), ...(input.nodeRef ? { nodeRef: input.nodeRef } : {}) });
+    if (result.ok) { this.#reservationAcquired = true; this.#reservationReleased = false; }
+    return result;
+  }
+  /** Closed background UIA semantic action on an observed node bound to a fresh scene and target. */
+  async localSemanticAction(input: Readonly<{
+    target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string;
+    operation: "invoke" | "toggle" | "select" | "expand-collapse" | "set-value" | "act-scroll" | "act-wait" | "read";
+    value?: string; expectedValue?: string; option?: string; amount?: number; expandAction?: "expand" | "collapse" | "toggle"; direction?: "vertical" | "horizontal"; waitMs?: number; compareValue?: string;
+  }>): Promise<LocalUiaResult<any>> {
+    if (!this.isCurrent()) return { ok: false, code: "STALE_RUNTIME_IDENTITY", stage: "preflight" };
+    const semanticTarget = this.#localSemanticTarget(input?.target);
+    if (!semanticTarget) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_INVALID", stage: "local-uia" };
+    const routeOperation = input.operation;
+    const decision = this.#localSemanticRoute(routeOperation, semanticTarget);
+    if (!decision.allowed) return this.#localSemanticRefusal(decision);
+    const backend = this.#localSemanticBackend;
+    if (!backend) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "acting" };
+    const observationRefusal = this.#localSemanticObservationRefusal(semanticTarget, input.documentRef, input.controlRef);
+    if (observationRefusal) return observationRefusal;
+    const base = { target: semanticTarget, documentRef: input.documentRef, controlRef: input.controlRef, nodeRef: input.nodeRef, ...(input.sceneRevision ? { sceneRevision: input.sceneRevision } : {}) };
+    switch (input.operation) {
+      case "invoke": return backend.invoke(base);
+      case "toggle": return backend.toggle(base);
+      case "select": return backend.select({ ...base, ...(input.option === undefined ? {} : { option: input.option }), ...(input.value === undefined ? {} : { value: input.value }) });
+      case "expand-collapse": return backend.expandCollapse({ ...base, expandAction: input.expandAction ?? "toggle" });
+      case "set-value": return backend.setValue({ ...base, value: input.value ?? "", ...(input.expectedValue === undefined ? {} : { expectedValue: input.expectedValue }) });
+      case "act-scroll": return backend.scrollNode({ ...base, amount: input.amount ?? 0, direction: input.direction ?? "vertical" });
+      case "act-wait": return backend.waitNode({ ...base, ...(input.waitMs === undefined ? {} : { waitMs: input.waitMs }) });
+      case "read": return backend.readNode({ ...base, ...(input.compareValue === undefined ? {} : { compareValue: input.compareValue }), ...(input.expectedValue === undefined ? {} : { expectedValue: input.expectedValue }) });
+      default: return { ok: false, code: "EXECUTION_ROUTE_NEED_INVALID", stage: "execution-route" };
+    }
   }
   async localSemanticRelease(): Promise<LocalUiaResult<Readonly<{ released: true; targetUsable: boolean; heldInput: false }>>> {
     const backend = this.#localSemanticBackend;
@@ -961,11 +1135,23 @@ export class AppPilotSessionRuntime {
     let payload: string;
     try { payload = canonicalWindowsInputPayload(intent); }
     catch { return { allowed: false, reason: "INVALID_INPUT_PROPOSAL", delivery: "not-delivered" }; }
+    const foregroundAction = (FOREGROUND_INPUT_OPERATIONS as readonly string[]).includes(action);
+    if (foregroundAction) {
+      const leaseGate = this.assertForegroundLease(handle, action, { appId: context.appId, processId: context.processId, processStartTime: context.processStartTime });
+      if (!leaseGate.ok) return { allowed: false, reason: leaseGate.code, delivery: "not-delivered" };
+    }
     const sequence = this.#nativeSequence + 1;
     const wireApp = wireAppFor(context);
     if (!wireApp.ok) return { allowed: false, reason: wireApp.reason, delivery: "not-delivered" };
     const message: NativeGrantWire = { version: 2, session: this.identity.sessionId, task: this.identity.taskId, attempt: this.identity.attemptId, environment: this.identity.environmentId, generation: this.generation, workerPid: client.processId!, workerStartUtcTicks: client.workerStartUtcTicks, app: wireApp.app, processId: context.processId, processStartUtcTicks: windowsNativeTicks(context.processStartTime), provider: context.provider, model: context.model, purpose: "input", operation: "input", windowHandle: target.windowHandle, frameId: target.frameId, frame, x: target.x, y: target.y, width: target.width, height: target.height, dpiX: target.dpiX, dpiY: target.dpiY, capturedAtUtcTicks: target.capturedAtUtcTicks, payload, payloadDigest: createHash("sha256").update(payload, "utf8").digest("hex"), nonce: randomBytes(16).toString("hex"), sequence, issuedAtMs: now, expiresAtMs: Math.min(expiresAt, now + 30_000) };
     if (message.expiresAtMs <= now) return { allowed: false, reason: "GRANT_EXPIRED", delivery: "not-delivered" };
+    if (foregroundAction) {
+      // Revalidate and consume the exact foreground budget unit immediately before dispatch.
+      const live = this.assertForegroundLease(handle, action, { appId: context.appId, processId: context.processId, processStartTime: context.processStartTime });
+      if (!live.ok) return { allowed: false, reason: live.code, delivery: "not-delivered" };
+      const consumed = this.authority.consumeForegroundAction(handle, action);
+      if (!consumed.allowed) return { allowed: false, reason: consumed.reason, delivery: "not-delivered" };
+    }
     try {
       const result = await this.#lifecycle.runOwned(() => client.submitAuthenticatedGrant(message));
       const receipt = result.admission!;
@@ -999,7 +1185,7 @@ export class AppPilotSessionRuntime {
     if (!client || !this.isCurrent() || input.effect !== "capture" || input.operation !== (observedTarget ? "capture" : "observe") || !isFrameLabel(frame)) return { allowed: false, reason: "NATIVE_CHANNEL_UNAVAILABLE" };
     const route = this.#routeRefusal("inspect", input?.operation ?? (observedTarget ? "capture" : "observe"), {
       ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
-      ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }), ...(observedTarget?.windowHandle ? { windowHandle: observedTarget.windowHandle } : {}),
+      ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }), ...(observedTarget?.windowHandle ? { windowHandle: observedTarget.windowHandle } : typeof (input as any)?.windowHandle === "string" && (input as any).windowHandle ? { windowHandle: (input as any).windowHandle } : {}),
     });
     if (!route.allowed) return { allowed: false, reason: route.code };
 
@@ -1052,6 +1238,7 @@ export class AppPilotSessionRuntime {
     const route = this.#routeRefusal("inspect", "probe", {
       ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}),
       ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }),
+      ...(typeof (input as any)?.windowHandle === "string" && (input as any).windowHandle ? { windowHandle: (input as any).windowHandle } : {}),
     });
     if (!route.allowed) return { allowed: false, reason: route.code };
 
@@ -1099,8 +1286,11 @@ export class AppPilotSessionRuntime {
    */
   async focusTarget(handle: NonNullable<AppPilotLiveContext["handle"]>, input: Omit<AppPilotLiveContext, "task" | "provider" | "model" | "handle" | "effect" | "operation">): Promise<{ ok: boolean; reason: string }> {
     if (!this.isCurrent()) return { ok: false, reason: "STALE_RUNTIME_IDENTITY" };
-    const route = this.#routeRefusal("lifecycle", "focus", { ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}), ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }) });
+    const route = this.#routeRefusal("lifecycle", "focus", { ...(input?.appId ? { appId: input.appId } : {}), ...(typeof input?.processId === "number" ? { processId: input.processId } : {}), ...(input?.processStartTime === undefined ? {} : { processStartTime: input.processStartTime }), ...(typeof (input as any)?.windowHandle === "string" && (input as any).windowHandle ? { windowHandle: (input as any).windowHandle } : {}) });
     if (!route.allowed) return { ok: false, reason: route.code };
+    const focusLease = this.authority.foregroundTakeoverFor(handle);
+    if (!focusLease) return { ok: false, reason: "FOREGROUND_APPROVAL_REQUIRED" };
+    if (!this.isCurrent() || !foregroundLeaseLive(focusLease, { appId: input?.appId ?? focusLease.appId, processId: input?.processId ?? focusLease.processId, processStartTime: input?.processStartTime ?? focusLease.processStartTime }, this.#now())) return { ok: false, reason: "FOREGROUND_TARGET_CHANGED" };
     const probe = await this.admitNativeProbe(handle, { ...input, effect: "capture", operation: "observe" }, "app-pilot-focus-probe");
     if (!probe.allowed || !probe.probe) return { ok: false, reason: probe.reason || "FOCUS_PROBE_DENIED" };
     if (probe.probe.foreground) return { ok: true, reason: "ALREADY_FOREGROUND" };
@@ -1111,6 +1301,8 @@ export class AppPilotSessionRuntime {
   /** Strict, memoized shutdown owned by the task lifecycle. */
   stopAndDrain(reason: TaskCustodyOutcome = "shutdown"): Promise<void> {
     this.#supportTrace?.record({ category: "drain", kind: "DRAIN_STARTED", stage: "DRAIN", drain: "draining" });
+    // Fence synchronously before any await so no late callback can dispatch during drain.
+    this.#reservation.fence(reason === "shutdown" ? "shutdown" : "stop");
     void this.disarmTargetShield().catch(() => {});
     const stop = this.#lifecycle.stopAndDrain(reason);
     void stop.then(() => { this.#supportTrace?.record({ category: "drain", kind: "DRAIN_SETTLED", stage: "DRAIN", drain: "complete" }); }, () => { this.#supportTrace?.record({ category: "drain", kind: "DRAIN_SETTLED", stage: "DRAIN", drain: "uncertain", code: "DRAIN_UNCERTAIN", failed: true }); });
@@ -1274,7 +1466,7 @@ export function createAppPilotNodeCapabilityFactory(runtime: AppPilotSessionRunt
         const prepared = await runtime.prepareRedactedCapture(image, observedTarget.frameId, undefined, signal, privacyPolicy, {
           appId: target.appId, processId: target.processId, processStartTime: String(target.processStartTime), windowHandle: observedTarget.windowHandle,
         });
-        const redactedImage = { ...prepared.image, evidence: prepared.evidence, sceneDigest: prepared.sceneDigest };
+        const redactedImage = { ...prepared.image, evidence: prepared.evidence, sceneDigest: prepared.sceneDigest, maskedSceneDigest: prepared.maskedSceneDigest };
         decision = await allowed(); // revalidate after redaction/storage and immediately before disclosure
         if (!decision.allowed || !runtime.isCurrent()) return { allowed: false, reason: decision.allowed ? "STALE_RUNTIME_IDENTITY" : decision.reason };
         if (signal?.aborted) { runtime.revoke(handle); return { allowed: false, reason: "CAPTURE_CANCELLED" }; }

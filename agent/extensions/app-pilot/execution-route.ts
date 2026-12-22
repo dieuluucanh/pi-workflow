@@ -10,13 +10,15 @@
  * leases from this module.
  */
 import { randomBytes } from "node:crypto";
-import { localRouteForOperation } from "./local-route-mapping.ts";
+import { localRouteForOperation, needsForegroundApproval, routeModeForSemantics, selectRouteMode, type RouteMode, type RouteModeSelection } from "./local-route-mapping.ts";
+export type { RouteMode, RouteModeSelection } from "./local-route-mapping.ts";
+export { selectRouteMode } from "./local-route-mapping.ts";
 
 export const EXECUTION_ROUTE_CONTRACT_VERSION = 1 as const;
 
 export type Place = "existing-local" | "approved-worker";
 export type Method = "local-uia" | "worker-ui";
-export type Semantics = "inspect" | "set-empty-text" | "keystrokes" | "pointer" | "lifecycle";
+export type Semantics = "inspect" | "set-empty-text" | "invoke" | "toggle" | "select" | "expand-collapse" | "set-value" | "scroll" | "read" | "wait" | "keystrokes" | "pointer" | "lifecycle";
 export type SupportState = "unsupported" | "experimental" | "qualified";
 
 export type Need = Readonly<{
@@ -26,11 +28,13 @@ export type Need = Readonly<{
   targetRef: string;
   environmentId: string;
   generation: string;
+  /** Selected route mode; when present it must match the centralized operation mapping. */
+  mode?: RouteMode;
 }>;
 
 export type Decision =
-  | Readonly<{ allowed: false; code: string; stage: string; detail?: string }>
-  | Readonly<{ allowed: true; method: Method; routeRef: string; evidenceRevision: string }>;
+  | Readonly<{ allowed: false; code: string; stage: string; detail?: string; mode?: RouteMode }>
+  | Readonly<{ allowed: true; method: Method; routeRef: string; evidenceRevision: string; mode: RouteMode; needsForegroundApproval: boolean }>;
 
 export type SupportKey = Readonly<{
   method: Method;
@@ -90,8 +94,9 @@ export type RouteContext = RouteFacts;
 const FIELD = /^[A-Za-z0-9_.:+/-]{1,160}$/u;
 const METHODS: readonly Method[] = ["local-uia", "worker-ui"];
 const PLACES: readonly Place[] = ["existing-local", "approved-worker"];
-const SEMANTICS: readonly Semantics[] = ["inspect", "set-empty-text", "keystrokes", "pointer", "lifecycle"];
+const SEMANTICS: readonly Semantics[] = ["inspect", "set-empty-text", "invoke", "toggle", "select", "expand-collapse", "set-value", "scroll", "read", "wait", "keystrokes", "pointer", "lifecycle"];
 const STATES: readonly SupportState[] = ["unsupported", "experimental", "qualified"];
+const ROUTE_MODES: readonly RouteMode[] = ["background-uia", "foreground-takeover"];
 const factString = (value: unknown): value is string => typeof value === "string" && FIELD.test(value) && value.length <= 160;
 const appFactString = (value: unknown): value is string => value === "*" || factString(value);
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -220,7 +225,7 @@ function actualRouteFacts(need: unknown, context: unknown, extra: Readonly<Recor
     for (const key of [...CONTEXT_FACT_FIELDS, "liveAuthority", "evidenceRevision", "documentRef", "controlRef"] as const) put(key, context[key]);
   }
   if (isObject(need)) {
-    for (const key of ["operation", "semantics", "targetRef", "environmentId", "generation"] as const) put(key, need[key]);
+    for (const key of ["operation", "semantics", "targetRef", "environmentId", "generation", "mode"] as const) put(key, need[key]);
   }
   for (const [key, value] of Object.entries(extra)) put(key, value);
   return actual;
@@ -270,8 +275,14 @@ export function decideExecutionRoute(need: Need, context: RouteContext, ledger: 
   const missingNeed: string[] = [];
   if (!PLACES.includes((need as Partial<Need>).place as Place)) missingNeed.push("place");
   if (!SEMANTICS.includes((need as Partial<Need>).semantics as Semantics)) missingNeed.push("semantics");
+  if ((need as Partial<Need>).mode !== undefined && !ROUTE_MODES.includes((need as Partial<Need>).mode as RouteMode)) missingNeed.push("mode");
   for (const key of ["operation", "targetRef", "environmentId", "generation"] as const) if (!factString(need[key])) missingNeed.push(key);
   if (missingNeed.length) return routeDenial("EXECUTION_ROUTE_NEED_INVALID", { missing: missingNeed, actual: actualRouteFacts(need, context) });
+  const mapped = localRouteForOperation(need.operation);
+  const routeMode: RouteMode = mapped?.mode ?? routeModeForSemantics(need.semantics);
+  if ((need as Partial<Need>).mode !== undefined && need.mode !== routeMode) {
+    return routeDenial("EXECUTION_ROUTE_MODE_MISMATCH", { mismatched: ["mode"], expected: { mode: routeMode }, actual: actualRouteFacts(need, context) });
+  }
   if (context.environmentId !== undefined && need.environmentId !== context.environmentId) {
     const expected = detailFact(context.environmentId);
     return routeDenial("EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", { mismatched: ["environmentId"], ...(expected === undefined ? {} : { expected: { environmentId: expected } }), actual: actualRouteFacts(need, context) });
@@ -372,12 +383,15 @@ export function decideExecutionRoute(need: Need, context: RouteContext, ledger: 
     const expected = detailFact(entry.proof.environmentId);
     return routeDenial("EXECUTION_ROUTE_ENVIRONMENT_MISMATCH", { mismatched: ["environmentId"], ...(expected === undefined ? {} : { expected: { environmentId: expected } }), actual: actualWithMethod });
   }
-  const routeRef = createRouteRef(need, method, entry.proof.evidenceRevision);
-  return { allowed: true, method, routeRef, evidenceRevision: entry.proof.evidenceRevision };
+  const routeRef = createRouteRef(need, method, entry.proof.evidenceRevision, routeMode);
+  return { allowed: true, method, routeRef, evidenceRevision: entry.proof.evidenceRevision, mode: routeMode, needsForegroundApproval: needsForegroundApproval(routeMode) };
 }
 
-function createRouteRef(need: Need, method: Method, revision: string): string {
-  return `route_${randomBytes(12).toString("hex")}_${method === "worker-ui" ? "w" : "l"}_${need.generation.slice(0, 8)}_${revision.replace(/[^A-Za-z0-9_.:-]/gu, "_").slice(0, 24)}`;
+function createRouteRef(need: Need, method: Method, revision: string, mode: RouteMode): string {
+  let kind = "b";
+  if (method === "worker-ui") kind = "w";
+  else if (mode === "foreground-takeover") kind = "f";
+  return `route_${randomBytes(12).toString("hex")}_${kind}_${need.generation.slice(0, 8)}_${revision.replace(/[^A-Za-z0-9_.:-]/gu, "_").slice(0, 24)}`;
 }
 
 /** Route-refusal error carrying bounded stage/code so callers never fence on a pre-effect denial. */
@@ -408,7 +422,7 @@ export class ExecutionRouteAuthority {
   #facts: RouteFacts;
   #revoked = false;
   #revision = 1;
-  readonly #handles = new WeakMap<object, Readonly<{ need: Need; method: Method; evidenceRevision: string; revision: number }>>();
+  readonly #handles = new WeakMap<object, Readonly<{ need: Need; method: Method; evidenceRevision: string; mode: RouteMode; revision: number }>>();
 
   constructor(options: Readonly<{ ledger: ExecutionRouteLedger; generation: string; facts: RouteFacts }>) {
     if (!options || !options.ledger || typeof options.generation !== "string" || !options.generation) throw new TypeError("execution route authority requires ledger and generation");
@@ -448,7 +462,7 @@ export class ExecutionRouteAuthority {
     if (!decision.allowed) return { decision };
     const handle = Object.freeze(Object.create(null)) as RouteHandle;
     // SAFETY: the opaque host handle is an empty frozen capability object used only as a WeakMap identity key.
-    this.#handles.set(handle as unknown as object, Object.freeze({ need: Object.freeze({ ...need }), method: decision.method, evidenceRevision: decision.evidenceRevision, revision: this.#revision }));
+    this.#handles.set(handle as unknown as object, Object.freeze({ need: Object.freeze({ ...need }), method: decision.method, evidenceRevision: decision.evidenceRevision, mode: decision.mode, revision: this.#revision }));
     return { decision, handle };
   }
 
@@ -459,8 +473,50 @@ export class ExecutionRouteAuthority {
     if (!binding) return { allowed: false, code: "EXECUTION_ROUTE_HANDLE_INVALID", stage: "execution-route" };
     if (binding.revision !== this.#revision) return { allowed: false, code: "EXECUTION_ROUTE_CHANGED", stage: "execution-route" };
     if (JSON.stringify(binding.need) !== JSON.stringify(need)) return { allowed: false, code: "EXECUTION_ROUTE_NEED_MISMATCH", stage: "execution-route" };
-    return this.decide(need);
+    const decided = this.decide(need);
+    if (decided.allowed && decided.mode !== binding.mode) return { allowed: false, code: "EXECUTION_ROUTE_CHANGED", stage: "execution-route" };
+    return decided;
   }
+}
+
+/**
+ * Unified action-mode decision extending the existing execution-route decision boundary.
+ * Background-compatible actions are decided through decideExecutionRoute against the live
+ * target facts; an unavailable background surface selects foreground-takeover with
+ * needsForegroundApproval (or refuses if the caller requested background-only).
+ */
+export function selectExecutionActionMode(input: Readonly<{
+  need: Need;
+  context: RouteContext;
+  ledger: ExecutionRouteLedger;
+  backgroundProbe?: Readonly<{ available: boolean; reason?: string }>;
+  backgroundOnly?: boolean;
+  foregroundApproval?: boolean;
+}>): RouteModeSelection & Readonly<{ decision?: Decision }> {
+  const mapped = localRouteForOperation(input?.need?.operation);
+  const initial = selectRouteMode({
+    operation: input?.need?.operation,
+    ...(input?.need?.semantics === undefined ? {} : { semantics: input.need.semantics }),
+    ...(input?.backgroundProbe === undefined ? {} : { backgroundProbe: input.backgroundProbe }),
+    ...(input?.backgroundOnly === undefined ? {} : { backgroundOnly: input.backgroundOnly }),
+    ...(input?.foregroundApproval === undefined ? {} : { foregroundApproval: input.foregroundApproval }),
+  });
+  if (!initial.allowed || initial.mode !== "background-uia") return initial;
+  if (!mapped || !input?.need || !input?.context || !input?.ledger) return Object.freeze({ ...initial, allowed: false, reason: "EXECUTION_ROUTE_NEED_INVALID" });
+  const normalizedNeed = { ...input.need, operation: mapped.operation, semantics: mapped.semantics, mode: initial.mode };
+  const decision = decideExecutionRoute(normalizedNeed, input.context, input.ledger);
+  if (decision.allowed) return Object.freeze({ ...initial, reason: "BACKGROUND_UIA_AVAILABLE", decision });
+  // The live host decision failed: re-run mode selection with an unavailable probe so a
+  // foreground-capable action asks for explicit foreground approval instead of silently
+  // switching or running a background action through the foreground driver.
+  const fallback = selectRouteMode({
+    operation: input.need.operation,
+    semantics: input.need.semantics,
+    backgroundProbe: { available: false, reason: decision.code },
+    ...(input.backgroundOnly === undefined ? {} : { backgroundOnly: input.backgroundOnly }),
+    ...(input.foregroundApproval === undefined ? {} : { foregroundApproval: input.foregroundApproval }),
+  });
+  return Object.freeze({ ...fallback, decision });
 }
 
 /** Default production ledger: the shared foreground driver is not qualified. */
@@ -499,12 +555,15 @@ export function createExperimentalTestRouteAuthority(options: Readonly<{
     ...(method === "worker-ui" ? { isolationVerified: true } : {}),
     ...options.facts,
   } as RouteFacts);
-  const semantics = options.semantics ?? (options.includeAllForegroundSemantics === false ? (["inspect"] as const) : ["inspect", "set-empty-text", "keystrokes", "pointer", "lifecycle"] as const);
+  const semantics = options.semantics ?? (options.includeAllForegroundSemantics === false
+    ? (["inspect", "invoke", "toggle", "select", "expand-collapse", "set-value", "read", "wait"] as const)
+    : ["inspect", "set-empty-text", "invoke", "toggle", "select", "expand-collapse", "set-value", "scroll", "read", "wait", "keystrokes", "pointer", "lifecycle"] as const);
   const operations = options.operations ?? [
     "observe", "capture", "probe", "startNativeHelper", "launch",
     "focus", "wait", "close", "detach", "move", "click", "doubleClick", "rightClick",
     "drag", "scroll", "type", "chord", "reserve", "inspect", "act-set-empty-text",
     "set-empty-text", "compare", "verify", "cancel", "release",
+    "invoke", "toggle", "select", "expand", "collapse", "expand-collapse", "setValue", "set-value", "semantic-scroll", "act-scroll", "semantic-wait", "act-wait", "read",
     "hello", "capabilities", "attach", "receipt", "heartbeat",
   ];
   const revision = options.facts?.evidenceRevision ?? "test-route-v1";

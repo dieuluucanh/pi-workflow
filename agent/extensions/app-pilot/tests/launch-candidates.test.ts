@@ -13,6 +13,7 @@ import {
   probePackagedLaunchIdentity,
   replaceLaunchCatalogEntry,
   resolveLaunchCandidates,
+  resolveInstalledAppLaunch,
   selectPackagedCandidateForApp,
   type LaunchCandidate,
 } from "../launch-candidates.ts";
@@ -144,6 +145,15 @@ test("generic packaged discovery returns a structured bounded result for Notepad
   assert.equal(complete.candidates[0]!.identityKind, "packaged");
   assert.equal(complete.candidates[0]!.executable, undefined);
   assert.match(complete.candidates[0]!.packageIdentityDigest!, /^[a-f0-9]{64}$/u);
+
+  const longName = "a".repeat(64);
+  const duplicates = ["First", "Second"].map(suffix => ({ ...notepad, executable: path.resolve(longName + ".exe"), applicationUserModelId: family + "!" + suffix }));
+  const duplicateScan = await discoverPackagedLaunchCandidates({ runPowerShell: async script => script.includes("truncated = $truncated")
+    ? JSON.stringify({ truncated: false, inspected: 2, apps: duplicates })
+    : JSON.stringify([{ executable: duplicates[0]!.executable, status: "Valid", publisher: notepad.packagePublisher, signer: "ABC" }]) });
+  assert.equal(new Set(duplicateScan.candidates.map(c => c.id)).size, 2);
+  const ambiguous = await resolveInstalledAppLaunch({ app: longName, packagedCandidates: duplicateScan.candidates });
+  assert.equal(ambiguous.ok ? "unexpected" : ambiguous.code, "LAUNCH_APP_AMBIGUOUS");
 
   const truncated = await discoverPackagedLaunchCandidates({ runPowerShell: async (script) => script.includes("truncated = $truncated") ? JSON.stringify({ truncated: true, inspected: 200, apps: [notepad] }) : JSON.stringify([{ executable: notepad.executable, status: "Valid", publisher: notepad.packagePublisher, signer: "ABC" }]) });
   assert.equal(truncated.status, "truncated");

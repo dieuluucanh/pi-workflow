@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createExperimentalTestRouteAuthority } from "../execution-route.ts";
 import { LocalUiaBackend, LocalSemanticWorkerPort, localUiaCapabilitySurface, type LocalSemanticObservation, type LocalUiaExecutionPort, type LocalUiaPortRequest } from "../local-uia-backend.ts";
-import { canonicalTarget, targetIdentityOf } from "../local-protocol.ts";
+import { canonicalTarget, decodeLocalSemanticFrame, encodeLocalSemanticFrame, receiptFor, targetIdentityOf, type LocalSemanticRequest } from "../local-protocol.ts";
 import { TargetReservation, type ReservationDriver, type ReservationGrant, type ReservationTarget } from "../target-reservation.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -149,7 +149,7 @@ test("reservation lifecycle and route enforcement bind the local action; stale o
     crossProcess: { async acquire() { events.push("owner-acquire"); return { ok: true as const }; }, async renew() { return true; }, async release() { events.push("owner-release"); return { ok: true as const, verified: true as const }; }, async inspect() { return ownedDescriptorId ? { owned: true, descriptorId: ownedDescriptorId } : { owned: false }; } },
     emergencyControlAvailable: () => true,
     persistIntent: async (descriptor) => { events.push("persist-intent"); ownedDescriptorId = descriptor.descriptorId; return true; },
-    reserve: async (input) => { events.push("native-reserve"); return { ok: true as const, ack: { leaseId: input.leaseId, generation: input.descriptor.generation, taskId: input.descriptor.taskId, attemptId: input.descriptor.attemptId, routeRef: input.descriptor.routeRef, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs } }; },
+    reserve: async (input) => { events.push("native-reserve"); return { ok: true as const, ack: { leaseId: input.leaseId, generation: input.descriptor.generation, taskId: input.descriptor.taskId, attemptId: input.descriptor.attemptId, routeRef: input.descriptor.routeRef, routeMode: input.descriptor.routeMode, targetIdentity: input.descriptor.targetRef, environmentId: input.descriptor.environmentId, coveredSurfaces: input.surfaces, previousState: "enabled", ownedChanges: [], expiresAtMonoMs: input.deadlineMonoMs } }; },
     fence: async () => { events.push("fence"); },
     quiesce: async () => ({ ok: true }),
     release: async () => { events.push("native-release"); return { ok: true as const, targetUsable: true, heldInput: false as const, verified: true as const }; },
@@ -182,6 +182,36 @@ test("reservation lifecycle and route enforcement bind the local action; stale o
   assert.ok(fake.state.calls.includes("release"));
   authority.invalidate();
   assert.equal(backend.capabilities().method, "local-uia");
+});
+
+test("real semantic transport accepts split headers, multiple chunks and a second authenticated response", async () => {
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), kill() {},
+  });
+  const commands: string[] = [];
+  child.stdin.on("data", (frame) => {
+    const { request, signature } = decodeLocalSemanticFrame(frame) as { request: LocalSemanticRequest; signature?: string };
+    const { version, session, owner, sequence, command, method } = request;
+    commands.push(command);
+    const hello = command === "hello";
+    if (!hello) assert.match(signature!, /^[0-9a-f]{64}$/u);
+    const reply = encodeLocalSemanticFrame({
+      version, session, owner, sequence, command, method, receipt: receiptFor(request), status: "ok",
+      code: hello ? "LOCAL_SEMANTIC_READY" : "LOCAL_SEMANTIC_OBSERVED",
+      payload: hello ? { method, version, capabilities: { inspect: true }, zeroGrant: true } : { observation: observation() },
+    });
+    child.stdout.write(reply.subarray(0, 2));
+    child.stdout.write(reply.subarray(2, 91));
+    child.stdout.write(reply.subarray(91));
+  });
+  const port = new LocalSemanticWorkerPort({ executable: process.execPath, session: "s1", environment: "env1", spawnProcess: (() => child) as any });
+  try {
+    const seen = await port.inspect({ session: "s1", owner: "a".repeat(32), environment: "env1", target, documentRef: "discover", controlRef: "discover", deadlineMonoMs: Date.now() + 5000 });
+    assert.equal(seen.controlRef, controlRef);
+    assert.deepEqual(commands, ["hello", "inspect"]);
+  } finally { await port.close(); }
 });
 
 test("worker transport speaks framed local semantic protocol and rejects old binaries/unsolicited output without starting a desktop guardian", async () => {

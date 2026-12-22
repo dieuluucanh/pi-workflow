@@ -1,155 +1,194 @@
 # AppPilot implementation evidence — 19 December 2026
 
-Dated evidence for the revised architecture implementation over
-[windows-computer-use-review.md](windows-computer-use-review.md) sections A–C and
-[the concurrent-use plan](concurrent-use-implementation-plan.md). This pass did
-**not** run live desktop trials, real third-party applications, a provisioned
-guest VM, live qualification manifests or external connections; those remain
-operator-authorized work. All automated checks below are offline/local.
+Dated evidence for the **zero-setup local Windows** product pass (plan
+`2026-12-19-0001-director-zero-setup-local-windows.md`, milestones M1–M7).
+Earlier worker-first architecture evidence from this same date is superseded for
+the normal product path and retained as historical context in
+[architecture-2026-12-19.md](architecture-2026-12-19.md) and
+[worker-provisioning.md](worker-provisioning.md).
+
+**No live desktop trials, real third-party applications, live provider vision
+requests or real input/capture calls were run in this pass.** All checks below are
+offline/local; live user execution is described in
+[real-session-testing-2026-12-19.md](real-session-testing-2026-12-19.md).
 
 ## 1. Source and artifact identity
 
 | Item | Value |
 | --- | --- |
-| Git base HEAD | `9439827bf8cb01628b6d2f5ac1d04bc5391cc0d5` (feature/app-pilot; changes uncommitted) |
+| Git HEAD | `d03b0cff5990354fe2a5d403911fe333de1edf08` (working tree has the uncommitted M1–M7 changes preserved) |
 | Node | `v24.22.2` |
-| .NET SDK | `10.0.405` (invoked as `/c/Program Files/dotnet/dotnet.exe`; not on bash PATH by default) |
-| Distributed native bundle | **rebuilt** in this pass at `native/artifacts/win-x64` (Release, win-x64, self-contained, schema 3, protocol 2, SDK 10.0.405) |
-| `AppPilot.Helper.exe` SHA-256 | `3d25351941b1accd81490aa57bd1b2f8ed13dd5d1fcf6a47b568ef88d055cd32` |
-| `AppPilot.Helper.dll` SHA-256 | `9ea3989193983111f6458360ed32c665cf3d7d096394108981886a751d2cff74` |
+| .NET SDK | `10.0.405` (`/c/Program Files/dotnet/dotnet.exe`; `global.json` pins 10.0.405 with roll-forward disabled) |
+| Package | `@dieulc/app-pilot@0.3.0-beta.1` (unpublished) |
+| Distributed native bundle | **rebuilt** at `native/artifacts/win-x64` (Release, win-x64, self-contained, schema 3, protocol 2, SDK 10.0.405, 252 files, helper + JournalHost) |
+| `AppPilot.Helper.exe` SHA-256 | `1f1edc48f6d920568a3f2d353519de20f46d2e655ab382ec9fa8306faa629fa4` |
+| `AppPilot.Helper.dll` SHA-256 | `95aa59eecc94771c96c62fa748bf638f34de3128de562b56bf10be2dcdcbe851` |
 | `AppPilot.JournalHost.exe` SHA-256 | `d7f2e13b985f9f7a03a5c8688d583df9cd1990217263eeb0cde4d06cfaf684a4` |
-| `app-pilot-native-assets.json` SHA-256 | `ca553e91bcf8668588e8ba3e380dde398c10ef77de50e341b26edbd4ff3ef161` |
-| `app-pilot-build-metadata.json` SHA-256 | `60c296929f91120595fce1cefdcc83e3e4a32d219232936363d0229bcf2f31a8` |
-| Canonical manifest digest (`validateNativeBundle`) | `f6b2cebbbe15f4d9df622d5b161ead3be490bb4550e19d6f3defe4f9547b13ce` |
+| `app-pilot-native-assets.json` SHA-256 | `76064f745c6263dfcd114ea5a2392425ecb77dc3ac2d0339bebcb3ca98dfa623` |
+| `app-pilot-build-metadata.json` SHA-256 | `9bd3fffe07613a07a4cdfc47059e38cb75a53c4f00d020dc0308778a6cb8dcaa` |
+| Canonical manifest digest (`validateNativeBundle`) | `a90aa3704d4cba31601510b647349c60e218c22e303cdd87731a8dac20c47467` |
+| `protected-host.cjs` closure | 4019 bytes, 33 closure modules (`--check` ok) |
+| `hosted-payload.cjs` closure | `--check` ok |
+| Package closure | 58 root modules / 114 packed files / 75 registered test files / 0 leaked fixtures |
+| Packed tarball | 368 files; 0 test files; 0 sensitive key/config extensions |
 
-Native rebuild command (PATH must include dotnet; pass the existing JournalHost
-executable so the verified closure includes it):
+Native rebuild command used (PATH + existing verified JournalHost executable so the
+closure includes it; output is deterministic and matches the hashes above):
 
 ```bash
-PATH="/c/Program Files/dotnet:$PATH" APP_PILOT_JOURNAL_HOST_EXE="C:\\Users\\Lenovo\\AppData\\Local\\Temp\\AppPilot.JournalHost.exe" npm run build:native
+PATH="/c/Program Files/dotnet:$PATH" \
+APP_PILOT_JOURNAL_HOST_EXE="C:\\Users\\Lenovo\\AppData\\Local\\Temp\\AppPilot.JournalHost.row7.exe" \
+npm run build:native
 ```
 
-## 2. What was implemented
+## 2. What changed across M1–M7
 
-| Review finding | Production change made |
-| --- | --- |
-| Runtime discarded requested worker place | `runtime.ts` now carries `place` and optional `environmentId` to a host-owned `workerExecutionRoute` authority; approved-worker requests never fall back to local or reinterpret as local. `peekExecutionRouteDecision` is passive for status/selection; `executionRouteDecision` records the earliest actual refusal. |
-| Production tools never instantiated `IsolatedWorkerBackend` | Added `worker-environment.ts` (closed operator registry + generic `worker-ui` support ledger) and `worker-session.ts` (session controller over `IsolatedWorkerBackend`), wired into `index.ts`: `app_pilot_launch` chooses the qualified worker route after human disclosure, `observe`/`capture`/`input`/`stop` dispatch through the active worker session, `status` reports bounded worker diagnostics/route availability. |
-| Worker connector cold-init TypeError | `createPinnedGuestTransport` now exposes configured identity before connection and maps connection failure to typed `WORKER_CONNECT_FAILED`; `IsolatedWorkerBackend.hello()` handles automatic transport handshakes without sending a second hello. |
-| Simulator mistaken for real execution | Removed `APP_PILOT_GUEST_PINNED` test flag and production `isolated-guest-runner.ts`; simulated runner moved to `tests/fixtures/` and always reports simulated. Pinned transport rejects simulated hello (`PINNED_GUEST_CANNOT_BE_SIMULATED`). Isolated backend qualification requires pinned transport + independent operator evidence. New test-only `FakePinnedTransport` cannot enter production config. |
-| No real guest driver | Added `native/AppPilot.Helper/GuestWorker.cs` (`--guest-worker`, wired in `Program.cs`): real authenticated framed protocol, guest catalog launch/attach, UIA inspect with unique-editor state, bounded PNG capture, real `SendInput` keyboard/pointer actions, exhaustive action schema, receipts/conflict detection, lease watchdog, release/cancel, bounded capture fallback for visual-only surfaces. |
-| No visual observation transport | `worker-transport.ts` adds authenticated bounded `capture` command and larger bounded reply frame/payload budget (<=512 KiB payload; <=1 MiB frame); `isolated-backend.ts` validates PNG digest/size and bounded output; `WorkerSessionController.capture` returns validated frame metadata; guest worker captures/encodes bounded PNG. |
-| Incorrect operation semantics mapping | Closed exhaustive `WORKER_ACT_OPERATION_SEMANTICS` table (`set-empty-text`, `type`, `key`, `chord`, `keys`, `click`, `doubleClick`, `rightClick`, `drag`, `scroll`, `move`, `focus`, `wait`); TS payload validation and isolated backend route decisions reject unknown operations; guest validates the same closed set. |
-| Duplicate operation ID / receipt consistency | `IsolatedWorkerBackend.execute` canonicalizes payload and compares operation id request identity (command + digest + attempt) before returning a cached receipt; changed payload returns `OPERATION_ID_CONFLICT`; guest worker stores request digest per receipt and rejects conflicting reuse. Lost reply queries settlement by id without resend. |
-| Misleading capability advertisement / first-cause diagnostics | Route denial with no support entry now reports `missing: ["qualifiedSupportEntry"]` with actual bounded facts (not every key field). `select_target` reports `grantedOperations`, `executableOperations`, `route`, `readiness` and `next` separately; `launch` refusal no longer tells the model to open an app when no local route can advance; status reports earliest actual refused call as `firstCause` and static first unavailable as `firstUnavailable`; worker route availability is reported truthfully. |
-| Circular qualification | Added separate executable `scripts/qualify-apppilot.mjs`: explicit consent (`--consent-disposable` + `APP_PILOT_LIVE_UI_CONSENT=1`, TTY `QUALIFY`), fixed built-in synthetic journey, short deadline, no model/arbitrary target args, works with empty ledger, prints review evidence, never installs manifests. `scripts/test-concurrent-use.mjs --live --consent-disposable` now delegates to it instead of unconditional exit 3. Untested status is explicit when no worker is configured. |
-| Local semantic editor identity/document verification weaknesses | `SemanticWorker.cs` now rejects empty runtime identity, includes selected-tab/ancestry path in document/control references, re-resolves and compares exact control/document identity at the write boundary, and verifies full value; `NativeInput.cs` refuses empty runtime identity at preparation and rejects capped/truncated TextPattern reads instead of accepting prefixes. |
-| Unsupported physical keyboard on local window | Still explicitly refused for existing-local (`TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING`); real keyboard/chord execution is implemented in the isolated worker path only, never represented as a local value assignment. |
-| Foreground-dependent production paths | Default production local route ledger remains empty; shared foreground launch/input never starts without a qualified route; local semantic worker refuses all foreground commands; guest worker confines real foreground/SendInput to the separate worker desktop. |
-| Cleanup/reservation/recovery verification | Worker stop/cancel/release uncertainty surfaced as uncertain; stop tool reports worker cleanup status; full unit/integration suites cover reservation lifecycle, stale acks, competing owners, recovery, duplicate conflict, lost transport reply uncertain/no-replay, human launch denial, malformed config, cross-process native handshake. |
+| Milestone | Production/docs change | Primary tests |
+| --- | --- | --- |
+| M1 · Policy/defaults/route model | Schema-5 config (`enabled: true`, `mode: "local"`; versions 1–4 migration; global-only mode/approval/beta/vision/catalog); runtime-derived local capability ledger from verified native assets/platform/protocol; unified mode selection in `local-route-mapping.ts`/`execution-route.ts`; stale `route-qualification.json` and `worker-environments.json` ignored; status/selection diagnostics separate granted vs executable ops and contain no setup instructions. | `config.test.ts`, `execution-route*.test.ts`, `route-availability.test.ts`, `local-route-mapping.test.ts`, `m1-zero-setup.test.ts`, native policy tests |
+| M2 · Background UIA semantic actions | Versioned semantic protocol/worker: bounded node tree, opaque node IDs, role/label/state/bounds/pattern/read-back; node-addressed `invoke`/`toggle`/`select`/`expand`/`collapse`/`setValue`/`scroll` via UIA patterns only plus literal confirmed-empty `setText`; stale/ambiguous/password/modal/read-only/truncated/hung-provider refusal with zero mutation/replay. | `local-protocol.test.ts`, `local-uia-backend.test.ts`, `local-semantic-dispatch.test.ts`, `m2-semantic-actions.test.ts`, native `Concurrency.Tests`/`Observation.Tests` |
+| M3 · Background reservation/exclusion | Provider-preserving target-scoped `ReservationExclusion`/watchdog; lease/generation/task/route/target binding; synchronous expiry fence; failed-cleanup uncertain state blocks automation until reconcile; stop/drain ordering keeps worker alive until verified release. | `m3-background-reservation.test.ts`, `target-reservation.test.ts`, `reservation-watchdog-driver.test.ts`, `scripts/test-concurrent-use.mjs --offline`, native exclusion policy tests |
+| M4 · Foreground takeover + routing + launch | Explicit task-scoped foreground lease with Pi approval disclosure (target/window, real keyboard/mouse, budget/duration, busy indicator, Stop channels); decline zero-effect; physical-operator-input guardian takeover/fence; real native action wiring for type/chord/click variants/move/drag/scroll/focus/wait/close/detach; zero-setup installed-app launch resolver with trusted identity anchors and ambiguity refusal; crash/uncertain no-replay. | `m4-foreground-takeover.test.ts`, `m5-visual-observation.test.ts` foreground cases, native foreground/input policy tests |
+| M5 · Visual observation/active-model vision | Zero-config active image-capable model derivation; pinned out-of-band guarded-vision HTTPS Chat Completions request with bounded text return; target-window capture masking/provenance/opaque viewId stamped frame/scene/mask/DPI; stale/replayed/resized/DPI-changed/masked-point refusal; text-only semantic-only refusal; evidence retention/cleanup. | `m5-visual-observation.test.ts`, `guarded-vision-route.test.ts`, `privacy-map.test.ts`, `screenshot-provenance.test.ts`, `evidence-store.test.ts`, `sdk-image-replay.test.ts` |
+| M6 · Reliability/recovery/smoke | Bounded observe→act→verify loop with budgets/no-progress limits; app exit/target replacement/modal/DPI/model switch/second-process/competing reservation/stop/cancel/timeout/crash/stale reinspection recovery; sanitized terminal record; inert human smoke checklist script. | `m6-reliability-recovery.test.ts`, `m6-smoke-script.test.ts`, native M6 reliability/foreground/reservation policy tests |
+| M7 · Packaging/UX/docs/release gate | Model-facing guidance/descriptions/status/next actions/error remedies/README rewritten for zero-setup local modes; schema-5 docs/migrations and launcher/profile tooling updated; `package.json files[]` registers new native/source/script assets; native rebuilt with pinned SDK + JournalHost; closures checked; architecture/capability/user-guide/evidence/roadmap updated; obsolete worker/qualification docs marked optional/historical. | `package.test.ts`, `protected-host*.test.ts`, `config.test.ts`, `local-semantic-dispatch.test.ts`, root launcher/profile tests, closure/package/pack checks |
 
-### Docs and qualification artifacts added
-
-- `docs/app-pilot/architecture-2026-12-19.md`
-- `docs/app-pilot/worker-provisioning.md`
-- `docs/app-pilot/real-session-testing-2026-12-19.md`
-- `scripts/qualify-apppilot.mjs`
-- `tests/worker-production.test.ts`, `tests/qualification.test.ts`, `tests/fixtures/fake-pinned-transport.ts`, `tests/fixtures/simulated-guest-runner.ts`
-
-## 3. Automated verification
+## 3. Verification commands and results
 
 Run from `agent/extensions/app-pilot` unless noted.
 
-| Check | Result |
+| Command | Result |
 | --- | --- |
-| `npm run typecheck` | **passed** (exit 0) |
-| `node scripts/build-hosted-payload.mjs --check` | **passed** |
-| `node scripts/build-protected-host.mjs --check` | **passed** (32 closure modules, 3994 bytes) |
-| `npm test` (full registered suite) | **606 pass / 2 fail / 3 skipped (611 tests)** on the final rerun. The only failures are the 2 pre-existing sandbox `provision-app-pilot-test` `icacls` SID errors (1337), not AppPilot code; the earlier native-assets failure caused by rebuilding without JournalHost was resolved by the final native rebuild with JournalHost included. |
-| Focused route/diagnostics/local suites | **70 pass** (`execution-route`, `route-availability`, `route-qualification`, `local-semantic-dispatch`, `connected-workflow`, `standalone-surfaces`) |
-| Worker/qualification/native process suites | **16 pass** (`worker-production`, `worker-transport`, `concurrent-use`, `offline-qualification`, `qualification`) |
-| `node scripts/test-concurrent-use.mjs --offline` | **passed** (15 pass, exit 0) |
-| Native `Concurrency.Tests` (dotnet run) | **passed** — all local semantic vectors + guest worker protocol tests (hello auth, real non-simulated, keyboard capability, target refusal, unknown act schema, replay rejection, wrong signature) |
-| Native `Observation.Tests --input-policy-only` | **passed** — including new empty-runtime-identity refusal and full read-back equality cases |
-| `node --experimental-strip-types --test tests/native-assets.test.ts` | **passed after final rebuild** (structure-validates rebuilt bundle including JournalHost) |
-| Qualification executable contracts | **3 tests passed** (forbidden args/consent/`--check`; explicit untested status; real pinned native helper handshake → launch refused without fixture catalog, no manifest installed) |
-| Package closure tests (`package`, `protected-host`, `protected-host-packed`) | **passed** (24 pass across offline-qualification + package + protected suites) |
-| Native Distribution rebuild | **passed** after extending PATH; final verified manifest digest `f6b2cebbbe15f4d9df622d5b161ead3be490bb4550e19d6f3defe4f9547b13ce` |
+| `npm run typecheck` | **PASS** (exit 0) |
+| `npm test` | **651 tests: 646 pass, 2 fail, 3 skipped** (exit 1). `pretest:unit` hosted/protected closure checks passed. The only 2 failures are the documented pre-existing sandbox ACL tests (see below). Skips: 1 native lifecycle (requires `APP_PILOT_HELPER_EXE`), 2 legacy managed-child reader tests (reader not part of this extraction). |
+| `node scripts/test-concurrent-use.mjs --offline` | **PASS** — 21 pass, 0 fail, exit 0 |
+| `node scripts/build-hosted-payload.mjs --check` | **PASS** — exit 0 |
+| `node scripts/build-protected-host.mjs --check` | **PASS** — `protected-host.cjs: 4019 bytes, 33 closure module(s) (check ok)` |
+| `node scripts/check-package-closure.mjs --packages app-pilot` (repo root) | **PASS** — `app-pilot — ok: 58 root module(s) / 114 packed file(s) / 75 test file(s) / 0 fixture(s); 1/1 package(s) closed` |
+| `"/c/Program Files/dotnet/dotnet.exe" run --project native/Concurrency.Tests/Concurrency.Tests.csproj` | **PASS** — 30 PASS lines, `ALL CONCURRENCY CONTRACT TESTS PASSED`, exit 0. (A first attempt launched in parallel with another dotnet build failed on a shared `AppPilot.Helper.deps.json` file lock; sequential rerun passed cleanly.) |
+| `"/c/Program Files/dotnet/dotnet.exe" run --project native/Observation.Tests/Observation.Tests.csproj -- --input-policy-only` | **PASS** — 34 PASS lines, exit 0 (includes M6 reliability/foreground/reservation policy, semantic redaction, identity, DPI/pointer, guardian/cleanup cases) |
+| Native rebuild: `PATH="/c/Program Files/dotnet:$PATH" APP_PILOT_JOURNAL_HOST_EXE="<abs>" npm run build:native` | **PASS** — exit 0; 252-file bundle, SDK 10.0.405, JournalHost included, hashes above |
+| `npm run verify:native-package` | **FAIL (environment-only, exactly 1 error line)** — `── app-pilot @ 0.3.0-beta.1 — FAIL (368 files packed)` with the single `✗ npm run test failed:` error; internal `npm test` is `651 tests / 646 pass / 2 fail / 3 skipped` and the 2 failures are the documented sandbox `ACL_FAILED` / `icacls ... (1337)` cases. The package/native manifest, tarball composition, packed import closure and packed load smoke all passed (no other `✗` lines). |
+| `node scripts/verify-packages.mjs --packages app-pilot --native-distribution --pack-only` (repo root) | **PASS** — real output: `Verifying 1 package(s) under agent/extensions/`, `── app-pilot @ 0.3.0-beta.1 — ok (368 files packed)`, `1/1 package(s) passed`, `All publishable packages look good.`, exit 0 (independently proves native manifest/closure/pack/load without the sandbox ACL tests) |
+| Disposable-profile pack/install/upgrade/rollback closure check | **PASS (bounded clean rerun, exit 0 with complete output)** — `timeout`-bounded steps: `PACK entries=368 test_files=0 sensitive=0`; `INSTALL TOOLS 14 BUNDLE_FILES 252 SDK 10.0.405`; `PASS: verified packed helper handshake/status (zero grants), owner shutdown...`; `SMOKE_EXIT=0`; `NO_LINGERING_HELPER`; `UPGRADE_RESTORED foreground-lease.ts`; `UPGRADE TOOLS 14 BUNDLE_FILES 252 SDK 10.0.405`; `ROLLBACK_RESTORE TOOLS 14 BUNDLE_FILES 252 SDK 10.0.405`; `SETUP_SECTION 5 true local`; `UNDO_HAS_APPPILOT false`; `DISPOSABLE_SEQUENCE_EXIT=0`. Version-downgrade rollback was not possible because only one package version exists; protected-host provisioner rollback tests requiring real DACLs are covered by the sandbox-limited tests below. |
+| `node scripts/app-pilot-launch.mjs --check` (repo root) | **PASS** — `ok: true`, buildId `9208a273cfa664b7`, `errors: []`, notes zero-setup local config (`enabled, mode=local`) and active-model vision |
+| `node --test scripts/app-pilot-launch.test.mjs scripts/app-pilot-profile.test.mjs` (repo root) | **PASS** — 18 tests, 18 pass, 0 fail |
 
-Pre-existing environment-only failures (unchanged by this pass): `tests/provision-app-pilot-test.test.ts`
-fails in this sandbox with `icacls ... 1337 The security ID structure is invalid`
-(2 tests). Do not weaken the real DACL; re-run on a normal Windows profile.
+### Repair-round diagnosis (timeout and exit-1 explanations)
 
-## 4. Capability status matrix
+- **Disposable-sequence timeout was a verification-harness copy issue, not a
+  product/helper hang.** The earlier sequence created a `node_modules` junction in
+  the extracted install for loading `index.ts`, then `cp -r` copied that
+directory into a rollback snapshot/back (395 MB) and the outer command hit its
+  240s deadline while copying. `smoke-installed-native.mjs` printed `PASS:` and
+exited; the subsequent upgrade check printed `UPGRADE_RESTORED`/`UPGRADE_BUNDLE_VALID`;
+  no AppPilot helper/pipe child remained (`ps` showed no AppPilot process, and the
+  bounded rerun prints `NO_LINGERING_HELPER`). No packaging/smoke script hang was
+  found. The bounded rerun removed junction copying (fresh tarball extraction for
+  rollback restore, per-step `timeout` wrappers, Node removes the junction in
+  `finally`) and exited 0 with complete output as recorded above.
+- **`build:native` exit-1 explanation:** the standalone build always exited 0
+  (`BUILD_NATIVE_STANDALONE_EXIT=0`). In one earlier chained command, `build:native`
+  itself wrote `BUILD_NATIVE_EXIT=0`, but a following Node hash-check snippet used
+  a Git-Bash-style `/c/...` path as a Node Windows file path and threw `ENOENT`,
+  making the combined shell command exit 1. Rerunning `build:native` as a clean
+  single command exited 0, and a separate path-safe Node artifact identity command
+  exited 0 (`MANIFEST_DIGEST a90aa370...`; hashes unchanged above).
 
-| Capability | Status | Evidence / remaining dependency |
-| --- | --- | --- |
-| Route place binding (`existing-local` vs `approved-worker`) | **Implemented + automatically verified** | `execution-route.ts`, `runtime.ts`, execution-route tests |
-| Honest route diagnostics / granted vs executable operations / earliest first cause | **Implemented + automatically verified** | route-availability, standalone-surfaces, local-semantic-dispatch tests |
-| Operator worker environment registry (closed schema) | **Implemented + automatically verified** | `worker-environment.ts`, worker-production tests |
-| Pinned worker transport, automatic hello, cold-connector typed failure | **Implemented + automatically verified** | `worker-transport.ts`, worker-transport tests |
-| Real guest worker executable/protocol (HMAC, replay, schema, capabilities) | **Implemented + automatically verified** | C# `GuestWorker.cs`, native Concurrency.Tests, real cross-process TS test |
-| Real guest launch/attach/UIA inspect/bounded PNG capture/real keyboard-pointer/drag/verify/release | **Implemented, awaiting real-environment verification** | Compiled and protocol-tested; no live interactive worker desktop was provided/authorized |
-| Visual-only/canvas bounded capture | **Implemented, awaiting real-environment verification** | Direct PrintWindow fallback with painted-pixel check; real canvas trial not run |
-| Guarded vision model disclosure for worker captures | **Not implemented** (worker capture returns metadata/bounded frame transport; existing guarded vision route remains local-helper based) | Needs approved vision route wiring for worker captures before visual-model journeys |
-| Local semantic worker identity/tab/boundary/full-value verification | **Implemented + native policy verified** | SemanticWorker.cs, NativeInput.cs, Observation.Tests; live approved app trial pending |
-| Local existing-window target-addressed setText | **Implemented, awaiting live qualification** | Remains unqualified without live evidence/operator manifest; stock Notepad unqualified |
-| Local physical keyboard (`type`/`chord`) on existing window | **Unsupported (refusal)** | No target-addressed physical event facility; explicit `TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING` |
-| Isolated worker physical keyboard/pointer | **Implemented, awaiting real-environment verification** | Real SendInput path in guest worker; live worker trial pending |
-| Worker operation id/receipt conflict + lost-reply uncertainty | **Implemented + automatically verified** | isolated-backend, worker-transport, worker-production tests |
-| Qualification executable (consent, fixed journey, no auto-install) | **Implemented + automated contracts verified** | Passing live journey requires provisioned disposable worker |
-| Simulated fixtures cannot qualify production | **Implemented + automatically verified** | simulator reports simulated; pinned transport rejects; evidence gate requires operator config |
-| Cleanup/stop/release uncertainty reporting | **Implemented + automatically verified (offline)** | stop/release failure tests; real worker crash/modal/release live trial pending |
-| Existing-local launch / shared foreground driver | **Unsupported (refusal by design)** | Default production ledger empty; no bypass |
-| Real interactive worker provisioning / isolation evidence | **Blocked by external infrastructure** | No guest VM/test machine or operator connection configured in this workspace |
-| Live acceptance matrix (Notepad, multi-control, browser/Electron, canvas, unseen app, concurrency, crash, Direct/Plan/Orchestrator) | **Awaiting real-environment verification** | See real-session-testing doc; all operator-authorized |
-| Director User role integration | **Not implemented** (future; out of scope for this tree) | Separate approved design required |
+### Known environment-only failures (not dismissed, not weakened)
 
-## 5. Remaining blockers and precise technical causes
+`tests/provision-app-pilot-test.test.ts` fails 2 tests in this restricted sandbox
+with `ACL_FAILED` / `icacls ... (1337): The security ID structure is invalid`:
 
-1. **No provisioned interactive worker environment**: the production worker route
-   loads only an operator-owned `worker-environments.json` with pinned digests,
-   allowed bridge endpoint and independent isolation evidence. None exists on this
-   machine; no VM/bridge/guest catalog was installed or authorized. Therefore the
-   qualification journey fails at `TARGET_NOT_IN_CATALOG` with the real helper, and
-   all live guest actions remain unverified.
-2. **Worker visual-model disclosure**: `app_pilot_capture` for a worker returns
-   bounded frame metadata and the authenticated capture transport carries PNG bytes
-   to the host, but the existing screenshot provenance/guarded vision disclosure
-   pipeline is wired only for the local helper capture. Wiring approved vision
-   disclosure for worker captures (and evidence-store redaction) is required before
-   a visual-only model journey through the worker is claimed.
-3. **Local existing-window qualification**: no live local trial/manifest was
-   performed; stock Notepad and third-party apps remain unqualified. Local
-   `type`/`chord` remains unsupported without a target-addressed keyboard facility
-   and independent event witness.
-4. **Unsaved-state indicator**: no generic third-party unsaved indicator is
-   available; AppPilot reports `UNSAVED_INDICATOR_UNAVAILABLE` separately and never
-   equates absence of a save call with proof of unsaved state.
-5. **Pre-existing sandbox ACL test failures**: `provision-app-pilot-test` fails
-   under this sandbox with `icacls` error 1337 (invalid SID); the provisioning code
-   was not weakened. Run on a normal Windows user profile.
-6. **Vision/guarded-route local live provider**: provider disclosure and real
-   model journeys remain unrun (no live provider/Pi Terminal operator trial).
-7. **Distributed native bundle signing/attestation**: bundle integrity is
-   SHA-256 package integrity only, not code signing/publisher attestation.
+- `the second run is an idempotent no-op that reuses one backup`
+- `normal-profile backup restores extension copies and the exact settings fields`
 
-## 6. Honest readiness assessment
+The real Windows DACL provisioning code was not weakened or bypassed. These are
+the only failures in `npm test` and the only reason the full `npm run
+verify:native-package` wrapper (which invokes `npm test`) exits non-zero; the
+pack-only native distribution closure check passes. Re-run on a normal Windows
+user profile to confirm.
 
-- **Implemented and automatically verified**: route selection/diagnostics,
-  operator worker registry/pinned transport, real native guest worker protocol and
-  cross-process handshake, exhaustive action schema/duplicate receipt conflict,
-  local semantic identity/boundary fixes, consent-gated qualification executable,
-  packaging closure/typecheck/offline suites.
-- **Implemented but awaiting real-environment verification**: every real guest
-  desktop effect (launch/attach, UIA, PNG capture, real keys/pointer/drag,
-  verify/release, watchdog/crash recovery), live qualification pass, local
-  existing-window semantic setText on an approved app, and the full acceptance
-  matrix.
-- **Blocked / not ready to claim**: general-purpose computer use. AppPilot is now
-  an experimentally implemented Windows computer-use engine with a real isolated
-  worker path, not yet a live-qualified general-purpose product. The operator must
-  provision a disposable worker, run the qualification executable under consent,
-  review evidence, and then execute the real-session matrix. Do not claim Notepad
-  or any third-party application support until those live rows pass with an active
-  operator elsewhere and clean release evidence.
+## 4. Capability status matrix (strictly separated)
+
+### Implemented + automated-verified (offline/fake native ports/fixture PNGs)
+
+- Zero-setup schema-5 config defaults, 1–4 migration, global-only posture rules;
+  stale runtime manifest/worker files ignored; missing settings file valid.
+- Status/select/launch/observe/capture/input/describe/evidence/report/stop tools
+  with zero-setup guidance and no setup/manifest/worker/env instructions in primary
+  guidance/status/next actions/error remedies.
+- Background UIA semantic observe, literal confirmed-empty `setText`, node actions
+  (`invoke`/`toggle`/`select`/`expand`/`collapse`/`setValue`/`scroll`), stale/
+  ambiguous/password/modal/read-only/truncated/hung-provider refusals with zero
+  mutation/replay; provider-preserving reservation/exclusion and stop/drain order.
+- Foreground takeover approval disclosure, decline zero-effect, lease expiry/
+  revalidation, physical-operator-input fence, typed/pointer/chord/drag/focus/
+  lifecycle action validation, zero-setup launch identity resolution/ambiguity
+  refusal, crash/uncertain no-replay.
+- Active-model vision derivation, out-of-band guarded-vision bounded text,
+  masking/provenance/opaque frame-scene-mask-DPI binding, stale/replay/DPI/masked
+  point refusal, text-only semantic-only refusal, evidence retention/cleanup.
+- Bounded loop/recovery scenarios, second-process/competing-reservation fencing,
+  inert human smoke script argument/consent/checklist contracts.
+- Native bundle manifest/hash/PE validation, hosted/protected closures, package
+  closure/pack/load, disposable tarball install/overlay/restore, helper zero-grant
+  status/shutdown without .NET runtime.
+
+### Implemented, awaiting live verification
+
+- Every real Windows desktop effect: stock Notepad/classic/packaged launch and
+  typing, real UIA provider behavior across third-party apps, background
+  concurrent operator activity, real foreground `SendInput`/focus/drag/canvas,
+  real capture/masking/occlusion/DPI/multi-monitor behavior, real active-model
+  provider vision request, real operator-input guardian takeover, real crash/
+  recovery/watchdog behavior, and real Plan→Build/Orchestrator journeys.
+- No live desktop trial was run in this workspace.
+
+### Simulated-only
+
+- All automated tests use injected native ports, fake transports/guardians,
+  cooperative fixtures and fixture PNGs. They cannot qualify real desktop evidence
+  and are never presented as live passes.
+
+### Blocked by environment/platform
+
+- Live human/operator execution and real provider/desktop trials: not authorized
+  in automated execution; a human must run
+  [real-session-testing-2026-12-19.md](real-session-testing-2026-12-19.md) prompts
+  and the inert smoke checklist.
+- Elevated/UAC/secure-desktop/DRM/protected surfaces: refused by design.
+- Pre-existing sandbox ACL tests (`icacls` 1337): environment-only; real DACL logic
+  unchanged.
+- Optional advanced isolated-worker live qualification: requires separately
+  provisioned external worker infrastructure (not part of normal use).
+
+### Unsupported (honest refusal)
+
+- Cross-platform (Windows x64 only), simultaneous physical operator + agent input
+  on the single Windows input desktop, raw clipboard/file/database/hidden-internal
+  shortcuts or hardcoded coordinates, app-specific adapters, elevation/UAC bypass,
+  protected-content capture, true concurrent physical input during foreground
+  takeover.
+
+### Not implemented / not claimed
+
+- Director User role/live Storybook feedback loop; code signing/publisher
+  attestation of the native bundle (SHA-256 package integrity only);
+  **no unverified ChatGPT Computer Use parity claim** (no paired live comparison
+  run).
+
+## 5. Remaining blockers and honest readiness statement
+
+- **No live desktop pass has been recorded.** All zero-setup behavior is
+  implemented and automated-verified offline with simulated native boundaries.
+  Remaining blockers are human-authorized live trials on disposable targets, real
+  provider vision, live crash/recovery, and a real Windows profile run for the two
+  sandboxed ACL provisioning tests.
+- **Readiness:** the zero-setup local product path is implemented, packaged and
+  automated-verified; it is **not live-qualified** and **release/claims remain
+  held**. Do not claim stock Notepad, third-party app, canvas or general computer
+  use support, or parity with ChatGPT Computer Use, until the dated live rows in
+  the user guide are executed and recorded. The 2 sandbox `provision-app-pilot-test`
+  ACL failures are documented environment-only and were not fixed by weakening the
+  product.

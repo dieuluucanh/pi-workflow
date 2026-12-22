@@ -13,17 +13,65 @@ import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import {
   LOCAL_SEMANTIC_MAX_RESPONSE_BYTES, LOCAL_SEMANTIC_MAX_TEXT_BYTES, LOCAL_SEMANTIC_METHOD, LOCAL_SEMANTIC_PROTOCOL_VERSION,
-  LocalSemanticFrameDecoder, decodeLocalSemanticFrame, encodeLocalSemanticFrame, signLocalSemanticRequest, targetIdentityOf,
+  LocalSemanticFrameDecoder, parseLocalSemanticBody, encodeLocalSemanticFrame, signLocalSemanticRequest, targetIdentityOf,
   validateLocalSemanticRequest, validateLocalSemanticResponse, type LocalSemanticCommand, type LocalSemanticRequest, type LocalSemanticResponse,
   type LocalSemanticTarget,
 } from "./local-protocol.ts";
 import type { ExecutionRouteAuthority } from "./execution-route.ts";
 import { localRouteForBackendOperation, type LocalBackendRouteOperation } from "./local-route-mapping.ts";
 import { recordObservationRouteFacts, routeTargetRef } from "./route-qualification.ts";
-import type { ReservationGrant, ReservationTarget, TargetReservation } from "./target-reservation.ts";
+import type { ReservationGrant, ReservationRouteMode, ReservationTarget, TargetReservation } from "./target-reservation.ts";
 
 export const LOCAL_SEMANTIC_WORKER_ARG = "--semantic-worker" as const;
-export const LOCAL_UIA_BACKEND_VERSION = 1 as const;
+export const LOCAL_UIA_BACKEND_VERSION = 2 as const;
+
+export type LocalSemanticBounds = Readonly<{ x: number; y: number; width: number; height: number }>;
+export type LocalSemanticNode = Readonly<{
+  nodeRef: string;
+  parentRef?: string;
+  controlType: string;
+  role: string;
+  name: string;
+  nameTruncated?: boolean;
+  bounds?: LocalSemanticBounds | null;
+  enabled: boolean;
+  offscreen: boolean;
+  focused: boolean;
+  password: boolean;
+  editable: boolean;
+  readOnly: boolean;
+  patterns: readonly string[];
+  toggleState?: string;
+  selectionState?: string;
+  expandState?: string;
+  modal: boolean;
+  ownedDialog: boolean;
+  documentRef: string;
+  tabRef?: string;
+  ancestryDigest: string;
+  depth: number;
+  value?: string;
+  valueRedacted?: boolean;
+  valueTruncated?: boolean;
+  valueAccessible?: boolean;
+  valueLength: number;
+  valueDigest: string;
+}>;
+export type LocalSemanticTreeLimits = Readonly<{ maxNodes: number; maxDepth: number; maxTextChars: number; maxResponseBytes: number; timeMs: number }>;
+export type LocalSemanticActionPostcondition = "verified" | "failed" | "unverified";
+export type LocalSemanticActionPortResult = Readonly<{
+  dispatched: boolean;
+  verified: boolean;
+  postcondition: LocalSemanticActionPostcondition;
+  code?: string;
+  valueDigest?: string;
+  oldValueDigest?: string;
+  length?: number;
+  nodeRef?: string;
+  sceneRevision?: string;
+  nodeResolved?: boolean;
+  detail?: Readonly<Record<string, unknown>>;
+}>;
 
 export type LocalSemanticObservation = Readonly<{
   targetIdentity: string;
@@ -40,6 +88,14 @@ export type LocalSemanticObservation = Readonly<{
   ancestryDigest: string;
   observedAtMonoMs: number;
   expiresAtMonoMs: number;
+  sceneRevision?: string;
+  nodes?: readonly LocalSemanticNode[];
+  nodeCount?: number;
+  truncated?: boolean;
+  truncation?: readonly string[];
+  modalPresent?: boolean;
+  modalRef?: string;
+  limits?: LocalSemanticTreeLimits;
 }>;
 
 export type LocalUiaPortRequest = Readonly<{
@@ -55,6 +111,14 @@ export type LocalUiaPortRequest = Readonly<{
   text?: string;
   compareValue?: string;
   expectedValue?: string;
+  sceneRevision?: string;
+  nodeRef?: string;
+  targetIdentity?: string;
+  mode?: "semantic";
+  action?: string;
+  value?: string;
+  option?: string;
+  amount?: number;
   deadlineMonoMs: number;
 }>;
 
@@ -68,8 +132,18 @@ export interface LocalUiaExecutionPort {
   verify(input: LocalUiaPortRequest & Readonly<{ expectedValue: string }>): Promise<Readonly<{ verified: boolean; matches: boolean; empty: boolean; valueDigest: string; length: number }>>;
   cancel(input: LocalUiaPortRequest): Promise<{ cancelled: boolean }>;
   release(input: LocalUiaPortRequest): Promise<{ released: true; targetUsable: boolean; heldInput: false; verified: true }>;
+  invoke?(input: LocalUiaRequestWithNode): Promise<LocalSemanticActionPortResult>;
+  toggle?(input: LocalUiaRequestWithNode): Promise<LocalSemanticActionPortResult>;
+  select?(input: LocalUiaRequestWithNode): Promise<LocalSemanticActionPortResult>;
+  expandCollapse?(input: LocalUiaRequestWithNode & Readonly<{ expandAction?: "expand" | "collapse" | "toggle" }>): Promise<LocalSemanticActionPortResult>;
+  setValue?(input: LocalUiaRequestWithNode & Readonly<{ value: string; expectedValue: string }>): Promise<LocalSemanticActionPortResult>;
+  scroll?(input: LocalUiaRequestWithNode & Readonly<{ amount: number; direction?: "vertical" | "horizontal" }>): Promise<LocalSemanticActionPortResult>;
+  read?(input: LocalUiaRequestWithNode & Readonly<{ compareValue?: string; expectedValue?: string }>): Promise<LocalSemanticActionPortResult>;
+  wait?(input: LocalUiaPortRequest & Readonly<{ waitMs?: number; condition?: string }>): Promise<LocalSemanticActionPortResult>;
   close(): Promise<void>;
 }
+
+export type LocalUiaRequestWithNode = LocalUiaPortRequest & Readonly<{ nodeRef: string; sceneRevision: string; targetIdentity: string }>;
 
 export type LocalUiaBackendOptions = Readonly<{
   port: LocalUiaExecutionPort;
@@ -81,20 +155,81 @@ export type LocalUiaBackendOptions = Readonly<{
   now?: () => number;
 }>;
 
-export type LocalUiaResult<T> = Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; code: string; stage: string }>;
+export type LocalUiaResult<T> = Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; code: string; stage: string; delivery?: "uncertain" }>;
 
-type LocalSemanticLease = Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; target: LocalSemanticTarget; documentRef: string; controlRef: string; ancestryDigest: string; expiresAtMonoMs: number }>;
+// Only validated worker codes or fixed transport diagnostics may leave this boundary.
+class SemanticWorkerFailure extends Error {
+  readonly code: string;
+  readonly denied: boolean;
+  constructor(code: string, denied = false) { super(code); this.code = code; this.denied = denied; }
+}
+function workerFailureCode(error: unknown): string {
+  if (error instanceof SemanticWorkerFailure) return error.code;
+  return "LOCAL_SEMANTIC_WORKER_UNAVAILABLE";
+}
+function effectResult<T>(result: LocalUiaResult<T>, dispatched: boolean): LocalUiaResult<T> {
+  return dispatched && !result.ok ? { ...result, delivery: "uncertain" } : result;
+}
+
+type LocalSemanticLease = Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; target: LocalSemanticTarget; documentRef: string; controlRef: string; ancestryDigest: string; sceneRevision?: string; expiresAtMonoMs: number }>;
 
 const bounded = (value: unknown, max = 160): value is string => typeof value === "string" && value.length > 0 && value.length <= max && !Array.from(value).some((character) => { const code = character.codePointAt(0) ?? 0; return code <= 0x1f || code === 0x7f; });
 const hex64 = /^[a-f0-9]{64}$/u;
 const isObservation = (value: unknown): value is LocalSemanticObservation => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  const keys = ["targetIdentity", "documentRef", "controlRef", "controlType", "unique", "writable", "empty", "password", "modal", "valueLength", "valueDigest", "ancestryDigest", "observedAtMonoMs", "expiresAtMonoMs"];
-  if (Object.keys(record).some((key) => !keys.includes(key)) || keys.some((key) => !Object.hasOwn(record, key))) return false;
-  return [record.targetIdentity, record.documentRef, record.controlRef, record.controlType, record.valueDigest, record.ancestryDigest].every((item) => bounded(item)) && [record.unique, record.writable, record.empty, record.password, record.modal].every((item) => typeof item === "boolean") && Number.isSafeInteger(record.valueLength) && (record.valueLength as number) >= 0 && Number.isFinite(record.observedAtMonoMs) && Number.isFinite(record.expiresAtMonoMs);
+  const required = ["targetIdentity", "documentRef", "controlRef", "controlType", "unique", "writable", "empty", "password", "modal", "valueLength", "valueDigest", "ancestryDigest", "observedAtMonoMs", "expiresAtMonoMs"];
+  const optional = ["sceneRevision", "nodes", "nodeCount", "truncated", "truncation", "modalPresent", "modalRef", "limits"];
+  if (Object.keys(record).some((key) => !required.includes(key) && !optional.includes(key)) || required.some((key) => !Object.hasOwn(record, key))) return false;
+  if (![record.targetIdentity, record.documentRef, record.controlRef, record.controlType, record.valueDigest, record.ancestryDigest].every((item) => bounded(item))) return false;
+  if (![record.unique, record.writable, record.empty, record.password, record.modal].every((item) => typeof item === "boolean")) return false;
+  if (!Number.isSafeInteger(record.valueLength) || (record.valueLength as number) < 0 || !Number.isFinite(record.observedAtMonoMs) || !Number.isFinite(record.expiresAtMonoMs)) return false;
+  if (record.sceneRevision !== undefined && !bounded(record.sceneRevision)) return false;
+  if (record.nodeCount !== undefined && (!Number.isSafeInteger(record.nodeCount) || (record.nodeCount as number) < 0)) return false;
+  if (record.truncated !== undefined && typeof record.truncated !== "boolean") return false;
+  if (record.modalPresent !== undefined && typeof record.modalPresent !== "boolean") return false;
+  if (record.modalRef !== undefined && !bounded(record.modalRef)) return false;
+  if (record.truncation !== undefined && (!Array.isArray(record.truncation) || !record.truncation.every((item) => bounded(item, 32)))) return false;
+  if (record.nodes !== undefined) {
+    if (!Array.isArray(record.nodes) || record.nodes.length > 256) return false;
+    for (const node of record.nodes) if (!isSemanticNode(node)) return false;
+  }
+  if (record.limits !== undefined) {
+    const limits = record.limits as Record<string, unknown>;
+    if (!limits || typeof limits !== "object" || Array.isArray(limits)) return false;
+    const keys = ["maxNodes", "maxDepth", "maxTextChars", "maxResponseBytes", "timeMs"];
+    if (Object.keys(limits).some((key) => !keys.includes(key)) || keys.some((key) => !Number.isSafeInteger(limits[key]) || (limits[key] as number) < 0)) return false;
+  }
+  return true;
 };
-
+const SEMANTIC_PATTERN_NAMES = new Set(["invoke", "toggle", "selection-item", "selection", "expand-collapse", "value", "scroll", "window", "text", "range-value"]);
+const isSemanticNode = (value: unknown): value is LocalSemanticNode => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const node = value as Record<string, unknown>;
+  const allowed = ["nodeRef", "parentRef", "controlType", "role", "name", "nameTruncated", "bounds", "enabled", "offscreen", "focused", "password", "editable", "readOnly", "patterns", "toggleState", "selectionState", "expandState", "modal", "ownedDialog", "documentRef", "tabRef", "ancestryDigest", "depth", "value", "valueRedacted", "valueTruncated", "valueAccessible", "valueLength", "valueDigest"];
+  if (Object.keys(node).some((key) => !allowed.includes(key))) return false;
+  for (const key of ["nodeRef", "controlType", "role", "documentRef", "ancestryDigest", "valueDigest"]) if (!bounded(node[key])) return false;
+  if (!hex64.test(node.nodeRef as string) || !hex64.test(node.documentRef as string) || !hex64.test(node.ancestryDigest as string) || !hex64.test(node.valueDigest as string)) return false;
+  if (typeof node.name !== "string" || [...node.name].length > 80 || /[\u0000-\u001f\u007f]/u.test(node.name)) return false;
+  if (!["enabled", "offscreen", "focused", "password", "editable", "readOnly", "modal", "ownedDialog"].every((key) => typeof node[key] === "boolean")) return false;
+  if (!Number.isSafeInteger(node.depth) || (node.depth as number) < 0 || (node.depth as number) > 12) return false;
+  if (!Array.isArray(node.patterns) || node.patterns.length > 16 || !node.patterns.every((pattern) => typeof pattern === "string" && SEMANTIC_PATTERN_NAMES.has(pattern))) return false;
+  if (!Number.isSafeInteger(node.valueLength) || (node.valueLength as number) < 0) return false;
+  if (node.value !== undefined) {
+    // Defense in depth: password controls never carry raw value text.
+    if (node.password === true) return false;
+    if (typeof node.value !== "string" || [...node.value].length > 256 || /[\u0000-\u001f\u007f]/u.test(node.value)) return false;
+  }
+  if (node.bounds !== undefined && node.bounds !== null) {
+    const bounds = node.bounds as Record<string, unknown>;
+    if (!bounds || typeof bounds !== "object" || Array.isArray(bounds)) return false;
+    if (Object.keys(bounds).some((key) => !["x", "y", "width", "height"].includes(key))) return false;
+    if (![bounds.x, bounds.y, bounds.width, bounds.height].every((item) => typeof item === "number" && Number.isSafeInteger(item))) return false;
+  }
+  for (const key of ["parentRef", "tabRef", "toggleState", "selectionState", "expandState"]) if (node[key] !== undefined && !bounded(node[key])) return false;
+  for (const key of ["nameTruncated", "valueRedacted", "valueTruncated", "valueAccessible"]) if (node[key] !== undefined && typeof node[key] !== "boolean") return false;
+  return true;
+};
 function targetIdentity(target: LocalSemanticTarget): string { return targetIdentityOf(target); }
 
 /** Concrete target-addressed local semantic backend. Route and reservation are checked before dispatch. */
@@ -122,17 +257,31 @@ export class LocalUiaBackend {
   }
 
   capabilities(): Readonly<{ method: string; [key: string]: boolean | string }> {
-    return Object.freeze({ method: LOCAL_SEMANTIC_METHOD, inspect: true, setEmptyText: true, compare: true, verify: true, reserve: true, release: true, keyboardFidelity: false, pointer: false, foreground: false, clipboard: false, screenshots: false });
+    return Object.freeze({ method: LOCAL_SEMANTIC_METHOD, inspect: true, semanticTree: true, setEmptyText: true, invoke: true, toggle: true, select: true, expandCollapse: true, setValue: true, scroll: true, compare: true, verify: true, read: true, wait: true, reserve: true, release: true, keyboardFidelity: false, pointer: false, foreground: false, clipboard: false, screenshots: false });
   }
   version(): number { return LOCAL_UIA_BACKEND_VERSION; }
+  hasLease(): boolean { return this.#lease !== undefined; }
   close(): Promise<void> { return this.#port.close(); }
 
-  #routeDecision(operation: LocalBackendRouteOperation, target: LocalSemanticTarget): { ok: true } | { ok: false; code: string; stage: string } {
+  #routeDecision(operation: LocalBackendRouteOperation, target: LocalSemanticTarget): { ok: true; mode: string } | { ok: false; code: string; stage: string } {
     const mapped = localRouteForBackendOperation(operation);
     if (!mapped) return { ok: false, code: "EXECUTION_ROUTE_NEED_INVALID", stage: "execution-route" };
     const need = { place: "existing-local" as const, operation: mapped.operation, semantics: mapped.semantics, targetRef: routeTargetRef({ appId: target.app, processId: target.processId, processStartTime: target.processStartUtcTicks, windowHandle: target.windowHandle }), environmentId: this.#environment, generation: this.#route.generation };
     const decision = this.#route.decide(need);
-    return decision.allowed ? { ok: true } : { ok: false, code: decision.code, stage: decision.stage };
+    return decision.allowed ? { ok: true, mode: mapped.mode } : { ok: false, code: decision.code, stage: decision.stage };
+  }
+
+  #reservationScope(target: LocalSemanticTarget, documentRef: string, controlRef: string, routeMode: string) {
+    const reservationTargetRef = this.#reservationTargetRef ?? targetIdentity(target);
+    const mode: ReservationRouteMode | undefined = routeMode === "background-uia" || routeMode === "foreground-takeover" ? routeMode : undefined;
+    return { reservationTargetRef, expected: { generation: this.#route.generation, environmentId: this.#environment, targetRef: reservationTargetRef, documentRef, controlRef, ...(mode ? { routeMode: mode } : {}) } };
+  }
+
+  #reservationRefusal(target: LocalSemanticTarget, documentRef: string, controlRef: string, routeMode: string): { ok: false; code: string; stage: string } | undefined {
+    if (!this.#reservation) return undefined;
+    const { expected } = this.#reservationScope(target, documentRef, controlRef, routeMode);
+    const current = this.#reservation.assertCurrent(expected);
+    return current.ok ? undefined : { ok: false, code: current.code, stage: "reservation" };
   }
 
   #base(target: LocalSemanticTarget, documentRef: string, controlRef: string): Omit<LocalUiaPortRequest, "deadlineMonoMs"> {
@@ -150,13 +299,14 @@ export class LocalUiaBackend {
    * observation or a changed document/control identity refuses before any
    * dispatch; callers must re-observe rather than replaying an old reference.
    */
-  #assertObservationBinding(target: LocalSemanticTarget, documentRef: string, controlRef: string): { ok: true } | { ok: false; code: string; stage: string } {
+  #assertObservationBinding(target: LocalSemanticTarget, documentRef: string, controlRef: string, sceneRevision?: string): { ok: true } | { ok: false; code: string; stage: string } {
     const latest = this.#lastObservation;
     if (!latest) return { ok: true };
     if (latest.targetIdentity !== targetIdentity(target)) return { ok: false, code: "LOCAL_SEMANTIC_TARGET_MISMATCH", stage: "verification" };
     if (latest.observation.expiresAtMonoMs <= this.#now()) return { ok: false, code: "LOCAL_SEMANTIC_OBSERVATION_STALE", stage: "verification" };
     if (!this.#isDiscoverRef(documentRef) && latest.observation.documentRef !== documentRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
     if (!this.#isDiscoverRef(controlRef) && latest.observation.controlRef !== controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
+    if (sceneRevision !== undefined && latest.observation.sceneRevision !== undefined && latest.observation.sceneRevision !== sceneRevision) return { ok: false, code: "LOCAL_SCENE_STALE", stage: "verification" };
     return { ok: true };
   }
 
@@ -184,12 +334,13 @@ export class LocalUiaBackend {
       this.#lastObservation = Object.freeze({ targetIdentity: frozen.targetIdentity, observation: frozen });
       recordObservationRouteFacts(this.#route, frozen);
       return { ok: true, value: frozen };
-    } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "local-uia" }; }
+    } catch (error) { return { ok: false, code: workerFailureCode(error), stage: "local-uia" }; }
   }
 
   async reserve(grant: ReservationGrant, reservationTarget: ReservationTarget, target: LocalSemanticTarget, documentRef: string, controlRef: string, text: string): Promise<LocalUiaResult<Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; observation: LocalSemanticObservation }>>> {
     const route = this.#routeDecision("reserve", target);
     if (!route.ok) return route;
+    if (route.mode !== "background-uia" || (grant.routeMode !== undefined && grant.routeMode !== "background-uia")) return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "reservation" };
     if (this.#lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_EXISTS", stage: "reservation" };
     if (!this.#validReference(documentRef) || !this.#validReference(controlRef)) return { ok: false, code: "LOCAL_SEMANTIC_REFERENCE_INVALID", stage: "reservation" };
     const binding = this.#assertObservationBinding(target, documentRef, controlRef);
@@ -240,11 +391,66 @@ export class LocalUiaBackend {
       if (observation.value.ancestryDigest !== pre.value.ancestryDigest) return refuseAfterDispatch({ ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" });
       this.#lease = Object.freeze({ leaseId, leaseGeneration, actionDigest, target, documentRef, controlRef, ancestryDigest: observation.value.ancestryDigest, expiresAtMonoMs: ack.expiresAtMonoMs });
       return { ok: true, value: Object.freeze({ leaseId, leaseGeneration, actionDigest, observation: observation.value }) };
-    } catch {
+    } catch (error) {
       await this.#port.release(request).catch(() => undefined);
       const cleanup = await releaseAcquiredReservation();
-      return { ok: false, code: cleanup ? "LOCAL_SEMANTIC_WORKER_UNAVAILABLE" : "LOCAL_SEMANTIC_RESERVATION_CLEANUP_UNCERTAIN", stage: "reservation" };
+      return { ok: false, code: cleanup ? workerFailureCode(error) : "LOCAL_SEMANTIC_RESERVATION_CLEANUP_UNCERTAIN", stage: "reservation" };
     }
+  }
+
+  /** Closed semantic node set: tree when the worker returns one, synthesized single node for legacy fixtures. */
+  #observationNodes(observation: LocalSemanticObservation): readonly LocalSemanticNode[] {
+    if (observation.nodes !== undefined) return observation.nodes;
+    const synthetic: LocalSemanticNode = Object.freeze({
+      nodeRef: observation.controlRef, controlType: observation.controlType, role: observation.controlType.replace(/^ControlType\./u, "").toLowerCase(),
+      name: "", bounds: null, enabled: observation.writable || !observation.password, offscreen: false, focused: false,
+      password: observation.password, editable: observation.writable, readOnly: !observation.writable,
+      patterns: observation.writable ? ["value"] : [], modal: observation.modal, ownedDialog: false,
+      documentRef: observation.documentRef, ancestryDigest: observation.ancestryDigest, depth: 0,
+      value: undefined, valueRedacted: observation.password, valueTruncated: false, valueAccessible: false,
+      valueLength: observation.valueLength, valueDigest: observation.valueDigest,
+    });
+    return [synthetic];
+  }
+
+  #resolveNode(observation: LocalSemanticObservation, nodeRef: string, sceneRevision?: string): { ok: true; node: LocalSemanticNode; sceneRevision: string } | { ok: false; code: string; stage: string } {
+    const currentScene = observation.sceneRevision ?? observation.documentRef;
+    if (sceneRevision !== undefined && sceneRevision !== currentScene) return { ok: false, code: "LOCAL_SCENE_STALE", stage: "verification" };
+    if (observation.truncated === true && !this.#observationNodes(observation).some((node) => node.nodeRef === nodeRef)) return { ok: false, code: "LOCAL_OBSERVATION_TRUNCATED", stage: "verification" };
+    const matches = this.#observationNodes(observation).filter((node) => node.nodeRef === nodeRef);
+    if (matches.length === 0) return { ok: false, code: "LOCAL_NODE_STALE", stage: "verification" };
+    if (matches.length > 1) return { ok: false, code: "LOCAL_NODE_AMBIGUOUS", stage: "verification" };
+    const node = matches[0]!;
+    if (node.password) return { ok: false, code: "LOCAL_EDITOR_PASSWORD_PROTECTED", stage: "verification" };
+    if ((observation.modalPresent === true || observation.modal) && !node.modal && !node.ownedDialog) return { ok: false, code: "LOCAL_MODAL_PRESENT", stage: "verification" };
+    return { ok: true, node, sceneRevision: currentScene };
+  }
+
+  #actionLease(target: LocalSemanticTarget, documentRef: string, controlRef: string, sceneRevision?: string): { ok: true; lease: LocalSemanticLease } | { ok: false; code: string; stage: string } {
+    const lease = this.#lease;
+    if (!lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "acting" };
+    if (!this.#leaseMatches(lease, target, documentRef, controlRef)) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_SCOPE_MISMATCH", stage: "acting" };
+    if (this.#now() >= lease.expiresAtMonoMs) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_EXPIRED", stage: "acting" };
+    const binding = this.#assertObservationBinding(target, documentRef, controlRef, sceneRevision);
+    if (!binding.ok) return binding;
+    return { ok: true, lease };
+  }
+
+  #normalizeActionResult(value: unknown): LocalSemanticActionPortResult | undefined {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const record = value as Record<string, unknown>;
+    if (typeof record.dispatched !== "boolean" || typeof record.verified !== "boolean") return undefined;
+    const postcondition = record.postcondition === "verified" || record.postcondition === "failed" || record.postcondition === "unverified" ? record.postcondition : (record.verified ? "verified" : "unverified");
+    return Object.freeze({
+      dispatched: record.dispatched, verified: record.verified, postcondition,
+      ...(typeof record.code === "string" && record.code.length > 0 && record.code.length <= 64 ? { code: record.code } : {}),
+      ...(typeof record.valueDigest === "string" && hex64.test(record.valueDigest) ? { valueDigest: record.valueDigest } : {}),
+      ...(typeof record.oldValueDigest === "string" && hex64.test(record.oldValueDigest) ? { oldValueDigest: record.oldValueDigest } : {}),
+      ...(typeof record.length === "number" && Number.isSafeInteger(record.length) && record.length >= 0 ? { length: record.length } : {}),
+      ...(typeof record.nodeRef === "string" && hex64.test(record.nodeRef) ? { nodeRef: record.nodeRef } : {}),
+      ...(typeof record.sceneRevision === "string" && bounded(record.sceneRevision) ? { sceneRevision: record.sceneRevision } : {}),
+      ...(typeof record.nodeResolved === "boolean" ? { nodeResolved: record.nodeResolved } : {}),
+    });
   }
 
   #eligible(observation: LocalSemanticObservation): { ok: true } | { ok: false; code: string; stage: string } {
@@ -268,6 +474,7 @@ export class LocalUiaBackend {
   async setEmptyText(operationInput: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; text: string; expectedValue?: string }>): Promise<LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>> {
     const route = this.#routeDecision("act-set-empty-text", operationInput.target);
     if (!route.ok) return route;
+    if (route.mode !== "background-uia") return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "execution-route" };
     const lease = this.#lease;
     if (!lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_REQUIRED", stage: "acting" };
     if (!this.#leaseMatches(lease, operationInput.target, operationInput.documentRef, operationInput.controlRef)) {
@@ -279,8 +486,9 @@ export class LocalUiaBackend {
     if (!this.#validText(operationInput.text)) return { ok: false, code: "LOCAL_SEMANTIC_TEXT_INVALID", stage: "acting" };
     if (operationInput.expectedValue !== undefined && operationInput.expectedValue !== "") return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "acting" };
     const reservationTargetRef = this.#reservationTargetRef ?? targetIdentity(operationInput.target);
+    const expectedReservation = { generation: this.#route.generation, environmentId: this.#environment, targetRef: reservationTargetRef, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef, routeMode: "background-uia" as const };
     if (this.#reservation) {
-      const current = this.#reservation.assertCurrent({ generation: this.#route.generation, environmentId: this.#environment, targetRef: reservationTargetRef, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef });
+      const current = this.#reservation.assertCurrent(expectedReservation);
       if (!current.ok) return { ok: false, code: current.code, stage: "acting" };
     }
     // Fresh pre-dispatch observation must still prove one empty, writable, non-password editor.
@@ -290,12 +498,22 @@ export class LocalUiaBackend {
     if (!eligible.ok) return eligible;
     if (!before.value.empty || before.value.valueLength !== 0) return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY", stage: "acting" };
     if (before.value.ancestryDigest !== lease.ancestryDigest) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "acting" };
-    const run = async (): Promise<LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>> => {
+    let dispatched = false;
+    const run = async (assertStillCurrent?: () => { ok: true } | { ok: false; code: string; state: string }): Promise<LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>> => {
+      if (assertStillCurrent) { const current = assertStillCurrent(); if (!current.ok) return { ok: false, code: current.code, stage: "acting" }; }
       const request = { ...this.#base(operationInput.target, operationInput.documentRef, operationInput.controlRef), text: operationInput.text, expectedValue: "", deadlineMonoMs: this.#now() + 5_000 };
       let acted: Awaited<ReturnType<LocalUiaExecutionPort["actSetEmptyText"]>>;
       try { acted = await this.#port.actSetEmptyText({ ...request, text: operationInput.text }); }
-      catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "acting" }; }
+      catch (error) {
+        dispatched = !(error instanceof SemanticWorkerFailure && error.denied);
+        return { ok: false, code: workerFailureCode(error), stage: "acting" };
+      }
+      dispatched = acted.dispatched;
       if (!acted.dispatched) return { ok: false, code: "LOCAL_SEMANTIC_NOT_DISPATCHED", stage: "acting" };
+      if (!acted.verified || acted.postcondition !== "verified" || acted.length !== [...operationInput.text].length ||
+          acted.valueDigest !== createHash("sha256").update(operationInput.text, "utf8").digest("hex")) {
+        return { ok: false, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
+      }
       // Re-resolve and compare the complete value independently; never replay a timeout.
       const after = await this.inspect(operationInput.target, operationInput.documentRef, operationInput.controlRef, targetIdentity(operationInput.target));
       if (!after.ok) return { ok: false, code: after.code === "LOCAL_DOCUMENT_IDENTITY_CHANGED" || after.code === "LOCAL_SEMANTIC_OBSERVATION_STALE" ? after.code : "LOCAL_VERIFY_OBSERVATION_FAILED", stage: "verification" };
@@ -315,11 +533,10 @@ export class LocalUiaBackend {
       return { ok: true, value: Object.freeze({ verified: true as const, valueDigest: digest, length: [...operationInput.text].length, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef }) };
     };
     if (this.#reservation) {
-      const ran = await this.#reservation.runExclusive(async () => run(), { expected: { generation: this.#route.generation, environmentId: this.#environment, targetRef: reservationTargetRef, documentRef: operationInput.documentRef, controlRef: operationInput.controlRef } });
-      if (!ran.ok) return { ok: false, code: ran.code, stage: "reservation" };
-      return typeof ran.value === "object" && ran.value !== null && "ok" in (ran.value as object) ? (ran.value as LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>) : ran.value as LocalUiaResult<Readonly<{ verified: true; valueDigest: string; length: number; documentRef: string; controlRef: string }>>;
+      const ran = await this.#reservation.runExclusive(async (context) => run(() => context.assertCurrent()), { expected: expectedReservation });
+      return effectResult(ran.ok ? ran.value : { ok: false, code: ran.code, stage: "reservation" }, dispatched);
     }
-    return run();
+    return effectResult(await run(), dispatched);
   }
 
   #verificationLease(target: LocalSemanticTarget, documentRef: string, controlRef: string): { ok: true; lease: LocalSemanticLease } | { ok: false; code: string; stage: string } {
@@ -332,11 +549,249 @@ export class LocalUiaBackend {
     return { ok: true, lease };
   }
 
+  /** Reserve a target/document scope for a closed background semantic action on a fresh node. */
+  async reserveSemantic(grant: ReservationGrant, reservationTarget: ReservationTarget, target: LocalSemanticTarget, documentRef: string, controlRef: string, input: Readonly<{ sceneRevision?: string; nodeRef?: string }> = {}): Promise<LocalUiaResult<Readonly<{ leaseId: string; leaseGeneration: number; actionDigest: string; sceneRevision?: string; observation: LocalSemanticObservation }>>> {
+    const route = this.#routeDecision("reserve", target);
+    if (!route.ok) return route;
+    if (route.mode !== "background-uia" || (grant.routeMode !== undefined && grant.routeMode !== "background-uia")) return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "reservation" };
+    if (this.#lease) return { ok: false, code: "LOCAL_SEMANTIC_LEASE_EXISTS", stage: "reservation" };
+    if (!this.#validReference(documentRef) || !this.#validReference(controlRef)) return { ok: false, code: "LOCAL_SEMANTIC_REFERENCE_INVALID", stage: "reservation" };
+    const binding = this.#assertObservationBinding(target, documentRef, controlRef, input.sceneRevision);
+    if (!binding.ok) return binding;
+    const pre = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
+    if (!pre.ok) return pre;
+    if (pre.value.truncated === true) return { ok: false, code: "LOCAL_OBSERVATION_TRUNCATED", stage: "verification" };
+    if (input.nodeRef !== undefined) {
+      const resolved = this.#resolveNode(pre.value, input.nodeRef, input.sceneRevision);
+      if (!resolved.ok) return resolved;
+    } else if (pre.value.modalPresent === true || pre.value.modal) {
+      return { ok: false, code: "LOCAL_MODAL_PRESENT", stage: "verification" };
+    }
+    let reservationAcquired = false;
+    const releaseAcquiredReservation = async (): Promise<boolean> => {
+      if (!reservationAcquired || !this.#reservation) return true;
+      reservationAcquired = false;
+      this.#reservationTargetRef = undefined;
+      const released = await this.#reservation.releaseAndVerify("cancel").catch(() => undefined);
+      return released?.ok === true;
+    };
+    if (this.#reservation) {
+      const acquired = await this.#reservation.acquire(grant, reservationTarget);
+      if (!acquired.ok) return { ok: false, code: acquired.code, stage: "reservation" };
+      reservationAcquired = true;
+      this.#reservationTargetRef = grant.targetRef;
+    }
+    const leaseId = randomBytes(32).toString("hex");
+    const leaseGeneration = 1;
+    const deadlineMonoMs = this.#now() + 5_000;
+    const actionDigest = createHash("sha256").update(JSON.stringify([LOCAL_SEMANTIC_PROTOCOL_VERSION, this.#session, this.#environment, target.app.toUpperCase(), target.processId, target.processStartUtcTicks, target.windowHandle, documentRef, controlRef, input.sceneRevision ?? "", input.nodeRef ?? "", leaseId, leaseGeneration, deadlineMonoMs]), "utf8").digest("hex");
+    const request: LocalUiaPortRequest = { session: this.#session, owner: this.#owner, environment: this.#environment, target, documentRef, controlRef, leaseId, leaseGeneration, actionDigest, mode: "semantic", ...(input.sceneRevision ? { sceneRevision: input.sceneRevision } : {}), ...(input.nodeRef ? { nodeRef: input.nodeRef } : {}), deadlineMonoMs };
+    const refuseAfterDispatch = async (result: { ok: false; code: string; stage: string }): Promise<LocalUiaResult<never>> => {
+      await this.#port.release(request).catch(() => undefined);
+      const cleanup = await releaseAcquiredReservation();
+      return cleanup ? result : { ok: false, code: "LOCAL_SEMANTIC_RESERVATION_CLEANUP_UNCERTAIN", stage: "reservation" };
+    };
+    try {
+      const reserved = await this.#port.reserve(request);
+      const ack = reserved.ack;
+      if (ack.leaseId !== leaseId || ack.leaseGeneration !== leaseGeneration || ack.targetIdentity !== targetIdentity(target) || ack.documentRef !== documentRef || ack.controlRef !== controlRef || !(ack.expiresAtMonoMs > this.#now()) || !Array.isArray(ack.surfaces) || ack.surfaces.length === 0) {
+        return refuseAfterDispatch({ ok: false, code: "LOCAL_SEMANTIC_ACK_MISMATCH", stage: "reservation" });
+      }
+      const observation = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
+      if (!observation.ok) return refuseAfterDispatch(observation);
+      if (observation.value.truncated === true) return refuseAfterDispatch({ ok: false, code: "LOCAL_OBSERVATION_TRUNCATED", stage: "verification" });
+      if (input.sceneRevision !== undefined && observation.value.sceneRevision !== undefined && observation.value.sceneRevision !== input.sceneRevision) return refuseAfterDispatch({ ok: false, code: "LOCAL_SCENE_STALE", stage: "verification" });
+      if (observation.value.ancestryDigest !== pre.value.ancestryDigest && input.nodeRef === undefined) return refuseAfterDispatch({ ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" });
+      const scene = observation.value.sceneRevision;
+      this.#lease = Object.freeze({ leaseId, leaseGeneration, actionDigest, target, documentRef, controlRef, ancestryDigest: observation.value.ancestryDigest, ...(scene ? { sceneRevision: scene } : {}), expiresAtMonoMs: ack.expiresAtMonoMs });
+      return { ok: true, value: Object.freeze({ leaseId, leaseGeneration, actionDigest, ...(scene ? { sceneRevision: scene } : {}), observation: observation.value }) };
+    } catch (error) {
+      await this.#port.release(request).catch(() => undefined);
+      const cleanup = await releaseAcquiredReservation();
+      return { ok: false, code: cleanup ? workerFailureCode(error) : "LOCAL_SEMANTIC_RESERVATION_CLEANUP_UNCERTAIN", stage: "reservation" };
+    }
+  }
+
+  #nodeActionInput(target: LocalSemanticTarget, documentRef: string, controlRef: string, nodeRef: string, sceneRevision: string): LocalUiaRequestWithNode {
+    return { ...this.#base(target, documentRef, controlRef), nodeRef, sceneRevision, targetIdentity: targetIdentity(target), deadlineMonoMs: this.#now() + 5_000 };
+  }
+
+  async #performNodeAction(
+    operation: "invoke" | "toggle" | "select" | "expand-collapse" | "set-value" | "act-scroll" | "act-wait",
+    input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string; value?: string; expectedValue?: string; option?: string; amount?: number; expandAction?: "expand" | "collapse" | "toggle"; direction?: "vertical" | "horizontal"; waitMs?: number }>,
+  ): Promise<LocalUiaResult<Readonly<{ verified: true; postcondition: "verified"; dispatched: boolean; nodeRef: string; sceneRevision?: string; valueDigest?: string; oldValueDigest?: string; length?: number; toggleState?: string; selectionState?: string; expandState?: string }>>> {
+    const route = this.#routeDecision(operation, input.target);
+    if (!route.ok) return route;
+    if (route.mode !== "background-uia") return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "execution-route" };
+    if (!this.#validReference(input.nodeRef)) return { ok: false, code: "LOCAL_SEMANTIC_REFERENCE_INVALID", stage: "acting" };
+    const scoped = this.#actionLease(input.target, input.documentRef, input.controlRef, input.sceneRevision);
+    if (!scoped.ok) return scoped;
+    const { expected: expectedReservation } = this.#reservationScope(input.target, input.documentRef, input.controlRef, "background-uia");
+    const beforeReservation = this.#reservationRefusal(input.target, input.documentRef, input.controlRef, "background-uia");
+    if (beforeReservation) return beforeReservation;
+    type NodeActionResult = LocalUiaResult<Readonly<{ verified: true; postcondition: "verified"; dispatched: boolean; nodeRef: string; sceneRevision?: string; valueDigest?: string; oldValueDigest?: string; length?: number; toggleState?: string; selectionState?: string; expandState?: string }>>;
+    let dispatched = false;
+    const execute = async (assertStillCurrent?: () => { ok: true } | { ok: false; code: string; state: string }): Promise<NodeActionResult> => {
+    // Fresh re-resolution at the write boundary; stale scene/node/pdfwa refuses before any dispatch.
+    const before = await this.inspect(input.target, input.documentRef, input.controlRef, targetIdentity(input.target));
+    if (!before.ok) return before;
+    const resolved = this.#resolveNode(before.value, input.nodeRef, input.sceneRevision);
+    if (!resolved.ok) return resolved;
+    const node = resolved.node;
+    if (!node.enabled) return { ok: false, code: "LOCAL_CONTROL_DISABLED", stage: "verification" };
+    if (operation === "invoke" && !node.patterns.includes("invoke")) return { ok: false, code: "LOCAL_PATTERN_UNSUPPORTED", stage: "verification" };
+    if (operation === "toggle" && !node.patterns.includes("toggle")) return { ok: false, code: "LOCAL_PATTERN_UNSUPPORTED", stage: "verification" };
+    if (operation === "select" && !node.patterns.includes("selection-item") && !node.patterns.includes("selection") && input.option === undefined && input.value === undefined) return { ok: false, code: "LOCAL_PATTERN_UNSUPPORTED", stage: "verification" };
+    if (operation === "expand-collapse" && !node.patterns.includes("expand-collapse")) return { ok: false, code: "LOCAL_PATTERN_UNSUPPORTED", stage: "verification" };
+    if (operation === "act-scroll" && !(input.amount !== undefined && Number.isSafeInteger(input.amount) && input.amount !== 0 && Math.abs(input.amount) <= 10_000)) return { ok: false, code: "INPUT_PROPOSAL_INVALID", stage: "acting" };
+    let oldValue: string | undefined;
+    if (operation === "set-value") {
+      if (node.password) return { ok: false, code: "LOCAL_EDITOR_PASSWORD_PROTECTED", stage: "verification" };
+      if (!node.editable || node.readOnly || !node.patterns.includes("value")) return { ok: false, code: "LOCAL_EDITOR_NOT_WRITABLE", stage: "verification" };
+      if (node.valueAccessible === false || node.valueTruncated === true || typeof node.value !== "string") return { ok: false, code: "LOCAL_VALUE_READBACK_UNAVAILABLE", stage: "verification" };
+      oldValue = node.value;
+      if (input.expectedValue !== undefined && input.expectedValue !== oldValue) return { ok: false, code: "LOCAL_VALUE_BINDING_MISMATCH", stage: "verification" };
+      if (typeof input.value !== "string") return { ok: false, code: "INPUT_PROPOSAL_INVALID", stage: "acting" };
+    }
+    const base = this.#nodeActionInput(input.target, input.documentRef, input.controlRef, node.nodeRef, resolved.sceneRevision);
+    if (assertStillCurrent) { const current = assertStillCurrent(); if (!current.ok) return { ok: false, code: current.code, stage: "reservation" }; }
+    let raw: LocalSemanticActionPortResult | undefined;
+    try {
+      switch (operation) {
+        case "invoke":
+          if (!this.#port.invoke) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.invoke(base); break;
+        case "toggle":
+          if (!this.#port.toggle) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.toggle(base); break;
+        case "select":
+          if (!this.#port.select) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.select({ ...base, ...(input.option === undefined ? {} : { option: input.option }), ...(input.value === undefined ? {} : { value: input.value }) }); break;
+        case "expand-collapse":
+          if (!this.#port.expandCollapse) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.expandCollapse({ ...base, expandAction: input.expandAction ?? "toggle" }); break;
+        case "set-value":
+          if (!this.#port.setValue) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.setValue({ ...base, value: input.value!, expectedValue: oldValue! }); break;
+        case "act-scroll":
+          if (!this.#port.scroll) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.scroll({ ...base, amount: input.amount!, direction: input.direction ?? "vertical" }); break;
+        case "act-wait":
+          if (!this.#port.wait) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_UNSUPPORTED", stage: "acting" };
+          raw = await this.#port.wait({ ...this.#base(input.target, input.documentRef, input.controlRef), deadlineMonoMs: this.#now() + 5_000, nodeRef: node.nodeRef, sceneRevision: resolved.sceneRevision, targetIdentity: targetIdentity(input.target), waitMs: input.waitMs ?? 0 }); break;
+      }
+    } catch (error) {
+      dispatched = operation !== "act-wait" && !(error instanceof SemanticWorkerFailure && error.denied);
+      return { ok: false, code: workerFailureCode(error), stage: "acting" };
+    }
+    dispatched = operation !== "act-wait" && raw?.dispatched !== false;
+    const result = this.#normalizeActionResult(raw);
+    if (!result) return { ok: false, code: "LOCAL_SEMANTIC_ACTION_RESULT_INVALID", stage: "verification" };
+    if (result.dispatched === false && result.postcondition !== "verified") return { ok: false, code: result.code ?? "LOCAL_SEMANTIC_NOT_DISPATCHED", stage: "acting" };
+    if (!result.verified || result.postcondition !== "verified") return { ok: false, code: operation === "set-value" ? "LOCAL_TEXT_VERIFICATION_FAILED" : "LOCAL_ACTION_VERIFICATION_FAILED", stage: "verification" };
+    // Fresh read-back after the action; never replay on mismatch or timeout.
+    const after = await this.inspect(input.target, input.documentRef, input.controlRef, targetIdentity(input.target));
+    if (!after.ok) return { ok: false, code: after.code, stage: "verification" };
+    const afterNode = this.#observationNodes(after.value).find((candidate) => candidate.nodeRef === node.nodeRef);
+    if (!afterNode) return { ok: false, code: "LOCAL_NODE_STALE", stage: "verification" };
+    if (operation === "invoke" && (after.value.truncated || !after.value.sceneRevision || after.value.sceneRevision === resolved.sceneRevision)) {
+      // A successful InvokePattern call and a readable window do not prove an effect.
+      return { ok: false, code: "LOCAL_ACTION_VERIFICATION_FAILED", stage: "verification" };
+    }
+    if (operation === "set-value") {
+      if (typeof input.value !== "string" || after.value.truncated || afterNode.password || afterNode.valueAccessible === false || typeof afterNode.value !== "string") return { ok: false, code: "LOCAL_VALUE_READBACK_UNAVAILABLE", stage: "verification" };
+      const digest = createHash("sha256").update(input.value, "utf8").digest("hex");
+      const length = [...input.value].length;
+      // A bounded preview may omit the end of the text or control characters.
+      // Require both independent full-value checks in that case.
+      if (afterNode.valueDigest !== digest || afterNode.valueLength !== length ||
+          ((afterNode.valueTruncated || afterNode.value !== input.value) && (result.valueDigest !== digest || result.length !== length))) {
+        return { ok: false, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
+      }
+      if (result.valueDigest !== undefined && result.valueDigest !== digest) return { ok: false, code: "LOCAL_TEXT_VERIFICATION_FAILED", stage: "verification" };
+      return { ok: true, value: Object.freeze({ verified: true as const, postcondition: "verified" as const, dispatched: result.dispatched, nodeRef: node.nodeRef, sceneRevision: after.value.sceneRevision ?? resolved.sceneRevision, valueDigest: digest, oldValueDigest: createHash("sha256").update(oldValue ?? "", "utf8").digest("hex"), length }) };
+    }
+    if (operation === "toggle" && node.toggleState !== undefined && afterNode.toggleState !== undefined && afterNode.toggleState === node.toggleState) {
+      return { ok: false, code: "LOCAL_ACTION_VERIFICATION_FAILED", stage: "verification" };
+    }
+    if (operation === "expand-collapse") {
+      const desired = input.expandAction === "expand" ? "expanded" : input.expandAction === "collapse" ? "collapsed" : undefined;
+      if (desired && afterNode.expandState !== undefined && afterNode.expandState !== desired) return { ok: false, code: "LOCAL_ACTION_VERIFICATION_FAILED", stage: "verification" };
+    }
+    if (operation === "select" && node.selectionState !== undefined && afterNode.selectionState !== undefined && afterNode.selectionState !== "selected" && input.option === undefined && input.value === undefined) {
+      return { ok: false, code: "LOCAL_ACTION_VERIFICATION_FAILED", stage: "verification" };
+    }
+    return { ok: true, value: Object.freeze({
+      verified: true as const, postcondition: "verified" as const, dispatched: result.dispatched, nodeRef: node.nodeRef,
+      sceneRevision: after.value.sceneRevision ?? resolved.sceneRevision,
+      ...(result.valueDigest ? { valueDigest: result.valueDigest } : {}),
+      ...(afterNode.toggleState ? { toggleState: afterNode.toggleState } : {}),
+      ...(afterNode.selectionState ? { selectionState: afterNode.selectionState } : {}),
+      ...(afterNode.expandState ? { expandState: afterNode.expandState } : {}),
+    }) };
+    };
+    if (this.#reservation) {
+      const ran = await this.#reservation.runExclusive(async (context) => execute(() => context.assertCurrent()), { expected: expectedReservation });
+      return effectResult(ran.ok ? ran.value : { ok: false, code: ran.code, stage: "reservation" }, dispatched);
+    }
+    return effectResult(await execute(), dispatched);
+  }
+
+  invoke(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string }>) {
+    return this.#performNodeAction("invoke", input);
+  }
+  toggle(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string }>) {
+    return this.#performNodeAction("toggle", input);
+  }
+  select(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string; option?: string; value?: string }>) {
+    return this.#performNodeAction("select", input);
+  }
+  expandCollapse(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string; expandAction?: "expand" | "collapse" | "toggle" }>) {
+    return this.#performNodeAction("expand-collapse", input);
+  }
+  setValue(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string; value: string; expectedValue?: string }>) {
+    return this.#performNodeAction("set-value", input);
+  }
+  scrollNode(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string; amount: number; direction?: "vertical" | "horizontal" }>) {
+    return this.#performNodeAction("act-scroll", input);
+  }
+  waitNode(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef: string; sceneRevision?: string; waitMs?: number }>) {
+    return this.#performNodeAction("act-wait", input);
+  }
+  async readNode(input: Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string; nodeRef?: string; sceneRevision?: string; compareValue?: string; expectedValue?: string }>): Promise<LocalUiaResult<Readonly<{ nodeRef: string; role: string; controlType: string; label: string; valueDigest: string; valueLength: number; valueTruncated: boolean; valueRedacted: boolean; matches?: boolean; patterns: readonly string[]; sceneRevision?: string }>>> {
+    const route = this.#routeDecision("read", input.target);
+    if (!route.ok) return route;
+    if (route.mode !== "background-uia") return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "execution-route" };
+    const scoped = this.#actionLease(input.target, input.documentRef, input.controlRef, input.sceneRevision);
+    if (!scoped.ok) return scoped;
+    const reservationRefusal = this.#reservationRefusal(input.target, input.documentRef, input.controlRef, "background-uia");
+    if (reservationRefusal) return reservationRefusal;
+    const fresh = await this.inspect(input.target, input.documentRef, input.controlRef, targetIdentity(input.target));
+    if (!fresh.ok) return fresh;
+    const nodeRef = input.nodeRef ?? this.#observationNodes(fresh.value)[0]?.nodeRef;
+    if (!nodeRef) return { ok: false, code: "LOCAL_NODE_STALE", stage: "verification" };
+    const resolved = this.#resolveNode(fresh.value, nodeRef, input.sceneRevision);
+    if (!resolved.ok) return resolved;
+    const node = resolved.node;
+    const compareText = input.compareValue ?? input.expectedValue;
+    const matches = compareText === undefined ? undefined : node.valueAccessible !== false && !node.valueTruncated && node.value === compareText;
+    return { ok: true, value: Object.freeze({
+      nodeRef: node.nodeRef, role: node.role, controlType: node.controlType, label: node.name,
+      valueDigest: node.valueDigest, valueLength: node.valueLength, valueTruncated: node.valueTruncated === true,
+      valueRedacted: node.password || node.valueAccessible === false,
+      ...(matches === undefined ? {} : { matches }), patterns: node.patterns,
+      ...(fresh.value.sceneRevision ? { sceneRevision: fresh.value.sceneRevision } : {}),
+    }) };
+  }
+
   async compare(target: LocalSemanticTarget, documentRef: string, controlRef: string, compareValue: string): Promise<LocalUiaResult<Readonly<{ matches: boolean; empty: boolean; valueDigest: string; length: number }>>> {
     const route = this.#routeDecision("compare", target);
     if (!route.ok) return route;
+    if (route.mode !== "background-uia") return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "execution-route" };
     const scoped = this.#verificationLease(target, documentRef, controlRef);
     if (!scoped.ok) return scoped;
+    const reservationRefusal = this.#reservationRefusal(target, documentRef, controlRef, "background-uia");
+    if (reservationRefusal) return reservationRefusal;
     const fresh = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
     if (!fresh.ok) return fresh;
     const eligible = this.#eligible(fresh.value);
@@ -347,14 +802,17 @@ export class LocalUiaBackend {
       if (result.documentRef !== scoped.lease.documentRef || result.controlRef !== scoped.lease.controlRef) return { ok: false, code: "LOCAL_DOCUMENT_IDENTITY_CHANGED", stage: "verification" };
       if (result.valueDigest !== fresh.value.valueDigest || result.length !== fresh.value.valueLength) return { ok: false, code: "LOCAL_SEMANTIC_VERIFICATION_MISMATCH", stage: "verification" };
       return { ok: true, value: Object.freeze({ matches: result.matches, empty: result.empty, valueDigest: result.valueDigest, length: result.length }) };
-    } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "verification" }; }
+    } catch (error) { return { ok: false, code: workerFailureCode(error), stage: "verification" }; }
   }
 
   async verify(target: LocalSemanticTarget, documentRef: string, controlRef: string, expectedValue: string): Promise<LocalUiaResult<Readonly<{ verified: boolean; matches: boolean; empty: boolean; valueDigest: string; length: number }>>> {
     const route = this.#routeDecision("verify", target);
     if (!route.ok) return route;
+    if (route.mode !== "background-uia") return { ok: false, code: "RESERVATION_MODE_UNSUPPORTED", stage: "execution-route" };
     const scoped = this.#verificationLease(target, documentRef, controlRef);
     if (!scoped.ok) return scoped;
+    const reservationRefusal = this.#reservationRefusal(target, documentRef, controlRef, "background-uia");
+    if (reservationRefusal) return reservationRefusal;
     const fresh = await this.inspect(target, documentRef, controlRef, targetIdentity(target));
     if (!fresh.ok) return fresh;
     const eligible = this.#eligible(fresh.value);
@@ -364,7 +822,7 @@ export class LocalUiaBackend {
       const result = await this.#port.verify({ ...this.#base(target, documentRef, controlRef), expectedValue, deadlineMonoMs: this.#now() + 5_000 });
       if (result.valueDigest !== fresh.value.valueDigest || result.length !== fresh.value.valueLength) return { ok: false, code: "LOCAL_SEMANTIC_VERIFICATION_MISMATCH", stage: "verification" };
       return { ok: true, value: Object.freeze({ verified: result.verified, matches: result.matches, empty: result.empty, valueDigest: result.valueDigest, length: result.length }) };
-    } catch { return { ok: false, code: "LOCAL_SEMANTIC_WORKER_UNAVAILABLE", stage: "verification" }; }
+    } catch (error) { return { ok: false, code: workerFailureCode(error), stage: "verification" }; }
   }
 
   async cancel(): Promise<LocalUiaResult<{ cancelled: boolean }>> {
@@ -386,7 +844,7 @@ export class LocalUiaBackend {
     if (!lease) return { ok: true, value: Object.freeze({ released: true as const, targetUsable: true as const, heldInput: false as const }) };
     try {
       const released = await this.#port.release({ ...this.#base(lease.target, lease.documentRef, lease.controlRef), deadlineMonoMs: this.#now() + 5_000 });
-      if (released.released !== true || released.verified !== true) return { ok: false, code: "LOCAL_SEMANTIC_RELEASE_UNCERTAIN", stage: "releasing" };
+      if (released.released !== true || released.verified !== true || released.targetUsable !== true || released.heldInput !== false) return { ok: false, code: "LOCAL_SEMANTIC_RELEASE_UNCERTAIN", stage: "releasing" };
       this.#lease = undefined;
       this.#reservationTargetRef = undefined;
       this.#lastObservation = undefined;
@@ -435,17 +893,25 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
     this.#timeoutMs = options.timeoutMs ?? 5_000;
     const spawnProcess = options.spawnProcess ?? spawn;
     this.#proc = spawnProcess(path.resolve(options.executable), [LOCAL_SEMANTIC_WORKER_ARG], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false }) as ChildProcessWithoutNullStreams;
-    this.#proc.once("exit", () => { this.#closed = true; });
+    // Node emits spawn and broken-pipe errors on separate emitters.
+    this.#proc.on("error", () => this.#dispose());
+    this.#proc.stdin.on("error", () => this.#dispose());
+    this.#proc.once("exit", () => { this.#closed = true; this.#key.fill(0); });
     this.#proc.stderr.on("data", () => { /* never surface untrusted worker diagnostics; bounded protocol only */ });
   }
+
+  get closed(): boolean { return this.#closed; }
 
   #build(command: LocalSemanticCommand, input: Partial<LocalUiaPortRequest> & Readonly<{ target: LocalSemanticTarget; documentRef: string; controlRef: string }>, payload?: LocalSemanticRequest["payload"]): LocalSemanticRequest {
     const base = {
       version: LOCAL_SEMANTIC_PROTOCOL_VERSION, session: this.#session, owner: this.#owner, sequence: ++this.#sequence,
       command, method: LOCAL_SEMANTIC_METHOD, environment: this.#environment,
-      operation: command === "act-set-empty-text" ? "set-empty-text" : command,
+      operation: command === "act-set-empty-text" ? "set-empty-text" : command === "scroll" ? "act-scroll" : command === "wait" ? "act-wait" : command,
       target: input.target, documentRef: input.documentRef, controlRef: input.controlRef,
       deadlineMonoMs: input.deadlineMonoMs ?? this.#now() + this.#timeoutMs,
+      ...(input.sceneRevision ? { sceneRevision: input.sceneRevision } : {}),
+      ...(input.nodeRef ? { nodeRef: input.nodeRef } : {}),
+      ...(input.targetIdentity ? { targetIdentity: input.targetIdentity } : {}),
       ...(input.leaseId ? { leaseId: input.leaseId } : {}),
       ...(input.leaseGeneration === undefined ? {} : { leaseGeneration: input.leaseGeneration }),
       ...(input.actionDigest ? { actionDigest: input.actionDigest } : {}),
@@ -475,7 +941,7 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
           try {
             const frames = this.#decoder.push(chunk);
             if (frames.length > 1) throw new Error("LOCAL_SEMANTIC_UNSOLICITED_OUTPUT");
-            if (frames.length === 1) { this.#decoder.finish(); if (!decodeLocalSemanticFrame(frames[0]!)) throw new Error("LOCAL_SEMANTIC_RESPONSE_INVALID"); finish(undefined, frames[0]!); }
+            if (frames.length === 1) { this.#decoder.finish(); finish(undefined, frames[0]!); }
           } catch (error) { finish(error instanceof Error ? error : new Error("LOCAL_SEMANTIC_RESPONSE_INVALID")); }
         };
         const onEnd = () => finish(new Error("LOCAL_SEMANTIC_WORKER_EOF"));
@@ -486,19 +952,22 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
         this.#proc.stdout.on("data", onData); this.#proc.stdout.once("end", onEnd); this.#proc.stdout.once("error", onError); this.#proc.once("exit", onExit);
         this.#proc.stdin.write(frame, (error) => { if (error) finish(error); });
       });
-      const responseValue = decodeLocalSemanticFrame(raw);
+      const responseValue = parseLocalSemanticBody(raw);
       const validated = validateLocalSemanticResponse(responseValue, request);
-      if (!validated.ok) throw new Error(validated.code);
+      if (!validated.ok) throw new SemanticWorkerFailure(validated.code);
       return validated.response;
     } catch (error) {
       // Protocol/transport uncertainty terminates the disposable semantic worker; no replay.
       this.#dispose();
-      throw error;
+      if (error instanceof SemanticWorkerFailure) throw error;
+      if (error instanceof Error && /^LOCAL_SEMANTIC_(WORKER_(EOF|EXITED|TIMEOUT)|UNSOLICITED_OUTPUT)$/u.test(error.message)) throw new SemanticWorkerFailure(error.message);
+      if (error instanceof TypeError) throw new SemanticWorkerFailure("LOCAL_SEMANTIC_FRAME_INVALID");
+      throw new SemanticWorkerFailure("LOCAL_SEMANTIC_WORKER_UNAVAILABLE");
     } finally { this.#busy = false; }
   }
 
   #ensureOk(response: LocalSemanticResponse): Record<string, unknown> {
-    if (response.status !== "ok") throw Object.assign(new Error(response.code), { code: response.code });
+    if (response.status !== "ok") throw new SemanticWorkerFailure(response.code, response.status === "denied");
     return (response.payload ?? {}) as Record<string, unknown>;
   }
 
@@ -525,7 +994,7 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
 
   async reserve(input: LocalUiaPortRequest) {
     await this.#validateGreeted();
-    const response = await this.#send("reserve", input);
+    const response = await this.#send("reserve", input, input.mode === "semantic" ? { action: "semantic" } : undefined);
     const payload = this.#ensureOk(response);
     const ack = payload.ack as Record<string, unknown> | undefined;
     if (!ack || typeof ack !== "object") throw new Error("LOCAL_SEMANTIC_ACK_INVALID");
@@ -541,7 +1010,7 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
     const response = await this.#send("inspect", input);
     const payload = this.#ensureOk(response);
     const observation = payload.observation;
-    if (!isObservation(observation)) throw new Error("LOCAL_SEMANTIC_OBSERVATION_INVALID");
+    if (!isObservation(observation)) throw new SemanticWorkerFailure("LOCAL_SEMANTIC_OBSERVATION_INVALID");
     return observation;
   }
 
@@ -570,6 +1039,55 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
     return Object.freeze({ verified: payload.verified, matches: payload.matches, empty: payload.empty, valueDigest: payload.valueDigest, length: payload.length as number });
   }
 
+  #actionResult(response: LocalSemanticResponse, fallbackDispatched: boolean): LocalSemanticActionPortResult {
+    const payload = this.#ensureOk(response);
+    const dispatched = typeof payload.dispatched === "boolean" ? payload.dispatched : fallbackDispatched;
+    const verified = payload.verified === true;
+    const postcondition = payload.postcondition === "verified" || payload.postcondition === "failed" || payload.postcondition === "unverified" ? payload.postcondition : (verified ? "verified" : "unverified");
+    return Object.freeze({
+      dispatched, verified, postcondition,
+      ...(typeof payload.code === "string" ? { code: payload.code } : {}),
+      ...(typeof payload.valueDigest === "string" ? { valueDigest: payload.valueDigest } : {}),
+      ...(typeof payload.oldValueDigest === "string" ? { oldValueDigest: payload.oldValueDigest } : {}),
+      ...(typeof payload.length === "number" ? { length: payload.length } : {}),
+      ...(typeof payload.nodeRef === "string" ? { nodeRef: payload.nodeRef } : {}),
+      ...(typeof payload.sceneRevision === "string" ? { sceneRevision: payload.sceneRevision } : {}),
+      ...(typeof payload.nodeResolved === "boolean" ? { nodeResolved: payload.nodeResolved } : {}),
+    });
+  }
+
+  async #nodeAction(command: LocalSemanticCommand, input: LocalUiaRequestWithNode, payload?: LocalSemanticRequest["payload"], fallbackDispatched = true): Promise<LocalSemanticActionPortResult> {
+    await this.#validateGreeted();
+    const response = await this.#send(command, input, payload);
+    return this.#actionResult(response, fallbackDispatched);
+  }
+
+  async invoke(input: LocalUiaRequestWithNode) { return this.#nodeAction("invoke", input); }
+  async toggle(input: LocalUiaRequestWithNode) { return this.#nodeAction("toggle", input); }
+  async select(input: LocalUiaRequestWithNode) {
+    const payload = { ...(input.option === undefined ? {} : { option: input.option }), ...(input.value === undefined ? {} : { value: input.value }) };
+    return this.#nodeAction("select", input, Object.keys(payload).length ? payload : undefined);
+  }
+  async expandCollapse(input: LocalUiaRequestWithNode & Readonly<{ expandAction?: "expand" | "collapse" | "toggle" }>) {
+    return this.#nodeAction("expand-collapse", input, input.expandAction ? { action: input.expandAction } : undefined);
+  }
+  async setValue(input: LocalUiaRequestWithNode & Readonly<{ value: string; expectedValue: string }>) {
+    return this.#nodeAction("set-value", input, { value: input.value, expectedValue: input.expectedValue });
+  }
+  async scroll(input: LocalUiaRequestWithNode & Readonly<{ amount: number; direction?: "vertical" | "horizontal" }>) {
+    return this.#nodeAction("scroll", input, { amount: input.amount, ...(input.direction ? { action: input.direction } : {}) });
+  }
+  async read(input: LocalUiaRequestWithNode & Readonly<{ compareValue?: string; expectedValue?: string }>) {
+    const payload = input.compareValue !== undefined ? { compareValue: input.compareValue } : input.expectedValue !== undefined ? { expectedValue: input.expectedValue } : undefined;
+    return this.#nodeAction("read", input, payload, false);
+  }
+  async wait(input: LocalUiaPortRequest & Readonly<{ waitMs?: number; condition?: string }>) {
+    await this.#validateGreeted();
+    const payload = { ...(input.waitMs === undefined ? {} : { amount: input.waitMs }), ...(input.condition ? { action: input.condition } : {}) };
+    const response = await this.#send("wait", input, Object.keys(payload).length ? payload : undefined);
+    return this.#actionResult(response, false);
+  }
+
   async cancel(input: LocalUiaPortRequest) {
     await this.#validateGreeted();
     const response = await this.#send("cancel", input);
@@ -581,7 +1099,7 @@ export class LocalSemanticWorkerPort implements LocalUiaExecutionPort {
     await this.#validateGreeted();
     const response = await this.#send("release", input);
     const payload = this.#ensureOk(response);
-    if (payload.released !== true || payload.heldInput !== false || typeof payload.targetUsable !== "boolean") throw new Error("LOCAL_SEMANTIC_RELEASE_INVALID");
+    if (payload.released !== true || payload.verified !== true || payload.heldInput !== false || typeof payload.targetUsable !== "boolean") throw new Error("LOCAL_SEMANTIC_RELEASE_INVALID");
     return { released: true as const, targetUsable: payload.targetUsable, heldInput: false as const, verified: true as const };
   }
 
@@ -601,5 +1119,5 @@ export function createLocalSemanticWorkerPort(options: WorkerTransportOptions): 
 
 /** Structured proof that the local backend has no foreground/global-input capability surface. */
 export function localUiaCapabilitySurface(): Readonly<Record<string, boolean>> {
-  return Object.freeze({ targetOnlyInspection: true, setEmptyText: true, reservation: true, foregroundActivation: false, globalKeyboardState: false, injectedInput: false, desktopHooks: false, pointerClicks: false, screenshots: false, clipboard: false, arbitraryWindowMessages: false });
+  return Object.freeze({ targetOnlyInspection: true, semanticTree: true, setEmptyText: true, invoke: true, toggle: true, select: true, expandCollapse: true, setValue: true, scroll: true, read: true, wait: true, reservation: true, foregroundActivation: false, globalKeyboardState: false, injectedInput: false, desktopHooks: false, pointerClicks: false, screenshots: false, clipboard: false, arbitraryWindowMessages: false });
 }

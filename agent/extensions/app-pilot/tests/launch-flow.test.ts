@@ -646,6 +646,9 @@ test("a packaged handoff is reported for attach and activation uncertainty is ne
   const handoff = await run({ inspectionMissing: true, running: { processId: 777, processStartUtcTicks: TICKS } });
   assert.equal(handoff.ok ? "ok" : handoff.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
   assert.equal(handoff.ok ? "" : handoff.delivery, "created-and-stopped");
+  const reused = await run({ activateError: "LAUNCH_HANDOFF_REQUIRES_ATTACH" });
+  assert.equal(reused.ok ? "ok" : reused.code, "LAUNCH_HANDOFF_REQUIRES_ATTACH");
+  assert.equal(reused.ok ? "" : reused.delivery, "not-created");
   const uncertain = await run({ activateError: "LAUNCH_CREATE_UNCERTAIN" });
   assert.equal(uncertain.ok ? "ok" : uncertain.code, "LAUNCH_CREATE_UNCERTAIN");
   assert.equal(uncertain.ok ? "" : uncertain.delivery, "created-cleanup-uncertain");

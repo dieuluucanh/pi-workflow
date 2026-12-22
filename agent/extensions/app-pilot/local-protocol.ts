@@ -1,23 +1,38 @@
 /**
- * Closed, versioned protocol for the local semantic UIA worker.
+ * Closed, versioned (v2) protocol for the local semantic UIA worker.
  *
- * This channel can only reserve an exact target, inspect eligible semantic
- * controls, perform one bounded literal-text set operation on a confirmed empty
- * editor, compare/verify the result and release. It deliberately has no
- * foreground input, key injection, pointer, clipboard, screenshot or arbitrary
- * window-message command. Every request is authenticated with a per-connection
- * key and bound to method, environment, target identity, document/control
- * references, lease generation, action digest, sequence and deadline.
+ * This channel can only reserve an exact target, inspect a bounded semantic
+ * UIA tree of an approved window, perform closed background UIA pattern actions
+ * on an exact observed node reference bound to a fresh scene/target, compare or
+ * read back the result, wait on a bounded condition and release. It deliberately
+ * has no foreground input, key injection, pointer, clipboard, screenshot or
+ * arbitrary window-message command. Every request is authenticated with a
+ * per-connection key and bound to method, environment, target identity,
+ * document/control/node references, scene revision, lease generation, action
+ * digest, sequence and deadline.
  */
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
-export const LOCAL_SEMANTIC_PROTOCOL_VERSION = 1 as const;
+export const LOCAL_SEMANTIC_PROTOCOL_VERSION = 2 as const;
 export const LOCAL_SEMANTIC_METHOD = "local-uia" as const;
 export const LOCAL_SEMANTIC_MAX_FRAME_BYTES = 64 * 1024;
 export const LOCAL_SEMANTIC_MAX_RESPONSE_BYTES = 256 * 1024;
 export const LOCAL_SEMANTIC_MAX_TEXT_BYTES = 4096;
-export const LOCAL_SEMANTIC_COMMANDS = Object.freeze(["hello", "status", "reserve", "inspect", "act-set-empty-text", "compare", "verify", "release", "cancel"] as const);
-export const LOCAL_SEMANTIC_FOREGROUND_COMMANDS = Object.freeze(["input", "type", "key", "chord", "click", "doubleClick", "rightClick", "drag", "scroll", "move", "focus", "pointer", "clipboard", "screenshot", "SetForegroundWindow", "window-message"] as const);
+export const LOCAL_SEMANTIC_MAX_LABEL_CHARS = 80;
+export const LOCAL_SEMANTIC_MAX_NODES = 256;
+export const LOCAL_SEMANTIC_MAX_DEPTH = 12;
+export const LOCAL_SEMANTIC_BACKGROUND_ACTIONS = Object.freeze([
+  "invoke", "toggle", "select", "expand-collapse", "set-value", "scroll", "read", "wait",
+] as const);
+export type LocalSemanticBackgroundAction = (typeof LOCAL_SEMANTIC_BACKGROUND_ACTIONS)[number];
+export const LOCAL_SEMANTIC_COMMANDS = Object.freeze([
+  "hello", "status", "reserve", "inspect", "act-set-empty-text", "compare", "verify", "release", "cancel",
+  ...LOCAL_SEMANTIC_BACKGROUND_ACTIONS,
+] as const);
+export const LOCAL_SEMANTIC_FOREGROUND_COMMANDS = Object.freeze([
+  "input", "type", "key", "chord", "click", "doubleClick", "rightClick", "drag", "move", "focus", "pointer",
+  "clipboard", "screenshot", "SetForegroundWindow", "window-message", "pointer-scroll", "wheelScroll",
+] as const);
 export type LocalSemanticCommand = (typeof LOCAL_SEMANTIC_COMMANDS)[number];
 export type LocalSemanticMethod = typeof LOCAL_SEMANTIC_METHOD;
 
@@ -33,10 +48,13 @@ export type LocalSemanticPayload = Readonly<{
   expectedValue?: string;
   compareValue?: string;
   action?: string;
+  value?: string;
+  option?: string;
+  amount?: number;
 }>;
 
 export type LocalSemanticRequest = Readonly<{
-  version: 1;
+  version: 2;
   session: string;
   owner: string;
   sequence: number;
@@ -47,6 +65,9 @@ export type LocalSemanticRequest = Readonly<{
   target: LocalSemanticTarget;
   documentRef: string;
   controlRef: string;
+  sceneRevision?: string;
+  nodeRef?: string;
+  targetIdentity?: string;
   leaseId?: string;
   leaseGeneration?: number;
   actionDigest?: string;
@@ -68,7 +89,7 @@ export type LocalSemanticReceipt = Readonly<{
 }>;
 
 export type LocalSemanticResponse = Readonly<{
-  version: 1;
+  version: 2;
   session: string;
   owner: string;
   sequence: number;
@@ -80,10 +101,10 @@ export type LocalSemanticResponse = Readonly<{
   payload?: Record<string, unknown>;
 }>;
 
-const REQUEST_FIELDS = ["version", "session", "owner", "sequence", "command", "method", "environment", "operation", "target", "documentRef", "controlRef", "leaseId", "leaseGeneration", "actionDigest", "deadlineMonoMs", "payload"] as const;
+const REQUEST_FIELDS = ["version", "session", "owner", "sequence", "command", "method", "environment", "operation", "target", "documentRef", "controlRef", "sceneRevision", "nodeRef", "targetIdentity", "leaseId", "leaseGeneration", "actionDigest", "deadlineMonoMs", "payload"] as const;
 const REQUIRED_REQUEST_FIELDS = ["version", "session", "owner", "sequence", "command", "method", "environment", "operation", "target", "documentRef", "controlRef", "deadlineMonoMs"] as const;
 const TARGET_FIELDS = ["app", "processId", "processStartUtcTicks", "windowHandle"] as const;
-const PAYLOAD_FIELDS = ["text", "expectedValue", "compareValue", "action"] as const;
+const PAYLOAD_FIELDS = ["text", "expectedValue", "compareValue", "action", "value", "option", "amount"] as const;
 const RESPONSE_FIELDS = ["version", "session", "owner", "sequence", "command", "method", "status", "code", "receipt", "payload"] as const;
 const RECEIPT_FIELDS = ["method", "command", "sequence", "targetIdentity", "environment", "leaseId", "leaseGeneration", "actionDigest"] as const;
 const TEXT = /^[^\u0000-\u001f\u007f]{1,256}$/u;
@@ -91,6 +112,7 @@ const HEX64 = /^[a-f0-9]{64}$/u;
 const HEX32 = /^[a-f0-9]{32}$/u;
 const CODE = /^[A-Z][A-Z0-9_]{0,63}$/u;
 const METHOD_TEXT = /^[A-Za-z0-9_.:-]{1,64}$/u;
+const ACTION_TEXT = /^[A-Za-z0-9_.:-]{1,32}$/u;
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const hasOnly = (obj: Record<string, unknown>, allowed: readonly string[], required?: readonly string[]): boolean => {
   const keys = Object.keys(obj);
@@ -111,6 +133,7 @@ function wellFormed(value: string): boolean {
   return true;
 }
 const positive = (value: unknown, max = Number.MAX_SAFE_INTEGER): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max;
+const integer = (value: unknown, min: number, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
 const handle = (value: unknown): value is string => typeof value === "string" && /^(?:0|[1-9][0-9]{0,19})$/u.test(value) && value !== "0" && BigInt(value) <= 0xffffffffffffffffn;
 const ticks = (value: unknown): value is string => typeof value === "string" && /^(?:0|[1-9][0-9]{0,19})$/u.test(value) && value !== "0" && BigInt(value) <= 0x7fffffffffffffffn;
 const byteLength = (value: string): number => Buffer.byteLength(value, "utf8");
@@ -124,10 +147,19 @@ function validatePayload(value: unknown): value is LocalSemanticPayload {
   if (!Object.keys(value).length) return false;
   for (const key of PAYLOAD_FIELDS) {
     if (value[key] === undefined) continue;
+    if (key === "amount") {
+      if (!integer(value.amount, -30_000, 30_000)) return false;
+      continue;
+    }
     if (typeof value[key] !== "string" || value[key].length > LOCAL_SEMANTIC_MAX_TEXT_BYTES || byteLength(value[key]) > LOCAL_SEMANTIC_MAX_TEXT_BYTES || !wellFormed(value[key])) return false;
   }
   return true;
 }
+
+export const LOCAL_SEMANTIC_LEASE_COMMANDS: readonly LocalSemanticCommand[] = Object.freeze([
+  "act-set-empty-text", "compare", "verify", "release", "cancel",
+  ...LOCAL_SEMANTIC_BACKGROUND_ACTIONS,
+]);
 
 /** Validate a request's closed shape before any dispatch. */
 export function validateLocalSemanticRequest(input: unknown): { ok: true; request: LocalSemanticRequest } | { ok: false; code: string } {
@@ -143,12 +175,18 @@ export function validateLocalSemanticRequest(input: unknown): { ok: true; reques
   if (!text(input.environment, 128) || !text(input.operation, 64) || !METHOD_TEXT.test(input.operation)) return { ok: false, code: "BINDING_INVALID" };
   if (!validateTarget(input.target)) return { ok: false, code: "TARGET_INVALID" };
   if (!text(input.documentRef, 160) || !text(input.controlRef, 160)) return { ok: false, code: "REFERENCE_INVALID" };
+  if (input.sceneRevision !== undefined && !text(input.sceneRevision, 160)) return { ok: false, code: "REFERENCE_INVALID" };
+  if (input.nodeRef !== undefined && !text(input.nodeRef, 160)) return { ok: false, code: "REFERENCE_INVALID" };
+  if (input.targetIdentity !== undefined && (typeof input.targetIdentity !== "string" || !HEX64.test(input.targetIdentity))) return { ok: false, code: "TARGET_INVALID" };
   if (input.leaseId !== undefined && (typeof input.leaseId !== "string" || !HEX64.test(input.leaseId))) return { ok: false, code: "LEASE_INVALID" };
   if (input.leaseGeneration !== undefined && !positive(input.leaseGeneration, 0x7fffffff)) return { ok: false, code: "LEASE_INVALID" };
   if (input.actionDigest !== undefined && (typeof input.actionDigest !== "string" || !HEX64.test(input.actionDigest))) return { ok: false, code: "ACTION_DIGEST_INVALID" };
   if (!positive(input.deadlineMonoMs)) return { ok: false, code: "DEADLINE_INVALID" };
   if (input.payload !== undefined && !validatePayload(input.payload)) return { ok: false, code: "PAYLOAD_INVALID" };
-  return { ok: true, request: input as LocalSemanticRequest };
+  const request = input as LocalSemanticRequest;
+  const payloadError = validateCommandPayload(request);
+  if (payloadError) return { ok: false, code: payloadError };
+  return { ok: true, request };
 }
 
 /** Validate envelope shape and split the connection key from the signed request. */
@@ -170,9 +208,14 @@ export function canonicalLocalSemanticRequest(request: LocalSemanticRequest): st
     request.version, request.session, request.owner, request.sequence, request.command, request.method,
     request.environment, request.operation,
     [request.target.app, request.target.processId, request.target.processStartUtcTicks, request.target.windowHandle],
-    request.documentRef, request.controlRef, request.leaseId ?? null, request.leaseGeneration ?? null,
+    request.documentRef, request.controlRef,
+    request.sceneRevision ?? null, request.nodeRef ?? null, request.targetIdentity ?? null,
+    request.leaseId ?? null, request.leaseGeneration ?? null,
     request.actionDigest ?? null, request.deadlineMonoMs,
-    request.payload === undefined ? null : [request.payload.text ?? null, request.payload.expectedValue ?? null, request.payload.compareValue ?? null, request.payload.action ?? null],
+    request.payload === undefined ? null : [
+      request.payload.text ?? null, request.payload.expectedValue ?? null, request.payload.compareValue ?? null,
+      request.payload.action ?? null, request.payload.value ?? null, request.payload.option ?? null, request.payload.amount ?? null,
+    ],
   ]);
 }
 export function signLocalSemanticRequest(request: LocalSemanticRequest, key: Uint8Array): string {
@@ -189,6 +232,43 @@ export function verifyLocalSemanticRequest(request: LocalSemanticRequest, signat
     const expected = Buffer.from(signLocalSemanticRequest(request, key), "hex");
     return timingSafeEqual(expected, Buffer.from(signature, "hex"));
   } catch { return false; }
+}
+
+const payloadText = (value: unknown): value is string => typeof value === "string" && byteLength(value) <= LOCAL_SEMANTIC_MAX_TEXT_BYTES && wellFormed(value);
+function validateCommandPayload(request: LocalSemanticRequest): string | undefined {
+  const payload = request.payload;
+  switch (request.command) {
+    case "act-set-empty-text":
+      if (!payload?.text || typeof payload.text !== "string" || byteLength(payload.text) > LOCAL_SEMANTIC_MAX_TEXT_BYTES) return "PAYLOAD_INVALID";
+      if (payload.expectedValue !== "") return "SET_TEXT_REQUIRES_CONFIRMED_EMPTY";
+      return undefined;
+    case "set-value":
+      if (!payload || !payloadText(payload.value) || !payloadText(payload.expectedValue)) return "PAYLOAD_INVALID";
+      return undefined;
+    case "scroll":
+      if (!payload || typeof payload.amount !== "number" || !Number.isSafeInteger(payload.amount) || payload.amount === 0 || Math.abs(payload.amount) > 10_000) return "PAYLOAD_INVALID";
+      if (payload.action !== undefined && payload.action !== "vertical" && payload.action !== "horizontal") return "PAYLOAD_INVALID";
+      return undefined;
+    case "wait":
+      if (payload?.amount !== undefined && (typeof payload.amount !== "number" || !Number.isSafeInteger(payload.amount) || payload.amount < 0 || payload.amount > 30_000)) return "PAYLOAD_INVALID";
+      if (payload?.action !== undefined && (typeof payload.action !== "string" || !ACTION_TEXT.test(payload.action))) return "PAYLOAD_INVALID";
+      return undefined;
+    case "expand-collapse":
+      if (payload?.action !== undefined && payload.action !== "expand" && payload.action !== "collapse" && payload.action !== "toggle") return "PAYLOAD_INVALID";
+      return undefined;
+    case "select":
+      if (payload?.option !== undefined && (!payloadText(payload.option) || payload.option.length === 0)) return "PAYLOAD_INVALID";
+      if (payload?.value !== undefined && !payloadText(payload.value)) return "PAYLOAD_INVALID";
+      if (payload?.action !== undefined && (typeof payload.action !== "string" || !ACTION_TEXT.test(payload.action))) return "PAYLOAD_INVALID";
+      return undefined;
+    case "invoke":
+    case "toggle":
+    case "read":
+      if (payload?.action !== undefined && (typeof payload.action !== "string" || !ACTION_TEXT.test(payload.action))) return "PAYLOAD_INVALID";
+      return undefined;
+    default:
+      return undefined;
+  }
 }
 
 /** Per-connection replay/expiry guard. hello/status are zero-grant control frames. */
@@ -227,9 +307,12 @@ export class LocalSemanticVerifier {
     }
     if (!parsed.envelope.signature || !verifyLocalSemanticRequest(request, parsed.envelope.signature, this.#key)) return { ok: false, code: "AUTHENTICATION_FAILED" };
     if (request.command === "reserve" && (!request.leaseId || !request.leaseGeneration || !request.actionDigest)) return { ok: false, code: "LEASE_BINDING_REQUIRED" };
-    if ((request.command === "act-set-empty-text" || request.command === "compare" || request.command === "verify" || request.command === "release" || request.command === "cancel") && (!request.leaseId || !request.leaseGeneration)) return { ok: false, code: "LEASE_BINDING_REQUIRED" };
-    if (request.command === "act-set-empty-text" && (!request.payload?.text || typeof request.payload.text !== "string" || byteLength(request.payload.text) > LOCAL_SEMANTIC_MAX_TEXT_BYTES)) return { ok: false, code: "PAYLOAD_INVALID" };
-    if (request.command === "act-set-empty-text" && request.payload?.expectedValue !== "") return { ok: false, code: "SET_TEXT_REQUIRES_CONFIRMED_EMPTY" };
+    if (LOCAL_SEMANTIC_LEASE_COMMANDS.includes(request.command) && (!request.leaseId || !request.leaseGeneration)) return { ok: false, code: "LEASE_BINDING_REQUIRED" };
+    const payloadError = validateCommandPayload(request);
+    if (payloadError) return { ok: false, code: payloadError };
+    const nodeBound = ["invoke", "toggle", "select", "expand-collapse", "set-value", "scroll", "read", "wait"].includes(request.command);
+    if (nodeBound && !request.nodeRef && request.command !== "wait" && request.command !== "read") return { ok: false, code: "NODE_REFERENCE_REQUIRED" };
+    if (nodeBound && (!request.sceneRevision || !request.targetIdentity) && request.command !== "wait") return { ok: false, code: "SCENE_BINDING_REQUIRED" };
     this.#sequence = request.sequence;
     return { ok: true, request };
   }
@@ -260,13 +343,13 @@ export function validateLocalSemanticResponse(input: unknown, request: LocalSema
   if (input.method !== LOCAL_SEMANTIC_METHOD || input.command !== request.command || input.sequence !== request.sequence || input.session !== request.session || input.owner !== request.owner) return { ok: false, code: "RESPONSE_BINDING_MISMATCH" };
   if (!["ok", "denied", "error"].includes(input.status as string) || typeof input.code !== "string" || !CODE.test(input.code)) return { ok: false, code: "RESPONSE_INVALID" };
   if (input.payload !== undefined && (!isObject(input.payload) || Buffer.byteLength(JSON.stringify(input.payload), "utf8") > LOCAL_SEMANTIC_MAX_RESPONSE_BYTES)) return { ok: false, code: "RESPONSE_TOO_LARGE" };
+  if (input.status === "ok" && input.receipt === undefined) return { ok: false, code: "RECEIPT_INVALID" };
   if (input.receipt !== undefined) {
     if (!isObject(input.receipt) || !hasOnly(input.receipt, RECEIPT_FIELDS, ["method", "command", "sequence", "targetIdentity", "environment"])) return { ok: false, code: "RECEIPT_INVALID" };
     const receipt = input.receipt;
     if (receipt.method !== request.method || receipt.command !== request.command || receipt.sequence !== request.sequence || receipt.environment !== request.environment || receipt.targetIdentity !== targetIdentityOf(request.target)) return { ok: false, code: "CROSS_ROUTE_RECEIPT" };
-    if (receipt.leaseId !== undefined && request.leaseId !== undefined && receipt.leaseId !== request.leaseId) return { ok: false, code: "CROSS_ROUTE_RECEIPT" };
-    if (receipt.leaseGeneration !== undefined && receipt.leaseGeneration !== request.leaseGeneration) return { ok: false, code: "CROSS_ROUTE_RECEIPT" };
-    if (receipt.actionDigest !== undefined && request.actionDigest !== undefined && receipt.actionDigest !== request.actionDigest) return { ok: false, code: "CROSS_ROUTE_RECEIPT" };
+    if (receipt.leaseId !== request.leaseId || receipt.leaseGeneration !== request.leaseGeneration ||
+        receipt.actionDigest !== request.actionDigest) return { ok: false, code: "CROSS_ROUTE_RECEIPT" };
   }
   return { ok: true, response: input as LocalSemanticResponse };
 }
@@ -286,8 +369,12 @@ export function decodeLocalSemanticFrame(bytes: Buffer, maximum = LOCAL_SEMANTIC
   if (!Buffer.isBuffer(bytes) || bytes.length < 4) throw new TypeError("local semantic frame is truncated");
   const length = bytes.readUInt32BE(0);
   if (length === 0 || length > maximum || bytes.length !== length + 4) throw new TypeError("local semantic frame length is invalid");
+  return parseLocalSemanticBody(bytes.subarray(4));
+}
+/** The streaming decoder already consumed and checked the length prefix. */
+export function parseLocalSemanticBody(body: Buffer): LocalSemanticFrameValue {
   let parsed: unknown;
-  try { parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(4))); }
+  try { parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body)); }
   catch { throw new TypeError("local semantic frame is malformed JSON"); }
   if (!isObject(parsed)) throw new TypeError("local semantic frame must be a JSON object");
   return parsed;

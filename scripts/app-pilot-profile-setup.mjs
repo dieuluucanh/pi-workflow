@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 /**
- * app-pilot-profile-setup.mjs — explicit, reversible opt-in for AppPilot beta in the
- * normal Pi profile.
+ * app-pilot-profile-setup.mjs — advanced/legacy optional explicit settings writer for
+ * AppPilot in the normal Pi profile.
  *
- * This script exists so a human can turn AppPilot on for a real terminal session
- * without hand-editing `settings.json`. It touches exactly one key:
+ * The zero-setup local path needs no setup script: schema 5 defaults to enabled
+ * `mode: "local"` in a normal Windows Pi profile. This script is retained only as
+ * optional advanced/test tooling for explicitly writing/unwinding a
+ * `workflow.appPilot` section (schema 5 local by default; `--approval session`
+ * opts into the legacy session approval window). It touches exactly one key:
  * `workflow.appPilot`. Everything else in the settings file (other workflow keys,
  * packages, extensions, auth) is preserved at the key level.
  *
@@ -44,7 +47,7 @@ const LEGACY_KEY = "appPilotManagedChild";
 const MANIFEST_VERSION = 1;
 
 export const PROFILE_SETUP_DEFAULTS = Object.freeze({
-  approval: "session",
+  approval: "per-action",
   sessionMinutes: 15,
   sessionActions: 40,
 });
@@ -64,9 +67,9 @@ export function buildAppPilotSection(options = {}) {
     throw new Error("sessionActions must be an integer in 1..200");
   }
   const section = {
-    version: 4,
+    version: 5,
     enabled: true,
-    mode: "beta",
+    mode: "local",
     approval,
     beta: { sessionMinutes, sessionActions },
   };
@@ -260,9 +263,9 @@ function usage() {
     "  --agent-dir <dir>        Pi agent dir (default: $PI_CODING_AGENT_DIR or ~/.pi/agent)",
     "  --cwd <dir>              Project dir whose .pi/settings.json is checked (default: current dir)",
     "  --backup-dir <dir>       Where undo manifests are written",
-    "  --approval <mode>        session (default) or per-action",
-    "  --session-minutes <n>    Beta session window minutes (1..60)",
-    "  --session-actions <n>    Beta session action cap (1..200)",
+    "  --approval <mode>        per-action (default) or optional session",
+    "  --session-minutes <n>    Optional session window minutes (1..60)",
+    "  --session-actions <n>    Optional session action cap (1..200)",
     "  --vision-provider <p>    Vision broker provider",
     "  --vision-model <m>       Vision broker model",
     "  --vision-endpoint <url>  Pinned HTTPS /v1/chat/completions endpoint",
