@@ -48,6 +48,90 @@
       "baseUrl": "https://api.commandcode.ai/provider/v1",
       "name": "Command-Code",
       "api": "openai-completions"
+    },
+ "ai-z8": {
+      "baseUrl": "https://ai-gw.tail9927eb.ts.net/v1",
+      "name": "ai-z8",
+      "api": "openai-completions",
+      "apiKey": "$AI_Z8_API_KEY",
+      "compat": {
+        "supportsReasoningEffort": true,
+        "thinkingFormat": "openai"
+      },
+      "models": [
+        {
+          "id": "auto",
+          "name": "Auto (current Z8 model)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "low",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "input": [
+            "text"
+          ],
+          "contextWindow": 524288
+        },
+        {
+          "id": "qwen4",
+          "name": "Qwen4 35B A3B",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "input": [
+            "text"
+          ],
+          "contextWindow": 524288
+        },
+        {
+          "id": "mistral-5-nano",
+          "name": "Mistral 5 Nano",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "low",
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          },
+          "input": [
+            "text"
+          ],
+          "contextWindow": 1048576
+        },
+        {
+          "id": "muse-glimmer",
+          "name": "Muse Glimmer 1.5",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "none",
+            "minimal": null,
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+            "max": null
+          },
+          "input": [
+            "text"
+          ],
+          "contextWindow": 524288
+        }
+      ]
     }
   }
 }

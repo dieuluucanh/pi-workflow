@@ -242,6 +242,42 @@
         "id": "gpt-6.2-sol",
         "thinking": "high"
       }
+    },
+    {
+      "name": "ai-z8",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "xhigh"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "high"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "xhigh"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "muse-glimmer",
+        "thinking": "high"
+      }
     }
   ]
 }
