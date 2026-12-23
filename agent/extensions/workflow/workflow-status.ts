@@ -115,6 +115,8 @@ export interface WorkflowStatusInput {
     failed: number;
     /** Derived at read time: a durable failed row with no live child. */
     blocked?: boolean;
+    /** True while an owned descendant (Build/Orchestrator) is still active. */
+    activeDescendants?: boolean;
     /** The exact operator verb, e.g. `/director retry`. */
     nextAction?: string;
   };
@@ -191,8 +193,18 @@ export function buildDirectorSegment(
   // A blocked run must not keep saying `running`: the durable row is failed
   // and no child is live. The verb is part of the segment so the footer names
   // the recovery action instead of only the symptom.
-  const phase = director.blocked ? "interrupted" : director.phase;
+  // A durable pause must never read as "nothing is happening" while the
+  // nested tree is executing. The root keeps the pause fact but names the
+  // live child instead of claiming a stopped run.
+  const phase = director.blocked
+    ? "interrupted"
+    : director.activeDescendants === true && director.phase === "paused"
+      ? "working"
+      : director.phase;
   const parts = [`🎬 ${phase}`];
+  if (director.activeDescendants === true && director.phase === "paused") {
+    parts.push("child running");
+  }
   if (director.currentRef) parts.push(`milestone ${director.currentRef}`);
   parts.push(`${director.accepted}/${director.total} accepted`);
   if (director.skipped > 0) parts.push(`${director.skipped} skipped`);

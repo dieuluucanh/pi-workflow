@@ -97,6 +97,47 @@ were added after this evidence. The Orchestrator self-continuation gap (cause
 3's first half) remains a design item: a turn that ends with open rows and no
 active child currently has no bounded continuation owner.
 
+## Follow-up evidence: exhaustion paused a run whose child was working
+
+Two later roots (`01a29cf8` under `63e51805`, `01a29cf6` under `68318b`)
+paused at 14:09:52 and 14:52:43 with
+`pause.kind = decision_delivery_exhausted`:
+
+> The recorded decision for milestone 2 was not acted on after 2 bounded nudge(s).
+
+The Director model did not miss the decision. In both sessions it read
+`director_status`, saw the Orchestrator live, and correctly answered with no
+tool call because no recovery verb was legal:
+
+> No recovery action is warranted yet: the recorded state shows milestone 2's
+> Orchestrator still held open on live nested Build work...
+
+The continuity coordinator still nudged twice and paused the run. The same
+window shows the status conflict:
+
+- `orchestrator-6ec831` (`01a29cf8`) was released `failed` while its own run
+  continued from row 4 through row 10 and only ended `incomplete` at 15:33.
+- `orchestrator-99b9b1` (`01a29cf6`) was released `failed` at 14:44 on an
+  `interrupted` run; the run resumed at 14:46 and reached `completed` 15/15 at
+  16:56, but the node stayed `failed` because release is first-wins.
+
+Causes:
+
+- exhaustion paused without re-checking whether the decision was still
+  relevant (child executing, forward motion owned, or report already landed);
+- an Orchestrator's `failed` report was treated as terminal even with open rows
+  and live Build children;
+- `agent_end` released the Orchestrator node `failed` on `interrupted` /
+  `incomplete` run phases while its subtree was still working, and the later
+  successful run could not overwrite the terminal node.
+
+The fixes: exhaustion now defers to the settlement observer when the decision
+is obsolete; a failed report with open rows/live child becomes a recorded wait;
+an `interrupted` run is left open; and a node is only released `cancelled` on
+explicit cancellation, otherwise it stays `running`/`reported`. The root
+footer segment and worktree root also render `working · child running` (never a
+bare `paused`) while a descendant is active.
+
 ## Residual limits
 
 - The reconciliation sample count is memory-only; the window start is

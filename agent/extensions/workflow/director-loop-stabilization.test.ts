@@ -35,7 +35,11 @@ import {
   type DirectorRun,
 } from "./director-run.ts";
 import { bindRoadmapMilestones, startDirectorRun, DIRECTOR_EXECUTION_PROMPT } from "./director-start.ts";
-import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
+import {
+  exhaustedDecisionIsObsolete,
+  launchDirectorTurn,
+  observeDirectorSettlement,
+} from "./director-turn.ts";
 import { admitOrchestratorHost } from "./orchestrator-host-admission.ts";
 import { evaluateGitPreflight } from "./git-preflight.ts";
 import { tmpProject } from "./test-support.ts";
@@ -376,6 +380,42 @@ test("a superseded observer finishes without a stall or error outcome", () => {
   });
   fake.emit({ type: "agent_settled" });
   assert.deepEqual(outcomes, ["superseded"]);
+});
+
+test("an exhausted nudge is obsolete while the child still owns work", () => {
+  assert.equal(
+    exhaustedDecisionIsObsolete({
+      activeDescendants: true,
+      forwardMotion: false,
+      terminalReport: false,
+    }),
+    true,
+  );
+  assert.equal(
+    exhaustedDecisionIsObsolete({
+      activeDescendants: false,
+      forwardMotion: true,
+      terminalReport: false,
+    }),
+    true,
+  );
+  assert.equal(
+    exhaustedDecisionIsObsolete({
+      activeDescendants: false,
+      forwardMotion: false,
+      terminalReport: true,
+    }),
+    true,
+  );
+  assert.equal(
+    exhaustedDecisionIsObsolete({
+      activeDescendants: false,
+      forwardMotion: false,
+      terminalReport: false,
+    }),
+    false,
+    "only a genuinely dead decision may pause",
+  );
 });
 
 function manualScheduler() {

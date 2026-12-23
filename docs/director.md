@@ -277,7 +277,12 @@ over one run.
   provider error is classified with the shared failure vocabulary (quota,
   auth, transient, ...), not reported as a lost nested run, and stall recovery
   counts accepted nested rows even when the child never wrote a terminal
-  report.
+  report. Continuity exhaustion is a hint to re-evaluate, never authority to
+  pause: while the child is executing, owns forward motion or already produced
+  a terminal report, the obsolete decision is dropped and the settlement
+  observer continues. An Orchestrator's `failed` report is not terminal while
+  its own roster has open rows or a live Build child, and a recoverable
+  `interrupted` run never releases its node as `failed`.
 - **Orphaned custody recheck.** When a reload left no live handle, `/director
   abort|skip` binds the exact source attempt/turn/child from the row's attempt
   history, `orchestratorNodeId`, native run id and the child record, shows that

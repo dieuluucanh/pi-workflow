@@ -567,6 +567,25 @@ test("director mode and run get their own segment", () => {
     },
   );
   assert.equal(
+    buildWorkflowStatusSegments({
+      mode: "director",
+      done: 1,
+      total: 2,
+      commitMode: "never",
+      director: {
+        phase: "paused",
+        currentRef: "2",
+        total: 2,
+        accepted: 1,
+        skipped: 0,
+        failed: 0,
+        activeDescendants: true,
+      },
+    }).director,
+    "🎬 working · child running · milestone 2 · 1/2 accepted",
+    "a durable pause never reads as stopped while the nested tree is active",
+  );
+  assert.equal(
     "director" in
       buildWorkflowStatusSegments({
         mode: "build",

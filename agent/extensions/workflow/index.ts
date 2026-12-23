@@ -683,6 +683,7 @@ import {
   classifyDirectorSteering,
 } from "./director-steering.ts";
 import {
+  exhaustedDecisionIsObsolete,
   launchDirectorTurn,
   observeDirectorSettlement,
   type DirectorContinuationCheck,
@@ -1064,10 +1065,11 @@ import {
 import {
   sanitizeWorktreeId,
   isLiveStatus,
+  isTerminalStatus,
   type WorktreeNodeRecord,
 } from "./worktree-model.ts";
 import { readWorktreeIdentity } from "./worktree-ledger.ts";
-import { listNodes, readNode } from "./worktree-store.ts";
+import { listNodes, readNode, writeNode } from "./worktree-store.ts";
 import {
   buildWorktreeView,
   renderWorktreeHeader,
@@ -2615,6 +2617,22 @@ export default function workflowExtension(
             row !== undefined &&
             key.attemptId === (row.currentAttemptId ?? "none") &&
             key.revision === row.attempts.length;
+          // Exhaustion is a hint to re-evaluate, never authority to pause.
+          // A wait decision whose child is still executing (or whose terminal
+          // report has already landed) is obsolete: the settlement observer
+          // owns the next step. Without this, a correct "wait" answer pauses a
+          // run whose nested Build is healthy.
+          if (
+            exhaustedDecisionIsObsolete({
+              activeDescendants: directorHasActiveDescendant(),
+              forwardMotion: directorChildOwnsForwardMotion(),
+              terminalReport:
+                row !== undefined &&
+                directorCurrentTerminalReport(row.ref) !== undefined,
+            })
+          ) {
+            return;
+          }
           if (directorEngineBound === "supervisor") {
             // The record owns delivery exhaustion: mark the EXACT pending
             // decision exhausted (fenced by its own ref/attempt/turn) so its
@@ -6038,6 +6056,7 @@ export default function workflowExtension(
                 (row) => row.status === "failed",
               ).length,
               blocked: directorRecovery.blocked,
+              activeDescendants: directorActiveDescendants(),
               ...(directorRecovery.nextAction === undefined
                 ? {}
                 : { nextAction: directorRecovery.nextAction }),
@@ -6988,33 +7007,11 @@ export default function workflowExtension(
           row.status === "failed",
       ).length;
       const childPhase = directorChild?.state().phase;
-      // Owner-published liveness first; the store is a fallback for a live
-      // descendant whose lease was lost across a reload (an orphan is still
-      // executing, so the root must not claim paused).
-      let activeDescendants = directorOwnedTree().some(
-        (node) =>
-          node.depth >= 1 &&
-          (node.active === true ||
-            node.phase === "starting" ||
-            node.phase === "running" ||
-            node.phase === "settling"),
-      );
-      if (!activeDescendants) {
-        try {
-          activeDescendants = listNodes(reviewAgentDir(), rootId).some(
-            (node) =>
-              node.nodeId !== "root" &&
-              (node.status === "starting" || node.status === "running"),
-          );
-        } catch {
-          /* the root record is best-effort */
-        }
-      }
       const status = directorRootStatus({
         runPhase: run.phase,
         childPresent: directorChild !== undefined,
         ...(childPhase === undefined ? {} : { childPhase }),
-        activeDescendants,
+        activeDescendants: directorActiveDescendants(),
       });
       updateWorktreeNode({
         agentDir: reviewAgentDir(),
@@ -23640,6 +23637,27 @@ export default function workflowExtension(
   }
 
   /**
+   * Any owned descendant that is still executing, from the owner-published
+   * runtime tree first and the worktree store second. The store fallback
+   * matters after a reload: an orphaned child has no lease in memory but is
+   * still running, and the root must not claim it stopped.
+   */
+  function directorActiveDescendants(): boolean {
+    if (directorHasActiveDescendant()) return true;
+    const rootId = worktreeRootIdNow();
+    if (!rootId) return false;
+    try {
+      return listNodes(reviewAgentDir(), rootId).some(
+        (node) =>
+          node.nodeId !== "root" &&
+          (node.status === "starting" || node.status === "running"),
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * Forward motion owned by the retained Director child itself: its own turn
    * is in flight, or it owns a continuity decision parked for that turn. This
    * is the between-rows shape that a Build-only descendant check misses. A
@@ -27297,6 +27315,67 @@ export default function workflowExtension(
       record?.kind === "report" &&
       record.report.kind === "failed"
     ) {
+      // An Orchestrator report is only terminal when its own ledger is. A
+      // failed report with open rows and live descendants is an intermediate
+      // state: failing the row here would mark the parent failed while its
+      // Build children keep running (the exact three-level conflict).
+      if (state.kind === "orchestrator") {
+        const liveNested =
+          typeof directorChildSession?.readNestedRunState === "function"
+            ? directorChildSession.readNestedRunState()
+            : undefined;
+        const openRows = (liveNested?.rows ?? []).some(
+          (row) => row.status !== "accepted",
+        );
+        const ownsLiveWork =
+          liveNested !== undefined &&
+          (liveNested.activeWork === true ||
+            liveNested.selfTurnActive === true ||
+            liveNested.ownedContinuity === true ||
+            openRows);
+        if (ownsLiveWork) {
+          if (directorEngineBound === "supervisor") {
+            supervisorApply({
+              type: "waiting_observed",
+              ref,
+              waitingFor: "nested work after failed report",
+              ...(state.attemptId === undefined
+                ? {}
+                : { attemptId: state.attemptId }),
+              at: Date.now(),
+            });
+          } else {
+            const current = directorRun;
+            if (current) {
+              commitDirectorRun({
+                ...current,
+                rows: current.rows.map((candidate) =>
+                  candidate.ref === ref
+                    ? {
+                        ...candidate,
+                        waitingFor: "nested work after failed report",
+                      }
+                    : candidate,
+                ),
+                updatedAt: Date.now(),
+              });
+              commitDirectorRun(
+                recordAttemptOutcome(directorRun as DirectorRun, ref, {
+                  attemptId: state.attemptId ?? "",
+                  outcome: "waiting",
+                }),
+              );
+            }
+          }
+          persistState();
+          updateStatusIfBound();
+          return {
+            ok: true,
+            waiting: true,
+            text: `The Orchestrator reported failed for milestone ${ref}, but its nested work is still owned (${openRows ? "open rows" : "live child"}). The report is retained; the row is not terminal and no new child is admitted.`,
+          };
+        }
+      }
       const reason =
         state.kind === "planner"
           ? "the Planner reported failed"
@@ -41496,22 +41575,105 @@ export default function workflowExtension(
   }
 
   pi.on("agent_end", async (event, ctx) => {
-    if (
+    // The Orchestrator's own run phase is not the whole subtree's phase. A
+    // turn can end with the run sealed `incomplete` while its Build children
+    // are still executing; releasing the node as failed there is first-wins
+    // and paints a healthy working subtree as dead forever.
+    const childPhase = orchestratorChild?.state().phase;
+    const ownsLiveNestedWork =
+      sessionLineage?.role === "orchestrator" &&
+      orchestratorRun !== undefined &&
+      (childPhase === "starting" ||
+        childPhase === "running" ||
+        childPhase === "settling" ||
+        orchestratorRun.rows.some((row) => {
+          const authority = rowAuthority(row);
+          return (
+            authority === "open" ||
+            authority === "reported" ||
+            authority === "held"
+          );
+        }));
+    if (ownsLiveNestedWork) {
+      // Keep the node live and write no terminal report. The next settlement
+      // (or the Director's bounded reconciliation) owns the handoff.
+      if (sessionLineage?.rootId && sessionLineage.nodeId) {
+        const closed = orchestratorRun!.rows.filter(
+          (row) =>
+            row.disposition !== undefined ||
+            row.acceptance.status === "accepted",
+        ).length;
+        try {
+          const agentDir = reviewAgentDir();
+          const current = readNode(
+            agentDir,
+            sessionLineage.rootId,
+            sessionLineage.nodeId,
+          );
+          const activity = {
+            ...(current?.activity ?? {}),
+            tool: "orchestrator",
+            step: `${closed}/${orchestratorRun!.rows.length} rows closed`,
+            lastAt: Date.now(),
+          };
+          if (current !== undefined && isTerminalStatus(current.status)) {
+            // The node was closed by an earlier premature failure while this
+            // same session kept working. The live run ledger is stronger
+            // evidence than the stale terminal write, so revive it with the
+            // reason recorded in activity.
+            writeNode(agentDir, sessionLineage.rootId, {
+              ...current,
+              status: "running",
+              activity: {
+                ...activity,
+                recent: [
+                  `revived from ${current.status}: nested run still owns ${closed}/${orchestratorRun!.rows.length} closed rows`,
+                  ...(activity.recent ?? []),
+                ].slice(0, 20),
+              },
+              updatedAt: Date.now(),
+            });
+          } else {
+            updateWorktreeNode({
+              agentDir,
+              rootId: sessionLineage.rootId,
+              nodeId: sessionLineage.nodeId,
+              patch: { status: "running", activity },
+            });
+          }
+        } catch {
+          /* the run record is the authority; the node is best-effort */
+        }
+      }
+    } else if (
+      sessionLineage?.role === "orchestrator" &&
+      orchestratorRun?.phase === "interrupted"
+    ) {
+      // A recoverable interruption is not a handoff: leave the run and the
+      // node open so recovery can resume the exact attempt. Writing a failed
+      // report here made a later successful run look dead.
+    } else if (
       sessionLineage?.role === "orchestrator" &&
       orchestratorRun &&
-      ["interrupted", "incomplete", "cancelled"].includes(
-        String(orchestratorRun.phase),
-      )
+      ["incomplete", "cancelled"].includes(String(orchestratorRun.phase))
     ) {
       writeRunEndReport("failed");
-      if (sessionLineage.rootId && sessionLineage.nodeId) {
+      // A report already closed the node as `reported`. Do not overwrite it
+      // with a terminal `failed` here: an `interrupted` run is recoverable and
+      // may resume (the node must stay revivable), and an `incomplete` run is
+      // a delivered outcome the Director still has to assess. Only an explicit
+      // cancellation is terminal at this level.
+      if (
+        orchestratorRun.phase === "cancelled" &&
+        sessionLineage.rootId &&
+        sessionLineage.nodeId
+      ) {
         try {
           releaseWorktreeNode({
             agentDir: reviewAgentDir(),
             rootId: sessionLineage.rootId,
             nodeId: sessionLineage.nodeId,
-            status:
-              orchestratorRun.phase === "cancelled" ? "cancelled" : "failed",
+            status: "cancelled",
           });
         } catch {
           /* best-effort */

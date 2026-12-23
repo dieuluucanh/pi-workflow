@@ -169,6 +169,21 @@ export interface DirectorContinuationCheck {
   outcome?: "stalled" | "error" | "superseded";
 }
 
+/**
+ * A nudge budget is not authority to pause. An exhausted decision is obsolete
+ * when the child is still executing, still owns forward motion, or already
+ * produced the terminal report the decision was waiting for.
+ */
+export function exhaustedDecisionIsObsolete(input: {
+  activeDescendants: boolean;
+  forwardMotion: boolean;
+  terminalReport: boolean;
+}): boolean {
+  return (
+    input.activeDescendants || input.forwardMotion || input.terminalReport
+  );
+}
+
 export interface ObserveDirectorSettlementInput {
   child: ChildTurnHandleSource;
   attempt: ChildTurnAttempt;
