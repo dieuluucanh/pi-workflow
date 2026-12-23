@@ -257,12 +257,27 @@ over one run.
 - **Settlement follows the retained child's own run.** The parent never reads
   its own `orchestratorRun` for a nested child; the host-owned lease carries a
   read-only projection (native run id/phase/pending work) plus the exact
-  attempt/turn identity. A stale, missing or mismatched projection is a typed
-  `tracking_lost` failure with custody fenced — never `no_report`. A persisted
+  attempt/turn identity. The projection counts the Orchestrator's own live
+  turn, a continuity decision parked for that turn, a reported unaccepted row,
+  live/retained owned work and a terminal report that the parent has not yet
+  consumed as pending. Accepting every current row is not the end of the run:
+  the Orchestrator may still finish its turn, append rows or hand off its
+  report. A decision parked by an owner pause is suspension, not progress, and
+  is never counted as forward motion. A stale, missing or mismatched projection
+  is a typed `tracking_lost` failure with custody fenced — never `no_report` —
+  but a single identity-matching sample with no visible work is reconciled
+  over a bounded window (persisted start, several samples) before it is
+  declared lost; a normal accept→dispatch gap is not a failure. A persisted
   `waitingFor` string is display only and never a liveness claim. An
-  intermediate turn that owns a live Build child is a recorded wait, and the
+  intermediate turn that owns live nested work is a recorded wait, and the
   root stays idle (no automatic turn, nudge or retry) until a current
-  actionable result arrives.
+  actionable result arrives. A retained-turn observer is fenced to the exact
+  attempt/turn it was admitted for: a warm resume's successor turn is never
+  settled or paused by the predecessor's check. A child turn that ended in a
+  provider error is classified with the shared failure vocabulary (quota,
+  auth, transient, ...), not reported as a lost nested run, and stall recovery
+  counts accepted nested rows even when the child never wrote a terminal
+  report.
 - **Orphaned custody recheck.** When a reload left no live handle, `/director
   abort|skip` binds the exact source attempt/turn/child from the row's attempt
   history, `orchestratorNodeId`, native run id and the child record, shows that
@@ -336,14 +351,43 @@ over one run.
   session from the durable worktree store at read time; an older attempt's
   session is never resumed in its place.
 
-  owned session at every managed level (Planner→Reviewer, Orchestrator→Builder)
-  bottom-up, then keeps each warm session. It records one memory-only `global`
-  scope and the durable run phase `paused`; a `question_pending` pause keeps the
-  open question without prompting it. The overlay's `p` on the **direct child**
-  is a **subtree** pause instead: it suspends that child and its running
-  descendants but never the root or the run phase. The root row's `p`/`r` is
-  available only in the Director root session. ESC in the Director root
-  composer requests the same Director-wide pause as `/director pause`.
+- **A Director-wide pause suspends the owned tree bottom-up.** It suspends
+  every owned session at every managed level (Planner→Reviewer,
+  Orchestrator→Builder) bottom-up, then keeps each warm session. It records one
+  memory-only `global` scope and the durable run phase `paused`; a
+  `question_pending` pause keeps the open question without prompting it. The
+  overlay's `p` on the **direct child** is a **subtree** pause instead: it
+  suspends that child and its running descendants but never the root or the run
+  phase. The root row's `p`/`r` is available only in the Director root session.
+  ESC in the Director root composer requests the same Director-wide pause as
+  `/director pause`.
+- **A failure pause never contradicts the tree.** A resumable failure records
+  the durable pause only when no owned descendant is executing and the retained
+  child owns no forward motion. Otherwise the failure is recorded as waiting
+  and the root stays running until the nested work settles or a verified
+  suspension exists; the root status projection also reports `running` while a
+  descendant is active, even if an older durable phase says `paused`.
+- **Nested pause/resume is owner-mediated and non-deadlocking.** The pause walks
+  the tree through each owner's published control, including the retained
+  Orchestrator's own lease-published control (the topology self deliberately
+  carries no control). A pending continuity decision is parked with its exact
+  key, fingerprint, nudge and attempt count retained; while parked, `pending()`
+  reports undefined and the nested projection reports no `pendingWake`, so a
+  pause taken with a genuine report decision pending cannot deadlock the resume
+  that will re-arm it. We paused nested owners bottom-up and resume only the
+  exact keys that scope suspended; a nested `pausePending` keeps the scope
+  `pausing`, and an unavailable or refusing owner keeps the hold and returns
+  `owner_resume_refused` with the owner key and reason. Owner resume re-arms a
+  parked decision once without repeating its initial send.
+- **A resumed waiting Orchestrator is not given a fabricated turn.** When live
+  state shows an identity-matching Orchestrator projection with
+  `activeWork === false` and a retained descendant in the resume targets, resume
+  restores the exact paused attempt/turn binding, re-arms the settlement
+  observer, and lets the resumed descendant's report drive the parent. It sends
+  no redundant continuation prompt and mints no incompatible token. With no
+  retained descendant in the resume targets, or a missing/mismatched/consumed
+  projection or binding, resume uses the existing role-correct warm
+  continuation.
 - A cooperative stop is bounded: an unacknowledged stop is `pausing` (with the
   blocking tools) and resume is refused until it settles. `/director resume`
   releases the Director-wide scope first, then a single independent pause;
@@ -393,11 +437,17 @@ operator can switch profile/role/model and then:
 
 Resume resolves the target from the row's pause record, released custody
 provenance or attempt history. A retained child is continued in place after its
-model is reconciled with the active profile; a saved session is reopened from
-its worktree file; otherwise the milestone is re-admitted on its reviewed plan
-(the same plan/provenance checks as retry). A nested id is routed to its owning
-child, and resuming the owner continues the nested session. `/director retry`
-stays reset-only and its text names `/director resume` explicitly.
+model is reconciled with the active profile. A saved session that already
+produced a terminal Orchestrator report is reconciled first: the report is
+cross-checked against that session's own run roster and consumed as the exact
+attempt's receipt, so a resume at the pause boundary never resets the row and
+discards the report. Only a predecessor with no unconsumed terminal report is
+reopened from its worktree file; otherwise the milestone is re-admitted on its
+reviewed plan (the same plan/provenance checks as retry). A successor admission
+clears the predecessor's native run id, node id, receipt and waiting window. A
+nested id is routed to its owning child, and resuming the owner continues the
+nested session. `/director retry` stays reset-only and its text names
+`/director resume` explicitly.
 
 A `Cannot find module ... pi-coding-agent/dist/bundle/chunks/...` error means the
 running process loaded an older bundle than the one on disk after an update.

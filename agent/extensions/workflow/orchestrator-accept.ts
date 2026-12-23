@@ -245,6 +245,9 @@ function evaluateItem(
     } else {
       reason = `the required command \`${wanted}\` has no recorded exit status on its latest invocation`;
     }
+    if (!passed && item.unavailableReason) {
+      reason = `${reason}; ${item.unavailableReason}`;
+    }
     return {
       item: { ...item, state: "pending" },
       state: "pending",

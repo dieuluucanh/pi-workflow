@@ -225,3 +225,43 @@ test("a project-bound start refuses a stale draft, roster or milestone order", (
   });
   assert.equal(reworded.ok, false);
 });
+
+
+test("F07: startDirectorRun persists revision-0 roadmap history for both startup paths", () => {
+  const started = startDirectorRun({
+    run: readyRun(),
+    roadmapText: roadmap,
+    milestones: [{ text: "Storage" }, { text: "API" }],
+    caps: { maxMilestones: 3 },
+    reviewRequired: true,
+  });
+  assert.equal(started.ok, true);
+  if (!started.ok) return;
+  assert.ok(started.value.roadmapLog, "revision-0 roadmap log is created");
+  assert.equal(started.value.roadmapLog.revisions.length, 0);
+  assert.equal(
+    started.value.roadmapLog.approved.digest,
+    planHash(roadmap),
+  );
+  assert.deepEqual(
+    started.value.roadmapLog.approved.ids,
+    [milestoneIdentity("Storage"), milestoneIdentity("API")],
+  );
+  assert.deepEqual(
+    started.value.roadmapLog.specs.map((entry) => entry.id),
+    [milestoneIdentity("Storage"), milestoneIdentity("API")],
+  );
+  assert.equal(
+    started.value.roadmapLog.effectiveOrder.join(","),
+    [milestoneIdentity("Storage"), milestoneIdentity("API")].join(","),
+  );
+  assert.equal(started.value.reviewRequired, true);
+  // Connected configured cap is enforced at startup.
+  const overCap = startDirectorRun({
+    run: readyRun(),
+    roadmapText: roadmap,
+    milestones: [{ text: "Storage" }, { text: "API" }],
+    caps: { maxMilestones: 1 },
+  });
+  assert.equal(overCap.ok, false);
+});

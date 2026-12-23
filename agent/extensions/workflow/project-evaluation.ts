@@ -323,3 +323,47 @@ export const APP_PILOT_FEEDBACK_CONTRACT = {
 export function appPilotFeedbackContract(): typeof APP_PILOT_FEEDBACK_CONTRACT {
   return APP_PILOT_FEEDBACK_CONTRACT;
 }
+
+
+/** Restore one persisted project evaluation fail-closed (bounded shape). */
+export function restoreProjectEvaluation(raw: unknown): ProjectEvaluation | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (value.version !== PROJECT_EVALUATION_VERSION) return undefined;
+  if (!value.candidate || typeof value.candidate !== "object") return undefined;
+  const candidate = value.candidate as Record<string, unknown>;
+  if (
+    typeof candidate.projectRevision !== "number" ||
+    typeof candidate.workspace !== "string" ||
+    typeof candidate.candidateDigest !== "string"
+  ) {
+    return undefined;
+  }
+  if (
+    value.state !== "evaluating" &&
+    value.state !== "complete" &&
+    value.state !== "incomplete" &&
+    value.state !== "blocked"
+  ) {
+    return undefined;
+  }
+  if (!Array.isArray(value.criteria) || !Array.isArray(value.evidence)) return undefined;
+  if (!value.outcomes || typeof value.outcomes !== "object") return undefined;
+  if (!value.summary || typeof value.summary !== "object") return undefined;
+  if (!Array.isArray(value.gaps)) return undefined;
+  return {
+    version: PROJECT_EVALUATION_VERSION,
+    candidate: {
+      projectRevision: candidate.projectRevision,
+      workspace: candidate.workspace,
+      candidateDigest: candidate.candidateDigest,
+    },
+    at: typeof value.at === "number" ? value.at : 0,
+    state: value.state,
+    criteria: value.criteria as EvaluationCriterion[],
+    evidence: value.evidence as EvaluationEvidence[],
+    outcomes: value.outcomes as Record<string, EvaluationOutcome>,
+    summary: value.summary as ProjectEvaluation["summary"],
+    gaps: value.gaps as ProjectEvaluation["gaps"],
+  };
+}

@@ -1326,3 +1326,244 @@ test("architecture: no legacy run-replacement writer on the Supervisor lane", ()
   assert.doesNotMatch(body, /persistState\(/);
   assert.doesNotMatch(body, /encodeDirectorSupervisorEnvelope\(/);
 });
+
+
+test("F07: stale waiting observations cannot move backward or replace a newer native run identity", () => {
+  const base = run();
+  const record = createDirectorSupervisorRecord({
+    ...base,
+    rows: base.rows.map((row, index) =>
+      index === 0
+        ? {
+            ...row,
+            attempts: [
+              {
+                attemptId: "1-orchestrator-1",
+                role: "orchestrator" as const,
+                turnToken: "1-orchestrator-1.1",
+                revision: 0,
+                outcome: "waiting" as const,
+                at: 1,
+              },
+              {
+                attemptId: "1-orchestrator-2",
+                role: "orchestrator" as const,
+                turnToken: "1-orchestrator-1.1",
+                revision: 0,
+                outcome: "waiting" as const,
+                at: 2,
+              },
+            ],
+            currentAttemptId: "1-orchestrator-2",
+            nativeOrchestratorRunId: "native-2",
+            waitingFor: "nested Build work",
+          }
+        : row,
+    ),
+  });
+  const staleAttempt = reduceDirectorSupervisor(record, {
+    type: "waiting_observed",
+    ref: "1",
+    waitingFor: "nested Build work",
+    nativeRunId: "native-1",
+    attemptId: "1-orchestrator-1",
+    at: 3,
+  });
+  assert.equal(staleAttempt.ok, false);
+  if (!staleAttempt.ok) assert.equal(staleAttempt.code, "stale_attempt");
+  const staleNative = reduceDirectorSupervisor(record, {
+    type: "waiting_observed",
+    ref: "1",
+    waitingFor: "nested Build work",
+    nativeRunId: "native-1",
+    attemptId: "1-orchestrator-2",
+    at: 4,
+  });
+  assert.equal(staleNative.ok, false);
+  if (!staleNative.ok) assert.equal(staleNative.code, "stale_native_run");
+  const current = reduceDirectorSupervisor(record, {
+    type: "waiting_observed",
+    ref: "1",
+    waitingFor: "nested Build work",
+    nativeRunId: "native-2",
+    attemptId: "1-orchestrator-2",
+    at: 5,
+  });
+  assert.equal(current.ok, true);
+  if (current.ok) {
+    assert.equal(current.changed, false, "the same current wait is idempotent");
+  }
+});
+
+
+test("F10: supervisor records durable evaluation history and refuses false completion", () => {
+  const base = run();
+  const accepted = {
+    ...base,
+    project: {
+      projectId: "p",
+      version: 1 as const,
+      goal: {
+        revision: 1,
+        id: "goal-1",
+        digest: "g",
+        statement: "ship",
+        constraints: [],
+        successCriteria: ["integrated login works"],
+        exclusions: [],
+        priorities: [],
+        unresolvedDecisions: [],
+        actor: "human" as const,
+        source: "approval/1",
+        at: 1,
+      },
+      goalHistory: [],
+      roadmap: { path: "/w/.pi/plans/roadmap.md", digest: "h", milestoneIds: [], dependencies: {} },
+      approval: { decisionId: "d", planHash: "h", approvedAt: 1 },
+      contractor: { principal: "human", operations: [], limits: {} },
+    },
+    rows: base.rows.map((row) => ({
+      ...row,
+      status: "accepted" as const,
+      nativeReceipt: undefined,
+    })),
+    projectEvaluation: undefined,
+  } as unknown as DirectorRun;
+  const record = createDirectorSupervisorRecord(accepted);
+  const refused = reduceDirectorSupervisor(record, {
+    type: "run_finalized",
+    outcome: "complete",
+    at: 10,
+  });
+  assert.equal(refused.ok, false);
+  const evaluation = {
+    version: 1 as const,
+    candidate: { projectRevision: 1, workspace: "/w", candidateDigest: "cand-1" },
+    at: 11,
+    state: "incomplete" as const,
+    criteria: [{ id: "c1", text: "login", source: "user" as const, check: { kind: "journey" as const } }],
+    evidence: [],
+    outcomes: { c1: "unknown" as const },
+    summary: { verified: 0, failed: 0, unknown: 1, unsupported: 0, waived: 0 },
+    gaps: [{ criterionId: "c1", outcome: "unknown" as const, text: "login" }],
+  };
+  const recorded = reduceDirectorSupervisor(record, {
+    type: "evaluation_recorded",
+    evaluation,
+    at: 11,
+  });
+  assert.equal(recorded.ok, true);
+  if (!recorded.ok) return;
+  assert.equal(recorded.record.run.projectEvaluation?.state, "incomplete");
+  assert.equal(recorded.record.run.evaluationHistory?.length, 1);
+  assert.equal(recorded.record.run.evaluationAttempts, 1);
+  const stillRefused = reduceDirectorSupervisor(recorded.record, {
+    type: "run_finalized",
+    outcome: "complete",
+    at: 12,
+  });
+  assert.equal(stillRefused.ok, false);
+  const complete = reduceDirectorSupervisor(recorded.record, {
+    type: "evaluation_recorded",
+    evaluation: { ...evaluation, state: "complete", outcomes: { c1: "verified" }, summary: { verified: 1, failed: 0, unknown: 0, unsupported: 0, waived: 0 }, gaps: [] },
+    at: 13,
+  });
+  assert.equal(complete.ok, true);
+  if (!complete.ok) return;
+  const finalized = reduceDirectorSupervisor(complete.record, {
+    type: "run_finalized",
+    outcome: "complete",
+    at: 14,
+  });
+  assert.equal(finalized.ok, true);
+  if (finalized.ok) assert.equal(finalized.record.run.phase, "complete");
+});
+
+test("a predecessor report reconciliation re-binds the exact attempt and lifts the failure pause", () => {
+  const base = run();
+  const failed: DirectorRun = {
+    ...base,
+    phase: "paused",
+    rows: base.rows.map((row, index) =>
+      index === 0
+        ? {
+            ...row,
+            status: "failed" as const,
+            waitingFor: "nested reconciliation",
+            waitingSince: 4,
+            attempts: [
+              {
+                attemptId: "1-orchestrator-1",
+                role: "orchestrator" as const,
+                turnToken: "1-orchestrator-1.1",
+                revision: 0,
+                at: 1,
+              },
+            ],
+            pause: {
+              source: "failure" as const,
+              kind: "tracking_lost",
+              reason: "the nested-run projection reports no owned work",
+              attemptId: "1-orchestrator-1",
+              turnToken: "1-orchestrator-1.1",
+              at: 4,
+            },
+          }
+        : row,
+    ),
+  };
+  const record = createDirectorSupervisorRecord(failed);
+  const receipt = {
+    nativeRunId: "native-1",
+    rows: [
+      { ref: "1", status: "accepted" },
+      { ref: "2", status: "accepted" },
+    ],
+    allAccepted: true,
+    attemptId: "1-orchestrator-1",
+    turnToken: "1-orchestrator-1.1",
+    sampledAt: 10,
+  };
+  const result = reduceDirectorSupervisor(record, {
+    type: "predecessor_report_reconciled",
+    ref: "1",
+    attemptId: "1-orchestrator-1",
+    turnToken: "1-orchestrator-1.1",
+    nativeRunId: "native-1",
+    receipt,
+    report: report(),
+    at: 10,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const row = result.record.run.rows[0]!;
+  assert.equal(result.record.run.phase, "running");
+  assert.equal(row.status, "orchestrator");
+  assert.equal(row.pause, undefined);
+  assert.equal(row.waitingFor, undefined);
+  assert.equal(row.waitingSince, undefined);
+  assert.equal(row.nativeOrchestratorRunId, "native-1");
+  assert.equal(row.nativeReceipt?.nativeRunId, "native-1");
+  assert.equal(row.currentAttemptId, "1-orchestrator-1");
+  assert.equal(
+    row.attempts.find((attempt) => attempt.attemptId === "1-orchestrator-1")
+      ?.outcome,
+    "reported",
+  );
+
+  const stale = reduceDirectorSupervisor(result.record, {
+    type: "predecessor_report_reconciled",
+    ref: "1",
+    attemptId: "1-orchestrator-9",
+    turnToken: "1-orchestrator-9.1",
+    nativeRunId: "native-9",
+    receipt: { ...receipt, attemptId: "1-orchestrator-9", turnToken: "1-orchestrator-9.1" },
+    report: report({
+      attemptId: "1-orchestrator-9",
+      turnToken: "1-orchestrator-9.1",
+    }),
+    at: 11,
+  });
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.code, "stale_attempt");
+});

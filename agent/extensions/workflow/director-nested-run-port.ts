@@ -44,18 +44,38 @@ export interface DirectorNestedOwnerIdentity {
 
 /**
  * One sampled view of the retained child's native orchestrator state.
- * `pendingWork` is positive evidence of owned progress or a registered wake —
- * never a claim made from silence.
+ * `pendingWork` is positive evidence of owned progress, a retained owned child,
+ * an active registered wake or an owed parent receipt — never a claim made
+ * from silence; a parked/suspended wake or an accepted row is not pending work.
  */
 export interface DirectorNestedRunState {
   sampledAt: number;
   /** The native run id minted by the child's own `orchestrator_start`. */
   nativeRunId?: string;
   phase?: string;
-  /** True while the child owns work that is still progressing. */
+  /** True while the child owns work that is still progressing or retained. */
   pendingWork: boolean;
-  /** True while a bounded child continuity wake is registered. */
+  /**
+   * True while an active bounded child continuity wake is registered. A
+   * parked/suspended decision is deliberately excluded.
+   */
   pendingWake: boolean;
+  /**
+   * True while the child owns a continuity decision at all, including one
+   * parked because its own turn is in flight. This is liveness evidence; it is
+   * deliberately separate from `pendingWake`, which only means "a wake will
+   * fire".
+   */
+  ownedContinuity?: boolean;
+  /** Why a continuity decision is (or is not) deliverable. */
+  continuityState?: NestedContinuityState;
+  /** True while the child's own session turn is in flight. */
+  selfTurnActive?: boolean;
+  /**
+   * True when the child has a terminal report ready for its parent to consume.
+   * A retained report-ready child is work, never a lost child.
+   */
+  reportReady?: boolean;
   /** The Orchestrator's own Build child phase, when one is bound. */
   childPhase?: string;
   /**
@@ -63,7 +83,10 @@ export interface DirectorNestedRunState {
    * (`starting`/`running`/`settling`). A paused descendant is false.
    */
   activeWork?: boolean;
-  /** True while a reported/accepted row still owes the parent a receipt. */
+  /**
+   * True while a reported row still owes the Orchestrator parent a receipt.
+   * Accepted and disposed rows are closed and never count.
+   */
   owesReceipt?: boolean;
   /**
    * Host-observed native roster projection (bounded). Present only when the
@@ -74,6 +97,131 @@ export interface DirectorNestedRunState {
   /** True only when every native row is accepted by the child's own record. */
   allAccepted?: boolean;
   identity: DirectorNestedOwnerIdentity;
+}
+
+/** One already-authoritative native row, reduced to the fields the port needs. */
+export interface NestedRunProjectionRow {
+  ref: string;
+  /** `rowAuthority(row)`: open/reported/held/accepted/disposed. */
+  authority: string;
+  /** True when the row carries a disposition (closed without acceptance). */
+  disposed: boolean;
+  /** The disposition kind, when disposed. */
+  dispositionKind?: string;
+}
+
+/**
+ * Continuity ownership. `parked-turn` means the owner is busy with its own
+ * turn and the decision will be re-armed by that turn; `parked-owner` means an
+ * operator/owner pause suspended it and it is not forward motion.
+ */
+export type NestedContinuityState =
+  | "none"
+  | "pending"
+  | "parked-turn"
+  | "parked-owner";
+
+/** Pure input for the child's nested-run projection. */
+export interface NestedRunProjectionInput {
+  sampledAt: number;
+  nativeRunId?: string;
+  phase?: string;
+  rows: readonly NestedRunProjectionRow[];
+  /** True when the run phase or its rows are already terminal. */
+  terminal: boolean;
+  childPhase?: string;
+  /** Current continuity ownership, including parked decisions. */
+  continuityState?: NestedContinuityState;
+  /** True while the child's own session turn is in flight. */
+  selfTurnActive?: boolean;
+  /** True when a terminal report is ready for the parent to consume. */
+  reportReady?: boolean;
+  identity: DirectorNestedOwnerIdentity;
+}
+
+/**
+ * Pure nested-run projection. It never reads a continuity object itself: the
+ * caller supplies the active-pending boolean, whose parked contract makes a
+ * suspended decision false here so the parent does not mistake it for a live
+ * wake it would have to wait for.
+ */
+export function projectNestedRunState(
+  input: NestedRunProjectionInput,
+): DirectorNestedRunState {
+  const rows = [...input.rows];
+  const terminal = input.terminal;
+  // Positive evidence only: a retained Build child (starting/running/settling)
+  // or a registered native wake. `reported`/`idle`/`disposed` are not progress
+  // unless the run is still open and owes the Orchestrator parent a receipt.
+  const childLive =
+    input.childPhase !== undefined &&
+    (input.childPhase === "starting" ||
+      input.childPhase === "running" ||
+      input.childPhase === "settling");
+  const childRetained =
+    input.childPhase === "reported" || input.childPhase === "paused";
+  const continuityState = input.continuityState ?? "none";
+  // An active wake will fire. A decision parked for the owner's own turn is
+  // still owned work (the next turn re-arms it); one parked by an owner pause
+  // is suspension, not progress.
+  const pendingWake = continuityState === "pending";
+  const ownedContinuity =
+    continuityState === "pending" || continuityState === "parked-turn";
+  const selfTurnActive = input.selfTurnActive === true;
+  const reportReady = input.reportReady === true;
+  // Only a genuinely unclosed `reported` row owes the Orchestrator parent a
+  // receipt. Accepted rows are closed and never carry a disposition.
+  const owesReceipt =
+    !terminal &&
+    rows.some(
+      (row) =>
+        row.authority === "reported" &&
+        row.disposed !== true &&
+        row.dispositionKind === undefined,
+    );
+  // Positive evidence only. A running owner between rows (its own turn in
+  // flight, or a continuity decision parked for that turn) is work even when
+  // no Build child is bound and every row so far is accepted. A terminal
+  // report that the parent has not consumed is work too: `terminal` describes
+  // the native run, not whether the handoff happened.
+  const pendingWork =
+    childLive ||
+    selfTurnActive ||
+    ownedContinuity ||
+    reportReady ||
+    owesReceipt ||
+    (!terminal && childRetained);
+  const roster = rows.map((row) => ({
+    ref: row.ref,
+    status: String(row.dispositionKind ?? row.authority),
+  }));
+  const acceptedRows = rows.filter(
+    (row) => row.authority === "accepted",
+  ).length;
+  const disposedRows = rows.filter((row) => row.disposed).length;
+  const allAccepted =
+    rows.length > 0 && acceptedRows === rows.length && disposedRows === 0;
+  return {
+    sampledAt: input.sampledAt,
+    ...(input.nativeRunId === undefined
+      ? {}
+      : { nativeRunId: input.nativeRunId }),
+    ...(input.phase === undefined ? {} : { phase: input.phase }),
+    ...(input.childPhase === undefined
+      ? {}
+      : { childPhase: input.childPhase }),
+    ...(roster.length === 0 ? {} : { rows: roster }),
+    allAccepted,
+    activeWork: childLive,
+    owesReceipt,
+    pendingWork,
+    pendingWake,
+    ownedContinuity,
+    continuityState,
+    selfTurnActive,
+    reportReady,
+    identity: input.identity,
+  };
 }
 
 /**
@@ -91,6 +239,25 @@ export function nestedResumeBlocker(
   if (state.pendingWake === true) return "registered wake";
   if (state.owesReceipt === true) return "owed receipt";
   return undefined;
+}
+
+/**
+ * Whether a negative nested observation may still be a normal gap between the
+ * Orchestrator's turns. A tracking failure needs BOTH a stable window and
+ * several samples; one sample (or a zero-length window for the explicit
+ * immediate-classification regression) is never enough.
+ */
+export function nestedReconcileDecision(input: {
+  graceMs: number;
+  now: number;
+  since: number;
+  samples: number;
+  minSamples?: number;
+}): "wait" | "lost" {
+  if (input.graceMs <= 0) return "lost";
+  const minSamples = Math.max(1, input.minSamples ?? 3);
+  if (input.samples < minSamples) return "wait";
+  return input.now - input.since < input.graceMs ? "wait" : "lost";
 }
 
 export type DirectorNestedRunReader = () =>
@@ -172,14 +339,18 @@ export function projectNestedSelfPhase(
     };
   }
   const childPhase = input.childPhase;
-  // Preserve the existing `childPhase ?? runPhase ?? "idle"` fallback. A
-  // running native run with no bound child is active between rows.
-  const phase = childPhase ?? input.runPhase ?? "idle";
+  // The run's own phase wins while it is running: a released Build child's
+  // `idle`/`reported` phase must not hide the Orchestrator's live turn. Fall
+  // back to the historical `childPhase ?? runPhase ?? "idle"` otherwise.
+  const phase =
+    input.runPhase === "running"
+      ? "running"
+      : childPhase ?? input.runPhase ?? "idle";
   const childActive =
     phase === "starting" || phase === "running" || phase === "settling";
   return {
     phase,
-    active: phase === "running" ? true : childActive,
+    active: phase === "running" || childActive,
     paused: false,
   };
 }

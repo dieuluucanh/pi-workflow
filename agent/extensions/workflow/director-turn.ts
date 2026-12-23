@@ -166,7 +166,7 @@ export interface DirectorContinuationCheck {
   /** Final text for the parent when `waiting` is false. */
   text: string;
   /** Terminal reason; a stall is an activity outcome, not a wall clock. */
-  outcome?: "stalled" | "error";
+  outcome?: "stalled" | "error" | "superseded";
 }
 
 export interface ObserveDirectorSettlementInput {

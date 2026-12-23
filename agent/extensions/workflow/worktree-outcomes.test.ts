@@ -596,3 +596,244 @@ test("projection: a failed node write is reported as a bounded diagnostic, never
     t.cleanup();
   }
 });
+
+test("resolver: session-scoped legacy node resolves current attempt through stable sessionId", () => {
+  const t = tmp();
+  try {
+    const node = seedNode(t, { attemptId: "a1" });
+    const resolved = resolveBuilderNodeForAttempt({
+      agentDir: t.agentDir,
+      key: {
+        rootId: "root-1",
+        runId: "run-1",
+        rowRef: "1",
+        attemptId: "a2",
+        sessionId: node.sessionId,
+      },
+    });
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) assert.equal(resolved.node.nodeId, node.nodeId);
+    // Legacy attempt with NO sessionId and a different current attempt remains missing.
+    const legacy = resolveBuilderNodeForAttempt({
+      agentDir: t.agentDir,
+      key: {
+        rootId: "root-1",
+        runId: "run-1",
+        rowRef: "1",
+        attemptId: "a2",
+      },
+    });
+    assert.equal(legacy.ok, false);
+    if (!legacy.ok) assert.equal(legacy.code, "missing");
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("projection: accepted later warm attempt updates a stale same-session reported node", () => {
+  const t = tmp();
+  try {
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir: t.agentDir,
+      rootId: "root-1",
+      cwd: t.cwd,
+      role: "builder",
+      title: "[wt] builder 1",
+      task: "Build row 1",
+      refs: { runId: "run-1", rowRef: "1", attemptId: "a1" },
+    });
+    const nodeId = prepared.node.nodeId;
+    const sessionId = prepared.node.sessionId;
+    writeNode(t.agentDir, "root-1", {
+      ...readNode(t.agentDir, "root-1", nodeId)!,
+      status: "reported",
+    });
+    const { run, row } = acceptedRun({ attemptId: "a2", reportRevision: 2, acceptedRevision: 2 });
+    row.attempts[0]!.sessionId = sessionId;
+    const result = projectRunRowOutcome({
+      agentDir: t.agentDir,
+      run,
+      row,
+      attemptId: "a2",
+      rootId: "root-1",
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.changed, true);
+    const after = readNode(t.agentDir, "root-1", nodeId)!;
+    assert.equal(after.status, "accepted");
+    assert.equal(after.refs?.attemptId, "a2");
+    assert.equal(after.refs?.acceptedRevision, 2);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("projection: a superseded later-attempt projection is refused with superseded_attempt", () => {
+  const t = tmp();
+  try {
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir: t.agentDir,
+      rootId: "root-1",
+      cwd: t.cwd,
+      role: "builder",
+      title: "[wt] builder 1",
+      task: "Build row 1",
+      refs: { runId: "run-1", rowRef: "1", attemptId: "a2" },
+    });
+    const nodeId = prepared.node.nodeId;
+    const sessionId = prepared.node.sessionId;
+    writeNode(t.agentDir, "root-1", {
+      ...readNode(t.agentDir, "root-1", nodeId)!,
+      status: "reported",
+    });
+    const { run, row } = acceptedRun({ attemptId: "a1", status: "pending", outcome: "failed", reportRevision: 1 });
+    row.attempts[0]!.sessionId = sessionId;
+    row.attempts.push({
+      attemptId: "a2",
+      sessionId,
+      kind: "continue",
+      instruction: "repair",
+      startedAt: 3,
+      endedAt: 4,
+      outcome: "reported",
+      report: { runId: "run-1", rowRef: "1", attemptId: "a2", revision: 2, recordedAt: 4 },
+    });
+    const derived = projectionForRowAttempt({ run, row, attemptId: "a1" });
+    assert.equal(derived.ok, true);
+    if (derived.ok) assert.equal(derived.projection.authoritativeFinal, false);
+    const before = fs.readFileSync(path.join(t.agentDir, "worktrees", "root-1", "nodes", `${nodeId}.json`), "utf8");
+    const result = applyWorktreeOutcomeProjection({
+      agentDir: t.agentDir,
+      key: { rootId: "root-1", runId: "run-1", rowRef: "1", attemptId: "a1", sessionId },
+      projection: derived.ok ? derived.projection : (() => { throw new Error("unreachable"); })(),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "superseded_attempt");
+    assert.equal(fs.readFileSync(path.join(t.agentDir, "worktrees", "root-1", "nodes", `${nodeId}.json`), "utf8"), before);
+  } finally {
+    t.cleanup();
+  }
+});
+
+test("historical diagnosis: session-scoped reported stale node is supported, cancelled stays unresolved", () => {
+  const t = tmp();
+  try {
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir: t.agentDir,
+      rootId: "root-1",
+      cwd: t.cwd,
+      role: "builder",
+      title: "[wt] builder 1",
+      task: "Build row 1",
+      refs: { runId: "run-1", rowRef: "1", attemptId: "a1" },
+    });
+    const nodeId = prepared.node.nodeId;
+    const sessionId = prepared.node.sessionId;
+    writeNode(t.agentDir, "root-1", {
+      ...readNode(t.agentDir, "root-1", nodeId)!,
+      status: "reported",
+    });
+    const { run, row } = acceptedRun({ attemptId: "a2" });
+    row.attempts[0]!.sessionId = sessionId;
+    const nodePath = path.join(t.agentDir, "worktrees", "root-1", "nodes", `${nodeId}.json`);
+    const before = fs.readFileSync(nodePath, "utf8");
+    const report = diagnoseHistoricalWorktreeOutcomes({
+      agentDir: t.agentDir,
+      runs: [{ rootId: "root-1", run }],
+    });
+    assert.equal(report.changed, false);
+    assert.equal(report.discrepancies.length, 1);
+    assert.equal(report.discrepancies[0]?.nodeId, nodeId);
+    assert.equal(report.discrepancies[0]?.code, "accepted_row_node_not_accepted");
+    assert.equal(fs.readFileSync(nodePath, "utf8"), before);
+    writeNode(t.agentDir, "root-1", {
+      ...readNode(t.agentDir, "root-1", nodeId)!,
+      status: "cancelled",
+    });
+    const cancelledBefore = fs.readFileSync(nodePath, "utf8");
+    const report2 = diagnoseHistoricalWorktreeOutcomes({
+      agentDir: t.agentDir,
+      runs: [{ rootId: "root-1", run }],
+    });
+    assert.equal(report2.discrepancies.length, 0);
+    assert.equal(report2.unresolved.length, 1);
+    assert.equal(report2.unresolved[0]?.code, "possible_false_cancellation_or_genuine_stop");
+    assert.equal(fs.readFileSync(nodePath, "utf8"), cancelledBefore);
+  } finally {
+    t.cleanup();
+  }
+});
+
+
+test("F03: latest running attempt projects running and supersedes an older reported node", () => {
+  const t = tmp();
+  try {
+    const { run, row } = acceptedRun({ status: "pending", outcome: "reported" });
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir: t.agentDir,
+      rootId: "root-1",
+      cwd: t.cwd,
+      role: "builder",
+      title: "[wt] builder 1",
+      task: "Build row 1",
+      refs: { runId: "run-1", rowRef: "1", attemptId: "a1" },
+    });
+    bindSession(row, prepared.node.sessionId);
+    writeNode(t.agentDir, "root-1", {
+      ...readNode(t.agentDir, "root-1", prepared.node.nodeId)!,
+      status: "reported",
+    });
+    // Warm continuation: a2 is the current attempt on the same session.
+    const warmRow = {
+      ...row,
+      attempts: [
+        ...row.attempts,
+        {
+          attemptId: "a2",
+          sessionId: row.attempts[0]!.sessionId,
+          kind: "continue",
+          instruction: "continue",
+          startedAt: 3,
+          outcome: "running",
+        },
+      ],
+    } as OrchestratorRunRow;
+    const running = projectionForRowAttempt({
+      run,
+      row: warmRow,
+      attemptId: "a2",
+    });
+    assert.equal(running.ok, true);
+    if (running.ok) {
+      assert.equal(running.projection.status, "running");
+      assert.equal(running.projection.authoritativeFinal, true);
+    }
+    const projected = projectRunRowOutcome({
+      agentDir: t.agentDir,
+      run,
+      row: warmRow,
+      attemptId: "a2",
+      rootId: "root-1",
+    });
+    assert.equal(projected.ok, true);
+    const after = readNode(t.agentDir, "root-1", prepared.node.nodeId)!;
+    assert.equal(after.status, "running");
+    assert.equal(after.refs?.attemptId, "a2");
+    // A stale projection for superseded a1 on a node now at a2 is refused.
+    const stale = projectRunRowOutcome({
+      agentDir: t.agentDir,
+      run,
+      row: warmRow,
+      attemptId: "a1",
+      rootId: "root-1",
+    });
+    assert.equal(stale.code, "superseded_attempt");
+    assert.equal(readNode(t.agentDir, "root-1", prepared.node.nodeId)?.status, "running");
+  } finally {
+    t.cleanup();
+  }
+});

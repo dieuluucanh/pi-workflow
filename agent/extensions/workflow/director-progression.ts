@@ -19,6 +19,7 @@ export type DirectorProgression =
   | { kind: "await_human_gate"; ref: string }
   | { kind: "request_plan_decision"; ref: string }
   | { kind: "request_result_decision"; ref: string }
+  | { kind: "evaluate_project" }
   | { kind: "finalize"; outcome: "complete" | "incomplete" };
 
 /** The first milestone that is neither accepted nor skipped. */
@@ -70,10 +71,25 @@ export function nextDirectorProgression(
     // a restored record whose last closure was not persisted as terminal).
     // Finalization is explicit, and its outcome is derived from the ledger:
     // any skipped milestone makes the run incomplete, never complete.
-    const outcome = record.run.rows.every((entry) => entry.status === "accepted")
-      ? "complete"
-      : "incomplete";
-    return { kind: "finalize", outcome };
+    const allAccepted = record.run.rows.every(
+      (entry) => entry.status === "accepted",
+    );
+    if (!allAccepted) return { kind: "finalize", outcome: "incomplete" };
+    // Integrated evaluation is a durable stage before successful delivery:
+    // accepted local milestones alone never establish the product. Runs with
+    // explicitly declared goal criteria (or a recorded evaluation stage) must
+    // complete a fresh integrated evaluation first.
+    const needsEvaluation =
+      record.run.projectEvaluation !== undefined ||
+      (record.run.project?.goal.successCriteria?.length ?? 0) > 0;
+    if (needsEvaluation) {
+      const evaluation = record.run.projectEvaluation;
+      if (evaluation?.state === "complete") {
+        return { kind: "finalize", outcome: "complete" };
+      }
+      return { kind: "evaluate_project" };
+    }
+    return { kind: "finalize", outcome: "complete" };
   }
 
   if (row.status === "pending") {

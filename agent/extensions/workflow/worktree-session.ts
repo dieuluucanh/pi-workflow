@@ -468,6 +468,56 @@ export function updateWorktreeNode(
   return writeNode(input.agentDir, rootId, next);
 }
 
+/**
+ * Advance a live Builder node's single current attempt identity for a warm
+ * continuation on the SAME session. Identity-checked and terminal first-wins;
+ * an already-advanced node is an idempotent no-op. Earlier attempts remain
+ * authoritative in the native Orchestrator ledger.
+ */
+export function advanceWorktreeAttempt(input: {
+  agentDir: string;
+  rootId: string;
+  nodeId: string;
+  runId: string;
+  rowRef: string;
+  sessionId?: string;
+  previousAttemptId?: string;
+  attemptId: string;
+  status?: "starting" | "running" | "paused" | "reported";
+  now?: number;
+}): WorktreeNodeRecord | undefined {
+  const rootId = sanitizeWorktreeId(input.rootId);
+  const nodeId = sanitizeWorktreeId(input.nodeId);
+  const attemptId = sanitizeWorktreeId(input.attemptId);
+  if (!rootId || !nodeId || !attemptId) return undefined;
+  const current = readNode(input.agentDir, rootId, nodeId);
+  if (!current || isTerminalStatus(current.status)) return current;
+  if (current.role !== "builder") return undefined;
+  if (current.refs?.runId !== input.runId) return undefined;
+  if (current.refs?.rowRef !== input.rowRef) return undefined;
+  if (input.sessionId !== undefined && current.sessionId !== input.sessionId) {
+    return undefined;
+  }
+  const currentAttemptId = current.refs?.attemptId;
+  if (currentAttemptId === attemptId) return current;
+  if (
+    input.previousAttemptId !== undefined &&
+    currentAttemptId !== undefined &&
+    currentAttemptId !== input.previousAttemptId
+  ) {
+    // A stale callback for an older attempt must never retarget a successor's
+    // current attempt identity.
+    return undefined;
+  }
+  const now = input.now ?? Date.now();
+  return writeNode(input.agentDir, rootId, {
+    ...current,
+    ...(input.status === undefined ? {} : { status: input.status }),
+    refs: { ...current.refs, attemptId },
+    updatedAt: now,
+  });
+}
+
 /** Append bounded, redacted visible lines to a live node's recent preview. */
 export function appendWorktreeActivity(input: {
   agentDir: string;

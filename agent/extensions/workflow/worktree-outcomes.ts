@@ -32,6 +32,7 @@ import {
 import { listNodes, readNode, writeNode } from "./worktree-store.ts";
 
 export type WorktreeOutcomeProjectionStatus =
+  | "running"
   | "reported"
   | WorktreeTerminalStatus;
 
@@ -61,6 +62,12 @@ export interface WorktreeOutcomeProjection {
   reason: string;
   evidence: WorktreeOutcomeEvidence;
   failure?: WorktreeNodeFailure;
+  /**
+   * True when the key attempt is the row's authoritative final outcome
+   * (accepted attempt, disposition attempt, or the row's latest attempt).
+   * A session-scoped resolver uses this to refuse superseded-attempt writes.
+   */
+  authoritativeFinal?: boolean;
 }
 
 export interface WorktreeOutcomeDiagnostic {
@@ -77,7 +84,7 @@ export type ResolveNodeResult =
   | { ok: true; node: WorktreeNodeRecord; rootId: string; matched: "handle" | "store" }
   | { ok: false; code: "missing" | "ambiguous" | "identity_mismatch"; reason: string; candidates?: number };
 
-function matchesKey(
+function matchesSessionIdentity(
   node: WorktreeNodeRecord,
   key: WorktreeOutcomeKey,
 ): boolean {
@@ -85,9 +92,15 @@ function matchesKey(
   if (key.rootId !== undefined && node.rootId !== key.rootId) return false;
   if (node.refs?.runId !== key.runId) return false;
   if (node.refs?.rowRef !== key.rowRef) return false;
-  if (node.refs?.attemptId !== key.attemptId) return false;
-  if (key.sessionId !== undefined && node.sessionId !== key.sessionId) return false;
-  return true;
+  if (key.sessionId !== undefined) {
+    // Session-scoped join: one node per Builder session, even when the node's
+    // scalar current attempt id still names an earlier attempt.
+    return node.sessionId === key.sessionId;
+  }
+  // Legacy fallback when the native attempt carries no sessionId: only the
+  // exact attempt id can identify the node. A differing attempt id remains
+  // `missing` with a diagnostic rather than guessing across attempts.
+  return node.refs?.attemptId === key.attemptId;
 }
 
 /** List root ids under a disposable agent directory. */
@@ -128,7 +141,12 @@ export function resolveBuilderNodeForAttempt(input: {
     try {
       const node = readNode(agentDir, input.handle.rootId, input.handle.nodeId);
       if (node) {
-        if (matchesKey(node, { ...key, rootId: input.handle.rootId })) {
+        if (
+          matchesSessionIdentity(node, {
+            ...key,
+            rootId: input.handle.rootId,
+          })
+        ) {
           return {
             ok: true,
             node,
@@ -136,7 +154,7 @@ export function resolveBuilderNodeForAttempt(input: {
             matched: "handle",
           };
         }
-        // The handle points at a node that does not carry this attempt's
+        // The handle points at a node that does not carry this session/attempt
         // identity. It is stale; fall back to the durable store rather than
         // ever writing through the wrong handle.
       }
@@ -159,7 +177,12 @@ export function resolveBuilderNodeForAttempt(input: {
       }
     }
     for (const node of nodes) {
-      if (matchesKey(node, { ...key, ...(key.rootId ? { rootId: key.rootId } : {}) })) {
+      if (
+        matchesSessionIdentity(node, {
+          ...key,
+          ...(key.rootId ? { rootId: key.rootId } : {}),
+        })
+      ) {
         candidates.push({ node, rootId });
       }
     }
@@ -169,7 +192,7 @@ export function resolveBuilderNodeForAttempt(input: {
     return { ok: true, node: found.node, rootId: found.rootId, matched: "store" };
   }
   if (candidates.length === 0) {
-    // Distinguish a session-id mismatch from a genuinely missing node.
+    // Distinguish a wrong-session exact attempt from a genuinely missing node.
     const loose: WorktreeNodeRecord[] = [];
     for (const rootId of roots) {
       let nodes: readonly WorktreeNodeRecord[];
@@ -213,7 +236,7 @@ export function resolveBuilderNodeForAttempt(input: {
   return {
     ok: false,
     code: "ambiguous",
-    reason: `${candidates.length} Builder nodes match run ${key.runId} row ${key.rowRef} attempt ${key.attemptId}; refusing an ambiguous join`,
+    reason: `${candidates.length} Builder nodes match run ${key.runId} row ${key.rowRef} session ${key.sessionId ?? "(unknown)"}; refusing an ambiguous join`,
     candidates: candidates.length,
   };
 }
@@ -234,6 +257,18 @@ export function projectionForRowAttempt(input: {
     return { ok: false, code: "missing_attempt", reason: `attempt ${attemptId} is not on row ${row.ref}` };
   }
   const at = input.now ?? Date.now();
+  const latestAttemptId = row.attempts.at(-1)?.attemptId;
+  const acceptedAttemptIdForFinal =
+    row.acceptance.status === "accepted"
+      ? row.acceptance.acceptedAttemptId
+      : undefined;
+  const dispositionAttemptIdForFinal = row.disposition
+    ? (row.disposition.attemptId ?? latestAttemptId)
+    : undefined;
+  const authoritativeFinal =
+    acceptedAttemptIdForFinal === attemptId ||
+    dispositionAttemptIdForFinal === attemptId ||
+    latestAttemptId === attemptId;
   const report = attempt.report;
   if (report) {
     if (
@@ -339,6 +374,7 @@ export function projectionForRowAttempt(input: {
       projection: {
         status: "accepted",
         reason: `row ${row.ref} accepted at revision ${row.acceptance.acceptedRevision} for attempt ${attemptId}`,
+        authoritativeFinal,
         evidence: {
           source: "native-orchestrator-ledger",
           runId: run.runId,
@@ -370,6 +406,7 @@ export function projectionForRowAttempt(input: {
       projection: {
         status: "cancelled",
         reason: `row ${row.ref} disposition ${row.disposition.kind}`,
+        authoritativeFinal,
         failure: {
           kind: `undone:${row.disposition.kind}`,
           reason: String(row.disposition.reason ?? row.disposition.kind).slice(0, 400),
@@ -386,12 +423,30 @@ export function projectionForRowAttempt(input: {
       },
     };
   }
+  if (attempt.outcome === "running") {
+    return {
+      ok: true,
+      projection: {
+        status: "running",
+        reason: `attempt ${attemptId} is the current running attempt`,
+        authoritativeFinal,
+        evidence: {
+          source: "native-orchestrator-ledger",
+          runId: run.runId,
+          rowRef: row.ref,
+          attemptId,
+          evidenceRefs: [`${run.runId}/${row.ref}/${attemptId}/running`],
+        },
+      },
+    };
+  }
   if (attempt.outcome === "failed") {
     return {
       ok: true,
       projection: {
         status: "failed",
         reason: `attempt ${attemptId} failed`,
+        authoritativeFinal,
         failure: {
           kind: attempt.failureKind ?? "attempt_failed",
           reason: String(attempt.reason ?? "the Builder attempt failed").slice(0, 400),
@@ -414,6 +469,7 @@ export function projectionForRowAttempt(input: {
       projection: {
         status: "cancelled",
         reason: `attempt ${attemptId} was explicitly aborted`,
+        authoritativeFinal,
         failure: {
           kind: "aborted",
           reason: String(attempt.reason ?? "explicit abort").slice(0, 400),
@@ -435,6 +491,7 @@ export function projectionForRowAttempt(input: {
       projection: {
         status: "reported",
         reason: `attempt ${attemptId} report revision ${report.revision} recorded`,
+        authoritativeFinal,
         evidence: {
           source: "native-orchestrator-ledger",
           runId: run.runId,
@@ -498,6 +555,24 @@ export function applyWorktreeOutcomeProjection(input: {
   const current = resolved.node;
   const now = input.now ?? Date.now();
   const desiredEvidence = projection.evidence;
+  const isNodeCurrentAttempt = current.refs?.attemptId === key.attemptId;
+  if (!isNodeCurrentAttempt && projection.authoritativeFinal !== true) {
+    return {
+      ok: false,
+      changed: false,
+      node: current,
+      code: "superseded_attempt",
+      diagnostic: {
+        code: "superseded_attempt",
+        message: `node ${current.nodeId} is on attempt ${current.refs?.attemptId ?? "(none)"}; refusing ${projection.status} projection for superseded attempt ${key.attemptId}`,
+        rootId: resolved.rootId,
+        nodeId: current.nodeId,
+        runId: key.runId,
+        rowRef: key.rowRef,
+        attemptId: key.attemptId,
+      },
+    };
+  }
   const isTerminal = isTerminalStatus(current.status);
   if (isTerminal) {
     if (current.status === projection.status) {
@@ -519,9 +594,21 @@ export function applyWorktreeOutcomeProjection(input: {
       },
     };
   }
+  const desiredAttemptId = key.attemptId;
+  const refsAlreadyCurrent =
+    (current.refs?.attemptId ?? undefined) === desiredAttemptId &&
+    (desiredEvidence.reportRevision === undefined ||
+      current.refs?.reportRevision === desiredEvidence.reportRevision) &&
+    (desiredEvidence.acceptedRevision === undefined ||
+      current.refs?.acceptedRevision === desiredEvidence.acceptedRevision) &&
+    (desiredEvidence.decisionKind === undefined ||
+      current.refs?.decisionKind === desiredEvidence.decisionKind) &&
+    (desiredEvidence.decisionId === undefined ||
+      current.refs?.decisionId === desiredEvidence.decisionId);
   if (
     current.status === projection.status &&
-    current.failure === projection.failure
+    current.failure === projection.failure &&
+    refsAlreadyCurrent
   ) {
     return { ok: true, changed: false, node: current };
   }
@@ -531,6 +618,7 @@ export function applyWorktreeOutcomeProjection(input: {
     ...(projection.failure ? { failure: projection.failure } : {}),
     refs: {
       ...current.refs,
+      attemptId: key.attemptId,
       ...(desiredEvidence.reportRevision !== undefined
         ? { reportRevision: desiredEvidence.reportRevision }
         : {}),
@@ -773,7 +861,10 @@ export function diagnoseHistoricalWorktreeOutcomes(input: {
             node.role === "builder" &&
             node.refs?.runId === run.runId &&
             node.refs?.rowRef === row.ref &&
-            node.refs?.attemptId === acceptedAttemptId
+            (attempt.sessionId !== undefined
+              ? node.sessionId === attempt.sessionId ||
+                node.refs?.attemptId === acceptedAttemptId
+              : node.refs?.attemptId === acceptedAttemptId)
           ) {
             candidates.push({ node, rootId });
           }

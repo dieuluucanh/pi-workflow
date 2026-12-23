@@ -155,6 +155,53 @@ test("a busy parent keeps the decision and it lands at the next idle boundary", 
   assert.deepEqual(h.sent, ["wake", "review row 1"]);
 });
 
+test("park hides the decision from pending and resumeParked re-arms once without a duplicate send", () => {
+  const h = harness({ maxRetries: 2 });
+  h.continuity.wake({
+    key: KEY,
+    fingerprint: "f1",
+    send: () => h.sent.push("wake"),
+    nudge: "nudge",
+  });
+  assert.deepEqual(h.sent, ["wake"]);
+  const record = h.continuity.pending();
+  assert.ok(record);
+  h.continuity.park();
+  assert.equal(h.continuity.pending(), undefined, "parked is not an active wake");
+  assert.deepEqual(h.continuity.parked(), record, "parked record is retained exactly");
+  assert.equal(h.timers[0]?.cancelled, true, "the parked timer is cancelled");
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake"], "a parked decision never fires a nudge");
+
+  assert.equal(h.continuity.resumeParked(), true);
+  assert.deepEqual(h.continuity.pending(), record, "the exact decision is active again");
+  assert.equal(h.continuity.parked(), undefined);
+  assert.deepEqual(h.sent, ["wake"], "resume does not send the initial wake again");
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake", "nudge"], "the re-armed bounded nudge lands once");
+});
+
+test("parking is a no-op with no decision, and cancel drops a parked decision", () => {
+  const h = harness();
+  h.continuity.park();
+  assert.equal(h.continuity.parked(), undefined);
+  assert.equal(h.continuity.resumeParked(), false);
+
+  h.continuity.wake({
+    key: KEY,
+    fingerprint: "f1",
+    send: () => h.sent.push("wake"),
+    nudge: "nudge",
+  });
+  h.continuity.park();
+  h.continuity.cancel();
+  assert.equal(h.continuity.pending(), undefined);
+  assert.equal(h.continuity.parked(), undefined);
+  assert.equal(h.continuity.resumeParked(), false);
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake"]);
+});
+
 // A05: a throwing transport is one FAILED delivery, not a lost decision and
 // not a crashed timer callback. The bounded retries still run and exhaustion
 // remains actionable exactly once.

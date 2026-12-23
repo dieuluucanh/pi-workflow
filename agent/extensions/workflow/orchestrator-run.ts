@@ -31,6 +31,7 @@ import type {
   SkippedCheckSource,
 } from "./orchestrator-evidence.ts";
 import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
+import { scanShell } from "./shell-text.ts";
 
 const SKIPPED_SOURCES: ReadonlySet<string> = new Set([
   "declared_contract",
@@ -216,6 +217,12 @@ export interface OrchestratorAcceptanceItem {
   text: string;
   state: OrchestratorAcceptanceItemState;
   check?: OrchestratorAcceptanceCheck;
+  /**
+   * Restore-time diagnostic: the historical check and its evidence are intact,
+   * but its future command executable is unavailable on the current host
+   * (PATH/cwd changed). It never removes or rewrites the historical evidence.
+   */
+  unavailableReason?: string;
 }
 
 /**
@@ -822,36 +829,82 @@ const SHELL_WORDS = new Set([
  * output match) could never be verified, and the row contract is immutable
  * after admission.
  */
-function isExecutableProgram(program: string): boolean {
-  if (!program || program.startsWith("-")) return false;
-  if (/[\\/]/.test(program)) {
+function isExecutableProgram(program: string, cwd?: string): boolean {
+  const candidate = program.trim();
+  if (!candidate || candidate.startsWith("-")) return false;
+  const isFile = (filePath: string): boolean => {
     try {
-      return fs.existsSync(path.resolve(program));
+      return fs.statSync(filePath).isFile();
     } catch {
       return false;
     }
-  }
-  if (SHELL_WORDS.has(program.toLowerCase())) return true;
+  };
   const extensions =
     process.platform === "win32"
-      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .map((entry) => entry.trim())
+          .filter(Boolean)
       : [""];
-  for (const dir of String(process.env.PATH ?? "").split(path.delimiter)) {
-    if (!dir) continue;
-    for (const extension of extensions) {
-      for (const candidate of [
-        program + extension,
-        program + extension.toLowerCase(),
-      ]) {
-        try {
-          if (fs.existsSync(path.join(dir, candidate))) return true;
-        } catch {
-          /* an unreadable PATH entry proves nothing */
+  const withExtensions = (base: string): boolean => {
+    if (isFile(base)) return true;
+    if (process.platform === "win32") {
+      for (const extension of extensions) {
+        if (isFile(base + extension) || isFile(base + extension.toLowerCase())) {
+          return true;
         }
       }
     }
+    return false;
+  };
+  if (/[\\/]/.test(candidate)) {
+    const resolved = path.isAbsolute(candidate)
+      ? candidate
+      : path.resolve(cwd ?? process.cwd(), candidate);
+    return withExtensions(resolved);
+  }
+  if (SHELL_WORDS.has(candidate.toLowerCase())) return true;
+  // A local script declared relative to the working directory is executable
+  // without a PATH entry (only a missing file fails).
+  if (withExtensions(path.resolve(cwd ?? process.cwd(), candidate))) return true;
+  for (const dir of String(process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    if (withExtensions(path.join(dir, candidate))) return true;
   }
   return false;
+}
+
+/** Quote-aware command words for structural checks (argv preferred). */
+function acceptanceCommandWords(
+  match: string | undefined,
+  argv: readonly string[] | undefined,
+): string[] {
+  if (Array.isArray(argv) && argv.length > 0) return [...argv];
+  const text = match ?? "";
+  if (!text) return [];
+  try {
+    const scan = scanShell(text);
+    if (scan.segments.length === 1 && scan.segments[0]) {
+      return scan.segments[0].words.map((word) => word.value);
+    }
+  } catch {
+    /* fall through to a conservative whitespace tokenizer */
+  }
+  return text.split(/\s+/).filter(Boolean);
+}
+
+/** Explicit restore diagnostic when a persisted command cannot execute now. */
+export function acceptanceCheckUnavailableReason(
+  check: OrchestratorAcceptanceCheck | undefined,
+  cwd?: string,
+): string | undefined {
+  if (!check || check.kind !== "command") return undefined;
+  const words = acceptanceCommandWords(check.match, check.argv);
+  const program = words[0] ?? "";
+  if (program && isExecutableProgram(program, cwd)) return undefined;
+  return `required command executable ${
+    program ? `\`${program}\`` : "(missing)"
+  } is not available on this host (PATH or working directory may have changed); historical evidence is preserved, but a future execution needs the tool restored or a reviewed revision`;
 }
 
 /**
@@ -864,6 +917,7 @@ function isExecutableProgram(program: string): boolean {
  */
 export function parseAcceptanceCheck(
   value: unknown,
+  options: { requireExecutable?: boolean; cwd?: string } = {},
 ): OrchestratorAcceptanceCheck | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -935,12 +989,12 @@ export function parseAcceptanceCheck(
     ) {
       throw new Error("a command check exitCode must be an integer 0..255");
     }
-    const programWords =
-      argv && argv.length > 0
-        ? argv
-        : (match ?? "").split(/\s+/).filter(Boolean);
+    const programWords = acceptanceCommandWords(match, argv);
     const program = programWords[0] ?? "";
-    if (!isExecutableProgram(program)) {
+    if (
+      options.requireExecutable !== false &&
+      !isExecutableProgram(program, options.cwd)
+    ) {
       throw new Error(
         `command check \`${programWords.join(" ").slice(0, 120)}\` names ${
           program ? `\`${program}\`` : "no program"
@@ -972,12 +1026,17 @@ export function parseAcceptanceCheck(
   );
 }
 
-/** Parse one persisted check without throwing; malformed data is dropped. */
+/**
+ * Decode one persisted check structurally. Current executable availability is
+ * deliberately NOT a schema requirement: a missing tool / changed PATH must
+ * never discard a persisted row or its evidence. Malformed structure still
+ * fails closed.
+ */
 function restoreAcceptanceCheck(
   value: unknown,
 ): OrchestratorAcceptanceCheck | undefined {
   try {
-    return parseAcceptanceCheck(value);
+    return parseAcceptanceCheck(value, { requireExecutable: false });
   } catch {
     return undefined;
   }
@@ -1010,20 +1069,6 @@ function normalizeAcceptanceCriteria(
     while (seen.has(id)) id = `${id}-x`;
     seen.add(id);
     const check = parseAcceptanceCheck(record?.check);
-    if (check?.kind === "command") {
-      const words =
-        check.argv && check.argv.length > 0
-          ? [...check.argv]
-          : (check.match ?? "").split(/\s+/).filter(Boolean);
-      const program = words[0] ?? "";
-      if (!isExecutableProgram(program)) {
-        throw new Error(
-          `command check \`${words.join(" ").slice(0, 120)}\` names ${
-            program ? `\`${program}\`` : "no program"
-          }, which is not an executable command on this host; declare an explicit argv (for example {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}) or use a path/review criterion`,
-        );
-      }
-    }
     items.push({ id, text, state: "pending", ...(check ? { check } : {}) });
   }
   return items;
@@ -3745,7 +3790,14 @@ function restoreAcceptance(value: unknown): OrchestratorRowAcceptance | undefine
       if (!check) return undefined;
     }
     seen.add(id);
-    items.push({ id, text, state: item.state, ...(check ? { check } : {}) });
+    const unavailableReason = acceptanceCheckUnavailableReason(check);
+    items.push({
+      id,
+      text,
+      state: item.state,
+      ...(check ? { check } : {}),
+      ...(unavailableReason ? { unavailableReason } : {}),
+    });
   }
   const evidence: string[] = [];
   for (const entry of acceptance.evidence) {
@@ -4688,9 +4740,16 @@ function restoreOrchestratorRunValue(
     // Never drop a row that carries Git state: a dropped required-merge row is
     // exactly how a handoff becomes silently invisible after a reload.
     const salvaged = salvageGitRow(entry);
-    if (salvaged) rows.push(salvaged);
+    if (salvaged) {
+      rows.push(salvaged);
+      continue;
+    }
+    // A malformed/ambiguous persisted row must never silently disappear into
+    // a partially decoded "successfully restored" roster. Return a safe
+    // unreadable-run result so the restore path refuses to start over it.
+    return undefined;
   }
-  if (rows.length === 0) return undefined;
+  if (rows.length === 0 || rows.length !== record.rows.length) return undefined;
   const restoredPhase = restorePhase(record.phase);
   const phase = restoredPhase.phase;
   let stopIntent = restoreStopIntent(record.stopIntent, runId);

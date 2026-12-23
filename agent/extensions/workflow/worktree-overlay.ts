@@ -41,6 +41,8 @@ export interface OverlayRow {
   label: string;
   title?: string;
   depth: number;
+  /** Canonical parent identity, when known. */
+  parentId?: string;
   status: string;
   kind: TreeRowKind;
   role?: NestedRunRole;
@@ -104,13 +106,18 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
   const ownedRoles = new Set<NestedRunRole>(input.ownedRoles ?? []);
   const runtimeByIdentity = new Map<string, OverlayRuntimeNode>();
   const runtimeBySession = new Map<string, OverlayRuntimeNode>();
+  const identityKeysFor = (
+    node: Pick<OverlayRuntimeNode, "key" | "sessionId" | "nodeId">,
+  ): string[] =>
+    [node.key, node.sessionId, node.nodeId].filter(
+      (value): value is string =>
+        typeof value === "string" && value.length > 0,
+    );
   for (const node of input.runtime) {
-    runtimeByIdentity.set(node.key, node);
-    if (node.sessionId !== undefined) {
-      runtimeByIdentity.set(node.sessionId, node);
-      runtimeBySession.set(node.sessionId, node);
+    for (const identity of identityKeysFor(node)) {
+      runtimeByIdentity.set(identity, node);
     }
-    if (node.nodeId !== undefined) runtimeByIdentity.set(node.nodeId, node);
+    if (node.sessionId !== undefined) runtimeBySession.set(node.sessionId, node);
   }
 
   const isOwned = (node: OverlayRuntimeNode): boolean =>
@@ -122,9 +129,7 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
   const directKeys = new Set<string>();
   for (const node of input.runtime) {
     if (node.depth !== 0 || !isOwned(node)) continue;
-    directKeys.add(node.key);
-    if (node.sessionId !== undefined) directKeys.add(node.sessionId);
-    if (node.nodeId !== undefined) directKeys.add(node.nodeId);
+    for (const identity of identityKeysFor(node)) directKeys.add(identity);
   }
   const hasOwnedDirect = directKeys.size > 0;
 
@@ -132,11 +137,7 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
     let cursor: OverlayRuntimeNode | undefined = node;
     const seen = new Set<string>();
     while (cursor !== undefined) {
-      if (
-        directKeys.has(cursor.key) ||
-        (cursor.sessionId !== undefined && directKeys.has(cursor.sessionId)) ||
-        (cursor.nodeId !== undefined && directKeys.has(cursor.nodeId))
-      ) {
+      if (identityKeysFor(cursor).some((identity) => directKeys.has(identity))) {
         return true;
       }
       const parentId = cursor.parentSessionId;
@@ -145,6 +146,121 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
       cursor = runtimeBySession.get(parentId);
     }
     return false;
+  };
+
+  const hasStoredRoot = input.view.rows.some(
+    (row) => row.depth === 0 || row.node.role === "root",
+  );
+  const baseRuntimeDepth = hasStoredRoot ? 1 : 0;
+
+  interface Entry {
+    id: string;
+    stored?: WorktreeViewRow;
+    runtime?: OverlayRuntimeNode;
+    runtimeOrder: number;
+    parentId?: string;
+    depth?: number;
+  }
+
+  const entries: Entry[] = [];
+  const identityOwner = new Map<string, Entry>();
+  const usedRuntime = new Set<OverlayRuntimeNode>();
+  const addIdentities = (entry: Entry, identities: string[]): void => {
+    for (const identity of identities) {
+      if (identity.length > 0 && !identityOwner.has(identity)) {
+        identityOwner.set(identity, entry);
+      }
+    }
+  };
+  const identitiesForStored = (row: WorktreeViewRow): string[] =>
+    [row.node.nodeId, row.node.sessionId].filter(
+      (value): value is string =>
+        typeof value === "string" && value.length > 0,
+    );
+  const identitiesForRuntime = (node: OverlayRuntimeNode): string[] =>
+    identityKeysFor(node);
+
+  // Persisted rows come first and keep their stored order, canonical node id,
+  // label, title, parentage and depth. Match their runtime identity before any
+  // fallback row is created.
+  for (const row of input.view.rows) {
+    const node =
+      runtimeByIdentity.get(row.node.nodeId) ??
+      (row.node.sessionId === undefined
+        ? undefined
+        : runtimeByIdentity.get(row.node.sessionId));
+    if (node) usedRuntime.add(node);
+    const entry: Entry = {
+      id: row.node.nodeId,
+      stored: row,
+      ...(node === undefined ? {} : { runtime: node }),
+      runtimeOrder: -1,
+      ...(row.node.parentNodeId === undefined
+        ? {}
+        : { parentId: row.node.parentNodeId }),
+      depth: row.depth,
+    };
+    entries.push(entry);
+    addIdentities(entry, [
+      ...identitiesForStored(row),
+      ...(node === undefined ? [] : identitiesForRuntime(node)),
+    ]);
+  }
+
+  let runtimeOrder = 0;
+  for (const node of input.runtime) {
+    if (usedRuntime.has(node)) continue;
+    const keys = identitiesForRuntime(node);
+    if (keys.some((key) => identityOwner.has(key))) continue;
+    usedRuntime.add(node);
+    const id = node.nodeId ?? node.key;
+    const entry: Entry = {
+      id,
+      runtime: node,
+      runtimeOrder: runtimeOrder++,
+    };
+    entries.push(entry);
+    addIdentities(entry, keys);
+  }
+
+  // Resolve runtime-only parentage into the merged logical tree.
+  const entryByRuntime = new Map<OverlayRuntimeNode, Entry>();
+  for (const entry of entries) {
+    if (entry.runtime !== undefined) entryByRuntime.set(entry.runtime, entry);
+  }
+  for (const entry of entries) {
+    if (entry.stored !== undefined) continue;
+    const runtime = entry.runtime;
+    if (runtime === undefined) continue;
+    if (runtime.parentSessionId === undefined) continue;
+    const owner = identityOwner.get(runtime.parentSessionId);
+    const runtimeParent = runtimeBySession.get(runtime.parentSessionId);
+    const parent =
+      owner !== undefined && owner !== entry
+        ? owner
+        : runtimeParent === undefined
+          ? undefined
+          : entryByRuntime.get(runtimeParent);
+    if (parent !== undefined && parent !== entry) entry.parentId = parent.id;
+  }
+
+  const depthCache = new Map<Entry, number>();
+  const depthFor = (entry: Entry, seen = new Set<Entry>()): number => {
+    if (entry.depth !== undefined) return entry.depth;
+    const cached = depthCache.get(entry);
+    if (cached !== undefined) return cached;
+    if (seen.has(entry)) return baseRuntimeDepth;
+    seen.add(entry);
+    let depth = baseRuntimeDepth + (entry.runtime?.depth ?? 0);
+    if (entry.parentId !== undefined) {
+      const parent = identityOwner.get(entry.parentId);
+      if (parent !== undefined && parent !== entry) {
+        depth = depthFor(parent, seen) + 1;
+      }
+    }
+    entry.depth = Math.max(0, depth);
+    depthCache.set(entry, entry.depth);
+    return entry.depth;
   };
 
   const kindFor = (
@@ -162,13 +278,9 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
   const rows: OverlayRow[] = [];
   const seen = new Set<string>();
 
-  const push = (
-    id: string,
-    kind: TreeRowKind,
-    stored: WorktreeViewRow | undefined,
-    node: OverlayRuntimeNode | undefined,
-    depth: number,
-  ): void => {
+  const push = (entry: Entry): void => {
+    const { runtime: node, stored } = entry;
+    const id = entry.id;
     const identities = [
       id,
       stored?.node.nodeId,
@@ -182,18 +294,20 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
     const phase = node?.phase ?? stored?.node.status;
     const paused =
       node?.paused === true || phase === "paused" || phase === "pausing";
-    const nodeId = node?.nodeId ?? stored?.node.nodeId;
-    const sessionId = node?.sessionId ?? stored?.node.sessionId;
+    const nodeId = stored?.node.nodeId ?? node?.nodeId;
+    const sessionId = stored?.node.sessionId ?? node?.sessionId;
+    const depth = stored?.depth ?? depthFor(entry);
     rows.push({
       id,
-      label: stored?.label ?? id,
+      label: stored?.label ?? node?.nodeId ?? node?.key ?? id,
       ...(stored?.title ? { title: stored.title } : {}),
-      depth: stored?.depth ?? depth,
+      depth,
+      ...(entry.parentId === undefined ? {} : { parentId: entry.parentId }),
       status: stored?.status ?? (phase ? `${phase}` : "unknown"),
-      kind,
+      kind: kindFor(node, stored),
       ...(node?.role ? { role: node.role } : {}),
       ...(phase ? { phase } : {}),
-      active: node?.active === true,
+      active: node?.active === true || stored?.active === true,
       paused,
       heldBy: scopeLabelsForAny(input.control, [id, sessionId]),
       coordinator:
@@ -206,22 +320,51 @@ export function buildOverlayRows(input: OverlayInput): OverlayRow[] {
     });
   };
 
-  for (const row of input.view.rows) {
-    const node =
-      runtimeByIdentity.get(row.node.nodeId) ??
-      runtimeByIdentity.get(row.node.sessionId);
-    push(row.node.nodeId, kindFor(node, row), row, node, row.depth);
+  const storedEntries = entries.filter((entry) => entry.stored !== undefined);
+  const runtimeOnly = entries.filter((entry) => entry.stored === undefined);
+  const runtimeChildren = new Map<Entry, Entry[]>();
+  const topRuntime: Entry[] = [];
+  for (const entry of runtimeOnly) {
+    const parent =
+      entry.parentId === undefined
+        ? undefined
+        : identityOwner.get(entry.parentId);
+    if (parent !== undefined && parent !== entry) {
+      const list = runtimeChildren.get(parent) ?? [];
+      list.push(entry);
+      runtimeChildren.set(parent, list);
+    } else {
+      topRuntime.push(entry);
+    }
   }
-  // Live runtime nodes with no store row (Worktree recording off/unavailable).
-  for (const node of input.runtime) {
-    push(node.key, kindFor(node, undefined), undefined, node, node.depth);
+  const visitRuntime = (entry: Entry, seenEntries: Set<Entry>): void => {
+    if (seenEntries.has(entry)) return;
+    seenEntries.add(entry);
+    push(entry);
+    for (const child of runtimeChildren.get(entry) ?? []) {
+      visitRuntime(child, seenEntries);
+    }
+  };
+  const seenEntries = new Set<Entry>();
+  for (const entry of storedEntries) {
+    if (seenEntries.has(entry)) continue;
+    seenEntries.add(entry);
+    push(entry);
+    for (const child of runtimeChildren.get(entry) ?? []) {
+      visitRuntime(child, seenEntries);
+    }
   }
+  for (const entry of topRuntime) visitRuntime(entry, seenEntries);
   return rows;
 }
 
 export type OverlayKeyAction =
   | "up"
   | "down"
+  | "pageup"
+  | "pagedown"
+  | "home"
+  | "end"
   | "details"
   | "pause"
   | "resume"
@@ -237,6 +380,10 @@ export function overlayKeyAction(
   if (data === "\u001b" || data === "\u001b[27~") return "close";
   if (data === "\u001b[A" || data === "k") return "up";
   if (data === "\u001b[B" || data === "j") return "down";
+  if (data === "\u001b[5~") return "pageup";
+  if (data === "\u001b[6~") return "pagedown";
+  if (data === "\u001b[H" || data === "\u001b[1~") return "home";
+  if (data === "\u001b[F" || data === "\u001b[4~") return "end";
   if (data === "e") return "details";
   if (data === "p") return "pause";
   if (data === "r") return "resume";
@@ -271,10 +418,7 @@ export interface OverlayDecision {
 
 /** Resolve a key against the selected row through the shared matrix. */
 export function resolveOverlayAction(
-  action: Exclude<
-    OverlayKeyAction,
-    "up" | "down" | "details" | "close"
-  >,
+  action: "pause" | "resume" | "abort" | "steer",
   row: OverlayRow,
   control: TreeControlState,
 ): OverlayDecision {
@@ -336,6 +480,89 @@ export function hintFor(row: OverlayRow, control: TreeControlState): string {
     .join(" · ");
 }
 
+/** Terminal display width of one code point (conservative wcwidth). */
+function codePointCellWidth(codePoint: number): number {
+  if (codePoint === 0) return 0;
+  if (codePoint < 32 || (codePoint >= 0x7f && codePoint < 0xa0)) return 0;
+  if (
+    (codePoint >= 0x0300 && codePoint <= 0x036f) ||
+    (codePoint >= 0x0483 && codePoint <= 0x0489) ||
+    (codePoint >= 0x0591 && codePoint <= 0x05bd) ||
+    (codePoint >= 0x0610 && codePoint <= 0x061a) ||
+    (codePoint >= 0x064b && codePoint <= 0x065f) ||
+    (codePoint >= 0x1ab0 && codePoint <= 0x1aff) ||
+    (codePoint >= 0x1dc0 && codePoint <= 0x1dff) ||
+    (codePoint >= 0x20d0 && codePoint <= 0x20ff) ||
+    (codePoint >= 0xfe00 && codePoint <= 0xfe0f) ||
+    (codePoint >= 0xfe20 && codePoint <= 0xfe2f) ||
+    (codePoint >= 0xe0100 && codePoint <= 0xe01ef) ||
+    codePoint === 0x200b ||
+    codePoint === 0x200c ||
+    codePoint === 0x200d ||
+    codePoint === 0xfeff
+  ) {
+    return 0;
+  }
+  if (
+    codePoint >= 0x1100 &&
+    (codePoint <= 0x115f ||
+      codePoint === 0x2329 ||
+      codePoint === 0x232a ||
+      (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
+      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+      (codePoint >= 0x1f300 && codePoint <= 0x1f64f) ||
+      (codePoint >= 0x1f900 && codePoint <= 0x1f9ff) ||
+      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/** Terminal display-cell width of a string (Unicode-aware, no ANSI). */
+export function displayCellWidth(text: string): number {
+  let width = 0;
+  for (const char of Array.from(text)) {
+    width += codePointCellWidth(char.codePointAt(0) ?? 0);
+  }
+  return width;
+}
+
+/** Clip a string to at most `maxCells` terminal cells without splitting units. */
+export function clipToDisplayCells(text: string, maxCells: number): string {
+  const budget = Math.max(0, Math.trunc(maxCells));
+  if (budget === 0) return "";
+  if (displayCellWidth(text) <= budget) return text;
+  const limit = Math.max(0, budget - 1);
+  let out = "";
+  let width = 0;
+  for (const char of Array.from(text)) {
+    const widthOf = codePointCellWidth(char.codePointAt(0) ?? 0);
+    if (widthOf === 0) {
+      if (out.length > 0) out += char;
+      continue;
+    }
+    if (width + widthOf > limit) break;
+    out += char;
+    width += widthOf;
+  }
+  return `${out}…`;
+}
+
+/** Pad a string to an exact terminal display width, clipping if needed. */
+export function padToDisplayCells(text: string, cells: number): string {
+  const budget = Math.max(0, Math.trunc(cells));
+  const clipped =
+    displayCellWidth(text) <= budget ? text : clipToDisplayCells(text, budget);
+  const remaining = budget - displayCellWidth(clipped);
+  return `${clipped}${" ".repeat(Math.max(0, remaining))}`;
+}
+
 /**
  * Paint one overlay line to an exact display width with the panel background.
  * `theme.style` is used because there is no overlay backdrop option; a
@@ -352,16 +579,14 @@ export function paintOverlayLine(
   opts: { muted?: boolean; selected?: boolean; preservePrefix?: boolean } = {},
 ): string {
   const budget = Math.max(1, Math.trunc(width));
-  const clipped =
-    text.length <= budget ? text : `${text.slice(0, Math.max(0, budget - 1))}…`;
-  const padded = clipped.padEnd(budget, " ");
-  const base = opts.preservePrefix
-    ? padded
-    : opts.selected
-      ? `▶ ${padded.slice(2)}`
-      : `  ${padded.slice(2)}`;
-  const fit = base.length <= budget ? base : base.slice(0, budget);
-  const final = fit.padEnd(budget, " ");
+  // Reserve selection-marker columns BEFORE clipping so the marker never
+  // slices the first characters out of row content.
+  const marker = opts.preservePrefix ? "" : opts.selected ? "▶ " : "  ";
+  const markerCells = displayCellWidth(marker);
+  const prefix = markerCells <= budget ? marker : "";
+  const contentBudget = Math.max(0, budget - displayCellWidth(prefix));
+  const content = padToDisplayCells(text, contentBudget);
+  const final = padToDisplayCells(`${prefix}${content}`, budget);
   try {
     if (typeof theme.style === "function") {
       return theme.style(final, {
@@ -418,6 +643,8 @@ export interface OverlayRenderInput {
   detailVisible?: boolean;
   width: number;
   maxListRows?: number;
+  /** Preserved manual scroll offset; when absent selection is centered. */
+  scrollStart?: number;
   theme: OverlayRenderTheme;
 }
 
@@ -439,14 +666,15 @@ function overlayDetailLines(row: OverlayRow | undefined): string[] {
 function packHintSegments(segments: string[], width: number): string[] {
   const lines: string[] = [];
   let current = "";
+  const separator = " · ";
   for (const segment of segments) {
-    const next = current === "" ? segment : `${current} · ${segment}`;
-    if (next.length <= width) {
+    const next = current === "" ? segment : `${current}${separator}${segment}`;
+    if (displayCellWidth(next) <= width) {
       current = next;
       continue;
     }
     if (current !== "") lines.push(current);
-    current = segment.length <= width ? segment : segment.slice(0, width);
+    current = clipToDisplayCells(segment, width);
   }
   if (current !== "") lines.push(current);
   return lines.length > 0 ? lines : [""];
@@ -481,9 +709,24 @@ export function renderOverlayLines(input: OverlayRenderInput): string[] {
     3,
     Math.trunc(input.maxListRows ?? 24) - (detail.length > 0 ? detail.length + 1 : 0),
   );
-  const window = visibleSlice(input.rows, selectedIndex, listRows);
-  window.rows.forEach((row, index) => {
-    const absolute = window.start + index;
+  let windowRows: OverlayRow[];
+  let windowStart: number;
+  if (input.scrollStart !== undefined) {
+    const maxStart = Math.max(0, input.rows.length - listRows);
+    let start = Math.min(maxStart, Math.max(0, Math.trunc(input.scrollStart)));
+    if (selectedIndex < start) start = selectedIndex;
+    else if (selectedIndex >= start + listRows) {
+      start = Math.min(maxStart, selectedIndex - listRows + 1);
+    }
+    windowStart = start;
+    windowRows = input.rows.slice(start, start + listRows);
+  } else {
+    const window = visibleSlice(input.rows, selectedIndex, listRows);
+    windowStart = window.start;
+    windowRows = window.rows;
+  }
+  windowRows.forEach((row, index) => {
+    const absolute = windowStart + index;
     const label =
       `${"  ".repeat(row.depth)}${row.status} ${row.label}` +
       (row.heldBy.length > 0 ? ` · ${row.heldBy.join(", ")}` : "");
@@ -554,20 +797,61 @@ export function createWorktreeOverlayController(input: {
   let selectedId: string | undefined;
   let detailVisible = false;
   let scrollStart = 0;
+  let listHeight = 24;
+  let manualNavigation = false;
   let queue: Promise<void> = Promise.resolve();
   let closed = false;
 
+  const maxScrollStart = (): number => Math.max(0, rows.length - listHeight);
+  const clampScroll = (): void => {
+    scrollStart = Math.min(maxScrollStart(), Math.max(0, scrollStart));
+  };
+  const revealSelected = (): void => {
+    const index = rows.findIndex((row) => row.id === selectedId);
+    if (index < 0) {
+      clampScroll();
+      return;
+    }
+    if (index < scrollStart) scrollStart = index;
+    else if (index >= scrollStart + listHeight) {
+      scrollStart = index - listHeight + 1;
+    }
+    clampScroll();
+  };
+  const chooseDefaultSelection = (): void => {
+    if (rows.length === 0) {
+      selectedId = undefined;
+      scrollStart = 0;
+      return;
+    }
+    const activeIndex = rows.findIndex((row) => row.active);
+    const chosen = activeIndex >= 0 ? activeIndex : 0;
+    selectedId = rows[chosen]?.id;
+    scrollStart = Math.max(0, Math.min(maxScrollStart(), chosen));
+  };
+
   return {
-    /** Replace the cached snapshot; selection survives by id. */
+    /** Replace the cached snapshot; selection survives by stable id. */
     refresh(next: { rows: OverlayRow[]; control: TreeControlState }): void {
       rows = next.rows;
       control = next.control;
-      if (selectedId !== undefined && !rows.some((row) => row.id === selectedId)) {
+      const activeIndex = rows.findIndex((row) => row.active);
+      if (
+        selectedId !== undefined &&
+        !rows.some((row) => row.id === selectedId)
+      ) {
         selectedId = undefined;
       }
-      if (selectedId === undefined && rows.length > 0) {
-        selectedId = rows[0]?.id;
+      if (selectedId === undefined) {
+        chooseDefaultSelection();
+        manualNavigation = false;
+      } else if (!manualNavigation && activeIndex >= 0) {
+        // Automatic following keeps the active branch visible while the
+        // operator has not deliberately navigated elsewhere.
+        selectedId = rows[activeIndex]!.id;
       }
+      if (manualNavigation) clampScroll();
+      revealSelected();
     },
     rows: (): OverlayRow[] => rows,
     selected: (): OverlayRow | undefined =>
@@ -577,6 +861,11 @@ export function createWorktreeOverlayController(input: {
     },
     isDetailVisible: (): boolean => detailVisible,
     scrollStart: (): number => scrollStart,
+    /** Inform the controller how many rows the viewport currently shows. */
+    setListHeight(height: number): void {
+      listHeight = Math.max(1, Math.trunc(height));
+      clampScroll();
+    },
     /** Synchronous key boundary: the effect is queued, never overlapped. */
     handleInput(data: string): void {
       if (closed) return;
@@ -591,13 +880,27 @@ export function createWorktreeOverlayController(input: {
     async runAction(
       action: Exclude<OverlayKeyAction, "close">,
     ): Promise<void> {
-      if (action === "up" || action === "down") {
+      if (
+        action === "up" ||
+        action === "down" ||
+        action === "pageup" ||
+        action === "pagedown" ||
+        action === "home" ||
+        action === "end"
+      ) {
         const index = rows.findIndex((row) => row.id === selectedId);
-        const next = Math.min(
-          Math.max(0, index < 0 ? 0 : index + (action === "up" ? -1 : 1)),
-          Math.max(0, rows.length - 1),
-        );
+        const current = index < 0 ? 0 : index;
+        let next = current;
+        if (action === "up") next = current - 1;
+        else if (action === "down") next = current + 1;
+        else if (action === "pageup") next = current - listHeight;
+        else if (action === "pagedown") next = current + listHeight;
+        else if (action === "home") next = 0;
+        else next = rows.length - 1;
+        next = Math.min(Math.max(0, next), Math.max(0, rows.length - 1));
         selectedId = rows[next]?.id;
+        manualNavigation = true;
+        revealSelected();
         return;
       }
       if (action === "details") {
@@ -616,21 +919,24 @@ export function createWorktreeOverlayController(input: {
         );
         return;
       }
+      if (
+        action !== "pause" &&
+        action !== "resume" &&
+        action !== "abort" &&
+        action !== "steer"
+      ) {
+        return;
+      }
       const decision = resolveOverlayAction(action, row, control);
       if (!decision.ok) {
         input.ui.notify(decision.reason, "warning");
         return;
       }
-      // Revalidate the SAME id after any awaited confirm/editor.
       const stillSelected = rows.find((candidate) => candidate.id === row.id);
       if (!stillSelected) {
         input.ui.notify("The selected session is no longer live.", "warning");
         return;
       }
-      // A late callback re-check: after an awaited confirmation or editor the
-      // tree may have moved on. The action is resolved again against the
-      // CURRENT snapshot, so a stale UI callback can never pause, abort,
-      // resume or steer work that already stopped.
       const revalidate = (
         currentAction: "pause" | "resume" | "abort" | "steer",
         id: string,

@@ -9,8 +9,11 @@ import type { WorktreeView } from "./worktree-view.ts";
 import { acquireTreeScope, createTreeControlState, settleTreeScope } from "./director-tree-control.ts";
 import {
   buildOverlayRows,
+  clipToDisplayCells,
   createWorktreeOverlayController,
+  displayCellWidth,
   overlayKeyAction,
+  padToDisplayCells,
   overlayPauseRoute,
   paintOverlayLine,
   renderOverlayLines,
@@ -673,4 +676,279 @@ test("a late confirmation or editor cannot act on a changed tree", async () => {
     false,
     "a late editor delivered nothing",
   );
+});
+
+
+// ── F01: long trees, complete overlay data and display-cells ────────────────
+
+function longView(count: number) {
+  const rows = [
+    {
+      id: "root",
+      status: "✓ accepted",
+      depth: 0,
+      role: "root" as const,
+      sessionId: "s-root",
+    },
+    ...Array.from({ length: count }, (_, index) => ({
+      id: `builder-${String(index + 1).padStart(6, "0")}`,
+      status: index % 3 === 0 ? "◐ running" : "✓ accepted",
+      depth: 2,
+      role: "builder" as const,
+      sessionId: `s-builder-${index + 1}`,
+    })),
+  ];
+  return view(rows);
+}
+
+test("overlay rows preserve persisted rows beyond position 40 and merge runtime identities", () => {
+  const stored = longView(120);
+  // Simulate the old 40-row truncated view: the overlay receives the complete
+  // tree from the production snapshot path, but even a complete tree must
+  // merge runtime identities without replacing stored labels/history.
+  const runtime = [
+    {
+      key: "orch-1",
+      sessionId: "s-orch",
+      role: "orchestrator" as const,
+      phase: "running",
+      active: false,
+      depth: 0,
+    },
+    ...stored.rows
+      .filter((row) => row.node.role !== "root")
+      .map((row, index) => ({
+        key: row.node.nodeId,
+        sessionId: row.node.sessionId,
+        nodeId: row.node.nodeId,
+        role: "builder" as const,
+        phase: "running",
+        active: index === 51,
+        depth: 1,
+        parentSessionId: "s-orch",
+      })),
+  ];
+  const rows = buildOverlayRows({
+    view: stored,
+    runtime,
+    control: createTreeControlState(),
+    ownedNodeIds: ["orch-1"],
+    ownsRoot: true,
+  });
+  // 121 persisted rows + the runtime-only orchestrator row (no store row).
+  assert.equal(rows.length, stored.rows.length + 1);
+  const moved = rows.find((row) => row.id === "builder-000052");
+  assert.ok(moved);
+  assert.equal(moved.depth, 2);
+  assert.equal(moved.stored?.title, "builder-000052");
+  assert.equal(moved.kind, "nested");
+  assert.equal(moved.active, true);
+  // No duplicate fallback rows.
+  assert.equal(new Set(rows.map((row) => row.id)).size, rows.length);
+});
+
+test("a full 500-row tree projects completely while the widget default stays 40", async () => {
+  const { buildWorktreeView } = await import("./worktree-view.ts");
+  const { WORKTREE_SCHEMA_VERSION } = await import("./worktree-model.ts");
+  const nodes = [
+    {
+      version: WORKTREE_SCHEMA_VERSION,
+      rootId: "root-1",
+      nodeId: "root",
+      role: "root" as const,
+      title: "[wt] root",
+      task: "root",
+      cwd: "/work",
+      sessionId: "s-root",
+      status: "running" as const,
+      createdAt: 0,
+      updatedAt: 0,
+    },
+    ...Array.from({ length: 500 }, (_, index) => ({
+      version: WORKTREE_SCHEMA_VERSION,
+      rootId: "root-1",
+      nodeId: `builder-${String(index + 1).padStart(6, "0")}`,
+      parentNodeId: "root",
+      role: "builder" as const,
+      title: `builder ${index + 1}`,
+      task: "task",
+      cwd: "/work",
+      sessionId: `s-builder-${index + 1}`,
+      status: "accepted" as const,
+      createdAt: index + 1,
+      updatedAt: index + 1,
+    })),
+  ];
+  const compact = buildWorktreeView(nodes, { now: 100 });
+  assert.equal(compact.rows.length, 40);
+  assert.equal(compact.total, 501);
+  const full = buildWorktreeView(nodes, {
+    now: 100,
+    maxRows: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(full.rows.length, 501);
+  assert.equal(full.hidden, 0);
+  const rows = buildOverlayRows({
+    view: full,
+    runtime: [],
+    control: createTreeControlState(),
+    ownsRoot: true,
+  });
+  assert.equal(rows.length, 501);
+  assert.equal(rows[500]?.id, "builder-000500");
+});
+
+test("runtime-only rows preserve hierarchy when recording is disabled", () => {
+  const rows = buildOverlayRows({
+    view: { rows: [], total: 0, hidden: 0 } as WorktreeView,
+    runtime: [
+      {
+        key: "orch-1",
+        sessionId: "s-orch",
+        role: "orchestrator",
+        phase: "running",
+        active: true,
+        depth: 0,
+      },
+      {
+        key: "build-1",
+        sessionId: "s-build",
+        role: "builder",
+        phase: "running",
+        active: false,
+        depth: 1,
+        parentSessionId: "s-orch",
+      },
+    ],
+    control: createTreeControlState(),
+    ownedNodeIds: ["orch-1"],
+  });
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.depth, row.parentId, row.kind]),
+    [
+      ["orch-1", 0, undefined, "direct"],
+      ["build-1", 1, "orch-1", "nested"],
+    ],
+  );
+});
+
+test("paintOverlayLine reserves selection columns and never slices row content", () => {
+  const theme = { style: (text: string) => text };
+  const selected = paintOverlayLine(theme, "✓ accepted builder-2d2494", 40, {
+    selected: true,
+  });
+  assert.equal(displayCellWidth(selected), 40);
+  assert.ok(selected.startsWith("▶ ✓ accepted builder-2d2494"));
+  const plain = paintOverlayLine(theme, "✓ accepted builder-2d2494", 40, {});
+  assert.ok(plain.startsWith("  ✓ accepted builder-2d2494"));
+  const narrow = paintOverlayLine(theme, "◐ running builder-e6a664", 12, {
+    selected: true,
+  });
+  assert.equal(displayCellWidth(narrow), 12);
+  assert.ok(narrow.startsWith("▶ "));
+});
+
+test("display-cell clipping preserves Unicode, combining marks and wide glyphs", () => {
+  assert.equal(displayCellWidth("a中"), 3);
+  assert.equal(displayCellWidth("e\u0301"), 1);
+  assert.equal(displayCellWidth("⏸ paused"), 8);
+  const clipped = clipToDisplayCells("中文中文中文", 6);
+  assert.ok(displayCellWidth(clipped) <= 6 && displayCellWidth(clipped) >= 5);
+  assert.ok(clipped.endsWith("…"));
+  const padded = padToDisplayCells("中文", 5);
+  assert.equal(displayCellWidth(padded), 5);
+  const theme = { style: (text: string) => text };
+  const line = paintOverlayLine(theme, "◐ 运行中 中文 builder", 15, {
+    selected: true,
+  });
+  assert.equal(displayCellWidth(line), 15);
+  assert.ok(line.startsWith("▶ "));
+});
+
+test("scrolling reaches row 500, survives refresh and preserves manual choice", async () => {
+  const controller = createWorktreeOverlayController({
+    actions: {
+      pause: async () => "",
+      resume: async () => "",
+      abort: async () => "",
+      steer: async () => "",
+    },
+    ui: {
+      confirm: async () => true,
+      editor: async () => undefined,
+      notify: () => undefined,
+    },
+  });
+  const stored = longView(500);
+  const build = (activeId?: string) => {
+    const runtime = stored.rows
+      .filter((row) => row.node.role !== "root")
+      .map((row) => ({
+        key: row.node.nodeId,
+        sessionId: row.node.sessionId,
+        role: "builder" as const,
+        phase: "running",
+        active: activeId !== undefined && row.node.nodeId === activeId,
+        depth: 1,
+      }));
+    return buildOverlayRows({
+      view: stored,
+      runtime,
+      control: createTreeControlState(),
+      ownedNodeIds: ["builder-000500"],
+      ownsRoot: true,
+    });
+  };
+  controller.setListHeight(12);
+  controller.refresh({ rows: build("builder-000001"), control: createTreeControlState() });
+  assert.equal(controller.selected()?.id, "builder-000001");
+  controller.handleInput("\u001b[F"); // End
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(controller.selected()?.id, "builder-000500");
+  assert.ok(controller.scrollStart() > 0);
+  const scroll = controller.scrollStart();
+  // Refresh with unrelated active change keeps deliberate selection/scroll.
+  controller.refresh({ rows: build("builder-000002"), control: createTreeControlState() });
+  assert.equal(controller.selected()?.id, "builder-000500");
+  assert.equal(controller.scrollStart(), scroll);
+  // Narrow render still contains the selected last row and exact width.
+  const wideLines = renderOverlayLines({
+    header: "◐ root",
+    rows: controller.rows(),
+    selectedId: controller.selected()?.id,
+    control: createTreeControlState(),
+    width: 48,
+    maxListRows: 12,
+    scrollStart: controller.scrollStart(),
+    theme: { style: (text: string) => text },
+  });
+  assert.ok(wideLines.some((line) => line.includes("builder-000500")));
+  const lines = renderOverlayLines({
+    header: "◐ root",
+    rows: controller.rows(),
+    selectedId: controller.selected()?.id,
+    control: createTreeControlState(),
+    width: 24,
+    maxListRows: 12,
+    scrollStart: controller.scrollStart(),
+    theme: { style: (text: string) => text },
+  });
+  assert.ok(lines.every((line) => displayCellWidth(line) === 24));
+  // Automatic follow keeps the active branch visible before manual input.
+  const auto = createWorktreeOverlayController({
+    actions: {
+      pause: async () => "",
+      resume: async () => "",
+      abort: async () => "",
+      steer: async () => "",
+    },
+    ui: { confirm: async () => true, editor: async () => undefined, notify: () => undefined },
+  });
+  auto.refresh({ rows: build("builder-000001"), control: createTreeControlState() });
+  assert.equal(auto.selected()?.id, "builder-000001");
+  auto.refresh({ rows: build("builder-000400"), control: createTreeControlState() });
+  assert.equal(auto.selected()?.id, "builder-000400");
+  // Close stops further input/effects.
+  controller.handleInput("\u001b");
+  assert.equal(controller.isClosed(), true);
 });

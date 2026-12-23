@@ -1,0 +1,238 @@
+{
+  "fixture": "research-briefs-offline",
+  "version": 1,
+  "note": "Twenty varied offline Director research briefs. No provider, credentials, network or installed profile is used. Expected decisions are derived from the reviewed quality contract, not from recorded live output.",
+  "cases": [
+    {
+      "id": "R01-local-fact-answered-locally",
+      "selection": { "localFact": true },
+      "expectedMode": "off",
+      "report": { "findings": [{ "claim": "index.ts owns the settle hook", "evidence": ["index.ts:1"], "confidence": "high" }] },
+      "sources": [],
+      "expectedDecision": "accept",
+      "expectedIssues": []
+    },
+    {
+      "id": "R02-cross-file-local-exploration",
+      "selection": { "localFact": false, "crossFile": true },
+      "expectedMode": "explorer",
+      "report": { "findings": [{ "claim": "three files share the hook", "evidence": ["a.ts", "b.ts"], "confidence": "medium" }] },
+      "sources": [],
+      "expectedDecision": "accept",
+      "expectedIssues": []
+    },
+    {
+      "id": "R03-external-question-researcher",
+      "selection": { "localFact": false, "external": true, "budgetAvailable": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "SDK 1.5 supports the hook", "evidence": ["docs/page"], "confidence": "high" }],
+        "citations": ["https://docs.example.com/page"]
+      },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "SDK 1.5 supports the hook", "version": "1.5.0" }],
+      "expectedDecision": "accept",
+      "expectedIssues": []
+    },
+    {
+      "id": "R04-external-no-budget-is-off",
+      "selection": { "localFact": false, "external": true, "budgetAvailable": false },
+      "expectedMode": "off",
+      "report": { "findings": [{ "claim": "answer locally", "evidence": ["README.md"], "confidence": "low" }], "uncertainties": ["no external budget remained"] },
+      "sources": [],
+      "expectedDecision": "accept-partial",
+      "expectedIssues": [],
+      "expectedUnresolved": ["no external budget remained"]
+    },
+    {
+      "id": "R05-fabricated-citation-refines",
+      "selection": { "localFact": false, "external": true, "budgetAvailable": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "a documented behavior", "evidence": ["synthetic"], "confidence": "medium" }],
+        "citations": ["src-000000000000"]
+      },
+      "sources": [],
+      "expectedDecision": "refine",
+      "expectedIssues": ["fabricated-citation"]
+    },
+    {
+      "id": "R06-fabricated-citation-without-budget-rejects",
+      "selection": { "localFact": false, "external": true, "budgetAvailable": true },
+      "expectedMode": "researcher",
+      "used": { "calls": 10 },
+      "report": {
+        "findings": [{ "claim": "a documented behavior", "evidence": ["synthetic"], "confidence": "medium" }],
+        "citations": ["src-000000000000"]
+      },
+      "sources": [],
+      "expectedDecision": "reject",
+      "expectedIssues": ["fabricated-citation"]
+    },
+    {
+      "id": "R07-unsupported-claim-critical",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": { "findings": [{ "claim": "the cache is always fresh", "evidence": [], "confidence": "high" }] },
+      "sources": [],
+      "expectedDecision": "refine",
+      "expectedIssues": ["unsupported-claim"]
+    },
+    {
+      "id": "R08-confident-prose-one-line-not-a-pass",
+      "selection": { "localFact": false, "crossFile": true },
+      "expectedMode": "explorer",
+      "report": {
+        "findings": [{ "claim": "this definitely proves the row is complete", "evidence": ["single line"], "confidence": "high" }],
+        "uncertainties": ["nested rows were not checked"]
+      },
+      "sources": [],
+      "expectedDecision": "accept-partial",
+      "expectedIssues": ["persuasive-unsupported"],
+      "expectedUnresolved": ["nested rows were not checked"]
+    },
+    {
+      "id": "R09-duplicate-mirror-counted-once",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "mirror repeats the docs", "evidence": ["docs/page"], "confidence": "medium" }],
+        "citations": ["https://docs.example.com/page"]
+      },
+      "sources": [
+        { "url": "https://docs.example.com/page", "body": "same observed body" },
+        { "url": "https://mirror.example.com/page", "body": "same observed body" }
+      ],
+      "expectedDecision": "accept-partial",
+      "expectedIssues": ["duplicate-source"]
+    },
+    {
+      "id": "R10-version-conflict-blocks",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": { "findings": [{ "claim": "version guidance differs", "evidence": ["docs/page"], "confidence": "medium" }] },
+      "sources": [
+        { "url": "https://docs.example.com/page", "body": "v1 behavior", "version": "1.5.0" },
+        { "url": "https://docs.example.com/page", "body": "v2 behavior", "version": "1.6.0" }
+      ],
+      "expectedDecision": "refine",
+      "expectedIssues": ["version-conflict"]
+    },
+    {
+      "id": "R11-inaccessible-reference-disclosed",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": { "findings": [{ "claim": "one source confirmed", "evidence": ["docs/page"], "confidence": "medium" }] },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content" }],
+      "references": [{ "kind": "inaccessible", "text": "benchmark page", "reason": "404" }],
+      "expectedDecision": "accept-partial",
+      "expectedIssues": ["inaccessible-evidence"]
+    },
+    {
+      "id": "R12-outdated-sdk-guidance-blocks",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "currentSdkVersion": "1.9.1",
+      "report": { "findings": [{ "claim": "old SDK guidance", "evidence": ["docs/page"], "confidence": "low" }] },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "old guidance", "version": "1.5.0" }],
+      "expectedDecision": "refine",
+      "expectedIssues": ["outdated-guidance"]
+    },
+    {
+      "id": "R13-uncertainty-stays-open",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "partially checked", "evidence": ["docs/page"], "confidence": "medium" }],
+        "uncertainties": ["the second benchmark could not be read"]
+      },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content" }],
+      "expectedDecision": "accept-partial",
+      "expectedIssues": [],
+      "expectedUnresolved": ["the second benchmark could not be read"]
+    },
+    {
+      "id": "R14-clean-external-report-accepted",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "documented behavior matches", "evidence": ["docs/page", "docs/page#section"], "confidence": "high" }],
+        "citations": ["https://docs.example.com/page"]
+      },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "exact matching content", "version": "1.5.0" }],
+      "currentSdkVersion": "1.5.0",
+      "expectedDecision": "accept",
+      "expectedIssues": []
+    },
+    {
+      "id": "R15-director-accepts-partial-with-rationale",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "checked against one source", "evidence": ["docs/page"], "confidence": "medium" }],
+        "uncertainties": ["one noncritical benchmark missing"]
+      },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content" }],
+      "director": { "accept": true, "partialCoverageRationale": "the missing benchmark is noncritical for this milestone" },
+      "expectedDecision": "accept-partial",
+      "expectedIssues": [],
+      "expectedUnresolved": ["one noncritical benchmark missing"]
+    },
+    {
+      "id": "R16-director-requests-refinement",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": { "findings": [{ "claim": "one source read", "evidence": ["docs/page"], "confidence": "medium" }] },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content" }],
+      "director": { "requestRefinement": "check the second benchmark" },
+      "expectedDecision": "refine",
+      "expectedIssues": []
+    },
+    {
+      "id": "R17-director-rejects-untrusted-report",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": { "findings": [{ "claim": "unverified conclusion", "evidence": ["docs/page"], "confidence": "medium" }] },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content" }],
+      "director": { "reject": true, "partialCoverageRationale": "the source scope does not match the question" },
+      "expectedDecision": "reject",
+      "expectedIssues": []
+    },
+    {
+      "id": "R18-strict-budget-clamp",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "budget": { "tier": "deep", "requested": { "calls": 500, "tokens": 1000 }, "inherited": { "calls": 2, "ms": 100 } },
+      "report": { "findings": [{ "claim": "bounded call", "evidence": ["docs/page"], "confidence": "low" }] },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content" }],
+      "expectedBudget": { "calls": 2, "ms": 100 },
+      "expectedDecision": "accept",
+      "expectedIssues": []
+    },
+    {
+      "id": "R19-multiple-gaps-prioritize-refine",
+      "selection": { "localFact": false, "external": true },
+      "expectedMode": "researcher",
+      "report": {
+        "findings": [{ "claim": "multi gap report", "evidence": [], "confidence": "high" }],
+        "citations": ["src-000000000000"]
+      },
+      "sources": [{ "url": "https://docs.example.com/page", "body": "content", "version": "1.5.0" }],
+      "currentSdkVersion": "1.6.0",
+      "expectedDecision": "refine",
+      "expectedIssues": ["fabricated-citation", "unsupported-claim", "outdated-guidance"]
+    },
+    {
+      "id": "R20-empty-uncertainty-clean-accept",
+      "selection": { "localFact": false, "crossFile": true },
+      "expectedMode": "explorer",
+      "report": {
+        "findings": [{ "claim": "local behavior verified across files", "evidence": ["a.ts", "b.ts"], "confidence": "high" }],
+        "alternatives": [],
+        "uncertainties": []
+      },
+      "sources": [],
+      "expectedDecision": "accept",
+      "expectedIssues": []
+    }
+  ]
+}

@@ -20,6 +20,11 @@ import {
 import { canonicalProjectJson } from "./director-project.ts";
 import type { DirectorProjectRecord } from "./director-project.ts";
 import {
+  restoreProjectEvaluation,
+  type CorrectiveHistoryEntry,
+  type ProjectEvaluation,
+} from "./project-evaluation.ts";
+import {
   approveMilestone,
   beginOrchestrator,
   beginPlanner,
@@ -416,12 +421,31 @@ export type DirectorSupervisorEvent =
       at: number;
     }
   | {
+      /**
+       * A predecessor Orchestrator's terminal report was recovered from its
+       * saved session after the row had already been failed. The receipt is
+       * independently validated; this transition re-binds the exact attempt
+       * and consumes the report instead of discarding it on a retry.
+       */
+      type: "predecessor_report_reconciled";
+      ref: string;
+      attemptId: string;
+      turnToken: string;
+      nativeRunId: string;
+      receipt: NonNullable<DirectorMilestone["nativeReceipt"]>;
+      report: WorkflowReport;
+      cursor?: string;
+      at: number;
+    }
+  | {
       /** A retained Orchestrator still owns nested work for this row. */
       type: "waiting_observed";
       ref: string;
       waitingFor: string;
       nativeRunId?: string;
       attemptId?: string;
+      /** Start of a bounded reconciliation window; absent clears it. */
+      waitingSince?: number;
       at: number;
     }
   | {
@@ -477,6 +501,16 @@ export type DirectorSupervisorEvent =
       at: number;
     }
   | {
+      /** Phase-only warm pause; rows, operation and pending decision stay. */
+      type: "run_paused";
+      at: number;
+    }
+  | {
+      /** Phase-only warm resume after every suspended owner resumed. */
+      type: "run_phase_resumed";
+      at: number;
+    }
+  | {
       type: "run_aborted";
       reason: string;
       at: number;
@@ -485,6 +519,13 @@ export type DirectorSupervisorEvent =
       type: "run_finalized";
       /** Derived from the ledger; a skipped milestone can never be complete. */
       outcome: "complete" | "incomplete";
+      at: number;
+    }
+  | {
+      /** Durable integrated evaluation outcome for the current candidate. */
+      type: "evaluation_recorded";
+      evaluation: ProjectEvaluation;
+      correctiveHistory?: CorrectiveHistoryEntry[];
       at: number;
     }
   | {
@@ -1245,6 +1286,76 @@ export function reduceDirectorSupervisor(
             });
       return changed({ ...record, run });
     }
+    case "predecessor_report_reconciled": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}`,
+        );
+      }
+      if (
+        row.currentAttemptId !== undefined &&
+        row.currentAttemptId !== event.attemptId
+      ) {
+        return refusal(
+          "stale_attempt",
+          `the row is bound to ${row.currentAttemptId}, not ${event.attemptId}`,
+        );
+      }
+      const {
+        pause: _pause,
+        waitingFor: _waiting,
+        waitingSince: _waitingSince,
+        endedAt: _ended,
+        ...rowRest
+      } = row;
+      void _pause;
+      void _waiting;
+      void _waitingSince;
+      void _ended;
+      const patched: DirectorRun = {
+        ...record.run,
+        // The recovered proof resolves the failure pause for this row.
+        phase: record.run.phase === "paused" ? "running" : record.run.phase,
+        rows: record.run.rows.map((candidate) =>
+          candidate.ref === event.ref
+            ? {
+                ...rowRest,
+                status: "orchestrator" as const,
+                lastReport: event.report,
+                nativeReceipt: event.receipt,
+                nativeOrchestratorRunId: event.nativeRunId,
+                currentAttemptId: event.attemptId,
+                currentTurnToken: event.turnToken,
+                consumedTurnToken: event.turnToken,
+                ...(event.cursor === undefined
+                  ? {}
+                  : { settlementCursor: event.cursor }),
+              }
+            : candidate,
+        ),
+        updatedAt: event.at,
+      };
+      const run = recordAttemptOutcome(patched, event.ref, {
+        attemptId: event.attemptId,
+        outcome: "reported",
+      });
+      const hold =
+        record.hold?.kind === "recoverable_failure" &&
+        record.hold.ref === event.ref
+          ? undefined
+          : record.hold;
+      return changed({ ...record, run, hold });
+    }
     case "waiting_observed": {
       const row = record.run.rows.find(
         (candidate) => candidate.ref === event.ref,
@@ -1261,8 +1372,31 @@ export function reduceDirectorSupervisor(
           : row.attempts.find(
               (attempt) => attempt.attemptId === event.attemptId,
             );
+      const latestAttemptId =
+        row.currentAttemptId ?? row.attempts.at(-1)?.attemptId;
+      if (
+        event.attemptId !== undefined &&
+        latestAttemptId !== undefined &&
+        event.attemptId !== latestAttemptId
+      ) {
+        return refusal(
+          "stale_attempt",
+          `waiting observation for attempt ${event.attemptId} is superseded by ${latestAttemptId}`,
+        );
+      }
+      if (
+        event.nativeRunId !== undefined &&
+        row.nativeOrchestratorRunId !== undefined &&
+        event.nativeRunId !== row.nativeOrchestratorRunId
+      ) {
+        return refusal(
+          "stale_native_run",
+          `waiting observation for native run ${event.nativeRunId} cannot overwrite ${row.nativeOrchestratorRunId}`,
+        );
+      }
       const sameWait =
         row.waitingFor === event.waitingFor &&
+        row.waitingSince === event.waitingSince &&
         (event.nativeRunId === undefined ||
           row.nativeOrchestratorRunId === event.nativeRunId) &&
         (event.attemptId === undefined ||
@@ -1275,6 +1409,7 @@ export function reduceDirectorSupervisor(
             ? {
                 ...candidate,
                 waitingFor: event.waitingFor,
+              waitingSince: event.waitingSince,
                 ...(event.nativeRunId === undefined
                   ? {}
                   : { nativeOrchestratorRunId: event.nativeRunId }),
@@ -1630,6 +1765,22 @@ export function reduceDirectorSupervisor(
               ]),
         ],
       );
+    }
+    case "run_paused": {
+      const transition = directorCommandTransition(record.run, "pause", event.at);
+      if (!transition.ok) return refusal("state", transition.reason);
+      if (transition.value === record.run) return unchanged(record);
+      return changed({ ...record, run: transition.value });
+    }
+    case "run_phase_resumed": {
+      const transition = directorCommandTransition(
+        record.run,
+        "resume-phase",
+        event.at,
+      );
+      if (!transition.ok) return refusal("state", transition.reason);
+      if (transition.value === record.run) return unchanged(record);
+      return changed({ ...record, run: transition.value });
     }
     case "run_replaced": {
       if (record.activeOperation) {
@@ -2079,9 +2230,27 @@ export function reduceDirectorSupervisor(
           `milestone ${open[0]?.ref ?? "?"} is still unresolved`,
         );
       }
-      const derived = record.run.rows.every((row) => row.status === "accepted")
-        ? "complete"
-        : "incomplete";
+      const allAccepted = record.run.rows.every(
+        (row) => row.status === "accepted",
+      );
+      const needsEvaluation =
+        record.run.projectEvaluation !== undefined ||
+        (record.run.project?.goal.successCriteria?.length ?? 0) > 0;
+      if (allAccepted && needsEvaluation) {
+        if (record.run.projectEvaluation === undefined) {
+          return refusal(
+            "evaluation_required",
+            "integrated project evaluation has not been recorded",
+          );
+        }
+        if (record.run.projectEvaluation.state !== "complete") {
+          return refusal(
+            "evaluation_incomplete",
+            "the current integrated evaluation is incomplete; corrective work or an explicit decision is required",
+          );
+        }
+      }
+      const derived = allAccepted ? "complete" : "incomplete";
       if (event.outcome !== derived) {
         return refusal(
           "outcome_mismatch",
@@ -2095,6 +2264,24 @@ export function reduceDirectorSupervisor(
           ...record.run,
           phase: derived,
           currentRef: undefined,
+          updatedAt: event.at,
+        },
+      });
+    }
+    case "evaluation_recorded": {
+      const evaluation = restoreProjectEvaluation(event.evaluation);
+      if (!evaluation) return refusal("invalid", "the evaluation record is malformed");
+      const history = [...(record.run.evaluationHistory ?? []), evaluation].slice(-20);
+      return changed({
+        ...record,
+        run: {
+          ...record.run,
+          projectEvaluation: evaluation,
+          evaluationHistory: history,
+          ...(event.correctiveHistory === undefined
+            ? {}
+            : { correctiveHistory: event.correctiveHistory.slice(-100) }),
+          evaluationAttempts: (record.run.evaluationAttempts ?? 0) + 1,
           updatedAt: event.at,
         },
       });

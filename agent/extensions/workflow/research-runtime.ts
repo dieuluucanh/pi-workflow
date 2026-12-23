@@ -91,6 +91,8 @@ export interface ResearchRuntimeOptions {
   generation?: () => number;
   /** Deliver one semantic wake through the existing decision path. */
   wake?: (input: { operation: ResearchOperation; wakeId: string }) => void;
+  /** Read back durable entries so a silently lost append cannot admit/settle. */
+  readback?: () => readonly unknown[];
   maxRounds?: number;
 }
 
@@ -190,12 +192,41 @@ export function createResearchRuntime(
 
   const append = (operation: ResearchOperation): boolean => {
     if (typeof options.appendEntry !== "function") return false;
+    const data = {
+      version: RESEARCH_RUNTIME_VERSION,
+      operation,
+    };
     try {
-      options.appendEntry(RESEARCH_OPERATION_ENTRY, {
-        version: RESEARCH_RUNTIME_VERSION,
-        operation,
-      });
-      return true;
+      options.appendEntry(RESEARCH_OPERATION_ENTRY, data);
+    } catch {
+      return false;
+    }
+    if (typeof options.readback !== "function") return true;
+    try {
+      const entries = options.readback();
+      if (!Array.isArray(entries)) return false;
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const entry = entries[index] as {
+          type?: string;
+          customType?: string;
+          data?: { version?: unknown; operation?: ResearchOperation };
+        };
+        if (!entry) continue;
+        const isCustom =
+          entry.customType === RESEARCH_OPERATION_ENTRY ||
+          (entry.type === "custom" && entry.customType === RESEARCH_OPERATION_ENTRY);
+        if (!isCustom) continue;
+        const op = entry.data?.operation;
+        if (
+          entry.data?.version === RESEARCH_RUNTIME_VERSION &&
+          op?.id === operation.id &&
+          op.phase === operation.phase &&
+          op.updatedAt === operation.updatedAt
+        ) {
+          return true;
+        }
+      }
+      return false;
     } catch {
       return false;
     }

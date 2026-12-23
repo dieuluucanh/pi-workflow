@@ -122,6 +122,7 @@
     "orchestrator-evidence.ts",
     "orchestrator-host-admission.ts",
     "orchestrator-mission.ts",
+    "orchestrator-obligations.ts",
     "orchestrator-model-plan.ts",
     "orchestrator-operator.ts",
     "orchestrator-report.ts",

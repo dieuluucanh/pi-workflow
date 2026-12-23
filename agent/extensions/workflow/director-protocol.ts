@@ -1118,10 +1118,14 @@ export function recentActivityLines(
     .slice(-Math.max(1, limit));
 }
 
-export function readChildLastAssistant(
+/**
+ * The newest assistant message persisted by a child session. This is the raw
+ * record (content, stopReason, errorMessage), not a display string: callers
+ * decide whether they need text or failure facts.
+ */
+function readChildLastAssistantMessage(
   sessionFile: string | undefined,
-  maxChars = 2_000,
-): string | undefined {
+): Record<string, unknown> | undefined {
   if (!sessionFile) return undefined;
   let fd: number | undefined;
   try {
@@ -1147,20 +1151,7 @@ export function readChildLastAssistant(
       if (!isRecord(entry) || entry.type !== "message") continue;
       const message = entry.message;
       if (!isRecord(message) || message.role !== "assistant") continue;
-      const content = message.content;
-      let text = "";
-      if (typeof content === "string") {
-        text = content;
-      } else if (Array.isArray(content)) {
-        text = content
-          .filter(isRecord)
-          .filter((part) => part.type === "text" && typeof part.text === "string")
-          .map((part) => String(part.text))
-          .join("\n");
-      }
-      const clean = sanitizeAssistantText(text, maxChars);
-      if (!clean) continue;
-      return clean;
+      return message;
     }
     return undefined;
   } catch {
@@ -1174,5 +1165,61 @@ export function readChildLastAssistant(
       }
     }
   }
+}
+
+function assistantMessageText(
+  message: Record<string, unknown>,
+  maxChars: number,
+): string {
+  const content = message.content;
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
+      .filter(isRecord)
+      .filter((part) => part.type === "text" && typeof part.text === "string")
+      .map((part) => String(part.text))
+      .join("\n");
+  }
+  return sanitizeAssistantText(text, maxChars);
+}
+
+export function readChildLastAssistant(
+  sessionFile: string | undefined,
+  maxChars = 2_000,
+): string | undefined {
+  const message = readChildLastAssistantMessage(sessionFile);
+  if (!message) return undefined;
+  const clean = assistantMessageText(message, maxChars);
+  return clean || undefined;
+}
+
+/**
+ * The child's last assistant turn ended in a provider error. This is a
+ * resumable failure fact, not a lost child: the Director classifies it with
+ * the shared failure vocabulary instead of inventing `tracking_lost`.
+ */
+export function readChildLastAssistantError(
+  sessionFile: string | undefined,
+): { message: string; stopReason?: string; at?: number } | undefined {
+  const message = readChildLastAssistantMessage(sessionFile);
+  if (!message) return undefined;
+  const stopReason =
+    typeof message.stopReason === "string" ? message.stopReason : undefined;
+  const errorMessage =
+    typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
+  if (stopReason !== "error" && !errorMessage) return undefined;
+  const text =
+    errorMessage || assistantMessageText(message, 2_000) || "the provider returned an error";
+  const at =
+    typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
+      ? message.timestamp
+      : undefined;
+  return {
+    message: text,
+    ...(stopReason === undefined ? {} : { stopReason }),
+    ...(at === undefined ? {} : { at }),
+  };
 }
 

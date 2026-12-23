@@ -19,6 +19,7 @@ import {
   parseWorkflowReport,
   parseDirectorCommitRequest,
   readChildLastAssistant,
+  readChildLastAssistantError,
   recentActivityLines,
   validateNativeRunProof,
   isDuplicateTerminalReport,
@@ -263,6 +264,55 @@ test("readChildLastAssistant returns the newest assistant text", () => {
     assert.equal(readChildLastAssistant(undefined), undefined);
     assert.equal(readChildLastAssistant(path.join(dir, "missing.jsonl")), undefined);
     assert.equal(readChildLastAssistant(file, 3), "sec");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readChildLastAssistantError reports a provider error, not an empty turn", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dp-error-"));
+  const file = path.join(dir, "child.jsonl");
+  try {
+    fs.writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            errorMessage: "Connection error.: getaddrinfo ENOTFOUND opencode.ai",
+            timestamp: 1234,
+          },
+        }),
+      ].join("\n"),
+    );
+    assert.deepEqual(readChildLastAssistantError(file), {
+      message: "Connection error.: getaddrinfo ENOTFOUND opencode.ai",
+      stopReason: "error",
+      at: 1234,
+    });
+    assert.equal(
+      readChildLastAssistantError(undefined),
+      undefined,
+    );
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "ordinary answer" }],
+          stopReason: "stop",
+        },
+      }),
+    );
+    assert.equal(
+      readChildLastAssistantError(file),
+      undefined,
+      "a normal assistant turn is not a provider error",
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -341,3 +341,72 @@ test("a partial native result still asks exactly one result decision", () => {
   // A duplicate observation is the same single decision, never a second one.
   assert.deepEqual(nextDirectorProgression(row), first);
 });
+
+
+test("F10: explicit goal criteria require a durable integrated evaluation before completion", () => {
+  const base = record();
+  const accepted = {
+    ...base,
+    run: {
+      ...base.run,
+      project: {
+        projectId: "p",
+        version: 1 as const,
+        goal: {
+          revision: 1,
+          statement: "ship the product",
+          constraints: [],
+          successCriteria: ["integrated login works"],
+          exclusions: [],
+          priorities: [],
+          unresolvedDecisions: [],
+          digest: "g",
+          actor: "human" as const,
+          source: "approval/1",
+          at: 1,
+          id: "goal-1",
+        },
+        goalHistory: [],
+        roadmap: { path: "/w/r.md", digest: "h", milestoneIds: [], dependencies: {} },
+        approval: { decisionId: "d", planHash: "h", approvedAt: 1 },
+        contractor: { principal: "human", operations: [], limits: {} },
+      },
+      rows: base.run.rows.map((row) => ({ ...row, status: "accepted" as const })),
+    },
+  } as unknown as DirectorSupervisorRecord;
+  assert.deepEqual(nextDirectorProgression(accepted), { kind: "evaluate_project" });
+  const completed = {
+    ...accepted,
+    run: {
+      ...accepted.run,
+      projectEvaluation: {
+        version: 1 as const,
+        candidate: { projectRevision: 1, workspace: "/w", candidateDigest: "c" },
+        at: 2,
+        state: "complete" as const,
+        criteria: [],
+        evidence: [],
+        outcomes: {},
+        summary: { verified: 1, failed: 0, unknown: 0, unsupported: 0, waived: 0 },
+        gaps: [],
+      },
+    },
+  } as unknown as DirectorSupervisorRecord;
+  assert.deepEqual(nextDirectorProgression(completed), {
+    kind: "finalize",
+    outcome: "complete",
+  });
+  // An incomplete evaluation never finalizes successfully.
+  const incomplete = {
+    ...accepted,
+    run: {
+      ...accepted.run,
+      projectEvaluation: {
+        ...completed.run.projectEvaluation!,
+        state: "incomplete" as const,
+        gaps: [{ criterionId: "goal-1", outcome: "unknown" as const, text: "x" }],
+      },
+    },
+  } as unknown as DirectorSupervisorRecord;
+  assert.deepEqual(nextDirectorProgression(incomplete), { kind: "evaluate_project" });
+});

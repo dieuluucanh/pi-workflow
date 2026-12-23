@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 import {
   ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION,
@@ -22,7 +25,10 @@ import {
   recordFailureIfCurrent,
   recordReport,
   recordReportIfCurrent,
+  acceptanceCheckUnavailableReason,
+  parseAcceptanceCheck,
   restoreOrchestratorRun,
+  restoreOrchestratorRunOutcome,
   runAcceptsNewStart,
   runRowsSettled,
   setRowAcceptanceChecklist,
@@ -1969,4 +1975,220 @@ test("run: an acceptance command that cannot execute is refused at admission", (
     now: 1,
   });
   assert.equal(runnable.rows[0]?.acceptance?.items.length, 1);
+});
+
+
+// ── F02: lossless ledger restoration with structural vs availability split ──
+
+function elevenRowLedger(program = "python") {
+  const runId = "run-f02";
+  const rows = Array.from({ length: 11 }, (_, index) => {
+    const ref = String(index + 1);
+    const attemptId = `a-${ref}`;
+    const revision = 3;
+    return {
+      ref,
+      text: `row ${ref}`,
+      ...(index > 0 ? { dependsOn: [String(index)] } : {}),
+      revision,
+      attempts: [
+        {
+          attemptId,
+          kind: "fresh",
+          instruction: "go",
+          startedAt: index + 1,
+          endedAt: index + 2,
+          outcome: "reported",
+          report: {
+            runId,
+            rowRef: ref,
+            attemptId,
+            revision: 2,
+            recordedAt: index + 2,
+          },
+        },
+      ],
+      lastReport: `report ${ref}`,
+      lastReportAt: index + 2,
+      acceptance: {
+        status: "accepted",
+        items: [
+          {
+            id: "tests",
+            text: "the test suite passes",
+            state: "satisfied",
+            check: {
+              kind: "command",
+              argv: [program, "--test", `tests/suite-${ref}.test.ts`],
+              exitCode: 0,
+            },
+          },
+        ],
+        evidence: [`check tests: command \`${program} --test\` exited 0`],
+        acceptedAt: 10 + index,
+        acceptedRevision: 2,
+        acceptedAttemptId: attemptId,
+        decision: {
+          kind: "parent_review",
+          decidedAt: 10 + index,
+          validatedRevision: 2,
+          attemptId,
+          reviews: [],
+          machine: {
+            required: 1,
+            satisfied: 1,
+            pending: 0,
+            coverageComplete: true,
+            coverageObserved: true,
+          },
+        },
+      },
+      contract: {
+        hardConstraints: [`constraint-${ref}`],
+        forbiddenTools: ["write tool"],
+        shellQuarantine: false,
+        commitPolicy: "never",
+      },
+    };
+  });
+  return {
+    schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
+    runId,
+    title: "F02 ledger",
+    phase: "completed",
+    rows,
+    createdAt: 1,
+    updatedAt: 100,
+  };
+}
+
+test("F02: missing executable restores all 11 rows, evidence and decisions losslessly", () => {
+  const snapshot = elevenRowLedger("python");
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = "";
+    const outcome = restoreOrchestratorRunOutcome(snapshot);
+    assert.equal(outcome.kind, "restored");
+    if (outcome.kind !== "restored") return;
+    assert.equal(outcome.run.rows.length, 11);
+    assert.deepEqual(
+      outcome.run.rows.map((row) => row.ref),
+      ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"],
+    );
+    assert.equal(outcome.run.phase, "completed");
+    for (const [index, row] of outcome.run.rows.entries()) {
+      assert.equal(row.acceptance.items.length, 1);
+      assert.equal(row.acceptance.items[0]?.text, "the test suite passes");
+      assert.deepEqual(row.acceptance.items[0]?.check, {
+        kind: "command",
+        argv: ["python", "--test", `tests/suite-${index + 1}.test.ts`],
+        exitCode: 0,
+      });
+      assert.match(String(row.acceptance.items[0]?.unavailableReason), /python/);
+      assert.equal(row.acceptance.evidence.length, 1);
+      assert.equal(row.acceptance.acceptedAttemptId, `a-${index + 1}`);
+      assert.equal(row.acceptance.decision?.attemptId, `a-${index + 1}`);
+      assert.equal(row.attempts[0]?.attemptId, `a-${index + 1}`);
+      assert.equal(row.attempts[0]?.report?.rowRef, String(index + 1));
+      assert.deepEqual(row.contract.hardConstraints, [`constraint-${index + 1}`]);
+      if (index > 0) assert.deepEqual(row.dependsOn, [String(index)]);
+    }
+  } finally {
+    process.env.PATH = savedPath;
+  }
+});
+
+test("F02: restoring after the executable returns clears the unavailable diagnostic", () => {
+  const snapshot = elevenRowLedger("python");
+  const savedPath = process.env.PATH;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-f02-bin-"));
+  try {
+    fs.writeFileSync(path.join(root, "python"), "#!/bin/sh\nexit 0\n", "utf8");
+    process.env.PATH = root;
+    const restored = restoreOrchestratorRun(snapshot);
+    assert.ok(restored);
+    assert.equal(restored.rows.length, 11);
+    assert.equal(restored.rows[0]?.acceptance.items[0]?.unavailableReason, undefined);
+  } finally {
+    process.env.PATH = savedPath;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F02: quoting, explicit paths, local scripts and Windows extensions are understood", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-f02-tools-"));
+  try {
+    const spacedDir = path.join(root, "my tools");
+    fs.mkdirSync(spacedDir, { recursive: true });
+    const tool = path.join(spacedDir, process.platform === "win32" ? "check.cmd" : "check");
+    fs.writeFileSync(tool, "echo ok\n", "utf8");
+    const quoted = `"${tool.replace(/\\/g, "/")}" --flag`;
+    const parsed = parseAcceptanceCheck(
+      { kind: "command", match: quoted, exitCode: 0 },
+      { requireExecutable: true },
+    );
+    assert.equal(parsed?.kind, "command");
+    assert.equal(
+      acceptanceCheckUnavailableReason(parsed, root),
+      undefined,
+      "quoted explicit executable path resolves",
+    );
+    const script = path.join(root, "local.sh");
+    fs.writeFileSync(script, "#!/bin/sh\nexit 0\n", "utf8");
+    const explicit = parseAcceptanceCheck(
+      { kind: "command", argv: [script, "--flag"], exitCode: 0 },
+      { requireExecutable: true, cwd: root },
+    );
+    assert.equal(explicit?.kind, "command");
+    // A relative explicit path resolves against the declared working dir.
+    const relative = path.relative(root, script);
+    const relativeParsed = parseAcceptanceCheck(
+      { kind: "command", argv: [relative], exitCode: 0 },
+      { requireExecutable: true, cwd: root },
+    );
+    assert.equal(relativeParsed?.kind, "command");
+    // Missing executable is still refused at admission.
+    assert.throws(
+      () =>
+        parseAcceptanceCheck(
+          { kind: "command", argv: ["definitely-missing-tool-f02"], exitCode: 0 },
+          { requireExecutable: true },
+        ),
+      /not an executable command/,
+    );
+    // Structural restore keeps it instead of dropping the row.
+    const structural = parseAcceptanceCheck(
+      { kind: "command", argv: ["definitely-missing-tool-f02", "--x"], exitCode: 0 },
+      { requireExecutable: false },
+    );
+    assert.deepEqual(structural, {
+      kind: "command",
+      argv: ["definitely-missing-tool-f02", "--x"],
+      exitCode: 0,
+    });
+    assert.match(
+      String(acceptanceCheckUnavailableReason(structural, root)),
+      /not available/,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F02: a malformed row in a multi-row ledger makes the run unreadable, never partial", () => {
+  const snapshot = elevenRowLedger("python");
+  (snapshot.rows[2] as { revision: number }).revision = -1;
+  assert.equal(restoreOrchestratorRun(snapshot), undefined);
+  const outcome = restoreOrchestratorRunOutcome(snapshot);
+  assert.equal(outcome.kind, "unreadable");
+});
+
+test("F02: legacy v2 ledger with a persisted command check still restores", () => {
+  const snapshot = elevenRowLedger("python");
+  (snapshot as { schemaVersion: number }).schemaVersion =
+    ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION + 1;
+  const restored = restoreOrchestratorRun(snapshot);
+  assert.ok(restored);
+  assert.equal(restored.rows.length, 11);
+  assert.equal(restored.rows[0]?.acceptance.items[0]?.check?.kind, "command");
 });

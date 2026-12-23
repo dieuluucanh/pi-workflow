@@ -229,6 +229,29 @@ test("controller: a recovery pause keeps the failed child warm and resume mints 
   assert.match(String(c.state().turnToken), /^a1\.2$/);
 });
 
+test("controller: waiting resume preserves the exact attempt and turn token", () => {
+  let clock = 0;
+  const c = createDirectorChildController({ now: () => clock });
+  assert.equal(
+    c.begin("orchestrator", "m1", { attemptId: "1-orchestrator-1", turnToken: "1-orchestrator-1.1" }).ok,
+    true,
+  );
+  assert.equal(c.markStarted().ok, true);
+  clock = 5;
+  assert.equal(c.markPaused().ok, true);
+  clock = 6;
+  assert.equal(c.markResumedWaiting().ok, true);
+  assert.equal(c.state().phase, "running");
+  assert.equal(c.state().attemptId, "1-orchestrator-1");
+  assert.equal(
+    c.state().turnToken,
+    "1-orchestrator-1.1",
+    "the existing admitted turn token is preserved",
+  );
+  const refused = createDirectorChildController().markResumedWaiting();
+  assert.equal(refused.ok, false, "only a paused child can be waiting-resumed");
+});
+
 test("question batches and feedback rounds are unbounded observations", () => {
   let clock = 0;
   const c = createDirectorChildController({

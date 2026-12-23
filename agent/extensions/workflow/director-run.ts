@@ -27,6 +27,11 @@ import {
   restoreRoadmapLog,
   type DirectorRoadmapLog,
 } from "./director-roadmap.ts";
+import {
+  restoreProjectEvaluation,
+  type CorrectiveHistoryEntry,
+  type ProjectEvaluation,
+} from "./project-evaluation.ts";
 
 /**
  * v2 adds per-attempt durable identity and turn tokens, and restores the
@@ -65,17 +70,24 @@ export type DirectorRootStatus = "running" | "paused" | "reported";
 /**
  * The root worktree row's status projection.
  *
- * Only the durable run phase may mark the root paused: a pause scoped to the
- * direct child (or any nested session) leaves the root running. `childPhase`
- * is accepted because the caller already has it, but it never promotes the
- * root; a completed run with no bound child is reported instead.
+ * The durable run phase marks the root paused only when no owned descendant is
+ * still executing; a pause scoped to the direct child (or any nested session)
+ * leaves the root running. `childPhase` is accepted because the caller already
+ * has it, but it never promotes the root; a completed run with no bound child
+ * is reported instead.
  */
 export function directorRootStatus(input: {
   runPhase: DirectorRunPhase | string;
   childPresent: boolean;
   childPhase?: string;
+  /** True while any owned descendant is executing or retained as work. */
+  activeDescendants?: boolean;
 }): DirectorRootStatus {
-  if (input.runPhase === "paused") return "paused";
+  // A durable pause is only shown when nothing below the root is executing.
+  // Otherwise the root would claim a stop that the nested tree contradicts.
+  if (input.runPhase === "paused") {
+    return input.activeDescendants === true ? "running" : "paused";
+  }
   // A terminal run is reported even with no live child. `incomplete` and
   // `interrupted` are terminal too: painting them `running` claims work that
   // does not exist.
@@ -186,6 +198,8 @@ export interface DirectorMilestone {
   needsRevalidation?: { revisionId: string; at: number };
   /** Host-recorded waiting reason; never inferred from silence. */
   waitingFor?: string;
+  /** When the current waiting/reconciliation window started (bounded). */
+  waitingSince?: number;
   /**
    * Release state for a child whose custody could not be verified. Present
    * only while the milestone's owned descendant may still write; cleared by a
@@ -272,6 +286,13 @@ export interface DirectorRun {
   currentRef?: string;
   /** Run-level review entitlement captured at start; never live-flipped. */
   reviewRequired?: boolean;
+  /** Durable integrated project evaluation (F10). */
+  projectEvaluation?: ProjectEvaluation;
+  /** Bounded append-only evaluation history. */
+  evaluationHistory?: ProjectEvaluation[];
+  /** Bounded corrective-work history for gap dedupe/exhaustion. */
+  correctiveHistory?: CorrectiveHistoryEntry[];
+  evaluationAttempts?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -476,7 +497,12 @@ export function retryDirectorRow(
   delete rest.consumedTurnToken;
   delete rest.settlementCursor;
   delete rest.orchestratorRunId;
+  delete rest.nativeOrchestratorRunId;
+  delete rest.orchestratorNodeId;
+  delete rest.nativeReceipt;
+  delete rest.lastFailure;
   delete rest.pause;
+  delete rest.waitingSince;
   return {
     ok: true,
     value: {
@@ -573,12 +599,14 @@ export function readmitForReview(
         const {
           endedAt: _ended,
           waitingFor: _waiting,
+          waitingSince: _waitingSince,
           openQuestion: _open,
           pause: _pause,
           ...rest
         } = current;
         void _ended;
         void _waiting;
+        void _waitingSince;
         void _open;
         void _pause;
         return {
@@ -1106,13 +1134,15 @@ export function beginOrchestrator(
         settlementCursor: undefined,
         consumedTurnToken: undefined,
         needsRevalidation: undefined,
-        ...(input.nodeId === undefined
-          ? {}
-          : { orchestratorNodeId: input.nodeId }),
+        waitingFor: undefined,
+        waitingSince: undefined,
+        nativeReceipt: undefined,
+        lastFailure: undefined,
+        // A new attempt is a new child branch. An older node/native run id is
+        // history, never a join target for this attempt's proof.
+        orchestratorNodeId: input.nodeId,
         ...(input.runId === undefined ? {} : { orchestratorRunId: input.runId }),
-        ...(input.nativeRunId === undefined
-          ? {}
-          : { nativeOrchestratorRunId: input.nativeRunId }),
+        nativeOrchestratorRunId: input.nativeRunId,
       })),
       currentRef: ref,
       updatedAt: Date.now(),
@@ -1138,6 +1168,8 @@ export function runEnded(
     value: update(run, ref, (current) => ({
       ...current,
       lastReport: report,
+      waitingFor: undefined,
+      waitingSince: undefined,
     })),
   };
 }
@@ -1285,6 +1317,11 @@ export function closeDirectorMilestone(
     (row) => row.status === "accepted" || row.status === "skipped",
   );
   const delivered = rows.every((row) => row.status === "accepted");
+  const needsIntegratedEvaluation =
+    run.projectEvaluation !== undefined ||
+    (run.project?.goal.successCriteria?.length ?? 0) > 0;
+  const assessedComplete =
+    !needsIntegratedEvaluation || run.projectEvaluation?.state === "complete";
   return {
     ...run,
     rows,
@@ -1292,8 +1329,16 @@ export function closeDirectorMilestone(
     // the first unresolved row in approved order.
     currentRef: undefined,
     // Terminal is not delivered: a skipped/aborted row keeps its UNDONE
-    // history and the run closes `incomplete`, never `complete`.
-    phase: settled ? (delivered ? "complete" : "incomplete") : "running",
+    // history and the run closes `incomplete`, never `complete`. Accepted
+    // local rows with pending/incomplete integrated evaluation stay running
+    // until the durable evaluation stage completes.
+    phase: settled
+      ? delivered
+        ? assessedComplete
+          ? "complete"
+          : "running"
+        : "incomplete"
+      : "running",
     updatedAt: at,
   };
 }
@@ -1836,6 +1881,9 @@ function restoreRow(
       ...(!legacy && typeof row.waitingFor === "string"
         ? { waitingFor: row.waitingFor }
         : {}),
+      ...(!legacy && finite(row.waitingSince) !== undefined
+        ? { waitingSince: finite(row.waitingSince) }
+        : {}),
       ...(!legacy ? restoreCustodyBlocker(row.custodyBlocker) : {}),
       ...(!legacy ? restoreNativeReceipt(row.nativeReceipt) : {}),
       ...(restoredPause === undefined ? {} : { pause: restoredPause }),
@@ -1967,6 +2015,22 @@ export function restoreDirectorRunOutcome(
   }
   const roadmapLog =
     roadmapOutcome.kind === "restored" ? roadmapOutcome.log : undefined;
+  const projectEvaluation = restoreProjectEvaluation(record.projectEvaluation);
+  const evaluationHistory = Array.isArray(record.evaluationHistory)
+    ? record.evaluationHistory
+        .map((entry) => restoreProjectEvaluation(entry))
+        .filter((entry): entry is ProjectEvaluation => entry !== undefined)
+        .slice(-20)
+    : undefined;
+  const correctiveHistory = Array.isArray(record.correctiveHistory)
+    ? (record.correctiveHistory as CorrectiveHistoryEntry[]).slice(-100)
+    : undefined;
+  const evaluationAttempts =
+    typeof record.evaluationAttempts === "number" &&
+    Number.isSafeInteger(record.evaluationAttempts) &&
+    record.evaluationAttempts >= 0
+      ? record.evaluationAttempts
+      : undefined;
   return {
     kind: "restored",
     legacy,
@@ -1979,6 +2043,10 @@ export function restoreDirectorRunOutcome(
       ...(reviewRequired === undefined ? {} : { reviewRequired }),
       ...(project === undefined ? {} : { project }),
       ...(roadmapLog === undefined ? {} : { roadmapLog }),
+      ...(projectEvaluation === undefined ? {} : { projectEvaluation }),
+      ...(evaluationHistory === undefined ? {} : { evaluationHistory }),
+      ...(correctiveHistory === undefined ? {} : { correctiveHistory }),
+      ...(evaluationAttempts === undefined ? {} : { evaluationAttempts }),
       gate: record.gate,
       phase,
       rows,

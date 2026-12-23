@@ -374,6 +374,8 @@ export interface DirectorChildController {
    */
   markRecoveryPaused(reason: string): DirectorTransition;
   markResumed(): DirectorTransition;
+  /** Restore a paused waiting child to running without minting a new turn token. */
+  markResumedWaiting(): DirectorTransition;
   markQuestion(questionId: string): DirectorTransition;
   markPlanReady(planHash: string): DirectorTransition;
   markRunEnd(report: WorkflowReport): DirectorTransition;
@@ -543,6 +545,20 @@ export function createDirectorChildController(
         ...state,
         phase: "running",
         turnToken,
+        startedAt: now(),
+      });
+    },
+
+    markResumedWaiting() {
+      if (state.phase !== "paused") {
+        return refuse(`the child is ${state.phase}, not paused`);
+      }
+      // The Orchestrator is still waiting on its retained nested work. No new
+      // model turn is fabricated, so its admitted turn token stays exact and
+      // the eventual report still classifies as current.
+      return accept({
+        ...state,
+        phase: "running",
         startedAt: now(),
       });
     },

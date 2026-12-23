@@ -28,11 +28,20 @@ export type DirectorFactKind = (typeof DIRECTOR_FACT_KINDS)[number];
 /** What a fact applies to. An absent field means "any". */
 export interface DirectorFactApplicability {
   goalRevision?: number;
+  /** Exact milestone scope (legacy/explicit single-milestone applicability). */
   milestoneRef?: string;
+  /** The milestone that produced this fact. */
+  producedByMilestoneRef?: string;
+  /** Every milestone this fact applies to (producer + dependents). */
+  appliesToMilestoneRefs?: string[];
   sdk?: string;
   workspace?: string;
   planHash?: string;
   evidence?: string;
+  /** Integrated candidate identity when the fact depends on a workspace state. */
+  candidate?: string;
+  /** Branch provenance, when scoped. */
+  branch?: string;
 }
 
 export interface DirectorMemoryFact {
@@ -77,6 +86,45 @@ function boundedText(value: unknown, max: number): string {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
+}
+
+function normalizeApplicability(value: unknown): DirectorFactApplicability {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const raw = value as Record<string, unknown>;
+  const out: DirectorFactApplicability = {};
+  if (
+    typeof raw.goalRevision === "number" &&
+    Number.isFinite(raw.goalRevision) &&
+    raw.goalRevision >= 0
+  ) {
+    out.goalRevision = Math.floor(raw.goalRevision);
+  }
+  for (const key of [
+    "milestoneRef",
+    "producedByMilestoneRef",
+    "sdk",
+    "workspace",
+    "planHash",
+    "evidence",
+    "candidate",
+    "branch",
+  ] as const) {
+    const field = raw[key];
+    if (typeof field === "string" && field.trim()) {
+      out[key] = boundedText(field, 240);
+    }
+  }
+  if (Array.isArray(raw.appliesToMilestoneRefs)) {
+    const refs = [
+      ...new Set(
+        raw.appliesToMilestoneRefs
+          .map((entry) => boundedText(entry, 40))
+          .filter(Boolean),
+      ),
+    ].slice(0, 200);
+    if (refs.length > 0) out.appliesToMilestoneRefs = refs;
+  }
+  return out;
 }
 
 function isKind(value: unknown): value is DirectorFactKind {
@@ -148,7 +196,7 @@ export function recordMemoryFact(
   if (!provenance) {
     return { ok: false, code: "invalid", reason: "a fact needs provenance" };
   }
-  const applicability = input.applicability ?? {};
+  const applicability = normalizeApplicability(input.applicability ?? {});
   if (input.supersedes !== undefined) {
     const target = record.facts.find((fact) => fact.id === input.supersedes);
     if (!target || !isCurrentFact(record, target)) {
@@ -195,7 +243,7 @@ export function recordMemoryFact(
   };
 }
 
-export type MemoryChangeKind = "goal" | "sdk" | "workspace" | "plan" | "evidence";
+export type MemoryChangeKind = "goal" | "sdk" | "workspace" | "plan" | "evidence" | "candidate" | "branch";
 
 /**
  * Invalidate every current fact whose applicability names a changed scope.
@@ -214,11 +262,11 @@ export function invalidateMemory(
   const invalidated: string[] = [];
   const facts = record.facts.map((fact) => {
     if (!isCurrentFact(record, fact)) return fact;
-    const key =
+    const key: keyof DirectorFactApplicability =
       change.kind === "goal"
-        ? ("goalRevision" as const)
+        ? "goalRevision"
         : change.kind === "plan"
-          ? ("planHash" as const)
+          ? "planHash"
           : change.kind;
     const value = fact.applicability[key] as string | number | undefined;
     if (value === undefined) return fact;
@@ -249,6 +297,8 @@ export interface MemoryScope {
   workspace?: string;
   planHash?: string;
   evidence?: string;
+  candidate?: string;
+  branch?: string;
 }
 
 /**
@@ -263,6 +313,24 @@ export function applicableFacts(
     if (!isCurrentFact(record, fact)) return false;
     for (const [key, value] of Object.entries(scope)) {
       if (value === undefined) continue;
+      if (key === "milestoneRef") {
+        const target = String(value);
+        // Dependency-aware applicability: a fact explicitly applicable to the
+        // target milestone (producer + dependents) passes even when its
+        // producer is an earlier milestone. An unrelated sibling fact without
+        // that applicability list stays excluded.
+        if (
+          Array.isArray(fact.applicability.appliesToMilestoneRefs) &&
+          fact.applicability.appliesToMilestoneRefs.includes(target)
+        ) {
+          continue;
+        }
+        const explicit = fact.applicability.milestoneRef;
+        const producer = fact.applicability.producedByMilestoneRef;
+        if (explicit !== undefined && explicit !== target) return false;
+        if (producer !== undefined && producer !== target) return false;
+        continue;
+      }
       const required = fact.applicability[
         key as keyof DirectorFactApplicability
       ] as string | number | undefined;
@@ -354,10 +422,7 @@ export function restoreMemoryRecord(
       provenance: boundedText(fact.provenance, 200) || "unknown",
       at: typeof fact.at === "number" ? fact.at : 0,
       revision: typeof fact.revision === "number" ? fact.revision : 0,
-      applicability:
-        fact.applicability && typeof fact.applicability === "object"
-          ? fact.applicability
-          : {},
+      applicability: normalizeApplicability(fact.applicability),
       ...(typeof fact.supersedes === "string" ? { supersedes: fact.supersedes } : {}),
       ...(typeof fact.invalidatedAt === "number"
         ? { invalidatedAt: fact.invalidatedAt }

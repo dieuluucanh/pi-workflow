@@ -889,7 +889,7 @@ export interface FakePi {
  * the file may already hold the line. `torn` records the entry but reports a
  * write failure, so a reader may see it while the writer believes it failed.
  */
-export type AppendEntryFault = "before" | "after" | "torn";
+export type AppendEntryFault = "before" | "after" | "torn" | "silent";
 
 export interface FakePiOptions {
   activeTools?: string[];
@@ -946,6 +946,10 @@ export function makeFakePi(over: FakePiOptions = {}): FakePi {
       const fault = over.appendEntryFault?.(type, data, index);
       if (fault === "before") {
         throw new Error(`scripted append failure before write (${type})`);
+      }
+      if (fault === "silent") {
+        // A lost append: the call reports success but nothing is durable.
+        return;
       }
       entries.push({ type, data });
       if (fault === "after" || fault === "torn") {

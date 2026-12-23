@@ -356,6 +356,28 @@ test("a dropped settle still reconciles from the bounded sample, exactly once", 
   assert.equal(checks, 3, "no further check runs after settlement");
 });
 
+test("a superseded observer finishes without a stall or error outcome", () => {
+  const fake = fakeChild();
+  const outcomes: string[] = [];
+  observeDirectorSettlement({
+    child: fake.child,
+    attempt: { attemptId: "1-orchestrator-1", turnToken: "1-orchestrator-1.1" },
+    stallTimeoutMs: 61_000,
+    isProgressing: () => false,
+    check: () => ({
+      waiting: false,
+      outcome: "superseded",
+      text: "the observed turn was superseded",
+    }),
+    onSettled: (result) => {
+      outcomes.push(result.outcome ?? "none");
+    },
+    setTimer: () => ({ cancel: () => {} }),
+  });
+  fake.emit({ type: "agent_settled" });
+  assert.deepEqual(outcomes, ["superseded"]);
+});
+
 function manualScheduler() {
   let t = 0;
   let seq = 0;

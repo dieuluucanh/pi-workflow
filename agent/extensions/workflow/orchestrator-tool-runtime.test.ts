@@ -8,6 +8,9 @@
  */
 
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import test from "node:test";
 
 import {
@@ -760,8 +763,44 @@ test("R04: the three audit start proposals cannot drop required machine proof", 
     assert.match(third.text, /required machine check/i);
   }
   assert.equal(startCalls, 0);
-  // A valid equivalent argv correction admits exactly once.
-  const corrected = await runtime.call("orchestrator_start", {
+  // 4) keeping the criterion text while substituting a different executable
+  //    (for example `node --version`) is a material obligation change.
+  const substituted = await runtime.call("orchestrator_start", {
+    steps: stepWith({
+      kind: "command",
+      argv: ["node", "--version"],
+      exitCode: 0,
+    }),
+  });
+  assert.equal(substituted.ok, false);
+  if (!substituted.ok) {
+    assert.equal(substituted.code, "obligation_changed");
+    assert.match(substituted.text, /materially changed|substituted/i);
+  }
+  assert.equal(startCalls, 0);
+  // A canonical equivalent argv/match correction of a valid declaration is
+  // admitted exactly once (the previously bound command words are identical).
+  let equivalentStarts = 0;
+  let failFirst = true;
+  const equivalent = harness({
+    start: async () => {
+      equivalentStarts += 1;
+      if (failFirst) {
+        failFirst = false;
+        return { ok: false as const, code: "state", text: "busy; nothing started" };
+      }
+      return { ok: true as const, text: "started", details: {} };
+    },
+  });
+  const firstValid = await equivalent.runtime.call("orchestrator_start", {
+    steps: stepWith({
+      kind: "command",
+      match: "node --test tests/example.test.ts",
+      exitCode: 0,
+    }),
+  });
+  assert.equal(firstValid.ok, false);
+  const corrected = await equivalent.runtime.call("orchestrator_start", {
     steps: stepWith({
       kind: "command",
       argv: ["node", "--test", "tests/example.test.ts"],
@@ -769,7 +808,7 @@ test("R04: the three audit start proposals cannot drop required machine proof", 
     }),
   });
   assert.equal(corrected.ok, true);
-  assert.equal(startCalls, 1);
+  assert.equal(equivalentStarts, 2);
 });
 
 test("R04: ordinary review-only criteria remain valid", async () => {
@@ -813,4 +852,308 @@ test("R04: conflicting/empty/unsupported check shapes are refused", async () => 
     assert.equal(result.ok, false, JSON.stringify(check));
     if (!result.ok) assert.match(result.text, pattern);
   }
+});
+
+
+// ── F05: immutable reviewed verification obligations ─────────────────────
+
+function obligationHarness(store: { value: unknown } = { value: null }) {
+  let startCalls = 0;
+  let allowStart = false;
+  const base = harness({
+    start: async () => {
+      startCalls += 1;
+      return allowStart
+        ? { ok: true as const, text: "started", details: {} }
+        : { ok: false as const, code: "state", text: "start refused by fixture" };
+    },
+    obligations: {
+      load: () => store.value,
+      save: (value) => {
+        store.value = value;
+      },
+    },
+  });
+  return {
+    runtime: base.runtime,
+    store,
+    startCalls: () => startCalls,
+    allow: () => {
+      allowStart = true;
+    },
+  };
+}
+
+const f05Step = (checks: Array<{ id?: string; text: string; check?: unknown }>) => [
+  { text: "Implement the feature", acceptance: checks },
+];
+
+test("F05: substitutions of executable, exit code, path and scope are refused", async () => {
+  const h = obligationHarness();
+  h.allow();
+  const base = {
+    id: "tests",
+    text: "the suite passes",
+    check: { kind: "command", argv: ["node", "--test", "tests/a.test.ts"], exitCode: 0 },
+  };
+  // Bind through a rejected-admission fixture first? The first valid start
+  // succeeds and clears; instead force a rejection with an unknown row state.
+  const first = await h.runtime.call("orchestrator_start", {
+    steps: f05Step([base, { text: "coverage", check: { kind: "coverage" } }]),
+  });
+  assert.equal(first.ok, true);
+  // A fresh runtime bound by a rejected start keeps the obligations.
+  const store = { value: null as unknown };
+  let fail = true;
+  const rejectedStart = createParentToolRuntime({
+    ...({
+      run: () => undefined,
+      statusText: () => "",
+      dispatch: async () => ({ ok: false as const, code: "x", text: "x" }),
+      start: async () => {
+        if (fail) {
+          fail = false;
+          return { ok: false as const, code: "state", text: "rejected once" };
+        }
+        return { ok: true as const, text: "started", details: {} };
+      },
+      obligations: {
+        load: () => store.value,
+        save: (value: unknown) => {
+          store.value = value;
+        },
+      },
+    } as ParentToolPorts),
+  });
+  const bound = await rejectedStart.call("orchestrator_start", {
+    steps: f05Step([
+      base,
+      { text: "coverage", check: { kind: "coverage" } },
+      { text: "file exists", check: { kind: "path", path: "src/a.ts" } },
+    ]),
+  });
+  assert.equal(bound.ok, false);
+  assert.ok(store.value, "obligations persisted after the rejected start");
+  // Exact same obligations (reordered) are admitted.
+  const reordered = await rejectedStart.call("orchestrator_start", {
+    steps: [
+      {
+        text: "Implement the feature",
+        acceptance: [
+          { text: "file exists", check: { kind: "path", path: "src/a.ts" } },
+          { text: "coverage", check: { kind: "coverage" } },
+          base,
+        ],
+      },
+    ],
+  });
+  assert.equal(reordered.ok, true);
+  // Substitution cases on a fresh bound contract.
+  const cases: Array<[unknown, string]> = [
+    [{ ...base, check: { ...base.check, argv: ["node", "--version"] } }, "obligation_changed"],
+    [{ ...base, check: { ...base.check, exitCode: 1 } }, "obligation_changed"],
+    [
+      { text: "file exists", check: { kind: "path", path: "src/other.ts" } },
+      "obligation_changed",
+    ],
+    [{ id: "tests", text: "the suite passes" }, "obligation_dropped"],
+  ];
+  for (const [criterion, expectedCode] of cases) {
+    const h2 = obligationHarness();
+    const firstAttempt = await h2.runtime.call("orchestrator_start", {
+      steps: f05Step([
+        base,
+        { text: "file exists", check: { kind: "path", path: "src/a.ts" } },
+      ]),
+    });
+    assert.equal(firstAttempt.ok, false);
+    const isPathCase =
+      criterion &&
+      typeof criterion === "object" &&
+      (criterion as { text?: string }).text === "file exists";
+    const changed = await h2.runtime.call("orchestrator_start", {
+      steps: [
+        {
+          text: "Implement the feature",
+          acceptance: isPathCase
+            ? [base, criterion]
+            : [criterion, { text: "file exists", check: { kind: "path", path: "src/a.ts" } }],
+        },
+      ],
+    });
+    assert.equal(changed.ok, false, JSON.stringify(criterion));
+    if (!changed.ok) assert.equal(changed.code, expectedCode);
+  }
+});
+
+test("F05: duplicate criterion text binds every occurrence", async () => {
+  const h = obligationHarness();
+  const first = await h.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        id: "a",
+        text: "same text",
+        check: { kind: "command", argv: ["node", "--test", "a.test.ts"], exitCode: 0 },
+      },
+      {
+        text: "same text",
+        check: { kind: "command", argv: ["node", "--test", "b.test.ts"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(first.ok, false);
+  // Removing one duplicate is refused.
+  const dropped = await h.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        id: "a",
+        text: "same text",
+        check: { kind: "command", argv: ["node", "--test", "a.test.ts"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(dropped.ok, false);
+  if (!dropped.ok) assert.equal(dropped.code, "obligation_dropped");
+  // Substituting the second duplicate's command is refused.
+  const substituted = await h.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        id: "a",
+        text: "same text",
+        check: { kind: "command", argv: ["node", "--test", "a.test.ts"], exitCode: 0 },
+      },
+      {
+        text: "same text",
+        check: { kind: "command", argv: ["node", "--version"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(substituted.ok, false);
+  if (!substituted.ok) assert.equal(substituted.code, "obligation_changed");
+});
+
+test("F05: pending obligations survive reload through the persistence port", async () => {
+  const store = { value: null as unknown };
+  const h1 = obligationHarness(store);
+  const first = await h1.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        id: "tests",
+        text: "tests pass",
+        check: { kind: "command", argv: ["node", "--test"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(first.ok, false);
+  const h2 = obligationHarness(store);
+  const dropped = await h2.runtime.call("orchestrator_start", {
+    steps: f05Step([{ id: "tests", text: "tests pass" }]),
+  });
+  assert.equal(dropped.ok, false);
+  if (!dropped.ok) assert.equal(dropped.code, "obligation_dropped");
+  const changed = await h2.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        id: "tests",
+        text: "tests pass",
+        check: { kind: "command", argv: ["node", "--version"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(changed.ok, false);
+  if (!changed.ok) assert.equal(changed.code, "obligation_changed");
+  h2.allow();
+  const accepted = await h2.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        id: "tests",
+        text: "tests pass",
+        check: { kind: "command", argv: ["node", "--test"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(accepted.ok, true);
+  assert.equal(store.value, null, "successful start clears pending obligations");
+});
+
+test("F05: independent reviewed plans reset obligations and changed plan bytes require review", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-f05-plan-"));
+  try {
+    const planA = path.join(root, "a.md");
+    const planB = path.join(root, "b.md");
+    fs.writeFileSync(planA, "# Plan A\n1. A\n", "utf8");
+    fs.writeFileSync(planB, "# Plan B\n1. B\n", "utf8");
+    const store = { value: null as unknown };
+    let fail = true;
+    const make = () =>
+      createParentToolRuntime({
+        run: () => undefined,
+        statusText: () => "",
+        dispatch: async () => ({ ok: false as const, code: "x", text: "x" }),
+        start: async () => {
+          if (fail) {
+            fail = false;
+            return { ok: false as const, code: "state", text: "rejected once" };
+          }
+          return { ok: true as const, text: "started", details: {} };
+        },
+        obligations: {
+          load: () => store.value,
+          save: (value: unknown) => {
+            store.value = value;
+          },
+        },
+      } as ParentToolPorts);
+    const runtime = make();
+    const bound = await runtime.call("orchestrator_start", {
+      planPath: planA,
+      steps: f05Step([
+        { text: "A", check: { kind: "command", argv: ["node", "--test", "a.test.ts"], exitCode: 0 } },
+      ]),
+    });
+    assert.equal(bound.ok, false);
+    // Plan bytes changed after binding -> require a reviewed revision.
+    fs.writeFileSync(planA, "# Plan A revised\n1. A\n", "utf8");
+    const changedPlan = await runtime.call("orchestrator_start", {
+      planPath: planA,
+      steps: f05Step([
+        { text: "A", check: { kind: "command", argv: ["node", "--test", "a.test.ts"], exitCode: 0 } },
+      ]),
+    });
+    assert.equal(changedPlan.ok, false);
+    if (!changedPlan.ok) assert.equal(changedPlan.code, "obligation_review_required");
+    // A genuinely independent plan path starts its own contract.
+    const independent = await runtime.call("orchestrator_start", {
+      planPath: planB,
+      steps: f05Step([
+        { text: "B", check: { kind: "command", argv: ["node", "--test", "b.test.ts"], exitCode: 0 } },
+      ]),
+    });
+    assert.equal(independent.ok, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("F05: missing executable tool is an honest blocker; review-only plans remain valid", async () => {
+  const h = obligationHarness();
+  const blocked = await h.runtime.call("orchestrator_start", {
+    steps: f05Step([
+      {
+        text: "needs an absent tool",
+        check: { kind: "command", argv: ["definitely-absent-tool-f05", "--check"], exitCode: 0 },
+      },
+    ]),
+  });
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) {
+    assert.equal(blocked.code, "unavailable_tool");
+    assert.match(blocked.text, /unavailable on this host/i);
+  }
+  const reviewRuntime = obligationHarness();
+  reviewRuntime.allow();
+  const reviewOnly = await reviewRuntime.runtime.call("orchestrator_start", {
+    steps: f05Step([{ text: "the rationale is recorded" }]),
+  });
+  assert.equal(reviewOnly.ok, true);
 });

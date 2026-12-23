@@ -10,6 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { createOrchestratorContinuity } from "./orchestrator-continuity.ts";
 import {
   NESTED_RUN_LEASE_KEY,
   attachNestedRunReader,
@@ -27,6 +28,8 @@ import {
   claimNestedRunControl,
   hasNestedRunControl,
   nestedResumeBlocker,
+  nestedReconcileDecision,
+  projectNestedRunState,
   projectNestedSelfPhase,
 } from "./director-nested-run-port.ts";
 
@@ -50,6 +53,276 @@ test("a retained/paused child does not block resume; active work, a wake or a re
   assert.equal(
     nestedResumeBlocker({ ...base, owesReceipt: true }),
     "owed receipt",
+  );
+});
+
+test("accepted rows are closed: no owed receipt, no pending work, and no resume blocker", () => {
+  const state = projectNestedRunState({
+    sampledAt: 1,
+    nativeRunId: "run-incident",
+    phase: "running",
+    rows: [
+      { ref: "1", authority: "accepted", disposed: false },
+      { ref: "2", authority: "accepted", disposed: false },
+    ],
+    terminal: false,
+    childPhase: "paused",
+    continuityState: "none",
+    identity: { runId: "director-1", attemptId: "4-orchestrator-1" },
+  });
+  assert.equal(state.owesReceipt, false);
+  assert.equal(state.pendingWake, false);
+  assert.equal(state.pendingWork, true, "the retained paused child is resumable work");
+  assert.equal(state.activeWork, false);
+  assert.equal(state.allAccepted, true);
+  assert.equal(nestedResumeBlocker(state), undefined);
+
+  const idle = projectNestedRunState({
+    sampledAt: 2,
+    nativeRunId: "run-idle",
+    phase: "running",
+    rows: [{ ref: "1", authority: "accepted", disposed: false }],
+    terminal: false,
+    continuityState: "none",
+    identity: {},
+  });
+  assert.equal(idle.pendingWork, false, "no retained/live work and no wake");
+  assert.equal(idle.owesReceipt, false);
+});
+
+test("a reported row still owes a receipt; active continuity and active work still block", () => {
+  const reported = projectNestedRunState({
+    sampledAt: 1,
+    phase: "running",
+    rows: [
+      { ref: "1", authority: "accepted", disposed: false },
+      { ref: "2", authority: "reported", disposed: false },
+    ],
+    terminal: false,
+    continuityState: "none",
+    identity: {},
+  });
+  assert.equal(reported.owesReceipt, true);
+  assert.equal(reported.pendingWork, true);
+  assert.equal(nestedResumeBlocker(reported), "owed receipt");
+
+  const activeWake = projectNestedRunState({
+    sampledAt: 1,
+    phase: "running",
+    rows: [{ ref: "1", authority: "accepted", disposed: false }],
+    terminal: false,
+    continuityState: "pending",
+    identity: {},
+  });
+  assert.equal(activeWake.pendingWake, true);
+  assert.equal(nestedResumeBlocker(activeWake), "registered wake");
+
+  const activeChild = projectNestedRunState({
+    sampledAt: 1,
+    phase: "running",
+    rows: [{ ref: "1", authority: "accepted", disposed: false }],
+    terminal: false,
+    childPhase: "running",
+    continuityState: "none",
+    identity: {},
+  });
+  assert.equal(activeChild.activeWork, true);
+  assert.equal(nestedResumeBlocker(activeChild), "active child");
+});
+
+test("an Orchestrator between rows owns work: parked turn continuity and its own turn count", () => {
+  const base = {
+    sampledAt: 1,
+    nativeRunId: "run-mxy1ze7j",
+    phase: "idle",
+    rows: [
+      { ref: "1", authority: "accepted", disposed: false },
+      { ref: "2", authority: "accepted", disposed: false },
+      { ref: "3", authority: "open", disposed: false },
+    ],
+    terminal: false,
+    identity: {},
+  } as const;
+  const parkedTurn = projectNestedRunState({
+    ...base,
+    continuityState: "parked-turn",
+  });
+  assert.equal(parkedTurn.pendingWake, false, "a parked decision will not fire");
+  assert.equal(parkedTurn.ownedContinuity, true);
+  assert.equal(
+    parkedTurn.pendingWork,
+    true,
+    "the next Orchestrator turn is owned work, not a lost child",
+  );
+  assert.equal(nestedResumeBlocker(parkedTurn), undefined);
+
+  const ownTurn = projectNestedRunState({
+    ...base,
+    continuityState: "none",
+    selfTurnActive: true,
+  });
+  assert.equal(ownTurn.pendingWork, true);
+
+  const ownerPaused = projectNestedRunState({
+    ...base,
+    continuityState: "parked-owner",
+  });
+  assert.equal(ownerPaused.ownedContinuity, false);
+  assert.equal(
+    ownerPaused.pendingWork,
+    false,
+    "an owner suspension is not forward motion",
+  );
+});
+
+test("a report-ready retained child is work even when every native row is accepted", () => {
+  const state = projectNestedRunState({
+    sampledAt: 1,
+    nativeRunId: "run-final",
+    phase: "completed",
+    rows: [
+      { ref: "1", authority: "accepted", disposed: false },
+      { ref: "2", authority: "accepted", disposed: false },
+    ],
+    terminal: true,
+    childPhase: "reported",
+    continuityState: "none",
+    reportReady: true,
+    identity: {},
+  });
+  assert.equal(state.allAccepted, true);
+  assert.equal(state.reportReady, true);
+  assert.equal(
+    state.pendingWork,
+    true,
+    "the parent still has to consume the terminal report",
+  );
+});
+
+test("parked continuity is not a registered wake; re-arm keeps one initial send", () => {
+  let sends = 0;
+  const continuity = createOrchestratorContinuity({
+    send: () => {},
+    isIdle: () => true,
+    delayMs: 10,
+    maxRetries: 2,
+    schedule: () => ({ cancel() {} }),
+  });
+  const input = {
+    sampledAt: 1,
+    phase: "running",
+    rows: [{ ref: "1", authority: "accepted", disposed: false }],
+    terminal: false,
+    childPhase: "paused",
+    identity: {},
+  } as const;
+  continuity.wake({
+    key: {
+      sessionGeneration: "g",
+      runId: "r1",
+      rowRef: "1",
+      attemptId: "a1",
+      revision: 2,
+      actionKind: "settled",
+    },
+    fingerprint: "f1",
+    send: () => {
+      sends += 1;
+    },
+    nudge: "check the row",
+  });
+  const active = projectNestedRunState({
+    ...input,
+    rows: [...input.rows],
+    continuityState:
+      continuity.pending() !== undefined ? "pending" : "none",
+  });
+  assert.equal(active.pendingWake, true);
+  assert.equal(nestedResumeBlocker(active), "registered wake");
+
+  continuity.park();
+  assert.equal(continuity.pending(), undefined);
+  const parked = projectNestedRunState({
+    ...input,
+    rows: [...input.rows],
+    continuityState:
+      continuity.pending() !== undefined ? "parked-turn" : "none",
+  });
+  assert.equal(parked.pendingWake, false);
+  assert.equal(nestedResumeBlocker(parked), undefined);
+
+  assert.equal(continuity.resumeParked(), true);
+  assert.equal(continuity.pending() !== undefined, true);
+  assert.equal(sends, 1, "re-arm never repeats the initial send");
+});
+
+test("a continuity object with no pending decision is not a registered wake", () => {
+  const continuity = createOrchestratorContinuity({
+    send: () => {},
+    isIdle: () => true,
+    delayMs: 10,
+    maxRetries: 2,
+    schedule: () => ({ cancel() {} }),
+  });
+  assert.equal(continuity.pending(), undefined);
+  const state = projectNestedRunState({
+    sampledAt: 1,
+    phase: "running",
+    rows: [{ ref: "1", authority: "accepted", disposed: false }],
+    terminal: false,
+    childPhase: "idle",
+    continuityState:
+      continuity.pending() !== undefined ? "pending" : "none",
+    identity: {},
+  });
+  assert.equal(state.pendingWake, false);
+  assert.equal(state.pendingWork, false);
+  assert.equal(nestedResumeBlocker(state), undefined);
+});
+
+test("a disposed row is closed and never owes a receipt", () => {
+  const disposed = projectNestedRunState({
+    sampledAt: 1,
+    phase: "running",
+    rows: [
+      { ref: "1", authority: "accepted", disposed: false },
+      {
+        ref: "2",
+        authority: "disposed",
+        disposed: true,
+        dispositionKind: "policy_undone",
+      },
+    ],
+    terminal: false,
+    continuityState: "none",
+    identity: {},
+  });
+  assert.equal(disposed.owesReceipt, false);
+  assert.equal(disposed.allAccepted, false);
+  assert.deepEqual(disposed.rows, [
+    { ref: "1", status: "accepted" },
+    { ref: "2", status: "policy_undone" },
+  ]);
+});
+
+test("a negative nested sample needs a stable window before it is lost", () => {
+  assert.equal(
+    nestedReconcileDecision({ graceMs: 90_000, now: 1_000, since: 1_000, samples: 1 }),
+    "wait",
+  );
+  assert.equal(
+    nestedReconcileDecision({ graceMs: 90_000, now: 91_000, since: 1_000, samples: 2 }),
+    "wait",
+    "elapsed time alone is not enough without repeated samples",
+  );
+  assert.equal(
+    nestedReconcileDecision({ graceMs: 90_000, now: 91_000, since: 1_000, samples: 3 }),
+    "lost",
+  );
+  assert.equal(
+    nestedReconcileDecision({ graceMs: 0, now: 1_000, since: 1_000, samples: 3 }),
+    "lost",
+    "the explicit immediate-classification regression disables the window",
   );
 });
 
@@ -116,6 +389,17 @@ test("the projector keeps the Orchestrator native run phase between rows", () =>
       idle: false,
       childPhase: "reported",
       runPhase: "running",
+    }),
+    // The Orchestrator's own live turn wins over a released Build child.
+    { phase: "running", active: true, paused: false },
+  );
+  assert.deepEqual(
+    projectNestedSelfPhase({
+      role: "orchestrator",
+      paused: false,
+      idle: false,
+      childPhase: "reported",
+      runPhase: "idle",
     }),
     { phase: "reported", active: false, paused: false },
   );

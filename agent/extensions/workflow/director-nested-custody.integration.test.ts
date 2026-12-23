@@ -29,6 +29,11 @@ import {
   WORKFLOW_REPORT_ENTRY,
 } from "./director-protocol.ts";
 import { readNewestTurnBinding } from "./session-lineage.ts";
+import {
+  attachNestedRunReader,
+  readNestedRunLease,
+  revokeNestedRunPort,
+} from "./director-nested-run-port.ts";
 import { exactArtifactHash, planHash, splitReviewerAppendix } from "./utils.ts";
 import { logicalIndexFingerprint } from "./git-preflight.ts";
 import {
@@ -38,6 +43,12 @@ import {
   supportedParentToolSurface,
 } from "./test-support.ts";
 import { createDirectorDelegation } from "./director-delegation.ts";
+import {
+  createDirectorProjectRecord,
+  createGoalRevision,
+  milestoneIdentity,
+} from "./director-project.ts";
+import { createRoadmapLog } from "./director-roadmap.ts";
 
 // ── Controllable multi-session SDK double ─────────────────────────────
 
@@ -507,6 +518,8 @@ async function bootRoot(
     settlement?: {
       sampleMs?: number;
       setTimer?: (run: () => void, ms: number) => { cancel(): void };
+      now?: () => number;
+      reconcileGraceMs?: number;
     };
     deps?: Record<string, unknown>;
   },
@@ -772,6 +785,1169 @@ test("a retained Orchestrator that dispatches Build work waits instead of failin
     assert.ok(
       builder,
       "the Orchestrator dispatched a real Build child in its own instance",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("accepted-rows-only idle Orchestrator settles tracking_lost on legacy and supervisor lanes", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        const started = await callChildTool(child, "orchestrator_start", {
+          title: "nested",
+          planPath: childPlanPath(child),
+          steps: ["row one", "row two"],
+        });
+        assert.match(started.text, /created with/, started.text);
+        const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+          rowRef: "1",
+          instructions: "Do row one.",
+        });
+        assert.equal(dispatched.details.code, undefined, dispatched.text);
+        const build = buildChild.created.at(-1);
+        assert.ok(build, "the Orchestrator dispatched one Build child");
+        build.emit({
+          type: "tool_execution_end",
+          toolCallId: "edit-1",
+          toolName: "edit",
+          args: { path: "src/row-1.ts" },
+          durationMs: 1,
+          isError: false,
+        });
+        build.settle("The authored slice for row 1 is complete.");
+        await ticks();
+        const run = childOrchestratorRun(child);
+        const row = run.rows.find((candidate) => candidate.ref === "1")!;
+        const attempt = row.attempts.at(-1)!;
+        const accepted = await callChildTool(child, "orchestrator_accept", {
+          rowRef: "1",
+          expectedRunId: run.runId,
+          expectedAttemptId: attempt.attemptId,
+          expectedRevision: row.revision,
+          evidenceSummary: "read the report and the retained attempt evidence",
+        });
+        assert.equal(accepted.details.code, undefined, accepted.text);
+      },
+    });
+    try {
+      if (lane === "supervisor") {
+        const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: {
+            version: 1,
+            revision: 0,
+            run: { ...fixture.run, phase: "ready" },
+          },
+        };
+      }
+      await bootRoot(fixture, {
+        // This regression asserts the immediate tracking_lost classification;
+        // keep the separate bounded-nudge exhaustion timer out of the window.
+        schedule: () => ({ cancel() {} }),
+        // No reconciliation grace: this is the genuinely dead shape.
+        settlement: { reconcileGraceMs: 0 },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+      const state = rootWorkflowState(fixture);
+      const run =
+        lane === "supervisor"
+          ? ((state.directorRun as {
+              record?: {
+                run?: {
+                  phase?: string;
+                  rows?: Array<Record<string, unknown>>;
+                };
+              };
+            }).record?.run)
+          : (state.directorRun as {
+              phase?: string;
+              rows?: Array<Record<string, unknown>>;
+            });
+      assert.equal(run?.phase, "paused", `${lane}: the idle shape pauses`);
+      const row = run?.rows?.[0];
+      assert.equal(row?.status, "failed", `${lane}: it is not silently waiting`);
+      const pause = row?.pause as { kind?: string } | undefined;
+      assert.equal(
+        pause?.kind,
+        "tracking_lost",
+        `${lane}: accepted rows alone do not justify waiting forever`,
+      );
+      if (lane === "legacy") {
+        const wakes = fixture.pi.sent.filter(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-director-decision",
+        );
+        assert.ok(wakes.length >= 1, "legacy surfaces one decision wake");
+        assert.match(
+          String(
+            (wakes.at(-1)?.content as { content?: string } | undefined)
+              ?.content ?? "",
+          ),
+          /tracking_lost/,
+        );
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("a completed Orchestrator run hands off its report instead of pausing the root", async () => {
+  const buildChild = makeFakeOrchestratorChildFactory({
+    settleOnPrompt: false,
+    todos: [{ text: "row one", status: "completed" }],
+  });
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      if (childRole(child) !== "orchestrator") return;
+      // Accepts its only row, so every native row is closed and the native run
+      // is complete; the Orchestrator's run_end report has not been written yet.
+      await driveOrchestratorToAcceptedRun(child, buildChild, ["1"]);
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      settlement: { reconcileGraceMs: 60_000, now: () => 1_000 },
+    });
+    await approveAndRun(fixture);
+    await ticks();
+    const state = rootWorkflowState(fixture);
+    const run = state.directorRun as
+      | { phase?: string; rows?: Array<Record<string, unknown>> }
+      | undefined;
+    assert.equal(
+      run?.phase,
+      "running",
+      "a completed row roster is not a lost Orchestrator",
+    );
+    const row = run?.rows?.[0] as
+      | {
+          status?: string;
+          waitingFor?: string;
+          nativeReceipt?: { allAccepted?: boolean; nativeRunId?: string };
+        }
+      | undefined;
+    assert.equal(row?.status, "orchestrator");
+    assert.equal(row?.waitingFor, undefined);
+    assert.equal(row?.nativeReceipt?.allAccepted, true);
+    assert.ok(row?.nativeReceipt?.nativeRunId);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("pause/resume restores a waiting Orchestrator without a redundant prompt", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const orchestratorPrompts: string[] = [];
+    let orchestratorChildRef: HostedChild | undefined;
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child, text) => {
+        if (childRole(child) !== "orchestrator") return;
+        orchestratorChildRef = child;
+        orchestratorPrompts.push(text);
+        const turn = orchestratorPrompts.length;
+        if (turn === 1) {
+          const started = await callChildTool(child, "orchestrator_start", {
+            title: "nested",
+            planPath: childPlanPath(child),
+            steps: ["row one", "row two"],
+          });
+          assert.match(started.text, /created with/, started.text);
+          const first = await callChildTool(child, "orchestrator_dispatch", {
+            rowRef: "1",
+            instructions: "Do row one.",
+          });
+          assert.equal(first.details.code, undefined, first.text);
+          const build1 = buildChild.created[0];
+          assert.ok(build1, "row one has a Build child");
+          build1.emit({
+            type: "tool_execution_end",
+            toolCallId: "edit-1",
+            toolName: "edit",
+            args: { path: "src/row-1.ts" },
+            durationMs: 1,
+            isError: false,
+          });
+          build1.settle("Row one is complete.");
+          await ticks();
+          const run = childOrchestratorRun(child);
+          const row1 = run.rows.find((candidate) => candidate.ref === "1")!;
+          const accepted = await callChildTool(child, "orchestrator_accept", {
+            rowRef: "1",
+            expectedRunId: run.runId,
+            expectedAttemptId: row1.attempts.at(-1)!.attemptId,
+            expectedRevision: row1.revision,
+            evidenceSummary: "reviewed the row one report",
+          });
+          assert.equal(accepted.details.code, undefined, accepted.text);
+          // Leave row two actively running in its Build child: the incident
+          // shape has accepted native rows plus an owned active descendant.
+          const second = await callChildTool(child, "orchestrator_dispatch", {
+            rowRef: "2",
+            instructions: "Do row two.",
+          });
+          assert.equal(second.details.code, undefined, second.text);
+          return;
+        }
+        // Turn two runs after the Director resumes the waiting child. Finish
+        // the remaining accepted row and let the terminal report settle the
+        // SAME attempt/turn token that was preserved across the pause.
+        await ticks();
+        const run = childOrchestratorRun(child);
+        const row2 = run.rows.find((candidate) => candidate.ref === "2")!;
+        const accepted = await callChildTool(child, "orchestrator_accept", {
+          rowRef: "2",
+          expectedRunId: run.runId,
+          expectedAttemptId: row2.attempts.at(-1)!.attemptId,
+          expectedRevision: row2.revision,
+          evidenceSummary: "reviewed the row two report",
+        });
+        assert.equal(accepted.details.code, undefined, accepted.text);
+      },
+    });
+    try {
+      if (lane === "supervisor") {
+        const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: {
+            version: 1,
+            revision: 0,
+            run: { ...fixture.run, phase: "ready" },
+          },
+        };
+      }
+      await bootRoot(fixture);
+      await approveAndRun(fixture);
+      await ticks();
+      assert.equal(orchestratorPrompts.length, 1);
+      const firstRun = childOrchestratorRun(orchestratorChildRef!);
+      assert.ok(
+        firstRun.rows[0]?.attempts.at(-1)?.attemptId,
+        "row one was accepted before the active row",
+      );
+
+      const build2 = buildChild.created[1];
+      assert.ok(build2, "row two has a Build child");
+      assert.equal(build2.promptCalls, 1);
+
+      await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+      const pausedState = rootWorkflowState(fixture);
+      const pausedRun = lane === "supervisor"
+        ? ((pausedState.directorRun as { record?: { run?: { phase?: string } } }).record?.run)
+        : (pausedState.directorRun as { phase?: string });
+      assert.equal(pausedRun?.phase, "paused", `${lane}: pause recorded`);
+
+      await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+      await ticks();
+      const resumedState = rootWorkflowState(fixture);
+      const resumedRun = lane === "supervisor"
+        ? ((resumedState.directorRun as {
+            record?: {
+              run?: {
+                phase?: string;
+                rows?: Array<Record<string, unknown>>;
+              };
+            };
+          }).record?.run)
+        : (resumedState.directorRun as {
+            phase?: string;
+            rows?: Array<Record<string, unknown>>;
+          });
+      assert.equal(resumedRun?.phase, "running", `${lane}: resume restored run`);
+      assert.notEqual(
+        resumedRun?.rows?.[0]?.status,
+        "failed",
+        `${lane}: no false waiting/tracking refusal`,
+      );
+      assert.equal(
+        orchestratorPrompts.length,
+        1,
+        `${lane}: the waiting Orchestrator was not sent a redundant prompt`,
+      );
+      assert.equal(
+        build2.promptCalls,
+        2,
+        `${lane}: the paused Builder was resumed exactly once`,
+      );
+
+      // The resumed Build report drives the SAME turn token; the terminal
+      // report is therefore current, not stale_attempt.
+      build2.emit({
+        type: "tool_execution_end",
+        toolCallId: "edit-2",
+        toolName: "edit",
+        args: { path: "src/row-2.ts" },
+        durationMs: 1,
+        isError: false,
+      });
+      build2.settle("Row two is complete.");
+      await ticks();
+      await (
+        orchestratorChildRef!.raw as { followUp: (text: string) => Promise<void> }
+      ).followUp("The resumed Build row settled; finish the native run.");
+      await ticks();
+      await fixture.hosted.waitUntilIdle();
+      await ticks();
+      const finalState = rootWorkflowState(fixture);
+      const finalRun = lane === "supervisor"
+        ? ((finalState.directorRun as {
+            record?: {
+              run?: {
+                phase?: string;
+                rows?: Array<Record<string, unknown>>;
+              };
+            };
+          }).record?.run)
+        : (finalState.directorRun as {
+            phase?: string;
+            rows?: Array<Record<string, unknown>>;
+          });
+      assert.notEqual(
+        finalRun?.rows?.[0]?.status,
+        "failed",
+        `${lane}: the eventual report is current, not stale`,
+      );
+      assert.equal(
+        typeof (finalRun?.rows?.[0]?.nativeReceipt as { nativeRunId?: unknown } | undefined)
+          ?.nativeRunId,
+        "string",
+        `${lane}: the terminal report recorded its exact native receipt`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("direct pause with no retained descendant resumes with the role-correct warm continuation", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    for (const role of ["planner", "orchestrator"] as const) {
+      const prompts: string[] = [];
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fixture = writeDirectorRootFixture({
+        ...(role === "planner"
+          ? {
+              row: {
+                status: "pending",
+                plannerAttempts: 0,
+                attempts: [],
+                currentAttemptId: undefined,
+                currentTurnToken: undefined,
+                planPath: undefined,
+                planHash: undefined,
+                planHashBody: undefined,
+                reviewVerdict: undefined,
+              },
+            }
+          : {}),
+        script: async (child, text) => {
+          if (childRole(child) !== role) return;
+          prompts.push(text);
+          if (prompts.length === 1) await gate;
+        },
+      });
+      const notices: string[] = [];
+      const ui = fixture.ctx.ui as {
+        notify?: (text: string, level?: string) => void;
+      };
+      const originalNotify = ui.notify;
+      ui.notify = (text, level) => {
+        notices.push(text);
+        originalNotify?.(text, level);
+      };
+      try {
+        if (lane === "supervisor") {
+          const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+            data: Record<string, unknown>;
+          }>;
+          branch[0]!.data.directorRun = {
+            version: 3,
+            engine: "supervisor",
+            record: {
+              version: 1,
+              revision: 0,
+              run: { ...fixture.run, phase: "ready" },
+            },
+          };
+        }
+        await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+        const started = await callTool(
+          fixture,
+          role === "orchestrator" ? "director_approve" : "director_dispatch",
+        );
+        assert.equal(started.details.code, undefined, started.text);
+        await ticks();
+        assert.equal(prompts.length, 1, `${role}/${lane}: first prompt admitted`);
+
+        await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+        release?.();
+        await fixture.hosted.waitUntilIdle();
+        await ticks();
+        const pausedState = rootWorkflowState(fixture);
+        const pausedRun =
+          lane === "supervisor"
+            ? (pausedState.directorRun as { record?: { run?: { phase?: string } } })
+                .record?.run
+            : (pausedState.directorRun as { phase?: string });
+        assert.equal(pausedRun?.phase, "paused", `${role}/${lane}: paused`);
+
+        await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+        await ticks();
+        assert.equal(
+          prompts.length,
+          2,
+          `${role}/${lane}: one warm prompt (notices: ${notices.join(" | ")})`,
+        );
+        const expected =
+          role === "orchestrator"
+            ? "Continue the assigned row from where you stopped. Keep your task-local TODO list current, then finish with the row report."
+            : "Continue the assigned milestone from where you stopped. Finish with plan_ready or a question.";
+        assert.equal(prompts[1], expected, `${role}/${lane}: role-correct continuation`);
+      } finally {
+        release?.();
+        fixture.cleanup();
+      }
+    }
+  }
+});
+
+test("one queued steer is delivered exactly once by a warm resume", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    for (const role of ["planner", "orchestrator"] as const) {
+      const prompts: string[] = [];
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fixture = writeDirectorRootFixture({
+        ...(role === "planner"
+          ? {
+              row: {
+                status: "pending",
+                plannerAttempts: 0,
+                attempts: [],
+                currentAttemptId: undefined,
+                currentTurnToken: undefined,
+                planPath: undefined,
+                planHash: undefined,
+                planHashBody: undefined,
+                reviewVerdict: undefined,
+              },
+            }
+          : {}),
+        script: async (child, text) => {
+          if (childRole(child) !== role) return;
+          prompts.push(text);
+          if (prompts.length === 1) await gate;
+        },
+      });
+      try {
+        if (lane === "supervisor") {
+          const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+            data: Record<string, unknown>;
+          }>;
+          branch[0]!.data.directorRun = {
+            version: 3,
+            engine: "supervisor",
+            record: {
+              version: 1,
+              revision: 0,
+              run: { ...fixture.run, phase: "ready" },
+            },
+          };
+        }
+        await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+        const started = await callTool(
+          fixture,
+          role === "orchestrator" ? "director_approve" : "director_dispatch",
+        );
+        assert.equal(started.details.code, undefined, started.text);
+        await ticks();
+        await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+        const queued = `Queued instruction for the ${role}.`;
+        const steered = await callTool(fixture, "director_steer", {
+          text: queued,
+        });
+        assert.equal(
+          steered.details.code,
+          undefined,
+          `${role}/${lane}: steer queued while paused: ${steered.text}`,
+        );
+        release?.();
+        await fixture.hosted.waitUntilIdle();
+        await ticks();
+        await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+        await ticks();
+        assert.equal(prompts.length, 2, `${role}/${lane}: exactly one warm prompt`);
+        assert.equal(prompts[1], queued, `${role}/${lane}: queued steer delivered once`);
+      } finally {
+        release?.();
+        fixture.cleanup();
+      }
+    }
+  }
+});
+
+test("a missing or mismatched nested projection falls back to the warm continuation", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    for (const variant of ["absent", "mismatched"] as const) {
+      const buildChild = makeFakeOrchestratorChildFactory({
+        settleOnPrompt: false,
+        todos: [{ text: "row one", status: "completed" }],
+      });
+      const orchestratorPrompts: string[] = [];
+      let orchestratorChildRef: HostedChild | undefined;
+      const fixture = writeDirectorRootFixture({
+        createOrchestratorChild: buildChild.factory as never,
+        script: async (child, text) => {
+          if (childRole(child) !== "orchestrator") return;
+          orchestratorChildRef = child;
+          orchestratorPrompts.push(text);
+          if (orchestratorPrompts.length !== 1) return;
+          const started = await callChildTool(child, "orchestrator_start", {
+            title: "nested",
+            planPath: childPlanPath(child),
+            steps: ["row one"],
+          });
+          assert.match(started.text, /created with/, started.text);
+          const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+            rowRef: "1",
+            instructions: "Do row one.",
+          });
+          assert.equal(dispatched.details.code, undefined, dispatched.text);
+        },
+      });
+      try {
+        if (lane === "supervisor") {
+          const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+            data: Record<string, unknown>;
+          }>;
+          branch[0]!.data.directorRun = {
+            version: 3,
+            engine: "supervisor",
+            record: {
+              version: 1,
+              revision: 0,
+              run: { ...fixture.run, phase: "ready" },
+            },
+          };
+        }
+        await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+        await approveAndRun(fixture);
+        await ticks();
+        const orchestrator = orchestratorChildRef;
+        assert.ok(orchestrator, `${variant}/${lane}: hosted Orchestrator exists`);
+        const build = buildChild.created[0];
+        assert.ok(build, `${variant}/${lane}: Build child exists`);
+        await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+
+        const lease = readNestedRunLease(
+          (orchestrator.ctx as { sessionManager?: unknown }).sessionManager,
+        );
+        assert.ok(lease, `${variant}/${lane}: Orchestrator lease exists`);
+        if (variant === "absent") {
+          assert.equal(attachNestedRunReader(lease, () => undefined), true);
+        } else {
+          assert.equal(
+            attachNestedRunReader(lease, () => ({
+              sampledAt: Date.now(),
+              pendingWork: false,
+              pendingWake: false,
+              activeWork: false,
+              owesReceipt: false,
+              childPhase: "paused",
+              identity: { attemptId: "wrong-attempt" },
+            })),
+            true,
+          );
+        }
+
+        await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+        await ticks();
+        assert.equal(
+          orchestratorPrompts.length,
+          2,
+          `${variant}/${lane}: warm continuation is used instead of waiting restore`,
+        );
+        assert.equal(
+          orchestratorPrompts[1],
+          "Continue the assigned row from where you stopped. Keep your task-local TODO list current, then finish with the row report.",
+          `${variant}/${lane}: Orchestrator fallback text`,
+        );
+        assert.equal(
+          build.promptCalls,
+          2,
+          `${variant}/${lane}: the paused Builder was still resumed once`,
+        );
+      } finally {
+        fixture.cleanup();
+      }
+    }
+  }
+});
+
+test("a report produced at the pause boundary is drained exactly once before any new turn", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const prompts: string[] = [];
+    let childRef: HostedChild | undefined;
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fixture = writeDirectorRootFixture({
+      row: {
+        status: "pending",
+        plannerAttempts: 0,
+        attempts: [],
+        currentAttemptId: undefined,
+        currentTurnToken: undefined,
+        planPath: undefined,
+        planHash: undefined,
+        planHashBody: undefined,
+        reviewVerdict: undefined,
+      },
+      script: async (child, text) => {
+        if (childRole(child) !== "planner") return;
+        childRef = child;
+        prompts.push(text);
+        if (prompts.length === 1) await gate;
+      },
+    });
+    try {
+      if (lane === "supervisor") {
+        const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: {
+            version: 1,
+            revision: 0,
+            run: { ...fixture.run, phase: "ready" },
+          },
+        };
+      }
+      await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+      const started = await callTool(fixture, "director_dispatch");
+      assert.equal(started.details.code, undefined, started.text);
+      await ticks();
+      assert.equal(prompts.length, 1, `${lane}: one admitted Planner prompt`);
+
+      await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+      release?.();
+      await fixture.hosted.waitUntilIdle();
+      await ticks();
+      assert.ok(childRef, `${lane}: hosted Planner exists`);
+      // The child writes a terminal report after the pause but before resume.
+      appendPlannerPlanReport(childRef, { planPath: fixture.planPath });
+
+      await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+      await ticks();
+      const state = rootWorkflowState(fixture);
+      const run =
+        lane === "supervisor"
+          ? ((state.directorRun as {
+              record?: {
+                run?: { rows?: Array<Record<string, unknown>>; phase?: string };
+                pendingDecision?: { kind?: string };
+              };
+            }).record)
+          : undefined;
+      const rows =
+        lane === "supervisor"
+          ? run?.run?.rows
+          : (state.directorRun as { rows?: Array<Record<string, unknown>> })
+              ?.rows;
+      assert.equal(
+        rows?.[0]?.status,
+        "plan_ready",
+        `${lane}: the boundary report was recorded once`,
+      );
+      assert.equal(
+        prompts.length,
+        1,
+        `${lane}: the drained report never starts a new turn`,
+      );
+      if (lane === "supervisor") {
+        assert.equal(
+          run?.pendingDecision?.kind,
+          "plan_assessment",
+          "the drained report delivered one semantic decision",
+        );
+      } else {
+        const wakes = fixture.pi.sent.filter(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-director-decision",
+        );
+        assert.equal(
+          wakes.length,
+          1,
+          "the drained report delivered exactly one Director wake",
+        );
+      }
+    } finally {
+      release?.();
+      fixture.cleanup();
+    }
+  }
+});
+
+test("pause while a report decision is pending re-arms without a duplicate initial send", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const buildChild = makeFakeOrchestratorChildFactory({
+      onPrompt: async () => {
+        throw new Error("builder failed before work");
+      },
+    });
+    const orchestratorPrompts: string[] = [];
+    let orchestratorChildRef: HostedChild | undefined;
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child, text) => {
+        if (childRole(child) !== "orchestrator") return;
+        orchestratorChildRef = child;
+        orchestratorPrompts.push(text);
+        if (orchestratorPrompts.length !== 1) return;
+        const started = await callChildTool(child, "orchestrator_start", {
+          title: "nested",
+          planPath: childPlanPath(child),
+          steps: ["row one"],
+        });
+        assert.match(started.text, /created with/, started.text);
+        await callChildTool(child, "orchestrator_dispatch", {
+          rowRef: "1",
+          instructions: "Do row one.",
+        });
+        await ticks();
+      },
+    });
+    try {
+      if (lane === "supervisor") {
+        const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: {
+            version: 1,
+            revision: 0,
+            run: { ...fixture.run, phase: "ready" },
+          },
+        };
+      }
+      await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+      await approveAndRun(fixture);
+      await ticks();
+      const orchestrator = orchestratorChildRef;
+      assert.ok(orchestrator, `${lane}: hosted Orchestrator exists`);
+      const reportSends = () =>
+        orchestrator.pi.sent.filter(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-orchestrator-report",
+        );
+      assert.equal(
+        reportSends().length,
+        1,
+        `${lane}: the failed Build report armed one initial wake`,
+      );
+      assert.equal(orchestratorPrompts.length, 1, `${lane}: dispatch turn only`);
+
+      const notices: string[] = [];
+      const ui = fixture.ctx.ui as {
+        notify?: (text: string, level?: string) => void;
+      };
+      const originalNotify = ui.notify;
+      ui.notify = (text, level) => {
+        notices.push(text);
+        originalNotify?.(text, level);
+      };
+      await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+      const pausedState = rootWorkflowState(fixture);
+      const pausedRun =
+        lane === "supervisor"
+          ? (pausedState.directorRun as { record?: { run?: { phase?: string } } })
+              .record?.run
+          : (pausedState.directorRun as { phase?: string });
+      assert.equal(pausedRun?.phase, "paused", `${lane}: paused`);
+      assert.equal(
+        reportSends().length,
+        1,
+        `${lane}: parking does not resend the initial report wake`,
+      );
+
+      await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+      await ticks();
+      const resumedState = rootWorkflowState(fixture);
+      const resumedRun =
+        lane === "supervisor"
+          ? (resumedState.directorRun as {
+              record?: { run?: { phase?: string } };
+            }).record?.run
+          : (resumedState.directorRun as { phase?: string });
+      assert.equal(resumedRun?.phase, "running", `${lane}: resume proceeded`);
+      assert.ok(
+        !notices.some((text) => /waiting on nested|registered wake|owed receipt/i.test(text)),
+        `${lane}: no false waiting refusal (${notices.join(" | ")})`,
+      );
+      assert.equal(
+        reportSends().length,
+        1,
+        `${lane}: re-arm never repeats the initial report send`,
+      );
+      assert.equal(
+        orchestratorPrompts.length,
+        2,
+        `${lane}: warm continuation admitted once`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("a reported-but-unaccepted nested row at the pause boundary blocks resume once", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const orchestratorPrompts: string[] = [];
+    let orchestratorChildRef: HostedChild | undefined;
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child, text) => {
+        if (childRole(child) !== "orchestrator") return;
+        orchestratorChildRef = child;
+        orchestratorPrompts.push(text);
+        if (orchestratorPrompts.length !== 1) return;
+        const started = await callChildTool(child, "orchestrator_start", {
+          title: "nested",
+          planPath: childPlanPath(child),
+          steps: ["row one"],
+        });
+        assert.match(started.text, /created with/, started.text);
+        const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+          rowRef: "1",
+          instructions: "Do row one.",
+        });
+        assert.equal(dispatched.details.code, undefined, dispatched.text);
+        const build = buildChild.created[0];
+        assert.ok(build, "the Orchestrator dispatched one Build child");
+        build.emit({
+          type: "tool_execution_end",
+          toolCallId: "edit-1",
+          toolName: "edit",
+          args: { path: "src/row-1.ts" },
+          durationMs: 1,
+          isError: false,
+        });
+        build.settle("Row one is complete.");
+        await ticks();
+        // Deliberately leave the row reported but unaccepted.
+      },
+    });
+    try {
+      if (lane === "supervisor") {
+        const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: {
+            version: 1,
+            revision: 0,
+            run: { ...fixture.run, phase: "ready" },
+          },
+        };
+      }
+      await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+      await approveAndRun(fixture);
+      await ticks();
+      const orchestrator = orchestratorChildRef;
+      assert.ok(orchestrator, `${lane}: hosted Orchestrator exists`);
+      const reportSends = () =>
+        orchestrator.pi.sent.filter(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-orchestrator-report",
+        );
+      assert.equal(
+        reportSends().length,
+        1,
+        `${lane}: one report was recorded and armed one wake`,
+      );
+      await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+
+      const notices: string[] = [];
+      const ui = fixture.ctx.ui as {
+        notify?: (text: string, level?: string) => void;
+      };
+      const originalNotify = ui.notify;
+      ui.notify = (text, level) => {
+        notices.push(text);
+        originalNotify?.(text, level);
+      };
+      await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+      await ticks();
+      const state = rootWorkflowState(fixture);
+      const run =
+        lane === "supervisor"
+          ? (state.directorRun as { record?: { run?: { phase?: string } } })
+              .record?.run
+          : (state.directorRun as { phase?: string });
+      assert.equal(run?.phase, "paused", `${lane}: the owed receipt keeps the hold`);
+      assert.ok(
+        notices.some((text) => /owed receipt|waiting on nested/i.test(text)),
+        `${lane}: the refusal names the owed receipt (${notices.join(" | ")})`,
+      );
+      assert.equal(
+        orchestratorPrompts.length,
+        1,
+        `${lane}: no warm prompt while the report is unaccepted`,
+      );
+      assert.equal(
+        reportSends().length,
+        1,
+        `${lane}: the report is never duplicated`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("reload while paused never resurrects the memory-only scope", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = writeDirectorRootFixture({
+      script: async (child) => {
+        if (childRole(child) === "orchestrator") await gate;
+      },
+    });
+    let second: DirectorRoot | undefined;
+    try {
+      if (lane === "supervisor") {
+        const branch = first.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: {
+            version: 1,
+            revision: 0,
+            run: { ...first.run, phase: "ready" },
+          },
+        };
+      }
+      await bootRoot(first, { schedule: () => ({ cancel() {} }) });
+      const approved = await callTool(first, "director_approve");
+      assert.equal(approved.details.code, undefined, approved.text);
+      await ticks();
+      await first.pi.commands["director"].handler("pause", first.ctx);
+      const persisted = rootWorkflowState(first).directorRun;
+      assert.ok(persisted, `${lane}: the paused run is persisted`);
+      release?.();
+      await first.hosted.waitUntilIdle();
+      await ticks();
+
+      second = writeDirectorRootFixture({ script: async () => {} });
+      const secondBranch = second.ctx.sessionManager.getBranch() as Array<{
+        data: Record<string, unknown>;
+      }>;
+      secondBranch[0]!.data.directorRun = persisted;
+      const notices: string[] = [];
+      const ui = second.ctx.ui as {
+        notify?: (text: string, level?: string) => void;
+      };
+      const originalNotify = ui.notify;
+      ui.notify = (text, level) => {
+        notices.push(text);
+        originalNotify?.(text, level);
+      };
+      await bootRoot(second, { schedule: () => ({ cancel() {} }) });
+      assert.equal(
+        second.hosted.children.length,
+        0,
+        `${lane}: reload starts no child automatically`,
+      );
+      await second.pi.commands["director"].handler("status", second.ctx);
+      assert.ok(
+        notices.some((text) =>
+          /phase interrupted|blocked — the last attempt did not produce a terminal report/i.test(
+            text,
+          ),
+        ),
+        `${lane}: the paused phase is normalized to interrupted (${notices.join(" | ")})`,
+      );
+      assert.ok(
+        !notices.some((text) => /phase paused/i.test(text)),
+        `${lane}: reload never presents the paused phase as live (${notices.join(" | ")})`,
+      );
+      notices.length = 0;
+      await second.pi.commands["director"].handler("resume", second.ctx);
+      assert.ok(
+        !notices.some((text) => /still waiting on its resumed nested work/i.test(text)),
+        `${lane}: reload does not replay the memory-only tree resume (${notices.join(" | ")})`,
+      );
+    } finally {
+      release?.();
+      second?.cleanup();
+      first.cleanup();
+    }
+  }
+});
+
+test("a Builder pausePending keeps the Director pause pausing and refuses resume", async () => {
+  const buildChild = makeFakeOrchestratorChildFactory({
+    settleOnPrompt: false,
+    holdAbort: true,
+  });
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      if (childRole(child) !== "orchestrator") return;
+      const started = await callChildTool(child, "orchestrator_start", {
+        title: "nested",
+        planPath: childPlanPath(child),
+        steps: ["row one"],
+      });
+      assert.match(started.text, /created with/, started.text);
+      const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+        rowRef: "1",
+        instructions: "Do row one.",
+      });
+      assert.equal(dispatched.details.code, undefined, dispatched.text);
+    },
+  });
+  try {
+    await bootRoot(fixture);
+    await approveAndRun(fixture);
+    await ticks();
+    const build = buildChild.created[0];
+    assert.ok(build, "the dispatched Build child exists");
+    const notices: string[] = [];
+    const ui = fixture.ctx.ui as {
+      notify?: (text: string, level?: string) => void;
+    };
+    const originalNotify = ui.notify;
+    ui.notify = (text, level) => {
+      notices.push(text);
+      originalNotify?.(text, level);
+    };
+    await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+    assert.ok(
+      notices.some((text) => /Still pausing/.test(text)),
+      `the pause names its pausing blocker: ${notices.join(" | ")}`,
+    );
+    const paused = rootWorkflowState(fixture).directorRun as {
+      phase?: string;
+      rows?: Array<Record<string, unknown>>;
+    };
+    assert.equal(paused.phase, "paused");
+    await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+    await ticks();
+    assert.ok(
+      notices.some((text) => /still pausing/i.test(text)),
+      "resume refuses and names the pausing blocker",
+    );
+    assert.equal(build.promptCalls, 1, "no resume prompt before acknowledgement");
+    const still = rootWorkflowState(fixture).directorRun as { phase?: string };
+    assert.equal(still.phase, "paused");
+    build.releaseAbort();
+    await ticks();
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a refused nested-owner resume keeps the scope paused with owner_resume_refused", async () => {
+  const buildChild = makeFakeOrchestratorChildFactory({ settleOnPrompt: false });
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      if (childRole(child) !== "orchestrator") return;
+      await callChildTool(child, "orchestrator_start", {
+        title: "nested",
+        planPath: childPlanPath(child),
+        steps: ["row one"],
+      });
+      const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+        rowRef: "1",
+        instructions: "Do row one.",
+      });
+      assert.equal(dispatched.details.code, undefined, dispatched.text);
+    },
+  });
+  try {
+    await bootRoot(fixture);
+    await approveAndRun(fixture);
+    await ticks();
+    const orchestrator = fixture.hosted.children.find(
+      (child) => childRole(child) === "orchestrator",
+    );
+    assert.ok(orchestrator, "the retained Orchestrator exists");
+    const build = buildChild.created[0];
+    assert.ok(build, "the active Build child exists");
+    await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+    const notice: string[] = [];
+    const ui = fixture.ctx.ui as {
+      notify?: (text: string, level?: string) => void;
+    };
+    const originalNotify = ui.notify;
+    ui.notify = (text, level) => {
+      notice.push(text);
+      originalNotify?.(text, level);
+    };
+    const lease = readNestedRunLease(
+      (orchestrator.ctx as { sessionManager?: unknown }).sessionManager,
+    );
+    assert.ok(lease, "the hosted Orchestrator has a nested lease");
+    revokeNestedRunPort(lease);
+    await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+    await ticks();
+    const run = rootWorkflowState(fixture).directorRun as { phase?: string };
+    assert.equal(run.phase, "paused", "owner refusal keeps the scope paused");
+    assert.equal(build.promptCalls, 1, "no resumed Build prompt on owner refusal");
+    assert.ok(
+      notice.some((text) => /owner .* refused/i.test(text)),
+      `the refusal names the owner: ${notice.join(" | ")}`,
     );
   } finally {
     fixture.cleanup();
@@ -1811,6 +2987,86 @@ test("research: one Director request is admitted, settled once and wakes the dec
       (entry) => entry.type === "workflow-research-operation",
     );
     assert.ok(durable.length >= 2, "admission and receipt are durable before/after launch");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("F09: a silently lost research append refuses admission with zero launches", async () => {
+  let launches = 0;
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    piOptions: {
+      appendEntryFault: (type) =>
+        type === "workflow-research-operation" ? "silent" : undefined,
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      deps: {
+        researchLauncher: async () => {
+          launches += 1;
+          return {
+            ok: true,
+            report: {
+              question: "q",
+              findings: [{ claim: "c", evidence: ["e"], confidence: "high" }],
+              alternatives: [],
+              uncertainties: [],
+              citations: [],
+            },
+          };
+        },
+      },
+    });
+    const result = await callTool(fixture, "director_research", {
+      question: "where is the settle hook?",
+      ref: "1",
+    });
+    assert.notEqual(result.details.code, undefined);
+    assert.match(result.text, /not admitted|durably recorded|nothing was launched/i);
+    assert.equal(launches, 0, "no unauthorized leaf launch after lost append");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("F09: a delegation without child-dispatch refuses research before launcher", async () => {
+  let launches = 0;
+  const fixture = writeDirectorRootFixture({
+    script: async () => {},
+    delegation: delegationFixture([{ operation: "workspace-read" }]),
+  });
+  try {
+    await bootRoot(fixture, {
+      deps: {
+        researchLauncher: async () => {
+          launches += 1;
+          return {
+            ok: true,
+            report: {
+              question: "q",
+              findings: [{ claim: "c", evidence: ["e"], confidence: "high" }],
+              alternatives: [],
+              uncertainties: [],
+              citations: [],
+            },
+          };
+        },
+      },
+    });
+    await callTool(fixture, "director_research", {
+      question: "where is the settle hook?",
+      ref: "1",
+    });
+    await ticks();
+    assert.equal(launches, 0, "delegation refusal prevents launcher/leaf creation");
+    const ops = fixture.pi.entries.filter(
+      (entry) => entry.type === "workflow-research-operation",
+    );
+    const last = ops.at(-1)?.data as any;
+    assert.equal(last?.operation?.phase, "failed");
+    assert.equal(last?.operation?.failure?.kind, "authority");
   } finally {
     fixture.cleanup();
   }
@@ -3142,7 +4398,7 @@ test("matrix: a stale/foreign Planner report is a typed refusal, never a plan", 
       });
     },
   });
-  let scriptedPlanPath = fixture.planPath;
+  const scriptedPlanPath = fixture.planPath;
   try {
     const branch = fixture.ctx.sessionManager.getBranch() as Array<{
       data: Record<string, unknown>;
@@ -3208,7 +4464,7 @@ test("matrix: a skipped milestone finalizes the run incomplete, never complete",
       }
     },
   });
-  let scriptedPlanPath = fixture.planPath;
+  const scriptedPlanPath = fixture.planPath;
   try {
     const branch = fixture.ctx.sessionManager.getBranch() as Array<{
       data: Record<string, unknown>;
@@ -3274,7 +4530,7 @@ test("matrix: an exhausted decision survives a restart as a typed hold", async (
       }
     },
   });
-  let scriptedPlanPath = fixture.planPath;
+  const scriptedPlanPath = fixture.planPath;
   let second: DirectorRoot | undefined;
   try {
     const branch = fixture.ctx.sessionManager.getBranch() as Array<{
@@ -3300,9 +4556,16 @@ test("matrix: an exhausted decision survives a restart as a typed hold", async (
     while (fixture.hosted.children.length === 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    await new Promise((resolve) => setTimeout(resolve, 200));
-
-    const persisted = rootWorkflowState(fixture).directorRun;
+    const exhaustionDeadline = Date.now() + 3_000;
+    let persisted = rootWorkflowState(fixture).directorRun;
+    while (Date.now() < exhaustionDeadline) {
+      const envelope = persisted as {
+        record?: { hold?: { kind?: string } };
+      };
+      if (envelope.record?.hold?.kind === "recoverable_failure") break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      persisted = rootWorkflowState(fixture).directorRun;
+    }
     assert.ok(persisted, "the envelope is persisted");
     const record = persisted as {
       record?: {
@@ -3652,6 +4915,564 @@ test("reload/reopen boundaries: passive restore, exact resume and retention", as
         second.cleanup();
       }
     }
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+
+test("F11: unified credential-free journey covers authoring review research revision corrective work and delivery", async () => {
+  let scriptedPlanPath = "";
+  const plannerTurns = new Map<HostedChild, number>();
+  let orchestratorLaunches = 0;
+  let researchLaunches = 0;
+  const buildChild = makeFakeOrchestratorChildFactory({
+    settleOnPrompt: false,
+    todos: [
+      { text: "row one", status: "completed" },
+      { text: "row two", status: "completed" },
+      { text: "row three", status: "completed" },
+      { text: "row four", status: "completed" },
+    ],
+    summary: "The authored slice is complete.",
+  });
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      const role = childRole(child);
+      if (role === "planner") {
+        const turn = (plannerTurns.get(child) ?? 0) + 1;
+        plannerTurns.set(child, turn);
+        const ref = childTurnBinding(child).milestoneRef;
+        if (ref === "1" && turn === 1) {
+          appendPlannerQuestion(child, {
+            id: "question-f11-1",
+            text: "Which storage should milestone one use?",
+          });
+          return;
+        }
+        if (ref === "1" && turn === 2) {
+          appendPlannerPlanReport(child, {
+            planPath: scriptedPlanPath,
+            reviewVerdict: "failed",
+          });
+          return;
+        }
+        if (ref === "1" && turn === 3) {
+          fs.appendFileSync(
+            scriptedPlanPath,
+            "\n## Revision\n\nTightened acceptance criteria.\n",
+            "utf8",
+          );
+        }
+        appendPlannerPlanReport(child, {
+          planPath: scriptedPlanPath,
+          reviewVerdict: "approved",
+        });
+        return;
+      }
+      if (role === "orchestrator") {
+        orchestratorLaunches += 1;
+        const index = orchestratorLaunches;
+        fs.mkdirSync(path.join(fixture.cwd, "src"), { recursive: true });
+        fs.writeFileSync(
+          path.join(fixture.cwd, "src", "app.txt"),
+          index >= 3 ? "integrated-ok\n" : "broken\n",
+        );
+        await driveOrchestratorToAcceptedRun(
+          child,
+          buildChild,
+          index <= 2 ? ["1", "2", "3", "4"] : ["1"],
+        );
+      }
+    },
+  });
+  scriptedPlanPath = fixture.planPath;
+  try {
+    fs.mkdirSync(path.join(fixture.cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(fixture.cwd, "src", "app.txt"), "broken\n");
+    fs.writeFileSync(
+      path.join(fixture.cwd, "check-integrated.mjs"),
+      `import fs from "node:fs"; process.exit(fs.readFileSync("src/app.txt","utf8").trim()==="integrated-ok"?0:1);\n`,
+    );
+    const roadmap = [
+      "# Roadmap",
+      "",
+      "## Milestones",
+      "",
+      "### M1 — one",
+      "",
+      "Quoted milestone one.",
+      "",
+      "### M2 — two",
+      "",
+      "Quoted milestone two.",
+      "",
+    ].join("\n");
+    fs.writeFileSync(fixture.roadmapPath, roadmap, "utf8");
+    fs.writeFileSync(
+      path.join(fixture.agentDir, "settings.json"),
+      JSON.stringify({
+        workflow: {
+          commitPolicy: { mode: "never" },
+          director: {
+            gate: "roadmap",
+            maxMilestones: 6,
+            integrationChecks: [
+              {
+                id: "journey",
+                text: "integrated journey works",
+                argv: [process.execPath, "check-integrated.mjs"],
+                exitCode: 0,
+              },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const goal = createGoalRevision({
+      revision: 1,
+      content: {
+        statement: "ship the unified journey product",
+        constraints: [],
+        successCriteria: ["integrated journey works"],
+        exclusions: [],
+        priorities: [],
+        unresolvedDecisions: [],
+      },
+      actor: "human",
+      source: "handoff/1",
+      at: 1,
+    });
+    assert.ok(goal.ok);
+    const roster = [{ text: "M1 — one" }, { text: "M2 — two" }];
+    const project = createDirectorProjectRecord({
+      projectId: "project-f11",
+      goal: goal.value,
+      roadmap: {
+        path: fixture.roadmapPath,
+        digest: planHash(roadmap),
+        milestoneIds: roster.map((entry) => milestoneIdentity(entry.text)),
+        dependencies: {},
+      },
+      approval: {
+        decisionId: "handoff-f11",
+        planHash: planHash(roadmap),
+        approvedAt: 1,
+        limits: { gate: "roadmap", maxMilestones: 6, engine: "supervisor", reviewRequired: false },
+      },
+    });
+    assert.ok(project.ok);
+    const log = createRoadmapLog({
+      approvedDigest: planHash(roadmap),
+      milestones: roster.map((entry) => ({
+        id: milestoneIdentity(entry.text),
+        text: entry.text,
+      })),
+    });
+    assert.ok(log.ok);
+    fs.writeFileSync(
+      path.join(fixture.agentDir, "settings.json"),
+      JSON.stringify({
+        workflow: {
+          commitPolicy: { mode: "never" },
+          director: {
+            gate: "roadmap",
+            maxMilestones: 6,
+            integrationChecks: [
+              {
+                id: "journey",
+                text: "integrated journey works",
+                argv: [process.execPath, "check-integrated.mjs"],
+                exitCode: 0,
+              },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const seededRun = {
+      ...fixture.run,
+      phase: "ready",
+      gate: "roadmap",
+      roadmapHash: planHash(roadmap),
+      rows: [],
+      project: project.value,
+      roadmapLog: log.value,
+    };
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: { version: 1, revision: 0, run: seededRun },
+    };
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async ({ operation }: any) => {
+          researchLaunches += 1;
+          return {
+            ok: true,
+            report: {
+              question: operation.question,
+              findings: [
+                {
+                  claim: "the fixture README is the project baseline",
+                  evidence: ["README.md:1"],
+                  confidence: "high",
+                },
+              ],
+              alternatives: [],
+              uncertainties: [],
+              citations: [],
+            },
+          };
+        },
+      },
+    });
+    const started = await callTool(fixture, "director_start", {
+      milestones: roster,
+    });
+    assert.equal(started.details.code, undefined, started.text);
+    const waitForChildren = async (count: number): Promise<void> => {
+      const deadline = Date.now() + 6_000;
+      while (fixture.hosted.children.length < count && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await fixture.hosted.waitUntilIdle();
+      await ticks();
+    };
+    const recordNow = () =>
+      (rootWorkflowState(fixture).directorRun as {
+        record?: {
+          run?: {
+            phase?: string;
+            rows?: Array<Record<string, any>>;
+            project?: any;
+            projectEvaluation?: { state?: string };
+            evaluationHistory?: unknown[];
+            correctiveHistory?: unknown[];
+          };
+          pendingDecision?: { kind?: string; id?: string };
+          hold?: { reason?: string };
+        };
+      }).record;
+    const status = async () => callTool(fixture, "director_status");
+
+    await waitForChildren(1);
+    assert.equal(recordNow()?.pendingDecision?.kind, "question");
+    // Human goal update while the Planner question is pending.
+    await fixture.pi.commands.director.handler(
+      "steer Add Linux support to the CLI.",
+      fixture.ctx,
+    );
+    assert.equal(
+      recordNow()?.run?.project?.goal?.revision,
+      2,
+      "human steering recorded a durable goal revision",
+    );
+    // The goal update fences open work for revalidation while preserving the
+    // accepted roster; the roadmap revision is exercised at the later safe
+    // corrective boundary when the run has no owning prompt or operation.
+    const answered = await callTool(fixture, "director_answer", {
+      questionId: "question-f11-1",
+      answers: ["keep"],
+    });
+    assert.equal(answered.details.code, undefined, answered.text);
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(recordNow()?.pendingDecision?.kind, "plan_assessment");
+    const failedPlan = recordNow()?.run?.rows?.[0]?.planHash;
+    const feedback = await callTool(fixture, "director_feedback", {
+      notes: "Tighten the acceptance criteria and keep the roster.",
+    });
+    assert.equal(feedback.details.code, undefined, feedback.text);
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.notEqual(recordNow()?.run?.rows?.[0]?.planHash, failedPlan);
+    assert.equal(recordNow()?.run?.rows?.[0]?.reviewVerdict, "approved");
+    const approve1 = await callTool(fixture, "director_approve");
+    assert.equal(approve1.details.code, undefined, approve1.text);
+    await waitForChildren(2);
+    assert.equal(childRole(fixture.hosted.children[1]!), "orchestrator");
+    fixture.hosted.children[1]!.settle();
+    await ticks();
+    assert.equal(recordNow()?.pendingDecision?.kind, "result_assessment");
+    const accept1 = await callTool(fixture, "director_accept");
+    assert.equal(accept1.details.code, undefined, accept1.text);
+
+    // ── Milestone 2 ────────────────────────────────────────────────
+    await waitForChildren(3);
+    assert.equal(childRole(fixture.hosted.children[2]!), "planner");
+    const approve2 = await callTool(fixture, "director_approve");
+    assert.equal(approve2.details.code, undefined, approve2.text);
+    await waitForChildren(4);
+    assert.equal(childRole(fixture.hosted.children[3]!), "orchestrator");
+    fixture.hosted.children[3]!.settle();
+    await ticks();
+    const accept2 = await callTool(fixture, "director_accept");
+    assert.equal(accept2.details.code, undefined, accept2.text);
+
+    // ── Integrated failure → durable corrective work ───────────────
+    const deadline = Date.now() + 5_000;
+    while (fixture.hosted.children.length < 5 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    const afterGap = recordNow();
+    assert.equal(afterGap?.run?.phase, "running");
+    assert.equal(afterGap?.run?.projectEvaluation?.state, "incomplete");
+    assert.equal(afterGap?.run?.rows?.length, 3);
+    assert.match(String(afterGap?.run?.rows?.[2]?.text), /^Corrective:/);
+    assert.equal(childRole(fixture.hosted.children[4]!), "planner");
+    const approveFix = await callTool(fixture, "director_approve");
+    assert.equal(approveFix.details.code, undefined, approveFix.text);
+    const fixDeadline = Date.now() + 5_000;
+    while (fixture.hosted.children.length < 6 && Date.now() < fixDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(childRole(fixture.hosted.children[5]!), "orchestrator");
+    fixture.hosted.children[5]!.settle();
+    await ticks();
+    const acceptFix = await callTool(fixture, "director_accept");
+    assert.equal(acceptFix.details.code, undefined, acceptFix.text);
+    await ticks();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await ticks();
+    const final = recordNow();
+    assert.equal(final?.run?.projectEvaluation?.state, "complete");
+    assert.equal(final?.run?.phase, "complete");
+    assert.ok(final?.run?.rows?.every((row) => row.status === "accepted"));
+    assert.ok((final?.run?.evaluationHistory ?? []).length >= 2);
+    assert.ok((final?.run?.correctiveHistory ?? []).length >= 1);
+    assert.ok(
+      fixture.hosted.children.filter((child) => childRole(child) === "orchestrator")
+        .length >= 3,
+      "three Orchestrator runs executed (M1, M2, corrective)",
+    );
+    const acceptedBuilders = buildChild.created.length;
+    assert.ok(
+      acceptedBuilders >= 9,
+      "at least eight accepted Builder rows plus corrective work",
+    );
+    // Budgeted offline research runs once through the durable research ledger.
+    const research = await callTool(fixture, "director_research", {
+      question: "Which evidence proves the integrated candidate?",
+      ref: final?.run?.rows?.[2]?.ref ?? "3",
+      returnAction: "director_status",
+    });
+    assert.equal(research.details.code, undefined, research.text);
+    await ticks();
+    assert.equal(researchLaunches, 1);
+    const durableResearch = fixture.pi.entries.filter(
+      (entry) => entry.type === "workflow-research-operation",
+    );
+    assert.ok(durableResearch.length >= 2);
+    const report = await status();
+    assert.match(report.text, /Delivery is supported by current integrated evidence/);
+    assert.match(report.text, /accepted/i);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("F10: two-component integrated failure drives durable evaluation and corrective work", async () => {
+  let scriptedPlanPath = "";
+  const buildChild = makeFakeOrchestratorChildFactory({
+    settleOnPrompt: false,
+    todos: [{ text: "repair the integrated join", status: "completed" }],
+    summary: "integrated join repaired",
+  });
+  const fixture = writeDirectorRootFixture({
+    createOrchestratorChild: buildChild.factory as never,
+    script: async (child) => {
+      const role = childRole(child);
+      if (role === "planner") {
+        appendPlannerPlanReport(child, { planPath: scriptedPlanPath });
+        return;
+      }
+      if (role === "orchestrator") {
+        fs.writeFileSync(path.join(fixture.cwd, "src", "app.txt"), "integrated-ok\n");
+        await driveOrchestratorToAcceptedRun(child, buildChild, ["1"]);
+      }
+    },
+  });
+  scriptedPlanPath = fixture.planPath;
+  try {
+    fs.mkdirSync(path.join(fixture.cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(fixture.cwd, "src", "app.txt"), "broken\n");
+    fs.writeFileSync(
+      path.join(fixture.cwd, "check-integrated.mjs"),
+      `import fs from "node:fs"; process.exit(fs.readFileSync("src/app.txt","utf8").trim()==="integrated-ok"?0:1);\n`,
+    );
+    const roadmap = [
+      "# Roadmap",
+      "",
+      "## Milestones",
+      "",
+      "### M1 — one",
+      "",
+      "Quoted milestone one.",
+      "",
+      "### M2 — two",
+      "",
+      "Quoted milestone two.",
+      "",
+    ].join("\n");
+    fs.writeFileSync(fixture.roadmapPath, roadmap, "utf8");
+    fs.writeFileSync(
+      path.join(fixture.agentDir, "settings.json"),
+      JSON.stringify({
+        workflow: {
+          commitPolicy: { mode: "never" },
+          director: {
+            integrationChecks: [
+              {
+                id: "journey",
+                text: "integrated journey works",
+                argv: [process.execPath, "check-integrated.mjs"],
+                exitCode: 0,
+              },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const goal = createGoalRevision({
+      revision: 1,
+      content: {
+        statement: "ship the two-component product",
+        constraints: [],
+        successCriteria: ["integrated journey works"],
+        exclusions: [],
+        priorities: [],
+        unresolvedDecisions: [],
+      },
+      actor: "human",
+      source: "handoff/1",
+      at: 1,
+    });
+    assert.ok(goal.ok);
+    const roster = [{ text: "M1 — one" }, { text: "M2 — two" }];
+    const project = createDirectorProjectRecord({
+      projectId: "project-1",
+      goal: goal.value,
+      roadmap: {
+        path: fixture.roadmapPath,
+        digest: planHash(roadmap),
+        milestoneIds: roster.map((entry) => milestoneIdentity(entry.text)),
+        dependencies: {},
+      },
+      approval: {
+        decisionId: "handoff-1",
+        planHash: planHash(roadmap),
+        approvedAt: 1,
+      },
+    });
+    assert.ok(project.ok);
+    const log = createRoadmapLog({
+      approvedDigest: planHash(roadmap),
+      milestones: roster.map((entry) => ({
+        id: milestoneIdentity(entry.text),
+        text: entry.text,
+      })),
+    });
+    assert.ok(log.ok);
+    const planText = fs.readFileSync(fixture.planPath, "utf8");
+    const baseRow = (fixture.run.rows as Array<Record<string, unknown>>)[0]!;
+    const row1 = {
+      ...baseRow,
+      status: "accepted",
+      milestoneId: milestoneIdentity("M1 — one"),
+    };
+    const row2 = {
+      ...baseRow,
+      ref: "2",
+      text: "M2 — two",
+      status: "accepted",
+      milestoneId: milestoneIdentity("M2 — two"),
+      planPath: fixture.planPath,
+      planHash: planHash(planText),
+      planHashBody: planHash(planText),
+    };
+    const seededRun = {
+      ...fixture.run,
+      phase: "running",
+      roadmapHash: planHash(roadmap),
+      rows: [row1, row2],
+      project: project.value,
+      roadmapLog: log.value,
+    };
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = {
+      version: 3,
+      engine: "supervisor",
+      record: { version: 1, revision: 0, run: seededRun },
+    };
+    await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+    // Explicit resume triggers host progression in this restored fixture.
+    await callTool(fixture, "director_resume");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await ticks();
+    const recordNow = () =>
+      (rootWorkflowState(fixture).directorRun as {
+        record?: {
+          run?: {
+            phase?: string;
+            rows?: Array<{ ref?: string; status?: string; text?: string }>;
+            projectEvaluation?: { state?: string };
+            evaluationHistory?: unknown[];
+          };
+          hold?: { reason?: string };
+        };
+      }).record;
+    const afterFirst = recordNow();
+    assert.equal(afterFirst?.run?.projectEvaluation?.state, "incomplete");
+    assert.equal(afterFirst?.run?.phase, "running", "Director remains undelivered");
+    assert.equal(
+      afterFirst?.run?.rows?.length,
+      3,
+      "a bounded corrective milestone was added",
+    );
+    assert.match(String(afterFirst?.run?.rows?.[2]?.text), /^Corrective:/);
+    assert.ok((afterFirst?.run?.evaluationHistory ?? []).length >= 1);
+    // The corrective row is admitted through the normal reviewed loop.
+    const deadline = Date.now() + 3_000;
+    while (fixture.hosted.children.length < 1 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    // Approve its plan and accept its run_end through the regular tools.
+    const approved = await callTool(fixture, "director_approve");
+    assert.equal(approved.details.code, undefined, approved.text);
+    const twoDeadline = Date.now() + 3_000;
+    while (fixture.hosted.children.length < 2 && Date.now() < twoDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    const accepted = await callTool(fixture, "director_accept");
+    assert.equal(accepted.details.code, undefined, accepted.text);
+    await ticks();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await ticks();
+    const final = recordNow();
+    assert.equal(final?.run?.projectEvaluation?.state, "complete");
+    assert.equal(final?.run?.phase, "complete");
+    assert.ok((final?.run?.evaluationHistory ?? []).length >= 2);
+    const report = await callTool(fixture, "director_status");
+    assert.match(report.text, /Delivery is supported by current integrated evidence/);
   } finally {
     fixture.cleanup();
   }

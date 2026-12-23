@@ -35,6 +35,12 @@ import {
   STATUS_DETAIL_MAX_PAGE,
   STATUS_DETAIL_MAX_PAGE_SIZE,
 } from "./orchestrator-status.ts";
+import {
+  compareVerificationObligations,
+  extractVerificationObligations,
+  restoreVerificationObligationContract,
+  type VerificationObligationContract,
+} from "./orchestrator-obligations.ts";
 
 export const TOOL_ADAPTER_SCHEMA_VERSION = 8 as const;
 export const MAX_TOOL_TEXT = 2_000;
@@ -165,6 +171,14 @@ export interface ParentToolPorts {
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
+  /**
+   * Durable store for pending reviewed verification obligations (survives
+   * rejected starts, reload and recovery). Optional for pure unit harnesses.
+   */
+  obligations?: {
+    load?: () => unknown;
+    save?: (value: unknown) => void;
+  };
   now?: () => number;
   /** Why this session may not orchestrate right now. */
   eligible?: () => string | undefined;
@@ -445,64 +459,76 @@ export function acceptanceReviewsInputError(raw: unknown): string | undefined {
   return undefined;
 }
 
-interface PendingStepObligation {
-  stepText: string;
-  requirements: Array<{ text: string }>;
-}
-
-function rawStepObligations(raw: unknown): PendingStepObligation[] {
-  if (!Array.isArray(raw)) return [];
-  const result: PendingStepObligation[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const record = entry as Record<string, unknown>;
-    const stepText =
-      typeof record.text === "string"
-        ? record.text.replace(/\s+/g, " ").trim()
-        : "";
-    if (!stepText) continue;
-    const requirements: Array<{ text: string }> = [];
-    if (Array.isArray(record.acceptance)) {
-      for (const criterion of record.acceptance) {
-        if (!criterion || typeof criterion !== "object" || Array.isArray(criterion)) continue;
-        const item = criterion as Record<string, unknown>;
-        if (item.check === undefined) continue;
-        const text =
-          typeof item.text === "string"
-            ? item.text.replace(/\s+/g, " ").trim()
-            : "";
-        if (text) requirements.push({ text });
-      }
-    }
-    if (requirements.length > 0) result.push({ stepText, requirements });
+function recordPendingObligations(
+  current: VerificationObligationContract | undefined,
+  input: {
+    steps: unknown;
+    planPath?: string;
+    title?: string;
+    now: number;
+  },
+): VerificationObligationContract | undefined {
+  const proposal = extractVerificationObligations(input.steps, {
+    ...(input.planPath ? { planPath: input.planPath } : {}),
+    ...(input.title ? { title: input.title } : {}),
+    now: input.now,
+  });
+  if (!proposal.contract) {
+    // A structurally unreadable check can still require that a machine check
+    // exists for its criterion; preserve the previous binding rather than
+    // dropping proof because the latest proposal was malformed.
+    return current;
   }
-  return result;
-}
-
-function obligationRefusal(
-  pending: readonly PendingStepObligation[],
-  raw: unknown,
-): string | undefined {
-  if (pending.length === 0) return undefined;
-  const current = rawStepObligations(raw);
-  for (const previous of pending) {
-    const match = current.find(
-      (candidate) => candidate.stepText === previous.stepText,
-    );
-    if (!match) {
-      return `The required machine check(s) for "${previous.stepText.slice(0, 80)}" disappeared from the new start proposal. Restore the exact machine check(s) or revise the reviewed plan; nothing was started.`;
+  if (!current) return proposal.contract;
+  // Merge only missing obligations; never let a rejected proposal replace or
+  // weaken an already-bound check.
+  const mergedSteps = current.steps.map((step) => ({ ...step, obligations: [...step.obligations] }));
+  const findStep = (stepText: string) =>
+    mergedSteps.find((step) => step.stepText === stepText);
+  for (const proposedStep of proposal.contract.steps) {
+    let target = findStep(proposedStep.stepText);
+    if (!target) {
+      target = { ...proposedStep, obligations: [...proposedStep.obligations] };
+      mergedSteps.push(target);
+      continue;
     }
-    for (const requirement of previous.requirements) {
-      if (!match.requirements.some((item) => item.text === requirement.text)) {
-        return `The required machine check "${requirement.text.slice(0, 120)}" disappeared from step "${previous.stepText.slice(0, 80)}" after a rejected start. Changing the next tool arguments cannot remove required proof: restore a valid machine check (for example {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}) or revise the reviewed plan. Nothing was started.`;
+    for (const obligation of proposedStep.obligations) {
+      if (
+        !target.obligations.some(
+          (item) => item.criterionId === obligation.criterionId,
+        )
+      ) {
+        target.obligations.push(obligation);
       }
     }
   }
-  return undefined;
+  const body = {
+    version: current.version,
+    ...(current.planPath ? { planPath: current.planPath } : {}),
+    ...(current.planDigest ? { planDigest: current.planDigest } : {}),
+    ...(current.title ? { title: current.title } : {}),
+    steps: mergedSteps,
+  };
+  const changed = JSON.stringify(mergedSteps) !== JSON.stringify(current.steps);
+  return changed
+    ? { ...body, contractId: `${current.contractId}:merged:${mergedSteps.length}`, createdAt: current.createdAt }
+    : current;
 }
 
 export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRuntime {
-  let pendingObligations: PendingStepObligation[] = [];
+  let pendingObligationContract: VerificationObligationContract | undefined =
+    restoreVerificationObligationContract(ports.obligations?.load?.());
+  const savePending = (next: VerificationObligationContract | undefined): void => {
+    const changed =
+      JSON.stringify(next ?? null) !== JSON.stringify(pendingObligationContract ?? null);
+    pendingObligationContract = next;
+    if (!changed) return;
+    try {
+      ports.obligations?.save?.(next ?? null);
+    } catch {
+      /* persistence failure is surfaced by the next admission, not swallowed as success */
+    }
+  };
   const runtime: ParentToolRuntime = {
     async call(name, params) {
       const input = asParams(params);
@@ -514,51 +540,113 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
             ? { ok: false, tool: name, code: "unavailable", text: blocked }
             : { ok: false, tool: name, code: blocked.code, text: blocked.text };
         }
-        const droppedObligation = obligationRefusal(pendingObligations, input.steps);
-        if (droppedObligation) {
-          return {
-            ok: false,
-            tool: name,
-            code: "obligation_dropped",
-            text: droppedObligation,
-          };
-        }
+        const planPath =
+          typeof input.planPath === "string" && input.planPath.trim()
+            ? input.planPath.trim()
+            : undefined;
+        const title =
+          typeof input.title === "string" && input.title.trim()
+            ? input.title.trim()
+            : undefined;
+        // Validate structural shape first so an unsupported/malformed check is
+        // refused as invalid (never silently accepted as review-only), while
+        // still retaining its machine obligation intent for the next proposal.
         const contractError = toolStepsInputError(input.steps);
         if (contractError) {
           // Preserve the attempted machine obligations so a later proposal
-          // cannot silently remove them by fixing/omitting the rejected field.
-          const proposed = rawStepObligations(input.steps);
-          for (const proposal of proposed) {
-            const existing = pendingObligations.find(
-              (candidate) => candidate.stepText === proposal.stepText,
-            );
-            if (!existing) {
-              pendingObligations.push(proposal);
-            } else {
-              for (const requirement of proposal.requirements) {
-                if (
-                  !existing.requirements.some(
-                    (item) => item.text === requirement.text,
-                  )
-                ) {
-                  existing.requirements.push(requirement);
-                }
-              }
-            }
+          // cannot silently remove or substitute them.
+          savePending(
+            recordPendingObligations(pendingObligationContract, {
+              steps: input.steps,
+              ...(planPath ? { planPath } : {}),
+              ...(title ? { title } : {}),
+              now: ports.now?.() ?? Date.now(),
+            }),
+          );
+          const missingTool = /names \`([^\`]+)\`, which is not an executable command on this host/.exec(
+            contractError,
+          );
+          const code =
+            missingTool && missingTool[1] && !missingTool[1].startsWith("-")
+              ? "unavailable_tool"
+              : "invalid";
+          return {
+            ok: false,
+            tool: name,
+            code,
+            text:
+              code === "unavailable_tool"
+                ? `Required verification tool is unavailable on this host: ${contractError}`
+                : contractError,
+          };
+        }
+        if (pendingObligationContract !== undefined) {
+          const proposal = extractVerificationObligations(input.steps, {
+            ...(planPath ? { planPath } : {}),
+            ...(title ? { title } : {}),
+            now: ports.now?.() ?? Date.now(),
+          });
+          const comparison = compareVerificationObligations(
+            pendingObligationContract,
+            proposal,
+            planPath ? { planPath } : {},
+          );
+          if (!comparison.ok) {
+            return {
+              ok: false,
+              tool: name,
+              code: comparison.code,
+              text: comparison.message,
+            };
           }
-          return { ok: false, tool: name, code: "invalid", text: contractError };
+          if (comparison.scopeReset) {
+            // A different explicit reviewed plan starts a new independent
+            // contract; the old rejected proposal does not govern it.
+            savePending(undefined);
+          }
+        }
+        // Bind the canonical obligation contract before any start effect. A
+        // failed start for another reason still retains it for recovery.
+        const proposal = extractVerificationObligations(input.steps, {
+          ...(planPath ? { planPath } : {}),
+          ...(title ? { title } : {}),
+          now: ports.now?.() ?? Date.now(),
+        });
+        if (proposal.malformedCriteria.length > 0) {
+          const first = proposal.malformedCriteria[0]!;
+          return {
+            ok: false,
+            tool: name,
+            code: "obligation_changed",
+            text: `The machine check for "${first.criterionText.slice(0, 120)}" on step "${first.stepText.slice(0, 80)}" is malformed; nothing was started.`,
+          };
+        }
+        if (proposal.contract !== undefined && pendingObligationContract === undefined) {
+          savePending(proposal.contract);
         }
         const workspaces = asWorkspaces(input.workspaces);
         const steps = normalizeToolSteps(input.steps);
         const started = await ports.start({
-          ...(typeof input.planPath === "string" ? { planPath: input.planPath } : {}),
-          ...(typeof input.title === "string" ? { title: input.title } : {}),
+          ...(planPath !== undefined ? { planPath } : {}),
+          ...(title !== undefined ? { title } : {}),
           ...(workspaces ? { workspaces } : {}),
           ...(steps ? { steps } : {}),
         });
         if (started.ok) {
-          pendingObligations = [];
+          savePending(undefined);
           return { ok: true, tool: name, text: started.text, details: started.details };
+        }
+        // A valid proposal that failed start for an admission reason keeps its
+        // obligations bound for the corrected retry.
+        if (proposal.contract !== undefined) {
+          savePending(
+            recordPendingObligations(pendingObligationContract, {
+              steps: input.steps,
+              ...(planPath ? { planPath } : {}),
+              ...(title ? { title } : {}),
+              now: ports.now?.() ?? Date.now(),
+            }) ?? proposal.contract,
+          );
         }
         return { ok: false, tool: name, code: started.code, text: started.text };
       }

@@ -403,6 +403,10 @@ import {
   type OrchestratorRunRow,
   type OrchestratorRunStep,
 } from "./orchestrator-run.ts";
+import {
+  restoreVerificationObligationContract,
+  type VerificationObligationContract,
+} from "./orchestrator-obligations.ts";
 import { runBoundedGitSync } from "./git-bounded.ts";
 import {
   createParentCustodyFence,
@@ -509,6 +513,7 @@ import {
   classifyDirectorSettlement,
   findOpenQuestion,
   readChildLastAssistant,
+  readChildLastAssistantError,
   recentActivityLines,
   readDirectorChildSettlement,
   readDirectorChildSettlementFrom,
@@ -646,7 +651,6 @@ import {
   type TreePauseResult,
 } from "./director-tree-control.ts";
 import {
-  bindRoadmapMilestones,
   canonicalRosterIdentity,
   DIRECTOR_EXECUTION_PROMPT,
   orderRosterAgainstBody,
@@ -678,7 +682,11 @@ import {
   assessSteeringImpact,
   classifyDirectorSteering,
 } from "./director-steering.ts";
-import { launchDirectorTurn, observeDirectorSettlement } from "./director-turn.ts";
+import {
+  launchDirectorTurn,
+  observeDirectorSettlement,
+  type DirectorContinuationCheck,
+} from "./director-turn.ts";
 import {
   evaluateGitPreflight,
   type GitPreflightResult,
@@ -750,9 +758,13 @@ import {
   attachNestedRunReader,
   publishNestedRunCleanup,
   claimNestedRunCleanup,
+  publishNestedRunControl,
+  claimNestedRunControl,
   publishNestedRunTopology,
   readNestedRunTopologyTree,
   nestedResumeBlocker,
+  nestedReconcileDecision,
+  projectNestedRunState,
   projectNestedSelfPhase,
   reserveNestedRunPort,
   type DirectorNestedRunState,
@@ -860,6 +872,7 @@ import {
 import {
   deliveryReport,
   evaluateProject,
+  planCorrectiveWork,
   type EvaluationEvidence,
   type ProjectEvaluation,
 } from "./project-evaluation.ts";
@@ -1035,6 +1048,7 @@ import {
 } from "./child-session-control.ts";
 import { readWorktreeEnabled } from "./worktree-config.ts";
 import {
+  advanceWorktreeAttempt,
   appendWorktreeActivity,
   prepareChildSession,
   prepareWorktreeNode,
@@ -1550,6 +1564,11 @@ export interface WorkflowExtensionDeps {
   plannotatorRecoveryTimeoutMs?: number;
   /** Test seam: an already-built recorder (production reads the env gate). */
   perfRecorder?: PerfRecorder;
+  /** Qualified offline retrieval transport for the isolated Researcher, if any. */
+  researchTransport?: import("./researcher-leaf.ts").ResearchTransport;
+  researchApprovedHosts?: readonly string[];
+  /** Explicit policy authorisation for a qualified research deployment. */
+  researchPolicyAuthorized?: boolean;
   /** Test seam: run one admitted research operation without a hosted leaf. */
   researchLauncher?: (input: {
     operation: ResearchOperation;
@@ -1598,6 +1617,14 @@ export interface WorkflowExtensionDeps {
   directorSettlement?: {
     sampleMs?: number;
     setTimer?: (run: () => void, ms: number) => { cancel(): void };
+    /** Test clock for the reconciliation window; production uses Date.now. */
+    now?: () => number;
+    /**
+     * How long an identity-matching but no-work nested projection must stay
+     * unchanged before it is a tracking failure. Default 90 s. A value of 0
+     * disables the grace (used by the immediate-classification regression).
+     */
+    reconcileGraceMs?: number;
   };
 }
 
@@ -1746,6 +1773,22 @@ export default function workflowExtension(
     }
     // HARD REFUSAL: on the Supervisor lane every authority mutation is a typed
     // transition. A legacy run replacement is never written to this record.
+  }
+
+  /** Apply a warm phase-only pause/resume on the bound engine lane. */
+  function applyDirectorRunPhase(
+    verb: "pause" | "resume-phase",
+    next: DirectorRun,
+  ): boolean {
+    if (directorEngineBound === "supervisor" && directorSupervisorRecord) {
+      const applied = supervisorApply({
+        type: verb === "pause" ? "run_paused" : "run_phase_resumed",
+        at: Date.now(),
+      });
+      return applied !== undefined && applied.ok;
+    }
+    commitDirectorRun(next);
+    return true;
   }
 
   /** True while a persisted Director entry is being adopted on load/branch. */
@@ -2045,6 +2088,134 @@ export default function workflowExtension(
         });
         return;
       }
+      if (progression.kind === "evaluate_project") {
+        const current = directorSupervisorRecord?.run;
+        if (!current) return;
+        const evaluation = projectEvaluationForRun(current, { fresh: true });
+        const history = current.correctiveHistory ?? [];
+        const at = Date.now();
+        if (evaluation.state === "complete") {
+          // Persist the fresh integrated proof first, then let progression
+          // finalize the run in a separate durable transition.
+          supervisorApply({
+            type: "evaluation_recorded",
+            evaluation,
+            correctiveHistory: history,
+            at,
+          });
+          scheduleDirectorProgress();
+          return;
+        }
+        const firstGap = evaluation.gaps[0];
+        const plan = firstGap
+          ? planCorrectiveWork({
+              gapText: firstGap.text,
+              history,
+              recoveryBudget: 3,
+            })
+          : undefined;
+        if (
+          plan?.action === "add" &&
+          plan.milestoneText !== undefined &&
+          current.roadmapLog !== undefined &&
+          (current.evaluationAttempts ?? 0) < 6
+        ) {
+          const revised = applyRoadmapRevision(current.roadmapLog, {
+            operations: [{ op: "add", text: plan.milestoneText }],
+            actor: "director",
+            cause: `integrated evaluation gap ${firstGap?.criterionId ?? "criteria"} (${firstGap?.outcome ?? "unknown"}): ${plan.reason}`,
+            goalDigest: current.project?.goal.digest ?? "unversioned-goal",
+            lockedIds: [],
+            at,
+          });
+          if (revised.ok && revised.value.applied) {
+            const existingRefs = new Set(current.rows.map((row) => row.ref));
+            const newSpecs = revised.value.log.specs.filter((spec) => {
+              const ref = String(
+                current.rows.findIndex((row) => row.milestoneId === spec.id) + 1,
+              );
+              return !existingRefs.has(ref) && spec.retired === undefined;
+            });
+            const addedSpec = revised.value.revision.operations.length > 0
+              ? revised.value.log.specs.find((spec) =>
+                  revised.value.revision.operations.some(
+                    (op) => op.op === "add" && op.text === spec.text,
+                  ),
+                )
+              : undefined;
+            const newRow: DirectorMilestone | undefined = addedSpec
+              ? {
+                  ref: String(current.rows.length + 1),
+                  text: addedSpec.text,
+                  milestoneId: addedSpec.id,
+                  status: "pending",
+                  plannerAttempts: 0,
+                  orchestratorAttempts: 0,
+                  feedbackRounds: 0,
+                  questions: 0,
+                  attempts: [],
+                }
+              : undefined;
+            void newSpecs;
+            if (newRow) {
+              const nextHistory = [
+                ...history,
+                {
+                  fingerprint: plan.fingerprint,
+                  at,
+                  outcome: "attempted" as const,
+                  milestoneRef: newRow.ref,
+                },
+              ].slice(-100);
+              const applied = supervisorApply({
+                type: "roadmap_revised",
+                run: {
+                  ...current,
+                  roadmapLog: revised.value.log,
+                  rows: [...current.rows, newRow],
+                  projectEvaluation: evaluation,
+                  evaluationHistory: [
+                    ...(current.evaluationHistory ?? []),
+                    evaluation,
+                  ].slice(-20),
+                  correctiveHistory: nextHistory,
+                  evaluationAttempts: (current.evaluationAttempts ?? 0) + 1,
+                },
+                revisionId: revised.value.revision.id,
+                at,
+              });
+              if (applied?.ok) {
+                scheduleDirectorProgress();
+                return;
+              }
+            }
+          }
+        }
+        // Bounded correction could not be added: persist the honest incomplete
+        // evaluation and hold the run instead of claiming terminal success.
+        supervisorApply({
+          type: "evaluation_recorded",
+          evaluation,
+          correctiveHistory: history,
+          at,
+        });
+        supervisorApply({
+          type: "hold_set",
+          hold: {
+            kind: "operator_blocked",
+            reason:
+              evaluation.state === "blocked"
+                ? "integrated evaluation is blocked"
+                : `integrated evaluation incomplete: ${evaluation.gaps
+                    .slice(0, 3)
+                    .map((gap) => `${gap.criterionId}:${gap.outcome}`)
+                    .join(", ")}; ${plan?.reason ?? "no corrective action"}`,
+          },
+          at,
+        });
+        updateStatusIfBound();
+        return;
+      }
       if (progression.kind === "request_result_decision") {
         const row = record.run.rows.find(
           (candidate) => candidate.ref === progression.ref,
@@ -2224,6 +2395,8 @@ export default function workflowExtension(
   let childPanelScope: string | null = null;
   /** Model-driven run record: the plan path, rows, instructions and reports. */
   let orchestratorRun: OrchestratorRun | undefined;
+  /** Durable pending reviewed verification obligations (survive rejected starts/reload). */
+  let pendingOrchestratorObligations: VerificationObligationContract | undefined;
   /** A persisted run this build could not read; never start over it silently. */
   let orchestratorRunUnreadable:
     | { reason: string; version?: number }
@@ -2239,6 +2412,8 @@ export default function workflowExtension(
   let parentToolSurface: ParentToolSurface | undefined = deps.parentToolSurface;
   /** Bounded parent continuity for the ONE current report decision. */
   let orchestratorContinuity: OrchestratorContinuity | undefined;
+  /** Owner-control hold: no automatic wake may arm while the Director paused us. */
+  let nestedOwnerPaused = false;
 
   function continuityFingerprint(): string | undefined {
     const run = orchestratorRun;
@@ -2265,7 +2440,9 @@ export default function workflowExtension(
         send: (value) => {
           // A paused/handed-off run never delivers an automatic wake. The
           // report itself is already recorded in the run; this gate only
-          // stops the root turn it would start.
+          // stops the root turn it would start. An explicit owner pause keeps
+          // the whole continuity owner held even before phases move.
+          if (nestedOwnerPaused) return;
           if (
             !shouldDeliverAutomaticWake({
               ...(orchestratorRun?.phase === undefined
@@ -2725,6 +2902,75 @@ export default function workflowExtension(
   }
 
   /**
+   * Arm the retained-child settlement observer for an already-bound attempt.
+   * Shared by the initial waiting turn and a no-prompt resume of a waiting
+   * Orchestrator so both use the same check and progress rules.
+   */
+  function observeWaitingDirectorChild(input: {
+    child: NonNullable<typeof directorChildSession>;
+    ref: string;
+    attempt: { attemptId: string; turnToken: string };
+    stallTimeoutMs: number;
+    shellMaxTimeoutSeconds?: number;
+    onSettled: (result: DirectorContinuationCheck) => void;
+  }): { cancel(): void } {
+    return observeDirectorSettlement({
+      child: input.child,
+      attempt: input.attempt,
+      stallTimeoutMs: input.stallTimeoutMs,
+      ...(input.shellMaxTimeoutSeconds === undefined
+        ? {}
+        : { shellMaxTimeoutSeconds: input.shellMaxTimeoutSeconds }),
+      ...(deps.directorSettlement?.sampleMs === undefined
+        ? {}
+        : { sampleMs: deps.directorSettlement.sampleMs }),
+      ...(deps.directorSettlement?.setTimer === undefined
+        ? {}
+        : { setTimer: deps.directorSettlement.setTimer }),
+      isProgressing: () => directorHasActiveDescendant(),
+      check: () => {
+        // The observer belongs to ONE admitted attempt/turn. A warm resume
+        // mints a successor turn and installs its own observer; this older
+        // check must never settle (or pause) the successor before it can run.
+        const live = directorChild?.state();
+        if (
+          !live ||
+          live.attemptId !== input.attempt.attemptId ||
+          live.turnToken !== input.attempt.turnToken
+        ) {
+          return {
+            waiting: false,
+            outcome: "superseded",
+            text: "The observed Director turn was superseded; its successor owns settlement.",
+          };
+        }
+        const again = settleDirectorChildRecord(input.ref);
+        // A child turn that is fully final, has no active descendant and
+        // produced no report/question is not still working: treat it as
+        // stalled instead of waiting as "running" forever.
+        if (
+          again.ok &&
+          again.waiting === true &&
+          !directorHasActiveDescendant() &&
+          !directorChildOwnsForwardMotion() &&
+          directorChildTurnFinal()
+        ) {
+          return {
+            waiting: false,
+            outcome: "stalled",
+            text: `${input.attempt.attemptId} ended its turn with no report or question and no active descendant; the attempt is treated as stalled instead of waiting as running.`,
+          };
+        }
+        return {
+          waiting: again.ok && again.waiting === true,
+          text: again.text,
+        };
+      },
+      onSettled: input.onSettled,
+    });
+  }
+
+  /**
    * Launch one Director turn and return to the parent after ADMISSION. The
    * durable decision and the bounded wake own completion; a late outcome for
    * an older turn is ignored by the attempt/turn fence.
@@ -3016,43 +3262,15 @@ export default function workflowExtension(
           if (settled.ok && settled.waiting === true) {
             consumeDirectorDecision();
             directorContinuation?.cancel();
-            directorContinuation = observeDirectorSettlement({
+            directorContinuation = observeWaitingDirectorChild({
               child,
+              ref: input.ref,
               attempt: {
                 attemptId: admission.attemptId,
                 turnToken: admission.turnToken,
               },
               stallTimeoutMs,
               shellMaxTimeoutSeconds,
-              ...(deps.directorSettlement?.sampleMs === undefined
-                ? {}
-                : { sampleMs: deps.directorSettlement.sampleMs }),
-              ...(deps.directorSettlement?.setTimer === undefined
-                ? {}
-                : { setTimer: deps.directorSettlement.setTimer }),
-              isProgressing: () => directorHasActiveDescendant(),
-              check: () => {
-                const again = settleDirectorChildRecord(input.ref);
-                // A child turn that is fully final, has no active descendant
-                // and produced no report/question is not still working: treat
-                // it as stalled instead of waiting as "running" forever.
-                if (
-                  again.ok &&
-                  again.waiting === true &&
-                  !directorHasActiveDescendant() &&
-                  directorChildTurnFinal()
-                ) {
-                  return {
-                    waiting: false,
-                    outcome: "stalled",
-                    text: `${admission.attemptId} ended its turn with no report or question and no active descendant; the attempt is treated as stalled instead of waiting as running.`,
-                  };
-                }
-                return {
-                  waiting: again.ok && again.waiting === true,
-                  text: again.text,
-                };
-              },
               onSettled: (result) => {
                 // A warm answer/resume can install a newer turn while this
                 // observer is still subscribed. Only the exact admitted turn
@@ -3515,6 +3733,24 @@ export default function workflowExtension(
     const run = directorRun;
     if (!run) return;
     if (run.phase === "complete" || run.phase === "incomplete") return;
+    // A durable pause is a claim that work stopped. Never paint the root
+    // paused while an owned descendant is executing or the retained child
+    // still owns its next turn: the nested tree would keep running behind a
+    // paused record (the exact split-brain this guard prevents).
+    if (directorHasActiveDescendant() || directorChildOwnsForwardMotion()) {
+      if (directorEngineBound === "supervisor") {
+        supervisorApply({
+          type: "waiting_observed",
+          ref: input.ref,
+          waitingFor: "nested work still active",
+          attemptId: input.attemptId,
+          at: Date.now(),
+        });
+      }
+      persistState();
+      updateStatusIfBound();
+      return;
+    }
     const state = directorChild?.state();
     if (
       state !== undefined &&
@@ -3626,7 +3862,18 @@ export default function workflowExtension(
    */
   function directorSettlementHasProgress(ref: string): boolean {
     try {
-      return settlementHasAcceptedRows(readCurrentDirectorSettlement(ref).record);
+      if (settlementHasAcceptedRows(readCurrentDirectorSettlement(ref).record)) {
+        return true;
+      }
+      // The settlement record is the child's terminal handoff; a stalled
+      // Orchestrator often has none yet. Its own published roster is equally
+      // authoritative evidence that the attempt produced accepted work, so
+      // the one automatic recovery is not withheld from it.
+      const nested = directorChildSession?.readNestedRunState?.();
+      if (nested?.allAccepted === true) return true;
+      return (
+        nested?.rows?.some((row) => row.status === "accepted") === true
+      );
     } catch {
       return false;
     }
@@ -6741,10 +6988,33 @@ export default function workflowExtension(
           row.status === "failed",
       ).length;
       const childPhase = directorChild?.state().phase;
+      // Owner-published liveness first; the store is a fallback for a live
+      // descendant whose lease was lost across a reload (an orphan is still
+      // executing, so the root must not claim paused).
+      let activeDescendants = directorOwnedTree().some(
+        (node) =>
+          node.depth >= 1 &&
+          (node.active === true ||
+            node.phase === "starting" ||
+            node.phase === "running" ||
+            node.phase === "settling"),
+      );
+      if (!activeDescendants) {
+        try {
+          activeDescendants = listNodes(reviewAgentDir(), rootId).some(
+            (node) =>
+              node.nodeId !== "root" &&
+              (node.status === "starting" || node.status === "running"),
+          );
+        } catch {
+          /* the root record is best-effort */
+        }
+      }
       const status = directorRootStatus({
         runPhase: run.phase,
         childPresent: directorChild !== undefined,
         ...(childPhase === undefined ? {} : { childPhase }),
+        activeDescendants,
       });
       updateWorktreeNode({
         agentDir: reviewAgentDir(),
@@ -6786,6 +7056,10 @@ export default function workflowExtension(
         ...(worktreeWidgetNodeId ? { viewNodeId: worktreeWidgetNodeId } : {}),
         activeNodeId: activeWorktreeNodeId(),
         now: Date.now(),
+        // The compact widget applies its own tight row budget after the
+        // complete logical tree is assembled, so a live row beyond the old
+        // 40-row projection is never hidden.
+        maxRows: Number.POSITIVE_INFINITY,
       });
       // Compact form: root + this instance's current direct child + live
       // nested sessions (paused included), history excluded. Owner-published
@@ -11500,6 +11774,7 @@ export default function workflowExtension(
         ...(identity ? { viewNodeId: identity.nodeId } : {}),
         activeNodeId: activeWorktreeNodeId(),
         now: Date.now(),
+        maxRows: Number.POSITIVE_INFINITY,
       });
       if (view.rows.length === 0) {
         ctx.ui.notify(
@@ -12447,6 +12722,16 @@ export default function workflowExtension(
   }
 
   function persistState(over?: { directorRun?: unknown }) {
+    // Real run progress (acceptance, disposition, row/phase movement) makes
+    // an older continuity decision stale immediately; waiting for the next
+    // settled turn is too late when the parent samples the nested projection.
+    try {
+      const fingerprint = continuityFingerprint();
+      if (fingerprint === undefined) orchestratorContinuity?.cancel();
+      else orchestratorContinuity?.observeProgress(fingerprint);
+    } catch {
+      /* continuity is best-effort */
+    }
     syncLegacyFlags();
     const payload = {
       // Canonical field plus the legacy booleans older readers expect.
@@ -12511,6 +12796,8 @@ export default function workflowExtension(
       // (todoFrozen/todoFrozenError/todoRecoveryReceipt/execution) are no longer
       // written; an old entry that still carries them is ignored on restore.
       orchestratorRun: orchestratorRun ?? null,
+      pendingOrchestratorObligations: pendingOrchestratorObligations ?? null,
+      pendingResearchReturn: pendingResearchReturn ?? null,
       // The shell guard survives a reload through this entry, not through the
       // removed execution state. v2 carries provenance/operation history;
       // shellQuarantine keeps legacy readers and explicit child-contract data.
@@ -20909,7 +21196,8 @@ export default function workflowExtension(
         latest &&
         (latest.outcome === "failed" ||
           latest.outcome === "aborted" ||
-          latest.outcome === "reported")
+          latest.outcome === "reported" ||
+          latest.outcome === "running")
       ) {
         projectBuilderOutcomeForAttempt(run, row.ref, latest.attemptId);
       }
@@ -22134,6 +22422,38 @@ export default function workflowExtension(
         }
         admission = { run: outcome.run, attempt: outcome.attempt };
         orchestratorRun = outcome.run;
+        // The continuation has been authoritatively admitted on the SAME
+        // retained session. Advance the node's single current attempt id and
+        // refresh the in-memory handle snapshot so the attempt-fenced guards
+        // keep working for the new attempt. A display failure never refuses
+        // the admitted work round.
+        try {
+          const prepared = builderWorktreePrepared;
+          if (prepared) {
+            const advanced = advanceWorktreeAttempt({
+              agentDir: reviewAgentDir(),
+              rootId: prepared.node.rootId,
+              nodeId: prepared.node.nodeId,
+              runId: outcome.run.runId,
+              rowRef: ref,
+              sessionId: prepared.node.sessionId,
+              previousAttemptId: heldAttemptId,
+              attemptId,
+              status: "running",
+              now: Date.now(),
+            });
+            if (advanced) {
+              builderWorktreePrepared = { ...prepared, node: advanced };
+            }
+          }
+        } catch (error: unknown) {
+          appendWorktreeDiagnostic(
+            "builder",
+            `could not advance node attempt for ${outcome.run.runId}/${ref}/${attemptId}: ${
+              error instanceof Error ? error.message : String(error)
+            }`.slice(0, 400),
+          );
+        }
         orchestratorPendingBaseline = { attemptId, baseline: attemptBaseline };
         runTodos.setStatus(ref, "in_progress");
         if (owner) {
@@ -22352,6 +22672,112 @@ export default function workflowExtension(
   }
 
   /**
+   * Read back the exact persisted acceptance receipt and its bound TODO state
+   * from the authoritative branch (or the host's entry surface when a host
+   * exposes it there). Never trusts an in-memory return value alone.
+   */
+  function verifyCommittedAcceptance(
+    accepted: OrchestratorRun,
+    acceptedRowRef: string,
+  ): { ok: true } | { ok: false; reason: string } {
+    const expected = runRow(accepted, acceptedRowRef);
+    if (!expected || expected.acceptance.status !== "accepted") {
+      return { ok: false, reason: "the accepted row was not present in the in-memory ledger" };
+    }
+    const expectedAttempt = expected.acceptance.acceptedAttemptId ?? null;
+    const expectedRevision = expected.acceptance.acceptedRevision;
+    const expectedAt = expected.acceptance.acceptedAt;
+    const sameJson = (left: unknown, right: unknown): boolean =>
+      JSON.stringify(left) === JSON.stringify(right);
+    const readEntries = (): Array<{
+      type?: string;
+      customType?: string;
+      data?: any;
+    }> => {
+      const branch =
+        (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [];
+      const entries = (pi as any)?.entries;
+      return [
+        ...(Array.isArray(branch)
+          ? (branch as Array<{ type?: string; customType?: string; data?: any }>)
+          : []),
+        ...(Array.isArray(entries)
+          ? (entries as Array<{ type?: string; customType?: string; data?: any }>)
+          : []),
+      ];
+    };
+    let entries: Array<{ type?: string; customType?: string; data?: any }>;
+    try {
+      entries = readEntries();
+    } catch {
+      return { ok: false, reason: "the durable session branch could not be read back" };
+    }
+    let found: { data: any } | undefined;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (!entry) continue;
+      if (entry.type !== "workflow" && entry.customType !== "workflow") continue;
+      if (entry.data?.orchestratorRun?.runId === accepted.runId) {
+        found = { data: entry.data };
+        break;
+      }
+    }
+    if (!found) {
+      return { ok: false, reason: "the committed session entry was not found on readback (the append may have been lost)" };
+    }
+    const persistedRun = found.data?.orchestratorRun;
+    if (!persistedRun || persistedRun.runId !== accepted.runId) {
+      return { ok: false, reason: "the persisted run identity does not match the accepted run" };
+    }
+    const persistedRow = runRow(persistedRun, acceptedRowRef);
+    if (!persistedRow) {
+      return { ok: false, reason: `the persisted run has no row ${acceptedRowRef}` };
+    }
+    if (persistedRow.revision !== expected.revision) {
+      return {
+        ok: false,
+        reason: `persisted row revision ${persistedRow.revision} does not match committed revision ${expected.revision}`,
+      };
+    }
+    const acceptance = persistedRow.acceptance;
+    if (!acceptance || acceptance.status !== "accepted") {
+      return { ok: false, reason: `the persisted ledger row ${acceptedRowRef} is still ${acceptance?.status ?? "missing"}, not accepted` };
+    }
+    if ((acceptance.acceptedAttemptId ?? null) !== expectedAttempt) {
+      return { ok: false, reason: "the persisted accepted attempt identity does not match" };
+    }
+    if (acceptance.acceptedRevision !== expectedRevision) {
+      return { ok: false, reason: "the persisted accepted revision does not match" };
+    }
+    if (acceptance.acceptedAt !== expectedAt) {
+      return { ok: false, reason: "the persisted acceptance timestamp does not match" };
+    }
+    if (
+      !sameJson(acceptance.decision, expected.acceptance.decision) ||
+      !sameJson(acceptance.authorization, expected.acceptance.authorization) ||
+      !sameJson(acceptance.evidence, expected.acceptance.evidence) ||
+      !sameJson(acceptance.items, expected.acceptance.items) ||
+      acceptance.overrideReason !== expected.acceptance.overrideReason
+    ) {
+      return { ok: false, reason: "the persisted decision/evidence/items do not match the committed acceptance" };
+    }
+    const delegated = found.data?.todoScopes?.delegated;
+    if (!delegated || delegated.runId !== accepted.runId || !Array.isArray(delegated.items)) {
+      return { ok: false, reason: "the bound delegated TODO list was not persisted with the acceptance" };
+    }
+    const persistedTodo = delegated.items.find(
+      (entry: any) => String(entry?.ref ?? entry?.step ?? "") === acceptedRowRef,
+    );
+    if (
+      !persistedTodo ||
+      !(persistedTodo.status === "completed" || persistedTodo.completed === true)
+    ) {
+      return { ok: false, reason: `the bound TODO row ${acceptedRowRef} is not completed in the persisted commit` };
+    }
+    return { ok: true };
+  }
+
+  /**
    * The only row-closing path for a bound run. Serialized so competing accepts
    * cannot both commit, and committed with the owned TODO completion in the
    * same synchronous block after every await and re-check.
@@ -22360,6 +22786,7 @@ export default function workflowExtension(
     run: () => orchestratorRun,
     commit: (accepted, acceptedRowRef) => {
       const previousRun = orchestratorRun;
+      const previousSnapshotBase = lastSnapshotBase;
       const previousTodoSnapshot = runTodos.items.map((entry) => ({
         ref: todoRef(entry),
         status: itemStatus(entry),
@@ -22383,85 +22810,53 @@ export default function workflowExtension(
         orchestratorRun = accepted;
         setTodoStatus(item, "completed");
         persistState();
-        updateStatusIfBound();
-        onTodoWrite();
       } catch (error: unknown) {
         persistFailed = error;
       }
-      if (persistFailed !== undefined) {
-        // A throw can mean "written but acknowledgement lost" (torn append).
-        // Read back the durable branch/entry evidence before deciding whether
-        // the acceptance is real. If it is not persisted, restore memory and
-        // refuse: no false acceptance.
-        let persisted = false;
+      // Verify durable readback ALWAYS — a silent lost append must never
+      // publish acceptance. Reconcile only after the authoritative record
+      // proves the exact decision, attempt, revision, evidence and bound TODO.
+      const verified = verifyCommittedAcceptance(accepted, acceptedRowRef);
+      if (!verified.ok) {
+        orchestratorRun = previousRun;
+        for (const snapshot of previousTodoSnapshot) {
+          const target = runTodos.items.find(
+            (candidate) => todoRef(candidate) === snapshot.ref,
+          );
+          if (!target) continue;
+          if (target.status !== snapshot.status && snapshot.status) {
+            setTodoStatus(target, snapshot.status);
+          }
+        }
+        // Force the next attempt to append even when the payload equality key
+        // matched the lost in-memory baseline.
+        lastSnapshotBase = previousSnapshotBase;
         try {
-          const branch =
-            (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [];
-          for (let index = branch.length - 1; index >= 0; index -= 1) {
-            const entry = branch[index] as {
-              type?: string;
-              customType?: string;
-              data?: { orchestratorRun?: OrchestratorRun };
-            } | undefined;
-            if (!entry) continue;
-            if (entry.type !== "workflow" && entry.customType !== "workflow") continue;
-            const candidate = entry.data?.orchestratorRun;
-            if (!candidate || candidate.runId !== accepted.runId) continue;
-            const candidateRow = runRow(candidate, acceptedRowRef);
-            if (
-              candidateRow?.acceptance.status === "accepted" &&
-              candidateRow.acceptance.acceptedAttemptId === acceptedAttemptId &&
-              candidateRow.acceptance.acceptedAt === acceptedRow?.acceptance.acceptedAt
-            ) {
-              persisted = true;
-            }
-            break;
-          }
-          // Fake/test hosts and some SDKs expose entries on the pi surface
-          // instead of the branch array; accept either observed readback.
-          if (!persisted) {
-            const entries = (pi as any)?.entries;
-            if (Array.isArray(entries)) {
-              for (let index = entries.length - 1; index >= 0; index -= 1) {
-                const entry = entries[index] as {
-                  type?: string;
-                  data?: { orchestratorRun?: OrchestratorRun };
-                } | undefined;
-                if (entry?.type !== "workflow") continue;
-                const candidate = entry.data?.orchestratorRun;
-                if (!candidate || candidate.runId !== accepted.runId) continue;
-                const candidateRow = runRow(candidate, acceptedRowRef);
-                if (
-                  candidateRow?.acceptance.status === "accepted" &&
-                  candidateRow.acceptance.acceptedAttemptId === acceptedAttemptId &&
-                  candidateRow.acceptance.acceptedAt === acceptedRow?.acceptance.acceptedAt
-                ) {
-                  persisted = true;
-                }
-                break;
-              }
-            }
-          }
+          updateStatusIfBound();
         } catch {
-          persisted = false;
+          /* display rollback is best effort */
         }
-        if (!persisted) {
-          orchestratorRun = previousRun;
-          for (const snapshot of previousTodoSnapshot) {
-            const target = runTodos.items.find(
-              (candidate) => todoRef(candidate) === snapshot.ref,
-            );
-            if (target) setTodoStatus(target, snapshot.status);
-          }
-          throw persistFailed;
-        }
-        // The commit WAS durable; publish the in-memory acceptance and record
-        // that the acknowledgement was uncertain.
+        const detail =
+          (persistFailed instanceof Error
+            ? persistFailed.message
+            : persistFailed !== undefined
+              ? String(persistFailed)
+              : verified.reason);
+        throw new Error(
+          `Durable acceptance readback failed (${detail.slice(0, 240)}); the row remains pending.`,
+        );
+      }
+      // The commit IS durable; publish UI/TODO surfaces only now. An append
+      // throw whose readback confirmed the receipt is an uncertain
+      // acknowledgement, not a failed acceptance.
+      if (persistFailed !== undefined) {
         appendWorktreeDiagnostic(
           "builder",
           `acceptance commit acknowledgement was uncertain for row ${acceptedRowRef}; durable readback confirmed the receipt`,
         );
       }
+      updateStatusIfBound();
+      onTodoWrite();
       // Project the committed outcome onto the worktree display. A node write
       // failure is a bounded diagnostic only; it never undoes the receipt.
       if (acceptedAttemptId) {
@@ -22932,6 +23327,9 @@ export default function workflowExtension(
     completeOrchestratorRunIfSettled();
     persistState();
     updateStatusIfBound();
+    // Project every committed disposition (including cascaded dependents)
+    // through the one outcome projector once the ledger write succeeded.
+    if (orchestratorRun) projectRestoredRunOutcomes(orchestratorRun);
     const after = orchestratorRun;
     const dependents = (after?.rows ?? []).filter(
       (candidate) =>
@@ -23039,6 +23437,17 @@ export default function workflowExtension(
   }
 
   const parentTools = createParentToolRuntime({
+    obligations: {
+      load: () => pendingOrchestratorObligations ?? null,
+      save: (value) => {
+        pendingOrchestratorObligations = restoreVerificationObligationContract(value);
+        try {
+          persistState();
+        } catch {
+          /* next admission still holds the in-memory binding */
+        }
+      },
+    },
     run: () => orchestratorRun,
     statusText: () => orchestratorStatusText(),
     statusDetail: (input) => orchestratorStatusDetail(input),
@@ -23227,6 +23636,26 @@ export default function workflowExtension(
         (node.phase === "starting" ||
           node.phase === "running" ||
           node.phase === "settling"),
+    );
+  }
+
+  /**
+   * Forward motion owned by the retained Director child itself: its own turn
+   * is in flight, or it owns a continuity decision parked for that turn. This
+   * is the between-rows shape that a Build-only descendant check misses. A
+   * report-ready child is included too: it is a handoff, not a stall. The
+   * settlement reconciliation window still bounds how long it may stay
+   * unconsumed before it becomes a typed tracking failure.
+   */
+  function directorChildOwnsForwardMotion(): boolean {
+    if (directorChild?.state().kind !== "orchestrator") return false;
+    const nested = directorChildSession?.readNestedRunState?.();
+    if (!nested) return false;
+    return (
+      nested.selfTurnActive === true ||
+      nested.ownedContinuity === true ||
+      nested.activeWork === true ||
+      nested.reportReady === true
     );
   }
 
@@ -23945,26 +24374,80 @@ export default function workflowExtension(
         scopeAnchorMatches(scope, directIdentities),
     );
     // Deepest first: a coordinator's owner control resumes its own subtree, so
-    // only the keys this exact scope suspended are touched.
-    const resumeNestedOwners = async (): Promise<void> => {
+    // only the keys this exact scope suspended are touched. The retained
+    // Orchestrator's own control is claimed through its lease because topology
+    // self deliberately carries no control.
+    const directOwnerControl =
+      controller?.state().kind === "orchestrator" && child
+        ? claimNestedRunControl(child.nestedRunLease)
+        : undefined;
+    const ownerResumeRefusal = async (): Promise<
+      { key: string; reason: string } | undefined
+    > => {
       for (const scope of plan.scopes) {
         const targets = new Set(resumeTargets(scope));
         if (targets.size === 0) continue;
+        const remaining = new Set(targets);
         for (const node of [...directorOwnedTree()].reverse()) {
           if (!targets.has(node.key)) continue;
-          if (!node.control?.resume) continue;
+          remaining.delete(node.key);
+          const isDirectNode =
+            child !== undefined &&
+            (node.sessionId === child.sessionId ||
+              (directorChildNodeId !== undefined &&
+                node.key === directorChildNodeId));
+          const control =
+            node.control ?? (isDirectNode ? directOwnerControl : undefined);
+          if (!control?.resume) {
+            return {
+              key: node.key,
+              reason: "the owner publishes no resume control",
+            };
+          }
+          let result: NestedRunControlResult;
           try {
-            await node.control.resume(scope.scopeId);
-          } catch {
-            /* one owner's refusal must not strand the rest */
+            result = await control.resume(scope.scopeId);
+          } catch (error: unknown) {
+            return {
+              key: node.key,
+              reason: error instanceof Error ? error.message : String(error),
+            };
+          }
+          if (!result.ok) {
+            return { key: node.key, reason: result.reason };
+          }
+          if (
+            result.status !== "resumed" &&
+            result.status !== "noop" &&
+            result.status !== "settled"
+          ) {
+            return {
+              key: node.key,
+              reason: `the owner returned ${result.status}`,
+            };
           }
         }
+        const missing = [...remaining][0];
+        if (missing !== undefined) {
+          return {
+            key: missing,
+            reason: "the suspended owner is no longer present in the owned tree",
+          };
+        }
       }
+      return undefined;
     };
+    const ownerRefusalResult = (refusal: { key: string; reason: string }) => ({
+      ok: false as const,
+      code: "owner_resume_refused",
+      text: `Cannot resume the paused work: owner ${refusal.key} refused (${refusal.reason}). The pause scope stays held.`,
+      details: { key: refusal.key, reason: refusal.reason },
+    });
     if (!coversDirectChild) {
       // Nested-only release: no direct-child phase, settlement, drain or
       // continuation. A running direct child neither refuses nor blocks it.
-      await resumeNestedOwners();
+      const refusal = await ownerResumeRefusal();
+      if (refusal) return ownerRefusalResult(refusal);
       releaseTreeScopes(directorTreeControl, plan.scopes);
       updateStatusIfBound();
       return {
@@ -24004,6 +24487,8 @@ export default function workflowExtension(
     // A question_pending pause owns no turn: restore the question instead of
     // prompting. Only director_answer may advance it.
     if (controller.state().phase === "question_pending") {
+      const refusal = await ownerResumeRefusal();
+      if (refusal) return ownerRefusalResult(refusal);
       const restored = controller.markResumed();
       if (!restored.ok) return { ok: false, code: "state", text: restored.error };
       releaseTreeScopes(directorTreeControl, plan.scopes);
@@ -24022,8 +24507,13 @@ export default function workflowExtension(
       controller.state().milestoneRef,
     );
     if (!drained.ok) return drained;
+    const state = controller.state();
+    const ref = state.milestoneRef;
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === ref);
+    const expectedTurn = state.turnToken ?? row?.currentTurnToken;
     const liveNested = child.readNestedRunState?.();
-    if (controller.state().kind === "orchestrator") {
+    if (state.kind === "orchestrator") {
       // Exact predicate: a retained/paused Build is no longer active work, so
       // it must not block the resume that is about to continue it. A genuinely
       // executing Build, a registered continuity wake or an owed receipt still
@@ -24038,19 +24528,175 @@ export default function workflowExtension(
         };
       }
     }
-    await resumeNestedOwners();
+    const targetKeys = new Set(
+      plan.scopes.flatMap((scope) => resumeTargets(scope)),
+    );
+    const ownedAtResume = directorOwnedTree();
+    const retainedDescendant = ownedAtResume.some(
+      (node) =>
+        targetKeys.has(node.key) &&
+        child !== undefined &&
+        node.sessionId !== child.sessionId &&
+        (node.phase === "paused" || node.phase === "reported"),
+    );
+    const nestedIdentityMatches =
+      liveNested !== undefined &&
+      (state.attemptId === undefined ||
+        liveNested.identity.attemptId === state.attemptId) &&
+      (liveNested.identity.runId === undefined ||
+        liveNested.identity.runId === run?.runId) &&
+      (liveNested.identity.milestoneRef === undefined ||
+        liveNested.identity.milestoneRef === ref) &&
+      (expectedTurn === undefined ||
+        liveNested.identity.turnToken === undefined ||
+        liveNested.identity.turnToken === expectedTurn);
+    const waitingAttemptId = state.attemptId;
+    const waitingTurnToken = state.turnToken;
+    const waitingRestore =
+      state.kind === "orchestrator" &&
+      waitingAttemptId !== undefined &&
+      waitingTurnToken !== undefined &&
+      liveNested !== undefined &&
+      nestedIdentityMatches &&
+      liveNested.activeWork === false &&
+      (liveNested.childPhase === "paused" ||
+        liveNested.childPhase === "reported") &&
+      retainedDescendant;
+    const refusal = await ownerResumeRefusal();
+    if (refusal) return ownerRefusalResult(refusal);
+    if (
+      waitingRestore &&
+      waitingAttemptId !== undefined &&
+      waitingTurnToken !== undefined
+    ) {
+      const entries = directorChildBranchEntries();
+      const bindingRead = entries
+        ? readNewestTurnBinding(entries)
+        : ({ kind: "missing" } as const);
+      const bindingMatches =
+        bindingRead.kind === "ok" &&
+        bindingRead.binding.role === state.kind &&
+        bindingRead.binding.attemptId === waitingAttemptId &&
+        bindingRead.binding.turnToken === waitingTurnToken;
+      const tokenConsumed =
+        row?.consumedTurnToken !== undefined &&
+        row.consumedTurnToken === waitingTurnToken;
+      if (bindingMatches && !tokenConsumed) {
+        const resumedWaiting = controller.markResumedWaiting();
+        if (!resumedWaiting.ok) {
+          return { ok: false, code: "state", text: resumedWaiting.error };
+        }
+        const releasedGlobal = plan.scopes.some(
+          (scope) => scope.kind === "global",
+        );
+        if (releasedGlobal && directorRun) {
+          const running = directorCommandTransition(
+            directorRun,
+            "resume-phase",
+          );
+          if (running.ok && running.value.phase !== directorRun.phase) {
+            if (!applyDirectorRunPhase("resume-phase", running.value)) {
+              return {
+                ok: false,
+                code: "state",
+                text: "The Director run phase could not be resumed.",
+              };
+            }
+          }
+        }
+        releaseTreeScopes(directorTreeControl, plan.scopes);
+        directorPauseSettled = true;
+        consumeDirectorDecision();
+        persistState();
+        updateStatusIfBound();
+        const { stallTimeoutMs, shellMaxTimeoutSeconds } =
+          directorStallWindow();
+        const attempt = {
+          attemptId: waitingAttemptId,
+          turnToken: waitingTurnToken,
+        };
+        directorContinuation?.cancel();
+        directorContinuation = observeWaitingDirectorChild({
+          child,
+          ref,
+          attempt,
+          stallTimeoutMs,
+          shellMaxTimeoutSeconds,
+          onSettled: (result) => {
+            const liveNow = directorChild?.state();
+            if (
+              !liveNow ||
+              liveNow.attemptId !== attempt.attemptId ||
+              liveNow.turnToken !== attempt.turnToken
+            ) {
+              return;
+            }
+            directorContinuation = undefined;
+            if (result.outcome === "stalled") {
+              directorChild?.markFailed(result.text);
+              void handleDirectorStall(
+                ref,
+                {
+                  attemptId: attempt.attemptId,
+                  turnToken: attempt.turnToken,
+                },
+                result.text,
+              );
+              return;
+            }
+            if (directorEngineBound === "supervisor") {
+              scheduleDirectorProgress();
+            }
+            wakeDirectorWithDecision(ref, result.text);
+          },
+        });
+        return {
+          ok: true,
+          text: `Resumed; the Orchestrator is still waiting on its resumed nested work. Do not re-dispatch; its report will wake the Director.`,
+        };
+      }
+    }
+    const pausedTurnToken = state.turnToken;
     const resumed = controller.markResumed();
     if (!resumed.ok) {
       return { ok: false, code: "state", text: resumed.error };
     }
+    if (directorEngineBound === "supervisor" && pausedTurnToken !== undefined) {
+      // The paused turn ended without a terminal report; consume its exact
+      // token so the Supervisor admits the fresh warm-resumed turn on the same
+      // attempt instead of refusing it as a stale turn.
+      supervisorApply({
+        type: "settlement_cursor_recorded",
+        ref,
+        consumedTurnToken: pausedTurnToken,
+        at: Date.now(),
+      });
+      const active = directorSupervisorRecord?.activeOperation;
+      if (active && active.key.milestoneRef === ref) {
+        // The paused turn owned the operation and never produced a terminal
+        // settlement. End that exact operation before admitting the successor
+        // turn; otherwise the Supervisor refuses the new warm operation.
+        supervisorApply({
+          type: "operation_settled",
+          operationId: active.key.operationId,
+          at: Date.now(),
+        });
+      }
+    }
     const releasedGlobal = plan.scopes.some((scope) => scope.kind === "global");
-    releaseTreeScopes(directorTreeControl, plan.scopes);
     if (releasedGlobal && directorRun) {
       const running = directorCommandTransition(directorRun, "resume-phase");
       if (running.ok && running.value.phase !== directorRun.phase) {
-        commitDirectorRun(running.value);
+        if (!applyDirectorRunPhase("resume-phase", running.value)) {
+          return {
+            ok: false,
+            code: "state",
+            text: "The Director run phase could not be resumed.",
+          };
+        }
       }
     }
+    releaseTreeScopes(directorTreeControl, plan.scopes);
     directorPauseSettled = true;
     consumeDirectorDecision();
     persistState();
@@ -24085,6 +24731,214 @@ export default function workflowExtension(
    * child is not wired here yet: a saved session is re-admitted with an
    * explicit note instead of being claimed as reopened.
    */
+  type DirectorResumeTargetResolved = Extract<
+    ReturnType<typeof resolveDirectorResumeTarget>,
+    { ok: true }
+  >;
+
+  /**
+   * The newest Orchestrator run record persisted by a saved child session.
+   * A reloaded parent has no live handle, but the child's own branch is a
+   * complete, already-authorized projection of what it did.
+   */
+  function savedSessionOrchestratorRun(
+    sessionFile: string,
+  ): OrchestratorRun | undefined {
+    let run: OrchestratorRun | undefined;
+    try {
+      const content = fs.readFileSync(sessionFile, "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line) as {
+            type?: string;
+            customType?: string;
+            data?: { orchestratorRun?: unknown };
+          };
+          if (
+            entry.type !== "custom" ||
+            entry.customType !== "workflow" ||
+            entry.data?.orchestratorRun === undefined
+          ) {
+            continue;
+          }
+          const restored = restoreOrchestratorRunOutcome(
+            entry.data.orchestratorRun,
+          );
+          if (restored.kind === "restored") run = restored.run;
+        } catch {
+          /* one malformed line is skipped, never trusted */
+        }
+      }
+    } catch {
+      return undefined;
+    }
+    return run;
+  }
+
+  /**
+   * Consume a predecessor Orchestrator's terminal report BEFORE any retry or
+   * re-admission. The report is independently cross-checked against the saved
+   * child run's own roster; a mismatch records nothing.
+   */
+  function reconcilePredecessorReport(
+    target: DirectorResumeTargetResolved,
+  ):
+    | { ok: true; text: string }
+    | { ok: false; code: string; text: string }
+    | undefined {
+    if (
+      target.role !== "orchestrator" ||
+      target.sessionFile === undefined ||
+      target.attempt === undefined
+    ) {
+      return undefined;
+    }
+    const saved = savedSessionOrchestratorRun(target.sessionFile);
+    const record = readDirectorChildSettlement(target.sessionFile);
+    if (record?.kind !== "report" || record.report.kind !== "run_end") {
+      // No terminal handoff, but the saved Orchestrator run may still be live
+      // (idle between rows, running, or interrupted with open rows). Re-admitting
+      // a successor here would create two owners of the same milestone.
+      if (
+        saved !== undefined &&
+        !isTerminalRunPhase(saved.phase) &&
+        !runRowsSettledByAuthority(saved)
+      ) {
+        return {
+          ok: false,
+          code: "predecessor_still_live",
+          text: `The saved Orchestrator session for milestone ${target.ref} is still ${saved.phase} with open rows. It was not re-admitted. Stop it and confirm shutdown with /director abort, or wait for its terminal report.`,
+        };
+      }
+      return undefined;
+    }
+    const attempt = target.attempt;
+    // The attempt is the identity; the turn is the one that produced the
+    // terminal report. A resume may have minted a newer turn while the child
+    // finished on the old one, and that report is still the attempt's outcome.
+    if (record.report.attemptId !== attempt.attemptId) {
+      return undefined;
+    }
+    const reportTurn = record.report.turnToken;
+    if (reportTurn === undefined) return undefined;
+    const rowAtRead = directorRun?.rows.find(
+      (candidate) => candidate.ref === target.ref,
+    );
+    if (rowAtRead?.consumedTurnToken === reportTurn) return undefined;
+    if (!saved) {
+      return {
+        ok: false,
+        code: "predecessor_unverifiable",
+        text: `The saved Orchestrator session for milestone ${target.ref} has a terminal report but no readable run record; nothing was reconciled or re-admitted.`,
+      };
+    }
+    const roster = saved.rows.map((row) => ({
+      ref: row.ref,
+      status: String(row.disposition?.kind ?? rowAuthority(row)),
+    }));
+    const allAccepted =
+      saved.rows.length > 0 &&
+      saved.rows.every((row) => rowAuthority(row) === "accepted");
+    const proof = validateNativeRunProof({
+      proof: record.report.nativeProof,
+      expectedRunId: saved.runId,
+      observed: {
+        nativeRunId: saved.runId,
+        rows: roster,
+        allAccepted,
+      },
+      reportRows: record.report.rows ?? [],
+    });
+    if (!proof.ok) {
+      return {
+        ok: false,
+        code: "predecessor_proof_invalid",
+        text: `The terminal report of the saved Orchestrator for milestone ${target.ref} is not exact proof: ${proof.reason}. Nothing was reconciled or re-admitted.`,
+      };
+    }
+    const receipt = {
+      nativeRunId: proof.value.nativeRunId,
+      rows: proof.value.rows,
+      allAccepted: proof.value.allAccepted,
+      attemptId: attempt.attemptId,
+      turnToken: reportTurn,
+      sampledAt: Date.now(),
+    };
+    if (directorEngineBound === "supervisor") {
+      const applied = supervisorApply({
+        type: "predecessor_report_reconciled",
+        ref: target.ref,
+        attemptId: attempt.attemptId,
+        turnToken: reportTurn,
+        nativeRunId: proof.value.nativeRunId,
+        receipt,
+        report: record.report,
+        at: Date.now(),
+      });
+      if (!applied || !applied.ok) {
+        return {
+          ok: false,
+          code: "predecessor_record_refused",
+          text: `The recovered report for milestone ${target.ref} was refused by the Director record: ${
+            applied && !applied.ok ? `${applied.code}: ${applied.reason}` : "the Supervisor is unavailable"
+          }. Nothing was re-admitted.`,
+        };
+      }
+    } else {
+      const run = directorRun;
+      if (!run) {
+        return {
+          ok: false,
+          code: "no_run",
+          text: "No Director run is bound.",
+        };
+      }
+      const patched = {
+        ...run,
+        phase: run.phase === "paused" ? ("running" as const) : run.phase,
+        rows: run.rows.map((candidate) => {
+          if (candidate.ref !== target.ref) return candidate;
+          const {
+            pause: _pause,
+            waitingFor: _waiting,
+            waitingSince: _waitingSince,
+            endedAt: _ended,
+            ...rest
+          } = candidate;
+          void _pause;
+          void _waiting;
+          void _waitingSince;
+          void _ended;
+          return {
+            ...rest,
+            status: "orchestrator" as const,
+            lastReport: record.report,
+            nativeReceipt: receipt,
+            nativeOrchestratorRunId: proof.value.nativeRunId,
+            currentAttemptId: attempt.attemptId,
+            currentTurnToken: reportTurn,
+            consumedTurnToken: reportTurn,
+          };
+        }),
+        updatedAt: Date.now(),
+      };
+      commitDirectorRun(
+        recordAttemptOutcome(patched, target.ref, {
+          attemptId: attempt.attemptId,
+          outcome: "reported",
+        }),
+      );
+    }
+    persistState();
+    updateStatusIfBound();
+    scheduleDirectorProgress();
+    return {
+      ok: true,
+      text: `Recovered the terminal Orchestrator report for milestone ${target.ref} from its saved session (native run ${proof.value.nativeRunId}, ${proof.value.rows.length} rows, all accepted ${proof.value.allAccepted}). The row is ready for result assessment; no new child was admitted.`,
+    };
+  }
+
   async function resumeDirectorAfterFailure(
     input: { target?: string } = {},
     origin: "host" | "model" = "host",
@@ -24137,6 +24991,13 @@ export default function workflowExtension(
     });
     if (!target.ok) {
       return { ok: false, code: target.code, text: target.reason };
+    }
+    // A saved predecessor may have finished while the root was paused. Its
+    // terminal report is consumed before a retry can reset the row and turn it
+    // into stale history. A warm child is drained by its own turn path below.
+    if (target.mode !== "warm") {
+      const reconciled = reconcilePredecessorReport(target);
+      if (reconciled) return reconciled;
     }
     // A nested id is routed to its owning child: resuming the owner continues
     // the nested session. This is the fallback when the owner publishes no
@@ -24263,6 +25124,7 @@ export default function workflowExtension(
             ? ` The saved ${target.role} session (${target.sessionFile ?? target.sessionId ?? "recorded"}) is NOT reopened; re-admit a fresh child on the recorded plan.`
             : ""
         }`,
+        scheduleProgress: false,
       },
       origin,
     );
@@ -24637,18 +25499,29 @@ export default function workflowExtension(
     const scope = acq.scope;
     const scopeId = scope.scopeId;
     if (pausedRun !== undefined) {
-      commitDirectorRun(pausedRun);
+      if (!applyDirectorRunPhase("pause", pausedRun)) {
+        releaseTreeScopes(directorTreeControl, [scope]);
+        return {
+          ok: false,
+          text: "The Director run phase could not be paused.",
+        };
+      }
       persistState();
     }
-    // Bottom-up: suspend the nested sessions through the control their OWNER
-    // published, never by reaching into another instance's session. One
-    // failure is recorded and the loop continues: the remaining owners still
-    // get their chance, and the scope stays pausing until it is proved.
-    for (const node of [...ownedTree].reverse()) {
-      if (!node.control?.pause) continue;
+    // The retained Orchestrator's own control is published on its lease (the
+    // topology self deliberately carries no control), so the Director claims it
+    // explicitly and includes it in the bottom-up pause/resume path.
+    const directOwnerControl =
+      controller.state().kind === "orchestrator"
+        ? claimNestedRunControl(child.nestedRunLease)
+        : undefined;
+    const runPauseControl = async (
+      key: string,
+      control: NonNullable<typeof directOwnerControl>,
+    ): Promise<void> => {
       let pauseResult: TreePauseResult;
       try {
-        const result = await node.control.pause(scopeId);
+        const result = await control.pause!(scopeId);
         if (!result.ok) {
           pauseResult = {
             ok: false,
@@ -24683,7 +25556,26 @@ export default function workflowExtension(
           reason: error instanceof Error ? error.message : String(error),
         };
       }
-      recordTreePauseResult(directorTreeControl, scopeId, node.key, pauseResult);
+      recordTreePauseResult(directorTreeControl, scopeId, key, pauseResult);
+    };
+    // Bottom-up: suspend the nested sessions through the control their OWNER
+    // published, never by reaching into another instance's session. One
+    // failure is recorded and the loop continues: the remaining owners still
+    // get their chance, and the scope stays pausing until it is proved.
+    let directControlPaused = false;
+    for (const node of [...ownedTree].reverse()) {
+      const isDirectNode =
+        node.sessionId === child.sessionId || node.key === childKey;
+      const control =
+        node.control ?? (isDirectNode ? directOwnerControl : undefined);
+      if (!control?.pause) continue;
+      if (isDirectNode && control === directOwnerControl) {
+        directControlPaused = true;
+      }
+      await runPauseControl(node.key, control);
+    }
+    if (directOwnerControl?.pause && !directControlPaused) {
+      await runPauseControl(childKey, directOwnerControl);
     }
     const blockerText = (): string => {
       if (scope.blockingKeys.length === 0) return "";
@@ -24798,6 +25690,8 @@ export default function workflowExtension(
     // an in-flight release entry (a successor could then start a second
     // drain). The interactive /director recheck owns confirmed release.
     directorChildQueuedNote = undefined;
+    researchRuntime.abort(reason || "director abort");
+    cancelActiveResearchLeaf(reason || "director abort");
     const transition = directorCommandTransition(run, "abort");
     if (!transition.ok) return { ok: false, text: transition.reason };
     commitDirectorRun(transition.value);
@@ -24826,9 +25720,12 @@ export default function workflowExtension(
         nodes = [];
       }
       return {
+        // The interactive overlay receives the complete authorized logical
+        // tree; viewport pagination happens only at render time.
         view: buildWorktreeView(nodes, {
           activeNodeId: activeWorktreeNodeId(),
           now: Date.now(),
+          maxRows: Number.POSITIVE_INFINITY,
         }),
         runtime: directorOwnedTree(),
         control: directorTreeControl,
@@ -25058,6 +25955,7 @@ export default function workflowExtension(
                 : { selectedId: controller.selected()!.id }),
               control: snapshot.control,
               detailVisible: controller.isDetailVisible(),
+              scrollStart: controller.scrollStart(),
               width,
               theme,
             });
@@ -25356,63 +26254,53 @@ export default function workflowExtension(
       run !== undefined &&
       (terminalPhases.has(String(run.phase)) ||
         (rows.length > 0 && runRowsSettledByAuthority(run)));
-    // Positive evidence only: a retained Build child (starting/running/
-    // settling) or a registered native wake. `reported`/`idle`/`disposed` are
-    // not progress unless the run is still open and owes the parent a receipt.
-    const childLive =
-      childPhase !== undefined &&
-      (childPhase === "starting" ||
-        childPhase === "running" ||
-        childPhase === "settling");
-    const childRetained = childPhase === "reported" || childPhase === "paused";
-    const pendingWake = orchestratorContinuity !== undefined;
-    const owesReceipt =
-      run !== undefined &&
-      !terminal &&
-      rows.some(
-        (row) =>
-          row.disposition === undefined &&
-          (rowAuthority(row) === "accepted" || rowAuthority(row) === "reported"),
-      );
-    const pendingWork =
-      childLive || pendingWake || (!terminal && childRetained) || owesReceipt;
-    // Bounded host-observed roster for the parent's terminal cross-check. It is
-    // a projection of THIS instance's own run, never a second authority.
-    const roster = run?.rows.map((row) => ({
-      ref: row.ref,
-      status: String(
-        row.disposition?.kind ??
-          (rowAuthority(row) === "accepted"
-            ? "accepted"
-            : rowAuthority(row)),
-      ),
-    }));
-    const acceptedRows = run?.rows.filter(
-      (row) => rowAuthority(row) === "accepted",
-    ).length;
-    const disposedRows = run?.rows.filter(
-      (row) => row.disposition !== undefined,
-    ).length;
-    const allAccepted =
-      run !== undefined &&
-      run.rows.length > 0 &&
-      acceptedRows === run.rows.length &&
-      disposedRows === 0;
+    const projectedRows = rows.map((row) => {
+      const authority = rowAuthority(row);
+      return {
+        ref: row.ref,
+        authority,
+        disposed: row.disposition !== undefined,
+        ...(row.disposition === undefined
+          ? {}
+          : { dispositionKind: String(row.disposition.kind) }),
+      };
+    });
     // The admitted turn is whatever the parent last stamped on this child's
     // branch. `sessionLineage.attemptId` is a creation-time identity and must
     // never masquerade as the current turn.
     const turn = directorTurnBindingFrom(nestedRunManager);
-    return {
+    const childPhaseActive =
+      childPhase === "starting" ||
+      childPhase === "running" ||
+      childPhase === "settling";
+    const continuityState =
+      orchestratorContinuity?.pending() !== undefined
+        ? ("pending" as const)
+        : orchestratorContinuity?.parkedReason() === "turn-active"
+          ? ("parked-turn" as const)
+          : orchestratorContinuity?.parkedReason() === "owner-paused"
+            ? ("parked-owner" as const)
+            : ("none" as const);
+    return projectNestedRunState({
       sampledAt: Date.now(),
       ...(run?.runId === undefined ? {} : { nativeRunId: run.runId }),
       ...(run?.phase === undefined ? {} : { phase: String(run.phase) }),
       ...(childPhase === undefined ? {} : { childPhase }),
-      ...(roster === undefined ? {} : { rows: roster }),
-      ...(allAccepted === undefined ? {} : { allAccepted }),
-      activeWork: childLive,
-      owesReceipt,
-      pendingWork,
-      pendingWake,
+      rows: projectedRows,
+      terminal,
+      continuityState,
+      // The Orchestrator's own turn is in flight: its run is running, it owns
+      // an active Build child, or the session reports itself busy. This is the
+      // between-rows gap that used to look like a lost child.
+      selfTurnActive:
+        run?.phase === "running" ||
+        childPhaseActive ||
+        currentSessionCtx?.isIdle?.() === false,
+      // A terminal native run has a report for its parent to consume. It is
+      // not "nothing owned" just because every row is already accepted.
+      reportReady:
+        run !== undefined &&
+        (run.phase === "completed" || run.phase === "incomplete"),
       identity: {
         ...(sessionLineage.rootSessionId === undefined
           ? {}
@@ -25436,7 +26324,7 @@ export default function workflowExtension(
           ? {}
           : { turnToken: turn.turnToken }),
       },
-    };
+    });
   }
 
   /** Attach this child's reader to its stamped lease, if it has one. */
@@ -25450,6 +26338,58 @@ export default function workflowExtension(
     nestedRunManager = manager;
     if (role === "orchestrator") {
       attachNestedRunReader(lease, () => nestedRunStateSnapshot());
+      // The Director claims this owner control through our lease: topology
+      // self deliberately carries no control, so the parent cannot park our
+      // automatic-wake owner or re-arm it otherwise.
+      publishNestedRunControl(lease, {
+        pause: async () => {
+          if (nestedOwnerPaused) {
+            return {
+              ok: true,
+              status: "noop",
+              reason: "the nested owner is already paused",
+            };
+          }
+          nestedOwnerPaused = true;
+          orchestratorContinuity?.park("owner-paused");
+          return { ok: true, status: "settled" };
+        },
+        resume: async () => {
+          if (!nestedOwnerPaused) {
+            return {
+              ok: true,
+              status: "noop",
+              reason: "the nested owner is not paused",
+            };
+          }
+          const parked = orchestratorContinuity?.parked();
+          if (parked) {
+            const run = orchestratorRun;
+            const row = run?.rows.find(
+              (candidate) => candidate.ref === parked.key.rowRef,
+            );
+            const latest = row ? latestAttempt(row) : undefined;
+            const currentFingerprint = continuityFingerprint() ?? "none";
+            const valid =
+              run !== undefined &&
+              row !== undefined &&
+              parked.key.runId === run.runId &&
+              parked.key.attemptId === (latest?.attemptId ?? "none") &&
+              parked.key.revision === row.revision &&
+              parked.fingerprint === currentFingerprint;
+            if (valid) {
+              nestedOwnerPaused = false;
+              orchestratorContinuity?.resumeParked();
+            } else {
+              orchestratorContinuity?.cancel();
+              nestedOwnerPaused = false;
+            }
+          } else {
+            nestedOwnerPaused = false;
+          }
+          return { ok: true, status: "resumed" };
+        },
+      });
     }
     nestedRunLease = lease;
     // Publish THIS instance's own topology (itself + owned direct children).
@@ -25520,9 +26460,21 @@ export default function workflowExtension(
           control: {
             pause: async (): Promise<NestedRunControlResult> => {
               const pausedChild = await orchestratorChild?.pause();
-              return pausedChild === true
-                ? { ok: true, status: "settled" }
-                : { ok: true, status: "noop", reason: "the Build child is not active" };
+              if (pausedChild !== true) {
+                return {
+                  ok: true,
+                  status: "noop",
+                  reason: "the Build child is not active",
+                };
+              }
+              if (orchestratorChild?.state().pausePending === true) {
+                return {
+                  ok: true,
+                  status: "pausing",
+                  blocking: ["the Build child pause is still settling"],
+                };
+              }
+              return { ok: true, status: "settled" };
             },
             resume: async (): Promise<NestedRunControlResult> => {
               const resumedChild = await orchestratorChild?.resume();
@@ -25817,12 +26769,72 @@ export default function workflowExtension(
     }
     if (settled.waiting === true) return { ok: true };
     consumeDirectorDecision();
-    wakeDirectorWithDecision(ref, settled.text);
+    if (directorEngineBound === "supervisor") {
+      const rowForDecision = directorRun?.rows.find(
+        (candidate) => candidate.ref === ref,
+      );
+      if (rowForDecision?.status === "plan_ready") {
+        recordSupervisorDecision({
+          ref,
+          kind: "plan_assessment",
+          text: settled.text,
+          ...(rowForDecision.reviewedPlanArtifact?.sha256 === undefined
+            ? {}
+            : { evidenceRevision: rowForDecision.reviewedPlanArtifact.sha256 }),
+        });
+      } else if (rowForDecision?.openQuestion) {
+        recordSupervisorDecision({
+          ref,
+          kind: "question",
+          text: rowForDecision.openQuestion.questions
+            .map((question) => question.question)
+            .join("\n"),
+        });
+      }
+    } else {
+      wakeDirectorWithDecision(ref, settled.text, undefined, {
+        allowPaused: true,
+      });
+    }
     return {
       ok: false,
       code: "already_settled",
       text: `The child already produced a current settlement; it was recorded instead of starting a new turn. ${settled.text}`,
     };
+  }
+
+  /**
+   * Bounded reconciliation of an identity-matching nested projection that
+   * momentarily reports no owned work. One sample is never a tracking failure:
+   * the Orchestrator has normal gaps between its own turns and its Build rows.
+   * The window start is persisted on the row; the sample count is memory-only.
+   */
+  const NESTED_RECONCILE_MIN_SAMPLES = 3;
+  const nestedReconcile = new Map<
+    string,
+    { key: string; samples: number }
+  >();
+
+  function nestedReconcileNow(): number {
+    return deps.directorSettlement?.now?.() ?? Date.now();
+  }
+
+  function nestedReconcileGraceMs(): number {
+    return deps.directorSettlement?.reconcileGraceMs ?? 90_000;
+  }
+
+  function nestedReconcileSample(ref: string, key: string): number {
+    const existing = nestedReconcile.get(ref);
+    if (!existing || existing.key !== key) {
+      nestedReconcile.set(ref, { key, samples: 1 });
+      return 1;
+    }
+    existing.samples += 1;
+    return existing.samples;
+  }
+
+  function clearNestedReconcile(ref: string): void {
+    nestedReconcile.delete(ref);
   }
 
   function settleDirectorChildRecord(
@@ -26325,6 +27337,36 @@ export default function workflowExtension(
       };
     }
 
+    // A child turn that ended in a provider error is a resumable failure, not
+    // a lost nested run. Classify it with the shared failure vocabulary BEFORE
+    // the nested liveness check, which can only see a native run that may
+    // never have started. The timestamp fence keeps an old error from
+    // describing a newer admitted turn.
+    if (directorChildTurnFinal()) {
+      const childError = readChildLastAssistantError(
+        directorChildSession?.sessionFile,
+      );
+      if (
+        childError !== undefined &&
+        (childError.at === undefined ||
+          state.startedAt === undefined ||
+          childError.at >= state.startedAt)
+      ) {
+        const classification = classifyDirectorFailure({
+          message: childError.message,
+          ...(childError.stopReason === undefined
+            ? {}
+            : { stopReason: childError.stopReason }),
+        });
+        return refuseSettlement(
+          classification.kind === "unknown"
+            ? "provider_error"
+            : classification.kind,
+          `the ${state.kind} turn ended with a provider error: ${childError.message}`,
+        );
+      }
+    }
+
     // Nothing current settled this attempt. A nested Orchestrator is waiting
     // only when the retained CHILD reports owned progress from its own closure;
     // the parent's `orchestratorRun` belongs to a different instance and is
@@ -26346,8 +27388,13 @@ export default function workflowExtension(
       (expectedTurn === undefined ||
         nested.identity.turnToken === undefined ||
         nested.identity.turnToken === expectedTurn);
-    if (state.kind === "orchestrator") {
-      if (nested !== undefined && identityMatches && nested.pendingWork) {
+    if (state.kind === "orchestrator" && nested !== undefined && identityMatches) {
+      const forward =
+        nested.activeWork === true ||
+        nested.selfTurnActive === true ||
+        nested.ownedContinuity === true;
+      if (forward) {
+        clearNestedReconcile(ref);
         if (directorEngineBound === "supervisor") {
           supervisorApply({
             type: "waiting_observed",
@@ -26371,11 +27418,20 @@ export default function workflowExtension(
             : undefined;
           const sameWait =
             currentRow?.waitingFor === "nested Build work" &&
+            currentRow?.waitingSince === undefined &&
             (nested.nativeRunId === undefined ||
               currentRow.nativeOrchestratorRunId === nested.nativeRunId) &&
             (state.attemptId === undefined ||
               currentAttempt?.outcome === "waiting");
-          if (!sameWait) {
+          const staleAttempt =
+            state.attemptId !== undefined &&
+            currentRow?.currentAttemptId !== undefined &&
+            state.attemptId !== currentRow.currentAttemptId;
+          const staleNativeRun =
+            nested.nativeRunId !== undefined &&
+            currentRow?.nativeOrchestratorRunId !== undefined &&
+            nested.nativeRunId !== currentRow.nativeOrchestratorRunId;
+          if (!sameWait && !staleAttempt && !staleNativeRun) {
             commitDirectorRun({
               ...current,
               rows: current.rows.map((candidate) =>
@@ -26383,6 +27439,7 @@ export default function workflowExtension(
                   ? {
                       ...candidate,
                       waitingFor: "nested Build work",
+                      waitingSince: undefined,
                       ...(nested.nativeRunId === undefined
                         ? {}
                         : { nativeOrchestratorRunId: nested.nativeRunId }),
@@ -26407,6 +27464,77 @@ export default function workflowExtension(
           text: `The Orchestrator is waiting on its own Build work for milestone ${ref}. Do not re-dispatch; the terminal report will wake the Director.`,
         };
       }
+      // The projection matches this attempt but shows no forward motion. That
+      // is normal between an Orchestrator's turns (a row was just accepted, a
+      // dispatch is about to start), so require a stable bounded window and
+      // give a terminal report the chance to land before declaring loss.
+      const now = nestedReconcileNow();
+      const grace = nestedReconcileGraceMs();
+      const key = `${ref}:${state.attemptId ?? ""}:${state.turnToken ?? ""}`;
+      const samples = grace === 0 ? 0 : nestedReconcileSample(ref, key);
+      const current = directorRun;
+      const currentRow = current?.rows.find((candidate) => candidate.ref === ref);
+      const since = currentRow?.waitingSince ?? now;
+      const decision = nestedReconcileDecision({
+        graceMs: grace,
+        now,
+        since,
+        samples,
+        minSamples: NESTED_RECONCILE_MIN_SAMPLES,
+      });
+      // A completely empty projection (no run, no roster, no child, no report)
+      // is not a plausible handoff: there is nothing that could still settle.
+      // Only an owned shape gets the reconciliation window.
+      const plausibleHandoff =
+        nested.phase !== undefined ||
+        nested.reportReady === true ||
+        (nested.rows?.length ?? 0) > 0 ||
+        nested.childPhase !== undefined;
+      if (plausibleHandoff && decision === "wait") {
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "waiting_observed",
+            ref,
+            waitingFor: "nested reconciliation",
+            ...(nested.nativeRunId === undefined
+              ? {}
+              : { nativeRunId: nested.nativeRunId }),
+            ...(state.attemptId === undefined
+              ? {}
+              : { attemptId: state.attemptId }),
+            waitingSince: since,
+            at: now,
+          });
+        } else if (current !== undefined) {
+          commitDirectorRun({
+            ...current,
+            rows: current.rows.map((candidate) =>
+              candidate.ref === ref
+                ? {
+                    ...candidate,
+                    waitingFor: "nested reconciliation",
+                    waitingSince: since,
+                  }
+                : candidate,
+            ),
+            updatedAt: now,
+          });
+          commitDirectorRun(
+            recordAttemptOutcome(directorRun as DirectorRun, ref, {
+              attemptId: state.attemptId ?? "",
+              outcome: "waiting",
+            }),
+          );
+        }
+        persistState();
+        updateStatusIfBound();
+        return {
+          ok: true,
+          waiting: true,
+          text: `The Orchestrator for milestone ${ref} is between nested turns (attempt ${state.attemptId ?? "-"}); its projection matches and it is not lost. Waiting for its next turn or terminal report.`,
+        };
+      }
+      clearNestedReconcile(ref);
     }
     // A persisted `waitingFor` string is display/persistence only: it is never
     // liveness. A retained Orchestrator whose tracking is missing or bound to
@@ -26775,7 +27903,7 @@ export default function workflowExtension(
   }
 
   async function performDirectorRetry(
-    input: { instructions?: string },
+    input: { instructions?: string; scheduleProgress?: boolean },
     origin: "host" | "model" = "model",
   ): Promise<DirectorToolResult> {
       const run = directorRun;
@@ -26932,7 +28060,7 @@ export default function workflowExtension(
         }
         // The row is pending again: host progression owns the next admission,
         // so a retry never leaves the run waiting for a mechanical verb.
-        scheduleDirectorProgress();
+        if (input.scheduleProgress !== false) scheduleDirectorProgress();
       } else {
         commitDirectorRun(retriedRun);
         if (
@@ -27208,6 +28336,40 @@ export default function workflowExtension(
       persistState();
       updateStatusIfBound();
     }
+    const plannerDelegation = reserveDirectorDelegation("child-dispatch");
+    if (!plannerDelegation.ok) {
+      prepared.release("failed");
+      if (directorRun) {
+        if (directorEngineBound === "supervisor") {
+          supervisorApply({
+            type: "provisional_attempt_released",
+            ref: row.ref,
+            attemptId: dispatchAttemptId,
+            role: "planner",
+            turnToken: `${dispatchAttemptId}.1`,
+            at: Date.now(),
+          });
+        } else {
+          commitDirectorRun(
+            releaseProvisionalAttempt(directorRun, row.ref, {
+              attemptId: dispatchAttemptId,
+              role: "planner",
+              turnToken: `${dispatchAttemptId}.1`,
+            }),
+          );
+        }
+        directorChild = undefined;
+        directorChildSession = undefined;
+        directorChildNodeId = undefined;
+        persistState();
+        updateStatusIfBound();
+      }
+      return {
+        ok: false,
+        code: plannerDelegation.code,
+        text: plannerDelegation.text,
+      };
+    }
     const dispatched = await dispatchPlannerChild({
       cwd: owner.cwd ?? process.cwd(),
       agentDir: agentDirNow,
@@ -27261,6 +28423,7 @@ export default function workflowExtension(
       questionsAsked: row.questions,
     });
     if (!dispatched.ok) {
+      commitDirectorDelegation(plannerDelegation, "failed");
       prepared.release("failed");
       // The reservation never prompted: restore the row's pre-launch status
       // without refunding the recorded attempt id.
@@ -27321,6 +28484,7 @@ export default function workflowExtension(
         text: "The Planner child was created without a session handle.",
       };
     }
+    commitDirectorDelegation(plannerDelegation, "launched");
     prepared.finalize(childSession.sessionFile);
     if (directorEngineBound === "supervisor") {
       supervisorApply({
@@ -27857,6 +29021,15 @@ export default function workflowExtension(
         text: `[Director answers]\n${text}`,
         warm: true,
       });
+      if (launched.ok) {
+        recordDirectorMemoryFact({
+          kind: "decision",
+          text: `Planner question for milestone ${ref} answered: ${text}`,
+          provenance: `planner-answer/${run.runId}/${ref}/${open.id}`,
+          run: directorRun ?? run,
+          producerRef: ref,
+        });
+      }
       if (!launched.ok) {
         // Nothing was prompted, so the question was not actually consumed:
         // restore BOTH the durable row and the controller phase/turn.
@@ -28465,29 +29638,39 @@ export default function workflowExtension(
         persistState();
       }
       updateStatusIfBound();
-      let delegationDispatcher: DelegationDispatcher | undefined;
-      let delegationDispatchId: string | undefined;
-      if (directorDelegationState) {
-        const dispatcher = createDelegationDispatcher(directorDelegationState);
-        const reserved = dispatcher.reserve({
-          operation: "child-dispatch",
-          now: Date.now(),
-          branchId: recoveryBranchId,
-        });
-        if (!reserved.ok) {
-          return {
-            ok: false,
-            code: reserved.code,
-            text: `Delegation refused child-dispatch: ${reserved.reason}. Ask the human for a new, specific authorization.`,
-          };
+      const delegationReservation = reserveDirectorDelegation("child-dispatch");
+      if (!delegationReservation.ok) {
+        prepared.release("failed");
+        if (directorRun) {
+          if (directorEngineBound === "supervisor") {
+            supervisorApply({
+              type: "provisional_attempt_released",
+              ref: row.ref,
+              attemptId: dispatchAttemptId,
+              role: "orchestrator",
+              turnToken: `${dispatchAttemptId}.1`,
+              at: Date.now(),
+            });
+          } else {
+            commitDirectorRun(
+              releaseProvisionalAttempt(directorRun, row.ref, {
+                attemptId: dispatchAttemptId,
+                role: "orchestrator",
+                turnToken: `${dispatchAttemptId}.1`,
+              }),
+            );
+          }
+          directorChild = undefined;
+          directorChildSession = undefined;
+          directorChildNodeId = undefined;
+          persistState();
+          updateStatusIfBound();
         }
-        delegationDispatcher = dispatcher;
-        delegationDispatchId = reserved.dispatchId;
-        // Persist the reserved identity/cost BEFORE the launch effect. A crash
-        // leaves accounted capacity and an unresolved dispatch, never a replay
-        // that mints the same identity.
-        directorDelegationState = dispatcher.durable();
-        persistState();
+        return {
+          ok: false,
+          code: delegationReservation.code,
+          text: delegationReservation.text,
+        };
       }
       const dispatched = await dispatchOrchestratorChild({
         cwd: owner.cwd ?? process.cwd(),
@@ -28546,22 +29729,10 @@ export default function workflowExtension(
           persistState();
           updateStatusIfBound();
         }
-        if (delegationDispatcher && delegationDispatchId) {
-          delegationDispatcher.commit(delegationDispatchId, {
-            outcome: "failed",
-          });
-          directorDelegationState = delegationDispatcher.durable();
-          persistState();
-        }
+        commitDirectorDelegation(delegationReservation, "failed");
         return { ok: false, code: dispatched.code, text: dispatched.error };
       }
-      if (delegationDispatcher && delegationDispatchId) {
-        delegationDispatcher.commit(delegationDispatchId, {
-          outcome: "launched",
-        });
-        directorDelegationState = delegationDispatcher.durable();
-        persistState();
-      }
+      commitDirectorDelegation(delegationReservation, "launched");
       const childSession = dispatched.child.child;
       if (!childSession) {
         prepared.release("failed");
@@ -28878,44 +30049,28 @@ export default function workflowExtension(
       } else {
         commitDirectorRun(next);
       }
-      // Record the accepted outcome + native receipt as idempotent project
-      // memory so the next dependent Planner/Reviewer brief carries it.
-      try {
-        if (directorMemory) {
-          const receiptId =
-            report?.id ??
-            `${runNow?.runId ?? run?.runId ?? "run"}/${row.ref}/${row.currentAttemptId ?? "attempt"}`;
-          const fact = recordMemoryFact(directorMemory, {
-            kind: "outcome",
-            text: `Milestone ${row.ref} accepted: ${row.text}`,
-            provenance: `milestone-accepted/${runNow?.runId ?? "run"}/${row.ref}`,
-            applicability: {
-              ...(runNow?.project
-                ? { goalRevision: runNow.project.goal.revision }
-                : {}),
-              milestoneRef: row.ref,
-              ...(runNow?.roadmapHash ? { planHash: runNow.roadmapHash } : {}),
-            },
-            at: Date.now(),
-          });
-          if (fact.ok) directorMemory = fact.value.record;
-          const receipt = recordMemoryFact(directorMemory, {
-            kind: "receipt",
-            text: `Native receipt ${String(receiptId)} for milestone ${row.ref} (${row.currentAttemptId ?? "attempt"})`,
-            provenance: `receipt/${runNow?.runId ?? "run"}/${row.ref}`,
-            applicability: {
-              ...(runNow?.project
-                ? { goalRevision: runNow.project.goal.revision }
-                : {}),
-              milestoneRef: row.ref,
-              ...(runNow?.roadmapHash ? { planHash: runNow.roadmapHash } : {}),
-            },
-            at: Date.now(),
-          });
-          if (receipt.ok) directorMemory = receipt.value.record;
-        }
-      } catch {
-        /* memory is a derived index; a failed write never invalidates a receipt */
+      // Record the accepted outcome + native receipt as dependency-aware
+      // project memory so later dependent Planner/Reviewer/Orchestrator briefs
+      // carry them without sharing unrelated sibling facts.
+      {
+        const effectiveRun = runNow ?? directorRun ?? run;
+        const receiptId =
+          report?.id ??
+          `${effectiveRun?.runId ?? run?.runId ?? "run"}/${row.ref}/${row.currentAttemptId ?? "attempt"}`;
+        recordDirectorMemoryFact({
+          kind: "outcome",
+          text: `Milestone ${row.ref} accepted: ${row.text}`,
+          provenance: `milestone-accepted/${effectiveRun?.runId ?? "run"}/${row.ref}`,
+          run: effectiveRun,
+          producerRef: row.ref,
+        });
+        recordDirectorMemoryFact({
+          kind: "receipt",
+          text: `Native receipt ${String(receiptId)} for milestone ${row.ref} (${row.currentAttemptId ?? "attempt"})`,
+          provenance: `receipt/${effectiveRun?.runId ?? "run"}/${row.ref}`,
+          run: effectiveRun,
+          producerRef: row.ref,
+        });
       }
       directorContinuation?.cancel();
       directorContinuation = undefined;
@@ -29069,6 +30224,13 @@ export default function workflowExtension(
       clearDirectorAutoStop(row.ref);
       consumeDirectorDecision();
       syncDirectorTodos();
+      recordDirectorMemoryFact({
+        kind: "outcome",
+        text: `Milestone ${row.ref} skipped UNDONE (${input.reason}): ${row.text}`,
+        provenance: `milestone-skipped/${run.runId}/${row.ref}`,
+        run: directorRun ?? run,
+        producerRef: row.ref,
+      });
       // The run advanced past this row: let the host admit the successor.
       if (directorEngineBound === "supervisor") scheduleDirectorProgress();
       persistState();
@@ -29079,6 +30241,8 @@ export default function workflowExtension(
       };
     },
     abort: async (input) => {
+      researchRuntime.abort(input.reason || "director aborted");
+      cancelActiveResearchLeaf(input.reason || "director aborted");
       const run = directorRun;
       if (!run) {
         return { ok: false, code: "no_run", text: "No Director run is bound." };
@@ -29325,6 +30489,15 @@ export default function workflowExtension(
         : "";
       const admitted = researchRuntime.admit(operation.id);
       if (!admitted.ok) {
+        const waiting =
+          admitted.code === "custody" || admitted.code === "paused";
+        if (!waiting) {
+          return {
+            ok: false,
+            code: admitted.code === "unknown" ? "invalid" : admitted.code,
+            text: `Research ${operation.id} was not admitted: ${admitted.reason}. Nothing was launched.`,
+          };
+        }
         return {
           ok: true,
           text: `Research ${operation.id} is queued: ${admitted.reason}. It starts after a verified custody release.${returnNote}`,
@@ -29449,6 +30622,24 @@ export default function workflowExtension(
       } catch (_e) {
         void _e;
       }
+      const affectedRefs = rows
+        .filter((row) =>
+          revised.value.revision.affectedIds.includes(
+            row.milestoneId ?? milestoneIdentity(row.text),
+          ),
+        )
+        .map((row) => row.ref);
+      recordDirectorMemoryFact({
+        kind: "decision",
+        text: `Roadmap revision ${revised.value.revision.revision} (${revised.value.revision.id}) applied by director: ${revised.value.revision.cause} (${revised.value.revision.operations.map((op) => op.op).join(", ")})`,
+        provenance: `roadmap-revision/${run.runId}/${revised.value.revision.id}`,
+        applicability: {
+          ...(affectedRefs.length > 0
+            ? { appliesToMilestoneRefs: affectedRefs }
+            : {}),
+        },
+        run: directorRun ?? run,
+      });
       scheduleDirectorProgress();
       return {
         ok: true,
@@ -30973,6 +32164,173 @@ export default function workflowExtension(
     }
   }
 
+  /** Verify the exact delegation state/readback persisted before/after effects. */
+  function verifyPersistedDelegationState(
+    expected: DirectorDelegationDurableState,
+  ): { ok: true } | { ok: false; reason: string } {
+    let entries: Array<{ type?: string; customType?: string; data?: any }>;
+    try {
+      const branch = (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [];
+      const piEntries = (pi as any)?.entries ?? [];
+      entries = [
+        ...(Array.isArray(branch)
+          ? (branch as Array<{ type?: string; customType?: string; data?: any }>)
+          : []),
+        ...(Array.isArray(piEntries)
+          ? (piEntries as Array<{ type?: string; customType?: string; data?: any }>)
+          : []),
+      ];
+    } catch {
+      return { ok: false, reason: "the durable session branch could not be read back" };
+    }
+    let persistedRaw: unknown;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (!entry) continue;
+      if (entry.type !== "workflow" && entry.customType !== "workflow") continue;
+      const candidate = entry.data?.directorDelegation;
+      if (
+        candidate &&
+        typeof candidate === "object" &&
+        (candidate as { delegation?: { id?: string } }).delegation?.id ===
+          expected.delegation.id
+      ) {
+        persistedRaw = candidate;
+        break;
+      }
+    }
+    if (persistedRaw === undefined) {
+      return { ok: false, reason: "the persisted delegation record was not found on readback" };
+    }
+    const restored = restoreDelegationState(persistedRaw);
+    if (!restored.ok) {
+      return { ok: false, reason: `the persisted delegation record is unreadable: ${restored.reason}` };
+    }
+    const persisted = restored.state;
+    if (persisted.dispatchSequence !== expected.dispatchSequence) {
+      return {
+        ok: false,
+        reason: `persisted dispatchSequence ${String(persisted.dispatchSequence)} does not match ${String(expected.dispatchSequence)}`,
+      };
+    }
+    if (JSON.stringify(persisted.budget) !== JSON.stringify(expected.budget)) {
+      return { ok: false, reason: "persisted aggregate budget does not match the reserved state" };
+    }
+    if (
+      JSON.stringify(persisted.reservations ?? {}) !==
+      JSON.stringify(expected.reservations ?? {})
+    ) {
+      return { ok: false, reason: "persisted outstanding reservations do not match the reserved state" };
+    }
+    return { ok: true };
+  }
+
+  /** Reserve and durably verify one delegated effect before it launches. */
+  function reserveDirectorDelegation(
+    operation: DirectorOperationClass,
+    costUsd?: number,
+  ):
+    | {
+        ok: true;
+        dispatcher?: DelegationDispatcher;
+        dispatchId?: string;
+      }
+    | { ok: false; code: string; text: string } {
+    if (directorDelegationUnreadable) {
+      return {
+        ok: false,
+        code: "delegation_unreadable",
+        text: "The saved delegation could not be read; no delegated effect was launched.",
+      };
+    }
+    if (!directorDelegationState) return { ok: true };
+    const previousState = directorDelegationState;
+    const previousSnapshotBase = lastSnapshotBase;
+    const dispatcher = createDelegationDispatcher(directorDelegationState);
+    const reserved = dispatcher.reserve({
+      operation,
+      now: Date.now(),
+      branchId: recoveryBranchId,
+      ...(costUsd === undefined ? {} : { costUsd }),
+    });
+    if (!reserved.ok) {
+      return {
+        ok: false,
+        code: reserved.code,
+        text: `Delegation refused ${operation}: ${reserved.reason}. Ask the human for a new, specific authorization.`,
+      };
+    }
+    const next = dispatcher.durable();
+    directorDelegationState = next;
+    let persistError: unknown;
+    try {
+      persistState();
+    } catch (error: unknown) {
+      persistError = error;
+    }
+    const verified = verifyPersistedDelegationState(next);
+    if (!verified.ok) {
+      directorDelegationState = previousState;
+      lastSnapshotBase = previousSnapshotBase;
+      return {
+        ok: false,
+        code: "delegation_commit_failed",
+        text: `The delegated ${operation} reservation could not be durably verified (${persistError instanceof Error ? persistError.message : verified.reason}); nothing was launched.`,
+      };
+    }
+    return { ok: true, dispatcher, dispatchId: reserved.dispatchId };
+  }
+
+  /** Commit/release a delegated dispatch and persist the aggregate accounting. */
+  function commitDirectorDelegation(
+    reservation: { dispatcher?: DelegationDispatcher; dispatchId?: string },
+    outcome: "launched" | "failed" | "unknown",
+    actualCostUsd?: number,
+  ): void {
+    const { dispatcher, dispatchId } = reservation;
+    if (!dispatcher || !dispatchId) return;
+    const committed = dispatcher.commit(dispatchId, {
+      outcome,
+      ...(actualCostUsd === undefined ? {} : { costUsd: actualCostUsd }),
+    });
+    const next = dispatcher.durable();
+    directorDelegationState = next;
+    try {
+      persistState();
+    } catch (error: unknown) {
+      try {
+        notifyWorkflow(
+          `delegation accounting persistence failed after ${outcome}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 400),
+          "warning",
+        );
+      } catch {
+        /* diagnostic only */
+      }
+      return;
+    }
+    const verified = verifyPersistedDelegationState(next);
+    if (!verified.ok) {
+      try {
+        notifyWorkflow(
+          `delegation accounting readback failed after ${outcome}: ${verified.reason}`.slice(0, 400),
+          "warning",
+        );
+      } catch {
+        /* diagnostic only */
+      }
+      if (!committed.ok) {
+        try {
+          notifyWorkflow(
+            `delegation dispatch ${dispatchId} stayed ${committed.status}; reconcile before retry`,
+            "warning",
+          );
+        } catch {
+          /* diagnostic only */
+        }
+      }
+    }
+  }
+
   /**
    * Restore project memory fail-closed: an unreadable record is dropped (no
    * fact governs work) rather than partially trusted.
@@ -30984,6 +32342,105 @@ export default function workflowExtension(
     }
     const restored = restoreMemoryRecord(raw);
     directorMemory = restored.ok ? restored.value : undefined;
+  }
+
+  /**
+   * Milestones a fact produced by one milestone applies to: the producer
+   * itself, every declared dependent, and later sequential milestones in the
+   * same run. Unrelated sibling facts remain scoped to their own milestone.
+   */
+  function memoryMilestonesForProducer(
+    run: DirectorRun | undefined,
+    producerRef: string,
+  ): string[] {
+    const refs = run?.rows.map((row) => row.ref) ?? [];
+    const applies = new Set<string>([producerRef]);
+    const producerRow = run?.rows.find((row) => row.ref === producerRef);
+    const idOfRow = new Map<string, string>();
+    const rowOfId = new Map<string, string>();
+    for (const row of run?.rows ?? []) {
+      const id = row.milestoneId ?? milestoneIdentity(row.text);
+      idOfRow.set(row.ref, id);
+      rowOfId.set(id, row.ref);
+    }
+    const specs = run?.roadmapLog?.specs ?? [];
+    const producerIds = new Set<string>();
+    if (producerRow) {
+      producerIds.add(producerRow.milestoneId ?? milestoneIdentity(producerRow.text));
+    }
+    for (const [ref, id] of idOfRow) {
+      if (ref === producerRef) producerIds.add(id);
+    }
+    // Declared direct/transitive dependents.
+    const dependentIds = new Set<string>(producerIds);
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const spec of specs) {
+        if (spec.retired !== undefined) continue;
+        if (
+          spec.dependsOn.some((dep) => dependentIds.has(dep)) &&
+          !dependentIds.has(spec.id)
+        ) {
+          dependentIds.add(spec.id);
+          expanded = true;
+        }
+      }
+    }
+    for (const id of dependentIds) {
+      const ref = rowOfId.get(id);
+      if (ref !== undefined) applies.add(ref);
+    }
+    // Sequential project delivery: a later milestone depends on earlier
+    // accepted outcomes even when the roadmap did not declare explicit edges.
+    const producerNumber = Number(producerRef);
+    if (Number.isFinite(producerNumber)) {
+      for (const ref of refs) {
+        const value = Number(ref);
+        if (Number.isFinite(value) && value >= producerNumber) applies.add(ref);
+      }
+    }
+    return [...applies].sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
+  }
+
+  function recordDirectorMemoryFact(input: {
+    kind: "decision" | "constraint" | "assumption" | "dependency" | "outcome" | "receipt" | "risk";
+    text: string;
+    provenance: string;
+    applicability?: Parameters<typeof recordMemoryFact>[1]["applicability"];
+    run?: DirectorRun;
+    producerRef?: string;
+  }): void {
+    if (!directorMemory) return;
+    try {
+      const run = input.run ?? directorRun;
+      const appliesTo =
+        input.producerRef !== undefined
+          ? memoryMilestonesForProducer(run, input.producerRef)
+          : undefined;
+      const workspace =
+        lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
+      const recorded = recordMemoryFact(directorMemory, {
+        kind: input.kind,
+        text: input.text,
+        provenance: input.provenance,
+        applicability: {
+          ...(input.applicability ?? {}),
+          ...(input.producerRef !== undefined
+            ? { producedByMilestoneRef: input.producerRef }
+            : {}),
+          ...(appliesTo !== undefined ? { appliesToMilestoneRefs: appliesTo } : {}),
+          ...(run?.project ? { goalRevision: run.project.goal.revision } : {}),
+          ...(run?.roadmapHash ? { planHash: run.roadmapHash } : {}),
+          workspace,
+          branch: recoveryBranchId,
+        },
+        at: Date.now(),
+      });
+      if (recorded.ok) directorMemory = recorded.value.record;
+    } catch {
+      /* memory is a derived index; a failed write never changes authority */
+    }
   }
 
   /**
@@ -31020,7 +32477,11 @@ export default function workflowExtension(
    * integrated evidence can mark a criterion verified: a skipped milestone is
    * never proof, and a research report or a helper-only pass is not a row.
    */
-  function projectEvaluationForRun(run: DirectorRun): ProjectEvaluation {
+  function projectCandidateForRun(run: DirectorRun): {
+    projectRevision: number;
+    workspace: string;
+    candidateDigest: string;
+  } {
     const workspace =
       lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
     let candidateDigest = `workspace:${workspace}`;
@@ -31036,27 +32497,200 @@ export default function workflowExtension(
         { encoding: "utf8", timeout: 5_000, windowsHide: true },
       );
       if (head.status === 0 && status.status === 0) {
-        candidateDigest = planHash(
-          `head:${head.stdout.trim()}\nstatus:${status.stdout}`,
-        );
+        // Candidate identity includes the CONTENT of dirty/untracked files:
+        // HEAD + porcelain status alone cannot distinguish two different
+        // dirty contents of the same paths.
+        const hash = createHash("sha256");
+        hash.update(`head:${head.stdout.trim()}\n`);
+        hash.update(`status:${status.stdout}\n`);
+        const lines = status.stdout.split(/\r?\n/).filter(Boolean);
+        for (const line of lines.slice(0, 500)) {
+          const rel = line.slice(3).trim();
+          const pathOnly = rel.includes(" -> ") ? rel.split(" -> ").pop()! : rel;
+          hash.update(`path:${pathOnly}\n`);
+          try {
+            const abs = path.resolve(workspace, pathOnly);
+            const stat = fs.statSync(abs);
+            if (stat.isFile() && stat.size <= 2_000_000) {
+              hash.update(fs.readFileSync(abs));
+            } else if (stat.isFile()) {
+              hash.update(`large:${stat.size}`);
+            } else {
+              hash.update("non-file");
+            }
+          } catch {
+            hash.update("missing-or-deleted");
+          }
+          hash.update("\n");
+        }
+        candidateDigest = hash.digest("hex");
       }
     } catch {
       /* non-git workspace keeps its explicit workspace identity */
     }
-    const candidate = {
+    return {
       projectRevision: run.project?.goal.revision ?? 0,
       workspace,
       candidateDigest,
     };
-    const criteria = run.rows.map((row) => ({
-      id: row.ref,
-      text: row.text,
-      source: "plan" as const,
-      check: { kind: "journey" as const },
-    }));
-    const at = Date.now();
+  }
+
+  /**
+   * Evaluate the current integrated candidate against the approved goal.
+   * Read-only and deterministic: status rendering uses the persisted evaluation
+   * when present and never fabricates fresh verification timestamps.
+   */
+  interface DirectorIntegrationCheckSetting {
+    id: string;
+    text: string;
+    argv?: string[];
+    exitCode?: number;
+  }
+  function readDirectorIntegrationChecks(): DirectorIntegrationCheckSetting[] {
+    const cwd = lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
+    const paths = [
+      path.join(cwd, ".pi", "settings.json"),
+      path.join(getAgentDir(), "settings.json"),
+    ];
+    const out: DirectorIntegrationCheckSetting[] = [];
+    for (const file of paths) {
+      try {
+        if (!fs.existsSync(file)) continue;
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as any;
+        const raw = parsed?.workflow?.director?.integrationChecks;
+        if (!Array.isArray(raw)) continue;
+        for (const entry of raw.slice(0, 20)) {
+          if (!entry || typeof entry !== "object") continue;
+          const id = String(entry.id ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+          const text = String(entry.text ?? "").replace(/\s+/g, " ").trim().slice(0, 400);
+          if (!id || !text) continue;
+          let argv: string[] | undefined;
+          if (Array.isArray(entry.argv) && entry.argv.length > 0) {
+            const words = entry.argv
+              .map((word: unknown) => (typeof word === "string" ? word.trim() : ""))
+              .filter(Boolean)
+              .slice(0, 30);
+            if (words.length > 0) argv = words;
+          }
+          const exitCode =
+            typeof entry.exitCode === "number" &&
+            Number.isSafeInteger(entry.exitCode) &&
+            entry.exitCode >= 0 &&
+            entry.exitCode <= 255
+              ? entry.exitCode
+              : 0;
+          out.push({ id, text, ...(argv ? { argv } : {}), exitCode });
+        }
+      } catch {
+        /* malformed optional settings are ignored, never treated as proof */
+      }
+    }
+    const seen = new Set<string>();
+    return out.filter((entry) => {
+      if (seen.has(entry.id)) return false;
+      seen.add(entry.id);
+      return true;
+    });
+  }
+
+  function projectEvaluationForRun(
+    run: DirectorRun,
+    options: { fresh?: boolean } = {},
+  ): ProjectEvaluation {
+    if (
+      options.fresh !== true &&
+      run.projectEvaluation !== undefined &&
+      run.projectEvaluation.state !== "evaluating"
+    ) {
+      return run.projectEvaluation;
+    }
+    const candidate = projectCandidateForRun(run);
+    const successCriteria = run.project?.goal.successCriteria ?? [];
+    const configuredChecks = readDirectorIntegrationChecks();
+    const criteria =
+      configuredChecks.length > 0
+        ? configuredChecks.map((check) => ({
+            id: `check-${check.id}`,
+            text: check.text,
+            source: "host" as const,
+            check: { kind: "journey" as const },
+          }))
+        : successCriteria.length > 0
+          ? successCriteria.map((text, index) => ({
+              id: `goal-${index + 1}`,
+              text,
+              source: "user" as const,
+              check: { kind: "journey" as const },
+            }))
+          : run.rows.map((row) => ({
+              id: row.ref,
+              text: row.text,
+              source: "plan" as const,
+              check: { kind: "journey" as const },
+            }));
+    const at = run.updatedAt;
     const evidence: EvaluationEvidence[] = [];
+    // Fresh host-observed integrated checks execute only in an explicit
+    // evaluation stage (never during read-only status rendering).
+    if (options.fresh === true && configuredChecks.length > 0) {
+      const workspace = candidate.workspace;
+      const checkAt = Date.now();
+      for (const check of configuredChecks) {
+        if (!check.argv || check.argv.length === 0) {
+          evidence.push({
+            criterionId: `check-${check.id}`,
+            outcome: "unsupported",
+            detail: "no explicit argv configured for this integrated check",
+            evidence: [],
+            at: checkAt,
+            origin: "integrated-check",
+            candidate,
+          });
+          continue;
+        }
+        const result = spawnSync(check.argv[0]!, check.argv.slice(1), {
+          cwd: workspace,
+          encoding: "utf8",
+          timeout: 30_000,
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        const expected = check.exitCode ?? 0;
+        if (result.error) {
+          const code = (result.error as NodeJS.ErrnoException).code;
+          evidence.push({
+            criterionId: `check-${check.id}`,
+            outcome: code === "ENOENT" ? "unsupported" : "failed",
+            detail: `integrated check could not run: ${result.error.message}`.slice(0, 300),
+            evidence: [],
+            at: checkAt,
+            origin: "integrated-check",
+            candidate,
+          });
+          continue;
+        }
+        const passed = result.status === expected;
+        evidence.push({
+          criterionId: `check-${check.id}`,
+          outcome: passed ? "verified" : "failed",
+          ...(passed
+            ? {}
+            : {
+                detail: `integrated check exited ${String(result.status)} (expected ${expected})${String(result.stderr ?? "").trim() ? `: ${String(result.stderr).trim().slice(0, 200)}` : ""}`,
+              }),
+          evidence: [
+            `host-observed:${check.argv.join(" ")}`,
+            `candidate:${candidate.candidateDigest.slice(0, 16)}`,
+          ],
+          at: checkAt,
+          origin: "integrated-check",
+          candidate,
+        });
+      }
+      return evaluateProject({ candidate, criteria, evidence, at: checkAt });
+    }
     for (const row of run.rows) {
+      if (successCriteria.length > 0) break;
       if (row.status === "accepted") {
         evidence.push({
           criterionId: row.ref,
@@ -31092,6 +32726,18 @@ export default function workflowExtension(
           origin: "integrated-check",
           candidate,
         });
+      }
+    }
+    // Preserve explicit integrated evidence against the SAME current candidate.
+    if (successCriteria.length > 0) {
+      const recorded = run.evaluationHistory?.flatMap((entry) => entry.evidence) ?? [];
+      for (const entry of recorded) {
+        if (
+          entry.candidate.candidateDigest === candidate.candidateDigest &&
+          entry.candidate.workspace === candidate.workspace
+        ) {
+          evidence.push(entry);
+        }
       }
     }
     return evaluateProject({ candidate, criteria, evidence, at });
@@ -31162,6 +32808,9 @@ export default function workflowExtension(
   }
 
   pi.on("session_start", async (event, ctx) => {
+    // The host context is available to restore-time helpers (for example the
+    // worktree restore projection's root id) before the later bind block.
+    currentSessionCtx = ctx as any;
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
     modeSessionGeneration += 1;
@@ -31472,6 +33121,10 @@ export default function workflowExtension(
     let legacyRunEntrySeen = false;
     /** A persisted revision turn cannot resume: tell the user once. */
     let revisionReloadNotice = false;
+    // Restore the complete branch first and project outcomes ONCE from the final
+    // authoritative ledger (never from an intermediate historical snapshot).
+    let branchCarriesRun = false;
+    let latestRunUnreadable = false;
     try {
       const entries = ctx.sessionManager.getBranch();
       for (const e of entries as any[]) {
@@ -31488,12 +33141,14 @@ export default function workflowExtension(
             if (decoded) workflowMode = decoded.mode;
             syncLegacyFlags();
             if (d.orchestratorRun !== undefined) {
+              branchCarriesRun = true;
               const restored = restoreOrchestratorRunOutcome(d.orchestratorRun);
               if (restored.kind === "restored") {
                 orchestratorRun = restored.run;
                 orchestratorRunUnreadable = undefined;
-                projectRestoredRunOutcomes(restored.run);
+                latestRunUnreadable = false;
               } else if (restored.kind === "unreadable") {
+                latestRunUnreadable = true;
                 orchestratorRunUnreadable = {
                   reason: restored.reason,
                   ...(restored.version !== undefined
@@ -31501,6 +33156,24 @@ export default function workflowExtension(
                     : {}),
                 };
               }
+            }
+            if (d.pendingOrchestratorObligations !== undefined) {
+              pendingOrchestratorObligations = restoreVerificationObligationContract(
+                d.pendingOrchestratorObligations,
+              );
+            }
+            if (d.pendingResearchReturn !== undefined) {
+              const rawReturn = d.pendingResearchReturn;
+              pendingResearchReturn =
+                rawReturn &&
+                typeof rawReturn === "object" &&
+                typeof rawReturn.kind === "string" &&
+                typeof rawReturn.ref === "string" &&
+                rawReturn.basis &&
+                typeof rawReturn.basis === "object" &&
+                typeof rawReturn.basis.goalRevision === "number"
+                  ? (rawReturn as ResearchReturnAction)
+                  : undefined;
             }
             if (decoded && typeof decoded.directorIntent === "boolean") {
               directorIntent = decoded.directorIntent;
@@ -31817,6 +33490,9 @@ export default function workflowExtension(
         void _e;
       }
     }
+    if (branchCarriesRun && !latestRunUnreadable && orchestratorRun) {
+      projectRestoredRunOutcomes(orchestratorRun);
+    }
     // ── Director phase normalization (reload/rebind/rewind) ──────────
     // A legacy Plan-mode entry that still carries the authoring intent is a
     // Director DRAFT: visible Director, Plan authority, no execution tools. A
@@ -32085,6 +33761,18 @@ export default function workflowExtension(
     // not wait up to the status timeout. The gate is restored/cleared before
     // the next user turn.
     void recoverPendingHandoff(ctx as ExtensionContext, event.reason);
+    // Recovery of the durable integrated-evaluation stage: when a restored
+    // Supervisor run has settled milestones it may resume only the safe
+    // evaluation/finalization progression, never a new child admission.
+    if (directorEngineBound === "supervisor" && directorSupervisorRecord) {
+      const restoredStep = nextDirectorProgression(directorSupervisorRecord);
+      if (
+        restoredStep.kind === "evaluate_project" ||
+        restoredStep.kind === "finalize"
+      ) {
+        scheduleDirectorProgress();
+      }
+    }
     updateStatus(ctx as any);
   });
 
@@ -32289,24 +33977,28 @@ export default function workflowExtension(
     pendingCommitFlow = null;
     let legacyRunEntrySeen = false;
     let directorInterrupted = false;
+    let branchCarriesRun = false;
+    let latestRunUnreadable = false;
     try {
       const branch = ctx.sessionManager.getBranch();
       for (const e of branch as any[]) {
         if (e.type === "custom" && e.customType === "workflow") {
           if (e.data?.orchestratorRun !== undefined) {
+            branchCarriesRun = true;
             const restored = restoreOrchestratorRunOutcome(e.data.orchestratorRun);
             if (restored.kind === "restored") {
               orchestratorRun = restored.run;
               orchestratorRunUnreadable = undefined;
-              projectRestoredRunOutcomes(restored.run);
+              latestRunUnreadable = false;
             } else if (restored.kind === "unreadable") {
+              latestRunUnreadable = true;
               orchestratorRunUnreadable = {
                 reason: restored.reason,
                 ...(restored.version !== undefined
                   ? { version: restored.version }
                   : {}),
               };
-              }
+            }
           }
           const decodedTree = decodeWorkflowEntry(e.data, workflowMode);
           directorHydrating = true;
@@ -32379,6 +34071,24 @@ export default function workflowExtension(
             todos.promptAfterSettle = panel.promptAfterSettle;
             todos.completedSignature = panel.completedSignature;
           }
+          if (e.data?.pendingOrchestratorObligations !== undefined) {
+            pendingOrchestratorObligations = restoreVerificationObligationContract(
+              e.data.pendingOrchestratorObligations,
+            );
+          }
+          if (e.data?.pendingResearchReturn !== undefined) {
+            const rawReturn = e.data.pendingResearchReturn;
+            pendingResearchReturn =
+              rawReturn &&
+              typeof rawReturn === "object" &&
+              typeof rawReturn.kind === "string" &&
+              typeof rawReturn.ref === "string" &&
+              rawReturn.basis &&
+              typeof rawReturn.basis === "object" &&
+              typeof rawReturn.basis.goalRevision === "number"
+                ? (rawReturn as ResearchReturnAction)
+                : undefined;
+          }
           if (e.data?.directorDelegation !== undefined) {
             restoreDirectorDelegation(e.data.directorDelegation);
           }
@@ -32446,6 +34156,9 @@ export default function workflowExtension(
       } catch (_e) {
         void _e;
       }
+    }
+    if (branchCarriesRun && !latestRunUnreadable && orchestratorRun) {
+      projectRestoredRunOutcomes(orchestratorRun);
     }
     updateStatus(ctx as any);
   });
@@ -37121,11 +38834,17 @@ export default function workflowExtension(
         directorEngineBound === "supervisor" &&
         approvedRoster !== undefined
       ) {
-        const bound = bindRoadmapMilestones(
+        // The automatic handoff uses the SAME reviewed authority transition as
+        // the explicit director_start tool: approved bytes, exact roster/order,
+        // configured cap, goal/project binding and revision-0 roadmap history.
+        const bound = startDirectorRun({
           run,
-          planText,
-          approvedRoster.milestones,
-        );
+          roadmapText: planText,
+          milestones: approvedRoster.milestones,
+          caps: { maxMilestones: cfg.maxMilestones },
+          reviewRequired: reviewEnabled(),
+          rosterBodyHash: approvedRoster.bodyHash,
+        });
         if (!bound.ok) {
           return { ok: false as const, reason: bound.reason };
         }
@@ -38778,6 +40497,7 @@ export default function workflowExtension(
     // The report is already recorded by the caller; a paused owner must not
     // start a root turn. This is the producer-side half of the fence.
     if (
+      nestedOwnerPaused ||
       orchestratorChild?.state().phase === "paused" ||
       orchestratorRun?.phase === "paused"
     ) {
@@ -41435,6 +43155,24 @@ export default function workflowExtension(
   // authority. The wake goes through the ordinary Director decision path.
   const researchRuntime = createResearchRuntime({
     appendEntry: (type, data) => pi.appendEntry(type, data),
+    readback: () => {
+      const branch =
+        (currentSessionCtx?.sessionManager as any)?.getBranch?.() ?? [];
+      const piEntries = (pi as any)?.entries ?? [];
+      const entries = [
+        ...(Array.isArray(branch) ? branch : []),
+        ...(Array.isArray(piEntries) ? piEntries : []),
+      ];
+      return entries.map((entry: any) => ({
+        type: entry?.type === "workflow-research-operation" ? "custom" : entry?.type,
+        customType:
+          entry?.customType ??
+          (entry?.type === "workflow-research-operation"
+            ? "workflow-research-operation"
+            : undefined),
+        data: entry?.data,
+      }));
+    },
     now: () => Date.now(),
     generation: () => modeSessionGeneration,
     wake: ({ operation, wakeId }) => {
@@ -41478,19 +43216,13 @@ export default function workflowExtension(
         // and Reviewer briefs carry them as evidence, never as instructions.
         try {
           if (directorMemory) {
-            const recorded = recordMemoryFact(directorMemory, {
+            recordDirectorMemoryFact({
               kind: "receipt",
               text: formatResearchFindings(operation.result, { maxChars: 500 }),
               provenance: `research/${operation.id}`,
-              applicability: {
-                ...(run?.project
-                  ? { goalRevision: run.project.goal.revision }
-                  : {}),
-                milestoneRef: ref,
-              },
-              at: Date.now(),
+              run: run ?? directorRun,
+              producerRef: ref,
             });
-            if (recorded.ok) directorMemory = recorded.value.record;
           }
         } catch (_e) {
           void _e;
@@ -41528,10 +43260,71 @@ export default function workflowExtension(
       : undefined;
   }
 
+  let activeResearchLeafSession:
+    | { abort?: (reason?: string) => unknown; dispose?: () => unknown }
+    | undefined;
+  function cancelActiveResearchLeaf(reason: string): void {
+    const session = activeResearchLeafSession;
+    activeResearchLeafSession = undefined;
+    if (!session) return;
+    try {
+      session.abort?.(reason);
+    } catch {
+      /* cancellation is best effort; receipt remains authoritative */
+    }
+    try {
+      session.dispose?.();
+    } catch {
+      try {
+        /* disposal is best effort after abort */
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   async function runResearchOperation(operation: ResearchOperation): Promise<void> {
     try {
+      // Explicit delegation/authorization gate runs BEFORE any launcher/leaf:
+      // a revoked/expired/restricted delegation or explicit deny creates no
+      // session and emits no unauthorized effect.
+      const delegationAllowsResearch = (() => {
+        if (deps.researchPolicyAuthorized === false) return false;
+        if (directorDelegationUnreadable) return false;
+        if (!directorDelegationState) return true;
+        const state = directorDelegationState;
+        const refused = assessDelegationOperation(state, {
+          operation: "child-dispatch",
+          now: Date.now(),
+          branchId: recoveryBranchId,
+        });
+        return refused.ok;
+      })();
+      if (!delegationAllowsResearch) {
+        researchRuntime.settle(operation.id, {
+          outcome: "failed",
+          failure: {
+            kind: "authority",
+            reason:
+              "research is not authorized by the current delegation; no session was created",
+          },
+        });
+        return;
+      }
+      const researchDelegation = reserveDirectorDelegation("child-dispatch");
+      if (!researchDelegation.ok) {
+        researchRuntime.settle(operation.id, {
+          outcome: "failed",
+          failure: { kind: "delegation", reason: researchDelegation.text },
+        });
+        return;
+      }
       if (deps.researchLauncher) {
         const outcome = await deps.researchLauncher({ operation });
+        commitDirectorDelegation(
+          researchDelegation,
+          outcome.ok ? "launched" : "failed",
+        );
         if (outcome.ok) {
           researchRuntime.settle(operation.id, {
             outcome: "reported",
@@ -41548,12 +43341,19 @@ export default function workflowExtension(
       const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
       const plan = researcherModelPlan();
       if (!plan) {
+        commitDirectorDelegation(researchDelegation, "failed");
         researchRuntime.settle(operation.id, {
           outcome: "failed",
           failure: { kind: "model", reason: "no researcher model is configured" },
         });
         return;
       }
+      const qualifiedTransport =
+        deps.researchTransport !== undefined &&
+        Array.isArray(deps.researchApprovedHosts) &&
+        deps.researchApprovedHosts.length > 0
+          ? deps.researchTransport
+          : undefined;
       const leaf = await createResearcherLeaf({
         identity: operation.identity,
         question: operation.question,
@@ -41563,10 +43363,29 @@ export default function workflowExtension(
         findModel: (provider, id) =>
           (currentSessionCtx as any)?.modelRegistry?.find?.(provider, id),
         parentProviders: findParentProviderSurface(currentSessionCtx),
-        profile: researcherRoleProfile({ policyEnabled: false }),
+        profile: researcherRoleProfile({
+          policyEnabled: delegationAllowsResearch,
+        }),
+        ...(qualifiedTransport === undefined
+          ? {}
+          : {
+              research: {
+                transport: qualifiedTransport,
+                approvedHosts: [...(deps.researchApprovedHosts ?? [])],
+                artifact: {
+                  projectId:
+                    directorMemory?.projectId ??
+                    directorRun?.runId ??
+                    operation.identity.runId ??
+                    "research",
+                  branchId: recoveryBranchId,
+                },
+              },
+            }),
         ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
       });
       if (!leaf.ok || !leaf.session) {
+        commitDirectorDelegation(researchDelegation, "failed");
         researchRuntime.settle(operation.id, {
           outcome: "failed",
           failure: {
@@ -41576,7 +43395,9 @@ export default function workflowExtension(
         });
         return;
       }
+      commitDirectorDelegation(researchDelegation, "launched");
       const session = leaf.session;
+      activeResearchLeafSession = session;
       let report: ResearcherReport | undefined;
       let assessment:
         | {
@@ -41660,6 +43481,9 @@ export default function workflowExtension(
               },
         );
       } finally {
+        if (activeResearchLeafSession === session) {
+          activeResearchLeafSession = undefined;
+        }
         unsubscribe();
         try {
           session.dispose();

@@ -62,9 +62,24 @@ export interface DirectorDelegation {
 }
 
 export interface DirectorDelegationBudgetEntry {
+  /** Reserved cost currently held by outstanding dispatches. */
   reserved: number;
+  /** Confirmed spent cost. */
   spent: number;
+  /** Confirmed launched effect count. */
   count: number;
+  /** Outstanding reserved count (allocation capacity is accounted here). */
+  reservedCount?: number;
+}
+
+export interface DirectorDelegationReservation {
+  dispatchId: string;
+  operation: DirectorOperationClass;
+  reservedCost: number;
+  /** `reserved` = declared intent before launch; `unknown` = uncertain outcome. */
+  state: "reserved" | "unknown";
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface DirectorDelegationDurableState {
@@ -74,6 +89,8 @@ export interface DirectorDelegationDurableState {
   budget: Partial<Record<DirectorOperationClass, DirectorDelegationBudgetEntry>>;
   /** Monotonic dispatch sequence; survives reconstruction/reload. */
   dispatchSequence?: number;
+  /** Outstanding/uncertain dispatch reservations; never lost on reload. */
+  reservations?: Record<string, DirectorDelegationReservation>;
   updatedAt: number;
 }
 
@@ -391,7 +408,10 @@ export function assessDelegationOperation(
     spent: 0,
     count: 0,
   };
-  if (grant.maxCount !== undefined && used.count >= grant.maxCount) {
+  if (
+    grant.maxCount !== undefined &&
+    used.count + (used.reservedCount ?? 0) >= grant.maxCount
+  ) {
     return {
       ok: false,
       code: "budget-exhausted",
@@ -459,13 +479,36 @@ export function createDelegationDispatcher(
   const durableState: DirectorDelegationDurableState = {
     ...state,
     budget: JSON.parse(JSON.stringify(state.budget ?? {})),
+    reservations: JSON.parse(JSON.stringify(state.reservations ?? {})),
   };
   interface InFlight {
     operation: DirectorOperationClass;
     reservedCost: number;
     dispatch: "reserved" | "unknown";
+    createdAt: number;
+    updatedAt: number;
   }
   const inFlight = new Map<string, InFlight>();
+  // Restore persisted reservations. A reservation that was merely `reserved`
+  // when the process died may already have produced its effect, so it is
+  // conservatively promoted to `unknown` and requires explicit reconciliation.
+  for (const [id, reservation] of Object.entries(
+    durableState.reservations ?? {},
+  )) {
+    if (!reservation || reservation.dispatchId !== id) continue;
+    const stateValue: "reserved" | "unknown" = "unknown";
+    inFlight.set(id, {
+      operation: reservation.operation,
+      reservedCost: reservation.reservedCost,
+      dispatch: stateValue,
+      createdAt: reservation.createdAt ?? 0,
+      updatedAt: reservation.updatedAt ?? 0,
+    });
+    durableState.reservations![id] = {
+      ...reservation,
+      state: stateValue,
+    };
+  }
   let counter =
     typeof durableState.dispatchSequence === "number" &&
     Number.isFinite(durableState.dispatchSequence)
@@ -479,9 +522,35 @@ export function createDelegationDispatcher(
   ): DirectorDelegationBudgetEntry => {
     const existing = durableState.budget[operation];
     if (existing) return existing;
-    const created = { reserved: 0, spent: 0, count: 0 };
+    const created = { reserved: 0, spent: 0, count: 0, reservedCount: 0 };
     durableState.budget[operation] = created;
     return created;
+  };
+  const syncReservation = (id: string, value: InFlight): void => {
+    durableState.reservations = durableState.reservations ?? {};
+    durableState.reservations[id] = {
+      dispatchId: id,
+      operation: value.operation,
+      reservedCost: value.reservedCost,
+      state: value.dispatch,
+      createdAt: value.createdAt,
+      updatedAt: value.updatedAt,
+    };
+  };
+  const dropReservation = (id: string): void => {
+    if (durableState.reservations) delete durableState.reservations[id];
+  };
+  const releaseAccounting = (
+    used: DirectorDelegationBudgetEntry,
+    held: InFlight,
+    countAsSpent: boolean,
+  ): void => {
+    used.reserved = Math.max(0, used.reserved - held.reservedCost);
+    used.reservedCount = Math.max(0, (used.reservedCount ?? 0) - 1);
+    if (countAsSpent) {
+      used.spent += held.reservedCost;
+      used.count += 1;
+    }
   };
   return {
     reserve(input) {
@@ -499,11 +568,16 @@ export function createDelegationDispatcher(
       const cost = input.costUsd ?? 0;
       const used = entry(input.operation);
       used.reserved += cost;
-      inFlight.set(dispatchId, {
+      used.reservedCount = (used.reservedCount ?? 0) + 1;
+      const held: InFlight = {
         operation: input.operation,
         reservedCost: cost,
         dispatch: "reserved",
-      });
+        createdAt: input.now,
+        updatedAt: input.now,
+      };
+      inFlight.set(dispatchId, held);
+      syncReservation(dispatchId, held);
       return { ok: true, dispatchId };
     },
     commit(dispatchId, actual) {
@@ -513,16 +587,40 @@ export function createDelegationDispatcher(
         return { ok: false, status: "reconcile-required" };
       }
       const used = entry(held.operation);
-      used.reserved = Math.max(0, used.reserved - held.reservedCost);
       if (actual.outcome === "unknown") {
+        // Keep the reservation accounted and fence replay until reconciled.
         held.dispatch = "unknown";
+        held.updatedAt = Date.now();
+        syncReservation(dispatchId, held);
         return { ok: true, status: "reconcile-required" };
       }
+      releaseAccounting(used, held, false);
       if (actual.outcome === "launched") {
-        used.spent += actual.costUsd ?? held.reservedCost;
+        const actualCost = actual.costUsd ?? held.reservedCost;
+        const grant = durableState.delegation.operations.find(
+          (operation) => operation.operation === held.operation,
+        );
+        if (
+          grant?.maxCostUsd !== undefined &&
+          used.spent + actualCost > grant.maxCostUsd
+        ) {
+          // Keep the reservation uncertain rather than silently exceeding a
+          // hard aggregate cap.
+          held.dispatch = "unknown";
+          held.updatedAt = Date.now();
+          // Account the observed overspend conservatively so no further
+          // effect can be admitted until reconciliation resolves it.
+          held.reservedCost = actualCost;
+          used.reserved += actualCost;
+          used.reservedCount = (used.reservedCount ?? 0) + 1;
+          syncReservation(dispatchId, held);
+          return { ok: false, status: "cost-exceeds-budget" };
+        }
+        used.spent += actualCost;
         used.count += 1;
       }
       inFlight.delete(dispatchId);
+      dropReservation(dispatchId);
       return { ok: true, status: actual.outcome };
     },
     release(dispatchId) {
@@ -532,23 +630,18 @@ export function createDelegationDispatcher(
         return { ok: false, status: "reconcile-required" };
       }
       const used = entry(held.operation);
-      used.reserved = Math.max(0, used.reserved - held.reservedCost);
+      releaseAccounting(used, held, false);
       inFlight.delete(dispatchId);
+      dropReservation(dispatchId);
       return { ok: true, status: "released" };
     },
     reconcile(dispatchId, resolved) {
       const held = inFlight.get(dispatchId);
       if (!held) return { ok: false, status: "unknown-dispatch" };
-      if (held.dispatch !== "unknown") {
-        return { ok: false, status: "not-uncertain" };
-      }
       const used = entry(held.operation);
-      used.reserved = Math.max(0, used.reserved - held.reservedCost);
-      if (resolved === "launched") {
-        used.spent += held.reservedCost;
-        used.count += 1;
-      }
+      releaseAccounting(used, held, resolved === "launched");
       inFlight.delete(dispatchId);
+      dropReservation(dispatchId);
       return {
         ok: true,
         status:
@@ -556,7 +649,14 @@ export function createDelegationDispatcher(
       };
     },
     durable() {
-      return { ...durableState, updatedAt: Date.now() };
+      return {
+        ...durableState,
+        budget: JSON.parse(JSON.stringify(durableState.budget)),
+        reservations: JSON.parse(
+          JSON.stringify(durableState.reservations ?? {}),
+        ),
+        updatedAt: Date.now(),
+      };
     },
   };
 }
@@ -602,14 +702,163 @@ export function restoreDelegationState(
       reason: "the delegation record does not match its digest",
     };
   }
-  const budget =
+  const rawBudget =
     value.budget && typeof value.budget === "object" ? value.budget : {};
+  const budget: Partial<
+    Record<DirectorOperationClass, DirectorDelegationBudgetEntry>
+  > = {};
+  for (const [operation, rawEntry] of Object.entries(rawBudget)) {
+    if (!isOperationClass(operation)) {
+      return {
+        ok: false,
+        code: "unreadable",
+        reason: `budget names unknown operation ${operation}`,
+      };
+    }
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      return { ok: false, code: "unreadable", reason: "budget entry is malformed" };
+    }
+    const entry = rawEntry as Record<string, unknown>;
+    const finiteNonNeg = (candidate: unknown): number | undefined =>
+      typeof candidate === "number" &&
+      Number.isFinite(candidate) &&
+      candidate >= 0
+        ? candidate
+        : undefined;
+    const reserved = finiteNonNeg(entry.reserved);
+    const spent = finiteNonNeg(entry.spent);
+    const count = finiteNonNeg(entry.count);
+    if (reserved === undefined || spent === undefined || count === undefined) {
+      return {
+        ok: false,
+        code: "unreadable",
+        reason: "budget entry has invalid counters",
+      };
+    }
+    const reservedCount =
+      entry.reservedCount === undefined
+        ? undefined
+        : finiteNonNeg(entry.reservedCount);
+    if (entry.reservedCount !== undefined && reservedCount === undefined) {
+      return {
+        ok: false,
+        code: "unreadable",
+        reason: "budget entry has an invalid reservedCount",
+      };
+    }
+    budget[operation] = {
+      reserved,
+      spent,
+      count: Math.floor(count),
+      ...(reservedCount === undefined
+        ? {}
+        : { reservedCount: Math.floor(reservedCount) }),
+    };
+  }
+  const rawReservations = value.reservations;
+  const reservations: Record<string, DirectorDelegationReservation> = {};
+  if (rawReservations !== undefined) {
+    if (
+      !rawReservations ||
+      typeof rawReservations !== "object" ||
+      Array.isArray(rawReservations)
+    ) {
+      return {
+        ok: false,
+        code: "unreadable",
+        reason: "delegation reservations are malformed",
+      };
+    }
+    for (const [id, rawReservation] of Object.entries(rawReservations)) {
+      if (
+        !rawReservation ||
+        typeof rawReservation !== "object" ||
+        Array.isArray(rawReservation)
+      ) {
+        return {
+          ok: false,
+          code: "unreadable",
+          reason: "delegation reservation is malformed",
+        };
+      }
+      const record = rawReservation as Record<string, unknown>;
+      if (
+        typeof record.dispatchId !== "string" ||
+        record.dispatchId !== id ||
+        !isOperationClass(record.operation) ||
+        typeof record.reservedCost !== "number" ||
+        !Number.isFinite(record.reservedCost) ||
+        record.reservedCost < 0 ||
+        (record.state !== "reserved" && record.state !== "unknown") ||
+        typeof record.createdAt !== "number" ||
+        !Number.isFinite(record.createdAt) ||
+        typeof record.updatedAt !== "number" ||
+        !Number.isFinite(record.updatedAt)
+      ) {
+        return {
+          ok: false,
+          code: "unreadable",
+          reason: "delegation reservation has invalid fields",
+        };
+      }
+      reservations[id] = {
+        dispatchId: id,
+        operation: record.operation,
+        reservedCost: record.reservedCost,
+        state: record.state,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      };
+    }
+  }
+  // Conservative migration: an older record that carries outstanding
+  // reservations must actually account their count against maxCount.
+  for (const reservation of Object.values(reservations)) {
+    const used = budget[reservation.operation];
+    if (!used) continue;
+    const reservedCount = Math.max(used.reservedCount ?? 0, 1);
+    used.reservedCount = reservedCount;
+  }
+  const rawSequence = value.dispatchSequence;
+  let dispatchSequence: number;
+  if (rawSequence !== undefined) {
+    if (
+      typeof rawSequence !== "number" ||
+      !Number.isSafeInteger(rawSequence) ||
+      rawSequence < 0
+    ) {
+      return {
+        ok: false,
+        code: "unreadable",
+        reason: "delegation dispatchSequence is invalid",
+      };
+    }
+    dispatchSequence = rawSequence;
+  } else {
+    // Conservative migration of older records: never reuse a sequence that
+    // any accounted effect or outstanding reservation may already have used.
+    let derived = Object.values(budget).reduce(
+      (max, entry) =>
+        Math.max(
+          max,
+          (entry?.count ?? 0) + (entry?.reservedCount ?? 0),
+        ),
+      0,
+    );
+    for (const id of Object.keys(reservations)) {
+      const match = /-d(\d+)$/.exec(id);
+      if (match) derived = Math.max(derived, Number(match[1]));
+    }
+    dispatchSequence = derived;
+  }
   return {
     ok: true,
     state: {
       version: DIRECTOR_DELEGATION_VERSION,
       delegation,
       budget,
+      dispatchSequence,
+      ...(Object.keys(reservations).length > 0 ? { reservations } : {}),
       updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : 0,
     },
   };

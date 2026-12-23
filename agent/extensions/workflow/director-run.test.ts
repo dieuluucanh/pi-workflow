@@ -37,7 +37,7 @@ import {
   createGoalRevision,
 } from "./director-project.ts";
 
-test("the root worktree status follows the run phase, not a paused child", () => {
+test("the root worktree status follows the run phase unless a descendant is active", () => {
   assert.equal(
     directorRootStatus({
       runPhase: "paused",
@@ -51,6 +51,16 @@ test("the root worktree status follows the run phase, not a paused child", () =>
       runPhase: "running",
       childPresent: true,
       childPhase: "paused",
+    }),
+    "running",
+  );
+  // A durable pause must never contradict a live nested Build.
+  assert.equal(
+    directorRootStatus({
+      runPhase: "paused",
+      childPresent: true,
+      childPhase: "running",
+      activeDescendants: true,
     }),
     "running",
   );
@@ -578,6 +588,37 @@ test("a genuinely legacy same-plan row refuses in place", () => {
   assert.equal(directorSamePlanProvenanceMissing(row), true);
 });
 
+test("a retry never carries the predecessor's native run identity or report", () => {
+  const base = runWithRow(
+    approvedRow({
+      nativeOrchestratorRunId: "run-old",
+      orchestratorNodeId: "node-old",
+      waitingSince: 5,
+      lastFailure: { kind: "tracking_lost", reason: "lost", at: 4 },
+      nativeReceipt: {
+        nativeRunId: "run-old",
+        rows: [{ ref: "1", status: "accepted" }],
+        allAccepted: true,
+        attemptId: "o1",
+        turnToken: "o1.1",
+        sampledAt: 4,
+      },
+    }),
+  );
+  const retried = retryDirectorRow(base, "1", {
+    role: "orchestrator",
+    preservePlan: true,
+  });
+  assert.equal(retried.ok, true);
+  if (!retried.ok) return;
+  const row = retried.value.rows[0]!;
+  assert.equal(row.nativeOrchestratorRunId, undefined);
+  assert.equal(row.orchestratorNodeId, undefined);
+  assert.equal(row.waitingSince, undefined);
+  assert.equal(row.lastFailure, undefined);
+  assert.equal(row.nativeReceipt, undefined);
+});
+
 test("a Planner retry that produces a NEW plan is a first admission", () => {
   const refreshed = runWithRow(
     approvedRow({
@@ -841,6 +882,40 @@ test("a successor attempt never inherits the previous child's settlement cursor"
     "the Orchestrator starts at the beginning of its own branch",
   );
   assert.equal(orchestrator.value.rows[0]?.consumedTurnToken, undefined);
+});
+
+test("a successor Orchestrator admission clears the predecessor's native identity", () => {
+  const base = runWithRow(
+    approvedRow({
+      status: "approved",
+      nativeOrchestratorRunId: "run-old",
+      orchestratorNodeId: "node-old",
+      waitingFor: "nested reconciliation",
+      waitingSince: 100,
+      lastFailure: { kind: "tracking_lost", reason: "lost", at: 90 },
+      nativeReceipt: {
+        nativeRunId: "run-old",
+        rows: [{ ref: "1", status: "accepted" }],
+        allAccepted: true,
+        attemptId: "o1",
+        turnToken: "o1.1",
+        sampledAt: 90,
+      },
+    }),
+  );
+  const next = beginOrchestrator(base, "1", {
+    attemptId: "o2",
+    turnToken: "o2.1",
+  });
+  assert.equal(next.ok, true, next.ok ? "" : next.reason);
+  if (!next.ok) return;
+  const row = next.value.rows[0]!;
+  assert.equal(row.nativeOrchestratorRunId, undefined);
+  assert.equal(row.orchestratorNodeId, undefined);
+  assert.equal(row.waitingFor, undefined);
+  assert.equal(row.waitingSince, undefined);
+  assert.equal(row.nativeReceipt, undefined);
+  assert.equal(row.lastFailure, undefined);
 });
 
 test("a project round-trips restore and a tampered one is unreadable, never dropped", () => {

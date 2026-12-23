@@ -13,6 +13,7 @@ import * as path from "node:path";
 import { fakeSdk } from "./test-support.ts";
 import { createInProcessChildSession } from "./in-process-child.ts";
 import {
+  advanceWorktreeAttempt,
   prepareChildSession,
   prepareResumedChildSession,
   prepareWorktreeNode,
@@ -685,6 +686,86 @@ test("prepareResumedChildSession refuses a terminal node, a foreign path and a w
         error instanceof WorktreeResumeError &&
         error.code === "worktree_resume_identity",
     );
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("advanceWorktreeAttempt updates one current attempt identity and is fenced/first-wins", () => {
+  const tmp = layout();
+  try {
+    fs.mkdirSync(tmp.cwd, { recursive: true });
+    const prepared = prepareWorktreeNode({
+      enabled: true,
+      agentDir: tmp.agentDir,
+      rootId: "root-adv",
+      cwd: tmp.cwd,
+      role: "builder",
+      title: "[wt] builder",
+      task: "build",
+      refs: { runId: "run-1", rowRef: "1", attemptId: "a1" },
+    });
+    const nodeId = prepared.node.nodeId;
+    const advanced = advanceWorktreeAttempt({
+      agentDir: tmp.agentDir,
+      rootId: "root-adv",
+      nodeId,
+      runId: "run-1",
+      rowRef: "1",
+      sessionId: prepared.node.sessionId,
+      previousAttemptId: "a1",
+      attemptId: "a2",
+      status: "running",
+      now: 10,
+    });
+    assert.equal(advanced?.refs?.attemptId, "a2");
+    assert.equal(advanced?.sessionId, prepared.node.sessionId);
+    // Idempotent when current attempt already equals the target.
+    const same = advanceWorktreeAttempt({
+      agentDir: tmp.agentDir,
+      rootId: "root-adv",
+      nodeId,
+      runId: "run-1",
+      rowRef: "1",
+      sessionId: prepared.node.sessionId,
+      previousAttemptId: "a1",
+      attemptId: "a2",
+    });
+    assert.equal(same?.refs?.attemptId, "a2");
+    assert.equal(same?.updatedAt, advanced?.updatedAt);
+    // Identity mismatches and stale previous attempt are refused (no write).
+    for (const bad of [
+      { runId: "run-2" },
+      { rowRef: "2" },
+      { sessionId: "foreign-session" },
+      { previousAttemptId: "a1", attemptId: "a3" },
+    ]) {
+      const res = advanceWorktreeAttempt({
+        agentDir: tmp.agentDir,
+        rootId: "root-adv",
+        nodeId,
+        runId: "run-1",
+        rowRef: "1",
+        sessionId: prepared.node.sessionId,
+        previousAttemptId: "a2",
+        attemptId: "a3",
+        ...bad,
+      });
+      assert.equal(res, undefined, JSON.stringify(bad));
+    }
+    assert.equal(readNode(tmp.agentDir, "root-adv", nodeId)?.refs?.attemptId, "a2");
+    // Terminal first-wins.
+    prepared.release("cancelled");
+    const terminal = advanceWorktreeAttempt({
+      agentDir: tmp.agentDir,
+      rootId: "root-adv",
+      nodeId,
+      runId: "run-1",
+      rowRef: "1",
+      attemptId: "a3",
+    });
+    assert.equal(terminal?.status, "cancelled");
+    assert.equal(terminal?.refs?.attemptId, "a2");
   } finally {
     fs.rmSync(tmp.root, { recursive: true, force: true });
   }

@@ -235,3 +235,114 @@ test("memory: restore is fail-closed", () => {
   assert.equal(isCurrentFact(roundTrip.value, roundTrip.value.facts[0]), false);
 });
 
+
+
+test("F08: dependency-aware applicability carries prior outcomes forward without sharing siblings", () => {
+  let record = emptyRecord();
+  record = (recordMemoryFact(record, {
+    kind: "outcome",
+    text: "milestone 1 accepted: storage",
+    provenance: "milestone-accepted/run-1/1",
+    applicability: {
+      goalRevision: 1,
+      milestoneRef: "1",
+      producedByMilestoneRef: "1",
+      appliesToMilestoneRefs: ["1", "2", "3"],
+      planHash: "plan-1",
+      workspace: "/w",
+      branch: "main",
+    },
+  }) as any).value.record;
+  record = (recordMemoryFact(record, {
+    kind: "receipt",
+    text: "native receipt for milestone 1",
+    provenance: "receipt/run-1/1",
+    applicability: {
+      goalRevision: 1,
+      milestoneRef: "1",
+      producedByMilestoneRef: "1",
+      appliesToMilestoneRefs: ["1", "2", "3"],
+      planHash: "plan-1",
+      workspace: "/w",
+    },
+  }) as any).value.record;
+  record = (recordMemoryFact(record, {
+    kind: "outcome",
+    text: "unrelated sibling detail",
+    provenance: "sibling/9",
+    applicability: { milestoneRef: "9" },
+  }) as any).value.record;
+  // The later dependent milestone sees both prior facts; the unrelated sibling
+  // fact and foreign provenance scopes stay excluded.
+  const later = applicableFacts(record, {
+    goalRevision: 1,
+    milestoneRef: "3",
+    planHash: "plan-1",
+    workspace: "/w",
+    branch: "main",
+  });
+  assert.deepEqual(
+    later.map((fact) => fact.text).sort(),
+    ["milestone 1 accepted: storage", "native receipt for milestone 1"].sort(),
+  );
+  assert.equal(
+    applicableFacts(record, { milestoneRef: "4" }).some((fact) =>
+      fact.text.includes("milestone 1"),
+    ),
+    false,
+  );
+  assert.equal(
+    applicableFacts(record, { milestoneRef: "3", workspace: "/other" }).some(
+      (fact) => fact.text.includes("milestone 1"),
+    ),
+    false,
+  );
+  assert.equal(
+    applicableFacts(record, { milestoneRef: "3", sdk: "2.0.0" }).length,
+    2,
+    "unnamed SDK scope does not disqualify a fact",
+  );
+  // Restore preserves producer/applies-to provenance exactly.
+  const restored = restoreMemoryRecord(JSON.parse(JSON.stringify(record)));
+  assert.equal(restored.ok, true);
+  if (!restored.ok) return;
+  const restoredFacts = applicableFacts(restored.value, { milestoneRef: "3" });
+  assert.equal(restoredFacts.length, 2);
+  assert.deepEqual(
+    restoredFacts[0]?.applicability.appliesToMilestoneRefs,
+    ["1", "2", "3"],
+  );
+  assert.equal(restoredFacts[0]?.applicability.producedByMilestoneRef, "1");
+});
+
+test("F08: selective invalidation covers candidate and branch provenance", () => {
+  let record = emptyRecord();
+  record = (recordMemoryFact(record, {
+    kind: "receipt",
+    text: "candidate A proof",
+    provenance: "check/1",
+    applicability: { candidate: "cand-a", branch: "main" },
+  }) as any).value.record;
+  record = (recordMemoryFact(record, {
+    kind: "decision",
+    text: "branch decision",
+    provenance: "decision/1",
+    applicability: { branch: "main" },
+  }) as any).value.record;
+  const changed = invalidateMemory(
+    record,
+    { kind: "candidate", previous: "cand-a" },
+    "workspace changed after verification",
+    50,
+  );
+  assert.deepEqual(changed.invalidated, ["fact-1"]);
+  const remaining = applicableFacts(changed.record, { branch: "main" });
+  assert.deepEqual(remaining.map((fact) => fact.text), ["branch decision"]);
+  const branchChanged = invalidateMemory(
+    changed.record,
+    { kind: "branch", previous: "main" },
+    "branch rewound",
+    51,
+  );
+  assert.deepEqual(branchChanged.invalidated, ["fact-2"]);
+});

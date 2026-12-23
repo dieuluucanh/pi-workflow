@@ -532,6 +532,11 @@ export interface WorktreeTreeProjection {
 export interface WorktreeTreeOptions {
   /** Include this node's ancestors and subtree; omit for the whole tree. */
   viewNodeId?: string;
+  /**
+   * Row budget. The default is the compact widget budget
+   * (`WORKTREE_LIMITS.maxTreeRows`); pass `Number.POSITIVE_INFINITY` for the
+   * complete logical tree used by the interactive overlay.
+   */
   maxRows?: number;
 }
 
@@ -621,14 +626,15 @@ export function projectWorktreeTree(
     }
   }
 
-  const maxRows = Math.max(
-    1,
-    Math.min(
-      options.maxRows ?? WORKTREE_LIMITS.maxTreeRows,
-      WORKTREE_LIMITS.maxTreeRows,
-    ),
-  );
-  const rows = selected.slice(0, maxRows);
+  const requested = options.maxRows ?? WORKTREE_LIMITS.maxTreeRows;
+  const maxRows =
+    requested === Number.POSITIVE_INFINITY
+      ? selected.length
+      : !Number.isFinite(requested)
+        ? WORKTREE_LIMITS.maxTreeRows
+        : Math.max(1, Math.trunc(requested));
+  const rows =
+    maxRows >= selected.length ? selected : selected.slice(0, maxRows);
   return {
     rows,
     total: selected.length,

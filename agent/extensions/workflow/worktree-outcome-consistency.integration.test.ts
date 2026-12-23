@@ -24,7 +24,7 @@ import {
   tmpProject,
   supportedParentToolSurface,
 } from "./test-support.ts";
-import { listNodes } from "./worktree-store.ts";
+import { listNodes, readNode, writeNode } from "./worktree-store.ts";
 import type { WorktreeNodeRecord } from "./worktree-model.ts";
 
 interface AcceptanceSnapshot {
@@ -563,6 +563,598 @@ test("registered workflow: a failed durable commit prevents false acceptance and
     } catch {
       /* best effort */
     }
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(path.dirname(cwd), { recursive: true, force: true });
+  }
+});
+
+test("registered workflow: warm continuation advances one node attempt and acceptance projects accepted", async () => {
+  const { cwd, agentDir } = tmpProject();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+  const fake = makeFakeOrchestratorChildFactory({ summary: "row complete", todos: [] });
+  const productionFactory = async (input: any) => {
+    const result = await fake.factory(input);
+    if (result.ok && result.child) {
+      const originalDispose = result.child.dispose.bind(result.child);
+      let disposed = false;
+      result.child.dispose = () => {
+        originalDispose();
+        if (!disposed) {
+          disposed = true;
+          input.onDispose?.();
+        }
+      };
+    }
+    return result;
+  };
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: warm attempt") });
+  await workflowExtension(pi as never, {
+    parentToolSurface: supportedParentToolSurface(),
+    loadSdk: async () => sdk as never,
+    createOrchestratorChild: productionFactory as never,
+    plannotatorRequestTimeoutMs: 20,
+    plannotatorRecoveryTimeoutMs: 20,
+    isTerminalHost: () => true,
+  });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [], sessionId: "warm-root" });
+  try {
+    await pi.emit("session_start", { reason: "startup" }, made.ctx);
+    await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
+    const callTool = async (name: string, params: Record<string, unknown>) => {
+      const tool = (pi.tools as Record<string, any>)[name];
+      assert.ok(tool, `${name} must be registered`);
+      const result = await tool.execute(`call-${name}`, params, undefined, undefined, made.ctx);
+      return { text: result.content.map((block: any) => block.text ?? "").join("\n"), details: result.details ?? {} };
+    };
+    const wait = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+    const lastRun = (): any => {
+      const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+      return (entry?.data as { orchestratorRun?: unknown } | undefined)?.orchestratorRun;
+    };
+    const nodes = () => {
+      const base = path.join(agentDir, "worktrees");
+      const out: WorktreeNodeRecord[] = [];
+      if (!fs.existsSync(base)) return out;
+      for (const root of fs.readdirSync(base)) {
+        for (const node of listNodes(agentDir, root)) if (node.role === "builder") out.push(node);
+      }
+      return out;
+    };
+    await callTool("orchestrator_start", { title: "Warm journey", steps: ["Row one"] });
+    await callTool("orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = fake.created[0]!;
+    child.settle("first report");
+    await wait();
+    const firstRun = lastRun();
+    const firstAttempt = firstRun.rows[0].attempts[0];
+    assert.equal(firstAttempt.outcome, "reported");
+    assert.equal(nodes().length, 1);
+    assert.equal(nodes()[0]?.status, "reported");
+    assert.equal(nodes()[0]?.refs?.attemptId, firstAttempt.attemptId);
+
+    const continued = await callTool("orchestrator_continue", { rowRef: "1", repair: "finish the repair" });
+    assert.match(continued.text, /Continued row 1/);
+    await wait();
+    const secondRun = lastRun();
+    const secondAttempt = secondRun.rows[0].attempts[1];
+    assert.equal(secondAttempt.kind, "continue");
+    assert.equal(secondAttempt.sessionId, firstAttempt.sessionId);
+    assert.equal(fake.created.length, 1, "the same session is reused");
+    assert.equal(nodes().length, 1, "one node for the warm session");
+    assert.equal(nodes()[0]?.refs?.attemptId, secondAttempt.attemptId);
+    assert.equal(nodes()[0]?.status, "running");
+    child.settle("second report");
+    await wait();
+    const reportRun = lastRun();
+    const reportRow = reportRun.rows[0];
+    const latest = reportRow.attempts[reportRow.attempts.length - 1];
+    assert.equal(nodes()[0]?.status, "reported");
+    assert.equal(nodes()[0]?.refs?.attemptId, latest.attemptId);
+
+    const accepted = await callTool("orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: reportRun.runId,
+      expectedAttemptId: latest.attemptId,
+      expectedRevision: reportRow.revision,
+      evidenceSummary: "reviewed",
+      overrideReason: "reviewed",
+    });
+    assert.match(accepted.text, /Accepted row 1/);
+    const finalRun = lastRun();
+    const node = nodes()[0]!;
+    assert.equal(node.status, "accepted");
+    assert.equal(node.refs?.attemptId, latest.attemptId);
+    assert.equal(
+      findOutcomeMismatches({ runId: finalRun.runId, rows: finalRun.rows, nodes: nodes() }).length,
+      0,
+    );
+  } finally {
+    try { await pi.emit("session_shutdown", { reason: "quit" }, made.ctx); } catch { /* best effort */ }
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(path.dirname(cwd), { recursive: true, force: true });
+  }
+});
+
+test("registered workflow: restore projects an accepted later attempt onto a stale reported node idempotently", async () => {
+  const { cwd, agentDir } = tmpProject();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const sessionId = "restore-root";
+  const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+  const fake = makeFakeOrchestratorChildFactory({ summary: "row complete", todos: [] });
+  const productionFactory = async (input: any) => {
+    const result = await fake.factory(input);
+    if (result.ok && result.child) {
+      const originalDispose = result.child.dispose.bind(result.child);
+      let disposed = false;
+      result.child.dispose = () => {
+        originalDispose();
+        if (!disposed) { disposed = true; input.onDispose?.(); }
+      };
+    }
+    return result;
+  };
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: restore warm") });
+  await workflowExtension(pi as never, {
+    parentToolSurface: supportedParentToolSurface(),
+    loadSdk: async () => sdk as never,
+    createOrchestratorChild: productionFactory as never,
+    plannotatorRequestTimeoutMs: 20,
+    plannotatorRecoveryTimeoutMs: 20,
+    isTerminalHost: () => true,
+  });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [], sessionId });
+  try {
+    await pi.emit("session_start", { reason: "startup" }, made.ctx);
+    await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
+    const callTool = async (name: string, params: Record<string, unknown>) => {
+      const tool = (pi.tools as Record<string, any>)[name];
+      assert.ok(tool, `${name} must be registered`);
+      const result = await tool.execute(`call-${name}`, params, undefined, undefined, made.ctx);
+      return { text: result.content.map((block: any) => block.text ?? "").join("\n"), details: result.details ?? {} };
+    };
+    const wait = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+    const lastRun = (): any => {
+      const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+      return (entry?.data as { orchestratorRun?: unknown } | undefined)?.orchestratorRun;
+    };
+    const nodes = () => {
+      const base = path.join(agentDir, "worktrees");
+      const out: WorktreeNodeRecord[] = [];
+      if (!fs.existsSync(base)) return out;
+      for (const root of fs.readdirSync(base)) {
+        for (const node of listNodes(agentDir, root)) if (node.role === "builder") out.push(node);
+      }
+      return out;
+    };
+    await callTool("orchestrator_start", { title: "Restore journey", steps: ["Row one"] });
+    await callTool("orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = fake.created[0]!;
+    child.settle("first report");
+    await wait();
+    const firstAttempt = lastRun().rows[0].attempts[0].attemptId;
+    await callTool("orchestrator_continue", { rowRef: "1", repair: "continue" });
+    await wait();
+    child.settle("second report");
+    await wait();
+    const run = lastRun();
+    const row = run.rows[0];
+    const latest = row.attempts[row.attempts.length - 1];
+    const accepted = await callTool("orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: latest.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "reviewed",
+      overrideReason: "reviewed",
+    });
+    assert.match(accepted.text, /Accepted row 1/);
+    const stored = nodes()[0]!;
+    const rootId = stored.rootId;
+    // Simulate the legacy stale node from the incident: earlier attempt, reported.
+    writeNode(agentDir, rootId, {
+      ...readNode(agentDir, rootId, stored.nodeId)!,
+      status: "reported",
+      refs: { ...readNode(agentDir, rootId, stored.nodeId)!.refs, attemptId: firstAttempt },
+    });
+    const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+    assert.ok(entry);
+    const branch = [{ type: "custom", customType: "workflow", id: "seed", data: entry.data }];
+    const pi2 = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+    const { sdk: sdk2 } = fakeSdk({ pass1: submitThenFinish("# Plan: restore") });
+    await workflowExtension(pi2 as never, {
+      parentToolSurface: supportedParentToolSurface(),
+      loadSdk: async () => sdk2 as never,
+      createOrchestratorChild: fake.factory as never,
+      plannotatorRequestTimeoutMs: 20,
+      plannotatorRecoveryTimeoutMs: 20,
+      isTerminalHost: () => true,
+    });
+    const made2 = makeFakeCtx({ cwd, hasUI: true, branch, sessionId });
+    (made2.ctx as any).sessionManager.getBranch = () => branch;
+    (made2.ctx as any).sessionManager.buildContextEntries = () => branch;
+    (made2.ctx as any).sessionManager.getLeafEntry = () => branch[branch.length - 1];
+    await pi2.emit("session_start", { reason: "startup" }, made2.ctx);
+    const afterRestore = readNode(agentDir, rootId, stored.nodeId)!;
+    assert.equal(afterRestore.status, "accepted");
+    assert.equal(afterRestore.refs?.attemptId, latest.attemptId);
+    const bytes = fs.readFileSync(path.join(agentDir, "worktrees", rootId, "nodes", `${stored.nodeId}.json`), "utf8");
+    await pi2.emit("session_start", { reason: "startup" }, made2.ctx);
+    const bytesAgain = fs.readFileSync(path.join(agentDir, "worktrees", rootId, "nodes", `${stored.nodeId}.json`), "utf8");
+    assert.equal(bytesAgain, bytes, "repeated restore is idempotent");
+  } finally {
+    try { await pi.emit("session_shutdown", { reason: "quit" }, made.ctx); } catch { /* best effort */ }
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(path.dirname(cwd), { recursive: true, force: true });
+  }
+});
+
+test("registered workflow: multi-entry branch restore projects the final attempt once, never an old snapshot", async () => {
+  const { cwd, agentDir } = tmpProject();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  const sessionId = "multi-entry-root";
+  const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+  const fake = makeFakeOrchestratorChildFactory({ summary: "row complete", todos: [] });
+  const productionFactory = async (input: any) => {
+    const result = await fake.factory(input);
+    if (result.ok && result.child) {
+      const originalDispose = result.child.dispose.bind(result.child);
+      let disposed = false;
+      result.child.dispose = () => {
+        originalDispose();
+        if (!disposed) { disposed = true; input.onDispose?.(); }
+      };
+    }
+    return result;
+  };
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: multi entry") });
+  await workflowExtension(pi as never, {
+    parentToolSurface: supportedParentToolSurface(),
+    loadSdk: async () => sdk as never,
+    createOrchestratorChild: productionFactory as never,
+    plannotatorRequestTimeoutMs: 20,
+    plannotatorRecoveryTimeoutMs: 20,
+    isTerminalHost: () => true,
+  });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [], sessionId });
+  try {
+    await pi.emit("session_start", { reason: "startup" }, made.ctx);
+    await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
+    const callTool = async (name: string, params: Record<string, unknown>) => {
+      const tool = (pi.tools as Record<string, any>)[name];
+      assert.ok(tool, `${name} must be registered`);
+      const result = await tool.execute(`call-${name}`, params, undefined, undefined, made.ctx);
+      return { text: result.content.map((block: any) => block.text ?? "").join("\n"), details: result.details ?? {} };
+    };
+    const wait = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    };
+    const latestEntryData = (): Record<string, unknown> => {
+      const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+      assert.ok(entry);
+      return entry.data as Record<string, unknown>;
+    };
+    const nodes = () => {
+      const base = path.join(agentDir, "worktrees");
+      const out: WorktreeNodeRecord[] = [];
+      if (!fs.existsSync(base)) return out;
+      for (const root of fs.readdirSync(base)) {
+        for (const node of listNodes(agentDir, root)) if (node.role === "builder") out.push(node);
+      }
+      return out;
+    };
+    await callTool("orchestrator_start", { title: "Multi-entry restore", steps: ["Row one"] });
+    await callTool("orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = fake.created[0]!;
+    child.settle("first report");
+    await wait();
+    const snapshotAttempt1 = latestEntryData();
+    const firstRun = (snapshotAttempt1 as any).orchestratorRun;
+    const firstAttemptId = firstRun.rows[0].attempts[0].attemptId;
+    const node = nodes()[0]!;
+    const rootId = node.rootId;
+    const nodePath = path.join(agentDir, "worktrees", rootId, "nodes", `${node.nodeId}.json`);
+    // Attempt 1 reported in the first historical snapshot.
+    assert.equal(readNode(agentDir, rootId, node.nodeId)!.status, "reported");
+    // Warm continue: attempt 2 is admitted and running; ledger snapshot 2.
+    await callTool("orchestrator_continue", { rowRef: "1", repair: "finish repair" });
+    await wait();
+    const snapshotAttempt2 = latestEntryData();
+    const secondRun = (snapshotAttempt2 as any).orchestratorRun;
+    assert.equal(secondRun.rows[0].attempts.length, 2);
+    assert.equal(secondRun.rows[0].attempts[1].outcome, "running");
+    // Simulate the reload-time stale display: node regressed to attempt 1 reported.
+    writeNode(agentDir, rootId, {
+      ...readNode(agentDir, rootId, node.nodeId)!,
+      status: "reported",
+      refs: { ...readNode(agentDir, rootId, node.nodeId)!.refs, attemptId: firstAttemptId },
+    });
+    const branch = [
+      { type: "custom", customType: "workflow", id: "e1", data: snapshotAttempt1 },
+      { type: "custom", customType: "workflow", id: "e2", data: snapshotAttempt2 },
+    ];
+    const pi2 = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+    const { sdk: sdk2 } = fakeSdk({ pass1: submitThenFinish("# Plan: reload") });
+    await workflowExtension(pi2 as never, {
+      parentToolSurface: supportedParentToolSurface(),
+      loadSdk: async () => sdk2 as never,
+      createOrchestratorChild: fake.factory as never,
+      plannotatorRequestTimeoutMs: 20,
+      plannotatorRecoveryTimeoutMs: 20,
+      isTerminalHost: () => true,
+    });
+    const made2 = makeFakeCtx({ cwd, hasUI: true, branch, sessionId });
+    (made2.ctx as any).sessionManager.getBranch = () => branch;
+    (made2.ctx as any).sessionManager.buildContextEntries = () => branch;
+    (made2.ctx as any).sessionManager.getLeafEntry = () => branch[branch.length - 1];
+    await pi2.emit("session_start", { reason: "startup" }, made2.ctx);
+    const restored = readNode(agentDir, rootId, node.nodeId)!;
+    assert.equal(restored.status, "running", "final attempt 2 wins over historical attempt 1 reported");
+    assert.equal(restored.refs?.attemptId, secondRun.rows[0].attempts[1].attemptId);
+    assert.notEqual(restored.refs?.attemptId, firstAttemptId);
+    const bytes = fs.readFileSync(nodePath, "utf8");
+    await pi2.emit("session_start", { reason: "startup" }, made2.ctx);
+    assert.equal(fs.readFileSync(nodePath, "utf8"), bytes, "multi-entry restore is idempotent");
+    await pi2.emit("session_shutdown", { reason: "quit" }, made2.ctx);
+  } finally {
+    try { await pi.emit("session_shutdown", { reason: "quit" }, made.ctx); } catch { /* best effort */ }
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(path.dirname(cwd), { recursive: true, force: true });
+  }
+});
+
+test("registered workflow: worktree-disabled run accepts correctly and creates no display records", async () => {
+  const { cwd, agentDir } = tmpProject();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  fs.mkdirSync(path.join(agentDir), { recursive: true });
+  fs.writeFileSync(
+    path.join(agentDir, "settings.json"),
+    JSON.stringify({ workflow: { worktree: { enabled: false } } }),
+    "utf8",
+  );
+  const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+  const fake = makeFakeOrchestratorChildFactory({ summary: "row complete", todos: [] });
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: disabled worktree") });
+  await workflowExtension(pi as never, {
+    parentToolSurface: supportedParentToolSurface(),
+    loadSdk: async () => sdk as never,
+    createOrchestratorChild: fake.factory as never,
+    plannotatorRequestTimeoutMs: 20,
+    plannotatorRecoveryTimeoutMs: 20,
+    isTerminalHost: () => true,
+  });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [], sessionId: "disabled-root" });
+  try {
+    await pi.emit("session_start", { reason: "startup" }, made.ctx);
+    await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
+    const callTool = async (name: string, params: Record<string, unknown>) => {
+      const tool = (pi.tools as Record<string, any>)[name];
+      assert.ok(tool, `${name} must be registered`);
+      const result = await tool.execute(`call-${name}`, params, undefined, undefined, made.ctx);
+      return { text: result.content.map((block: any) => block.text ?? "").join("\n"), details: result.details ?? {} };
+    };
+    const lastRun = (): any => {
+      const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+      return (entry?.data as { orchestratorRun?: unknown } | undefined)?.orchestratorRun;
+    };
+    await callTool("orchestrator_start", { title: "Disabled", steps: ["Row one"] });
+    await callTool("orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = fake.created[0]!;
+    child.settle("row complete");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const run = lastRun();
+    const row = run.rows[0];
+    const latest = row.attempts[row.attempts.length - 1];
+    const accepted = await callTool("orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: run.runId,
+      expectedAttemptId: latest.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "reviewed",
+      overrideReason: "reviewed",
+    });
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.equal(lastRun().rows[0].acceptance.status, "accepted");
+    assert.equal(fs.existsSync(path.join(agentDir, "worktrees")), false);
+  } finally {
+    try { await pi.emit("session_shutdown", { reason: "quit" }, made.ctx); } catch { /* best effort */ }
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(path.dirname(cwd), { recursive: true, force: true });
+  }
+});
+
+
+test("F04: a silently lost append never publishes acceptance and retry commits once", async () => {
+  const { cwd, agentDir } = tmpProject();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  let silent = true;
+  const pi = makeFakePi({
+    activeTools: ["read", "write", "edit", "bash"],
+    appendEntryFault: (type, data) => {
+      if (type !== "workflow" || !silent) return undefined;
+      const run = (data as { orchestratorRun?: { rows?: Array<{ acceptance?: { status?: string } }> } })
+        ?.orchestratorRun;
+      if (run?.rows?.some((row) => row.acceptance?.status === "accepted")) {
+        silent = false;
+        return "silent";
+      }
+      return undefined;
+    },
+  });
+  const fake = makeFakeOrchestratorChildFactory({ summary: "row complete", todos: [] });
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: silent append") });
+  await workflowExtension(pi as never, {
+    parentToolSurface: supportedParentToolSurface(),
+    loadSdk: async () => sdk as never,
+    createOrchestratorChild: fake.factory as never,
+    plannotatorRequestTimeoutMs: 20,
+    plannotatorRecoveryTimeoutMs: 20,
+    isTerminalHost: () => true,
+  });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [], sessionId: "silent-append-root" });
+  try {
+    await pi.emit("session_start", { reason: "startup" }, made.ctx);
+    await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
+    const callTool = async (name: string, params: Record<string, unknown>) => {
+      const tool = (pi.tools as Record<string, any>)[name];
+      assert.ok(tool, `${name} must be registered`);
+      const result = await tool.execute(`call-${name}`, params, undefined, undefined, made.ctx);
+      return { text: result.content.map((block: any) => block.text ?? "").join("\n"), details: result.details ?? {} };
+    };
+    const lastRun = (): any => {
+      const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+      return (entry?.data as { orchestratorRun?: unknown } | undefined)?.orchestratorRun;
+    };
+    const builderNodes = () => {
+      const base = path.join(agentDir, "worktrees");
+      const out: WorktreeNodeRecord[] = [];
+      if (!fs.existsSync(base)) return out;
+      for (const root of fs.readdirSync(base)) {
+        for (const node of listNodes(agentDir, root)) if (node.role === "builder") out.push(node);
+      }
+      return out;
+    };
+    await callTool("orchestrator_start", { title: "Silent append", steps: ["Row one"] });
+    await callTool("orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = fake.created[0]!;
+    child.settle("row one complete");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const before = lastRun();
+    const row = before.rows[0];
+    const latest = row.attempts[row.attempts.length - 1];
+    const refused = await callTool("orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: before.runId,
+      expectedAttemptId: latest.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "reviewed",
+      overrideReason: "reviewed",
+    });
+    assert.match(refused.text, /commit_failed|could not be durably committed|readback failed/i);
+    assert.equal(lastRun().rows[0].acceptance.status, "pending", "no false durable acceptance");
+    assert.equal(builderNodes()[0]?.status, "reported", "worktree was never painted accepted");
+    const todo = (pi.entries as any[])
+      .reverse()
+      .find((item) => item.type === "workflow")?.data?.todoScopes?.delegated?.items
+      ?.find((item: any) => String(item.ref) === "1");
+    assert.notEqual(todo?.status, "completed", "TODO stays pending after lost append");
+    // Retry succeeds and commits exactly one durable acceptance.
+    const retried = await callTool("orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: before.runId,
+      expectedAttemptId: latest.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "reviewed",
+      overrideReason: "reviewed",
+    });
+    assert.match(retried.text, /Accepted row 1/);
+    const acceptedEntries = (pi.entries as any[]).filter(
+      (item) =>
+        item.type === "workflow" &&
+        item.data?.orchestratorRun?.rows?.[0]?.acceptance?.status === "accepted",
+    );
+    assert.ok(acceptedEntries.length >= 1, "the retry committed the acceptance durably");
+    const receipts = new Set(
+      acceptedEntries.map((item) => {
+        const acceptance = item.data.orchestratorRun.rows[0].acceptance;
+        return `${acceptance.acceptedAt}:${acceptance.acceptedAttemptId}:${acceptance.acceptedRevision}`;
+      }),
+    );
+    assert.equal(receipts.size, 1, "no duplicate acceptance receipt was minted");
+    assert.equal(builderNodes()[0]?.status, "accepted");
+    const finalTodo = acceptedEntries.at(-1)?.data?.todoScopes?.delegated?.items
+      ?.find((item: any) => String(item.ref) === "1");
+    assert.equal(finalTodo?.status, "completed");
+  } finally {
+    try { await pi.emit("session_shutdown", { reason: "quit" }, made.ctx); } catch { /* best effort */ }
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    fs.rmSync(path.dirname(cwd), { recursive: true, force: true });
+  }
+});
+
+test("F04: a thrown append after durable write still confirms acceptance from readback", async () => {
+  const { cwd, agentDir } = tmpProject();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  let faultOnce = true;
+  const pi = makeFakePi({
+    activeTools: ["read", "write", "edit", "bash"],
+    appendEntryFault: (type, data) => {
+      if (type !== "workflow" || !faultOnce) return undefined;
+      const run = (data as { orchestratorRun?: { rows?: Array<{ acceptance?: { status?: string } }> } })
+        ?.orchestratorRun;
+      if (run?.rows?.some((row) => row.acceptance?.status === "accepted")) {
+        faultOnce = false;
+        return "after";
+      }
+      return undefined;
+    },
+  });
+  const fake = makeFakeOrchestratorChildFactory({ summary: "row complete", todos: [] });
+  const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: after append") });
+  await workflowExtension(pi as never, {
+    parentToolSurface: supportedParentToolSurface(),
+    loadSdk: async () => sdk as never,
+    createOrchestratorChild: fake.factory as never,
+    plannotatorRequestTimeoutMs: 20,
+    plannotatorRecoveryTimeoutMs: 20,
+    isTerminalHost: () => true,
+  });
+  const made = makeFakeCtx({ cwd, hasUI: true, branch: [], sessionId: "after-append-root" });
+  try {
+    await pi.emit("session_start", { reason: "startup" }, made.ctx);
+    await (pi.commands.orchestrator.handler("", made.ctx) as Promise<void>);
+    const callTool = async (name: string, params: Record<string, unknown>) => {
+      const tool = (pi.tools as Record<string, any>)[name];
+      assert.ok(tool, `${name} must be registered`);
+      const result = await tool.execute(`call-${name}`, params, undefined, undefined, made.ctx);
+      return { text: result.content.map((block: any) => block.text ?? "").join("\n"), details: result.details ?? {} };
+    };
+    const lastRun = (): any => {
+      const entry = [...pi.entries].reverse().find((item) => item.type === "workflow");
+      return (entry?.data as { orchestratorRun?: unknown } | undefined)?.orchestratorRun;
+    };
+    await callTool("orchestrator_start", { title: "After append", steps: ["Row one"] });
+    await callTool("orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = fake.created[0]!;
+    child.settle("row one complete");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const before = lastRun();
+    const row = before.rows[0];
+    const latest = row.attempts[row.attempts.length - 1];
+    const accepted = await callTool("orchestrator_accept", {
+      rowRef: "1",
+      expectedRunId: before.runId,
+      expectedAttemptId: latest.attemptId,
+      expectedRevision: row.revision,
+      evidenceSummary: "reviewed",
+      overrideReason: "reviewed",
+    });
+    assert.match(accepted.text, /Accepted row 1/);
+    assert.equal(lastRun().rows[0].acceptance.status, "accepted");
+  } finally {
+    try { await pi.emit("session_shutdown", { reason: "quit" }, made.ctx); } catch { /* best effort */ }
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
     fs.rmSync(path.dirname(cwd), { recursive: true, force: true });

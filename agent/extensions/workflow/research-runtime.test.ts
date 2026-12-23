@@ -246,3 +246,68 @@ test("research: the surface reports phase, budget, dependency and next action on
   }
   assert.equal(RESEARCH_OPERATION_ENTRY, "workflow-research-operation");
 });
+
+
+test("F09: durable readback refuses a silently lost enqueue/admission/settlement", () => {
+  const entries: unknown[] = [];
+  let silent = false;
+  const wakes: string[] = [];
+  const instance = createResearchRuntime({
+    appendEntry: (type, data) => {
+      if (silent) return; // silently lost append
+      entries.push({ type: "custom", customType: type, data });
+    },
+    readback: () => entries,
+    now: () => 10,
+    generation: () => 0,
+    wake: ({ wakeId }) => wakes.push(wakeId),
+  });
+  const queued = instance.enqueue({
+    kind: "execution",
+    question: "q",
+    identity: IDENTITY,
+  });
+  assert.equal(queued.ok, true);
+  const id = (queued as any).value.id as string;
+  // Lost admission append: admission must fail and expose no running state.
+  silent = true;
+  const admitted = instance.admit(id);
+  assert.equal(admitted.ok, false);
+  assert.match(admitted.reason, /durably admitted|no effect/i);
+  assert.equal(instance.snapshot().operations.find((op) => op.id === id)?.phase, "queued");
+  silent = false;
+  const admittedAgain = instance.admit(id);
+  assert.equal(admittedAgain.ok, true);
+  // Lost settlement append: no receipt/wake is published.
+  silent = true;
+  const settled = instance.settle(id, { outcome: "reported", report: REPORT });
+  assert.equal(settled.ok, false);
+  assert.match(settled.reason, /durably settle|no receipt/i);
+  assert.equal(wakes.length, 0);
+  silent = false;
+  const settledAgain = instance.settle(id, { outcome: "reported", report: REPORT });
+  assert.equal(settledAgain.ok, true);
+  assert.equal(wakes.length, 1);
+});
+
+test("F09: missing readback entry is treated as an unconfirmed append", () => {
+  let entries: unknown[] = [];
+  const instance = createResearchRuntime({
+    appendEntry: () => {
+      entries = [];
+    },
+    readback: () => entries,
+    now: () => 10,
+    generation: () => 0,
+    wake: () => {
+      throw new Error("must not wake");
+    },
+  });
+  const result = instance.enqueue({
+    kind: "execution",
+    question: "q",
+    identity: IDENTITY,
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /durably recorded|nothing was queued/i);
+});
