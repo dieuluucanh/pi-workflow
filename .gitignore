@@ -2,6 +2,7 @@
 plans/
 .pi/plans/
 .evidence/
+agent/runtime/
 agent/sessions/
 agent/memory/
 sessions/

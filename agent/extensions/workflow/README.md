@@ -598,7 +598,7 @@ rows it already understands.
 
 #### Contribution compatibility
 
-| Capability | 0.13.0 (previous npm release) | 0.14.0 milestone | 0.17.5 (this release; additions since 0.15.0) |
+| Capability | 0.17.5 (previous npm release) | 0.14.0 milestone | 0.21.0 (this release; additions since 0.17.5) |
 | --- | --- | --- | --- |
 | `action.group` / `placement` | absent; extra fields are ignored | absent | published (`inline` + `menu`) |
 | `kind: "mode-choice"` / slot | absent; older host drops the unknown kind | absent | published; four choices, same-owner `actionRef` |
@@ -606,7 +606,7 @@ rows it already understands.
 | Review controls | standalone action/status only | `/review pause\|resume\|abort` status hints | inline Pause/Resume + Abort group |
 | Child status | `orchestrator-child` status row | same | removed; `workflow-orchestrator` line only |
 
-This package is **0.17.5**; the previous npm release was **0.13.0**.
+This package is **0.21.0**; the previous npm release was **0.17.5**.
 The intervening changelog versions are development milestones, not separate
 published artifacts. Hosts supporting groups and mode choices consume these
 additions additively; older hosts keep supported rows. Publishing Workflow does
@@ -1121,7 +1121,7 @@ kickoff, no unbound-notes section in the mission, no note-to-row binding. The
 number of plan steps is the model's call (one step per row), never a heuristic
 over the file, so a long plan cannot produce a false step-count warning.
 
-**Which build runs the loop.** Workflow **0.17.5** includes the loop, whether
+**Which build runs the loop.** Workflow **0.21.0** includes the loop, whether
 loaded from npm or a checkout. A packaged Pi Desktop uses its own pinned bundle,
 so it gains the loop only after that artifact is updated. Re-pinning and Desktop
 acceptance are separate release steps, not established by publishing this package.
@@ -1505,7 +1505,7 @@ these paths.
 | Apply | `setEditorText` with an expected-buffer check | CAS apply on the exact draft revision + idempotent receipt |
 | Old host / old extension | — | Additive fallback: text/status only, `attachmentAware: false` |
 
-**Tested versions.** This release is Workflow **0.17.5** against Pi SDK
+**Tested versions.** This release is Workflow **0.21.0** against Pi SDK
 **1.5.0**. The composer-transform handshake is verified against unmodified SDK
 1.5, and automated suites are listed under [Development](#development) and in
 W `docs/`. Pi Desktop's bundled version is independent; this release does not
@@ -1617,7 +1617,7 @@ Exclusions and sensitive files apply to commits too: `git add <sensitive|exclude
 | --- | --- |
 | `never` (default) | `git add` / `git commit` / `git push` are blocked with a policy reason that tells the model to leave changes uncommitted for review |
 | `ask` | The agent may commit; every `git commit` / `git push` pops an Allow once / Deny dialog (headless sessions fail closed). `git add` stays free — staging alone pollutes nothing |
-| `allow` | **Automatic per-step commits.** While a plan todo list is active the extension itself makes exactly **one commit per completed step** (at the `workflow_todo` completion boundary, before the model starts the next step; subject `step N: <step text>`), and the model cannot run `git add`/`commit`/`push` at all. Outside a plan (no todos) the model may commit as before. `/commit` always works |
+| `allow` | **Automatic per-step commits.** While a plan has open (pending/in-progress) steps the extension itself makes exactly **one commit per completed step** (at the `workflow_todo` completion boundary, before the model starts the next step; subject `step N: <step text>`), and the model cannot run `git add`/`commit`/`push` at all. Once every row is completed or cancelled the list no longer owns commit timing and the model may commit as before. `/commit` always works |
 
 The status line always shows the active policy (`▶ build 2/5 · commits:never`), so you can see at a glance what the agent may do to history.
 
@@ -1854,7 +1854,7 @@ Commit Policy settings live under `workflow.commitPolicy` (same global/project p
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"never"` | `"never"` = gate blocks `git add`/`commit`/`push`; `"ask"` = each `git commit`/`push` asks first; `"allow"` = automatic per-step commits (extension-driven, one per completed step; the model cannot commit during a plan) |
+| `mode` | `"never"` | `"never"` = gate blocks `git add`/`commit`/`push`; `"ask"` = each `git commit`/`push` asks first; `"allow"` = automatic per-step commits (extension-driven, one per completed step; the model cannot commit while the plan has open steps) |
 
 ```json
 {

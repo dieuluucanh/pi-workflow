@@ -36598,7 +36598,7 @@ export default function workflowExtension(
     if (decision === "allow") {
       // Count a granted `git commit` against the authorization, but only when
       // the authorization was actually the deciding factor (never/ask, or
-      // allow-with-an-active-plan). `allow` outside a plan is free regardless.
+      // allow-with-an-open-plan). `allow` outside a plan is free regardless.
       const authWasDecisive =
         hit === "commit" &&
         commitAuthorization !== null &&
@@ -38306,6 +38306,21 @@ export default function workflowExtension(
       if (workflowMode === "orchestrator" || workflowMode === "director" || isChildSession()) return;
       const cwd = ctx?.cwd ?? process.cwd();
       if (!isGitRepoSync(cwd)) return;
+      const repoRoot = detectRepoRoot(cwd) ?? cwd;
+      const status = runGitZ(repoRoot, [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+      ]);
+      if (!status.ok) {
+        ctx?.ui?.notify?.(
+          `Per-step commit skipped: sensitive-file check could not run (${status.error ?? "git status failed"}).`,
+          "warning",
+        );
+        return;
+      }
+      const dirty = status.paths.length > 0;
       seedCommittedStepRefs();
       const completed = uncommittedDoneSteps();
       const trusted = ctx?.isProjectTrusted?.() === true;
@@ -38315,7 +38330,6 @@ export default function workflowExtension(
       const folderConfig = readFolderPolicyConfig(cwd, getAgentDir(), {
         trusted,
       }).config;
-      const repoRoot = detectRepoRoot(cwd) ?? cwd;
       const folder = evaluateFolderTargets(
         [{ path: repoRoot, kind: "dir" }],
         {
@@ -38336,19 +38350,6 @@ export default function workflowExtension(
       if (folder.outside.length > 0) {
         ctx?.ui?.notify?.(
           `Per-step commit skipped: ${repoRoot} is outside the permitted folders (use /folder-policy or grant it first).`,
-          "warning",
-        );
-        return;
-      }
-      const status = runGitZ(repoRoot, [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-      ]);
-      if (!status.ok) {
-        ctx?.ui?.notify?.(
-          `Per-step commit skipped: sensitive-file check could not run (${status.error ?? "git status failed"}).`,
           "warning",
         );
         return;
@@ -38401,7 +38402,7 @@ export default function workflowExtension(
         completed,
       });
       if (!decision.commit) return;
-      const addRes = await piExecGit(["add", "-A"], cwd);
+      const addRes = await piExecGit(["add", "-A"], repoRoot);
       if (addRes.exitCode !== 0) {
         try {
           ctx?.ui?.notify?.(
@@ -38413,7 +38414,7 @@ export default function workflowExtension(
         }
         return;
       }
-      const commitRes = await piExecGit(["commit", "-m", decision.message], cwd);
+      const commitRes = await piExecGit(["commit", "-m", decision.message], repoRoot);
       if (commitRes.exitCode !== 0) {
         try {
           ctx?.ui?.notify?.(
