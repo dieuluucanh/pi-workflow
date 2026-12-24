@@ -610,7 +610,22 @@ import {
   type DirectorRun,
 } from "./director-run.ts";
 import { readDirectorConfig } from "./director-config.ts";
-import { resolveDirectorChildModelPlan, resolveDirectorResumeTarget } from "./director-resume.ts";
+import { resolveDirectorResumeTarget } from "./director-resume.ts";
+import {
+  asRoleModel,
+  buildDirectorSelection,
+  describeSelectionOutcome,
+  parseDirectorSelection,
+  readDirectorSelectionFromBranch,
+  roleModelForSelection,
+  sameDirectorSelection,
+  selectionModelLabel,
+  type DirectorSelectionApplyResult,
+  type DirectorSelectionModel,
+  type DirectorSelectionOrigin,
+  type DirectorSelectionOverride,
+  type DirectorSelectionSnapshot,
+} from "./director-selection.ts";
 import {
   directorPlanReadyWake,
   directorReviewStatusLine,
@@ -772,6 +787,7 @@ import {
   projectNestedRunState,
   projectNestedSelfPhase,
   reserveNestedRunPort,
+  isNestedRunLeaseActive,
   type DirectorNestedRunState,
   type NestedRunPortLease,
   type NestedRunChildHandle,
@@ -3775,10 +3791,28 @@ export default function workflowExtension(
     const kind = row.review?.failure?.kind ?? row.lastFailure?.kind;
     if (kind !== "quota") return undefined;
     const recorded = row.review?.modelLabel;
+    const latestAttempt = row.attempts[row.attempts.length - 1];
+    const failingRole = row.review
+      ? "reviewer"
+      : (latestAttempt?.role ??
+        (row.status === "orchestrator" || row.orchestratorAttempts > 0
+          ? "orchestrator"
+          : "planner"));
+    const effective =
+      roleModelForSelection(
+        isDirectorTreeRoot()
+          ? ensureDirectorRootSelectionSync("launch")
+          : undefined,
+        failingRole,
+      ) ?? getEffectiveRole(failingRole)?.model;
     const owner = lastDirectorToolCtx ?? currentSessionCtx;
     const current = owner?.model ?? owner?.modelRegistry?.current?.();
     const currentLabel =
-      current === undefined ? undefined : `${current.provider}/${current.id}`;
+      effective !== undefined
+        ? `${effective.provider}/${effective.id}`
+        : current === undefined
+          ? undefined
+          : `${current.provider}/${current.id}`;
     if (
       recorded !== undefined &&
       currentLabel !== undefined &&
@@ -4653,8 +4687,28 @@ export default function workflowExtension(
   let effectiveRolesCache: {
     base: RoleConfig;
     profile: string | null;
+    selection?: DirectorSelectionSnapshot;
     roles: Role[];
   } | null = null;
+  /**
+   * Latest Director-root model/role selection for THIS tree. The root owns it
+   * and distributes it; a child receives it through its lineage entry or the
+   * owner-mediated lease selection operation. undefined keeps standalone
+   * Plan/Build/Orchestrator/Review behaviour untouched.
+   */
+  let directorSelection: DirectorSelectionSnapshot | undefined;
+  /** Tree-wide routing/thinking override chosen at the root (until profile/auto). */
+  let directorSelectionOverride: DirectorSelectionOverride | undefined;
+  /** Monotonic root revision; also restored from the persisted selection. */
+  let directorSelectionRevision = 0;
+  /** Highest selection revision this instance has adopted. */
+  let directorSelectionAppliedRevision = -1;
+  /** Re-entrancy guard: SDK events from our own selection switches are ignored. */
+  let directorSelectionApplyDepth = 0;
+  /** Serializes selection propagation so the latest revision always wins. */
+  let directorSelectionChain: Promise<unknown> = Promise.resolve();
+  /** Incremented on shutdown/rebind; late owner callbacks from an old life stop. */
+  let directorSelectionLifecycle = 0;
 
   function invalidateEffectiveRoles(): void {
     effectiveRolesCache = null;
@@ -4730,18 +4784,1112 @@ export default function workflowExtension(
   function effectiveRoles(): Role[] {
     const base = roleConfig;
     const profileName = activeProfileName;
+    const selection = directorSelection;
     const cached = effectiveRolesCache;
-    if (cached && cached.base === base && cached.profile === profileName) {
+    if (
+      cached &&
+      cached.base === base &&
+      cached.profile === profileName &&
+      cached.selection === selection
+    ) {
       return cached.roles;
     }
-    const roles = applyProfileOverlay(base.roles, resolveActiveProfile());
-    effectiveRolesCache = { base, profile: profileName, roles };
+    let roles = applyProfileOverlay(base.roles, resolveActiveProfile());
+    if (selection) {
+      // The tree-wide snapshot is the root's effective assignment. Role
+      // identity (tools, prompts) still comes from the local base role.
+      roles = roles.map((role) => {
+        const selected = roleModelForSelection(selection, role.name);
+        if (!selected) return role;
+        return {
+          ...role,
+          model: {
+            ...role.model,
+            provider: selected.provider,
+            id: selected.id,
+            thinking:
+              selected.thinking && isValidThinkingLevel(selected.thinking)
+                ? selected.thinking
+                : role.model.thinking,
+          },
+        };
+      });
+    }
+    effectiveRolesCache = { base, profile: profileName, selection, roles };
     return roles;
+  }
+
+  /** Profile-overlaid base roles WITHOUT a tree-wide selection override. */
+  function baseEffectiveRoles(): Role[] {
+    return applyProfileOverlay(roleConfig.roles, resolveActiveProfile());
   }
 
   /** getRole over the effective (profile-overlaid) roles. */
   function getEffectiveRole(name: string): Role | undefined {
     return getRole({ ...roleConfig, roles: effectiveRoles() }, name);
+  }
+
+  // ── Director tree selection (one root resolver) ────────────────────
+
+  /** Root session identity this instance belongs to (own id for a root). */
+  function directorRootSessionId(): string {
+    if (sessionLineage?.rootSessionId) return sessionLineage.rootSessionId;
+    try {
+      const id = (currentSessionCtx?.sessionManager as any)?.getSessionId?.();
+      if (typeof id === "string" && id.length > 0) return id;
+    } catch (_e) {
+      void _e;
+    }
+    return sessionRefFor();
+  }
+
+  /** True for a Director root (not a managed child) that owns a tree. */
+  function isDirectorTreeRoot(): boolean {
+    if (isChildSession()) return false;
+    return (
+      workflowMode === "director" ||
+      directorRun !== undefined ||
+      directorIntent === true
+    );
+  }
+
+  /** The model/thinking this session's SDK currently runs. */
+  function currentSessionModelInfo():
+    | { provider: string; id: string; thinking?: string }
+    | undefined {
+    try {
+      const fromPi = (pi as any)?.getCurrentModel?.();
+      const current = (currentSessionCtx as any)?.model ?? (pi as any)?.model;
+      const m =
+        fromPi ??
+        current ??
+        (currentSessionCtx as any)?.modelRegistry?.current?.();
+      if (
+        !m ||
+        typeof m.provider !== "string" ||
+        typeof m.id !== "string" ||
+        !m.provider ||
+        !m.id
+      ) {
+        return undefined;
+      }
+      let thinking: string | undefined =
+        typeof m.thinking === "string" && m.thinking ? m.thinking : undefined;
+      try {
+        const level =
+          (pi as any)?.getThinkingLevel?.() ??
+          (currentSessionCtx as any)?.thinkingLevel;
+        if (typeof level === "string" && level) thinking = level;
+      } catch (_e) {
+        void _e;
+      }
+      return {
+        provider: m.provider,
+        id: m.id,
+        ...(thinking === undefined ? {} : { thinking }),
+      };
+    } catch (_e) {
+      void _e;
+      return undefined;
+    }
+  }
+
+  function modelInfoLabel(
+    model: { provider: string; id: string; thinking?: string } | undefined,
+  ): string {
+    if (!model) return "unknown";
+    return `${model.provider}/${model.id}${
+      model.thinking ? ` (${model.thinking})` : ""
+    }`;
+  }
+
+  /** Clamp a selection thinking level against THIS session's registry. */
+  function clampSelectionThinking(
+    provider: string,
+    id: string,
+    level: ThinkingLevel,
+  ): ThinkingLevel {
+    const found = registryModel(currentSessionCtx, provider, id);
+    if (!found) return level;
+    return clampThinkingForModel(found, level);
+  }
+
+  /** Clamp every role's thinking against this session's registry. */
+  function normalizeSelectionForLocal(
+    selection: DirectorSelectionSnapshot,
+  ): DirectorSelectionSnapshot {
+    const roles: Record<string, DirectorSelectionModel> = {};
+    for (const [name, model] of Object.entries(selection.roles)) {
+      const thinking =
+        model.thinking && isValidThinkingLevel(model.thinking)
+          ? clampSelectionThinking(model.provider, model.id, model.thinking)
+          : undefined;
+      roles[name] = {
+        provider: model.provider,
+        id: model.id,
+        ...(thinking === undefined ? {} : { thinking }),
+      };
+    }
+    return { ...selection, roles };
+  }
+
+  /**
+   * Build the next root selection from the profile/base role config plus the
+   * explicit routing/thinking override. Identical effective choices keep the
+   * existing snapshot (and revision): reapplying is a no-op.
+   */
+  function buildRootDirectorSelection(
+    origin: DirectorSelectionOrigin,
+    override: DirectorSelectionOverride | undefined = directorSelectionOverride,
+  ):
+    | { ok: true; selection: DirectorSelectionSnapshot; unchanged: boolean }
+    | { ok: false; error: string } {
+    const nextRevision =
+      Math.max(
+        directorSelectionRevision,
+        directorSelection?.revision ?? 0,
+        directorSelectionAppliedRevision,
+      ) + 1;
+    const built = buildDirectorSelection({
+      revision: nextRevision,
+      rootSessionId: directorRootSessionId(),
+      origin,
+      profile: activeProfileName,
+      profileExplicit,
+      roles: baseEffectiveRoles(),
+      ...(override === undefined ? {} : { override }),
+      clamp: (model, level) =>
+        clampSelectionThinking(model.provider, model.id, level),
+    });
+    if (!built.ok) return built;
+    if (
+      directorSelection &&
+      sameDirectorSelection(directorSelection, built.selection)
+    ) {
+      return { ok: true, selection: directorSelection, unchanged: true };
+    }
+    return { ok: true, selection: built.selection, unchanged: false };
+  }
+
+  /**
+   * Apply one role's model/thinking to THIS session's live SDK handle, keeping
+   * any in-flight provider request intact and never persisting a default.
+   */
+  async function applySelectionToOwnSession(
+    role: string,
+    rawSelection: DirectorSelectionSnapshot,
+  ): Promise<DirectorSelectionApplyResult> {
+    const selection = normalizeSelectionForLocal(rawSelection);
+    const requested = roleModelForSelection(selection, role);
+    const before = currentSessionModelInfo();
+    const from = modelInfoLabel(before);
+    if (!requested) {
+      return {
+        ok: false,
+        role,
+        revision: selection.revision,
+        changed: false,
+        outcome: "refused",
+        from,
+        error: `role ${role} has no model in the selection`,
+      };
+    }
+    const requestedWithLevel: DirectorSelectionModel = {
+      provider: requested.provider,
+      id: requested.id,
+      ...(requested.thinking !== undefined &&
+      isValidThinkingLevel(requested.thinking)
+        ? {
+            thinking: clampSelectionThinking(
+              requested.provider,
+              requested.id,
+              requested.thinking,
+            ),
+          }
+        : {}),
+    };
+    const modelChanged =
+      !before ||
+      before.provider !== requestedWithLevel.provider ||
+      before.id !== requestedWithLevel.id;
+    const wantedThinking = requestedWithLevel.thinking;
+    const thinkingChanged =
+      wantedThinking !== undefined && before?.thinking !== wantedThinking;
+    if (!modelChanged && !thinkingChanged) {
+      return {
+        ok: true,
+        role,
+        revision: selection.revision,
+        changed: false,
+        outcome: "unchanged",
+        from,
+        requested: requestedWithLevel,
+        applied: before ?? requestedWithLevel,
+      };
+    }
+    let found: unknown;
+    if (modelChanged) {
+      found = registryModel(
+        currentSessionCtx,
+        requestedWithLevel.provider,
+        requestedWithLevel.id,
+      );
+      if (!found) {
+        return {
+          ok: false,
+          role,
+          revision: selection.revision,
+          changed: false,
+          outcome: "refused",
+          from,
+          requested: requestedWithLevel,
+          error: `model ${requestedWithLevel.provider}/${requestedWithLevel.id} is not in the model registry`,
+        };
+      }
+    }
+    if (typeof (pi as any)?.setModel !== "function") {
+      return {
+        ok: false,
+        role,
+        revision: selection.revision,
+        changed: false,
+        outcome: "refused",
+        from,
+        requested: requestedWithLevel,
+        error: "this session cannot switch models (unsupported SDK)",
+      };
+    }
+    directorSelectionApplyDepth += 1;
+    try {
+      await withPersistSuppressed(async () => {
+        if (modelChanged) {
+          const result = await (pi as any).setModel(found);
+          if (result === false) throw new Error("setModel returned false");
+        }
+        if (wantedThinking !== undefined && thinkingChanged) {
+          (pi as any).setThinkingLevel?.(wantedThinking);
+        }
+      });
+    } catch (error: unknown) {
+      const afterFailure = currentSessionModelInfo() ?? before;
+      return {
+        ok: false,
+        role,
+        revision: selection.revision,
+        changed: false,
+        outcome: "refused",
+        from,
+        requested: requestedWithLevel,
+        applied: afterFailure,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      directorSelectionApplyDepth -= 1;
+    }
+    const after = currentSessionModelInfo();
+    // An SDK that accepted the call but did not adopt the model is not a
+    // verified switch: report the actual retained route instead of success.
+    if (
+      after &&
+      (after.provider !== requestedWithLevel.provider ||
+        after.id !== requestedWithLevel.id)
+    ) {
+      return {
+        ok: false,
+        role,
+        revision: selection.revision,
+        changed: false,
+        outcome: "refused",
+        from,
+        requested: requestedWithLevel,
+        applied: after,
+        error: `the session did not adopt ${requestedWithLevel.provider}/${requestedWithLevel.id}`,
+      };
+    }
+    const applied: DirectorSelectionModel = {
+      provider: requestedWithLevel.provider,
+      id: requestedWithLevel.id,
+      ...(after?.thinking ?? wantedThinking
+        ? { thinking: (after?.thinking ?? wantedThinking) as ThinkingLevel }
+        : {}),
+    };
+    return {
+      ok: true,
+      role,
+      revision: selection.revision,
+      changed: true,
+      outcome: "applied",
+      from,
+      requested: requestedWithLevel,
+      applied,
+    };
+  }
+
+  /**
+   * Adopt one owner-delivered selection in a managed child instance and push
+   * it down to the descendants THIS instance owns (Builder or Reviewer).
+   */
+  async function applySelectionInManagedChild(
+    rawSelection: DirectorSelectionSnapshot,
+  ): Promise<DirectorSelectionApplyResult> {
+    const role = childRoleNow();
+    if (!role) {
+      return {
+        ok: false,
+        changed: false,
+        outcome: "refused",
+        error: "this session is not a managed Director child",
+      };
+    }
+    const ownerRoot = sessionLineage?.rootSessionId;
+    if (ownerRoot !== undefined && rawSelection.rootSessionId !== ownerRoot) {
+      return {
+        ok: false,
+        role,
+        revision: rawSelection.revision,
+        changed: false,
+        outcome: "refused",
+        error: "the selection belongs to another Director root",
+      };
+    }
+    if (rawSelection.revision < directorSelectionAppliedRevision) {
+      return {
+        ok: false,
+        role,
+        revision: rawSelection.revision,
+        changed: false,
+        outcome: "refused",
+        error: `stale selection revision ${rawSelection.revision} < ${directorSelectionAppliedRevision}`,
+      };
+    }
+    if (
+      directorSelection &&
+      rawSelection.revision === directorSelectionAppliedRevision &&
+      sameDirectorSelection(directorSelection, rawSelection)
+    ) {
+      return {
+        ok: true,
+        role,
+        sessionId: directorRootSessionId(),
+        revision: rawSelection.revision,
+        changed: false,
+        outcome: "unchanged",
+        requested: roleModelForSelection(rawSelection, role),
+      };
+    }
+    const selection = normalizeSelectionForLocal(rawSelection);
+    directorSelection = selection;
+    directorSelectionAppliedRevision = selection.revision;
+    directorSelectionOverride = selection.override;
+    directorSelectionRevision = Math.max(
+      directorSelectionRevision,
+      selection.revision,
+    );
+    activeProfileName = selection.profile;
+    profileExplicit = selection.profileExplicit;
+    invalidateEffectiveRoles();
+    const lifecycle = directorSelectionLifecycle;
+    const own = await applySelectionToOwnSession(role, selection);
+    if (lifecycle !== directorSelectionLifecycle) {
+      return {
+        ok: false,
+        role,
+        revision: selection.revision,
+        changed: false,
+        outcome: "refused",
+        error: "the session lifetime changed while the selection was being applied",
+      };
+    }
+    const descendants: DirectorSelectionApplyResult[] = [];
+    if (role === "orchestrator") {
+      const builderModel = roleModelForSelection(selection, "builder");
+      const state = orchestratorChild?.state();
+      if (builderModel) {
+        if (!state || state.phase === "idle" || state.phase === "disposed") {
+          descendants.push({
+            ok: true,
+            role: "builder",
+            revision: selection.revision,
+            changed: false,
+            outcome: "pending",
+            requested: builderModel,
+            reason: "no live Build child; the next child starts on the selection",
+          });
+        } else if (state.phase === "settling") {
+          descendants.push({
+            ok: true,
+            role: "builder",
+            revision: selection.revision,
+            changed: false,
+            outcome: "finishing",
+            from: state.modelLabel ?? "unknown",
+            requested: builderModel,
+          });
+        } else if (orchestratorChild) {
+          let controllerResult: {
+            ok: boolean;
+            changed?: boolean;
+            model?: DirectorSelectionModel;
+            error?: string;
+          };
+          try {
+            controllerResult = await orchestratorChild.applyModel(builderModel);
+          } catch (error: unknown) {
+            controllerResult = {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+          // Deliver the bounded snapshot to the Builder extension so its own
+          // effective role resolution (explore, future children) follows too.
+          const builderLease = orchestratorChild.nestedRunLease?.();
+          const builderControl = builderLease
+            ? claimNestedRunControl(builderLease)
+            : undefined;
+          let childRes: DirectorSelectionApplyResult | undefined;
+          if (builderControl?.select) {
+            try {
+              childRes = await builderControl.select(selection);
+            } catch (error: unknown) {
+              childRes = {
+                ok: false,
+                role: "builder",
+                changed: false,
+                outcome: "refused",
+                error: error instanceof Error ? error.message : String(error),
+              };
+            }
+          }
+          const from = state.modelLabel ?? childRes?.from ?? "unknown";
+          const appliedModel = childRes?.applied ?? controllerResult.model;
+          if (controllerResult.ok || childRes?.ok) {
+            const changed =
+              controllerResult.changed === true || childRes?.changed === true;
+            descendants.push({
+              ok: true,
+              role: "builder",
+              sessionId: state.sessionId,
+              revision: selection.revision,
+              changed,
+              outcome: changed ? "applied" : "unchanged",
+              from,
+              requested: builderModel,
+              ...(appliedModel ? { applied: appliedModel } : {}),
+            });
+          } else {
+            descendants.push({
+              ok: false,
+              role: "builder",
+              sessionId: state.sessionId,
+              revision: selection.revision,
+              changed: false,
+              outcome:
+                controllerResult.error === "the child is finishing" ||
+                controllerResult.error === "no child is active"
+                  ? "pending"
+                  : "refused",
+              from,
+              requested: builderModel,
+              ...(controllerResult.model
+                ? { applied: controllerResult.model }
+                : {}),
+              error:
+                controllerResult.error ??
+                childRes?.error ??
+                "the Build child refused the switch",
+            });
+          }
+        }
+      }
+    }
+    if (role === "planner") {
+      const reviewerModel = roleModelForSelection(selection, "reviewer");
+      if (reviewerModel) {
+        if (reviewRuntime && typeof reviewRuntime.switchModel === "function") {
+          let switched: {
+            ok: boolean;
+            changed?: boolean;
+            model?: DirectorSelectionModel;
+            error?: string;
+          };
+          try {
+            switched = await reviewRuntime.switchModel({
+              provider: reviewerModel.provider,
+              id: reviewerModel.id,
+              thinking: reviewerModel.thinking ?? "medium",
+            });
+          } catch (error: unknown) {
+            switched = {
+              ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+          if (switched.ok) {
+            const applied = switched.model ?? reviewerModel;
+            if (reviewModelSnapshot) {
+              reviewModelSnapshot = {
+                provider: applied.provider,
+                id: applied.id,
+                thinking:
+                  applied.thinking && isValidThinkingLevel(applied.thinking)
+                    ? applied.thinking
+                    : reviewModelSnapshot.thinking,
+              };
+            }
+            descendants.push({
+              ok: true,
+              role: "reviewer",
+              revision: selection.revision,
+              changed: switched.changed === true,
+              outcome: switched.changed ? "applied" : "unchanged",
+              from: reviewState?.modelLabel ?? "unknown",
+              requested: reviewerModel,
+              applied,
+            });
+          } else {
+            descendants.push({
+              ok: false,
+              role: "reviewer",
+              revision: selection.revision,
+              changed: false,
+              outcome: "refused",
+              from: reviewState?.modelLabel ?? "unknown",
+              requested: reviewerModel,
+              error: switched.error ?? "the reviewer refused the switch",
+            });
+          }
+        } else {
+          descendants.push({
+            ok: true,
+            role: "reviewer",
+            revision: selection.revision,
+            changed: false,
+            outcome: "pending",
+            requested: reviewerModel,
+            reason: "no live reviewer session; the next round uses the selection",
+          });
+        }
+      }
+    }
+    const outcome =
+      !own.ok
+        ? "refused"
+        : descendants.some((entry) => !entry.ok)
+          ? own.changed || descendants.some((entry) => entry.changed)
+            ? "applied"
+            : "refused"
+          : own.changed || descendants.some((entry) => entry.changed)
+            ? "applied"
+            : descendants.some(
+                  (entry) =>
+                    entry.outcome === "pending" || entry.outcome === "finishing",
+                )
+              ? own.outcome === "applied"
+                ? "applied"
+                : "pending"
+              : "unchanged";
+    return {
+      ...own,
+      role,
+      revision: selection.revision,
+      ...(descendants.length > 0 ? { descendants } : {}),
+      outcome,
+    };
+  }
+
+  /** Append one durable selection audit entry (never notifies). */
+  function auditSelectionResult(
+    scope: ModelSwitchScope,
+    role: string,
+    result: DirectorSelectionApplyResult,
+    revision: number,
+  ): void {
+    appendModelSwitchEntry(scope, {
+      ok: result.ok,
+      changed: result.changed,
+      from: result.from ?? "",
+      to: selectionModelLabel(result.applied ?? result.requested),
+      outcome: result.outcome,
+      revision,
+      ownerRole: result.role ?? role,
+      ...(result.sessionId === undefined
+        ? {}
+        : { ownerSessionId: result.sessionId }),
+      ...(result.requested
+        ? { requested: selectionModelLabel(result.requested) }
+        : {}),
+      ...(result.applied
+        ? { applied: selectionModelLabel(result.applied) }
+        : {}),
+      ...(result.error ? { error: result.error } : {}),
+      ...(result.reason ? { reason: result.reason } : {}),
+      at: Date.now(),
+    });
+    for (const child of result.descendants ?? []) {
+      auditSelectionResult(
+        child.role === "reviewer" ? "reviewer" : "builder-child",
+        child.role ?? "child",
+        child,
+        revision,
+      );
+    }
+  }
+
+  /** Concise one-line summary of one selection result tree for the notice. */
+  function summariseSelectionResult(
+    role: string,
+    result: DirectorSelectionApplyResult,
+  ): string[] {
+    const lines = [describeSelectionOutcome(role, result)];
+    for (const child of result.descendants ?? []) {
+      lines.push(describeSelectionOutcome(child.role ?? "child", child));
+    }
+    return lines;
+  }
+
+  /** Selector target role for the direct retained Director child. */
+  function directDirectorChildRole(): string {
+    return directorChild?.state().kind ?? "planner";
+  }
+
+  /**
+   * Push the current selection to the retained direct Director child. A
+   * starting/running/waiting child is switched in place (never aborted); a
+   * settling child is left for its successor; absent leases fall back to the
+   * direct SDK handle and report honestly when unavailable.
+   */
+  async function reconcileSelectionOnDirectChild(
+    selection: DirectorSelectionSnapshot,
+  ): Promise<DirectorSelectionApplyResult | undefined> {
+    if (!directorChildSession) return undefined;
+    const role = directDirectorChildRole();
+    const requested = roleModelForSelection(selection, role);
+    const current = (directorChildSession as any)?.currentModel?.();
+    const from = modelInfoLabel(current);
+    const lease = directorChildSession.nestedRunLease;
+    const control = lease ? claimNestedRunControl(lease) : undefined;
+    if (control?.select) {
+      let result: DirectorSelectionApplyResult;
+      try {
+        result = await control.select(selection);
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          role,
+          sessionId: directorChildSession.sessionId,
+          revision: selection.revision,
+          changed: false,
+          outcome: "refused",
+          from,
+          ...(requested ? { requested } : {}),
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (
+        result.revision !== undefined &&
+        result.revision < selection.revision
+      ) {
+        // The owner answered for an older revision; the serialized loop will
+        // reconcile again with the latest snapshot.
+        return { ...result, outcome: "pending" };
+      }
+      return {
+        ...result,
+        role: result.role ?? role,
+        sessionId: result.sessionId ?? directorChildSession.sessionId,
+      };
+    }
+    // No lease/select: fall back to the direct SDK handle for the model-only
+    // part (the child's own role resolution is refreshed on next launch).
+    const switchable = directorChildSession as {
+      setModel?: (
+        provider: string,
+        id: string,
+        thinking?: string,
+      ) => Promise<{
+        ok: boolean;
+        changed?: boolean;
+        model?: DirectorSelectionModel;
+        error?: string;
+      }>;
+    };
+    if (typeof switchable.setModel === "function" && requested) {
+      const same =
+        current?.provider === requested.provider &&
+        current?.id === requested.id &&
+        (requested.thinking === undefined ||
+          current?.thinking === requested.thinking);
+      if (same) {
+        return {
+          ok: true,
+          role,
+          sessionId: directorChildSession.sessionId,
+          revision: selection.revision,
+          changed: false,
+          outcome: "unchanged",
+          from,
+          requested,
+          applied: current,
+        };
+      }
+      try {
+        const switched = await switchable.setModel(
+          requested.provider,
+          requested.id,
+          requested.thinking,
+        );
+        if (switched.ok) {
+          return {
+            ok: true,
+            role,
+            sessionId: directorChildSession.sessionId,
+            revision: selection.revision,
+            changed: switched.changed === true,
+            outcome: switched.changed ? "applied" : "unchanged",
+            from,
+            requested,
+            applied: switched.model ?? requested,
+          };
+        }
+        return {
+          ok: false,
+          role,
+          sessionId: directorChildSession.sessionId,
+          revision: selection.revision,
+          changed: false,
+          outcome: "refused",
+          from,
+          requested,
+          error: switched.error ?? "the Director child refused the switch",
+        };
+      } catch (error: unknown) {
+        return {
+          ok: false,
+          role,
+          sessionId: directorChildSession.sessionId,
+          revision: selection.revision,
+          changed: false,
+          outcome: "refused",
+          from,
+          requested,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    return {
+      ok: false,
+      role,
+      sessionId: directorChildSession.sessionId,
+      revision: selection.revision,
+      changed: false,
+      outcome: "refused",
+      from,
+      ...(requested ? { requested } : {}),
+      error: "the retained Director child has no owner selection control",
+    };
+  }
+
+  /**
+   * Reconcile THIS root's selection across its own session and retained tree.
+   * Serialized by the selection chain so A → B → C ends on C even when B
+   * completes late. The latest snapshot is always read at the start of each
+   * round.
+   */
+  async function reconcileDirectorSelectionNow(): Promise<{
+    attached: boolean;
+    results: DirectorSelectionApplyResult[];
+    revision: number;
+  }> {
+    const selection = directorSelection;
+    if (!selection || !isDirectorTreeRoot()) {
+      return { attached: false, results: [], revision: 0 };
+    }
+    const rootRole =
+      workflowMode === "director"
+        ? "director"
+        : (workflowMode ? roleForMode(workflowMode) : undefined) ?? "director";
+    const own = await applySelectionToOwnSession(rootRole, selection);
+    const results: DirectorSelectionApplyResult[] = [own];
+    if (
+      !isChildSession() &&
+      reviewRuntime &&
+      typeof reviewRuntime.switchModel === "function" &&
+      ownedReviewerLive()
+    ) {
+      const reviewerModel = roleModelForSelection(selection, "reviewer");
+      if (reviewerModel) {
+        let switched: {
+          ok: boolean;
+          changed?: boolean;
+          model?: DirectorSelectionModel;
+          error?: string;
+        };
+        try {
+          switched = await reviewRuntime.switchModel({
+            provider: reviewerModel.provider,
+            id: reviewerModel.id,
+            thinking: reviewerModel.thinking ?? "medium",
+          });
+        } catch (error: unknown) {
+          switched = {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+        if (switched.ok) {
+          const applied = switched.model ?? reviewerModel;
+          if (reviewModelSnapshot) {
+            reviewModelSnapshot = {
+              provider: applied.provider,
+              id: applied.id,
+              thinking:
+                applied.thinking && isValidThinkingLevel(applied.thinking)
+                  ? applied.thinking
+                  : reviewModelSnapshot.thinking,
+            };
+          }
+          results.push({
+            ok: true,
+            role: "reviewer",
+            revision: selection.revision,
+            changed: switched.changed === true,
+            outcome: switched.changed ? "applied" : "unchanged",
+            from: reviewState?.modelLabel ?? "unknown",
+            requested: reviewerModel,
+            applied,
+          });
+        } else {
+          results.push({
+            ok: false,
+            role: "reviewer",
+            revision: selection.revision,
+            changed: false,
+            outcome: "refused",
+            from: reviewState?.modelLabel ?? "unknown",
+            requested: reviewerModel,
+            error: switched.error ?? "the reviewer refused the switch",
+          });
+        }
+      }
+    }
+    const child = await reconcileSelectionOnDirectChild(selection);
+    if (child) results.push(child);
+    return { attached: true, results, revision: selection.revision };
+  }
+
+  /** Queue a serialized selection reconciliation; latest revision wins. */
+  function queueDirectorSelectionReconcile(): Promise<{
+    attached: boolean;
+    results: DirectorSelectionApplyResult[];
+    revision: number;
+  }> {
+    const next = directorSelectionChain.then(
+      () => reconcileDirectorSelectionNow(),
+      () => reconcileDirectorSelectionNow(),
+    );
+    directorSelectionChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /**
+   * Operator entry point: resolve the root selection from the current profile /
+   * role config + override, persist it and reconcile the tree. Returns the
+   * consolidated extras lines (one notice rule) and results.
+   */
+  async function applyRootDirectorSelection(
+    origin: DirectorSelectionOrigin,
+    opts?: {
+      override?: DirectorSelectionOverride | undefined;
+      persist?: boolean;
+    },
+  ): Promise<{
+    ok: boolean;
+    lines: string[];
+    warnings: string[];
+    selection?: DirectorSelectionSnapshot;
+    results: DirectorSelectionApplyResult[];
+  }> {
+    if (!isDirectorTreeRoot()) {
+      return { ok: true, lines: [], warnings: [], results: [] };
+    }
+    if (opts && "override" in opts) {
+      directorSelectionOverride = opts.override;
+    }
+    const built = buildRootDirectorSelection(origin);
+    if (!built.ok) {
+      return {
+        ok: false,
+        lines: [],
+        warnings: [built.error],
+        results: [],
+      };
+    }
+    const selection = built.selection;
+    if (built.unchanged && selection === directorSelection) {
+      // Still reconcile once: an initial attach or a previously refused
+      // owner can become eligible without a new gesture.
+      const reconciled = await queueDirectorSelectionReconcile();
+      return {
+        ok: true,
+        lines: reconciled.results.flatMap((r) =>
+          summariseSelectionResult(r.role ?? "parent", r),
+        ),
+        warnings: [],
+        selection,
+        results: reconciled.results,
+      };
+    }
+    directorSelection = selection;
+    directorSelectionRevision = Math.max(
+      directorSelectionRevision,
+      selection.revision,
+    );
+    directorSelectionOverride = selection.override;
+    activeProfileName = selection.profile;
+    profileExplicit = selection.profileExplicit;
+    invalidateEffectiveRoles();
+    try {
+      persistState();
+    } catch (_e) {
+      void _e;
+    }
+    const reconciled = await queueDirectorSelectionReconcile();
+    const lines: string[] = [];
+    const warnings: string[] = [];
+    for (const result of reconciled.results) {
+      auditSelectionResult(
+        result === reconciled.results[0] ? "parent" : "director-child",
+        result.role ?? "parent",
+        result,
+        selection.revision,
+      );
+      for (const line of summariseSelectionResult(
+        result.role ?? "parent",
+        result,
+      )) {
+        lines.push(`Selection r${selection.revision}: ${line}`);
+      }
+      const collectWarnings = (
+        entry: DirectorSelectionApplyResult,
+        label: string,
+      ): void => {
+        if (!entry.ok || entry.outcome === "refused" || entry.outcome === "pending" || entry.outcome === "finishing") {
+          warnings.push(describeSelectionOutcome(label, entry));
+        }
+        for (const child of entry.descendants ?? []) {
+          collectWarnings(child, child.role ?? "child");
+        }
+      };
+      collectWarnings(result, result.role ?? "parent");
+    }
+    return {
+      ok: reconciled.results.every((result) => result.ok),
+      lines,
+      warnings,
+      selection,
+      results: reconciled.results,
+    };
+  }
+
+  /**
+   * Ensure a Director root has a resolved selection snapshot even before any
+   * new operator gesture (first launch, recovery, reload with legacy data).
+   * Synchronous and non-notifying; persists only when the choice changed.
+   */
+  function ensureDirectorRootSelectionSync(
+    origin: DirectorSelectionOrigin = "launch",
+  ): DirectorSelectionSnapshot | undefined {
+    if (!isDirectorTreeRoot()) return undefined;
+    const built = buildRootDirectorSelection(origin);
+    if (!built.ok) return directorSelection;
+    if (!built.unchanged || !directorSelection) {
+      directorSelection = built.selection;
+      directorSelectionRevision = Math.max(
+        directorSelectionRevision,
+        built.selection.revision,
+      );
+      directorSelectionOverride = built.selection.override;
+      invalidateEffectiveRoles();
+      try {
+        persistState();
+      } catch (_e) {
+        void _e;
+      }
+    }
+    return directorSelection;
+  }
+
+  /**
+   * Resolve one role's launch model from the SAME selection used for live
+   * changes and recovery (profile overlay, override, thinking included).
+   */
+  function directorRoleLaunchModel(
+    role: string,
+    fallback?: {
+      provider?: string;
+      id?: string;
+      thinking?: string;
+      model?: { provider?: string; id?: string; thinking?: string };
+      modelRegistry?: {
+        current?: () => { provider?: string; id?: string; thinking?: string };
+      };
+    },
+  ): DirectorSelectionModel | undefined {
+    const selection = ensureDirectorRootSelectionSync("launch");
+    const fromSelection = roleModelForSelection(selection, role);
+    if (fromSelection) {
+      return {
+        provider: fromSelection.provider,
+        id: fromSelection.id,
+        ...(fromSelection.thinking
+          ? { thinking: fromSelection.thinking }
+          : {}),
+      };
+    }
+    const roleRef = asRoleModel(getEffectiveRole(role)?.model as DirectorSelectionModel | undefined);
+    if (roleRef) {
+      return {
+        provider: roleRef.provider,
+        id: roleRef.id,
+        ...(roleRef.thinking ? { thinking: roleRef.thinking } : {}),
+      };
+    }
+    const current =
+      fallback?.model ??
+      fallback?.modelRegistry?.current?.() ??
+      fallback ??
+      lastKnownModel;
+    const currentThinking = (current as { thinking?: string } | undefined)
+      ?.thinking;
+    if (current?.provider && current?.id) {
+      return {
+        provider: current.provider,
+        id: current.id,
+        ...(currentThinking ? { thinking: currentThinking } : {}),
+      };
+    }
+    return undefined;
+  }
+
+  async function refreshDirectorSelectionAfterProfileChange(opts?: {
+    ctx?: ExtensionContext;
+  }): Promise<{ lines: string[]; warnings: string[] }> {
+    if (!isDirectorTreeRoot()) return { lines: [], warnings: [] };
+    directorSelectionOverride = undefined;
+    const outcome = await applyRootDirectorSelection(
+      activeProfileName ? "profile" : "profile-none",
+      { override: undefined },
+    );
+    if (outcome.warnings.length > 0 && opts?.ctx) {
+      opts.ctx.ui.notify(
+        `Profile change left some sessions unchanged:\n${outcome.warnings.join("\n")}`,
+        "warning",
+      );
+    }
+    return { lines: outcome.lines, warnings: outcome.warnings };
   }
 
   /** Footer label for the active profile ("" when none). */
@@ -4892,7 +6040,12 @@ export default function workflowExtension(
     }
   }
 
-  type ModelSwitchScope = "parent" | "reviewer" | "builder-child" | "child";
+  type ModelSwitchScope =
+    | "parent"
+    | "reviewer"
+    | "builder-child"
+    | "director-child"
+    | "child";
   interface ModelSwitchReport {
     ok: boolean;
     changed: boolean;
@@ -4900,6 +6053,13 @@ export default function workflowExtension(
     to?: string;
     error?: string;
     reason?: string;
+    outcome?: string;
+    revision?: number;
+    ownerRole?: string;
+    ownerSessionId?: string;
+    requested?: string;
+    applied?: string;
+    at?: number;
   }
 
   /**
@@ -4922,7 +6082,17 @@ export default function workflowExtension(
         changed: report.changed,
         ...(report.error ? { error: report.error } : {}),
         ...(report.reason ? { reason: report.reason } : {}),
-        at: Date.now(),
+        ...(report.outcome ? { outcome: report.outcome } : {}),
+        ...(report.revision === undefined
+          ? {}
+          : { revision: report.revision }),
+        ...(report.ownerRole ? { ownerRole: report.ownerRole } : {}),
+        ...(report.ownerSessionId
+          ? { ownerSessionId: report.ownerSessionId }
+          : {}),
+        ...(report.requested ? { requested: report.requested } : {}),
+        ...(report.applied ? { applied: report.applied } : {}),
+        at: report.at ?? Date.now(),
       });
     } catch (_e) {
       void _e;
@@ -5097,6 +6267,12 @@ export default function workflowExtension(
       activeProfileName = null;
     }
     profileExplicit = opts?.explicit ?? true;
+    const directorRoot = isDirectorTreeRoot();
+    if (directorRoot) {
+      // An explicit profile (or explicit none) clears any forced routing /
+      // thinking override for the whole Director tree.
+      directorSelectionOverride = undefined;
+    }
     invalidateEffectiveRoles();
     const prof = activeProfileName
       ? getProfile(profilesConfig, activeProfileName)
@@ -5133,17 +6309,28 @@ export default function workflowExtension(
         { ...report, reason: "profile" },
       );
     };
+    let selectionOutcome:
+      | Awaited<ReturnType<typeof applyRootDirectorSelection>>
+      | undefined;
+    if (directorRoot) {
+      selectionOutcome = await applyRootDirectorSelection(
+        activeProfileName ? "profile" : "profile-none",
+        { override: undefined },
+      );
+    }
     if (workflowMode) {
-      try {
-        // `quiet: true` only suppresses this call's own standalone
-        // `Workflow <mode>: model → …` info line: the report below still
-        // appends the durable entry, and the activation notice carries it.
-        await applyModeModel(ctx as any, {
-          quiet: true,
-          onResult: reportParentActivation,
-        });
-      } catch (_e) {
-        void _e;
+      if (!directorRoot) {
+        try {
+          // `quiet: true` only suppresses this call's own standalone
+          // `Workflow <mode>: model → …` info line: the report below still
+          // appends the durable entry, and the activation notice carries it.
+          await applyModeModel(ctx as any, {
+            quiet: true,
+            onResult: reportParentActivation,
+          });
+        } catch (_e) {
+          void _e;
+        }
       }
       // The profile's Default-mode model is mirrored as the saved default even
       // while a role mode is active — it is what the next session starts on.
@@ -5215,21 +6402,30 @@ export default function workflowExtension(
     // It runs BEFORE the notice so its applied model is part of that one
     // notice; `quietInfo` only drops the lines the caller folds here, while
     // `quiet` still suppresses its warnings in a quiet activation.
-    const live = await reconcileLiveRoleModels(ctx, {
-      quiet: opts?.quiet,
-      quietInfo: true,
-      reason: "profile",
-    });
-    if (live.builder?.changed && live.builder.model)
-      extras.push(liveBuilderSwitchLine(live.builder.model, "profile"));
-    if (live.builder?.settling)
-      extras.push(
-        "The Build child is already finishing; the next child will use the updated model.",
-      );
-    if (live.reviewer?.changed && live.reviewer.model)
-      extras.push(liveReviewerSwitchLine(live.reviewer.model, "profile"));
-    const directorChildSwitch = await reconcileDirectorChildModel();
-    if (directorChildSwitch.text) extras.push(directorChildSwitch.text);
+    if (!directorRoot) {
+      const live = await reconcileLiveRoleModels(ctx, {
+        quiet: opts?.quiet,
+        quietInfo: true,
+        reason: "profile",
+      });
+      if (live.builder?.changed && live.builder.model)
+        extras.push(liveBuilderSwitchLine(live.builder.model, "profile"));
+      if (live.builder?.settling)
+        extras.push(
+          "The Build child is already finishing; the next child will use the updated model.",
+        );
+      if (live.reviewer?.changed && live.reviewer.model)
+        extras.push(liveReviewerSwitchLine(live.reviewer.model, "profile"));
+    } else {
+      if (selectionOutcome?.lines.length)
+        extras.push(...selectionOutcome.lines);
+      if (selectionOutcome?.warnings.length && !opts?.quiet) {
+        ctx.ui.notify(
+          `Profile activation left some sessions unchanged:\n${selectionOutcome.warnings.join("\n")}`,
+          "warning",
+        );
+      }
+    }
     if (!opts?.quiet) {
       let summary = activeProfileName
         ? profileActivationSummary(activeProfileName)
@@ -12881,6 +14077,11 @@ export default function workflowExtension(
           : (directorRun ?? null)),
       directorDelegation: directorDelegationState ?? null,
       directorMemory: directorMemory ?? null,
+      // Root-owned tree model/role selection (bounded snapshot). Children carry
+      // it on their own branch entry and never write a parent selection.
+      ...(isChildSession()
+        ? {}
+        : { directorSelection: directorSelection ?? null }),
       // Planner↔Reviewer negotiation: round counter, pending/settled flags and
       // the response set. A pending turn cannot survive a reload (its follow-up
       // and appendix snapshot are gone), so restore clears it and says so.
@@ -13117,6 +14318,14 @@ export default function workflowExtension(
       await applyModeModel(ctx, opts);
     } catch (_e) {
       void _e;
+    }
+    if (isDirectorTreeRoot()) {
+      try {
+        ensureDirectorRootSelectionSync("launch");
+        await queueDirectorSelectionReconcile();
+      } catch (_e) {
+        void _e;
+      }
     }
     updateStatus(ctx);
     persistState();
@@ -18270,20 +19479,42 @@ export default function workflowExtension(
           persistModelDefault(ctx as any, role.model, "role-default", {
             onInfo: (m) => extras.push(m),
           });
-          // The Builder role drives the live child: apply it now as well.
-          // `quietInfo` only drops the lines folded below; warnings stay.
-          const live = await reconcileLiveRoleModels(ctx as any, {
-            quietInfo: true,
-            reason: "role",
-          });
-          if (live.builder?.changed && live.builder.model)
-            extras.push(liveBuilderSwitchLine(live.builder.model, "role"));
-          if (live.builder?.settling)
-            extras.push(
-              "The Build child is already finishing; the next child will use the updated model.",
-            );
-          if (live.reviewer?.changed && live.reviewer.model)
-            extras.push(liveReviewerSwitchLine(live.reviewer.model, "role"));
+          if (isDirectorTreeRoot()) {
+            directorSelectionOverride = undefined;
+            const masked =
+              activeProfileName &&
+              resolveActiveProfile()?.roles?.[
+                role.name as keyof Profile["roles"]
+              ];
+            if (masked) {
+              extras.push(
+                `Profile ⚡ ${activeProfileName} overrides role ${role.name}; /profile edit ${activeProfileName} to change what runs.`,
+              );
+            }
+            const outcome = await applyRootDirectorSelection("role-edit", {
+              override: undefined,
+            });
+            extras.push(...outcome.lines);
+            if (outcome.warnings.length > 0) {
+              ctx.ui.notify(
+                `Role change left some sessions unchanged:\n${outcome.warnings.join("\n")}`,
+                "warning",
+              );
+            }
+          } else {
+            const live = await reconcileLiveRoleModels(ctx as any, {
+              quietInfo: true,
+              reason: "role",
+            });
+            if (live.builder?.changed && live.builder.model)
+              extras.push(liveBuilderSwitchLine(live.builder.model, "role"));
+            if (live.builder?.settling)
+              extras.push(
+                "The Build child is already finishing; the next child will use the updated model.",
+              );
+            if (live.reviewer?.changed && live.reviewer.model)
+              extras.push(liveReviewerSwitchLine(live.reviewer.model, "role"));
+          }
           ctx.ui.notify(composeActivationNotice(base, extras), "info");
         }
         return;
@@ -18384,11 +19615,24 @@ export default function workflowExtension(
             });
           }
         }
-        if (workflowMode) {
+        if (isDirectorTreeRoot()) {
+          const outcome = await applyRootDirectorSelection(
+            roleConfig.activeRole ? "role-use" : "role-auto",
+            {
+              override: roleConfig.activeRole
+                ? { routing: { kind: "role", role: roleConfig.activeRole } }
+                : undefined,
+            },
+          );
+          extras.push(...outcome.lines);
+          if (outcome.warnings.length > 0) {
+            ctx.ui.notify(
+              `Role routing left some sessions unchanged:\n${outcome.warnings.join("\n")}`,
+              "warning",
+            );
+          }
+        } else if (workflowMode) {
           try {
-            // `quiet: true` drops the primitive's own line; the report is folded
-            // below instead. The applied thinking is read from `lastModeSwitch`
-            // because `applyThinkingForModel` clamps the level to the model.
             let report: ModelSwitchReport | undefined;
             await applyModeModel(ctx as any, {
               quiet: true,
@@ -18412,9 +19656,6 @@ export default function workflowExtension(
             void _e;
           }
         }
-        // /role use never reconciles the live owners: they do not resolve
-        // through activeRole. One notice, and only for a saved change (the
-        // failed-save warning above is the whole report in that case).
         if (saved) ctx.ui.notify(composeActivationNotice(base, extras), "info");
         return;
       }
@@ -18904,14 +20145,24 @@ export default function workflowExtension(
             saveProfiles(profilesConfig, "user");
             // Keep workflow.defaultProfile pointing at the profile it names.
             retargetDefaultProfile(ctx, oldName, profile.name);
-            ctx.ui.notify(`Profile renamed → ⚡ ${profile.name}.`, "info");
           } catch (e: any) {
             ctx.ui.notify(
               `Renamed in memory but file save failed: ${String(e?.message || e)}`,
               "warning",
             );
           }
+          const extras: string[] = [];
+          if (wasActive) {
+            const refreshed = await refreshDirectorSelectionAfterProfileChange({
+              ctx: ctx as any,
+            });
+            extras.push(...refreshed.lines);
+          }
           updateStatus(ctx as any);
+          ctx.ui.notify(
+            composeActivationNotice(`Profile renamed → ⚡ ${profile.name}.`, extras),
+            "info",
+          );
         }
         return;
       }
@@ -18947,11 +20198,13 @@ export default function workflowExtension(
             "warning",
           );
         }
-        if (wasActive && workflowMode) {
+        if (wasActive && isDirectorTreeRoot()) {
+          const refreshed = await refreshDirectorSelectionAfterProfileChange({
+            ctx: ctx as any,
+          });
+          extras.push(...refreshed.lines);
+        } else if (wasActive && workflowMode) {
           try {
-            // `quiet: true` drops the primitive's own line; the report is
-            // folded below instead. The applied thinking is read from
-            // `lastModeSwitch` because `applyThinkingForModel` clamps it.
             let report: ModelSwitchReport | undefined;
             await applyModeModel(ctx as any, {
               quiet: true,
@@ -19651,6 +20904,12 @@ export default function workflowExtension(
           onInfo: (m) => extras.push(m),
         });
       }
+      if (activeProfileName?.toLowerCase() === profile.name.toLowerCase()) {
+        const refreshed = await refreshDirectorSelectionAfterProfileChange({
+          ctx: ctx as any,
+        });
+        extras.push(...refreshed.lines);
+      }
       ctx.ui.notify(composeActivationNotice(base, extras), "info");
     }
     return "completed";
@@ -19837,13 +21096,32 @@ export default function workflowExtension(
         p.name = check.value;
         if (wasActive) activeProfileName = p.name;
         invalidateEffectiveRoles();
+        const renameExtras: string[] = [];
         const savedOk = persistAndNotify(
           `Profile renamed → ⚡ ${p.name}${
             wasActive ? " (still active in this session)" : ""
           }`,
+          { silent: true },
         );
         // Keep workflow.defaultProfile pointing at the profile it names.
         if (savedOk) retargetDefaultProfile(ctx as any, previousName, p.name);
+        if (savedOk && wasActive) {
+          const refreshed = await refreshDirectorSelectionAfterProfileChange({
+            ctx: ctx as any,
+          });
+          renameExtras.push(...refreshed.lines);
+        }
+        if (savedOk) {
+          ctx.ui.notify(
+            composeActivationNotice(
+              `Profile renamed → ⚡ ${p.name}${
+                wasActive ? " (still active in this session)" : ""
+              }`,
+              renameExtras,
+            ),
+            "info",
+          );
+        }
         return;
       }
 
@@ -19886,11 +21164,13 @@ export default function workflowExtension(
           clearDefaultProfileIfDeleted(ctx as any, p.name, {
             onInfo: (m) => extras.push(m),
           });
-        if (savedOk && wasActive && workflowMode) {
+        if (savedOk && wasActive && isDirectorTreeRoot()) {
+          const refreshed = await refreshDirectorSelectionAfterProfileChange({
+            ctx: ctx as any,
+          });
+          extras.push(...refreshed.lines);
+        } else if (savedOk && wasActive && workflowMode) {
           try {
-            // `quiet: true` drops the primitive's own line; the report is
-            // folded below instead. The applied thinking is read from
-            // `lastModeSwitch` because `applyThinkingForModel` clamps it.
             let report: ModelSwitchReport | undefined;
             await applyModeModel(ctx as any, {
               quiet: true,
@@ -19981,14 +21261,23 @@ export default function workflowExtension(
         ensureRoleConfig(targetCwd);
         ensureProfilesConfig(targetCwd);
         updateStatus(ctx as any);
-        if (workflowMode) {
+        const retargetExtras: string[] = [];
+        if (isDirectorTreeRoot()) {
+          const refreshed = await refreshDirectorSelectionAfterProfileChange({
+            ctx: ctx as any,
+          });
+          retargetExtras.push(...refreshed.lines);
+        } else if (workflowMode) {
           try {
             await applyModeModel(ctx as any);
           } catch (_e) {
             void _e;
           }
         }
-        ctx.ui.notify(`${summary}\n\nScope: ${scope}.`, "info");
+        ctx.ui.notify(
+          composeActivationNotice(`${summary}\n\nScope: ${scope}.`, retargetExtras),
+          "info",
+        );
         return;
       }
 
@@ -21346,6 +22635,16 @@ export default function workflowExtension(
       ...(sessionLineage?.milestoneRef
         ? { milestoneRef: sessionLineage.milestoneRef }
         : {}),
+      ...((directorSelection?.profile ??
+        activeProfileName ??
+        sessionLineage?.profile) === undefined
+        ? {}
+        : {
+            profile:
+              directorSelection?.profile ??
+              activeProfileName ??
+              sessionLineage?.profile,
+          }),
       createdAt: Date.now(),
     };
     const baseManager = prepared.sessionManager;
@@ -24624,6 +25923,16 @@ export default function workflowExtension(
     if (controller.state().phase === "question_pending") {
       const refusal = await ownerResumeRefusal();
       if (refusal) return ownerRefusalResult(refusal);
+      const selectionReconciled = await reconcileDirectorChildModel();
+      if (!selectionReconciled.ok) {
+        return {
+          ok: false,
+          code: "model_switch_refused",
+          text:
+            selectionReconciled.text ??
+            "The Director child model could not be switched before resume.",
+        };
+      }
       const restored = controller.markResumed();
       if (!restored.ok) return { ok: false, code: "state", text: restored.error };
       releaseTreeScopes(directorTreeControl, plan.scopes);
@@ -24699,6 +26008,19 @@ export default function workflowExtension(
       retainedDescendant;
     const refusal = await ownerResumeRefusal();
     if (refusal) return ownerRefusalResult(refusal);
+    // Reconcile the latest root selection before the warm/waiting resume. A
+    // refusal keeps the paused child and its recorded route; never resume on
+    // an unverified switch.
+    const selectionReconciled = await reconcileDirectorChildModel();
+    if (!selectionReconciled.ok) {
+      return {
+        ok: false,
+        code: "model_switch_refused",
+        text:
+          selectionReconciled.text ??
+          "The Director child model could not be switched before resume.",
+      };
+    }
     if (
       waitingRestore &&
       waitingAttemptId !== undefined &&
@@ -26680,7 +28002,8 @@ export default function workflowExtension(
   /** Attach this child's reader to its stamped lease, if it has one. */
   function attachNestedRunPortForSession(ctx: unknown): void {
     const role = nestedRoleForThisInstance();
-    if (!role) return;
+    const childRole = childRoleNow();
+    if (!role && !childRole) return;
     const manager = (ctx as { sessionManager?: unknown } | undefined)
       ?.sessionManager;
     const lease = readNestedRunLease(manager);
@@ -26688,63 +28011,95 @@ export default function workflowExtension(
     nestedRunManager = manager;
     if (role === "orchestrator") {
       attachNestedRunReader(lease, () => nestedRunStateSnapshot());
-      // The Director claims this owner control through our lease: topology
-      // self deliberately carries no control, so the parent cannot park our
-      // automatic-wake owner or re-arm it otherwise.
-      publishNestedRunControl(lease, {
-        pause: async () => {
-          if (nestedOwnerPaused) {
-            return {
-              ok: true,
-              status: "noop",
-              reason: "the nested owner is already paused",
-            };
-          }
-          nestedOwnerPaused = true;
-          orchestratorContinuity?.park("owner-paused");
-          return { ok: true, status: "settled" };
-        },
-        resume: async () => {
-          if (!nestedOwnerPaused) {
-            return {
-              ok: true,
-              status: "noop",
-              reason: "the nested owner is not paused",
-            };
-          }
-          const parked = orchestratorContinuity?.parked();
-          if (parked) {
-            const run = orchestratorRun;
-            const row = run?.rows.find(
-              (candidate) => candidate.ref === parked.key.rowRef,
-            );
-            const latest = row ? latestAttempt(row) : undefined;
-            const currentFingerprint = continuityFingerprint() ?? "none";
-            const valid =
-              run !== undefined &&
-              row !== undefined &&
-              parked.key.runId === run.runId &&
-              parked.key.attemptId === (latest?.attemptId ?? "none") &&
-              parked.key.revision === row.revision &&
-              parked.fingerprint === currentFingerprint;
-            if (valid) {
-              nestedOwnerPaused = false;
-              orchestratorContinuity?.resumeParked();
-            } else {
-              orchestratorContinuity?.cancel();
-              nestedOwnerPaused = false;
-            }
-          } else {
-            nestedOwnerPaused = false;
-          }
-          return { ok: true, status: "resumed" };
-        },
-      });
     }
+    // The Director claims this owner control through our lease: topology
+    // self deliberately carries no control, so the parent cannot park our
+    // automatic-wake owner, re-arm it or change the tree selection otherwise.
+    const lifecycle = directorSelectionLifecycle;
+    const select = async (selection: DirectorSelectionSnapshot) => {
+      if (!isNestedRunLeaseActive(lease) || lifecycle !== directorSelectionLifecycle) {
+        return {
+          ok: false,
+          role: childRole,
+          revision: selection.revision,
+          changed: false,
+          outcome: "refused" as const,
+          error: "the child selection handle is revoked or stale",
+        };
+      }
+      const result = await applySelectionInManagedChild(selection);
+      if (!isNestedRunLeaseActive(lease) || lifecycle !== directorSelectionLifecycle) {
+        return {
+          ok: false,
+          role: childRole,
+          revision: selection.revision,
+          changed: false,
+          outcome: "refused" as const,
+          error: "the child lifetime changed while applying the selection",
+        };
+      }
+      return result;
+    };
+    publishNestedRunControl(lease, {
+      select,
+      ...(role === "orchestrator"
+        ? {
+            pause: async () => {
+              if (nestedOwnerPaused) {
+                return {
+                  ok: true,
+                  status: "noop",
+                  reason: "the nested owner is already paused",
+                };
+              }
+              nestedOwnerPaused = true;
+              orchestratorContinuity?.park("owner-paused");
+              return { ok: true, status: "settled" };
+            },
+            resume: async () => {
+              if (!nestedOwnerPaused) {
+                return {
+                  ok: true,
+                  status: "noop",
+                  reason: "the nested owner is not paused",
+                };
+              }
+              const parked = orchestratorContinuity?.parked();
+              if (parked) {
+                const run = orchestratorRun;
+                const row = run?.rows.find(
+                  (candidate) => candidate.ref === parked.key.rowRef,
+                );
+                const latest = row ? latestAttempt(row) : undefined;
+                const currentFingerprint = continuityFingerprint() ?? "none";
+                const valid =
+                  run !== undefined &&
+                  row !== undefined &&
+                  parked.key.runId === run.runId &&
+                  parked.key.attemptId === (latest?.attemptId ?? "none") &&
+                  parked.key.revision === row.revision &&
+                  parked.fingerprint === currentFingerprint;
+                if (valid) {
+                  nestedOwnerPaused = false;
+                  orchestratorContinuity?.resumeParked();
+                } else {
+                  orchestratorContinuity?.cancel();
+                  nestedOwnerPaused = false;
+                }
+              } else {
+                nestedOwnerPaused = false;
+              }
+              return { ok: true, status: "resumed" };
+            },
+          }
+        : {}),
+    });
     nestedRunLease = lease;
-    // Publish THIS instance's own topology (itself + owned direct children).
-    // The reader samples live state, so no phase change needs to republish.
-    publishNestedRunTopology(lease, () => nestedTopologySnapshot(role, lease));
+    if (role) {
+      // Publish THIS instance's own topology (itself + owned direct children).
+      // The reader samples live state, so no phase change needs to republish.
+      publishNestedRunTopology(lease, () => nestedTopologySnapshot(role, lease));
+    }
   }
 
   /** This instance's managed role, when it is a Director child. */
@@ -28881,12 +30236,12 @@ export default function workflowExtension(
     if (!owner) {
       return { ok: false, code: "unavailable", text: "No live session context." };
     }
-    const model = owner.model ?? owner.modelRegistry?.current?.();
+    const model = directorRoleLaunchModel("planner", owner);
     if (!model) {
       return {
         ok: false,
         code: "model",
-        text: "No current model is available for the Planner.",
+        text: "No Planner model is configured for this Director tree.",
       };
     }
     const rootSessionId =
@@ -29065,7 +30420,8 @@ export default function workflowExtension(
         ? {}
         : { planPathHint: input.planPathHint }),
       reviewRequired: run.reviewRequired ?? reviewEnabled(),
-      profile: activeProfileName ?? undefined,
+      profile: directorSelection?.profile ?? activeProfileName ?? undefined,
+      ...(directorSelection ? { selection: directorSelection } : {}),
       ...(directorMemory
         ? {
             memoryBrief: buildMemoryBrief(directorMemory, {
@@ -30186,12 +31542,12 @@ export default function workflowExtension(
           };
         }
       }
-      const model = owner.model ?? owner.modelRegistry?.current?.();
+      const model = directorRoleLaunchModel("orchestrator", owner);
       if (!model) {
         return {
           ok: false,
           code: "model",
-          text: "No current model is available for the Orchestrator.",
+          text: "No Orchestrator model is configured for this Director tree.",
         };
       }
       const approved =
@@ -30400,7 +31756,8 @@ export default function workflowExtension(
         ...(row.recoveryBrief === undefined
           ? {}
           : { recoveryBrief: row.recoveryBrief }),
-        profile: activeProfileName ?? undefined,
+        profile: directorSelection?.profile ?? activeProfileName ?? undefined,
+        ...(directorSelection ? { selection: directorSelection } : {}),
       });
       if (!dispatched.ok) {
         prepared.release("failed");
@@ -33609,6 +34966,22 @@ export default function workflowExtension(
         );
       }
       if (lineageRead.ok || (childRead !== undefined && childRead.ok)) {
+        // Inherited tree selection: the latest valid selection entry on this
+        // child's own branch (backward-compatible: older v1 lineages have none
+        // and fall back to their profile / launch model).
+        const inheritedSelection = readDirectorSelectionFromBranch(early);
+        if (inheritedSelection) {
+          directorSelection = normalizeSelectionForLocal(inheritedSelection);
+          directorSelectionRevision = Math.max(
+            directorSelectionRevision,
+            inheritedSelection.revision,
+          );
+          directorSelectionAppliedRevision = inheritedSelection.revision;
+          directorSelectionOverride = inheritedSelection.override;
+          activeProfileName = inheritedSelection.profile;
+          profileExplicit = inheritedSelection.profileExplicit;
+          invalidateEffectiveRoles();
+        }
         const childSessionId =
           typeof (ctx.sessionManager as any).getSessionId === "function"
             ? String((ctx.sessionManager as any).getSessionId())
@@ -34015,6 +35388,35 @@ export default function workflowExtension(
               }
             } catch (_e) {
               void _e;
+            }
+            // Restore the root's latest valid tree selection. An explicit
+            // profile/none choice (or an explicit routing/thinking override)
+            // survives reload; a default-seeded entry re-derives from the
+            // current default profile below instead of pinning stale roles.
+            if (!isChildSession()) {
+              const rawSelection = (d as any).directorSelection;
+              if (rawSelection === null) {
+                directorSelection = undefined;
+                directorSelectionOverride = undefined;
+                directorSelectionAppliedRevision = -1;
+              } else if (rawSelection !== undefined) {
+                const parsed = parseDirectorSelection(rawSelection);
+                if (
+                  parsed.ok &&
+                  (parsed.value.profileExplicit || parsed.value.override)
+                ) {
+                  directorSelection = normalizeSelectionForLocal(parsed.value);
+                  directorSelectionRevision = Math.max(
+                    directorSelectionRevision,
+                    parsed.value.revision,
+                  );
+                  directorSelectionAppliedRevision = parsed.value.revision;
+                  directorSelectionOverride = parsed.value.override;
+                  activeProfileName = parsed.value.profile;
+                  profileExplicit = parsed.value.profileExplicit;
+                  invalidateEffectiveRoles();
+                }
+              }
             }
             if (
               (d as any).lastModeSwitch &&
@@ -34511,6 +35913,7 @@ export default function workflowExtension(
     // The session is going away: queued transitions must observe a stale
     // lifetime and stop before persisting/publishing with this context.
     modeSessionGeneration += 1;
+    directorSelectionLifecycle += 1;
     todoChildLaunchClaim = undefined;
     // The external plan-mode bridge is owned by this session lifetime; drop it
     // so a reload starts with zero listeners and no duplicate subscriptions.
@@ -40214,70 +41617,47 @@ export default function workflowExtension(
     const child = directorChildSession;
     const state = directorChild?.state();
     if (!child || state === undefined) return { ok: true, changed: false };
-    if (state.phase === "starting" || state.phase === "running") {
+    if (!directorSelection) {
+      // Reconcile before every resume/recovery even when no new gesture
+      // happened in this lifetime: the root still owns a selection.
+      const built = buildRootDirectorSelection("launch");
+      if (built.ok) {
+        directorSelection = built.selection;
+        directorSelectionRevision = Math.max(
+          directorSelectionRevision,
+          built.selection.revision,
+        );
+        directorSelectionOverride = built.selection.override;
+        invalidateEffectiveRoles();
+      }
+    }
+    if (!directorSelection) {
+      return { ok: true, changed: false };
+    }
+    const result = await reconcileSelectionOnDirectChild(directorSelection);
+    if (!result) return { ok: true, changed: false };
+    if (!result.ok) {
+      return {
+        ok: false,
+        changed: false,
+        text: `Director child model switch refused: keeping ${result.from ?? "current"} (${result.error ?? "unknown error"}).`,
+      };
+    }
+    if (result.outcome === "applied") {
+      return {
+        ok: true,
+        changed: true,
+        text: `Director child (${result.role ?? state.kind}): model → ${selectionModelLabel(result.applied ?? result.requested)}`,
+      };
+    }
+    if (result.outcome === "pending" || result.outcome === "finishing") {
       return {
         ok: true,
         changed: false,
-        text: `Director child (${state.kind}) is mid-turn; its model switches on the next /director resume.`,
+        text: `Director child (${result.role ?? state.kind}) will use the selection at its next eligible request (${result.outcome === "finishing" ? "finishing" : result.reason ?? "pending"}).`,
       };
     }
-    const switchable = child as {
-      setModel?: (
-        provider: string,
-        id: string,
-        thinking?: string,
-      ) => Promise<
-        | { ok: true; model: { provider: string; id: string; thinking?: string } }
-        | { ok: false; error: string }
-      >;
-      currentModel?: () =>
-        | { provider: string; id: string; thinking?: string }
-        | undefined;
-    };
-    const setModel = switchable.setModel;
-    const currentModel = switchable.currentModel;
-    if (setModel === undefined) {
-      return {
-        ok: false,
-        changed: false,
-        text: "The retained Director child cannot switch models; /director resume will use the profile at reopen.",
-      };
-    }
-    const plan = resolveDirectorChildModelPlan({
-      kind: state.kind,
-      roleModel: getEffectiveRole(state.kind)?.model,
-      fallbackModel: lastKnownModel,
-      lookupLimits: (ref) => registryLimitsFor(ref),
-    });
-    if (!plan.ok) return { ok: false, changed: false, text: plan.error };
-    const current = currentModel?.();
-    const wanted = `${plan.launch.provider}/${plan.launch.id}`;
-    const kept =
-      current === undefined ? "current" : `${current.provider}/${current.id}`;
-    if (
-      current !== undefined &&
-      current.provider === plan.launch.provider &&
-      current.id === plan.launch.id
-    ) {
-      return { ok: true, changed: false };
-    }
-    const switched = await setModel(
-      plan.launch.provider,
-      plan.launch.id,
-      plan.launch.thinking,
-    );
-    if (!switched.ok) {
-      return {
-        ok: false,
-        changed: false,
-        text: `Director child model switch refused: keeping ${kept} (${switched.error}).`,
-      };
-    }
-    return {
-      ok: true,
-      changed: true,
-      text: `Director child (${state.kind}): model → ${wanted}`,
-    };
+    return { ok: true, changed: false };
   }
 
   /** Provider-catalogue limits for a model that is not the live session model. */
@@ -40810,6 +42190,7 @@ export default function workflowExtension(
             : {}),
           sessionId: input.sessionId,
           perf: perfRecorder,
+          ...(directorSelection ? { selection: directorSelection } : {}),
           ...(worktree ? { sessionManager: worktree.sessionManager } : {}),
           onDispose: () => {
             // Generic teardown releases resources only. The authoritative row
@@ -43208,8 +44589,46 @@ export default function workflowExtension(
       suppressed: persistSuppressed,
     });
     if (selection.auditRestore) auditSuppressedRestore(selected);
-    if (!selection.persist) return;
     const model: any = event.model;
+    // An explicit operator model pick (not a restore, not our own switch, not
+    // a child-specific gesture) is a tree-wide routing override for the
+    // Director tree: preserve each role's thinking where the model supports it.
+    if (
+      selection.kind === "user" &&
+      directorSelectionApplyDepth === 0 &&
+      !persistSuppressed &&
+      isDirectorTreeRoot() &&
+      typeof model?.provider === "string" &&
+      typeof model?.id === "string" &&
+      model.provider &&
+      model.id
+    ) {
+      const override: DirectorSelectionOverride = {
+        ...(directorSelectionOverride?.thinking
+          ? { thinking: directorSelectionOverride.thinking }
+          : {}),
+        routing: { kind: "model", provider: model.provider, id: model.id },
+      };
+      const outcome = await applyRootDirectorSelection("model-select", {
+        override,
+      });
+      if (outcome.lines.length > 0) {
+        ctx.ui.notify(
+          composeActivationNotice(
+            `Director tree → ${model.provider}/${model.id}`,
+            outcome.lines,
+          ),
+          "info",
+        );
+      }
+      if (outcome.warnings.length > 0) {
+        ctx.ui.notify(
+          `Director selection left some sessions unchanged:\n${outcome.warnings.join("\n")}`,
+          "warning",
+        );
+      }
+    }
+    if (!selection.persist) return;
     if (!model?.provider || !model?.id) return;
     let thinking: string | undefined;
     try {
@@ -43228,6 +44647,45 @@ export default function workflowExtension(
     // Same boundary as `model_select`: a Build child's thinking level is applied
     // by the parent's live switch and must never become the global default.
     if (isChildSession()) return;
+    // An explicit operator thinking choice applies across the Director tree,
+    // clamped per model. SDK thinking changes caused by switching the model
+    // (our suppressed internal switches) are never operator gestures.
+    const explicitLevel =
+      typeof (event as any).level === "string"
+        ? (event as any).level
+        : undefined;
+    if (
+      explicitLevel &&
+      isValidThinkingLevel(explicitLevel) &&
+      !persistSuppressed &&
+      directorSelectionApplyDepth === 0 &&
+      isDirectorTreeRoot()
+    ) {
+      const override: DirectorSelectionOverride = {
+        ...(directorSelectionOverride?.routing
+          ? { routing: directorSelectionOverride.routing }
+          : {}),
+        thinking: explicitLevel,
+      };
+      const outcome = await applyRootDirectorSelection("thinking-select", {
+        override,
+      });
+      if (outcome.lines.length > 0) {
+        ctx.ui.notify(
+          composeActivationNotice(
+            `Director tree thinking → ${explicitLevel}`,
+            outcome.lines,
+          ),
+          "info",
+        );
+      }
+      if (outcome.warnings.length > 0) {
+        ctx.ui.notify(
+          `Director thinking selection left some sessions unchanged:\n${outcome.warnings.join("\n")}`,
+          "warning",
+        );
+      }
+    }
     // Only the Default-mode model's thinking is a default. A role model's
     // level belongs to that role (roles.json / profiles.json), so persisting
     // it here would corrupt the next session's default.

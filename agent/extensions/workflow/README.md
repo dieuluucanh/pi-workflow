@@ -854,7 +854,10 @@ change to the applied model so every surface names what actually runs. A
 
 Each activation appends **exactly one** display-only `workflow-model-switch`
 entry per owner: `{scope, role, from, to, ok, changed, at}` plus `error` or
-`reason` when applicable. `role` mirrors `scope` for older readers, and the
+`reason` when applicable. Director-tree entries additionally carry `outcome`
+(`applied`, `unchanged`, `pending`, `finishing` or `refused`), `revision`,
+`ownerRole`, optional `ownerSessionId`, `requested` and `applied` so a
+consolidated notice never claims an unverified switch. `role` mirrors `scope` for older readers, and the
 entry has a Desktop timeline renderer. **The entry writer never notifies.**
 Each activation, role, delete and editor command emits **exactly one** info
 notice, and it is emitted after every durable entry has been written: the
@@ -881,6 +884,35 @@ child emits only its own `scope: "child"` entry — no parent, reviewer or
 builder-child entry, and no default-model-skip entry — and has no channel back
 to the parent's settings or transcript. The parent alone decides the profile
 and model with which **new** children launch.
+
+**Director tree selection.** A Director root owns one bounded selection
+snapshot (profile choice, effective provider/model/thinking per role, optional
+tree-wide override, monotonic revision). It is resolved from the same base
+roles, profile overlay and override for fresh launch, preview, live change and
+recovery, and is distributed to the retained Planner/Orchestrator through
+its owner lease; that owner pushes it to its own Builder or Reviewer via its
+controller. Each session keeps its actual role, permissions and tool policy.
+
+- Activating a profile, choosing `none`, editing/renaming/deleting the active
+  profile or retargeting its provider refreshes the tree; editing an inactive
+  profile or only changing the future default leaves the tree alone. Explicit
+  `none` survives reload even with a configured default profile.
+- `/role set` refreshes the role map (and explains when the active profile
+  masks the change); `/role use X` routes every role to X's effective model and
+  thinking; `/role use auto` clears forced routing.
+- An explicit `/model`/picker/cycle override preserves each role's thinking
+  where supported and clamps it to the chosen model; an explicit thinking
+  choice applies the level across the tree, clamped per model. SDK thinking
+  events caused by switching the model are never treated as operator intent.
+- Live changes never abort, restart or re-prompt a session. The in-flight
+  request finishes on the old model and the next eligible request (including
+  the first request after a pause/resume or inside an ongoing tool loop) uses
+  the new selection. A waiting coordinator is eligible; a settling child
+  starts its successor on the latest revision. Rapid A → B → C changes are
+  serialized by ascending revision so stale late completions cannot win.
+- Refusals (registry miss, missing auth, unsupported SDK) report the affected
+  session and retained route, keep the desired selection for later
+  reconciliation, and never write child choices to global defaults.
 
 **Picker keys**: `/profile` and `/role` are fuzzy-filterable — start typing to narrow models by `provider/id` or display name (e.g. `flash`, `open/beam`, `muse spark`) and profiles by name, marker, description or one of their models. `↑`/`↓` navigate, `Enter` selects/commits (inert when nothing matches), `Tab`/`←`/`→` switch role tabs, and `Ctrl+O` toggles scoped ↔ all while keeping the filter. `Esc` (or `Ctrl+C`) clears a non-empty filter first; a second press backs out or cancels. A completed `/profile` action closes the overlay; Esc-cancel, a failed save and the action menu's Back keep the profile list open, with its filter remembered.
 

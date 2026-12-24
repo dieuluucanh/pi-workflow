@@ -46,6 +46,10 @@ import {
   revokeNestedRunPort,
   type NestedRunPortLease,
 } from "./director-nested-run-port.ts";
+import {
+  writeDirectorSelectionEntry,
+  type DirectorSelectionSnapshot,
+} from "./director-selection.ts";
 import { randomUUID } from "node:crypto";
 import {
   checkReviewerProviderAuth,
@@ -375,6 +379,8 @@ export interface CreateOrchestratorChildInput {
   loadSdk?: () => Promise<unknown>;
   /** Optional, default-off recorder forwarded to the child bootstrap only. */
   perf?: PerfRecorder;
+  /** Root model/role selection inherited at launch. */
+  selection?: DirectorSelectionSnapshot;
 }
 
 export interface CreateOrchestratorChildResult {
@@ -492,6 +498,14 @@ export async function createOrchestratorBuildChild(
           appendCustomEntry?: (customType: string, data?: unknown) => unknown;
         }).appendCustomEntry?.(ORCHESTRATOR_CHILD_ENTRY, input.context);
       }
+      if (input.selection) {
+        writeDirectorSelectionEntry(
+          manager as {
+            appendCustomEntry(customType: string, data?: unknown): string;
+          },
+          input.selection,
+        );
+      }
       return manager;
     },
     sessionId: buildSessionId,
@@ -606,6 +620,8 @@ export interface CreateWorkflowChildInput {
   loadSdk?: () => Promise<unknown>;
   /** Builder only: the validated row contract. */
   context?: OrchestratorChildContext;
+  /** Root model/role selection inherited at launch/resume. */
+  selection?: DirectorSelectionSnapshot;
 }
 
 /**
@@ -642,6 +658,9 @@ export async function createWorkflowChild(
       ...(input.resume === undefined ? {} : { resume: input.resume }),
       ...(input.onDispose === undefined ? {} : { onDispose: input.onDispose }),
       ...(input.loadSdk === undefined ? {} : { loadSdk: input.loadSdk }),
+      ...(input.selection === undefined
+        ? {}
+        : { selection: input.selection }),
       sessionManager: (sdk, sessionId) => {
         const manager = input.sessionManager
           ? input.sessionManager(sdk, sessionId)
@@ -654,6 +673,14 @@ export async function createWorkflowChild(
           },
           input.lineage,
         );
+        if (input.selection) {
+          writeDirectorSelectionEntry(
+            manager as {
+              appendCustomEntry(customType: string, data?: unknown): string;
+            },
+            input.selection,
+          );
+        }
         return manager;
       },
     });
@@ -731,6 +758,14 @@ export async function createWorkflowChild(
             appendCustomEntry(customType: string, data?: unknown): string;
           },
           input.lineage,
+        );
+      }
+      if (input.selection) {
+        writeDirectorSelectionEntry(
+          manager as {
+            appendCustomEntry(customType: string, data?: unknown): string;
+          },
+          input.selection,
         );
       }
       return manager;

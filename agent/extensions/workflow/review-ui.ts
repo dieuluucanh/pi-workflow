@@ -119,6 +119,12 @@ export interface ModelSwitchEntryData {
   changed?: boolean;
   error?: string;
   reason?: string;
+  outcome?: string;
+  revision?: number;
+  ownerRole?: string;
+  ownerSessionId?: string;
+  requested?: string;
+  applied?: string;
   at?: number;
 }
 
@@ -416,9 +422,32 @@ export function formatModelSwitchEntry(
   const changed = data?.changed === true;
   const color: ThemeColor = !ok ? "warning" : changed ? "accent" : "muted";
   const title = theme.fg(color, theme.bold("▌ MODEL SWITCH"));
-  let detail = `${owner}: ${from} → ${to}`;
-  if (!ok) detail += " refused";
-  else if (!changed) detail += " (unchanged)";
+  const ownerRole =
+    typeof data?.ownerRole === "string" && data.ownerRole
+      ? data.ownerRole
+      : owner;
+  const appliedLabel =
+    typeof data?.applied === "string" && data.applied
+      ? data.applied
+      : to;
+  let detail = `${ownerRole}: ${from} → ${appliedLabel}`;
+  if (typeof data?.outcome === "string" && data.outcome) {
+    detail += ` [${data.outcome}]`;
+  } else if (!ok) {
+    detail += " refused";
+  } else if (!changed) {
+    detail += " (unchanged)";
+  }
+  if (typeof data?.revision === "number") {
+    detail += ` r${data.revision}`;
+  }
+  if (
+    typeof data?.ownerSessionId === "string" &&
+    data.ownerSessionId &&
+    data.ownerSessionId !== ownerRole
+  ) {
+    detail += ` · ${data.ownerSessionId}`;
+  }
   if (typeof data?.error === "string" && data.error) {
     detail += ` — ${data.error}`;
   } else if (typeof data?.reason === "string" && data.reason) {

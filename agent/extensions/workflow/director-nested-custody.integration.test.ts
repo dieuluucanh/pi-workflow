@@ -71,6 +71,19 @@ interface HostedChild {
   settleMode: "auto" | "manual" | "suppress" | "aborted";
   /** Emit the held settle (manual mode) with the current mode's payload. */
   settle(): void;
+  /** Model each prompt request started on (provider request-level evidence). */
+  requestModels: Array<{
+    provider: string;
+    id: string;
+    thinking?: string;
+    text: string;
+  }>;
+  /** Model switches requested through the wrapped session / child pi. */
+  modelSwitches: Array<{
+    provider: string;
+    id: string;
+    thinking?: string;
+  }>;
 }
 
 interface HostedSdk {
@@ -154,14 +167,45 @@ function makeHostedSdk(input: {
   ): Record<string, unknown> => {
     let streaming = false;
     let disposed = false;
+    const currentModel = () => child.pi.getCurrentModel?.();
     const raw: Record<string, unknown> = {
       isStreaming: false,
+      get model() {
+        const model = currentModel();
+        return model ? { ...model } : undefined;
+      },
+      get thinkingLevel() {
+        return child.pi.getThinkingLevel?.() ?? "medium";
+      },
+      modelRuntime: {
+        getModel: (provider: string, id: string) => ({ provider, id }),
+      },
+      setModel: async (model: { provider?: string; id?: string }) => {
+        if (!model?.provider || !model?.id) return;
+        child.modelSwitches.push({
+          provider: model.provider,
+          id: model.id,
+        });
+        child.pi.setModel({ provider: model.provider, id: model.id });
+      },
+      setThinkingLevel: (level: string) => {
+        child.pi.setThinkingLevel?.(level);
+      },
       subscribe(listener: (event: unknown) => void) {
         child.listeners.add(listener);
         return () => child.listeners.delete(listener);
       },
       async prompt(text: string) {
         if (disposed) return;
+        const requested = currentModel();
+        if (requested) {
+          child.requestModels.push({
+            provider: requested.provider,
+            id: requested.id,
+            ...(requested.thinking ? { thinking: requested.thinking } : {}),
+            text,
+          });
+        }
         streaming = true;
         raw.isStreaming = true;
         inFlight += 1;
@@ -256,10 +300,27 @@ function makeHostedSdk(input: {
           ? manager.getBranch()
           : []) as Array<Record<string, unknown>>,
       );
+      const launchModel = options.model as
+        | { provider?: string; id?: string; thinking?: string }
+        | undefined;
       const pi = makeFakePi({
         activeTools: Array.isArray(options.tools)
           ? (options.tools as string[])
           : undefined,
+        ...(launchModel?.provider && launchModel?.id
+          ? {
+              model: {
+                provider: launchModel.provider,
+                id: launchModel.id,
+                ...(launchModel.thinking
+                  ? { thinking: launchModel.thinking }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(typeof options.thinkingLevel === "string"
+          ? { thinkingLevel: options.thinkingLevel }
+          : {}),
       });
       const made = makeFakeCtx({
         cwd: input.cwd,
@@ -282,6 +343,8 @@ function makeHostedSdk(input: {
         raw: {},
         selfPath: input.selfPath,
         settleMode: "auto",
+        requestModels: [],
+        modelSwitches: [],
         settle() {
           for (const listener of [...child.listeners]) {
             try {
@@ -6449,6 +6512,156 @@ test("F10: two-component integrated failure drives durable evaluation and correc
     const report = await callTool(fixture, "director_status");
     assert.match(report.text, /Delivery is supported by current integrated evidence/);
   } finally {
+    fixture.cleanup();
+  }
+});
+
+// ── Incident 2026-12-23: Director profile switch must reach nested Builder ──
+
+test("a root profile switch reaches an active nested Builder and waiting Orchestrator without a restart", async () => {
+  let releaseBuilder: (() => void) | undefined;
+  const builderHold = new Promise<void>((resolve) => {
+    releaseBuilder = resolve;
+  });
+  const profile = (name: string, provider: string, id: string, builderThinking: string) => ({
+    name,
+    description: `${name} profile`,
+    roles: {
+      director: { provider, id, thinking: "xhigh" },
+      planner: { provider, id, thinking: "xhigh" },
+      orchestrator: { provider, id, thinking: "xhigh" },
+      builder: { provider, id, thinking: builderThinking },
+      reviewer: { provider, id, thinking: "high" },
+      explorer: { provider, id, thinking: "low" },
+    },
+  });
+  const fixture = writeDirectorRootFixture({
+    script: async (child) => {
+      const role = childRole(child);
+      if (role === "orchestrator") {
+        const started = await callChildTool(child, "orchestrator_start", {
+          title: "nested",
+          planPath: childPlanPath(child),
+          steps: ["row one"],
+        });
+        assert.match(started.text, /created with/, started.text);
+        const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+          rowRef: "1",
+          instructions: "Do row one.",
+        });
+        assert.equal(dispatched.details.code, undefined, dispatched.text);
+        return;
+      }
+      if (role === "builder") {
+        await builderHold;
+      }
+    },
+  });
+  try {
+    fs.writeFileSync(
+      path.join(fixture.agentDir, "profiles.json"),
+      JSON.stringify(
+        {
+          version: 1,
+          profiles: [
+            profile("A", "ai-z8", "mistral-5-nano", "high"),
+            profile("B", "ai-z8", "qwen4", "high"),
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+    await fixture.pi.commands["profile"].handler("use A", fixture.ctx);
+    await ticks();
+    const approve = await callTool(fixture, "director_approve");
+    assert.equal(approve.details.code, undefined, approve.text);
+    const deadline = Date.now() + 4_000;
+    while (
+      !fixture.hosted.children.some((child) => childRole(child) === "builder") &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await ticks();
+    const orchestrator = fixture.hosted.children.find(
+      (child) => childRole(child) === "orchestrator",
+    );
+    const builder = fixture.hosted.children.find(
+      (child) => childRole(child) === "builder",
+    );
+    assert.ok(orchestrator, "the Orchestrator child exists");
+    assert.ok(builder, "the nested Builder child exists");
+    assert.equal(orchestrator.pi.getCurrentModel?.()?.id, "mistral-5-nano");
+    assert.equal(builder.pi.getCurrentModel?.()?.id, "mistral-5-nano");
+    const orchestratorSession = orchestrator.sessionId;
+    const builderSession = builder.sessionId;
+    const orchestratorRequestsBefore = orchestrator.requestModels.length;
+    const builderRequestsBefore = builder.requestModels.length;
+
+    await fixture.pi.commands["profile"].handler("use B", fixture.ctx);
+    await ticks();
+
+    assert.equal(fixture.pi.getCurrentModel?.()?.id, "qwen4");
+    assert.equal(fixture.pi.getCurrentModel?.()?.thinking, "xhigh");
+    assert.equal(
+      orchestrator.pi.getCurrentModel?.()?.id,
+      "qwen4",
+      "the waiting Orchestrator switched in place",
+    );
+    assert.equal(orchestrator.pi.getCurrentModel?.()?.thinking, "xhigh");
+    assert.equal(
+      builder.pi.getCurrentModel?.()?.id,
+      "qwen4",
+      "the active nested Builder switched in place",
+    );
+    assert.equal(builder.pi.getCurrentModel?.()?.thinking, "high");
+    assert.equal(orchestrator.sessionId, orchestratorSession, "same Orchestrator session");
+    assert.equal(builder.sessionId, builderSession, "same Builder session");
+    assert.equal(
+      orchestrator.requestModels.length,
+      orchestratorRequestsBefore,
+      "switching alone never prompts the Orchestrator",
+    );
+    assert.equal(
+      builder.requestModels.length,
+      builderRequestsBefore,
+      "switching alone never prompts the Builder",
+    );
+    const audit = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-model-switch")
+      .map((entry) => entry.data as Record<string, unknown>);
+    assert.ok(
+      audit.some(
+        (entry) =>
+          entry.outcome === "applied" &&
+          typeof entry.revision === "number" &&
+          (entry.ownerRole === "orchestrator" || entry.scope === "director-child"),
+      ),
+      `the Orchestrator switch is audited: ${JSON.stringify(audit)}`,
+    );
+    assert.ok(
+      audit.some(
+        (entry) =>
+          entry.ownerRole === "builder" || entry.scope === "builder-child",
+      ),
+      `the Builder switch is audited: ${JSON.stringify(audit)}`,
+    );
+
+    // Finish the Builder: the next eligible Orchestrator request must use B.
+    releaseBuilder?.();
+    await builderHold;
+    await ticks();
+    await ticks();
+    if (orchestrator.requestModels.length > orchestratorRequestsBefore) {
+      const next = orchestrator.requestModels[orchestratorRequestsBefore]!;
+      assert.equal(next.provider, "ai-z8");
+      assert.equal(next.id, "qwen4", "the next Orchestrator request uses B");
+    }
+  } finally {
+    releaseBuilder?.();
     fixture.cleanup();
   }
 });

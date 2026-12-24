@@ -13,6 +13,7 @@ import {
   buildPlannerChildKickoff,
 } from "./orchestrator-child-contract.ts";
 import { buildWorkflowReport, type WorkflowReport } from "./director-protocol.ts";
+import type { DirectorSelectionSnapshot } from "./director-selection.ts";
 import {
   createWorkflowChild,
   type CreateOrchestratorChildResult,
@@ -88,6 +89,8 @@ export interface DirectorChildSessionInput {
   loadSdk?: () => Promise<unknown>;
   /** SDK same-model retries for this child (0–2). */
   providerRetries?: number;
+  /** Root model/role selection inherited at launch/resume. */
+  selection?: DirectorSelectionSnapshot;
 }
 
 export interface DirectorRootRef {
@@ -209,6 +212,7 @@ function childInput(
     ...(input.providerRetries === undefined
       ? {}
       : { providerRetries: input.providerRetries }),
+    ...(input.selection === undefined ? {} : { selection: input.selection }),
   };
 }
 

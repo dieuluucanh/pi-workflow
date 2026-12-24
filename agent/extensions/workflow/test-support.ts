@@ -863,6 +863,11 @@ export interface FakePi {
   getAllTools(): unknown[];
   getFlagValue(name: string): FlagValue;
   setModel(model: unknown): void;
+  getCurrentModel?():
+    | { provider: string; id: string; thinking?: string }
+    | undefined;
+  getThinkingLevel?(): string | undefined;
+  setThinkingLevel?(level: string): void;
   sendMessage(content: unknown, options?: unknown): void;
   sendUserMessage(content: unknown, options?: unknown): void;
   exec(
@@ -893,6 +898,8 @@ export type AppendEntryFault = "before" | "after" | "torn" | "silent";
 
 export interface FakePiOptions {
   activeTools?: string[];
+  model?: { provider: string; id: string; thinking?: string };
+  thinkingLevel?: string;
   /** Called for every append; the call index starts at 0. */
   appendEntryFault?: (
     type: string,
@@ -911,6 +918,8 @@ export function makeFakePi(over: FakePiOptions = {}): FakePi {
   const entries: FakePi["entries"] = [];
   const sent: FakePi["sent"] = [];
   const timeline: FakePi["timeline"] = [];
+  let thinkingLevel =
+    over.thinkingLevel ?? over.model?.thinking ?? "medium";
   const pi: FakePi = {
     handlers,
     commands,
@@ -920,7 +929,13 @@ export function makeFakePi(over: FakePiOptions = {}): FakePi {
     sent,
     timeline,
     activeTools: over.activeTools ?? ["read", "write", "edit", "bash"],
-    model: undefined,
+    model: over.model
+      ? {
+          provider: over.model.provider,
+          id: over.model.id,
+          thinking: over.model.thinking ?? thinkingLevel,
+        }
+      : undefined,
     on(event, handler) {
       const list = handlers.get(event) ?? [];
       list.push(handler);
@@ -971,6 +986,43 @@ export function makeFakePi(over: FakePiOptions = {}): FakePi {
     },
     setModel(model) {
       pi.model = model;
+      const record = model as { thinking?: unknown } | undefined;
+      if (typeof record?.thinking === "string" && record.thinking) {
+        thinkingLevel = record.thinking;
+      }
+    },
+    getCurrentModel() {
+      const current = pi.model as
+        | { provider?: string; id?: string; thinking?: string }
+        | undefined;
+      if (
+        !current ||
+        typeof current.provider !== "string" ||
+        typeof current.id !== "string"
+      ) {
+        return undefined;
+      }
+      return {
+        provider: current.provider,
+        id: current.id,
+        thinking:
+          typeof current.thinking === "string" && current.thinking
+            ? current.thinking
+            : thinkingLevel,
+      };
+    },
+    getThinkingLevel() {
+      return thinkingLevel;
+    },
+    setThinkingLevel(level) {
+      if (typeof level !== "string" || !level) return;
+      thinkingLevel = level;
+      const current = pi.model as
+        | { provider?: string; id?: string; thinking?: string }
+        | undefined;
+      if (current && typeof current === "object") {
+        pi.model = { ...current, thinking: level };
+      }
     },
     sendMessage(content, options) {
       sent.push({ content, options });

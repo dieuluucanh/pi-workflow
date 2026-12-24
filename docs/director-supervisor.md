@@ -98,7 +98,7 @@ A decision is `{id, ref, kind, attemptId?, turnToken?, createdAt, delivery}` wit
 | Materially ambiguous intent / irreversible action | human gate |
 | Missing/invalid/stale report | typed recovery; reconcile exact child/turn/proof; never fall back to older authority |
 | No fresh activity | observe exact receipt + owned descendants; safe drain; retry only with positive safe-replay evidence |
-| Auth/quota/model unavailable | stop provider work, name the deepest failing route, ask the operator; no silent model switch |
+| Auth/quota/model unavailable | stop provider work, name the deepest failing route, ask the operator; no silent model switch. After the operator changes profile/role/model/thinking, the root selection reconciles every live owner and the next eligible request uses it; the same exhausted route stays blocked until the failing role's effective route actually changes |
 | Git/index drift, unconfirmed custody, policy denial | no auto retry or mutation; show the exact authority/reconciliation needed |
 | Explicit pause/abort | fence progression; abort leaves open work UNDONE and surfaces custody uncertainty |
 | Budget exhaustion / impossible requirement | block with evidence; skip is explicit and the final run is `incomplete` |
@@ -123,8 +123,10 @@ A decision is `{id, ref, kind, attemptId?, turnToken?, createdAt, delivery}` wit
    fence.
 7. **Custody unconfirmed**: `/director abort` rechecks; an operator-only
    confirmation records verified external release. The model cannot grant it.
-8. **Provider/quota**: switch profile/model yourself (`/profile`), then resume.
-   The Director never switches silently.
+8. **Provider/quota**: switch profile/role/model/thinking yourself (`/profile`,
+   `/role`, `/model`, thinking), then resume. The change propagates through the
+   live tree without restarting sessions; the Director never switches silently,
+   and a Director-only change cannot clear an unchanged exhausted worker route.
 
 ## Migration and rollback
 

@@ -29,6 +29,11 @@
  * closures. It never exposes the child's raw manager, transcript, or setters.
  */
 
+import type {
+  DirectorSelectionApplyResult,
+  DirectorSelectionSnapshot,
+} from "./director-selection.ts";
+
 /** Stable owner identity the parent admitted for this attempt. */
 export interface DirectorNestedOwnerIdentity {
   rootSessionId?: string;
@@ -439,6 +444,15 @@ export interface NestedRunOwnerControl {
   abort?(): Promise<NestedRunControlResult>;
   /** Deliver a bounded note through the owning parent's normal rules. */
   deliver?(text: string): Promise<NestedRunControlResult>;
+  /**
+   * Apply the root's bounded model/role selection to this owner and its own
+   * descendants. The owner revalidates its lease, root identity and lifecycle
+   * generation before and after each await; a stale revision or revoked
+   * handle is refused without touching a successor.
+   */
+  select?(
+    selection: DirectorSelectionSnapshot,
+  ): Promise<DirectorSelectionApplyResult>;
 }
 
 /** One direct child as its owner sees it, with a revalidating control handle. */
@@ -537,6 +551,13 @@ function usable(lease: NestedRunPortLease | undefined): lease is NestedRunPortLe
   );
 }
 
+/** True while this exact lease is still registered and not revoked. */
+export function isNestedRunLeaseActive(
+  lease: NestedRunPortLease | undefined,
+): boolean {
+  return usable(lease);
+}
+
 /**
  * Attach the child's live reader. Refuses when the lease is absent, revoked,
  * or belongs to another handle.
@@ -606,7 +627,8 @@ export function publishNestedRunControl(
     typeof control.pause !== "function" &&
     typeof control.resume !== "function" &&
     typeof control.abort !== "function" &&
-    typeof control.deliver !== "function"
+    typeof control.deliver !== "function" &&
+    typeof control.select !== "function"
   ) {
     return false;
   }

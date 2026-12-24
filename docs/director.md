@@ -72,6 +72,42 @@ no new timeout or watchdog is added.
   is `running`/`paused` or a child has exclusive custody; a settled run does
   not block Tab.
 
+### Tree-wide selection change
+
+An operator profile/role/model/thinking choice at a Director root is a
+property of the whole managed tree, not just the root session. One bounded
+selection snapshot (profile choice including explicit `none`, effective
+provider/model/thinking per role, optional routing/thinking override,
+monotonic revision) is resolved from the same base roles, profile overlay and
+override for launch, preview, live change and recovery. The root owns it and
+distributes it through the retained child's owner lease; that owner forwards it
+to its own Builder (Orchestrator) or Reviewer (Planner).
+
+- Profile activation/`none`, editing/renaming/deleting the active profile and
+  provider retargeting refresh the tree; editing an inactive profile or only
+  changing the future default leaves it alone. Explicit `none` survives reload
+  even when a default profile is configured.
+- `/role set` refreshes assignments (and explains when the active profile masks
+  the edit); `/role use X` routes the tree to X's effective model and thinking;
+  `/role use auto` clears forced routing.
+- Explicit `/model`/picker/cycle preserves each role's thinking where supported
+  and clamps it to the chosen model; explicit thinking applies the chosen level
+  across the tree, clamped per model. SDK thinking events caused by a model
+  switch are not operator intent.
+- Same sessions, attempts, approvals, tools and pause state are retained. The
+  in-flight provider request finishes; the next eligible request (including the
+  first request after pause/resume or inside an ongoing tool loop) uses the new
+  selection. A waiting coordinator is eligible; a settling child starts its
+  successor on the latest revision. Rapid A → B → C changes are serialized by
+  revision so stale completions cannot win.
+- Refusals (registry miss, missing auth, unsupported SDK) name the affected
+  session and retained route, keep the desired selection for later
+  reconciliation, and never write a child choice to global defaults. One
+  consolidated root notice plus per-owner `workflow-model-switch` audit entries
+  carry previous/requested/applied model and level, revision and outcome.
+- Older sessions and v1 lineage without a selection entry stay readable: the
+  launch model/profile fallback remains, and no held work is auto-resumed.
+
 ## Terminal verification (preview)
 
 `pi-preview "$HOME/Projects/pi-worktrees/session-worktree" "$HOME/Projects/pi-mobile"`
@@ -442,7 +478,8 @@ operator can switch profile/role/model and then:
 
 Resume resolves the target from the row's pause record, released custody
 provenance or attempt history. A retained child is continued in place after its
-model is reconciled with the active profile. A saved session that already
+model is reconciled with the active tree selection (profile, role route,
+explicit model/thinking override, including thinking-only changes). A saved session that already
 produced a terminal Orchestrator report is reconciled first: the report is
 cross-checked against that session's own run roster and consumed as the exact
 attempt's receipt, so a resume at the pause boundary never resets the row and
@@ -461,8 +498,9 @@ No provider/model switch can repair that module graph: restart Pi, then
 
 ## Persistence
 
-`directorIntent` and `directorRun` are persisted in the workflow state entry
-and restored fail-closed. An unreadable record is discarded rather than
+`directorIntent`, `directorRun` and the bounded `directorSelection` snapshot are
+persisted in the workflow state entry and restored fail-closed (children also
+carry an inherited `workflow-director-selection` entry on their branch). An unreadable record is discarded rather than
 treated as a fresh run. The run record is versioned; the milestone status
 machine, structural bounds, TODO projection and restore codec live in
 `director-run.ts` (no host/SDK dependency). Attempt history retains the newest
