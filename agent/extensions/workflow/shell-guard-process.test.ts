@@ -95,12 +95,17 @@ test(
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "sg-process-"));
     const marker = path.join(root, "late-mutation.txt");
     const fatalMarker = path.join(root, "late-mutation-fatal.txt");
+    // Embed POSIX-separated paths in the nested script: Windows backslashes
+    // would be consumed as escapes by the shell wrapper, writing markers into
+    // the repository working directory instead of the temp directory.
+    const markerArg = marker.split(path.sep).join("/");
+    const fatalMarkerArg = fatalMarker.split(path.sep).join("/");
     const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
       stdio: "ignore",
       windowsHide: true,
     });
     try {
-      const nestedScript = `setTimeout(() => { require('fs').writeFileSync(${JSON.stringify(marker)}, 'late'); try { require('fs').writeFileSync(${JSON.stringify(fatalMarker)}, 'late'); } catch {} }, 1200); setTimeout(() => {}, 60000);`;
+      const nestedScript = `setTimeout(() => { require('fs').writeFileSync(${JSON.stringify(markerArg)}, 'late'); try { require('fs').writeFileSync(${JSON.stringify(fatalMarkerArg)}, 'late'); } catch {} }, 1200); setTimeout(() => {}, 60000);`;
       const outer = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(nestedScript)}], { stdio: 'ignore', windowsHide: true }); setTimeout(() => {}, 60000);`;
       await assert.rejects(
         run(`${node} -e ${JSON.stringify(outer)}`, 0.5),
