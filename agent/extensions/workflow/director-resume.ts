@@ -125,18 +125,33 @@ function sessionIdentity(
   attempt?: DirectorAttempt;
 } {
   // The NEWEST attempt is the authority, even when it recorded only a node id:
-  // an older attempt's session must never be resumed in its place.
+  // an older attempt's session must never be resumed in its place. A pause or
+  // blocker record participates only when it names the SAME attempt; a stale
+  // mixed record (an old node or session beside the current attempt) is never
+  // allowed to rewrite the current identity.
   const attempt = row.attempts[row.attempts.length - 1];
-  const blocker = row.custodyBlocker;
-  const nodeId = row.pause?.nodeId ?? blocker?.nodeId ?? attempt?.nodeId;
+  const attemptId = attempt?.attemptId;
+  const matchingPause =
+    row.pause !== undefined &&
+    (attemptId === undefined || row.pause.attemptId === attemptId)
+      ? row.pause
+      : undefined;
+  const matchingBlocker =
+    row.custodyBlocker !== undefined &&
+    (attemptId === undefined ||
+      row.custodyBlocker.attemptId === attemptId)
+      ? row.custodyBlocker
+      : undefined;
+  const nodeId =
+    attempt?.nodeId ?? matchingPause?.nodeId ?? matchingBlocker?.nodeId;
   const looked = nodeId === undefined ? undefined : nodeIdentity?.(nodeId);
   const sessionId =
-    row.pause?.sessionId ??
-    blocker?.childSessionId ??
     attempt?.sessionId ??
+    matchingPause?.sessionId ??
+    matchingBlocker?.childSessionId ??
     looked?.sessionId;
   const sessionFile =
-    row.pause?.sessionFile ?? attempt?.sessionFile ?? looked?.sessionFile;
+    attempt?.sessionFile ?? matchingPause?.sessionFile ?? looked?.sessionFile;
   return {
     ...(sessionId === undefined ? {} : { sessionId }),
     ...(sessionFile === undefined ? {} : { sessionFile }),
@@ -153,13 +168,28 @@ function refsForId(
 ): string[] {
   const refs = new Set<string>();
   for (const row of run.rows) {
+    const newest = row.attempts[row.attempts.length - 1];
+    const newestId = newest?.attemptId;
+    const matchingPause =
+      row.pause !== undefined &&
+      (newestId === undefined || row.pause.attemptId === newestId)
+        ? row.pause
+        : undefined;
+    const matchingBlocker =
+      row.custodyBlocker !== undefined &&
+      (newestId === undefined || row.custodyBlocker.attemptId === newestId)
+        ? row.custodyBlocker
+        : undefined;
+    const legacyRowNode =
+      row.attempts.length === 0
+        ? row.plannerNodeId === target || row.orchestratorNodeId === target
+        : false;
     const matches =
-      row.pause?.sessionId === target ||
-      row.pause?.nodeId === target ||
-      row.custodyBlocker?.childSessionId === target ||
-      row.custodyBlocker?.nodeId === target ||
-      row.plannerNodeId === target ||
-      row.orchestratorNodeId === target ||
+      matchingPause?.sessionId === target ||
+      matchingPause?.nodeId === target ||
+      matchingBlocker?.childSessionId === target ||
+      matchingBlocker?.nodeId === target ||
+      legacyRowNode ||
       row.attempts.some(
         (attempt) =>
           attempt.sessionId === target || attempt.nodeId === target,

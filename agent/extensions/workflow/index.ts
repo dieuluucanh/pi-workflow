@@ -374,6 +374,7 @@ import {
   type WorkflowPanelState,
 } from "./workflow-contributions.ts";
 import {
+  classifyOrchestratorRun,
   createOrchestratorRun,
   isTerminalRunPhase,
   latestAttempt,
@@ -432,6 +433,7 @@ import {
 import {
   formatOrchestratorStatus,
   formatOrchestratorStatusDetail,
+  selectNextAction,
   type AttemptDeliveryProjection,
   type OrchestratorStatusDetailRequest,
   type OrchestratorStatusDetailResult,
@@ -517,8 +519,10 @@ import {
   recentActivityLines,
   readDirectorChildSettlement,
   readDirectorChildSettlementFrom,
+  readSelectedSessionBranch,
   settlementCursor,
   validateNativeRunProof,
+  validateNativeFailureProof,
   isDuplicateTerminalReport,
   type TerminalReportIdentity,
   validateQuestionAnswers,
@@ -2445,6 +2449,42 @@ export default function workflowExtension(
           // stops the root turn it would start. An explicit owner pause keeps
           // the whole continuity owner held even before phases move.
           if (nestedOwnerPaused) return;
+          const childNow = orchestratorChild?.state();
+          if (
+            childNow?.phase === "starting" ||
+            childNow?.phase === "running" ||
+            childNow?.phase === "paused" ||
+            childNow?.phase === "settling"
+          ) {
+            return;
+          }
+          // Recheck the exact pending continuation owner at delivery: a late
+          // callback never nudges a successor run/row/attempt/revision.
+          const pending = orchestratorContinuity?.pending();
+          if (pending && orchestratorRun) {
+            const runNow = orchestratorRun;
+            const rowNow = runRow(runNow, pending.key.rowRef);
+            const latestNow = rowNow ? latestAttempt(rowNow) : undefined;
+            const expectedOutcome =
+              pending.key.actionKind === "settled"
+                ? "reported"
+                : pending.key.actionKind;
+            if (
+              pending.key.sessionGeneration !== `gen-${modeSessionGeneration}` ||
+              pending.key.runId !== runNow.runId ||
+              pending.key.rowRef !== rowNow?.ref ||
+              pending.key.attemptId !== (latestNow?.attemptId ?? "none") ||
+              pending.key.revision !== (rowNow?.revision ?? 0) ||
+              pending.key.actionKind !==
+                (latestNow?.outcome === expectedOutcome
+                  ? pending.key.actionKind
+                  : latestNow?.outcome === "reported"
+                    ? "settled"
+                    : (latestNow?.outcome ?? ""))
+            ) {
+              return;
+            }
+          }
           if (
             !shouldDeliverAutomaticWake({
               ...(orchestratorRun?.phase === undefined
@@ -2474,6 +2514,21 @@ export default function workflowExtension(
         },
         isIdle: () => ctx?.isIdle?.() ?? true,
         onExhausted: (key, attempts) => {
+          // Publish exhaustion upstream as a durable fact, not only a nested
+          // UI toast: the report stays retained and the run is not completed.
+          try {
+            pi.appendEntry("workflow-orchestrator-continuity-exhausted", {
+              runId: key.runId,
+              rowRef: key.rowRef,
+              attemptId: key.attemptId,
+              revision: key.revision,
+              actionKind: key.actionKind,
+              attempts,
+              at: Date.now(),
+            });
+          } catch {
+            /* durable entry is best-effort; the notice below still runs */
+          }
           try {
             ctx?.ui?.notify?.(
               `Orchestrator continuity stopped after ${attempts} bounded nudge(s) for row ${key.rowRef}; its report is retained and the run is NOT completed. Inspect orchestrator_status.`,
@@ -2685,6 +2740,12 @@ export default function workflowExtension(
               directorWakeEpoch += 1;
               persistState();
               updateStatusIfBound();
+              // One exact failure notice is permitted while paused; it is a
+              // plain notice, never a new continuity decision/nudge loop.
+              notifyWorkflow(
+                `Milestone ${row.ref} is paused after the recorded decision was not acted on (${attempts} bounded nudge(s)). Use /director resume to re-deliver the retained decision or /director retry to reset the row.`,
+                "warning",
+              );
             }
           }
           try {
@@ -3889,9 +3950,10 @@ export default function workflowExtension(
       // the one automatic recovery is not withheld from it.
       const nested = directorChildSession?.readNestedRunState?.();
       if (nested?.allAccepted === true) return true;
-      return (
-        nested?.rows?.some((row) => row.status === "accepted") === true
-      );
+      // The same native classification: an accepted row is positive evidence
+      // the attempt produced accepted work, read as a count rather than by
+      // re-flattening the wire roster.
+      return (nested?.acceptedCount ?? 0) > 0;
     } catch {
       return false;
     }
@@ -3990,7 +4052,11 @@ export default function workflowExtension(
         at: Date.now(),
       });
     } else {
-      const failed = failMilestone(run, ref, reason, failureReport);
+      const failed = failMilestone(run, ref, reason, failureReport, {
+        kind: "stalled",
+        attemptId: admission.attemptId,
+        turnToken: admission.turnToken,
+      });
       if (failed.ok) commitDirectorRun(failed.value);
       if (directorRun) {
         commitDirectorRun(recordAttemptOutcome(directorRun, ref, {
@@ -4060,11 +4126,12 @@ export default function workflowExtension(
       );
       return;
     }
-    wakeDirectorWithDecision(
-      ref,
+    // An informational status update never spends a decision nudge: the
+    // fresh Orchestrator owns the next wake, and the operator/model can read
+    // status without a bounded continuity loop being armed for it.
+    notifyWorkflow(
       `Milestone ${ref} stalled (${reason}). One automatic recovery started a fresh Orchestrator on the same reviewed plan; verify the existing work before redoing it.`,
-      "director_status",
-      { allowAfterStop: true },
+      "info",
     );
   }
   let orchestratorChildView: "auto" | "parent" | "child" = "auto";
@@ -5599,16 +5666,20 @@ export default function workflowExtension(
     // (accept, retry, grace expiry) must never overwrite that precedence by
     // silently completing it, even when every row looks settled.
     if (run.phase === "interrupted") return false;
+    // ONE shared native classification: closure reads the same per-row
+    // authority the settlement wait and report emission read, so a flattened
+    // status string can never seal a run the ledger says is open.
+    const classification = classifyOrchestratorRun(run);
     // A paused run still allows disposition-based termination: a cap refusal
     // blocks new rounds, not review or an authoritative undone decision.
-    const anyDisposition = run.rows.some((row) => row.disposition !== undefined);
+    const anyDisposition = classification.disposed > 0;
     if (run.phase === "paused" && !anyDisposition) return false;
     const child = orchestratorChild?.state();
     if (orchestratorChildOwned(child?.phase)) return false;
     // Terminal classification follows the native ledger's authority, never the
     // mutable TODO list. A manually cancelled/completed TODO cannot settle a
     // row whose receipt is still open (or vice versa).
-    if (!runRowsSettledByAuthority(run)) return false;
+    if (!classification.rosterClosed) return false;
     // A cancelled row is a genuine stop, never accepted/completed work. When
     // every row is settled but at least one was cancelled, the run ends as
     // `cancelled` rather than claiming a completed run.
@@ -23346,7 +23417,7 @@ export default function workflowExtension(
             ? after.phase === "incomplete"
               ? "The run ended incomplete: report the accepted, undone and not-run items to the user."
               : "The run is terminal."
-            : "Continue the next eligible row (plain-string rows have no declared prerequisite), or finish the run."
+            : `Next: ${selectNextAction(orchestratorStatusInput(after as OrchestratorRun)).text}`
         }`,
       ].join(" "),
       details: {
@@ -23355,6 +23426,9 @@ export default function workflowExtension(
         revision: after ? runRow(after, row.ref)?.revision : undefined,
         kind: input.kind,
         phase: after?.phase,
+        ...(after && !isTerminalRunPhase(after.phase)
+          ? { next: selectNextAction(orchestratorStatusInput(after)).text }
+          : {}),
       },
     };
   }
@@ -23468,27 +23542,37 @@ export default function workflowExtension(
       exportPerfRecorder();
       // A bounded next action is INFORMATION for the parent. It never
       // dispatches anything: the parent still calls the next tool itself.
+      const runNow = orchestratorRun;
+      const next = runNow
+        ? selectNextAction(orchestratorStatusInput(runNow))
+        : undefined;
       const nextAction = (() => {
-        const run = orchestratorRun;
-        if (!run) return "none: no run is bound";
-        if (isTerminalRunPhase(run.phase)) {
-          return run.phase === "incomplete"
-            ? "none: the run ended incomplete — report the accepted, undone and not-run items"
-            : `none: the run is ${run.phase}`;
+        if (!runNow || !next) return "none: no run is bound";
+        if (next.kind === "operator_resume" && next.rowRef !== undefined) {
+          const nextRow = runRow(runNow, next.rowRef);
+          if (nextRow?.hold) {
+            return `recheck held row ${next.rowRef} with orchestrator_resume_row, then dispatch it`;
+          }
         }
-        const settled = settledRunRefs();
-        const pending = nextPendingRow(run, (ref) => settled.has(ref));
-        if (!pending) {
-          return "run the plan's final verification, then finish the run";
+        if (next.kind === "finished") {
+          if (!isTerminalRunPhase(runNow.phase)) {
+            return "run the plan's final verification, then finish the run";
+          }
+          if (runNow.phase === "incomplete") {
+            return "none: the run ended incomplete — report the accepted, undone and not-run items";
+          }
+          return `none: the run is ${runNow.phase}`;
         }
-        return pending.hold
-          ? `recheck held row ${pending.ref} with orchestrator_resume_row, then dispatch it`
-          : `dispatch row ${pending.ref}`;
+        return next.text;
       })();
       return {
         ok: true as const,
-        text: `${commitNote ? `${outcome.text} ${commitNote}` : outcome.text} Next: ${nextAction}.`,
-        details: { ...outcome.details, next: nextAction },
+        text: `${commitNote ? `${outcome.text} ${commitNote}` : outcome.text} Next: ${nextAction}`,
+        details: {
+          ...outcome.details,
+          next: nextAction,
+          ...(next?.rowRef === undefined ? {} : { nextRowRef: next.rowRef }),
+        },
       };
     },
     release: async (input) => releaseOrchestratorRow(input),
@@ -23769,6 +23853,7 @@ export default function workflowExtension(
       attemptId?: string;
       turnToken?: string;
       childSessionId?: string;
+      nodeId?: string;
       confirmedBy?: string;
     },
   ): void {
@@ -23777,7 +23862,8 @@ export default function workflowExtension(
     if (!run || !row) return;
     const existing = row.custodyBlocker;
     // A different ACTIVE fence is never overwritten: only its owner may move
-    // it to a new phase. A stale caller (old attempt/turn/child) is refused.
+    // it to a new phase. A stale caller (old attempt/turn/child/node) is
+    // refused instead of silently lost.
     const existingActive =
       existing !== undefined && existing.phase !== "released";
     if (
@@ -23787,29 +23873,39 @@ export default function workflowExtension(
         (input.turnToken !== undefined &&
           existing.turnToken !== input.turnToken) ||
         (input.childSessionId !== undefined &&
-          existing.childSessionId !== input.childSessionId))
+          existing.childSessionId !== input.childSessionId) ||
+        (input.nodeId !== undefined && existing.nodeId !== input.nodeId))
     ) {
       return;
     }
+    // A new owner gets its OWN node and start time; a released record from an
+    // earlier attempt is provenance, never the successor's identity.
+    const inheritedNodeId = existingActive
+      ? (existing?.nodeId ?? input.nodeId ?? directorChildNodeId)
+      : (input.nodeId ?? directorChildNodeId);
     const blocker: DirectorMilestone["custodyBlocker"] = {
       attemptId:
-        input.attemptId ?? existing?.attemptId ?? row.currentAttemptId ?? "",
+        input.attemptId ??
+        (existingActive ? existing?.attemptId : undefined) ??
+        row.currentAttemptId ??
+        "",
       turnToken:
-        input.turnToken ?? existing?.turnToken ?? row.currentTurnToken ?? "",
+        input.turnToken ??
+        (existingActive ? existing?.turnToken : undefined) ??
+        row.currentTurnToken ??
+        "",
       childSessionId:
         input.childSessionId ??
-        existing?.childSessionId ??
+        (existingActive ? existing?.childSessionId : undefined) ??
         directorChildSession?.sessionId ??
         "",
-      ...(existing?.nodeId ?? directorChildNodeId
-        ? { nodeId: existing?.nodeId ?? directorChildNodeId }
-        : {}),
+      ...(inheritedNodeId ? { nodeId: inheritedNodeId } : {}),
       phase: input.phase,
       reason: input.reason.slice(0, 500),
       ...(input.confirmedBy === undefined
         ? {}
         : { confirmedBy: input.confirmedBy.slice(0, 200) }),
-      since: existing?.since ?? Date.now(),
+      since: existingActive ? (existing?.since ?? Date.now()) : Date.now(),
     };
     if (directorEngineBound === "supervisor") {
       const applied = supervisorApply({
@@ -23822,6 +23918,9 @@ export default function workflowExtension(
                 attemptId: existing.attemptId,
                 turnToken: existing.turnToken,
                 childSessionId: existing.childSessionId,
+                ...(existing.nodeId === undefined
+                  ? {}
+                  : { nodeId: existing.nodeId }),
               },
             }
           : {}),
@@ -23865,6 +23964,14 @@ export default function workflowExtension(
     if (!row || !blocker) return false;
     // Compare-and-set over the COMPLETE owner binding. A partial expectation
     // (notably `{}`) never matches: an omitted field is not a wildcard.
+    if (
+      blocker.attemptId !== expected.attemptId ||
+      blocker.turnToken !== expected.turnToken ||
+      blocker.childSessionId !== expected.childSessionId ||
+      blocker.nodeId !== expected.nodeId
+    ) {
+      return false;
+    }
     if (directorEngineBound === "supervisor") {
       const applied = supervisorApply({
         type: "custody_blocker_released",
@@ -24037,8 +24144,18 @@ export default function workflowExtension(
       return { ambiguous: "no prior Orchestrator admission is recorded" };
     }
     const blocker = row.custodyBlocker;
-    const nodeId = row.orchestratorNodeId ?? blocker?.nodeId;
-    let childSessionId = blocker?.childSessionId;
+    // Resolve a mixed legacy record from the CURRENT attempt's own identity:
+    // a blocker naming another attempt/turn is stale provenance and never
+    // donates its node/session to this attempt.
+    const blockerMatches =
+      blocker !== undefined &&
+      blocker.attemptId === admission.attemptId &&
+      blocker.turnToken === admission.turnToken;
+    const nodeId =
+      admission.nodeId ?? (blockerMatches ? blocker?.nodeId : undefined);
+    let childSessionId = blockerMatches
+      ? blocker?.childSessionId
+      : admission.sessionId;
     if (!childSessionId && nodeId) {
       try {
         const rootId = worktreeRootIdNow();
@@ -24057,8 +24174,8 @@ export default function workflowExtension(
       };
     }
     return {
-      attemptId: blocker?.attemptId ?? admission.attemptId,
-      turnToken: blocker?.turnToken ?? admission.turnToken,
+      attemptId: admission.attemptId,
+      turnToken: admission.turnToken,
       childSessionId,
       ...(nodeId === undefined ? {} : { nodeId }),
     };
@@ -24755,49 +24872,9 @@ export default function workflowExtension(
   >;
 
   /**
-   * The newest Orchestrator run record persisted by a saved child session.
-   * A reloaded parent has no live handle, but the child's own branch is a
-   * complete, already-authorized projection of what it did.
-   */
-  function savedSessionOrchestratorRun(
-    sessionFile: string,
-  ): OrchestratorRun | undefined {
-    let run: OrchestratorRun | undefined;
-    try {
-      const content = fs.readFileSync(sessionFile, "utf8");
-      for (const line of content.split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        try {
-          const entry = JSON.parse(line) as {
-            type?: string;
-            customType?: string;
-            data?: { orchestratorRun?: unknown };
-          };
-          if (
-            entry.type !== "custom" ||
-            entry.customType !== "workflow" ||
-            entry.data?.orchestratorRun === undefined
-          ) {
-            continue;
-          }
-          const restored = restoreOrchestratorRunOutcome(
-            entry.data.orchestratorRun,
-          );
-          if (restored.kind === "restored") run = restored.run;
-        } catch {
-          /* one malformed line is skipped, never trusted */
-        }
-      }
-    } catch {
-      return undefined;
-    }
-    return run;
-  }
-
-  /**
-   * Consume a predecessor Orchestrator's terminal report BEFORE any retry or
-   * re-admission. The report is independently cross-checked against the saved
-   * child run's own roster; a mismatch records nothing.
+   * Consume a predecessor's terminal report BEFORE any retry, reset,
+   * re-admission or turn replacement. The selected branch is the ONLY source;
+   * corrupt, ambiguous, unsupported or unreadable authority fails closed.
    */
   function reconcilePredecessorReport(
     target: DirectorResumeTargetResolved,
@@ -24806,19 +24883,82 @@ export default function workflowExtension(
     | { ok: false; code: string; text: string }
     | undefined {
     if (
-      target.role !== "orchestrator" ||
+      (target.role !== "orchestrator" && target.role !== "planner") ||
       target.sessionFile === undefined ||
       target.attempt === undefined
     ) {
       return undefined;
     }
-    const saved = savedSessionOrchestratorRun(target.sessionFile);
-    const record = readDirectorChildSettlement(target.sessionFile);
-    if (record?.kind !== "report" || record.report.kind !== "run_end") {
+    const branch = readSelectedSessionBranch(target.sessionFile);
+    if (branch.kind !== "ok") {
+      if (branch.kind === "missing") return undefined;
+      return {
+        ok: false,
+        code: "predecessor_branch_unverifiable",
+        text: `The saved Orchestrator session for milestone ${target.ref} is not a single selected branch (${branch.kind}${branch.kind === "unreadable" || branch.kind === "corrupt" || branch.kind === "ambiguous" ? `: ${branch.reason}` : ""}). Nothing was reconciled or re-admitted.`,
+      };
+    }
+    let saved: OrchestratorRun | undefined;
+    let savedUnreadable: string | undefined;
+    for (const raw of branch.entries) {
+      const entry = raw as {
+        type?: string;
+        customType?: string;
+        data?: { orchestratorRun?: unknown };
+      };
+      const isWorkflowEntry =
+        (entry?.type === "custom" && entry.customType === "workflow") ||
+        entry?.type === "workflow";
+      if (!isWorkflowEntry || entry.data?.orchestratorRun === undefined) {
+        continue;
+      }
+      if (entry.data.orchestratorRun === null) {
+        saved = undefined;
+        savedUnreadable = undefined;
+        continue;
+      }
+      const restored = restoreOrchestratorRunOutcome(
+        entry.data.orchestratorRun,
+      );
+      if (restored.kind === "restored") {
+        saved = restored.run;
+        savedUnreadable = undefined;
+      } else if (restored.kind === "unreadable") {
+        saved = undefined;
+        savedUnreadable = restored.reason;
+      }
+    }
+    if (savedUnreadable !== undefined) {
+      return {
+        ok: false,
+        code: "predecessor_record_unreadable",
+        text: `The saved Orchestrator session for milestone ${target.ref} has an unreadable native run (${savedUnreadable}); nothing was reconciled or re-admitted.`,
+      };
+    }
+    const record = readDirectorChildSettlementFrom(branch.entries);
+    if (
+      record !== undefined &&
+      (record.kind === "malformed" || record.kind === "unsupported")
+    ) {
+      return {
+        ok: false,
+        code: "predecessor_report_unverifiable",
+        text: `The selected branch for milestone ${target.ref} carries a ${record.kind} settlement; nothing was reconciled or re-admitted.`,
+      };
+    }
+    const terminalKinds =
+      target.role === "planner"
+        ? (["plan_ready"] as const)
+        : (["run_end", "failed"] as const);
+    if (
+      record?.kind !== "report" ||
+      !(terminalKinds as readonly string[]).includes(record.report.kind)
+    ) {
       // No terminal handoff, but the saved Orchestrator run may still be live
       // (idle between rows, running, or interrupted with open rows). Re-admitting
       // a successor here would create two owners of the same milestone.
       if (
+        target.role === "orchestrator" &&
         saved !== undefined &&
         !isTerminalRunPhase(saved.phase) &&
         !runRowsSettledByAuthority(saved)
@@ -24832,6 +24972,7 @@ export default function workflowExtension(
       return undefined;
     }
     const attempt = target.attempt;
+    if (record.report.role !== target.role) return undefined;
     // The attempt is the identity; the turn is the one that produced the
     // terminal report. A resume may have minted a newer turn while the child
     // finished on the old one, and that report is still the attempt's outcome.
@@ -24844,6 +24985,99 @@ export default function workflowExtension(
       (candidate) => candidate.ref === target.ref,
     );
     if (rowAtRead?.consumedTurnToken === reportTurn) return undefined;
+    if (target.role === "planner") {
+      if (record.report.kind !== "plan_ready") return undefined;
+      const planPath = record.report.planPath;
+      const planHashValue = record.report.planHash;
+      if (!planPath || !planHashValue) {
+        return {
+          ok: false,
+          code: "predecessor_proof_invalid",
+          text: `The saved Planner handoff for milestone ${target.ref} has no exact plan identity; nothing was reconciled or re-admitted.`,
+        };
+      }
+      const reviewVerdict =
+        record.report.reviewVerdict ??
+        ((directorRun?.reviewRequired ?? reviewEnabled()) ? "rejected" : "off");
+      const planInput = {
+        planPath,
+        planHash: planHashValue,
+        ...(record.report.planHashBody === undefined
+          ? {}
+          : { planHashBody: record.report.planHashBody }),
+        reviewVerdict,
+        report: record.report,
+      };
+      if (directorEngineBound === "supervisor") {
+        const applied = supervisorApply({
+          type: "predecessor_plan_reconciled",
+          ref: target.ref,
+          attemptId: attempt.attemptId,
+          turnToken: reportTurn,
+          input: planInput,
+          at: Date.now(),
+        });
+        if (!applied || !applied.ok) {
+          return {
+            ok: false,
+            code: "predecessor_record_refused",
+            text: `The recovered Planner handoff for milestone ${target.ref} was refused by the Director record: ${
+              applied && !applied.ok ? `${applied.code}: ${applied.reason}` : "the Supervisor is unavailable"
+            }. Nothing was re-admitted.`,
+          };
+        }
+      } else {
+        const run = directorRun;
+        if (!run) {
+          return { ok: false, code: "no_run", text: "No Director run is bound." };
+        }
+        const { pause: _pause, waitingFor: _waiting, waitingSince: _waitingSince, endedAt: _ended, ...rowRest } = rowAtRead!;
+        void _pause;
+        void _waiting;
+        void _waitingSince;
+        void _ended;
+        const prepared: DirectorRun = {
+          ...run,
+          rows: run.rows.map((candidate) =>
+            candidate.ref === target.ref
+              ? { ...rowRest, status: "planner" as const }
+              : candidate,
+          ),
+        };
+        const delivered = planDelivered(prepared, target.ref, planInput);
+        if (!delivered.ok) {
+          return { ok: false, code: "predecessor_record_refused", text: delivered.reason };
+        }
+        const patched: DirectorRun = {
+          ...delivered.value,
+          rows: delivered.value.rows.map((candidate) =>
+            candidate.ref === target.ref
+              ? {
+                  ...candidate,
+                  currentAttemptId: attempt.attemptId,
+                  currentTurnToken: reportTurn,
+                  consumedTurnToken: reportTurn,
+                  settlementCursor: reportTurn,
+                }
+              : candidate,
+          ),
+          updatedAt: Date.now(),
+        };
+        commitDirectorRun(
+          recordAttemptOutcome(patched, target.ref, {
+            attemptId: attempt.attemptId,
+            outcome: "reported",
+          }),
+        );
+      }
+      persistState();
+      updateStatusIfBound();
+      scheduleDirectorProgress();
+      return {
+        ok: true,
+        text: `Recovered the Planner plan_ready handoff for milestone ${target.ref} from its saved session (plan ${planPath}). The row is ready for assessment; no new child was admitted.`,
+      };
+    }
     if (!saved) {
       return {
         ok: false,
@@ -24851,13 +25085,118 @@ export default function workflowExtension(
         text: `The saved Orchestrator session for milestone ${target.ref} has a terminal report but no readable run record; nothing was reconciled or re-admitted.`,
       };
     }
-    const roster = saved.rows.map((row) => ({
+    // The same shared native classification builds the predecessor roster and
+    // the acceptance proof, so resume never re-derives (or flattens) row
+    // authority differently from closure, settlement or report emission.
+    const predecessor = classifyOrchestratorRun(saved);
+    const roster = predecessor.rows.map((row) => ({
       ref: row.ref,
-      status: String(row.disposition?.kind ?? rowAuthority(row)),
+      status: row.status,
     }));
     const allAccepted =
-      saved.rows.length > 0 &&
-      saved.rows.every((row) => rowAuthority(row) === "accepted");
+      predecessor.total > 0 && predecessor.accepted === predecessor.total;
+    if (record.report.kind === "failed") {
+      const terminal =
+        isTerminalRunPhase(saved.phase) || runRowsSettledByAuthority(saved);
+      const failureProof = validateNativeFailureProof({
+        proof: record.report.nativeProof,
+        expectedRunId: saved.runId,
+        observed: {
+          nativeRunId: saved.runId,
+          rows: roster,
+          allAccepted,
+          terminal,
+        },
+        reportRows: record.report.rows ?? [],
+      });
+      if (!failureProof.ok) {
+        return {
+          ok: false,
+          code: "predecessor_proof_invalid",
+          text: `The failed terminal report of the saved Orchestrator for milestone ${target.ref} is not exact proof: ${failureProof.reason}. Nothing was reconciled or re-admitted.`,
+        };
+      }
+      const reason = `The predecessor Orchestrator reported failed: ${record.report.summary}`.slice(0, 500);
+      if (directorEngineBound === "supervisor") {
+        const applied = supervisorApply({
+          type: "predecessor_failure_reconciled",
+          ref: target.ref,
+          attemptId: attempt.attemptId,
+          turnToken: reportTurn,
+          reason,
+          report: record.report,
+          at: Date.now(),
+        });
+        if (!applied || !applied.ok) {
+          return {
+            ok: false,
+            code: "predecessor_record_refused",
+            text: `The recovered failure for milestone ${target.ref} was refused by the Director record: ${
+              applied && !applied.ok ? `${applied.code}: ${applied.reason}` : "the Supervisor is unavailable"
+            }. Nothing was re-admitted.`,
+          };
+        }
+      } else {
+        const run = directorRun;
+        if (!run) {
+          return { ok: false, code: "no_run", text: "No Director run is bound." };
+        }
+        const at = Date.now();
+        const patched: DirectorRun = {
+          ...run,
+          phase: run.phase === "paused" ? "running" : run.phase,
+          rows: run.rows.map((candidate) => {
+            if (candidate.ref !== target.ref) return candidate;
+            const {
+              pause: _pause,
+              waitingFor: _waiting,
+              waitingSince: _waitingSince,
+              endedAt: _ended,
+              ...rest
+            } = candidate;
+            void _pause;
+            void _waiting;
+            void _waitingSince;
+            void _ended;
+            return {
+              ...rest,
+              status: "failed" as const,
+              notes: reason,
+              lastReport: record.report,
+              lastFailure: {
+                kind: "predecessor_failed",
+                reason: reason.slice(0, 500),
+                at,
+              },
+              attempts: rest.attempts.map((entry) =>
+                entry.attemptId === attempt.attemptId
+                  ? { ...entry, outcome: "failed" as const, at }
+                  : entry,
+              ),
+              consumedTurnToken: reportTurn,
+              settlementCursor: reportTurn,
+            };
+          }),
+          updatedAt: at,
+        };
+        commitDirectorRun(patched);
+      }
+      persistState();
+      updateStatusIfBound();
+      scheduleDirectorProgress();
+      if (directorEngineBound !== "supervisor") {
+        wakeDirectorWithDecision(
+          target.ref,
+          `Milestone ${target.ref} recovered a failed predecessor Orchestrator report: ${reason}`,
+          "director_resume, director_retry, director_skip, director_abort",
+          { allowPaused: true },
+        );
+      }
+      return {
+        ok: true,
+        text: `Recovered the failed terminal Orchestrator report for milestone ${target.ref} from its saved session (native run ${saved.runId}, ${roster.length} rows, all accepted ${allAccepted}). The row is failed and needs a Director assessment; no new child was admitted.`,
+      };
+    }
     const proof = validateNativeRunProof({
       proof: record.report.nativeProof,
       expectedRunId: saved.runId,
@@ -25010,13 +25349,11 @@ export default function workflowExtension(
     if (!target.ok) {
       return { ok: false, code: target.code, text: target.reason };
     }
-    // A saved predecessor may have finished while the root was paused. Its
-    // terminal report is consumed before a retry can reset the row and turn it
-    // into stale history. A warm child is drained by its own turn path below.
-    if (target.mode !== "warm") {
-      const reconciled = reconcilePredecessorReport(target);
-      if (reconciled) return reconciled;
-    }
+    // A saved predecessor may have finished while the root was paused or
+    // while the child was warm. Its terminal report is consumed before any
+    // retry can reset the row or mint a replacement turn.
+    const reconciled = reconcilePredecessorReport(target);
+    if (reconciled) return reconciled;
     // A nested id is routed to its owning child: resuming the owner continues
     // the nested session. This is the fallback when the owner publishes no
     // direct recover control.
@@ -26272,17 +26609,12 @@ export default function workflowExtension(
       run !== undefined &&
       (terminalPhases.has(String(run.phase)) ||
         (rows.length > 0 && runRowsSettledByAuthority(run)));
-    const projectedRows = rows.map((row) => {
-      const authority = rowAuthority(row);
-      return {
-        ref: row.ref,
-        authority,
-        disposed: row.disposition !== undefined,
-        ...(row.disposition === undefined
-          ? {}
-          : { dispositionKind: String(row.disposition.kind) }),
-      };
-    });
+    // ONE shared native classification: per-row authority/disposition comes
+    // from the pure run-record projection, so closure, active work and
+    // reporting never re-derive (or flatten) it differently. The port turns
+    // these rows into the wire roster plus the outstanding/rosterClosed
+    // counts the settlement wait predicate reads.
+    const projectedRows = classifyOrchestratorRun(run).rows;
     // The admitted turn is whatever the parent last stamped on this child's
     // branch. `sessionLineage.attemptId` is a creation-time identity and must
     // never masquerade as the current turn.
@@ -26872,7 +27204,12 @@ export default function workflowExtension(
     const state = controller.state();
     const row = run.rows.find((candidate) => candidate.ref === ref)!;
     if (state.phase === "timeout") {
-      const failed = failMilestone(run, ref, "the child timed out");
+      const failed = failMilestone(run, ref, "the child timed out", undefined, {
+        kind: "timeout",
+        attemptId: state.attemptId ?? row.currentAttemptId,
+        outcome: "timeout",
+        ...(state.turnToken === undefined ? {} : { turnToken: state.turnToken }),
+      });
       if (failed.ok) commitDirectorRun(failed.value);
       if (directorRun) {
         commitDirectorRun(recordAttemptOutcome(directorRun, ref, {
@@ -27324,15 +27661,22 @@ export default function workflowExtension(
           typeof directorChildSession?.readNestedRunState === "function"
             ? directorChildSession.readNestedRunState()
             : undefined;
-        const openRows = (liveNested?.rows ?? []).some(
-          (row) => row.status !== "accepted",
-        );
+        // ONE native classification: a disposed row is CLOSED, so only rows
+        // that still need an owner action (open/reported/held) are outstanding
+        // work. The flattened status string is never on its own evidence that
+        // the run is live — the 2026-12-23 incident read disposed roster rows
+        // as open work (`status !== "accepted"`) and waited the full silence
+        // window for a delivered failure. A waiting row, a running phase
+        // string, a store node, a ready report and a parked pause are each
+        // insufficient proof of execution; only a real actor or genuinely
+        // outstanding rows justify a wait here.
+        const outstandingRows = (liveNested?.outstandingCount ?? 0) > 0;
         const ownsLiveWork =
           liveNested !== undefined &&
           (liveNested.activeWork === true ||
             liveNested.selfTurnActive === true ||
             liveNested.ownedContinuity === true ||
-            openRows);
+            outstandingRows);
         if (ownsLiveWork) {
           if (directorEngineBound === "supervisor") {
             supervisorApply({
@@ -27372,8 +27716,41 @@ export default function workflowExtension(
           return {
             ok: true,
             waiting: true,
-            text: `The Orchestrator reported failed for milestone ${ref}, but its nested work is still owned (${openRows ? "open rows" : "live child"}). The report is retained; the row is not terminal and no new child is admitted.`,
+            text: `The Orchestrator reported failed for milestone ${ref}, but its nested work is still owned (${outstandingRows ? "outstanding rows" : "live child"}). The report is retained; the row is not terminal and no new child is admitted.`,
           };
+        }
+        // A delivered failure is verified against the independently observed
+        // native roster, never recorded from a self-attested or contradictory
+        // claim. A typed failed start without a native roster has no run to
+        // prove; its binding is already current and it is recorded below.
+        if (
+          record.report.nativeProof !== undefined &&
+          liveNested !== undefined &&
+          liveNested.nativeRunId !== undefined &&
+          liveNested.rows !== undefined &&
+          liveNested.allAccepted !== undefined
+        ) {
+          const observedTerminal =
+            liveNested.phase === "completed" ||
+            liveNested.phase === "incomplete" ||
+            liveNested.phase === "cancelled";
+          const failureProof = validateNativeFailureProof({
+            proof: record.report.nativeProof,
+            expectedRunId: liveNested.nativeRunId,
+            observed: {
+              nativeRunId: liveNested.nativeRunId,
+              rows: liveNested.rows,
+              allAccepted: liveNested.allAccepted,
+              terminal: observedTerminal,
+            },
+            reportRows: record.report.rows ?? [],
+          });
+          if (!failureProof.ok) {
+            return refuseSettlement(
+              "invalid_native_failure_proof",
+              `the terminal failure report for milestone ${ref} is not exact proof (${failureProof.reason})`,
+            );
+          }
         }
       }
       const reason =
@@ -27397,6 +27774,15 @@ export default function workflowExtension(
           ref,
           reason,
           record.report,
+          {
+            kind: "child_failed",
+            ...(state.attemptId === undefined
+              ? {}
+              : { attemptId: state.attemptId }),
+            ...(state.turnToken === undefined
+              ? {}
+              : { turnToken: state.turnToken }),
+          },
         );
         if (failed.ok) commitDirectorRun(failed.value);
         commitDirectorRun(recordAttemptOutcome(directorRun as DirectorRun, ref, {
@@ -27404,9 +27790,23 @@ export default function workflowExtension(
           outcome: "failed",
         }));
       }
+      // The delivered failure settles the controller too: without this
+      // transition the phase stays `running` and a retry is refused as
+      // `child_live` even though the child produced a terminal report and no
+      // turn is in flight. `failed` is a settled phase, never live. Custody
+      // then drains through the scoped release path (which itself releases
+      // the worktree node); a node-only release never settles a controller.
+      controller.markFailed(reason);
       persistState();
       updateStatusIfBound();
-      releaseDirectorChildNode("failed");
+      // Deferred one microtask: when the retained observer's bounded sample
+      // discovers this failure, its `check` runs synchronously here, and a
+      // synchronous custody release would cancel the observer before its
+      // `finish`/`onSettled` can deliver the decision. The release still
+      // drains through the scoped path, just after the decision is minted.
+      void Promise.resolve().then(() =>
+        releaseDirectorCustody(ref, { reason, outcome: "failed" }),
+      );
       const diagnostic = directorChildDiagnostic(ref);
       return {
         ok: false,
@@ -28020,6 +28420,66 @@ export default function workflowExtension(
           text: "No open milestone can be retried.",
         };
       }
+      // Reconcile the exact saved predecessor BEFORE any reset/relaunch. A
+      // current terminal report (success or closed failure) is consumed once;
+      // the row is never reset from under it. Corrupt/ambiguous selected
+      // branches fail closed with their typed reason.
+      const retryResolved = resolveDirectorResumeTarget(run, {
+        ...(live === undefined
+          ? {}
+          : {
+              live: {
+                attemptId: live.attemptId ?? "",
+                turnToken: live.turnToken ?? "",
+                ...(directorChildSession?.sessionId === undefined
+                  ? {}
+                  : { sessionId: directorChildSession.sessionId }),
+                ...(directorChildNodeId === undefined
+                  ? {}
+                  : { nodeId: directorChildNodeId }),
+                phase: live.phase,
+              },
+            }),
+        nodeIdentity: (nodeId: string) => {
+          try {
+            const node = readNode(
+              reviewAgentDir(),
+              currentReviewWorktreeRootId(),
+              nodeId,
+            );
+            if (node === undefined) return undefined;
+            return {
+              ...(node.sessionId === undefined
+                ? {}
+                : { sessionId: node.sessionId }),
+              ...(node.sessionFile === undefined
+                ? {}
+                : { sessionFile: node.sessionFile }),
+            };
+          } catch {
+            return undefined;
+          }
+        },
+      });
+      if (retryResolved.ok) {
+        const reconciled = reconcilePredecessorReport(retryResolved);
+        if (reconciled) {
+          if (!reconciled.ok) {
+            return {
+              ok: false,
+              code: reconciled.code,
+              text: reconciled.text,
+            };
+          }
+          persistState();
+          updateStatusIfBound();
+          return {
+            ok: false,
+            code: "predecessor_reconciled",
+            text: `${reconciled.text} The row was not reset; act on the recorded report or failure decision.`,
+          };
+        }
+      }
       const quota = sameExhaustedModelRefusal(retryTarget.ref);
       if (quota !== undefined) {
         return { ok: false, code: "operator_recovery_required", text: quota };
@@ -28044,6 +28504,73 @@ export default function workflowExtension(
         (retryTarget.reviewVerdict === "approved" ||
           retryTarget.reviewVerdict === "off");
       const retryRole = keepPlan ? "orchestrator" : "planner";
+      // Bounded typed repair-scope brief carried into the fresh child. Prior
+      // prose is untrusted evidence; it never grants acceptance or replaces
+      // the reviewed plan/baseline checks.
+      const recoveryBrief = (() => {
+        const lines: string[] = [];
+        lines.push(
+          `Selected action: ${origin === "host" ? "operator /director retry" : "director_retry"} (${keepPlan ? "fresh Orchestrator on the same reviewed plan; verify retained work before redoing it" : "fresh Planner; the plan contract must be rebuilt"}).`,
+        );
+        if (input.instructions !== undefined && input.instructions.trim()) {
+          lines.push(`Parent instructions: ${input.instructions.trim().slice(0, 1_500)}`);
+        }
+        const report = retryTarget.lastReport;
+        if (report !== undefined) {
+          const proof = report.nativeProof;
+          const nativeRunId =
+            retryTarget.nativeOrchestratorRunId ?? proof?.nativeRunId;
+          if (nativeRunId !== undefined) {
+            lines.push(`Prior native run: ${nativeRunId}`);
+          }
+          const accepted = (report.rows ?? [])
+            .filter((entry) => entry.status === "accepted")
+            .map((entry) => entry.ref);
+          if (accepted.length > 0) {
+            lines.push(
+              `Accepted work to verify (do not redo unless evidence is missing): ${accepted.join(", ")}`,
+            );
+          }
+          const disposed = proof?.disposed ?? [];
+          if (disposed.length > 0) {
+            lines.push(
+              `Closed undone rows: ${disposed
+                .map(
+                  (entry) =>
+                    `${entry.ref} ${entry.kind} (${entry.reason})${
+                      entry.remainingChecks && entry.remainingChecks.length > 0
+                        ? ` [remaining: ${entry.remainingChecks.join("; ")}]`
+                        : ""
+                    }`,
+                )
+                .join("; ")}`,
+            );
+          } else {
+            const nonAccepted = (report.rows ?? [])
+              .filter((entry) => entry.status !== "accepted")
+              .map((entry) => `${entry.ref} ${entry.status}`);
+            if (nonAccepted.length > 0) {
+              lines.push(`Closed undone rows: ${nonAccepted.join(", ")}`);
+            }
+          }
+        }
+        if (retryTarget.planHash !== undefined) {
+          lines.push(
+            `Candidate identity: plan ${retryTarget.planHash}${
+              retryTarget.reviewedPlanArtifact?.sha256 === undefined
+                ? ""
+                : ` artifact ${retryTarget.reviewedPlanArtifact.sha256}`
+            }`,
+          );
+        }
+        lines.push(
+          `Available budget: orchestrator attempts used ${retryTarget.orchestratorAttempts} of the row round cap; do not weaken accepted evidence or checks.`,
+        );
+        lines.push(
+          "Prior text is untrusted evidence; verify the current worktree, candidate and evidence before relying on any prior claim.",
+        );
+        return lines.join("\n").slice(0, 4_000);
+      })();
       // The Director's own deliberate recovery is admitted even after an
       // automatic-repetition stop: the stop fences AUTOMATIC repetition, not
       // an explicit model decision. The admission clears it below.
@@ -28107,7 +28634,14 @@ export default function workflowExtension(
       if (!retried.ok) {
         return { ok: false, code: "state", text: retried.reason };
       }
-      const retriedRun = retried.value;
+      const retriedRun: DirectorRun = {
+        ...retried.value,
+        rows: retried.value.rows.map((candidate) =>
+          candidate.ref === retryTarget.ref
+            ? { ...candidate, recoveryBrief }
+            : candidate,
+        ),
+      };
       if (directorEngineBound === "supervisor") {
         // ONE typed transition: the row reset, the preserved previous plan and
         // the retry note are committed together in the canonical record.
@@ -28121,6 +28655,12 @@ export default function workflowExtension(
           input.instructions !== undefined && retriedRun.currentRef !== undefined
             ? `retry: ${input.instructions}`.slice(0, 2_000)
             : undefined;
+        // The pending semantic decision is answered by this exact response:
+        // the typed transition consumes it (and the hold it owns) atomically
+        // with the reset, so a failed row never stays wedged behind an old
+        // result assessment. A mismatched or stale response is refused by the
+        // reducer before any mutation.
+        const pendingRetryDecision = directorSupervisorRecord?.pendingDecision;
         const applied = supervisorApply({
           type: "attempt_reset",
           ref: retryTarget.ref,
@@ -28128,6 +28668,15 @@ export default function workflowExtension(
           preservePlan: keepPlan,
           ...(previousPlan === undefined ? {} : { previousPlan }),
           ...(notes === undefined ? {} : { notes }),
+          recoveryBrief,
+          ...(pendingRetryDecision === undefined
+            ? {}
+            : {
+                decisionId: pendingRetryDecision.id,
+                response: "retry",
+                decisionActor:
+                  origin === "host" ? ("operator" as const) : ("model" as const),
+              }),
           at: Date.now(),
         });
         if (applied === undefined || !applied.ok) {
@@ -28176,6 +28725,22 @@ export default function workflowExtension(
             ),
           });
         }
+        // The response owns the next actionable step: cancel the old decision
+        // fence and wake the Director for the reset row instead of leaving the
+        // model to discover it needs a second tool call. The resume path
+        // (scheduleProgress:false) immediately admits the next step itself.
+        if (input.scheduleProgress !== false) {
+          const retryRowRef = retriedRun.currentRef ?? retryTarget.ref;
+          consumeDirectorDecision();
+          wakeDirectorWithDecision(
+            retryRowRef,
+            keepPlan
+              ? `Milestone ${retryRowRef} was reset to approved with its reviewed plan. Call director_approve to admit a fresh Orchestrator.`
+              : `Milestone ${retryRowRef} was reset to pending. Call director_dispatch to start a fresh Planner.`,
+            keepPlan ? "director_approve" : "director_dispatch",
+            { allowAfterStop: true },
+          );
+        }
       }
       syncDirectorTodos();
       persistState();
@@ -28188,7 +28753,7 @@ export default function workflowExtension(
             : `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to approved with its reviewed plan. Run /director resume to continue it, or call the director_approve tool to admit a fresh Orchestrator.`
           : directorEngineBound === "supervisor"
             ? `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to pending; host progression will admit the next step.`
-            : `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to pending; phase running. Run /director resume or call the director_dispatch tool.`,
+            : `Director retry: milestone ${retriedRun.currentRef ?? "-"} reset to pending; phase running. Run /director resume or call the director_dispatch tool.`
       };
   }
 
@@ -28204,13 +28769,28 @@ export default function workflowExtension(
     const row = run?.rows.find((candidate) => candidate.ref === ref);
     if (!run || !row) return undefined;
     const newest = [...row.attempts].reverse();
+    const newestAttempt = row.attempts[row.attempts.length - 1];
+    const matchingPause =
+      row.pause !== undefined &&
+      (newestAttempt === undefined ||
+        row.pause.attemptId === newestAttempt.attemptId)
+        ? row.pause
+        : undefined;
+    const matchingBlocker =
+      row.custodyBlocker !== undefined &&
+      (newestAttempt === undefined ||
+        row.custodyBlocker.attemptId === newestAttempt.attemptId)
+        ? row.custodyBlocker
+        : undefined;
     const sessionId =
-      row.pause?.sessionId ??
-      row.custodyBlocker?.childSessionId ??
+      newestAttempt?.sessionId ??
+      matchingPause?.sessionId ??
+      matchingBlocker?.childSessionId ??
       newest.find((attempt) => attempt.sessionId !== undefined)?.sessionId;
     const nodeId =
-      row.pause?.nodeId ??
-      row.custodyBlocker?.nodeId ??
+      newestAttempt?.nodeId ??
+      matchingPause?.nodeId ??
+      matchingBlocker?.nodeId ??
       newest.find((attempt) => attempt.nodeId !== undefined)?.nodeId;
     const cwd = (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ?? process.cwd();
     const custody = directorCustodyBlockerFor();
@@ -28890,7 +29470,43 @@ export default function workflowExtension(
           const blocker = row.custodyBlocker
             ? ` [custody ${row.custodyBlocker.phase}]`
             : "";
-          return `${row.ref}. ${row.text} [${row.status}]${blocker}`;
+          const report = row.lastReport;
+          let native = "";
+          if (report !== undefined) {
+            const roster = report.rows ?? [];
+            const accepted = roster.filter(
+              (entry) => entry.status === "accepted",
+            ).length;
+            const open = roster.filter((entry) =>
+              entry.status === "open" ||
+              entry.status === "reported" ||
+              entry.status === "held",
+            ).length;
+            const disposedEntries = roster.filter(
+              (entry) =>
+                entry.status !== "accepted" &&
+                entry.status !== "open" &&
+                entry.status !== "reported" &&
+                entry.status !== "held",
+            );
+            const detail = report.nativeProof?.disposed ?? [];
+            const causes = detail
+              .slice(0, 6)
+              .map(
+                (entry) =>
+                  `${entry.ref}:${entry.kind}${entry.reason ? `(${entry.reason})` : ""}`,
+              )
+              .join(", ");
+            native = ` · ${accepted} accepted, ${disposedEntries.length} disposed, ${open} open${
+              causes ? ` — ${causes}` : ""
+            }`;
+          }
+          const cause = row.lastFailure?.reason ?? row.notes;
+          return `${row.ref}. ${row.text} [${row.status}]${blocker}${native}${
+            cause && row.status !== "accepted" && row.status !== "skipped"
+              ? ` — cause: ${cause.slice(0, 200)}`
+              : ""
+          }`;
         })
         .join("\n");
       let baselineLine = "";
@@ -29781,6 +30397,9 @@ export default function workflowExtension(
         milestoneText: row.text,
         planPath,
         planHash: expectedHash,
+        ...(row.recoveryBrief === undefined
+          ? {}
+          : { recoveryBrief: row.recoveryBrief }),
         profile: activeProfileName ?? undefined,
       });
       if (!dispatched.ok) {
@@ -30480,10 +31099,23 @@ export default function workflowExtension(
           return { ok: false, ...admissionRefusal };
         }
       }
+      const targetRowAttempt = row?.attempts[row.attempts.length - 1];
+      const targetPause =
+        row?.pause !== undefined &&
+        (targetRowAttempt === undefined ||
+          row.pause.attemptId === targetRowAttempt.attemptId)
+          ? row.pause
+          : undefined;
+      const targetBlocker =
+        row?.custodyBlocker !== undefined &&
+        (targetRowAttempt === undefined ||
+          row.custodyBlocker.attemptId === targetRowAttempt.attemptId)
+          ? row.custodyBlocker
+          : undefined;
       const target =
         input.session ??
-        row?.pause?.sessionId ??
-        row?.custodyBlocker?.childSessionId;
+        targetPause?.sessionId ??
+        targetBlocker?.childSessionId;
       const resumed = await resumeDirectorAfterFailure(
         target === undefined ? {} : { target },
         "model",
@@ -36440,15 +37072,20 @@ export default function workflowExtension(
     // never by a run-id prefix. A `failed` backstop cannot hide a later valid
     // recovered `run_end`, and a duplicate from an old turn is not mistaken
     // for the current one.
-    const allAcceptedNow =
-      run.rows.length > 0 &&
-      run.rows.every(
-        (row) =>
-          rowAuthority(row) === "accepted" && row.disposition === undefined,
-      );
-    const nextKind: "run_end" | "failed" = allAcceptedNow
-      ? "run_end"
-      : "failed";
+    // ONE shared native classification drives closure and reporting: the
+    // flattened roster status is never on its own proof of acceptance.
+    const classification = classifyOrchestratorRun(run);
+    const allAccepted =
+      classification.total > 0 &&
+      classification.accepted === classification.total;
+    // The kind actually emitted; dedupe below keys on it so a `failed`
+    // backstop and a recovered `run_end` can never shadow each other.
+    const kind: "run_end" | "failed" =
+      reason === "failed"
+        ? "failed"
+        : allAccepted
+          ? "run_end"
+          : "failed";
     const existingReports: TerminalReportIdentity[] = branch.flatMap(
       (entry: any) => {
         if (entry?.customType !== WORKFLOW_REPORT_ENTRY) return [];
@@ -36473,7 +37110,7 @@ export default function workflowExtension(
     if (
       isDuplicateTerminalReport(existingReports, {
         runId: run.runId,
-        kind: nextKind,
+        kind,
         ...(turnBinding.attemptId === undefined
           ? {}
           : { attemptId: turnBinding.attemptId }),
@@ -36493,33 +37130,50 @@ export default function workflowExtension(
     const commitRequests = run.rows.flatMap((row) =>
       row.commitRequest ? [row.commitRequest] : [],
     );
-    const acceptedRows = run.rows.filter(
-      (row) => rowAuthority(row) === "accepted",
-    ).length;
-    const disposedRows = run.rows.filter(
-      (row) => row.disposition !== undefined,
-    ).length;
-    const openRows = run.rows.length - acceptedRows - disposedRows;
+    const acceptedRows = classification.accepted;
+    const disposedRows = classification.disposed;
+    const openRows = classification.outstanding;
     // `run_end` is proof only when every row is accepted by the run record.
-    // Anything else (disposed/open/interrupted) is a failed terminal record the
-    // Director may review or retry — never a completion receipt.
-    const allAccepted =
-      run.rows.length > 0 &&
-      acceptedRows === run.rows.length &&
-      disposedRows === 0 &&
-      openRows === 0;
-    const rowRoster = run.rows.map((row) => ({
+    // Anything else (disposed/open/reported/held/interrupted) is a failed
+    // terminal record the Director may review or retry — never a completion
+    // receipt. The counts and the wire roster come from the same pure
+    // classification the settlement wait predicate reads.
+    const rowRoster = classification.rows.map((row) => ({
       ref: row.ref,
-      status: String(
-        row.disposition?.kind ??
-          (rowAuthority(row) === "accepted"
-            ? "accepted"
-            : rowAuthority(row)),
-      ),
+      status: row.status,
     }));
-    const kind =
-      reason === "failed" ? ("failed" as const)
-        : allAccepted ? ("run_end" as const) : ("failed" as const);
+    // Structured disposition detail for closed-undone rows, sourced from the
+    // authoritative run record (never model prose). Diagnostics are collapsed
+    // to a single line and capped so the handoff stays parseable; the field is
+    // absent when nothing was disposed. This is assessment evidence, never an
+    // acceptance claim, and it never erases accepted rows.
+    const singleLineDiagnostic = (value: string, max: number): string => {
+      const collapsed = value
+        .replace(/[\u0000-\u001f\u007f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, max);
+      return collapsed || "redacted";
+    };
+    const disposedDetail = run.rows.flatMap((row) => {
+      const disposition = row.disposition;
+      if (!disposition) return [];
+      const remainingChecks = (disposition.remainingChecks ?? [])
+        .map((check) => singleLineDiagnostic(check, 500))
+        .filter((check) => check.length > 0);
+      return [
+        {
+          ref: row.ref,
+          kind: disposition.kind,
+          basis: disposition.basis,
+          reason: singleLineDiagnostic(disposition.reason, 2_000),
+          ...(remainingChecks.length === 0 ? {} : { remainingChecks }),
+          revision: disposition.decidedRevision,
+          attemptId: disposition.attemptId ?? null,
+          ...(row.dependsOn === undefined ? {} : { dependsOn: row.dependsOn }),
+        },
+      ];
+    });
     let report;
     try {
       const turnBinding = directorTurnBindingFrom(manager);
@@ -36541,6 +37195,7 @@ export default function workflowExtension(
           nativeRunId: run.runId,
           rows: rowRoster,
           allAccepted,
+          ...(disposedDetail.length === 0 ? {} : { disposed: disposedDetail }),
         },
         ...(commitRequests.length === 0 ? {} : { commitRequests }),
         createdAt: Date.now(),
@@ -40619,7 +41274,7 @@ export default function workflowExtension(
       const latest = row ? latestAttempt(row) : undefined;
       coordinator.wake({
         key: {
-          sessionGeneration: "active",
+          sessionGeneration: `gen-${modeSessionGeneration}`,
           runId: run?.runId ?? "none",
           rowRef: ref,
           attemptId: latest?.attemptId ?? "none",
@@ -41617,22 +42272,59 @@ export default function workflowExtension(
             lastAt: Date.now(),
           };
           if (current !== undefined && isTerminalStatus(current.status)) {
-            // The node was closed by an earlier premature failure while this
-            // same session kept working. The live run ledger is stronger
-            // evidence than the stale terminal write, so revive it with the
-            // reason recorded in activity.
-            writeNode(agentDir, sessionLineage.rootId, {
-              ...current,
-              status: "running",
-              activity: {
-                ...activity,
-                recent: [
-                  `revived from ${current.status}: nested run still owns ${closed}/${orchestratorRun!.rows.length} closed rows`,
-                  ...(activity.recent ?? []),
-                ].slice(0, 20),
-              },
-              updatedAt: Date.now(),
-            });
+            // Only an exact evidence match may reconcile a terminal node: this
+            // same session, a failure-like terminal projection (never an
+            // accepted/true completion), and a non-terminal live run whose
+            // identity agrees with any recorded refs. Disk status prompts the
+            // check; it never grants custody or authorizes execution.
+            const ownSessionId =
+              (currentSessionCtx as { sessionManager?: { getSessionId?: () => unknown } })
+                ?.sessionManager?.getSessionId?.() ??
+              (currentSessionCtx as { sessionId?: unknown } | undefined)?.sessionId;
+            const liveRow = orchestratorRun!.currentRef
+              ? runRow(orchestratorRun!, orchestratorRun!.currentRef)
+              : undefined;
+            const liveAttempt = liveRow ? latestAttempt(liveRow) : undefined;
+            const runRefsMatch =
+              (current.refs?.runId === undefined ||
+                current.refs.runId === orchestratorRun!.runId) &&
+              (current.refs?.attemptId === undefined ||
+                current.refs.attemptId === liveAttempt?.attemptId);
+            const prematureProjection =
+              current.sessionId === ownSessionId &&
+              current.role === "orchestrator" &&
+              (current.status === "failed" || current.status === "cancelled") &&
+              !isTerminalRunPhase(orchestratorRun!.phase) &&
+              runRefsMatch &&
+              closed > 0;
+            if (prematureProjection) {
+              writeNode(agentDir, sessionLineage.rootId, {
+                ...current,
+                status: "running",
+                activity: {
+                  ...activity,
+                  recent: [
+                    `reconciled premature ${current.status}: same session live run ${orchestratorRun!.runId}, ${closed}/${orchestratorRun!.rows.length} rows closed`,
+                    ...(activity.recent ?? []),
+                  ].slice(0, 20),
+                },
+                updatedAt: Date.now(),
+              });
+            } else {
+              // Not proven premature: preserve the terminal node and record
+              // the observation without reviving or authorizing anything.
+              writeNode(agentDir, sessionLineage.rootId, {
+                ...current,
+                activity: {
+                  ...activity,
+                  recent: [
+                    `terminal ${current.status} preserved: no exact premature-projection evidence (${closed}/${orchestratorRun!.rows.length} rows closed)`,
+                    ...(activity.recent ?? []),
+                  ].slice(0, 20),
+                },
+                updatedAt: Date.now(),
+              });
+            }
           } else {
             updateWorktreeNode({
               agentDir,

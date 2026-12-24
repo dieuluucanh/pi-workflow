@@ -141,6 +141,28 @@ export interface WorkflowReport {
 }
 
 /**
+ * One closed-undone row in a terminal native proof (failed reports only).
+ *
+ * Sourced from the authoritative run record, never from model prose. It is the
+ * handoff evidence a Director assessment reads to choose the smallest safe
+ * next step; it is never an acceptance claim and never erases accepted rows.
+ */
+export interface NativeRunDisposedRow {
+  ref: string;
+  kind: "policy_undone" | "dependency_blocked" | "unresolved";
+  /** Where the decision came from: a recorded report or pre-charge facts. */
+  basis: "report" | "preflight" | "manual";
+  /** Single-line, redacted reason. */
+  reason: string;
+  remainingChecks?: string[];
+  /** The row revision the disposition was decided against. */
+  revision: number;
+  /** The source attempt, or an explicit null for a preflight disposition. */
+  attemptId?: string | null;
+  dependsOn?: string[];
+}
+
+/**
  * Host-generated terminal projection of the native Orchestrator run.
  *
  * Written by the child host from its own run record, never from model prose.
@@ -151,6 +173,14 @@ export interface NativeRunProof {
   nativeRunId: string;
   rows: Array<{ ref: string; status: string }>;
   allAccepted: boolean;
+  /**
+   * Optional structured disposition detail for closed-undone rows. Present on
+   * failed reports sourced from the authoritative run; absent on older bound
+   * reports (readable history) and on success receipts. Explicit compatibility:
+   * an old record without it stays valid, and its absence is reported as
+   * unknown rather than inferred.
+   */
+  disposed?: NativeRunDisposedRow[];
 }
 
 export type DirectorProtocolValidation<T> =
@@ -201,6 +231,72 @@ function parseRoster(
     rows.push({ ref, status });
   }
   return { ok: true, value: rows };
+}
+
+/**
+ * Parse one structured disposition row from a terminal native proof. Strict:
+ * an unknown shape is rejected rather than coerced, and the reason must be a
+ * single line (the writer redacts multi-line diagnostics before handoff).
+ */
+function parseNativeRunDisposedRow(
+  raw: unknown,
+): NativeRunDisposedRow | undefined {
+  if (!isRecord(raw)) return undefined;
+  const ref = text(raw.ref, 200);
+  if (!ref) return undefined;
+  const kinds: readonly string[] = [
+    "policy_undone",
+    "dependency_blocked",
+    "unresolved",
+  ];
+  if (typeof raw.kind !== "string" || !kinds.includes(raw.kind)) {
+    return undefined;
+  }
+  const basis = raw.basis;
+  if (basis !== "report" && basis !== "preflight" && basis !== "manual") {
+    return undefined;
+  }
+  const reason = text(raw.reason, 2_000);
+  if (!reason || /[\n\r]/.test(reason)) return undefined;
+  let remainingChecks: string[] | undefined;
+  if (raw.remainingChecks !== undefined) {
+    if (!Array.isArray(raw.remainingChecks)) return undefined;
+    remainingChecks = [];
+    for (const check of raw.remainingChecks) {
+      const value = text(check, 500);
+      if (!value) return undefined;
+      remainingChecks.push(value);
+    }
+  }
+  const revision = finite(raw.revision);
+  if (revision === undefined || revision < 0) return undefined;
+  let attemptId: string | null | undefined;
+  if (raw.attemptId === null) {
+    attemptId = null;
+  } else if (raw.attemptId !== undefined) {
+    attemptId = text(raw.attemptId, 200);
+    if (!attemptId) return undefined;
+  }
+  let dependsOn: string[] | undefined;
+  if (raw.dependsOn !== undefined) {
+    if (!Array.isArray(raw.dependsOn)) return undefined;
+    dependsOn = [];
+    for (const dep of raw.dependsOn) {
+      const value = text(dep, 200);
+      if (!value) return undefined;
+      dependsOn.push(value);
+    }
+  }
+  return {
+    ref,
+    kind: raw.kind as NativeRunDisposedRow["kind"],
+    basis,
+    reason,
+    ...(remainingChecks === undefined ? {} : { remainingChecks }),
+    revision,
+    ...(attemptId === undefined ? {} : { attemptId }),
+    ...(dependsOn === undefined ? {} : { dependsOn }),
+  };
 }
 
 function sameRoster(
@@ -566,10 +662,31 @@ export function parseWorkflowReport(
     if (typeof raw.nativeProof.allAccepted !== "boolean") {
       return { ok: false, reason: "invalid nativeProof.allAccepted" };
     }
+    let disposed: NativeRunDisposedRow[] | undefined;
+    if (raw.nativeProof.disposed !== undefined) {
+      if (!Array.isArray(raw.nativeProof.disposed)) {
+        return { ok: false, reason: "invalid nativeProof.disposed" };
+      }
+      if (
+        raw.nativeProof.disposed.length >
+        DIRECTOR_PROTOCOL_LIMITS.maxReportRows
+      ) {
+        return { ok: false, reason: "too many nativeProof.disposed rows" };
+      }
+      disposed = [];
+      for (const entry of raw.nativeProof.disposed) {
+        const parsed = parseNativeRunDisposedRow(entry);
+        if (!parsed) {
+          return { ok: false, reason: "invalid nativeProof.disposed entry" };
+        }
+        disposed.push(parsed);
+      }
+    }
     nativeProof = {
       nativeRunId,
       rows: proofRows.value,
       allAccepted: raw.nativeProof.allAccepted,
+      ...(disposed === undefined ? {} : { disposed }),
     };
   }
   let commitRequests: DirectorCommitRequest[] | undefined;
@@ -783,6 +900,77 @@ export function validateNativeRunProof(input: {
     return {
       ok: false,
       reason: `native proof row ${undone.ref} is ${undone.status}, not accepted`,
+    };
+  }
+  return { ok: true, value: proof };
+}
+
+/**
+ * Validate the native evidence of a FAILED terminal report. Unlike the success
+ * validator this never requires full acceptance: a closed incomplete outcome
+ * must prove `allAccepted=false`, a terminal native run, unique refs and a
+ * roster that agrees across the joined native id, the independently observed
+ * roster and the report's own roster. A typed failed start without a roster has
+ * no native run to prove; the caller records that case separately rather than
+ * through this roster proof.
+ */
+export function validateNativeFailureProof(input: {
+  proof: NativeRunProof | undefined;
+  /** Exact joined native run identity. Absence is a refusal, not a wildcard. */
+  expectedRunId: string;
+  /** Independently read native state. Absence is a tracking failure. */
+  observed: {
+    nativeRunId: string;
+    rows: Array<{ ref: string; status: string }>;
+    allAccepted: boolean;
+    /** The native run must be terminal for a delivered failure. */
+    terminal: boolean;
+  };
+  reportRows: Array<{ ref: string; status: string }>;
+}): DirectorProtocolValidation<NativeRunProof> {
+  const proof = input.proof;
+  if (!proof) return { ok: false, reason: "native proof is missing" };
+  if (!input.expectedRunId) {
+    return { ok: false, reason: "no joined native run identity" };
+  }
+  if (proof.nativeRunId !== input.expectedRunId) {
+    return { ok: false, reason: "native proof belongs to another run" };
+  }
+  if (proof.nativeRunId !== input.observed.nativeRunId) {
+    return { ok: false, reason: "native proof does not match the observed run" };
+  }
+  if (!sameRoster(proof.rows, input.observed.rows)) {
+    return { ok: false, reason: "native proof does not match the observed roster" };
+  }
+  if (!sameRoster(proof.rows, input.reportRows)) {
+    return { ok: false, reason: "native proof does not match the report roster" };
+  }
+  if (proof.rows.length === 0) {
+    return { ok: false, reason: "native proof has no rows" };
+  }
+  const refs = new Set(proof.rows.map((row) => row.ref));
+  if (refs.size !== proof.rows.length) {
+    return { ok: false, reason: "native proof has duplicate rows" };
+  }
+  // A closed incomplete outcome is never a success receipt: the observed
+  // roster is not fully accepted, the proof agrees, and the native run is
+  // terminal (the report is a handoff, not a running claim).
+  if (input.observed.allAccepted !== false) {
+    return {
+      ok: false,
+      reason: "a failed report must observe a non-accepted roster",
+    };
+  }
+  if (proof.allAccepted !== input.observed.allAccepted) {
+    return {
+      ok: false,
+      reason: "native proof contradicts the observed outcome",
+    };
+  }
+  if (!input.observed.terminal) {
+    return {
+      ok: false,
+      reason: "the native run is not terminal for a failed report",
     };
   }
   return { ok: true, value: proof };
@@ -1023,10 +1211,125 @@ export function classifyDirectorSettlement(
   return "current";
 }
 
+export type SelectedSessionBranch =
+  | { kind: "ok"; entries: unknown[]; leafId?: string }
+  | { kind: "missing" }
+  | { kind: "unreadable"; reason: string }
+  | { kind: "corrupt"; reason: string }
+  | { kind: "ambiguous"; reason: string };
+
+/**
+ * ONE selected-branch reader for a saved session file. Entries carrying
+ * `id`/`parentId` are reduced to the single leaf-to-root ancestry; multiple
+ * leaves, a missing parent, a cycle, a malformed line or an unreadable file
+ * fail closed instead of scanning unrelated JSONL tails for a convenient
+ * outcome. Legacy files without entry ids keep their linear order.
+ */
+export function readSelectedSessionBranch(
+  sessionFile: string,
+  options?: { skipMalformedLines?: boolean },
+): SelectedSessionBranch {
+  let content: string;
+  try {
+    content = fs.readFileSync(sessionFile, "utf8");
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return { kind: "missing" };
+    return {
+      kind: "unreadable",
+      reason:
+        error instanceof Error ? error.message : "session file is unreadable",
+    };
+  }
+  const entries: unknown[] = [];
+  const lines = content.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      if (options?.skipMalformedLines === true) continue;
+      return {
+        kind: "corrupt",
+        reason: `malformed session line ${index + 1}`,
+      };
+    }
+    if (!isRecord(parsed)) {
+      return {
+        kind: "corrupt",
+        reason: `session line ${index + 1} is not an object`,
+      };
+    }
+    entries.push(parsed);
+  }
+  const withIds = entries.filter(
+    (entry): entry is Record<string, unknown> =>
+      isRecord(entry) && typeof entry.id === "string" && entry.id.length > 0,
+  );
+  if (withIds.length === 0) {
+    return { kind: "ok", entries };
+  }
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const entry of withIds) byId.set(entry.id as string, entry);
+  const hasParents = withIds.some((entry) => "parentId" in entry);
+  if (!hasParents) return { kind: "ok", entries };
+  const parentIds = new Set<string>();
+  for (const entry of withIds) {
+    const parentId = entry.parentId;
+    if (typeof parentId === "string" && parentId.length > 0) {
+      parentIds.add(parentId);
+    } else if (parentId !== null && parentId !== undefined) {
+      return { kind: "corrupt", reason: "invalid parentId in session branch" };
+    }
+  }
+  const leaves = withIds.filter(
+    (entry) => !parentIds.has(entry.id as string),
+  );
+  if (leaves.length === 0) {
+    return { kind: "corrupt", reason: "session branch has no leaf (cycle)" };
+  }
+  if (leaves.length > 1) {
+    return {
+      kind: "ambiguous",
+      reason: `session branch has ${leaves.length} leaves`,
+    };
+  }
+  const leaf = leaves[0]!;
+  const path: unknown[] = [];
+  const seen = new Set<string>();
+  let cursor: Record<string, unknown> | undefined = leaf;
+  while (cursor !== undefined) {
+    const id = cursor.id as string;
+    if (seen.has(id)) {
+      return { kind: "corrupt", reason: "session branch has a parent cycle" };
+    }
+    seen.add(id);
+    path.push(cursor);
+    const parentId = cursor.parentId;
+    if (parentId === null || parentId === undefined) break;
+    if (typeof parentId !== "string" || !parentId) {
+      return { kind: "corrupt", reason: "session branch has an invalid parent" };
+    }
+    const parent = byId.get(parentId);
+    if (!parent) {
+      return {
+        kind: "corrupt",
+        reason: `session branch parent ${parentId} is missing`,
+      };
+    }
+    cursor = parent;
+  }
+  path.reverse();
+  return { kind: "ok", entries: path, leafId: leaf.id as string };
+}
+
 /**
  * Read the newest question/report custom entry from a child's session file.
- * The child appends the record to its own branch; the Director reads it after
- * the child's turn settles. A malformed line is skipped, not trusted.
+ * The child appends the record to its own branch; the Director reads only the
+ * selected ancestry after the cursor. A corrupt/ambiguous branch or record is
+ * surfaced as malformed, never silently skipped into an older outcome.
  *
  * Prefer `readDirectorChildSettlementFrom` with the live branch + cursor; the
  * file form is kept for diagnostics and legacy callers.
@@ -1036,22 +1339,20 @@ export function readDirectorChildSettlement(
   input?: { afterEntryId?: string },
 ): DirectorChildSettlementRecord | undefined {
   if (!sessionFile) return undefined;
-  let content: string;
-  try {
-    content = fs.readFileSync(sessionFile, "utf8");
-  } catch {
-    return undefined;
-  }
-  const entries: unknown[] = [];
-  for (const line of content.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      entries.push(JSON.parse(line));
-    } catch {
-      continue;
+  const branch = readSelectedSessionBranch(sessionFile, {
+    skipMalformedLines: true,
+  });
+  if (branch.kind !== "ok") {
+    if (branch.kind === "missing" || branch.kind === "unreadable") {
+      return undefined;
     }
+    return {
+      kind: "malformed",
+      recordKind: "report",
+      reason: branch.reason,
+    };
   }
-  return readDirectorChildSettlementFrom(entries, input);
+  return readDirectorChildSettlementFrom(branch.entries, input);
 }
 
 /** How much of the child transcript tail the diagnostic reads. */

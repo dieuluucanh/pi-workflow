@@ -257,6 +257,8 @@ export interface DirectorMilestone {
     at: number;
   };
   lastFailure?: { kind: string; reason: string; at: number };
+  /** Bounded repair-scope brief carried into the next fresh child. */
+  recoveryBrief?: string;
   notes?: string;
   startedAt?: number;
   endedAt?: number;
@@ -339,13 +341,20 @@ export type DirectorRunValidation<T> =
   | { ok: false; reason: string };
 
 const FIELD_CAP = 2_000;
-const CONTROL = /[\u0000-\u001f\u007f]/;
+
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function text(value: unknown, max = FIELD_CAP): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > max) return undefined;
-  if (CONTROL.test(trimmed)) return undefined;
+  if (hasControlChar(trimmed)) return undefined;
   return trimmed;
 }
 
@@ -503,6 +512,12 @@ export function retryDirectorRow(
   delete rest.lastFailure;
   delete rest.pause;
   delete rest.waitingSince;
+  // Released custody provenance belongs to the previous attempt; a new owner
+  // gets its own node, session and start time rather than inheriting a mixed
+  // legacy record.
+  if (rest.custodyBlocker?.phase === "released") {
+    delete rest.custodyBlocker;
+  }
   return {
     ok: true,
     value: {
@@ -983,16 +998,18 @@ export function planDelivered(
           ? {}
           : { failure: { ...input.report.reviewFailure } }),
       };
+      let planHashBodyField: { planHashBody?: string } | undefined;
+      if (input.planHashBody === undefined) {
+        if (identityChanged) planHashBodyField = { planHashBody: undefined };
+      } else {
+        planHashBodyField = { planHashBody: input.planHashBody };
+      }
       return {
         ...current,
         status: "plan_ready",
         planPath: input.planPath,
         planHash: input.planHash,
-        ...(input.planHashBody === undefined
-          ? identityChanged
-            ? { planHashBody: undefined }
-            : {}
-          : { planHashBody: input.planHashBody }),
+        ...(planHashBodyField ?? {}),
         reviewVerdict: input.reviewVerdict,
         ...(identityChanged
           ? {
@@ -1233,10 +1250,26 @@ export function failMilestone(
   ref: string,
   reason: string,
   report?: WorkflowReport,
+  options?: {
+    /** Classified cause, recorded with the failure history. */
+    kind?: string;
+    /** The attempt this failure settles; its outcome is recorded atomically. */
+    attemptId?: string;
+    /** Attempt outcome recorded with the failure; defaults to `failed`. */
+    outcome?: "failed" | "timeout";
+    /** The turn token whose settlement was consumed (replay fence). */
+    turnToken?: string;
+    /** Last child-branch entry consumed by the parent. */
+    cursor?: string;
+    at?: number;
+  },
 ): DirectorRunValidation<DirectorRun> {
   const row = run.rows.find((candidate) => candidate.ref === ref);
   if (!row) return { ok: false, reason: `milestone ${ref} does not exist` };
   if (terminal(row.status)) return { ok: true, value: run };
+  const at = options?.at ?? Date.now();
+  const kind = (options?.kind ?? "failed").slice(0, 60);
+  const failureReason = reason.slice(0, 500);
   return {
     ok: true,
     value: {
@@ -1244,15 +1277,46 @@ export function failMilestone(
         // A failed row has no live wait and no answerable question. Leaving
         // `waitingFor: "nested Build work"` makes the durable status claim
         // work that does not exist; the reason lives in `notes`.
-        const { waitingFor: _waiting, openQuestion: _open, ...rest } = current;
+        const {
+          waitingFor: _waiting,
+          waitingSince: _waitingSince,
+          openQuestion: _open,
+          ...rest
+        } = current;
         void _waiting;
+        void _waitingSince;
         void _open;
+        // Atomic recording: failure, classified cause, attempt outcome,
+        // consumed token, cursor, cleared wait and failure history land in
+        // one transition, so a crash between steps never leaves a failed row
+        // claiming a live wait or an unsettled attempt. `nativeReceipt` is
+        // untouched — a failure never erases accepted history.
+        const attempts =
+          options?.attemptId === undefined
+            ? current.attempts
+            : current.attempts.map((attempt) => {
+                const outcome = options.outcome ?? "failed";
+                return attempt.attemptId === options.attemptId &&
+                  (current.currentAttemptId === undefined ||
+                    current.currentAttemptId === options.attemptId) &&
+                  attempt.outcome !== outcome
+                  ? { ...attempt, outcome, at }
+                  : attempt;
+              });
         return {
           ...rest,
           status: "failed",
           notes: reason,
+          lastFailure: { kind, reason: failureReason, at },
           ...(report === undefined ? {} : { lastReport: report }),
-          endedAt: Date.now(),
+          ...(options?.turnToken === undefined
+            ? {}
+            : { consumedTurnToken: options.turnToken }),
+          ...(options?.cursor === undefined
+            ? {}
+            : { settlementCursor: options.cursor }),
+          attempts,
+          endedAt: at,
         };
       }),
       currentRef: undefined,
@@ -1322,6 +1386,12 @@ export function closeDirectorMilestone(
     (run.project?.goal.successCriteria?.length ?? 0) > 0;
   const assessedComplete =
     !needsIntegratedEvaluation || run.projectEvaluation?.state === "complete";
+  let phase: DirectorRun["phase"] = "running";
+  if (settled) {
+    if (!delivered) phase = "incomplete";
+    else if (assessedComplete) phase = "complete";
+    else phase = "running";
+  }
   return {
     ...run,
     rows,
@@ -1332,13 +1402,7 @@ export function closeDirectorMilestone(
     // history and the run closes `incomplete`, never `complete`. Accepted
     // local rows with pending/incomplete integrated evaluation stay running
     // until the durable evaluation stage completes.
-    phase: settled
-      ? delivered
-        ? assessedComplete
-          ? "complete"
-          : "running"
-        : "incomplete"
-      : "running",
+    phase,
     updatedAt: at,
   };
 }
@@ -1755,9 +1819,9 @@ function restoreRow(
       });
     }
   }
-  const restoredReview = !legacy
-    ? restoreDirectorReviewRecord(row.review)
-    : undefined;
+  const restoredReview = legacy
+    ? undefined
+    : restoreDirectorReviewRecord(row.review);
   const restoredPreviousPlan = (() => {
     if (legacy || !row.previousPlan || typeof row.previousPlan !== "object") {
       return undefined;
@@ -1780,8 +1844,9 @@ function restoreRow(
           return revisionId && at !== undefined ? { revisionId, at } : undefined;
         })()
       : undefined;
-  const restoredPause: DirectorMilestone["pause"] | undefined = !legacy
-    ? ((): DirectorMilestone["pause"] | undefined => {
+  const restoredPause: DirectorMilestone["pause"] | undefined = legacy
+    ? undefined
+    : ((): DirectorMilestone["pause"] | undefined => {
         if (!row.pause || typeof row.pause !== "object") return undefined;
         const value = row.pause as Record<string, unknown>;
         const source =
@@ -1810,10 +1875,10 @@ function restoreRow(
           ...(sessionFile === undefined ? {} : { sessionFile }),
           ...(nodeId === undefined ? {} : { nodeId }),
         };
-      })()
-    : undefined;
-  const restoredLastFailure = !legacy
-    ? (() => {
+      })();
+  const restoredLastFailure = legacy
+    ? undefined
+    : (() => {
         if (!row.lastFailure || typeof row.lastFailure !== "object") {
           return undefined;
         }
@@ -1824,8 +1889,7 @@ function restoreRow(
         return kind && reason && at !== undefined
           ? { kind, reason, at }
           : undefined;
-      })()
-    : undefined;
+      })();
   return {
     ok: true,
     row: {
@@ -1839,7 +1903,7 @@ function restoreRow(
       ...(typeof row.planHashBody === "string"
         ? { planHashBody: row.planHashBody }
         : {}),
-      ...(!legacy ? restoreReviewedPlanArtifact(row.reviewedPlanArtifact) : {}),
+      ...(legacy ? {} : restoreReviewedPlanArtifact(row.reviewedPlanArtifact)),
       ...(typeof row.plannerNodeId === "string"
         ? { plannerNodeId: row.plannerNodeId }
         : {}),
@@ -1884,13 +1948,16 @@ function restoreRow(
       ...(!legacy && finite(row.waitingSince) !== undefined
         ? { waitingSince: finite(row.waitingSince) }
         : {}),
-      ...(!legacy ? restoreCustodyBlocker(row.custodyBlocker) : {}),
-      ...(!legacy ? restoreNativeReceipt(row.nativeReceipt) : {}),
+      ...(legacy ? {} : restoreCustodyBlocker(row.custodyBlocker)),
+      ...(legacy ? {} : restoreNativeReceipt(row.nativeReceipt)),
       ...(restoredPause === undefined ? {} : { pause: restoredPause }),
       ...(restoredLastFailure === undefined
         ? {}
         : { lastFailure: restoredLastFailure }),
-      ...(!legacy ? restoreRepoBaselines(row.repoBaselines) : {}),
+      ...(!legacy && typeof row.recoveryBrief === "string" && row.recoveryBrief.trim()
+        ? { recoveryBrief: row.recoveryBrief.trim().slice(0, 4_000) }
+        : {}),
+      ...(legacy ? {} : restoreRepoBaselines(row.repoBaselines)),
       ...(!legacy && restoredReport !== undefined
         ? { lastReport: restoredReport }
         : {}),

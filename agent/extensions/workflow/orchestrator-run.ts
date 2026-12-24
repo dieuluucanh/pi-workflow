@@ -2640,6 +2640,82 @@ export function runRowsSettledByAuthority(run: OrchestratorRun): boolean {
   );
 }
 
+/** One native row reduced to its authority classification. */
+export interface OrchestratorRunRowClassification {
+  ref: string;
+  authority: OrchestratorRowAuthority;
+  /** True when the row carries a committed undone disposition. */
+  disposed: boolean;
+  dispositionKind?: OrchestratorRowDispositionKind;
+  /** The flattened roster status: the disposition kind, else the authority. */
+  status: string;
+}
+
+/**
+ * One pure native classification of a run's rows, shared by closure, active
+ * work and reporting. It is derived from the run record alone (never the
+ * mutable TODO list), so a flattened status string can never be mistaken for
+ * open work: a disposed row is closed, and only open/reported/held rows are
+ * outstanding. `outstanding` is the positive-evidence count a parent waits
+ * on; `rosterClosed` is the negative proof that nothing is left to do.
+ */
+export interface OrchestratorRunClassification {
+  rows: OrchestratorRunRowClassification[];
+  total: number;
+  accepted: number;
+  disposed: number;
+  open: number;
+  reported: number;
+  held: number;
+  /** Rows still needing an owner action: open + reported + held. */
+  outstanding: number;
+  /** True when every row is closed (accepted or disposed) and there is one. */
+  rosterClosed: boolean;
+}
+
+export function classifyOrchestratorRun(
+  run: OrchestratorRun | undefined,
+): OrchestratorRunClassification {
+  const rows = run?.rows ?? [];
+  const classified: OrchestratorRunRowClassification[] = rows.map(
+    (row): OrchestratorRunRowClassification => {
+      const authority = rowAuthority(row);
+      const dispositionKind = row.disposition?.kind;
+      return {
+        ref: row.ref,
+        authority,
+        disposed: row.disposition !== undefined,
+        ...(dispositionKind === undefined ? {} : { dispositionKind }),
+        status: String(dispositionKind ?? authority),
+      };
+    },
+  );
+  let accepted = 0;
+  let disposed = 0;
+  let open = 0;
+  let reported = 0;
+  let held = 0;
+  for (const row of classified) {
+    if (row.authority === "accepted") accepted += 1;
+    else if (row.authority === "disposed") disposed += 1;
+    else if (row.authority === "open") open += 1;
+    else if (row.authority === "reported") reported += 1;
+    else if (row.authority === "held") held += 1;
+  }
+  return {
+    rows: classified,
+    total: classified.length,
+    accepted,
+    disposed,
+    open,
+    reported,
+    held,
+    outstanding: open + reported + held,
+    rosterClosed:
+      classified.length > 0 && accepted + disposed === classified.length,
+  };
+}
+
 /**
  * Whether a new run may replace this record.
  *
@@ -2903,19 +2979,20 @@ function recoveryRow(
   source: OrchestratorRunRow,
   remainingWork: string,
   at: number,
+  sourceRunId: string = run.runId,
 ): OrchestratorRunRow {
   const latest = latestAttempt(source)?.attemptId ?? null;
   const authority = rowAuthority(source);
   const kind = authority === "accepted" ? "accepted" : "undone";
   const logicalId =
-    source.lineage?.logicalId ?? `logical-${run.runId}-${source.ref}`;
+    source.lineage?.logicalId ?? `logical-${sourceRunId}-${source.ref}`;
   const items = source.acceptance.items.map((item) => ({
     ...item,
     state: "pending" as const,
   }));
   return {
     ref: String(run.rows.length + 1),
-    text: `[recovery ${run.runId}/${source.ref}] ${remainingWork}`,
+    text: `[recovery ${sourceRunId}/${source.ref}] ${remainingWork}`,
     ...(source.workspaceId ? { workspaceId: source.workspaceId } : {}),
     ...(source.cwd ? { cwd: source.cwd } : {}),
     revision: 0,
@@ -2939,7 +3016,7 @@ function recoveryRow(
     lineage: {
       logicalId,
       source: {
-        runId: run.runId,
+        runId: sourceRunId,
         ref: source.ref,
         attemptId: latest,
         revision: source.revision,
@@ -3074,7 +3151,13 @@ export function createSuccessorRunForRecovery(
     ...(sourceRun.workspaces ? { workspaces: sourceRun.workspaces } : {}),
     now: at,
   });
-  const row = recoveryRow(successor, checked.row, checked.remainingWork, at);
+  const row = recoveryRow(
+    successor,
+    checked.row,
+    checked.remainingWork,
+    at,
+    sourceRun.runId,
+  );
   row.ref = "1";
   const run = touch(
     successor,

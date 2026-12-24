@@ -127,13 +127,24 @@ export function directorRecoverySessionId(
   row: DirectorMilestone | undefined,
 ): string | undefined {
   if (!row) return undefined;
-  if (row.pause?.sessionId !== undefined) return row.pause.sessionId;
-  if (row.custodyBlocker?.phase === "released") {
+  const newest = row.attempts[row.attempts.length - 1];
+  const newestId = newest?.attemptId;
+  // The newest attempt is the authority. A pause/blocker names the target
+  // only when it belongs to THAT attempt; stale mixed provenance never
+  // selects an older node or session.
+  if (
+    row.pause?.sessionId !== undefined &&
+    (newestId === undefined || row.pause.attemptId === newestId)
+  ) {
+    return row.pause.sessionId;
+  }
+  if (
+    row.custodyBlocker?.phase === "released" &&
+    (newestId === undefined || row.custodyBlocker.attemptId === newestId)
+  ) {
     return row.custodyBlocker.childSessionId;
   }
-  return [...row.attempts]
-    .reverse()
-    .find((attempt) => attempt.sessionId !== undefined)?.sessionId;
+  return newest?.sessionId;
 }
 
 function operatorVerb(action: DirectorAutoStopAction, ref?: string): string {
@@ -191,6 +202,24 @@ export function directorRecoveryState(
         : resumable
           ? `/director resume${sessionId === undefined ? "" : ` ${sessionId}`}`
           : "/director retry",
+    };
+  }
+  // A paused root with an in-progress row/TODO must explain the hold rather
+  // than look idle: no automatic wake starts work while the run is paused.
+  if (run.phase === "paused") {
+    return {
+      blocked: true,
+      ref: next.ref,
+      reason:
+        next.pause?.reason?.trim() ||
+        next.notes?.trim() ||
+        `the run is paused while milestone ${next.ref} is ${next.status}`,
+      ...(resumable && sessionId !== undefined ? { sessionId } : {}),
+      nextAction: stop
+        ? operatorVerb(stop.action, next.ref)
+        : resumable
+          ? `/director resume${sessionId === undefined ? "" : ` ${sessionId}`}`
+          : "/director resume",
     };
   }
   if (stop) {

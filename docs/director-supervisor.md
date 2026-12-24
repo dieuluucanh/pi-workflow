@@ -276,3 +276,26 @@ deletion. Full table, owners and line anchors:
   figures remain as history.
 - Only the never-read `DIRECTOR_SUPERVISOR_MAX_DECISIONS` export was deleted.
   The engine remains opt-in and the rollback lane intact.
+
+## Sealed incomplete failure decisions (2026-12-23)
+
+The Supervisor lane uses the same native classification for closure and
+reporting. A sealed `incomplete` run whose roster is accepted plus disposed
+(zero outstanding) is a delivered failure, not a wait. The verified failure is
+recorded without a success receipt.
+
+- The pending `result_assessment` for a failed row is consumed atomically by
+  `attempt_reset` (retry) or `milestone_closed` (skip), including the
+  `model_decision` hold owned by that exact decision. Stale, mismatched or
+  unauthorized responses are refused before any mutation.
+- `nextDirectorProgression` then admits the next step from the committed
+  record; a refused automatic admission persists an explicit
+  `operator_blocked` hold instead of leaving an idle run.
+- `predecessor_failure_reconciled` and `predecessor_plan_reconciled` record a
+  selected-branch predecessor handoff once without fabricating a success
+  receipt; `predecessor_report_reconciled` remains the `run_end` success path.
+- Custody blocker compare-and-set compares the complete owner binding
+  including `nodeId`; a stale release or replacement is refused rather than
+  clearing a successor's fence.
+
+Verification: `docs/verification-2026-12-23-director-nested-recovery.md`.

@@ -952,6 +952,981 @@ test("a completed Orchestrator run hands off its report instead of pausing the r
   }
 });
 
+// ── Incident 2026-12-23: sealed incomplete mixed-roster handoff ────────
+//
+// The recorded incident: the Orchestrator sealed its native run
+// `incomplete` with a mixed roster (accepted + disposed, zero open), its
+// sealing tool result published the `failed` terminal report, and the root
+// read the disposed roster rows as live nested work because the port
+// flattens dispositions into status strings (`row.status !== "accepted"`).
+// The closed failure waited for the full silence window instead of one
+// durable assessment, the stall path replaced the native reason with a
+// generic diagnostic, and the retry was blocked by the still-"live"
+// controller. The tests below pin the repaired contract on both engines:
+// one failure decision on the first settled event or bounded sample, zero
+// stall budget charged, no success receipt, and an unblocked recovery.
+
+/** One row's fate in the incident-shaped native trace. */
+type IncidentRowFate =
+  | { kind: "accept" }
+  | {
+      kind: "dispose";
+      /** `preflight`: never dispatched; `report`: closed after a reported Builder. */
+      basis: "preflight" | "report";
+      dispositionKind: "policy_undone" | "dependency_blocked" | "unresolved";
+      reason: string;
+    };
+
+async function dispatchIncidentRow(
+  child: HostedChild,
+  buildChild: ReturnType<typeof makeFakeOrchestratorChildFactory>,
+  rowRef: string,
+): Promise<void> {
+  const dispatched = await callChildTool(child, "orchestrator_dispatch", {
+    rowRef,
+    instructions: `Do row ${rowRef}.`,
+  });
+  assert.equal(dispatched.details.code, undefined, dispatched.text);
+  const build = buildChild.created.at(-1);
+  assert.ok(
+    build,
+    `the Orchestrator dispatched a Build child for row ${rowRef}`,
+  );
+  build.emit({
+    type: "tool_execution_end",
+    toolCallId: `edit-${rowRef}`,
+    toolName: "edit",
+    args: { path: `src/row-${rowRef}.ts` },
+    durationMs: 1,
+    isError: false,
+  });
+  build.settle(`The authored slice for row ${rowRef} is complete.`);
+  await ticks();
+}
+
+async function acceptIncidentRow(child: HostedChild, rowRef: string): Promise<void> {
+  const run = childOrchestratorRun(child);
+  const row = run.rows.find((candidate) => candidate.ref === rowRef)!;
+  const attempt = row.attempts.at(-1)!;
+  const accepted = await callChildTool(child, "orchestrator_accept", {
+    rowRef,
+    expectedRunId: run.runId,
+    expectedAttemptId: attempt.attemptId,
+    expectedRevision: row.revision,
+    evidenceSummary: "read the report and the retained attempt evidence",
+  });
+  assert.equal(accepted.details.code, undefined, accepted.text);
+}
+
+async function disposeIncidentRow(
+  child: HostedChild,
+  fate: Extract<IncidentRowFate, { kind: "dispose" }>,
+  rowRef: string,
+): Promise<void> {
+  const run = childOrchestratorRun(child);
+  const row = run.rows.find((candidate) => candidate.ref === rowRef)!;
+  const attempt = row.attempts.at(-1);
+  const skipped = await callChildTool(child, "orchestrator_skip", {
+    rowRef,
+    expectedRunId: run.runId,
+    expectedAttemptId:
+      fate.basis === "preflight" ? null : (attempt?.attemptId ?? null),
+    expectedRevision: row.revision,
+    kind: fate.dispositionKind,
+    reason: fate.reason,
+    remainingChecks: [
+      fate.basis === "preflight"
+        ? "the check that never ran"
+        : "the remaining check",
+    ],
+  });
+  assert.equal(skipped.details.code, undefined, skipped.text);
+}
+
+/**
+ * Drive a hosted Orchestrator through a mixed native roster. When the last
+ * row closes, the native run seals and its terminal tool result publishes
+ * the report (a `failed` record for any mixed or open roster).
+ */
+async function driveIncidentRoster(
+  child: HostedChild,
+  buildChild: ReturnType<typeof makeFakeOrchestratorChildFactory>,
+  fates: readonly IncidentRowFate[],
+  expectPhase: "incomplete" | "completed",
+): Promise<void> {
+  const rowRefs = fates.map((_, index) => String(index + 1));
+  const started = await callChildTool(child, "orchestrator_start", {
+    title: "nested",
+    planPath: childPlanPath(child),
+    steps: rowRefs.map((ref) => `row ${ref}`),
+  });
+  assert.match(started.text, /created with/, started.text);
+  for (const [index, fate] of fates.entries()) {
+    const rowRef = rowRefs[index]!;
+    if (fate.kind === "dispose") {
+      if (fate.basis === "report") {
+        await dispatchIncidentRow(child, buildChild, rowRef);
+      }
+      await disposeIncidentRow(child, fate, rowRef);
+      continue;
+    }
+    await dispatchIncidentRow(child, buildChild, rowRef);
+    await acceptIncidentRow(child, rowRef);
+  }
+  assert.equal(
+    childOrchestratorRun(child).phase,
+    expectPhase,
+    `the native roster seals ${expectPhase}`,
+  );
+}
+
+/** The terminal reports (run_end/failed) a hosted child published. */
+function childTerminalReports(
+  child: HostedChild,
+): Array<Record<string, unknown>> {
+  return child.entries
+    .filter(
+      (entry) => entry.customType === WORKFLOW_REPORT_ENTRY,
+    )
+    .map((entry) => entry.data as Record<string, unknown>)
+    .filter((data) => data.kind === "failed" || data.kind === "run_end");
+}
+
+/** The committed Director run of one engine lane, plus its decision. */
+function laneSnapshot(
+  fixture: DirectorRoot,
+  lane: "legacy" | "supervisor",
+): {
+  phase?: string;
+  rows?: Array<Record<string, unknown>>;
+  pendingDecision?: { id?: string; kind?: string; ref?: string };
+} {
+  const state = rootWorkflowState(fixture);
+  if (lane === "supervisor") {
+    const envelope = state.directorRun as {
+      record?: {
+        run?: { phase?: string; rows?: Array<Record<string, unknown>> };
+        pendingDecision?: {
+          id?: string;
+          kind?: string;
+          ref?: string;
+        };
+      };
+    };
+    return {
+      phase: envelope.record?.run?.phase,
+      rows: envelope.record?.run?.rows,
+      pendingDecision: envelope.record?.pendingDecision,
+    };
+  }
+  const run = state.directorRun as {
+    phase?: string;
+    rows?: Array<Record<string, unknown>>;
+  };
+  return { phase: run?.phase, rows: run?.rows };
+}
+
+function orchestratorChildOf(fixture: DirectorRoot): HostedChild {
+  const child = fixture.hosted.children.find(
+    (candidate) => childRole(candidate) === "orchestrator",
+  );
+  assert.ok(child, "the root admitted exactly one Orchestrator");
+  return child;
+}
+
+/** Poll a bounded window for an asynchronously recorded decision. */
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 2_000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return predicate();
+}
+
+/**
+ * The closed-failure contract: the row is failed on the record, never a
+ * wait for nested work, and no success receipt was minted.
+ */
+function assertClosedFailureDelivered(
+  fixture: DirectorRoot,
+  lane: "legacy" | "supervisor",
+): void {
+  const row = laneSnapshot(fixture, lane).rows?.[0] as
+    | {
+        status?: string;
+        waitingFor?: string;
+        nativeReceipt?: unknown;
+        pause?: { kind?: string };
+      }
+    | undefined;
+  assert.ok(row, `${lane}: the milestone row exists`);
+  assert.notEqual(
+    row.waitingFor,
+    "nested work after failed report",
+    `${lane}: a fully closed mixed roster (accepted + disposed, zero open) with no executing descendant is a delivered failure, never a wait for nested work`,
+  );
+  assert.equal(
+    row.status,
+    "failed",
+    `${lane}: the sealed incomplete outcome persists the failure on the first settled read`,
+  );
+  assert.equal(
+    row.nativeReceipt,
+    undefined,
+    `${lane}: a closed incomplete outcome never mints a success receipt`,
+  );
+  assert.ok(
+    row.pause?.kind !== "stalled" && row.pause?.kind !== "tracking_lost",
+    `${lane}: no stall or tracking failure is charged for a delivered report`,
+  );
+}
+
+/** One recovery decision exists for the delivered failure. */
+async function assertOneDecisionDelivered(
+  fixture: DirectorRoot,
+  lane: "legacy" | "supervisor",
+): Promise<void> {
+  if (lane === "legacy") {
+    const wakes = fixture.pi.sent.filter(
+      (entry) =>
+        (entry.content as { customType?: string } | undefined)
+          ?.customType === "workflow-director-decision",
+    );
+    assert.equal(
+      wakes.length,
+      1,
+      "legacy: the closed failure delivers exactly one recovery decision wake",
+    );
+    const last = wakes[0]?.content as { content?: string } | undefined;
+    assert.match(
+      String(last?.content ?? ""),
+      /failed|incomplete|undone/i,
+      "the wake names the recorded failure",
+    );
+    return;
+  }
+  const recorded = await waitFor(
+    () => laneSnapshot(fixture, lane).pendingDecision !== undefined,
+  );
+  assert.ok(
+    recorded,
+    "supervisor: the closed failure records one failure-specific decision",
+  );
+  assert.equal(laneSnapshot(fixture, lane).pendingDecision?.ref, "1");
+}
+
+/**
+ * Zero stall budget: advancing the full silence window past a delivered
+ * failure changes nothing — no stall pause, no re-classification, no blind
+ * restart.
+ */
+async function assertNoStallCharge(
+  fixture: DirectorRoot,
+  lane: "legacy" | "supervisor",
+  sched: ReturnType<typeof manualScheduler>,
+): Promise<void> {
+  const before = laneSnapshot(fixture, lane);
+  const decisionId = before.pendingDecision?.id;
+  sched.advance(25 * 60_000);
+  await ticks();
+  const after = laneSnapshot(fixture, lane);
+  assert.equal(
+    after.rows?.[0]?.status,
+    before.rows?.[0]?.status,
+    `${lane}: the silence window never re-classifies a delivered failure`,
+  );
+  assert.notEqual(
+    after.phase,
+    "paused",
+    `${lane}: no stall pause is recorded for a delivered failure`,
+  );
+  if (lane === "supervisor") {
+    assert.equal(
+      after.pendingDecision?.id,
+      decisionId,
+      "the decision identity is stable across the silence window",
+    );
+  }
+  assert.equal(
+    fixture.hosted.children.filter(
+      (child) => childRole(child) === "orchestrator",
+    ).length,
+    1,
+    `${lane}: no blind restart is admitted after the delivered failure`,
+  );
+}
+
+function seedSupervisorLane(fixture: DirectorRoot): void {
+  const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+    data: Record<string, unknown>;
+  }>;
+  branch[0]!.data.directorRun = {
+    version: 3,
+    engine: "supervisor",
+    record: {
+      version: 1,
+      revision: 0,
+      run: { ...fixture.run, phase: "ready" },
+    },
+  };
+}
+
+test("incident 2026-12-23: a sealed incomplete mixed roster delivers one failure decision on both lanes", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const sched = manualScheduler();
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        // The minimal incident shape: accept, close undone at preflight
+        // (no Builder attempt), accept. The run seals `incomplete` and the
+        // sealing tool result publishes the `failed` report.
+        await driveIncidentRoster(
+          child,
+          buildChild,
+          [
+            { kind: "accept" },
+            {
+              kind: "dispose",
+              basis: "preflight",
+              dispositionKind: "unresolved",
+              reason: "the required path check was authored against the wrong root",
+            },
+            { kind: "accept" },
+          ],
+          "incomplete",
+        );
+      },
+    });
+    try {
+      if (lane === "supervisor") seedSupervisorLane(fixture);
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        settlement: {
+          sampleMs: 1_000,
+          setTimer: sched.setTimer,
+          now: sched.now,
+          reconcileGraceMs: 0,
+        },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+
+      // Child-side premise: the terminal record is one exact `failed`
+      // report over the closed mixed roster.
+      const orchestratorChild = orchestratorChildOf(fixture);
+      const reports = childTerminalReports(orchestratorChild);
+      assert.equal(
+        reports.filter((report) => report.kind === "failed").length,
+        1,
+        `${lane}: exactly one failed terminal report exists`,
+      );
+      const failedReport = reports.find(
+        (report) => report.kind === "failed",
+      )!;
+      const proof = failedReport.nativeProof as
+        | { allAccepted?: boolean }
+        | undefined;
+      assert.equal(
+        proof?.allAccepted,
+        false,
+        `${lane}: the failed report never claims acceptance`,
+      );
+      const roster = failedReport.rows as Array<{
+        ref: string;
+        status: string;
+      }>;
+      assert.deepEqual(
+        roster.map((row) => row.status),
+        ["accepted", "unresolved", "accepted"],
+        `${lane}: the report roster carries the closed dispositions`,
+      );
+
+      // Root-side contract: the closed failure is delivered immediately.
+      assertClosedFailureDelivered(fixture, lane);
+      await assertOneDecisionDelivered(fixture, lane);
+      await assertNoStallCharge(fixture, lane, sched);
+
+      // The response must consume the delivered decision and own the next
+      // admission on BOTH engines. Before the Step 5 fix, Supervisor retry
+      // reset the row but left its result_assessment pending forever.
+      await waitFor(() => {
+        const row = laneSnapshot(fixture, lane).rows?.[0] as
+          | { custodyBlocker?: { phase?: string } }
+          | undefined;
+        return (
+          row?.custodyBlocker === undefined ||
+          row.custodyBlocker.phase === "released"
+        );
+      });
+      const retried = await callTool(fixture, "director_retry");
+      assert.equal(
+        retried.details.code,
+        undefined,
+        `${lane}: the delivered failure decision must admit recovery: ${retried.text}`,
+      );
+      if (lane === "supervisor") {
+        const consumed = await waitFor(
+          () => laneSnapshot(fixture, lane).pendingDecision === undefined,
+        );
+        assert.ok(
+          consumed,
+          "supervisor: retry consumes the exact result assessment atomically",
+        );
+        assert.notEqual(
+          laneSnapshot(fixture, lane).rows?.[0]?.status,
+          "failed",
+          "supervisor: retry resets the failed row instead of wedging it",
+        );
+      } else {
+        const wakesAfterRetry = fixture.pi.sent.filter(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-director-decision",
+        );
+        assert.ok(
+          wakesAfterRetry.length > 1,
+          "legacy: retry schedules the next actionable decision instead of only resetting the row",
+        );
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("incident 2026-12-23: the report-based disposition variant settles the same closed failure", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const sched = manualScheduler();
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        // The report-based variant: row 2 ran a Builder that reported, then
+        // was closed policy-undone with its exact attempt identity.
+        await driveIncidentRoster(
+          child,
+          buildChild,
+          [
+            { kind: "accept" },
+            {
+              kind: "dispose",
+              basis: "report",
+              dispositionKind: "policy_undone",
+              reason: "workflow.commitPolicy: never forbade the required commit",
+            },
+            { kind: "accept" },
+          ],
+          "incomplete",
+        );
+      },
+    });
+    try {
+      if (lane === "supervisor") seedSupervisorLane(fixture);
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        settlement: {
+          sampleMs: 1_000,
+          setTimer: sched.setTimer,
+          now: sched.now,
+          reconcileGraceMs: 0,
+        },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+
+      const orchestratorChild = orchestratorChildOf(fixture);
+      const reports = childTerminalReports(orchestratorChild);
+      assert.equal(
+        reports.filter((report) => report.kind === "failed").length,
+        1,
+        `${lane}: exactly one failed terminal report exists`,
+      );
+      const roster = reports.find(
+        (report) => report.kind === "failed",
+      )!.rows as Array<{ ref: string; status: string }>;
+      assert.deepEqual(
+        roster.map((row) => row.status),
+        ["accepted", "policy_undone", "accepted"],
+        `${lane}: the reported disposition is carried, not flattened into open work`,
+      );
+
+      assertClosedFailureDelivered(fixture, lane);
+      await assertOneDecisionDelivered(fixture, lane);
+      await assertNoStallCharge(fixture, lane, sched);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("incident 2026-12-23: the real 11/2/0 roster delivers one failure decision", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const sched = manualScheduler();
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    // The incident's actual shape: 11 accepted, 2 dependency-blocked at
+    // preflight, 0 open. Thirteen rows keeps the synthetic trace small but
+    // the count contract exact.
+    const fates: IncidentRowFate[] = [
+      { kind: "accept" },
+      { kind: "accept" },
+      { kind: "accept" },
+      { kind: "accept" },
+      {
+        kind: "dispose",
+        basis: "preflight",
+        dispositionKind: "dependency_blocked",
+        reason: "the live consented measurement was never recorded",
+      },
+      { kind: "accept" },
+      { kind: "accept" },
+      { kind: "accept" },
+      { kind: "accept" },
+      { kind: "accept" },
+      { kind: "accept" },
+      {
+        kind: "dispose",
+        basis: "preflight",
+        dispositionKind: "dependency_blocked",
+        reason: "the successor run produced no output to verify",
+      },
+      { kind: "accept" },
+    ];
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        await driveIncidentRoster(child, buildChild, fates, "incomplete");
+      },
+    });
+    try {
+      if (lane === "supervisor") seedSupervisorLane(fixture);
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        settlement: {
+          sampleMs: 1_000,
+          setTimer: sched.setTimer,
+          now: sched.now,
+          reconcileGraceMs: 0,
+        },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+
+      const orchestratorChild = orchestratorChildOf(fixture);
+      const sealed = childOrchestratorRun(orchestratorChild);
+      assert.equal(sealed.rows.length, 13, `${lane}: thirteen native rows`);
+      assert.equal(
+        sealed.rows.filter((row) => row.attempts.length > 0).length,
+        11,
+        `${lane}: eleven rows ran a Builder attempt`,
+      );
+      const failedReport = childTerminalReports(orchestratorChild).find(
+        (report) => report.kind === "failed",
+      );
+      assert.ok(failedReport, `${lane}: the failed terminal report exists`);
+      const roster = failedReport.rows as Array<{
+        ref: string;
+        status: string;
+      }>;
+      assert.equal(
+        roster.filter((row) => row.status === "accepted").length,
+        11,
+        `${lane}: eleven accepted`,
+      );
+      assert.equal(
+        roster.filter((row) => row.status !== "accepted").length,
+        2,
+        `${lane}: two closed dispositions, zero open`,
+      );
+
+      assertClosedFailureDelivered(fixture, lane);
+      await assertOneDecisionDelivered(fixture, lane);
+      await assertNoStallCharge(fixture, lane, sched);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("incident 2026-12-23 control: an all-accepted roster advances exactly once with a receipt", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const sched = manualScheduler();
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        // The negative control: every row accepted seals `completed`, the
+        // terminal report is a `run_end` receipt, and the fix for the closed
+        // failure must not turn this success into a failure.
+        await driveIncidentRoster(
+          child,
+          buildChild,
+          [{ kind: "accept" }, { kind: "accept" }, { kind: "accept" }],
+          "completed",
+        );
+      },
+    });
+    try {
+      if (lane === "supervisor") seedSupervisorLane(fixture);
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        settlement: {
+          sampleMs: 1_000,
+          setTimer: sched.setTimer,
+          now: sched.now,
+          reconcileGraceMs: 0,
+        },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+
+      const orchestratorChild = orchestratorChildOf(fixture);
+      const reports = childTerminalReports(orchestratorChild);
+      assert.equal(
+        reports.filter((report) => report.kind === "run_end").length,
+        1,
+        `${lane}: exactly one run_end receipt exists`,
+      );
+      assert.equal(
+        reports.filter((report) => report.kind === "failed").length,
+        0,
+        `${lane}: an all-accepted roster never publishes a failed report`,
+      );
+
+      const snapshot = laneSnapshot(fixture, lane);
+      const row = snapshot.rows?.[0] as
+        | {
+            status?: string;
+            waitingFor?: string;
+            nativeReceipt?: { allAccepted?: boolean; nativeRunId?: string };
+          }
+        | undefined;
+      assert.ok(row, `${lane}: the milestone row exists`);
+      assert.equal(
+        row.status,
+        "orchestrator",
+        `${lane}: a completed roster is not a failure`,
+      );
+      assert.equal(row.waitingFor, undefined);
+      assert.equal(
+        row.nativeReceipt?.allAccepted,
+        true,
+        `${lane}: the validated receipt is recorded`,
+      );
+      assert.ok(row.nativeReceipt?.nativeRunId);
+      assert.notEqual(snapshot.phase, "paused");
+
+      if (lane === "legacy") {
+        const wakes = fixture.pi.sent.filter(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-director-decision",
+        );
+        assert.equal(
+          wakes.length,
+          1,
+          "legacy: the receipt advances exactly once",
+        );
+        const wake = wakes[0]?.content as { content?: string } | undefined;
+        assert.match(
+          String(wake?.content ?? ""),
+          /run_end|director_accept/,
+          "the wake is the assessment handoff, not a failure",
+        );
+      } else {
+        const recorded = await waitFor(
+          () =>
+            laneSnapshot(fixture, lane).pendingDecision?.kind ===
+            "result_assessment",
+        );
+        assert.ok(
+          recorded,
+          "supervisor: the receipt records exactly one result assessment",
+        );
+      }
+
+      await assertNoStallCharge(fixture, lane, sched);
+      assert.equal(
+        fixture.hosted.children.filter(
+          (child) => childRole(child) === "orchestrator",
+        ).length,
+        1,
+        `${lane}: the control admits no second Orchestrator`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("incident 2026-12-23: explicit resume reconciles a saved failed predecessor once on the selected branch", async () => {
+  const savedDir = fs.mkdtempSync(path.join(os.tmpdir(), "wf-saved-child-"));
+  const savedFile = path.join(savedDir, "child.jsonl");
+  try {
+    // Produce a real sealed-incomplete child branch through the registered
+    // Orchestrator tools, then persist that branch's own entries to a file.
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const producer = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        await driveIncidentRoster(
+          child,
+          buildChild,
+          [
+            { kind: "accept" },
+            {
+              kind: "dispose",
+              basis: "preflight",
+              dispositionKind: "unresolved",
+              reason: "the required check was authored against the wrong root",
+            },
+            { kind: "accept" },
+          ],
+          "incomplete",
+        );
+      },
+    });
+    try {
+      await bootRoot(producer, { schedule: () => ({ cancel() {} }) });
+      await approveAndRun(producer);
+      await ticks();
+      const child = orchestratorChildOf(producer);
+      // The branch doubles keep custom manager entries and persisted workflow
+      // snapshots in separate arrays; the real session file has both.
+      fs.writeFileSync(
+        savedFile,
+        [...child.entries, ...child.pi.entries]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n"),
+        "utf8",
+      );
+    } finally {
+      producer.cleanup();
+    }
+
+    const fixture = writeDirectorRootFixture({
+      row: {
+        status: "failed",
+        orchestratorAttempts: 1,
+        attempts: [
+          {
+            attemptId: "1-orchestrator-1",
+            role: "orchestrator",
+            turnToken: "1-orchestrator-1.1",
+            revision: 0,
+            sessionFile: savedFile,
+            nodeId: "orchestrator-current",
+            at: 1,
+          },
+        ],
+        currentAttemptId: "1-orchestrator-1",
+        currentTurnToken: "1-orchestrator-1.1",
+        // Stale released provenance from an older attempt must never select
+        // its node or session for the current attempt's resume.
+        custodyBlocker: {
+          attemptId: "1-orchestrator-0",
+          turnToken: "1-orchestrator-0.1",
+          childSessionId: "old-cad2d5-session",
+          nodeId: "orchestrator-cad2d5",
+          phase: "released",
+          reason: "earlier attempt",
+          since: 1,
+        },
+      },
+      script: async () => {},
+    });
+    try {
+      await bootRoot(fixture, { schedule: () => ({ cancel() {} }) });
+      const resumed = await callTool(fixture, "director_resume");
+      assert.equal(resumed.details.code, undefined, resumed.text);
+      assert.match(resumed.text, /Recovered the failed terminal Orchestrator report/);
+      const row = laneSnapshot(fixture, "legacy").rows?.[0] as
+        | {
+            status?: string;
+            consumedTurnToken?: string;
+            nativeReceipt?: unknown;
+            lastReport?: { kind?: string; nativeProof?: { disposed?: unknown[] } };
+          }
+        | undefined;
+      assert.equal(row?.status, "failed");
+      assert.equal(row?.consumedTurnToken, "1-orchestrator-1.1");
+      assert.equal(row?.nativeReceipt, undefined);
+      assert.equal(row?.lastReport?.kind, "failed");
+      assert.equal(
+        row?.lastReport?.nativeProof?.disposed?.length,
+        1,
+        "the saved closed disposition detail is preserved for assessment",
+      );
+      assert.equal(fixture.hosted.children.length, 0, "no new child is admitted");
+      assert.ok(
+        fixture.pi.sent.some(
+          (entry) =>
+            (entry.content as { customType?: string } | undefined)
+              ?.customType === "workflow-director-decision",
+        ),
+        "the reconciled failure delivers one assessment decision",
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  } finally {
+    fs.rmSync(savedDir, { recursive: true, force: true });
+  }
+});
+
+test("incident 2026-12-23 ordering: a dropped settle and a deduped agent_end backstop are discovered by the bounded sample exactly once", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const sched = manualScheduler();
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    const turns = new Map<HostedChild, number>();
+    const fixture = writeDirectorRootFixture({
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        const turn = (turns.get(child) ?? 0) + 1;
+        turns.set(child, turn);
+        if (turn === 1) {
+          // Turn 1 ends with the run still open (one accepted, two open), so
+          // the root settles into its retained observer instead of a
+          // terminal report.
+          const started = await callChildTool(child, "orchestrator_start", {
+            title: "nested",
+            planPath: childPlanPath(child),
+            steps: ["row one", "row two", "row three"],
+          });
+          assert.match(started.text, /created with/, started.text);
+          await dispatchIncidentRow(child, buildChild, "1");
+          await acceptIncidentRow(child, "1");
+          return;
+        }
+        // Turn 2 closes the roster (row 2 undone at preflight), seals the
+        // run, publishes the failed report through the sealing tool result,
+        // and DROPS the outer settle: only the bounded sample can read the
+        // terminal record.
+        const run = childOrchestratorRun(child);
+        assert.ok(
+          run.phase === "idle" || run.phase === "running",
+          `turn 2 starts from the open run (got ${String(run.phase)})`,
+        );
+        await disposeIncidentRow(
+          child,
+          {
+            kind: "dispose",
+            basis: "preflight",
+            dispositionKind: "unresolved",
+            reason: "the required measurement was never consented",
+          },
+          "2",
+        );
+        await dispatchIncidentRow(child, buildChild, "3");
+        await acceptIncidentRow(child, "3");
+        assert.equal(
+          childOrchestratorRun(child).phase,
+          "incomplete",
+          "the roster seals incomplete",
+        );
+        child.settleMode = "suppress";
+      },
+    });
+    try {
+      if (lane === "supervisor") seedSupervisorLane(fixture);
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        settlement: {
+          sampleMs: 1_000,
+          setTimer: sched.setTimer,
+          now: sched.now,
+          // A positive grace keeps the normal between-turn gap a bounded
+          // wait instead of an immediate tracking failure, so the retained
+          // observer is still armed when turn 2 seals the run.
+          reconcileGraceMs: 90_000,
+        },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+
+      const orchestratorChild = orchestratorChildOf(fixture);
+      assert.equal(turns.get(orchestratorChild), 1, "turn 1 ran once");
+      await (
+        orchestratorChild.raw as {
+          followUp: (text: string) => Promise<void>;
+        }
+      ).followUp("The remaining rows are closed; finish the native run.");
+      await fixture.hosted.waitUntilIdle();
+      await ticks();
+      assert.ok(
+        (turns.get(orchestratorChild) ?? 0) >= 2,
+        "turn 2 closed the roster",
+      );
+
+      // The child's own agent_end backstop must dedupe against the report
+      // the sealing tool result already published: one exact terminal record.
+      await orchestratorChild.pi.emit(
+        "agent_end",
+        {},
+        orchestratorChild.ctx,
+      );
+      assert.equal(
+        childTerminalReports(orchestratorChild).filter(
+          (report) => report.kind === "failed",
+        ).length,
+        1,
+        `${lane}: the agent_end backstop does not duplicate the terminal report`,
+      );
+
+      // The dropped settle: the bounded sample reads the failed report and
+      // delivers the closed failure without charging the silence window.
+      sched.advance(1_000);
+      await ticks();
+      assertClosedFailureDelivered(fixture, lane);
+      await assertOneDecisionDelivered(fixture, lane);
+
+      // Further samples and the full silence window change nothing: the
+      // delivered failure is stable and no second decision or child appears.
+      sched.advance(1_000);
+      sched.advance(25 * 60_000);
+      await ticks();
+      assertClosedFailureDelivered(fixture, lane);
+      assert.equal(
+        fixture.hosted.children.filter(
+          (child) => childRole(child) === "orchestrator",
+        ).length,
+        1,
+        `${lane}: no blind restart is admitted after the delivered failure`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
 test("pause/resume restores a waiting Orchestrator without a redundant prompt", async () => {
   for (const lane of ["legacy", "supervisor"] as const) {
     const buildChild = makeFakeOrchestratorChildFactory({

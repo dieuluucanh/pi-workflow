@@ -237,6 +237,8 @@ export interface OrchestratorDispatchInput
   milestoneText: string;
   planPath: string;
   planHash: string;
+  /** Bounded repair-scope brief from the Director's retry decision. */
+  recoveryBrief?: string;
   /** Parent workflow profile to seed the child when it has no explicit choice. */
   profile?: string;
   create?: (input: CreateWorkflowChildInput) => Promise<CreateOrchestratorChildResult>;
@@ -277,6 +279,9 @@ export function orchestratorKickoffFor(
     planHash: input.planHash,
     milestoneRef: input.milestoneRef,
     milestoneText: input.milestoneText,
+    ...(input.recoveryBrief === undefined
+      ? {}
+      : { recoveryBrief: input.recoveryBrief }),
   });
 }
 

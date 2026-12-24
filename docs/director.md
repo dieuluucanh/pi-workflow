@@ -601,3 +601,40 @@ positive/negative parity traces are not complete. The architecture guard
 `agent/extensions/workflow/supervisor-architecture.test.ts` pins the four
 invariants. Details and the full writer/dependency inventory:
 `docs/verification-2026-12-14-supervisor-architecture.md`.
+
+## Sealed incomplete nested recovery (2026-12-23)
+
+A closed Orchestrator run with accepted and disposed rows (for example 11
+accepted, 2 dependency-blocked, 0 open) is a delivered terminal handoff, never
+a wait for nested work. The shared `classifyOrchestratorRun` classifies
+closure, outstanding work and reporting identically in the native engine, the
+nested-run port and settlement. Only open, reported or held rows are
+outstanding; accepted and disposed rows are closed. The delivered `failed`
+report keeps `allAccepted=false` and never mints an acceptance receipt.
+
+- The failure validation path (`validateNativeFailureProof`) checks the
+  current binding, native run id, exact independently observed roster and
+  `allAccepted=false`; a closed failure is persisted atomically with its
+  classified cause and attempt outcome. Accepted history and the native
+  receipt remain untouched.
+- Delivered failures settle the controller (`markFailed`) and drain through
+  scoped `releaseDirectorCustody`; retry is no longer blocked by a stale
+  `child_live` phase. The settlement observer is not cancelled before its
+  decision is delivered.
+- One actionable decision is delivered on both engines: legacy wakes the
+director, Supervisor records a `result_assessment`; `director_retry` consumes
+that exact decision and its hold atomically with `attempt_reset` and owns the
+next admission. Retry/skip decisions preserve stable identity and delivery
+budget on reload.
+- Predecessor reconciliation uses one selected-branch reader
+  (`readSelectedSessionBranch`) before any reset, turn replacement or
+  re-admission. It consumes `run_end`, verified `failed` reports and Planner
+  `plan_ready` handoffs once; corrupt/ambiguous branches fail closed. Custody
+  compare-and-set includes the full attempt/turn/session/node binding, and
+  released provenance is scoped to the attempt that owned it.
+- Retry carries a bounded recovery brief (instructions, prior native identity,
+  accepted/disposed rows, remaining checks, candidate identity and budget)
+  into a fresh child, marked as untrusted prior evidence. Terminal reports are
+  emitted by the host, not promised by model prose.
+
+See `docs/verification-2026-12-23-director-nested-recovery.md`.

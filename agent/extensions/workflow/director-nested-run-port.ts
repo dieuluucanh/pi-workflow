@@ -91,9 +91,33 @@ export interface DirectorNestedRunState {
   /**
    * Host-observed native roster projection (bounded). Present only when the
    * child owns an Orchestrator run; the parent uses it to cross-check the
-   * child's terminal proof instead of trusting a self-attested subset.
+   * child's terminal proof instead of trusting a self-attested subset. The
+   * flattened `status` is the wire roster (disposition kind, else authority);
+   * it is never on its own evidence of open work.
    */
   rows?: Array<{ ref: string; status: string }>;
+  /**
+   * Per-row native authority classification, parallel to `rows` (same order).
+   * A flattened status string alone cannot tell a closed disposition from open
+   * work; this carries the authority and disposition explicitly so closure,
+   * active work and reporting share one native classification.
+   */
+  rowAuthorities?: Array<{
+    ref: string;
+    authority: string;
+    disposed: boolean;
+    dispositionKind?: string;
+  }>;
+  /** Rows accepted by the child's own record. */
+  acceptedCount?: number;
+  /** Rows closed with an undone disposition. */
+  disposedCount?: number;
+  /** Rows still needing an owner action: open + reported + held. */
+  outstandingCount?: number;
+  /** Rows carrying a durable hold. */
+  heldCount?: number;
+  /** True when every row is closed (accepted or disposed) and at least one exists. */
+  rosterClosed?: boolean;
   /** True only when every native row is accepted by the child's own record. */
   allAccepted?: boolean;
   identity: DirectorNestedOwnerIdentity;
@@ -201,6 +225,26 @@ export function projectNestedRunState(
   const disposedRows = rows.filter((row) => row.disposed).length;
   const allAccepted =
     rows.length > 0 && acceptedRows === rows.length && disposedRows === 0;
+  // One native classification shared with closure and reporting: the flattened
+  // `status` roster is the wire proof, while these counts and the parallel
+  // per-row authority are the positive/negative evidence of open work. A
+  // disposed row is closed; only open/reported/held rows are outstanding.
+  const rowAuthorities = rows.map((row) => ({
+    ref: row.ref,
+    authority: row.authority,
+    disposed: row.disposed === true,
+    ...(row.dispositionKind === undefined
+      ? {}
+      : { dispositionKind: row.dispositionKind }),
+  }));
+  const openCount = rows.filter((row) => row.authority === "open").length;
+  const reportedCount = rows.filter(
+    (row) => row.authority === "reported",
+  ).length;
+  const heldCount = rows.filter((row) => row.authority === "held").length;
+  const outstandingCount = openCount + reportedCount + heldCount;
+  const rosterClosed =
+    rows.length > 0 && acceptedRows + disposedRows === rows.length;
   return {
     sampledAt: input.sampledAt,
     ...(input.nativeRunId === undefined
@@ -211,6 +255,16 @@ export function projectNestedRunState(
       ? {}
       : { childPhase: input.childPhase }),
     ...(roster.length === 0 ? {} : { rows: roster }),
+    ...(roster.length === 0
+      ? {}
+      : {
+          rowAuthorities,
+          acceptedCount: acceptedRows,
+          disposedCount: disposedRows,
+          outstandingCount,
+          heldCount,
+          rosterClosed,
+        }),
     allAccepted,
     activeWork: childLive,
     owesReceipt,

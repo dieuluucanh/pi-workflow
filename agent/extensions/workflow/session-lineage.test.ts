@@ -85,7 +85,7 @@ test("buildWorkflowChildSystemPrompt names the role rules and stays bounded", ()
     }),
   );
   assert.match(orchestrator, /orchestrator_start/);
-  assert.match(orchestrator, /run_end/);
+  assert.match(orchestrator, /host emits the authoritative terminal report/);
   assert.match(orchestrator, /never commit/);
   assert.match(orchestrator, /requiredGit/);
 

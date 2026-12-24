@@ -347,9 +347,9 @@ export function buildWorkflowChildSystemPrompt(
         "inspect, verify, unblock and finish the milestone.",
         "Never commit, never push, and leave every change in the worktree.",
         "`requiredGit` rows are unavailable to a nested orchestrator.",
-        "Finish with a `run_end` report that lists the rows, the accepted and",
-        "skipped counts, unresolved reasons and the bounded commit requests.",
-        "Do not ask the user for routine approval; report the outcome instead.",
+        "The host emits the authoritative terminal report from the run record;",
+        "finish with your row report naming accepted/disposed rows, unresolved",
+        "reasons and bounded commit requests. Do not ask for routine approval.",
       ].join("\n");
     case "builder":
       return [

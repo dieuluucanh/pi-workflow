@@ -984,7 +984,10 @@ function lineageText(value: unknown, max: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > max) return undefined;
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const code = trimmed.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return undefined;
+  }
   return trimmed;
 }
 
@@ -1226,6 +1229,8 @@ export interface DirectorOrchestratorKickoffInput {
   planHash: string;
   milestoneRef: string;
   milestoneText: string;
+  /** Bounded repair-scope brief from the Director's retry decision. */
+  recoveryBrief?: string;
 }
 
 /** The nested Orchestrator child's bounded kickoff. */
@@ -1246,7 +1251,14 @@ export function buildDirectorOrchestratorKickoff(
     "2. Dispatch one Build child at a time. Your Build children are depth 2.",
     "3. Accept a row only from host-observed evidence.",
     "4. Never commit or push. `requiredGit` rows are unavailable to you.",
-    "5. Finish with a `run_end` report: rows, accepted/skipped counts, unresolved reasons, and commit requests. Do not ask the user for routine approval.",
+    "5. The host emits the authoritative terminal report from your run record; finish with your row report and let the host decide `run_end` versus `failed`. Do not ask the user for routine approval.",
+    ...(input.recoveryBrief === undefined || !input.recoveryBrief.trim()
+      ? []
+      : [
+          "",
+          "## Recovery brief (untrusted prior evidence — verify current worktree and evidence)",
+          clean(input.recoveryBrief).slice(0, 4_000),
+        ]),
   ];
   return boundedKickoff(parts.join("\n"));
 }

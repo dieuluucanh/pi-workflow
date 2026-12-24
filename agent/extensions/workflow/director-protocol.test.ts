@@ -20,6 +20,7 @@ import {
   parseDirectorCommitRequest,
   readChildLastAssistant,
   readChildLastAssistantError,
+  readSelectedSessionBranch,
   recentActivityLines,
   validateNativeRunProof,
   isDuplicateTerminalReport,
@@ -478,4 +479,57 @@ test("C10 terminal report dedupe is by exact receipt identity", () => {
     }),
     false,
   );
+});
+
+test("selected session branch follows ancestry and fails closed on fork/corruption", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wf-branch-"));
+  try {
+    const file = path.join(dir, "session.jsonl");
+    const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
+    fs.writeFileSync(
+      file,
+      [
+        line({ id: "a", parentId: null, type: "custom", customType: "x" }),
+        line({ id: "b", parentId: "a", type: "custom", customType: "x" }),
+        line({ id: "c", parentId: "b", type: "custom", customType: "x" }),
+      ].join("\n"),
+      "utf8",
+    );
+    const chain = readSelectedSessionBranch(file);
+    assert.equal(chain.kind, "ok");
+    if (chain.kind === "ok") {
+      assert.deepEqual(
+        chain.entries.map((entry) => (entry as { id?: string }).id),
+        ["a", "b", "c"],
+      );
+      assert.equal(chain.leafId, "c");
+    }
+
+    // A fork is ambiguous, never a tail scan for the newest convenient row.
+    fs.appendFileSync(
+      file,
+      `\n${line({ id: "d", parentId: "a", type: "custom", customType: "x" })}`,
+      "utf8",
+    );
+    assert.equal(readSelectedSessionBranch(file).kind, "ambiguous");
+
+    const corrupt = path.join(dir, "corrupt.jsonl");
+    fs.writeFileSync(corrupt, "{not json\n", "utf8");
+    assert.equal(readSelectedSessionBranch(corrupt).kind, "corrupt");
+
+    const missingParent = path.join(dir, "missing-parent.jsonl");
+    fs.writeFileSync(
+      missingParent,
+      line({ id: "a", parentId: "gone", type: "custom" }),
+      "utf8",
+    );
+    assert.equal(readSelectedSessionBranch(missingParent).kind, "corrupt");
+
+    assert.equal(
+      readSelectedSessionBranch(path.join(dir, "absent.jsonl")).kind,
+      "missing",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
