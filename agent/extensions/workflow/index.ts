@@ -107,14 +107,20 @@ import {
   BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
   BUILD_SETUP_CUSTOM_TYPE,
   BUILD_START_CUSTOM_TYPE,
+  BUILD_STATUS_CUSTOM_TYPE,
+  buildBuildStatusBlock,
   buildContinuationDraft,
   buildMissionBlock,
   buildPauseAction,
   buildPauseNotice,
   createBuildContinuationController,
   detectBuildContinuationIntent,
+  guidanceDetails,
+  isWorkflowGuidance,
+  readGuidance,
   type BuildScopeSnapshot,
   type BuildStopReason,
+  type WorkflowGuidanceKind,
 } from "./direct-build-continuation.ts";
 import {
   classifyShellMutation,
@@ -14438,6 +14444,16 @@ export default function workflowExtension(
       // Leaving Build ends any pending/blocked/issued kickoff authority.
       clearKickoffAuthority();
     }
+    if ((workflowMode === "build" || workflowMode === "orchestrator") && target !== workflowMode) {
+      // Mode change revokes the old execution scope and its guidance.
+      disarmBuildContinuation("mode-left-build");
+    }
+    // Cross-run guidance belongs to the previous scope; the next live scope's
+    // emission keys differ anyway (mode is part of the key), reset defensively.
+    lastPlanGuidanceKey = null;
+    lastOrchestratorGuidanceKey = null;
+    lastOrchestratorCountsKey = null;
+    lastDirectorGuidanceKey = null;
     if (target === "plan") await setPlanMode(ctx, opts);
     else if (target === "orchestrator") await setOrchestratorMode(ctx, opts);
     else if (target === "director") await setDirectorMode(ctx, opts);
@@ -16253,6 +16269,91 @@ export default function workflowExtension(
   let pendingBuildAuthorization: PendingBuildAuthorization | null = null;
   let pendingAuthPromptDigest: string | null = null;
 
+  // ── Prefix-stable guidance identity ─────────────────────────────
+  //
+  // Every legitimate arm allocates a fresh scopeId and persisted guidance
+  // carries it in `details.workflowGuidance`. The context handler never moves,
+  // rewrites or re-inserts old guidance: it keeps guidance that belongs to the
+  // live scope at its emitted position and excludes revoked guidance at an
+  // explicit boundary. Guidance is emitted once (mission/setup/blocked) or as
+  // a new trailing draft at `turn_end` (status/reminders/corrections).
+  let activeBuildScopeId: string | null = null;
+  let buildScopeAllocationSeq = 0;
+  let emittedMissionScopeId: string | null = null;
+  let lastBuildStatusSignature = "";
+  let emittedGuidanceKeys = new Set<string>();
+  let turnEndSeq = 0;
+  let lastBlockedNoticeKey: string | null = null;
+  let setupNoticeTicketId: string | null = null;
+  let lastPlanGuidanceKey: string | null = null;
+  let lastOrchestratorGuidanceKey: string | null = null;
+  let lastOrchestratorCountsKey: string | null = null;
+  let lastDirectorGuidanceKey: string | null = null;
+  let lastStatusEmittedScopeId: string | null = null;
+
+  function allocateBuildScopeId(): string {
+    buildScopeAllocationSeq += 1;
+    return `build-scope-${Date.now().toString(36)}-${buildScopeAllocationSeq}`;
+  }
+
+  /** Clearing all emission bookkeeping on invalidation (never persisted). */
+  function clearGuidanceTracking(): void {
+    emittedMissionScopeId = null;
+    lastBuildStatusSignature = "";
+    emittedGuidanceKeys = new Set<string>();
+    setupNoticeTicketId = null;
+    lastBlockedNoticeKey = null;
+    lastStatusEmittedScopeId = null;
+  }
+
+  /** The live execution scope id used for reminders/status in any mode. */
+  function liveExecutionScopeId(): string | null {
+    if (activeBuildScopeId) return activeBuildScopeId;
+    const policy = policyModeNow();
+    if (!todoExecutionLive(policy)) return null;
+    if (isChildSession() && !inProcessChildContext) return null;
+    return `exec:${sessionRefFor()}:${modeSessionGeneration}:${workflowMode}:${todos.owner}`;
+  }
+
+  function guidanceFor(
+    kind: WorkflowGuidanceKind,
+    extra: Partial<NonNullable<ReturnType<typeof readGuidance>>> = {},
+  ): { workflowGuidance: NonNullable<ReturnType<typeof readGuidance>> } {
+    return guidanceDetails({
+      v: 1,
+      kind,
+      sessionRef: sessionRefFor(),
+      generation: modeSessionGeneration,
+      owner: todos.owner,
+      ...extra,
+    });
+  }
+
+  /** Stable identity of a plan/orchestrator/director cross-run scope. */
+  function crossRunScopeKey(kind: WorkflowGuidanceKind): string {
+    const authoring = directorAuthoringNow();
+    return [
+      kind,
+      sessionRefFor(),
+      modeSessionGeneration,
+      workflowMode,
+      authoring ? "director-authoring" : "ordinary",
+      directorRun?.runId ?? "",
+      todos.owner,
+    ].join("|");
+  }
+
+  /** Snapshot identity of Build row/blocker/verification state. */
+  function buildStatusSignature(scope: BuildScopeSnapshot): string {
+    return [
+      scope.remainingRows,
+      scope.firstOpenRef ?? "",
+      scope.outstandingVerification ?? 0,
+      (scope.openObligationIds ?? []).join(","),
+      buildContinuation.pausedReason() ?? "",
+    ].join("|");
+  }
+
   /**
    * Why the plan reached Build. Derived from the recorded approval/route — not
    * from the destination chooser's presenter and never hard-coded.
@@ -16295,6 +16396,7 @@ export default function workflowExtension(
       openObligationIds: verification?.openIds ?? [],
       sessionRef: sessionRefFor(),
       generation: modeSessionGeneration,
+      scopeId: activeBuildScopeId,
     };
   }
 
@@ -16304,8 +16406,17 @@ export default function workflowExtension(
     // work; a child turn is never armed.
     if (workflowMode !== "build" && workflowMode !== "orchestrator") return false;
     if (inProcessChildContext) return false;
+    // A fresh identity on every legitimate arm, even resuming the same plan,
+    // branch and row: an older authorization's guidance can never regain
+    // authority after a disarm/re-arm.
+    clearGuidanceTracking();
+    const previousScopeId = activeBuildScopeId;
+    activeBuildScopeId = allocateBuildScopeId();
     const scope = buildScopeSnapshot();
-    if (scope.owner !== "ordinary") return false;
+    if (scope.owner !== "ordinary") {
+      activeBuildScopeId = previousScopeId;
+      return false;
+    }
     buildArmedPlanPath = planPath;
     buildProgress.beginRow(scope.firstOpenRef);
     buildEvidenceCalls = new Map();
@@ -16323,6 +16434,8 @@ export default function workflowExtension(
     lastBoundaryOutcome = "completed";
     buildContinuation.arm({ ...scope, planPath }, Date.now());
     buildPauseNoticeShown = false;
+    lastBuildStatusSignature = "";
+    lastStatusEmittedScopeId = null;
     return true;
   }
 
@@ -16350,6 +16463,8 @@ export default function workflowExtension(
 
   function disarmBuildContinuation(reason: BuildStopReason | null = null): void {
     buildContinuation.disarm(reason);
+    activeBuildScopeId = null;
+    clearGuidanceTracking();
     buildArmedPlanPath = null;
     buildPauseNoticeShown = false;
     buildEvidenceCalls = null;
@@ -36108,6 +36223,12 @@ export default function workflowExtension(
     }
     // reconstruct after rewind
     clearKickoffAuthority();
+    // A rewind/fork invalidates live authorization and every emission key.
+    disarmBuildContinuation();
+    lastPlanGuidanceKey = null;
+    lastOrchestratorGuidanceKey = null;
+    lastOrchestratorCountsKey = null;
+    lastDirectorGuidanceKey = null;
     todos.items = [];
     todos.planPath = undefined;
     btwNotes = [];
@@ -39720,17 +39841,50 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
+    // Pending BTW notes are user intent: deliver them once, independent of
+    // whether a mission is being (re)emitted for this scope.
+    const pendingBtw = takePendingBtwNotes();
+    const btwInline = pendingBtw.length
+      ? `\n\n[BTW notes from user (address these)]:\n${pendingBtw
+          .map((note) => `- ${note}`)
+          .join("\n")}`
+      : "";
+    const btwOnly = (): any =>
+      pendingBtw.length
+        ? {
+            message: {
+              customType: "workflow-btw",
+              content: `[BTW] ${pendingBtw.join("\n[BTW] ")}`,
+              display: true,
+              details: guidanceFor("btw", {
+                scopeId: activeBuildScopeId,
+              }),
+            },
+          }
+        : undefined;
+
     // ── Authoritative Director mission ───────────────────────────────
     // Execution only: the execution prompt is reserved for a validated bound
-    // run, so an authoring Director keeps the Plan mission below.
+    // run, so an authoring Director keeps the Plan mission below. Emitted once
+    // per bound-run scope so duplicates never accumulate while bound.
     if (workflowMode === "director" && !directorAuthoringNow()) {
-      return {
-        message: {
-          customType: "workflow-director-context",
-          content: DIRECTOR_EXECUTION_PROMPT,
-          display: false,
-        },
-      } as any;
+      const scopeKey = crossRunScopeKey("director");
+      if (lastDirectorGuidanceKey !== scopeKey) {
+        lastDirectorGuidanceKey = scopeKey;
+        return {
+          message: {
+            customType: "workflow-director-context",
+            content: `${DIRECTOR_EXECUTION_PROMPT}${btwInline}`,
+            display: false,
+            details: guidanceFor("director", {
+              scopeKey,
+              planPath: directorRun?.roadmapPath ?? null,
+              snapshot: true,
+            }),
+          },
+        } as any;
+      }
+      return btwOnly();
     }
     // ── Authoritative Orchestrator mission (plan step 4) ─────────────
     // Mode selection used to change the badge/model/tools but inject nothing,
@@ -39743,35 +39897,64 @@ export default function workflowExtension(
         ? run.rows.filter((row) => doneRefs.has(row.ref)).length
         : 0;
       const total = run?.rows.length ?? 0;
-      const pendingBtw = takePendingBtwNotes();
-      const notes = pendingBtw.length
-        ? `\n\n[BTW notes from user (address these)]:\n${pendingBtw
-            .map((note) => `- ${note}`)
-            .join("\n")}`
-        : "";
-      const mission = buildOrchestratorMission({
-        phase: run?.phase ?? "unbound",
-        ...(run
-          ? {
-              runId: run.runId,
-              sourceLabel: run.planPath ?? "standalone steps",
-              taskCounts: { done, total },
-            }
-          : {}),
-      });
-      return {
-        message: {
-          customType: ORCHESTRATOR_CONTEXT_ENTRY,
-          content: `${mission}${notes}`,
-          display: false,
-        },
-      } as any;
+      const phase = run?.phase ?? "unbound";
+      const sourceLabel = run?.planPath ?? "standalone steps";
+      const scopeKey = `${crossRunScopeKey("orchestrator")}|${phase}|${sourceLabel}`;
+      const countsKey = `${done}/${total}`;
+      if (lastOrchestratorGuidanceKey !== scopeKey) {
+        lastOrchestratorGuidanceKey = scopeKey;
+        lastOrchestratorCountsKey = countsKey;
+        const mission = buildOrchestratorMission({
+          phase,
+          ...(run
+            ? {
+                runId: run.runId,
+                sourceLabel,
+                taskCounts: { done, total },
+              }
+            : {}),
+        });
+        return {
+          message: {
+            customType: ORCHESTRATOR_CONTEXT_ENTRY,
+            content: `${mission}${btwInline}`,
+            display: false,
+            details: guidanceFor("orchestrator", {
+              scopeKey,
+              snapshot: true,
+            }),
+          },
+        } as any;
+      }
+      if (lastOrchestratorCountsKey !== countsKey) {
+        // Counts changed within the same scope: append one short status; the
+        // earlier mission stays where it was emitted.
+        lastOrchestratorCountsKey = countsKey;
+        return {
+          message: {
+            customType: ORCHESTRATOR_CONTEXT_ENTRY,
+            content: `[ORCHESTRATOR STATUS] Tasks: ${done}/${total}. This snapshot supersedes earlier task counts.${btwInline}`,
+            display: false,
+            details: guidanceFor("orchestrator", {
+              scopeKey,
+              snapshot: true,
+              purpose: "counts",
+            }),
+          },
+        } as any;
+      }
+      return btwOnly();
     }
     if (policyModeNow() === "plan") {
-      const pendingBtw = takePendingBtwNotes();
-      const btwBlock = pendingBtw.length
-        ? `\n\n[BTW notes from user (address these)]:\n${pendingBtw.map((n) => `- ${n}`).join("\n")}`
-        : "";
+      const authoring = directorAuthoringNow();
+      const planScopeKey = `${crossRunScopeKey("plan")}|${authoring ? "director" : "plan"}|${reviewEnabled() ? "review" : "plain"}`;
+      if (lastPlanGuidanceKey === planScopeKey) {
+        // Same authoring scope: keep the already-emitted instruction where it
+        // is; only pending user notes are appended (once).
+        return btwOnly();
+      }
+      lastPlanGuidanceKey = planScopeKey;
+      const btwBlock = btwInline;
       const stamp = getUtcPlanStamp();
       const today = stamp.date;
       // One neutral line only: Plan Mode must NOT see the reviewer's prompt,
@@ -39786,7 +39969,6 @@ export default function workflowExtension(
       // root authors a roadmap; a standalone Plan or a managed Planner authors
       // an implementation plan. The stale mutable `directorIntent` flag is NOT
       // an authority here — it is derived from mode + bound run on persist.
-      const authoring = directorAuthoringNow();
       const directorBlock = authoring
         ? `\n\n${DIRECTOR_ROADMAP_NOTE}`
         : "";
@@ -39806,34 +39988,80 @@ export default function workflowExtension(
 - bash limited to read-only + test/lint/typecheck commands (ls, cat, rg, git log, npm test, npm run lint/typecheck, eslint, tsc --noEmit). File redirects (> and >>) to real files, installs, sed/awk, mkdir outside .pi/plans and the powershell tool stay blocked — but 2>/dev/null and 2>&1 are allowed. Do not use bash to write the plan file.\n- Use explore tool (subagents) in parallel for codebase recon\n- Use questionnaire tool for clarifications: 1-4 questions at once, first option = recommendation. Questionnaire appends "Type something." automatically — do NOT add Other/Type something in options.
 - Loop: explore → questionnaire → re-explore until no open questions.\n- Then write a plan to .pi/plans/<date>-<HHmm>-<slug>.md where <date> is today (UTC, ${today}), <HHmm> is the current UTC time (${stamp.time}), and <slug> is kebab-case ≤40 chars. A normal, readable markdown document is enough. Recommended: # Plan: <title>, ## Context, ## Steps (a numbered list, one executable step per row), optional ## Verification (commands to run at the end). No special schema, no checks block, no minimum gate count.\n- The date-time prefix is for a NEW plan only: if this session already wrote a plan file, reuse that exact path — the extension never renames an existing plan, and re-stamping the same slug in a later minute would create a second file.\n- The plan is a document, not a contract. The executor reads it and creates the TODO rows; an indented heading or a differently numbered list is still a valid plan.\n- If the plan declares a final verification, put the commands in ## Verification as a fenced block; the parent runs them after the last row.\n- If you need to verify the timestamp, run: bash {command: "date -u +%Y-%m-%d-%H%M"} (UTC) — do not guess it. The extension fills or corrects the prefix on a new file only; an existing plan keeps its name.\n- Keep asking until everything is clear. Do NOT edit source files.\n- Use brave-search skill via bash if web research needed.${directorPlanHint}\n\n[TODO LIST — read-only execution state, not yours to drive. Execution TODOs are created by the Build kickoff from the approved plan; Plan mode and every review/revision turn never implement the plan. workflow_todo is read-only here (list only): do not add, advance or complete execution steps. Steps that do exist are numbered GLOBALLY 1..N and referenced by those numbers.]${reviewNote}${directorBlock}\n${btwBlock}`,
           display: false,
+          details: guidanceFor("plan", {
+            authoringKind: authoring ? "director" : "plan",
+            scopeKey: planScopeKey,
+            planPath: currentPlanFile ?? null,
+            snapshot: true,
+          }),
         },
       } as any;
     }
-    // ── Authoritative Build mission (armed scope only) ────────────────
-    if (workflowMode === "build" && buildContinuation.isArmed()) {
-      const scope = buildScopeSnapshot();
-      const pendingBtw = takePendingBtwNotes();
-      const notes = pendingBtw.length
-        ? `\n\n[BTW notes from user]\n${pendingBtw.map((n) => `- ${n}`).join("\n")}`
-        : "";
-      return {
-        message: {
-          customType: BUILD_MISSION_CUSTOM_TYPE,
-          content: `${buildMissionBlock(scope)}${notes}`,
-          display: false,
-        },
-      } as any;
+    // ── Build setup / blocked notice / armed mission ─────────────────
+    if (workflowMode === "build") {
+      const setupPhase = buildSetupPhase();
+      if (setupPhase === "pending" && executionKickoffTicket) {
+        const ticketId = executionKickoffTicket.ticketId;
+        if (setupNoticeTicketId !== ticketId) {
+          setupNoticeTicketId = ticketId;
+          return {
+            message: {
+              customType: BUILD_SETUP_CUSTOM_TYPE,
+              content: `${buildBuildSetupBlock(executionKickoffTicket.planPath)}${btwInline}`,
+              display: false,
+              details: guidanceFor("setup", {
+                ticketId,
+                planPath: executionKickoffTicket.planPath,
+              }),
+            },
+          } as any;
+        }
+        return btwOnly();
+      }
+      if (setupPhase === "blocked") {
+        const blockedKey = `${sessionRefFor()}|${modeSessionGeneration}`;
+        if (lastBlockedNoticeKey !== blockedKey) {
+          lastBlockedNoticeKey = blockedKey;
+          return {
+            message: {
+              customType: BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
+              content: `${KICKOFF_UNVERIFIED_NOTICE}${btwInline}`,
+              display: false,
+              details: guidanceFor("blocked", { snapshot: true }),
+            },
+          } as any;
+        }
+        return btwOnly();
+      }
+      if (buildContinuation.isArmed()) {
+        const scope = buildScopeSnapshot();
+        const scopeId = activeBuildScopeId;
+        if (
+          scopeId &&
+          scope.remainingRows > 0 &&
+          emittedMissionScopeId !== scopeId
+        ) {
+          emittedMissionScopeId = scopeId;
+          lastBuildStatusSignature = buildStatusSignature(scope);
+          lastStatusEmittedScopeId = scopeId;
+          return {
+            message: {
+              customType: BUILD_MISSION_CUSTOM_TYPE,
+              content: `${buildMissionBlock(scope)}${btwInline}`,
+              display: false,
+              details: guidanceFor("mission", {
+                scopeId,
+                planPath: scope.planPath,
+                snapshot: true,
+              }),
+            },
+          } as any;
+        }
+        return btwOnly();
+      }
+      return btwOnly();
     }
-    const pendingBtw = takePendingBtwNotes();
-    if (pendingBtw.length) {
-      return {
-        message: {
-          customType: "workflow-btw",
-          content: `[BTW] ${pendingBtw.join("\n[BTW] ")}`,
-          display: true,
-        },
-      } as any;
-    }
+    return btwOnly();
   });
 
   // ── Direct Build: one bounded continuation at the actionable boundary ──
@@ -40093,6 +40321,11 @@ export default function workflowExtension(
           customType: BUILD_CONTINUE_CUSTOM_TYPE,
           content: draft,
           display: false,
+          details: guidanceFor("continue", {
+            scopeId: activeBuildScopeId,
+            planPath: scope.planPath,
+            snapshot: true,
+          }),
         },
       ],
       continue: true,
@@ -40108,6 +40341,13 @@ export default function workflowExtension(
   });
 
   // Context filter when not in plan
+  // Context projection: deterministic filter only.
+  //
+  // It never appends new guidance, consumes counters, rewrites old status or
+  // reorders messages. Persisted guidance for the LIVE scope stays at its
+  // emitted position; revoked/foreign guidance is excluded at an explicit
+  // boundary. New guidance is emitted once (before_agent_start / turn_end)
+  // into the canonical session so the next request sees an append-only prefix.
   pi.on("context", async (event) => {
     const isPlan = policyModeNow() === "plan";
     const isOrchestrator = workflowMode === "orchestrator";
@@ -40116,83 +40356,160 @@ export default function workflowExtension(
     // authors an implementation plan. A stale flag never decides this.
     const currentAuthoring = directorAuthoringNow();
     const messages = event.messages as any[];
-    // Classify a workflow-plan-context injection by its authoring kind. New
-    // messages carry an explicit tag; legacy/untagged ones are classified by
-    // their markers so a mixed Director+Plan prompt is still recognized.
-    const planContextKind = (m: any): "director" | "plan" | undefined => {
-      if (m?.authoringKind === "director") return "director";
-      if (m?.authoringKind === "plan") return "plan";
-      const c = typeof m?.content === "string" ? m.content : "";
-      if (
-        c.includes("[DIRECTOR ROADMAP AUTHORING]") ||
-        c.includes("[DIRECTOR MODE ACTIVE")
-      )
-        return "director";
-      if (c.includes("[PLAN MODE ACTIVE]")) return "plan";
-      return undefined;
-    };
-    // Index of the latest plan-context injection whose kind matches the live
-    // decision. Only this one survives: older injections (and stale Director
-    // or mixed prompts left in the transcript) are dropped from provider input
-    // without rewriting history. A fresh matching instruction is regenerated
-    // by before_agent_start on the next agent turn; the surviving one carries
-    // guidance across tool calls and revisions within the current turn.
-    let lastMatchingPlanContext = -1;
-    messages.forEach((m: any, index: number) => {
-      if (m?.customType !== "workflow-plan-context") return;
-      const kind = planContextKind(m) ?? "plan";
-      const matches = currentAuthoring ? kind === "director" : kind === "plan";
-      if (matches) lastMatchingPlanContext = index;
-    });
-    const lastContinueIndex = messages.reduce(
-      (last, m, index) =>
-        m?.customType === BUILD_CONTINUE_CUSTOM_TYPE ? index : last,
-      -1,
-    );
-    const lastOrchestratorMissionIndex = messages.reduce(
-      (last, m, index) =>
-        m?.customType === ORCHESTRATOR_CONTEXT_ENTRY ? index : last,
-      -1,
-    );
     const setupPhase = buildSetupPhase();
-    // Drop stale workflow context injections; a fresh one is appended below.
-    const filtered = messages.filter((m: any, index: number) => {
-      if (m.customType === BUILD_MISSION_CUSTOM_TYPE) return false;
-      if (m.customType === BUILD_SETUP_CUSTOM_TYPE) return false;
-      if (m.customType === BUILD_SETUP_BLOCKED_CUSTOM_TYPE) return false;
-      // A continuation draft is live authority only while the scope is armed.
-      if (m.customType === BUILD_CONTINUE_CUSTOM_TYPE) {
-        return buildContinuation.isArmed() && index === lastContinueIndex;
+    const armed = workflowMode === "build" && buildContinuation.isArmed();
+    const liveScopeId = armed ? activeBuildScopeId : null;
+    const executionScope = liveExecutionScopeId();
+    const planScopeKey = `${crossRunScopeKey("plan")}|${currentAuthoring ? "director" : "plan"}|${reviewEnabled() ? "review" : "plain"}`;
+    const orchestratorScopeKey = `${crossRunScopeKey("orchestrator")}|${orchestratorRun?.phase ?? "unbound"}|${orchestratorRun?.planPath ?? "standalone steps"}`;
+    const directorScopeKey = crossRunScopeKey("director");
+    // Track whether new provenance-tagged guidance exists for a cross-run kind,
+    // so restored legacy (untagged) messages keep their old newest-only rule.
+    let hasTaggedPlanContext = false;
+    let hasTaggedOrchestrator = false;
+    let hasTaggedDirector = false;
+    let lastLegacyPlanIndex = -1;
+    let lastLegacyOrchestratorIndex = -1;
+    let lastLegacyDirectorIndex = -1;
+    messages.forEach((m: any, index: number) => {
+      const g = readGuidance(m);
+      if (m?.customType === "workflow-plan-context") {
+        const kind =
+          g?.kind === "plan"
+            ? (g.authoringKind ?? (currentAuthoring ? "director" : "plan"))
+            : (m?.authoringKind ??
+              (typeof m?.content === "string" &&
+              (m.content.includes("[DIRECTOR ROADMAP AUTHORING]") ||
+                m.content.includes("[DIRECTOR MODE ACTIVE"))
+                ? "director"
+                : "plan"));
+        const matches = currentAuthoring ? kind === "director" : kind === "plan";
+        if (matches) {
+          if (g) hasTaggedPlanContext = true;
+          else lastLegacyPlanIndex = index;
+        }
       }
-      if (m.customType === "workflow-build-context") return false;
-      if (m.customType === "workflow-todo-context") return false;
-      if (m.customType === "workflow-plan-context") {
+      if (m?.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
+        if (g) hasTaggedOrchestrator = true;
+        else lastLegacyOrchestratorIndex = index;
+      }
+      if (m?.customType === "workflow-director-context") {
+        if (g) hasTaggedDirector = true;
+        else lastLegacyDirectorIndex = index;
+      }
+    });
+    // Drop revoked/foreign workflow guidance; a live message is never moved,
+    // rewritten or re-appended here.
+    const filtered = messages.filter((m: any, index: number) => {
+      const g = readGuidance(m);
+      if (m?.customType === BUILD_MISSION_CUSTOM_TYPE) {
+        if (!armed || !liveScopeId) return false;
+        if (g) return g.kind === "mission" && g.scopeId === liveScopeId;
+        // A legacy untagged mission carried no live identity: revoke it.
+        return false;
+      }
+      if (m?.customType === BUILD_STATUS_CUSTOM_TYPE) {
+        if (!liveScopeId) return false;
+        return Boolean(g && g.kind === "status" && g.scopeId === liveScopeId);
+      }
+      if (m?.customType === BUILD_SETUP_CUSTOM_TYPE) {
+        // Setup guidance ends once on successful publication / settlement:
+        // one deliberate phase reset, never a per-request move.
+        if (setupPhase !== "pending") return false;
+        if (g) {
+          return (
+            g.kind === "setup" &&
+            g.ticketId === (executionKickoffTicket?.ticketId ?? null)
+          );
+        }
+        return true;
+      }
+      if (m?.customType === BUILD_SETUP_BLOCKED_CUSTOM_TYPE) {
+        if (setupPhase !== "blocked") return false;
+        if (g) return g.kind === "blocked";
+        return true;
+      }
+      if (m?.customType === BUILD_CONTINUE_CUSTOM_TYPE) {
+        // Same-scope drafts survive in order; another scope's draft is revoked
+        // and can never regain authority on a re-arm.
+        if (!armed || !liveScopeId) return false;
+        return Boolean(g && g.kind === "continue" && g.scopeId === liveScopeId);
+      }
+      if (m?.customType === "workflow-todo-context") {
+        if (!executionScope) return false;
+        if (g) return g.scopeId === executionScope;
+        // Legacy untagged reminder: no live identity, drop conservatively.
+        return false;
+      }
+      if (m?.customType === "workflow-build-context") return false;
+      if (m?.customType === "workflow-plan-context") {
         if (!isPlan) return false;
-        // Keep only the single latest instruction matching the live authoring
-        // kind. A stale Director/mixed injection in an ordinary Plan session
-        // (or an ordinary Plan injection in a Director draft) is dropped.
-        return index === lastMatchingPlanContext;
+        const kind =
+          g?.kind === "plan"
+            ? (g.authoringKind ?? (currentAuthoring ? "director" : "plan"))
+            : (m?.authoringKind ??
+              (typeof m?.content === "string" &&
+              (m.content.includes("[DIRECTOR ROADMAP AUTHORING]") ||
+                m.content.includes("[DIRECTOR MODE ACTIVE"))
+                ? "director"
+                : "plan"));
+        const matches = currentAuthoring ? kind === "director" : kind === "plan";
+        if (!matches) return false;
+        if (g) {
+          return g.kind === "plan" && g.scopeKey === planScopeKey;
+        }
+        // Restored legacy injection: keep the old newest-only rule unless a
+        // provenance-tagged instruction exists for the live scope.
+        return !hasTaggedPlanContext && index === lastLegacyPlanIndex;
       }
       // The execution mission belongs to a validated bound run only; an
       // authoring Director must not keep a stale execution prompt.
-      if (m.customType === "workflow-director-context")
-        return workflowMode === "director" && directorRunBound();
-      if (m.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
-        return isOrchestrator && index === lastOrchestratorMissionIndex;
+      if (m?.customType === "workflow-director-context") {
+        if (workflowMode !== "director" || !directorRunBound()) return false;
+        if (g) return g.kind === "director" && g.scopeKey === directorScopeKey;
+        return !hasTaggedDirector && index === lastLegacyDirectorIndex;
       }
-      if (isPlan) return true;
-      if (m.role !== "user") return true;
-      const c = m.content;
-      if (typeof c === "string") return !c.includes("[PLAN MODE ACTIVE]");
-      if (Array.isArray(c))
-        return !c.some(
-          (x: any) =>
-            x.type === "text" && x.text?.includes("[PLAN MODE ACTIVE]"),
+      if (m?.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
+        if (!isOrchestrator) return false;
+        if (g) {
+          return g.kind === "orchestrator" && g.scopeKey === orchestratorScopeKey;
+        }
+        return (
+          !hasTaggedOrchestrator && index === lastLegacyOrchestratorIndex
         );
+      }
+      if (m?.role === "user") {
+        // Never infer a hidden workflow instruction from arbitrary user text.
+        // Only a message carrying proven workflow provenance may be excluded.
+        const provenance = readGuidance(m);
+        if (provenance && provenance.kind === "plan" && !isPlan) return false;
+        return true;
+      }
       return true;
     });
+    // Compaction (or another history boundary) may have removed the mission
+    // anchor while live authorization survived. Schedule ONE re-anchor at the
+    // next safe boundary (turn_end), never an ephemeral mid-history append.
+    if (
+      armed &&
+      liveScopeId &&
+      workflowMode === "build" &&
+      emittedMissionScopeId === liveScopeId
+    ) {
+      const hasAnchor = filtered.some(
+        (m: any) =>
+          m?.customType === BUILD_MISSION_CUSTOM_TYPE &&
+          readGuidance(m)?.kind === "mission" &&
+          readGuidance(m)?.scopeId === liveScopeId,
+      );
+      if (!hasAnchor) {
+        const scope = buildScopeSnapshot();
+        if (scope.remainingRows > 0) emittedMissionScopeId = null;
+      }
+    }
     // A legacy kickoff message may still carry the removed create-list
-    // sentence; strip it from provider input without rewriting the transcript.
+    // sentence; strip it deterministically from provider input without
+    // rewriting the transcript. Its projection stays byte-stable across calls.
     const normalized = filtered.map((m: any) => {
       if (m?.customType !== BUILD_START_CUSTOM_TYPE) return m;
       if (typeof m.content !== "string") return m;
@@ -40202,103 +40519,115 @@ export default function workflowExtension(
       );
       return content === m.content ? m : { ...m, content };
     });
-    // Throttled passive reminder (Claude Code cadence) whenever an execution
-    // list exists — execution modes only; Plan/Review never re-adds one.
-    // Unresolved refs from the previous turn bypass the throttle once so the
-    // model can learn the right numbers.
-    if (
-      setupPhase === "none" &&
-      todoExecutionLive(policyModeNow()) &&
-      todos.items.length > 0
-    ) {
-      const remaining = todos.items.filter(
-        (t) => !isDone(t) && itemStatus(t) !== "cancelled",
-      );
-      const remind = shouldRemind({
-        turnsSinceLastTodoWrite,
-        turnsSinceLastReminder,
-        remaining: remaining.length,
-      });
-      const misses = lastRefMisses?.refs?.length ? lastRefMisses : undefined;
-      if ((remind || misses) && remaining.length > 0) {
-        normalized.push({
-          role: "custom",
-          customType: "workflow-todo-context",
-          content: buildTodoContextBlock(todos.items, {
-            misses: misses ? { refs: misses.refs } : undefined,
-            directorBound: directorRun !== undefined,
-          }),
-          display: false,
-          timestamp: Date.now(),
-        });
-        turnsSinceLastReminder = 0;
-        if (misses) lastRefMisses = undefined; // consumed
-      }
-    }
-    // Startup guidance is request-local: one initial batch before any row work.
-    if (setupPhase === "pending" && executionKickoffTicket) {
-      normalized.push({
-        role: "custom",
-        customType: BUILD_SETUP_CUSTOM_TYPE,
-        content: buildBuildSetupBlock(executionKickoffTicket.planPath),
-        display: false,
-        timestamp: Date.now(),
-      });
-    }
-    if (setupPhase === "blocked") {
-      normalized.push({
-        role: "custom",
-        customType: BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
-        content: KICKOFF_UNVERIFIED_NOTICE,
-        display: false,
-        timestamp: Date.now(),
-      });
-    }
-    // Armed Direct Build: one authoritative mission per request, replacing any
-    // stale Build context the filter above dropped.
-    if (
-      setupPhase === "none" &&
-      workflowMode === "build" &&
-      buildContinuation.isArmed()
-    ) {
-      const scope = buildScopeSnapshot();
-      if (scope.remainingRows > 0) {
-        normalized.push({
-          role: "custom",
-          customType: BUILD_MISSION_CUSTOM_TYPE,
-          content: buildMissionBlock(scope),
-          display: false,
-          timestamp: Date.now(),
-        });
-      }
-    }
     return { messages: normalized } as any;
   });
 
-  // Track progress (all modes, whenever todos exist)
+  // Track progress (all modes, whenever todos exist). Also the ONE safe
+  // boundary for appended guidance drafts: Pi commits returned custom_message
+  // entries to the session after the finalized turn + tool batch, so the next
+  // request sees an append-only prefix. Returned drafts omit `continue`.
   pi.on("turn_end", async (event, ctx) => {
     // NOTE: do NOT disarm the /commit authorization here. `turn_end` fires
     // after EVERY assistant response, but /commit is multi-turn (read diff →
     // confirm → commit), so disarming per turn kills the exemption before the
     // commit turn. Lifetime is the run: `agent_settled` clears it.
-    if (todos.items.length === 0) return;
-    if (!isAssistantMessage(event.message as AgentMessage)) return;
+    const drafts: any[] = [];
+    const outcome = (event as any)?.outcome ?? "completed";
+    const turnKey =
+      typeof (event as any)?.messageEntryId === "string" &&
+      (event as any).messageEntryId
+        ? `msg:${(event as any).messageEntryId}`
+        : typeof (event as any)?.turnIndex === "number"
+          ? `turn:${(event as any).turnIndex}`
+          : `seq:${(turnEndSeq += 1)}`;
+    // A retried/duplicated finalized-turn notification must neither advance
+    // counters twice nor duplicate one-shot guidance.
+    if (emittedGuidanceKeys.has(`__processed__|${turnKey}`)) {
+      return undefined;
+    }
+    if (
+      turnKey.startsWith("msg:") ||
+      turnKey.startsWith("turn:")
+    ) {
+      emittedGuidanceKeys.add(`__processed__|${turnKey}`);
+      if (emittedGuidanceKeys.size > 512) {
+        const first = emittedGuidanceKeys.values().next().value;
+        if (typeof first === "string") emittedGuidanceKeys.delete(first);
+      }
+    }
+    const pushGuidanceDraft = (
+      customType: string,
+      content: string,
+      details: ReturnType<typeof guidanceDetails>,
+    ) => {
+      drafts.push({
+        type: "custom_message",
+        customType,
+        content,
+        display: false,
+        details,
+      });
+    };
+    const finishTurn = () =>
+      drafts.length > 0 ? ({ entries: drafts } as any) : undefined;
+
+    // ── One conditional setup / blocked notice, bound to the kickoff ──
+    if (workflowMode === "build" && !isChildSession()) {
+      const setupPhase = buildSetupPhase();
+      if (setupPhase === "pending" && executionKickoffTicket) {
+        const ticketId = executionKickoffTicket.ticketId;
+        if (setupNoticeTicketId !== ticketId) {
+          setupNoticeTicketId = ticketId;
+          pushGuidanceDraft(
+            BUILD_SETUP_CUSTOM_TYPE,
+            buildBuildSetupBlock(executionKickoffTicket.planPath),
+            guidanceFor("setup", {
+              ticketId,
+              planPath: executionKickoffTicket.planPath,
+            }),
+          );
+        }
+      } else if (setupPhase === "blocked") {
+        const blockedKey = `${sessionRefFor()}|${modeSessionGeneration}`;
+        if (lastBlockedNoticeKey !== blockedKey) {
+          lastBlockedNoticeKey = blockedKey;
+          pushGuidanceDraft(
+            BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
+            KICKOFF_UNVERIFIED_NOTICE,
+            guidanceFor("blocked", { snapshot: true }),
+          );
+        }
+      }
+    }
+
+    if (!isAssistantMessage(event.message as AgentMessage)) {
+      return finishTurn();
+    }
+    if (todos.items.length === 0) return finishTurn();
     // Plan/Review is a planning phase: no `[DONE:n]` completion, no per-step
     // commit. Keep the reminder counters advancing so the next live turn
     // starts from a correct cadence.
     if (!todoExecutionLive(policyModeNow())) {
       turnsSinceLastTodoWrite += 1;
       turnsSinceLastReminder += 1;
-      updateStatus(ctx as any);
-      return;
+      try {
+        updateStatus(ctx as any);
+      } catch (_e) {
+        void _e;
+      }
+      return finishTurn();
     }
     // During approved-kickoff setup (or a blocked run) the visible list is
     // previous work: `[DONE:n]` prose must not advance it.
     if (buildSetupPhase() !== "none") {
       turnsSinceLastTodoWrite += 1;
       turnsSinceLastReminder += 1;
-      updateStatus(ctx as any);
-      return;
+      try {
+        updateStatus(ctx as any);
+      } catch (_e) {
+        void _e;
+      }
+      return finishTurn();
     }
     const text = getTextContent(event.message as AssistantMessage);
     // `[DONE:ref]` tags are another completion route. A bound run row must not
@@ -40382,21 +40711,20 @@ export default function workflowExtension(
       }
     }
     // A mutating workflow_todo tool call also counts as a todo write this turn.
-    const wroteThisTurn =
-      marked > 0 ||
-      (event.toolResults ?? []).some(
-        (r: any) =>
-          r.toolName === "workflow_todo" &&
-          !r.isError &&
-          [
-            "update",
-            "done",
-            "pending",
-            "add",
-            "toggle",
-            "clear",
-          ].includes(r.details?.action),
-      );
+    const wroteToolResult = (event.toolResults ?? []).some(
+      (r: any) =>
+        r.toolName === "workflow_todo" &&
+        !r.isError &&
+        [
+          "update",
+          "done",
+          "pending",
+          "add",
+          "toggle",
+          "clear",
+        ].includes(r.details?.action),
+    );
+    const wroteThisTurn = marked > 0 || wroteToolResult;
     if (wroteThisTurn) {
       onTodoWrite();
       lastRefMisses = undefined;
@@ -40405,11 +40733,119 @@ export default function workflowExtension(
     }
     turnsSinceLastReminder += 1;
     if (result.marked > 0) {
-      updateStatus(ctx as any);
+      try {
+        updateStatus(ctx as any);
+      } catch (_e) {
+        void _e;
+      }
       persistState();
     }
+    // ── Mission anchor after a mid-run arm (publication) ──
+    if (
+      workflowMode === "build" &&
+      buildContinuation.isArmed() &&
+      buildSetupPhase() === "none"
+    ) {
+      const scope = buildScopeSnapshot();
+      const scopeId = activeBuildScopeId;
+      if (
+        scopeId &&
+        scope.remainingRows > 0 &&
+        emittedMissionScopeId !== scopeId
+      ) {
+        emittedMissionScopeId = scopeId;
+        lastBuildStatusSignature = buildStatusSignature(scope);
+        lastStatusEmittedScopeId = scopeId;
+        pushGuidanceDraft(
+          BUILD_MISSION_CUSTOM_TYPE,
+          buildMissionBlock(scope),
+          guidanceFor("mission", {
+            scopeId,
+            planPath: scope.planPath,
+            snapshot: true,
+          }),
+        );
+      }
+    }
+    // ── Short superseding Build status on material state change ──
+    if (
+      workflowMode === "build" &&
+      buildContinuation.isArmed() &&
+      buildSetupPhase() === "none"
+    ) {
+      const scope = buildScopeSnapshot();
+      const scopeId = activeBuildScopeId;
+      const signature = buildStatusSignature(scope);
+      if (
+        scopeId &&
+        emittedMissionScopeId === scopeId &&
+        lastStatusEmittedScopeId === scopeId &&
+        signature !== lastBuildStatusSignature
+      ) {
+        // Existing tool results already convey a successful TODO mutation;
+        // never emit a status merely because another tool ran.
+        if (!wroteToolResult) {
+          pushGuidanceDraft(
+            BUILD_STATUS_CUSTOM_TYPE,
+            buildBuildStatusBlock({
+              remainingRows: scope.remainingRows,
+              firstOpenRef: scope.firstOpenRef,
+              outstandingVerification: scope.outstandingVerification,
+              blocker: buildContinuation.pausedReason(),
+            }),
+            guidanceFor("status", { scopeId, snapshot: true }),
+          );
+        }
+        lastBuildStatusSignature = signature;
+      }
+    }
+    // ── Throttled reminder / one-shot reference correction ──
+    // Finalized-turn facts only (after all result IDs are known). No other
+    // code path consumes counters or clears pending misses.
+    const remainingRows = todos.items.filter(
+      (t) => !isDone(t) && itemStatus(t) !== "cancelled",
+    );
+    const remind = shouldRemind({
+      turnsSinceLastTodoWrite,
+      turnsSinceLastReminder,
+      remaining: remainingRows.length,
+    });
+    const misses = lastRefMisses?.refs?.length ? lastRefMisses : undefined;
+    const executionScope = liveExecutionScopeId();
+    if (
+      outcome !== "aborted" &&
+      executionScope &&
+      (remind || misses) &&
+      remainingRows.length > 0
+    ) {
+      const purpose = misses ? "correction" : "reminder";
+      const key = `${executionScope}|${purpose}|${turnKey}`;
+      if (!emittedGuidanceKeys.has(key)) {
+        emittedGuidanceKeys.add(key);
+        pushGuidanceDraft(
+          "workflow-todo-context",
+          buildTodoContextBlock(todos.items, {
+            misses: misses ? { refs: misses.refs } : undefined,
+            directorBound: directorRun !== undefined,
+          }),
+          guidanceFor(misses ? "correction" : "reminder", {
+            scopeId: executionScope,
+            turnKey,
+            purpose,
+            snapshot: true,
+          }),
+        );
+        turnsSinceLastReminder = 0;
+        if (misses) lastRefMisses = undefined; // consumed once
+      }
+    }
     // workflow_todo may have mutated state independently; always refresh.
-    updateStatus(ctx as any);
+    try {
+        updateStatus(ctx as any);
+      } catch (_e) {
+        void _e;
+      }
+    return finishTurn();
   });
 
   // Plan file detection + full render + decision gate

@@ -76,28 +76,63 @@ async function mission(
   };
 }
 
-test("twenty-five turns leave exactly one mission, and it is the newest", async () => {
+test("same-scope follow-ups emit the mission once and keep it in place", async () => {
   const seam = await boot(true);
   try {
-    const transcript: Array<{ role: string; customType: string; content: string }> = [];
+    const transcript: Array<{
+      role: string;
+      customType?: string;
+      content: string;
+      details?: unknown;
+    }> = [];
+    const emitted: Array<{
+      role: string;
+      customType?: string;
+      content: string;
+      details?: unknown;
+    }> = [];
     for (let index = 0; index < 25; index += 1) {
-      const entry = await mission(seam);
-      assert.ok(entry, "every turn injects one mission");
-      transcript.push(entry);
+      const results = (await seam.pi.emit(
+        "before_agent_start",
+        { prompt: "next", messages: [] },
+        seam.ctx,
+      )) as any[];
+      const message = results.find((result) => result?.message)?.message;
+      if (message?.customType) {
+        const entry = {
+          role: "custom",
+          customType: message.customType,
+          content: message.content ?? "",
+          details: message.details,
+        };
+        emitted.push(entry);
+        transcript.push(entry);
+      }
+      transcript.push({ role: "user", content: `follow-up ${index}` });
     }
+    assert.equal(
+      emitted.length,
+      1,
+      "identical ordinary follow-ups in one scope emit one mission",
+    );
     const contextResults = await seam.pi.emit(
       "context",
       { messages: transcript },
       seam.ctx,
     );
     const filtered = contextResults[0] as {
-      messages: Array<{ customType?: string; content?: string }>;
+      messages: Array<{ role?: string; customType?: string; content?: string }>;
     };
     const missions = filtered.messages.filter(
       (entry) => entry.customType === ORCHESTRATOR_CONTEXT_ENTRY,
     );
-    assert.equal(missions.length, 1);
-    assert.equal(missions[0].content, transcript[transcript.length - 1].content);
+    assert.equal(missions.length, 1, "the mission is kept where it was emitted");
+    assert.equal(missions[0].content, emitted[0].content);
+    assert.equal(
+      filtered.messages.filter((m) => m.role === "user").length,
+      25,
+      "ordinary follow-up user messages are preserved",
+    );
   } finally {
     await seam.cleanup();
   }

@@ -912,18 +912,29 @@ test("direct build kickoff: the first batch publishes atomically, then arms", as
       "no row exists before the model publishes the batch",
     );
 
-    // The live kickoff run is bound to the issued ticket.
-    await booted.pi.emit(
+    // The live kickoff run is bound to the issued ticket and emits one setup
+    // notice at its original position (no per-request re-append).
+    const kickoffResults = (await booted.pi.emit(
       "before_agent_start",
       { messageType: "custom", message: kickoff.content },
       booted.ctx,
+    )) as any[];
+    const setupMessage = kickoffResults.find((result) => result?.message)?.message;
+    assert.equal(
+      setupMessage?.customType,
+      BUILD_SETUP_CUSTOM_TYPE,
+      "the kickoff run receives the initial-batch instruction",
     );
     const setupContext = contextMessages(
-      (await booted.pi.emit("context", { messages: [] }, booted.ctx)) as any[],
+      (await booted.pi.emit(
+        "context",
+        { messages: [setupMessage] },
+        booted.ctx,
+      )) as any[],
     );
     assert.ok(
       setupContext.some((m) => m.customType === BUILD_SETUP_CUSTOM_TYPE),
-      "the kickoff run receives the initial-batch instruction",
+      "the live setup notice is kept where it was emitted",
     );
     assert.equal(
       setupContext.some((m) => m.customType === BUILD_MISSION_CUSTOM_TYPE),
@@ -970,17 +981,42 @@ test("direct build kickoff: the first batch publishes atomically, then arms", as
     assert.equal(rows[0].ref, "1");
     assert.equal(rows[1].ref, "2");
 
+    // Publication arms the scope; the mission is appended at the next safe
+    // boundary (turn_end after the successful tool batch), not re-inserted
+    // on every request.
+    const turnResults = (await booted.pi.emit(
+      "turn_end",
+      assistantTurn("published the initial batch"),
+      booted.ctx,
+    )) as any[];
+    const missionDraft = turnResults
+      .flatMap((result) => result?.entries ?? [])
+      .find((entry: any) => entry.customType === BUILD_MISSION_CUSTOM_TYPE);
+    assert.ok(
+      missionDraft,
+      "the existing-list mission is appended after the tool batch",
+    );
+    const missionMessage = {
+      role: "custom",
+      customType: missionDraft.customType,
+      content: missionDraft.content,
+      details: missionDraft.details,
+    };
     const armedContext = contextMessages(
-      (await booted.pi.emit("context", { messages: [] }, booted.ctx)) as any[],
+      (await booted.pi.emit(
+        "context",
+        { messages: [setupMessage, missionMessage] },
+        booted.ctx,
+      )) as any[],
     );
     assert.equal(
       armedContext.some((m) => m.customType === BUILD_SETUP_CUSTOM_TYPE),
       false,
-      "setup guidance is filtered once published",
+      "setup guidance ends once published (one deliberate phase reset)",
     );
     assert.ok(
       armedContext.some((m) => m.customType === BUILD_MISSION_CUSTOM_TYPE),
-      "the existing-list mission replaces setup after publication",
+      "the existing-list mission is kept after publication",
     );
   } finally {
     booted.cleanup();
@@ -2404,19 +2440,26 @@ test("todo isolation: Build keeps the footer, reminder and stale warning", async
     );
     assert.match(resultText(editResults), /\[TODO /, "Build keeps the footer");
 
+    const turnResults: any[] = [];
     for (let i = 0; i < 3; i++) {
-      await booted.pi.emit("turn_end", assistantTurn(`turn ${i}`), booted.ctx);
+      turnResults.push(
+        ...((await booted.pi.emit(
+          "turn_end",
+          assistantTurn(`turn ${i}`),
+          booted.ctx,
+        )) as any[]),
+      );
     }
-    const contextResults = await booted.pi.emit(
-      "context",
-      { messages: [] },
-      booted.ctx,
+    const reminderDraft = turnResults
+      .flatMap((result) => result?.entries ?? [])
+      .find((entry: any) => entry.customType === "workflow-todo-context");
+    assert.ok(
+      reminderDraft,
+      "Build keeps the throttled execution reminder (emitted at turn_end)",
     );
     assert.ok(
-      contextMessages(contextResults).some(
-        (message) => message?.customType === "workflow-todo-context",
-      ),
-      "Build keeps the throttled execution reminder",
+      reminderDraft.details?.workflowGuidance,
+      "the reminder carries workflow provenance",
     );
 
     await booted.pi.emit(

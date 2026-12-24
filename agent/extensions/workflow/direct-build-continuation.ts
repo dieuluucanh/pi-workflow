@@ -31,6 +31,74 @@ export const BUILD_START_CUSTOM_TYPE = "workflow-plan-execute";
 /** Message type of the Build mission injected at `before_agent_start`. */
 export const BUILD_MISSION_CUSTOM_TYPE = "workflow-build-mission";
 
+/** Message type of a short superseding Build status update. */
+export const BUILD_STATUS_CUSTOM_TYPE = "workflow-build-status";
+
+/**
+ * Provenance metadata for workflow-injected guidance.
+ *
+ * Pi copies `details` onto the persisted custom message entry and restores it
+ * on reload (`appendCustomMessageEntry` / `createCustomMessage`), so a
+ * projection can tell live workflow guidance from arbitrary user text or from
+ * an older authorization's revoked guidance. It is never sent to the model.
+ */
+export type WorkflowGuidanceKind =
+  | "mission"
+  | "status"
+  | "setup"
+  | "blocked"
+  | "reminder"
+  | "correction"
+  | "continue"
+  | "plan"
+  | "director"
+  | "orchestrator"
+  | "btw";
+
+export interface WorkflowGuidanceDetails {
+  workflowGuidance: {
+    v: 1;
+    kind: WorkflowGuidanceKind;
+    /** Per-authorization execution scope identity (never reused). */
+    scopeId?: string | null;
+    sessionRef?: string;
+    generation?: number;
+    owner?: string;
+    planPath?: string | null;
+    ticketId?: string | null;
+    /** Finalized-turn key for one-shot reminder/correction delivery. */
+    turnKey?: string;
+    purpose?: string;
+    /** True when the block is explicitly a point-in-time snapshot. */
+    snapshot?: boolean;
+    /** Plan authoring kind for a plan-context message. */
+    authoringKind?: "plan" | "director";
+    /** Stable scope key for non-Build guidance (plan/orchestrator/director). */
+    scopeKey?: string;
+  };
+}
+
+export function guidanceDetails(
+  guidance: WorkflowGuidanceDetails["workflowGuidance"],
+): WorkflowGuidanceDetails {
+  return { workflowGuidance: guidance };
+}
+
+/** Read proven workflow provenance from a message; null for user/foreign text. */
+export function readGuidance(
+  message: unknown,
+): WorkflowGuidanceDetails["workflowGuidance"] | null {
+  const raw = (message as any)?.details?.workflowGuidance;
+  if (!raw || typeof raw !== "object") return null;
+  if ((raw as any).v !== 1) return null;
+  if (typeof (raw as any).kind !== "string") return null;
+  return raw as WorkflowGuidanceDetails["workflowGuidance"];
+}
+
+export function isWorkflowGuidance(message: unknown): boolean {
+  return readGuidance(message) !== null;
+}
+
 /**
  * Request-local guidance for the one initial TODO batch. Filtered out of every
  * request once the batch is published, so the kickoff run cannot later see
@@ -152,6 +220,8 @@ export interface BuildScopeSnapshot {
   /** Everything that marks the scope as belonging to this run. */
   sessionRef: string;
   generation: number;
+  /** Fresh identity allocated on every legitimate arm (never reused). */
+  scopeId?: string | null;
 }
 
 export interface BoundaryFacts {
@@ -390,7 +460,8 @@ export function createBuildContinuationController(
         const sameScope =
           armed.sessionRef === scope.sessionRef &&
           armed.generation === scope.generation &&
-          (armed.planPath ?? null) === (scope.planPath ?? null);
+          (armed.planPath ?? null) === (scope.planPath ?? null) &&
+          (armed.scopeId ?? null) === (scope.scopeId ?? null);
         if (!sameScope) {
           state.lastStopReason = "scope-changed";
           return { action: "stop", reason: "scope-changed", remaining };
@@ -658,23 +729,55 @@ export type BuildContinuationController = ReturnType<
   typeof createBuildContinuationController
 >;
 
-/** Short mission block for an armed Build run (injected per run). */
+/**
+ * Mission block for an armed Build run.
+ *
+ * The instruction is stable for the whole scope; the TODO counts are labelled
+ * as a historical snapshot so a later status update supersedes them without
+ * rewriting this message (keeping the conversation prefix intact).
+ */
 export function buildMissionBlock(scope: {
   planPath: string | null;
   remainingRows: number;
   firstOpenRef: string | null;
 }): string {
   const plan = scope.planPath ? `Plan: ${scope.planPath}` : "Plan: (none attached)";
-  const first = scope.firstOpenRef ? `First open row: ${scope.firstOpenRef}.` : "";
+  const first = scope.firstOpenRef
+    ? ` First open row: ${scope.firstOpenRef}.`
+    : "";
   return [
     "[BUILD MODE — authorized execution]",
     plan,
-    `Open rows: ${scope.remainingRows}. ${first}`.trim(),
+    `Open rows at authorization: ${scope.remainingRows} (historical snapshot; use the live TODO list for current state).${first}`,
     "Use the existing TODO list; do not recreate or reorder it. Mark a row done only after its work and checks are complete.",
     "A normal final answer is a checkpoint, not completion: continue the next concrete subtask of the open row.",
     "Work the next open row, then the next one, without a routine summary between rows; do not write progress reports.",
     "If a required action is refused or a real external blocker exists, record it with `workflow_todo pause` instead of repeating it.",
     "Run the plan's `## Verification` with ordinary tools before closing the last substantive row, or say why it cannot run.",
+  ].join("\n");
+}
+
+/**
+ * Short appended status for a Build scope whose row count, blocker or
+ * verification state changed. The latest such message supersedes earlier
+ * snapshots; it is never emitted merely because another tool ran.
+ */
+export function buildBuildStatusBlock(input: {
+  remainingRows: number;
+  firstOpenRef: string | null;
+  outstandingVerification?: number;
+  blocker?: string | null;
+}): string {
+  const first = input.firstOpenRef
+    ? ` First open row: ${input.firstOpenRef}.`
+    : "";
+  return [
+    "[BUILD STATUS — current state, supersedes earlier TODO snapshots]",
+    `Open rows: ${input.remainingRows}.${first}`.trim(),
+    ...(input.blocker ? [`Reported blocker: ${input.blocker}`] : []),
+    ...(input.outstandingVerification && input.outstandingVerification > 0
+      ? [`Outstanding plan verification: ${input.outstandingVerification}.`]
+      : []),
   ].join("\n");
 }
 

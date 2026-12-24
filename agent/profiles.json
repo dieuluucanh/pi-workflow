@@ -163,6 +163,11 @@
           "provider": "command-code",
           "id": "deepseek/deepseek-v4.1-flash",
           "thinking": "max"
+        },
+        "director": {
+          "provider": "command-code",
+          "id": "deepseek/deepseek-v4.1-flash",
+          "thinking": "max"
         }
       },
       "defaultModel": {
@@ -244,13 +249,54 @@
       }
     },
     {
-      "name": "ai-z8",
+      "name": "ai-z8/hy4-flash",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "hy4-flash",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "hy4-flash",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "hy4-flash",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "hy4-flash",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "hy4-flash",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "hy4-flash",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "muse-glimmer",
+        "thinking": "medium"
+      }
+    },
+    {
+      "name": "ai-z8/muse-gimmer",
       "description": "",
       "roles": {
         "planner": {
           "provider": "ai-z8",
           "id": "muse-glimmer",
-          "thinking": "xhigh"
+          "thinking": "high"
         },
         "explorer": {
           "provider": "ai-z8",
@@ -260,14 +306,19 @@
         "builder": {
           "provider": "ai-z8",
           "id": "muse-glimmer",
-          "thinking": "high"
+          "thinking": "medium"
         },
         "reviewer": {
           "provider": "ai-z8",
           "id": "muse-glimmer",
-          "thinking": "xhigh"
+          "thinking": "high"
         },
         "orchestrator": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "high"
+        },
+        "director": {
           "provider": "ai-z8",
           "id": "muse-glimmer",
           "thinking": "xhigh"
@@ -276,7 +327,7 @@
       "defaultModel": {
         "provider": "ai-z8",
         "id": "muse-glimmer",
-        "thinking": "high"
+        "thinking": "medium"
       }
     }
   ]

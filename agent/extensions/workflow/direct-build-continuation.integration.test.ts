@@ -319,7 +319,7 @@ test("Direct Build: unknown context headroom pauses instead of guessing", async 
   }
 });
 
-test("Direct Build: the armed mission replaces stale Build context", async () => {
+test("Direct Build: the armed mission is anchored once and stale context is dropped", async () => {
   const booted = await boot();
   try {
     await booted.pi.commands.build!.handler("", booted.ctx);
@@ -329,10 +329,20 @@ test("Direct Build: the armed mission replaces stale Build context", async () =>
       { text: "continue the current TODO list", source: "interactive" },
       booted.ctx,
     );
+    // The resume run emits the one anchored mission at its original position.
+    const resumed = (await booted.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "continue the current TODO list" },
+      booted.ctx,
+    )) as any[];
+    const liveMission = resumed.find((result) => result?.message?.customType === BUILD_MISSION_CUSTOM_TYPE)
+      ?.message;
+    assert.ok(liveMission, "the resume run emits the live mission");
     const messages = [
       { role: "custom", customType: BUILD_MISSION_CUSTOM_TYPE, content: "old" },
       { role: "custom", customType: "workflow-build-context", content: "legacy" },
       { role: "user", content: "keep going" },
+      { role: "custom", ...liveMission },
     ];
     const out = ((await booted.pi.emit(
       "context",
@@ -351,9 +361,24 @@ test("Direct Build: the armed mission replaces stale Build context", async () =>
       false,
       "stale Build context is dropped",
     );
+    assert.equal(
+      kept.filter((m) => m.customType === BUILD_MISSION_CUSTOM_TYPE)[0],
+      messages[3],
+      "the live mission stays at its emitted position (identity preserved)",
+    );
     assert.match(
       kept.find((m) => m.customType === BUILD_MISSION_CUSTOM_TYPE).content,
       /BUILD MODE — authorized execution/,
+    );
+    // Reading the same state again yields an identical projection.
+    const second = ((await booted.pi.emit(
+      "context",
+      { messages: [...messages] },
+      booted.ctx,
+    )) as any[]).find((result) => Array.isArray(result?.messages));
+    assert.deepEqual(
+      (second?.messages ?? []).map((m: any) => m.customType ?? m.role),
+      kept.map((m: any) => m.customType ?? m.role),
     );
   } finally {
     await booted.cleanup();
