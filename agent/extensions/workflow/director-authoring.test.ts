@@ -704,9 +704,13 @@ function executionToolsActive(pi: ReturnType<typeof makeFakePi>) {
 
 function authoringToolsActive(pi: ReturnType<typeof makeFakePi>) {
   const active = pi.getActiveTools();
+  const directorTools = active.filter((name) => name.startsWith("director_"));
   return (
     active.includes("plan_revision_done") &&
-    !active.some((name) => name.startsWith("director_"))
+    // Director authoring carries exactly one Director surface: the
+    // non-executing roster proposal. Every run-acting instrument stays off.
+    directorTools.length === 1 &&
+    directorTools[0] === "director_propose_roster"
   );
 }
 
@@ -728,18 +732,32 @@ test("restore: a saved Director draft comes back as authoring, not execution", a
   }
 });
 
-test("restore: a LEGACY Plan entry with the intent becomes Director authoring", async () => {
+test("restore: an ambiguous legacy Plan+intent pair stays Plan and offers /director", async () => {
   const b = await bootRestored([
     workflowEntry({ mode: "plan", directorIntent: true, directorRun: null }),
   ]);
   try {
-    assert.match(
-      lastStatus(b.fake, "workflow"),
-      /director/,
-      "legacy draft is visible Director",
+    // Modern explicit Plan wins over the stale intent: the incident reload
+    // restored visible Director from this exact Plan+flag pair; it must not
+    // auto-promote. The roadmap file on disk is preserved, not launched.
+    // (Passive restore appends no workflow entry, so the live status strip is
+    // the observation; normalized state persists at the next regular write.)
+    assert.match(lastStatus(b.fake, "workflow"), /plan/);
+    assert.doesNotMatch(lastStatus(b.fake, "workflow"), /director/);
+    assert.equal(lastStatus(b.fake, "workflow-director"), "", "no bound run");
+    // No Director instrument or roster proposal leaks into ordinary Plan.
+    assert.equal(
+      b.pi.getActiveTools().some((name) => name.startsWith("director_")),
+      false,
     );
-    assert.equal(authoringToolsActive(b.pi), true);
     assert.deepEqual(b.pi.sent, [], "no kickoff on a passive restore");
+    // The preserved draft is resumed by an explicit /director, never silently.
+    assert.ok(
+      (b.fake.notifies ?? []).some((n: { message?: string }) =>
+        /\/director/.test(n.message ?? ""),
+      ),
+      "the user is told how to resume the Director draft",
+    );
   } finally {
     await b.cleanup();
   }
@@ -818,8 +836,12 @@ test("restore: an unreadable run grants no execution authority", async () => {
   try {
     assert.equal(lastStatus(b.fake, "workflow-director"), "", "no bound run");
     assert.equal(authoringToolsActive(b.pi), true, "falls back to authoring tools");
+    // No run-acting Director instrument; the roster proposal is the sole
+    // Director surface in authoring and is not an execution tool.
     assert.equal(
-      b.pi.getActiveTools().some((name) => name.startsWith("director_")),
+      b.pi.getActiveTools().some(
+        (name) => name.startsWith("director_") && name !== "director_propose_roster",
+      ),
       false,
     );
   } finally {

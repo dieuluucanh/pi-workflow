@@ -495,10 +495,22 @@ test("route: an Orchestrator selection consumes the start kind; legacy receipts 
   assert.equal(parsed!.receipts.at(-1)?.route, "orchestrator-prepare");
 });
 
-test("Director: the third destination routes to director-start", () => {
+test("Director: the third destination routes to director-start only with proven origin", () => {
   assert.equal(isHandoffDestination("director"), true);
   assert.equal(isHandoffDestination("someday"), false);
-  const selected = selectHandoffDestination(approved(), "director", 1_200);
+  // A plain (non-Director) approval cannot select Director: the destination
+  // requires proven Director authoring origin, never a filename or stale flag.
+  const plainSelect = selectHandoffDestination(approved(), "director", 1_200);
+  assert.equal(plainSelect.ok, false);
+  if (plainSelect.ok) return;
+  assert.match(plainSelect.error, /Director origin/);
+
+  // A proven Director-origin decision routes to director-start.
+  const selected = selectHandoffDestination(
+    approved({ origin: "director" } as never),
+    "director",
+    1_200,
+  );
   assert.equal(selected.ok, true);
   if (!selected.ok) return;
   const began = beginHandoffRoute(selected.decision, {
@@ -517,6 +529,48 @@ test("Director: the third destination routes to director-start", () => {
   if (!consumed.ok) return;
   assert.equal(consumed.decision.state, "consumed");
   assert.equal(consumed.decision.receipts.at(-1)?.route, "director-start");
+});
+
+test("approval boundary: ordinary approvals route to Build/Orchestrator; Director origin cannot cross", () => {
+  // Ordinary decision: Build and Orchestrator remain valid explicit choices.
+  const toBuild = selectHandoffDestination(approved(), "build", 1_200);
+  assert.equal(toBuild.ok, true);
+  const toOrch = selectHandoffDestination(approved(), "orchestrator", 1_200);
+  assert.equal(toOrch.ok, true);
+
+  // Proven Director decision: only the Director destination is allowed in
+  // either direction — it cannot be routed to Build or Orchestrator.
+  const directorApproved = approved({ origin: "director" } as never);
+  const toBuildFromDirector = selectHandoffDestination(
+    directorApproved,
+    "build",
+    1_200,
+  );
+  assert.equal(toBuildFromDirector.ok, false);
+  if (toBuildFromDirector.ok) return;
+  assert.match(toBuildFromDirector.error, /only routes to Director/);
+
+  const toOrchFromDirector = selectHandoffDestination(
+    directorApproved,
+    "orchestrator",
+    1_200,
+  );
+  assert.equal(toOrchFromDirector.ok, false);
+
+  // beginHandoffRoute re-checks the boundary inside the queued route.
+  const directorSelected = selectHandoffDestination(
+    directorApproved,
+    "director",
+    1_200,
+  );
+  assert.equal(directorSelected.ok, true);
+  if (!directorSelected.ok) return;
+  const crossRoute = beginHandoffRoute(directorSelected.decision, {
+    now: 1_250,
+    destination: "build",
+    planHash: BASE.planHash,
+  });
+  assert.equal(crossRoute.ok, false);
 });
 
 // ── Director origin provenance (plan step 3) ─────────────────────────

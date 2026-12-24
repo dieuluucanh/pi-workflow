@@ -440,6 +440,22 @@ export function selectHandoffDestination(
   if (!isHandoffDestination(destination)) {
     return { ok: false, code: "invalid", error: "unknown destination" };
   }
+  // Approval boundary, both directions: Director requires proven origin;
+  // a proven Director decision may only go to Director.
+  if (destination === "director" && decision.origin !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "Director destination requires a proven Director origin",
+    };
+  }
+  if (decision.origin === "director" && destination !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "a Director-origin decision only routes to Director",
+    };
+  }
   return {
     ok: true,
     decision: {
@@ -607,6 +623,20 @@ export function beginHandoffRoute(
       ok: false,
       code: "invalid",
       error: `the selected destination is ${decision.destination}, not ${input.destination}`,
+    };
+  }
+  if (input.destination === "director" && decision.origin !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "Director routing requires a proven Director origin",
+    };
+  }
+  if (decision.origin === "director" && input.destination !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "a Director-origin decision only routes to Director",
     };
   }
   const routing: HandoffDecision = {

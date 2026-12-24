@@ -82,9 +82,18 @@ export const ORCHESTRATOR_MODE_TOOLS = [
  * Deliberately no `plan_revision_done` (authoring is Plan mode) and no
  * `orchestrator_*` (the Director dispatches an Orchestrator child instead).
  */
+/** The one Director tool that is safe during authoring (a proposal only). */
+export const DIRECTOR_ROSTER_TOOL_NAME = "director_propose_roster" as const;
+
 export const DIRECTOR_MODE_TOOLS = [
   ...PLAN_MODE_TOOLS.filter((name) => name !== PLAN_REVISION_TOOL_NAME),
   ...DIRECTOR_TOOL_NAMES,
+] as const;
+
+/** Director authoring: Plan's tool surface plus exactly the roster proposal. */
+export const DIRECTOR_AUTHORING_MODE_TOOLS = [
+  ...PLAN_MODE_TOOLS,
+  DIRECTOR_ROSTER_TOOL_NAME,
 ] as const;
 
 /**
@@ -104,7 +113,19 @@ const MANAGED_TOOLS: ReadonlySet<string> = new Set([
   ...NORMAL_MODE_TOOLS,
   ...ORCHESTRATOR_TOOL_NAMES,
   ...DIRECTOR_TOOL_NAMES,
+  DIRECTOR_ROSTER_TOOL_NAME,
 ]);
+
+/** Coordinator / roster tools that must never leak into ordinary Plan. */
+const COORDINATOR_TOOLS: ReadonlySet<string> = new Set([
+  ...ORCHESTRATOR_TOOL_NAMES,
+  ...DIRECTOR_TOOL_NAMES,
+  DIRECTOR_ROSTER_TOOL_NAME,
+]);
+
+export function isCoordinatorTool(name: string): boolean {
+  return COORDINATOR_TOOLS.has(name);
+}
 
 function unique(names: readonly string[]): string[] {
   return [...new Set(names)];
@@ -116,9 +137,22 @@ function unique(names: readonly string[]): string[] {
  * remove a capability the user enabled.
  */
 export function planModeTools(active: readonly string[]): string[] {
+  // Strip inherited coordinator tools (Director/Orchestrator/roster): entering
+  // Plan from Director or Orchestrator must not keep advertising them. Base
+  // tools keep their inherited order; PLAN_MODE_TOOLS is appended as before.
   return unique([
-    ...active.filter((name) => !PLAN_DISABLED_TOOLS.has(name)),
+    ...active.filter(
+      (name) => !PLAN_DISABLED_TOOLS.has(name) && !isCoordinatorTool(name),
+    ),
     ...PLAN_MODE_TOOLS,
+  ]);
+}
+
+/** Active tools for Director AUTHORING: Plan surface + roster proposal only. */
+export function directorAuthoringModeTools(active: readonly string[]): string[] {
+  return unique([
+    ...planModeTools(active).filter((name) => name !== DIRECTOR_ROSTER_TOOL_NAME),
+    ...DIRECTOR_AUTHORING_MODE_TOOLS,
   ]);
 }
 
@@ -243,6 +277,33 @@ export function isDirectorAuthoring(
   hasBoundDirectorRun: boolean,
 ): boolean {
   return mode === "director" && !hasBoundDirectorRun;
+}
+
+/**
+ * The persisted `directorIntent` is DERIVED, never authoritative: true only
+ * for an unbound Director authoring session. A bound run (including a run
+ * being committed) or any other visible mode derives false, so a stale flag
+ * from an earlier Director visit cannot turn Plan into a roadmap.
+ */
+export function deriveDirectorIntent(
+  mode: WorkflowMode,
+  hasBoundDirectorRun: boolean,
+): boolean {
+  return isDirectorAuthoring(mode, hasBoundDirectorRun);
+}
+
+/**
+ * True for the ambiguous legacy encoding: explicit Plan + a stale intent.
+ * Older builds (and the Director→Plan intent leak) persisted a Director draft
+ * as `plan` + `directorIntent: true`. Modern Director drafts are explicit
+ * `director` mode, so this pair is only ever legacy/stale evidence.
+ */
+export function isAmbiguousDirectorDraft(
+  mode: WorkflowMode,
+  directorIntent: boolean | undefined,
+  hasBoundDirectorRun: boolean,
+): boolean {
+  return mode === "plan" && directorIntent === true && !hasBoundDirectorRun;
 }
 
 /** The semantic role a mode activates (the model binding lives in roles.ts). */

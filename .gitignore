@@ -5,6 +5,7 @@ plans/
 agent/runtime/
 agent/sessions/
 agent/memory/
+agent/worktrees/
 sessions/
 agent/checkpoints/
 checkpoints/

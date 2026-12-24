@@ -134,6 +134,97 @@ test("mode cycle: a double press advances twice, never losing a step", async () 
   }
 });
 
+test("isolation: direct Plan and Director→Plan inject the same clean Plan instruction", async () => {
+  // ── Direct Plan control (Desktop ring, no Director visit) ──
+  const direct = await boot({ terminal: false });
+  try {
+    await invokeCycle(direct.pi, direct.ctx); // Default → Plan
+    assert.equal(persistedMode(direct.pi), "plan");
+    const directResults = (await direct.pi.emit(
+      "before_agent_start",
+      { type: "before_agent_start", messageType: "user", prompt: "write the implementation plan" },
+      direct.ctx,
+    )) as any[];
+    const directMessage = directResults.find((r) => r?.message)?.message;
+    assert.ok(directMessage, "direct Plan injects a mission");
+    assert.equal(directMessage.customType, "workflow-plan-context");
+    assert.equal(directMessage.authoringKind, "plan");
+    assert.match(String(directMessage.content), /PLAN MODE ACTIVE/);
+    assert.doesNotMatch(String(directMessage.content), /DIRECTOR ROADMAP AUTHORING/);
+    assert.doesNotMatch(String(directMessage.content), /DIRECTOR MODE ACTIVE/);
+    const directTools = direct.pi.getActiveTools();
+    assert.ok(directTools.includes("plan_revision_done"), "Plan revision tool active");
+    assert.equal(
+      directTools.some((n) => n.startsWith("director_") || n.startsWith("orchestrator_")),
+      false,
+      "zero coordinator tools in direct Plan",
+    );
+  } finally {
+    await direct.cleanup();
+  }
+
+  // ── Default → Director → Plan (the incident sequence) ──
+  const b = await boot(); // Terminal host: Director leads the ring
+  try {
+    await tap(b.pi, b.ctx); // Default → Director (authoring)
+    assert.equal(persistedMode(b.pi), "director");
+    await tap(b.pi, b.ctx); // Director → Plan
+    assert.equal(persistedMode(b.pi), "plan");
+
+    const active = b.pi.getActiveTools();
+    assert.ok(active.includes("plan_revision_done"), "Plan revision tool active");
+    assert.ok(active.includes("workflow_todo"));
+    assert.equal(active.some((n) => n.startsWith("director_")), false, "no director tools leak into Plan");
+    assert.equal(active.some((n) => n.startsWith("orchestrator_")), false, "no orchestrator tools leak into Plan");
+
+    const results = (await b.pi.emit(
+      "before_agent_start",
+      { type: "before_agent_start", messageType: "user", prompt: "continue in Plan" },
+      b.ctx,
+    )) as any[];
+    const message = results.find((r) => r?.message)?.message;
+    assert.ok(message, "the Plan mission is injected after Director→Plan");
+    assert.equal(message.customType, "workflow-plan-context");
+    assert.equal(
+      message.authoringKind,
+      "plan",
+      "the live authoring decision is ordinary Plan, not a roadmap",
+    );
+    assert.match(String(message.content), /PLAN MODE ACTIVE/);
+    assert.doesNotMatch(String(message.content), /DIRECTOR ROADMAP AUTHORING/);
+    assert.doesNotMatch(String(message.content), /DIRECTOR MODE ACTIVE/);
+    assert.doesNotMatch(String(message.content), /-director-/);
+
+    // The persisted intent flag is DERIVED: ordinary Plan writes false even
+    // though the session visited Director authoring earlier.
+    const entry = [...b.pi.entries].reverse().find((e) => e.type === "workflow");
+    assert.equal((entry?.data as { directorIntent?: boolean } | undefined)?.directorIntent, false);
+
+    // A stale mixed Director injection already in the transcript is dropped
+    // by the context filter; exactly the current matching Plan instruction
+    // survives across the request.
+    const staleDirector = {
+      role: "custom",
+      customType: "workflow-plan-context",
+      authoringKind: "director",
+      content: "[DIRECTOR MODE ACTIVE]\n[DIRECTOR ROADMAP AUTHORING]\nwrite a roadmap",
+    };
+    const filtered = (await b.pi.emit(
+      "context",
+      { messages: [{ role: "user", content: "hi" }, staleDirector, message] },
+      b.ctx,
+    )) as any[];
+    const kept = filtered
+      .flatMap((r: any) => r?.messages ?? [])
+      .filter((m: any) => m?.customType === "workflow-plan-context");
+    assert.equal(kept.length, 1, "one current plan instruction survives");
+    assert.equal(kept[0].authoringKind, "plan");
+    assert.doesNotMatch(String(kept[0].content), /DIRECTOR ROADMAP AUTHORING/);
+  } finally {
+    await b.cleanup();
+  }
+});
+
 test("mode cycle: the composer command walks the same ring as Tab", async () => {
   const b = await boot();
   try {

@@ -799,10 +799,13 @@ import {
 } from "./director-nested-run-port.ts";
 import {
   buildModeTools,
+  directorAuthoringModeTools,
   directorModeTools,
   orchestratorModeTools,
   cycleMode,
   decodeWorkflowEntry,
+  deriveDirectorIntent,
+  isAmbiguousDirectorDraft,
   modeCycleOrderFor,
   encodeWorkflowMode,
   planModeTools,
@@ -4846,11 +4849,11 @@ export default function workflowExtension(
   /** True for a Director root (not a managed child) that owns a tree. */
   function isDirectorTreeRoot(): boolean {
     if (isChildSession()) return false;
-    return (
-      workflowMode === "director" ||
-      directorRun !== undefined ||
-      directorIntent === true
-    );
+    // Ownership comes from the visible mode or a validated bound run only.
+    // The derived legacy intent flag is NOT an ownership signal: a stale
+    // `true` left over from a Director visit must not make an ordinary Plan
+    // session look like a Director tree root.
+    return workflowMode === "director" || directorRun !== undefined;
   }
 
   /** The model/thinking this session's SDK currently runs. */
@@ -6487,6 +6490,11 @@ export default function workflowExtension(
   /** True while the visible Director mode is drafting/reviewing a roadmap. */
   function directorAuthoringNow(): boolean {
     return isDirectorAuthoring(workflowMode, directorRunBound());
+  }
+
+  /** Re-derive the legacy intent flag from the accepted mode + bound run. */
+  function syncDirectorIntentDerived(): void {
+    directorIntent = deriveDirectorIntent(workflowMode, directorRunBound());
   }
 
 
@@ -14069,7 +14077,9 @@ export default function workflowExtension(
       shellGuardState: shellGuardRuntime
         ? shellGuardRuntime.exportState(shellGuardWorkspaceId(currentSessionCtx))
         : null,
-      directorIntent,
+      // Derived on every persist from the actual mode + bound run (never a
+      // mutable flag), so a Director visit cannot leak into a later Plan.
+      directorIntent: deriveDirectorIntent(workflowMode, directorRun !== undefined),
       directorRun:
         over?.directorRun ??
         (directorEngineBound === "supervisor" && directorSupervisorRecord
@@ -14152,6 +14162,7 @@ export default function workflowExtension(
     if (workflowMode === null) captureDefaultModel(ctx, "plan");
     workflowMode = "plan";
     syncLegacyFlags();
+    syncDirectorIntentDerived();
     // Display only: the ⚠ marker does not belong to a planning phase. The
     // stale-warning trigger (`mutatedSinceLastTodoWrite`) stays armed — the
     // `agent_end` execution guard is the single mechanism that owns it.
@@ -14207,6 +14218,7 @@ export default function workflowExtension(
     if (workflowMode === null) captureDefaultModel(ctx, "build");
     workflowMode = "build";
     syncLegacyFlags();
+    syncDirectorIntentDerived();
     // Leaving Plan invalidates this cycle's handoff/provenance and the
     // Planner↔Reviewer negotiation (a revision turn cannot survive the exit).
     resetPlanRunProvenance();
@@ -14268,6 +14280,7 @@ export default function workflowExtension(
     if (workflowMode === null) captureDefaultModel(ctx, "orchestrator");
     workflowMode = "orchestrator";
     syncLegacyFlags();
+    syncDirectorIntentDerived();
     // Orchestrator entry ends any Planner↔Reviewer negotiation: no revision
     // turn is pending in Orchestrator mode (the tool refuses there).
     resetPlanRevisionLoop();
@@ -14305,13 +14318,13 @@ export default function workflowExtension(
     // restored complete/incomplete/interrupted record) gets the instrument set.
     const authoring = directorRun === undefined;
     workflowMode = "director";
-    directorIntent = authoring;
     syncLegacyFlags();
+    syncDirectorIntentDerived();
     if (toolsBeforePlanMode === undefined)
       toolsBeforePlanMode = pi.getActiveTools();
     pi.setActiveTools(
       authoring
-        ? [...planModeTools(toolsBeforePlanMode), "director_propose_roster"]
+        ? directorAuthoringModeTools(toolsBeforePlanMode)
         : directorModeTools(toolsBeforePlanMode),
     );
     try {
@@ -14347,9 +14360,12 @@ export default function workflowExtension(
     if (blockModeTransitionByOwnership(ctx, null, opts)) return;
     workflowMode = null;
     syncLegacyFlags();
-    // Restore original tools
+    syncDirectorIntentDerived();
+    // Restore the saved baseline through the Build/Default projection so a
+    // coordinator or revision tool captured while a workflow mode was live
+    // cannot leak into Default.
     if (toolsBeforePlanMode) {
-      pi.setActiveTools(toolsBeforePlanMode);
+      pi.setActiveTools(buildModeTools(toolsBeforePlanMode));
       toolsBeforePlanMode = undefined;
     }
     // Keep the todo list + plan reference so progress survives mode cycling.
@@ -17537,15 +17553,17 @@ export default function workflowExtension(
         const verb = parsed.kind === "verb" ? parsed.verb : "";
         if (!directorRun) {
           if (verb === "" || verb === "start") {
-            // Visible Director authoring: reuse Plan's entry effects through
-            // the serialized controller (never create a run or a prompt).
-            directorIntent = true;
+            // Visible Director authoring through the serialized controller
+            // (never create a run or a prompt). Announce only if the
+            // accepted transition actually landed in Director mode: a
+            // refused/obsolete request leaves state and messages unchanged.
             await switchWorkflowMode("director", ctx, { quiet: true });
-            persistState();
-            ctx.ui.notify(
-              "Director authoring: write the roadmap plan (.pi/plans/<stamp>-director-<slug>.md); approving it starts the Director run automatically.",
-              "info",
-            );
+            if (workflowMode === "director") {
+              ctx.ui.notify(
+                "Director authoring: write the roadmap plan (.pi/plans/<stamp>-director-<slug>.md); approving it starts the Director run automatically.",
+                "info",
+              );
+            }
             return;
           }
           if (verb === "review") {
@@ -35607,21 +35625,40 @@ export default function workflowExtension(
       projectRestoredRunOutcomes(orchestratorRun);
     }
     // ── Director phase normalization (reload/rebind/rewind) ──────────
-    // A legacy Plan-mode entry that still carries the authoring intent is a
-    // Director DRAFT: visible Director, Plan authority, no execution tools. A
-    // validated bound run is execution in every phase (running/paused already
-    // interrupted above). Missing/unreadable state grants nothing.
+    // A validated bound run is execution in every phase (running/paused are
+    // already interrupted above). Without a run, intent is DERIVED from the
+    // visible mode: a modern explicit Director draft (mode "director") keeps
+    // authoring intent; an explicit Plan/Build/Orchestrator/Default wins over
+    // a stale flag. The ambiguous legacy pair (Plan + directorIntent, written
+    // by older builds and by the Director→Plan intent leak) is NOT
+    // auto-promoted to Director: it stays Plan, the stale flag is normalized
+    // away, and the preserved roadmap can be resumed explicitly with
+    // /director. Missing/unreadable state grants nothing.
     if (directorRun !== undefined) {
       directorIntent = false;
-    } else if (directorIntent && workflowMode === "plan") {
-      workflowMode = "director";
-      syncLegacyFlags();
+    } else if (
+      isAmbiguousDirectorDraft(workflowMode, directorIntent, false)
+    ) {
+      directorIntent = false;
+      try {
+        (ctx as any)?.ui?.notify?.(
+          "This session has a previous Director roadmap draft, but the current mode is Plan. Staying in Plan; use /director to resume the roadmap draft.",
+          "info",
+        );
+      } catch (_e) {
+        void _e;
+      }
+    } else {
+      directorIntent = deriveDirectorIntent(
+        workflowMode,
+        directorRun !== undefined,
+      );
     }
     if (workflowMode === "director") {
       const active = pi.getActiveTools();
       if (directorRun === undefined) {
         if (toolsBeforePlanMode === undefined) toolsBeforePlanMode = active;
-        pi.setActiveTools(planModeTools(toolsBeforePlanMode));
+        pi.setActiveTools(directorAuthoringModeTools(toolsBeforePlanMode));
       } else {
         pi.setActiveTools(directorModeTools(active));
       }
@@ -35822,6 +35859,7 @@ export default function workflowExtension(
     if (event.reason === "startup" && flagPlan && workflowMode !== "plan" && !isChildSession()) {
       workflowMode = "plan";
       syncLegacyFlags();
+      syncDirectorIntentDerived();
       if (toolsBeforePlanMode === undefined)
         toolsBeforePlanMode = pi.getActiveTools();
       pi.setActiveTools(planModeTools(toolsBeforePlanMode));
@@ -39744,12 +39782,14 @@ export default function workflowExtension(
       const reviewNote = reviewEnabled()
         ? `\n\n[REVIEW MODE ACTIVE] An independent reviewer runs after Plan Mode finishes: it audits this plan and appends its findings and required changes to the plan file as a \`## Reviewer Revisions\` appendix. You own the plan BODY; the reviewer owns the appendix. When the review leaves required changes and the review budget allows it, you get one revision turn: revise the body (never the appendix) and answer every note id through \`plan_revision_done\` as \`applied\`, \`rejected\` or \`not_applicable\` (a concrete reason is required for the last two), then the reviewer re-reviews the revised body. A revision turn edits the plan body: it never executes the plan and never touches the execution TODO list. Write a complete, self-contained, framework-aligned plan where every requirement maps to at least one step: the approved plan's steps are what execution consumes — the appendix is never a step list.`
         : "";
-      const directorBlock = directorIntent
+      // Single authoring decision for the whole message: an unbound Director
+      // root authors a roadmap; a standalone Plan or a managed Planner authors
+      // an implementation plan. The stale mutable `directorIntent` flag is NOT
+      // an authority here — it is derived from mode + bound run on persist.
+      const authoring = directorAuthoringNow();
+      const directorBlock = authoring
         ? `\n\n${DIRECTOR_ROADMAP_NOTE}`
         : "";
-      // Authoring Director reuses Plan's restrictions and loop verbatim, but
-      // names its own identity and roadmap deliverable.
-      const authoring = directorAuthoringNow();
       const heading = authoring
         ? `[DIRECTOR MODE ACTIVE — writing the roadmap RI can execute. Today is ${today} (UTC), current time ${stamp.time}. Use ${stamp.prefix} as the date-time prefix.] — read-only exploration.`
         : `[PLAN MODE ACTIVE — Today is ${today} (UTC), current time ${stamp.time}. Use ${stamp.prefix} as the date-time prefix.] — read-only exploration.`;
@@ -39759,6 +39799,9 @@ export default function workflowExtension(
       return {
         message: {
           customType: "workflow-plan-context",
+          // Authoring-kind tag for the context filter: a stale Director
+          // injection is dropped when the live decision is ordinary Plan.
+          authoringKind: authoring ? "director" : "plan",
           content: `${heading}\n\nRestrictions:\n- edit/write blocked except .pi/plans/ — use the write tool for that path (not bash). Example: write({path: ".pi/plans/${stamp.prefix}-my-feature.md", content: "# Plan: ..."})
 - bash limited to read-only + test/lint/typecheck commands (ls, cat, rg, git log, npm test, npm run lint/typecheck, eslint, tsc --noEmit). File redirects (> and >>) to real files, installs, sed/awk, mkdir outside .pi/plans and the powershell tool stay blocked — but 2>/dev/null and 2>&1 are allowed. Do not use bash to write the plan file.\n- Use explore tool (subagents) in parallel for codebase recon\n- Use questionnaire tool for clarifications: 1-4 questions at once, first option = recommendation. Questionnaire appends "Type something." automatically — do NOT add Other/Type something in options.
 - Loop: explore → questionnaire → re-explore until no open questions.\n- Then write a plan to .pi/plans/<date>-<HHmm>-<slug>.md where <date> is today (UTC, ${today}), <HHmm> is the current UTC time (${stamp.time}), and <slug> is kebab-case ≤40 chars. A normal, readable markdown document is enough. Recommended: # Plan: <title>, ## Context, ## Steps (a numbered list, one executable step per row), optional ## Verification (commands to run at the end). No special schema, no checks block, no minimum gate count.\n- The date-time prefix is for a NEW plan only: if this session already wrote a plan file, reuse that exact path — the extension never renames an existing plan, and re-stamping the same slug in a later minute would create a second file.\n- The plan is a document, not a contract. The executor reads it and creates the TODO rows; an indented heading or a differently numbered list is still a valid plan.\n- If the plan declares a final verification, put the commands in ## Verification as a fenced block; the parent runs them after the last row.\n- If you need to verify the timestamp, run: bash {command: "date -u +%Y-%m-%d-%H%M"} (UTC) — do not guess it. The extension fills or corrects the prefix on a new file only; an existing plan keeps its name.\n- Keep asking until everything is clear. Do NOT edit source files.\n- Use brave-search skill via bash if web research needed.${directorPlanHint}\n\n[TODO LIST — read-only execution state, not yours to drive. Execution TODOs are created by the Build kickoff from the approved plan; Plan mode and every review/revision turn never implement the plan. workflow_todo is read-only here (list only): do not add, advance or complete execution steps. Steps that do exist are numbered GLOBALLY 1..N and referenced by those numbers.]${reviewNote}${directorBlock}\n${btwBlock}`,
@@ -40068,7 +40111,39 @@ export default function workflowExtension(
   pi.on("context", async (event) => {
     const isPlan = policyModeNow() === "plan";
     const isOrchestrator = workflowMode === "orchestrator";
+    // The live authoring decision for THIS provider request: an unbound
+    // Director root authors a roadmap; standalone Plan / managed Planner
+    // authors an implementation plan. A stale flag never decides this.
+    const currentAuthoring = directorAuthoringNow();
     const messages = event.messages as any[];
+    // Classify a workflow-plan-context injection by its authoring kind. New
+    // messages carry an explicit tag; legacy/untagged ones are classified by
+    // their markers so a mixed Director+Plan prompt is still recognized.
+    const planContextKind = (m: any): "director" | "plan" | undefined => {
+      if (m?.authoringKind === "director") return "director";
+      if (m?.authoringKind === "plan") return "plan";
+      const c = typeof m?.content === "string" ? m.content : "";
+      if (
+        c.includes("[DIRECTOR ROADMAP AUTHORING]") ||
+        c.includes("[DIRECTOR MODE ACTIVE")
+      )
+        return "director";
+      if (c.includes("[PLAN MODE ACTIVE]")) return "plan";
+      return undefined;
+    };
+    // Index of the latest plan-context injection whose kind matches the live
+    // decision. Only this one survives: older injections (and stale Director
+    // or mixed prompts left in the transcript) are dropped from provider input
+    // without rewriting history. A fresh matching instruction is regenerated
+    // by before_agent_start on the next agent turn; the surviving one carries
+    // guidance across tool calls and revisions within the current turn.
+    let lastMatchingPlanContext = -1;
+    messages.forEach((m: any, index: number) => {
+      if (m?.customType !== "workflow-plan-context") return;
+      const kind = planContextKind(m) ?? "plan";
+      const matches = currentAuthoring ? kind === "director" : kind === "plan";
+      if (matches) lastMatchingPlanContext = index;
+    });
     const lastContinueIndex = messages.reduce(
       (last, m, index) =>
         m?.customType === BUILD_CONTINUE_CUSTOM_TYPE ? index : last,
@@ -40091,7 +40166,13 @@ export default function workflowExtension(
       }
       if (m.customType === "workflow-build-context") return false;
       if (m.customType === "workflow-todo-context") return false;
-      if (m.customType === "workflow-plan-context") return isPlan;
+      if (m.customType === "workflow-plan-context") {
+        if (!isPlan) return false;
+        // Keep only the single latest instruction matching the live authoring
+        // kind. A stale Director/mixed injection in an ordinary Plan session
+        // (or an ordinary Plan injection in a Director draft) is dropped.
+        return index === lastMatchingPlanContext;
+      }
       // The execution mission belongs to a validated bound run only; an
       // authoring Director must not keep a stale execution prompt.
       if (m.customType === "workflow-director-context")
@@ -44170,6 +44251,11 @@ export default function workflowExtension(
       // True only when the reviewer block below actually ran. The handoff
       // presenter must not treat a plain automatic handoff as review-owned.
       let reviewedThisHandoff = false;
+      // Reviewer OWNERSHIP (the admitted turn ran) is separate from a usable
+      // VERDICT. A timeout/abort/failure owns the turn but submits no verdict;
+      // the handoff record/presenter must show it as unreviewed, not "reviewed".
+      let reviewVerdictUsable = false;
+      let reviewTimedOut = false;
       if (planTextForRender && reviewThisCycle) {
         // Admission BEFORE the review turn/UI is taken. A mode change or a run
         // that started while this handoff was computing must not acquire a
@@ -44200,6 +44286,14 @@ export default function workflowExtension(
             manualReviewCycle ? "manual" : "auto",
           );
           reviewedRound = reviewed;
+          reviewVerdictUsable =
+            reviewed.outcome === "rewritten" ||
+            reviewed.outcome === "unchanged";
+          if (!reviewVerdictUsable) {
+            reviewTimedOut = /timed?\s*out|timeout/i.test(
+              reviewed.reason ?? "",
+            );
+          }
           if (handoffCycle !== reviewCycleId) {
             endReviewTurn();
             return;
@@ -44388,6 +44482,22 @@ export default function workflowExtension(
           // Out of budget or nothing to revise: say why, then hand off as-is.
           notifyReview(revisionDecision.reason, "info");
         }
+        // The reviewer owned the turn but submitted no usable verdict
+        // (timeout/provider failure). The plan still hands off under the
+        // existing fallback policy, but the missing verdict is reported
+        // accurately instead of being recorded as a finished review. A user
+        // abort already has its own cancellation notice above.
+        if (
+          revisionDecision?.outcome === "review-failed" &&
+          reviewedRound?.outcome === "fallback"
+        ) {
+          notifyReview(
+            reviewTimedOut
+              ? "Review timed out. No verdict was submitted. The plan is handed off unreviewed; run /review to retry."
+              : "Review failed without a usable verdict. No verdict was submitted. The plan is handed off unreviewed; run /review to retry.",
+            "warning",
+          );
+        }
         } else {
           notifyReview(gateAdmission.reason, "info");
         }
@@ -44401,10 +44511,16 @@ export default function workflowExtension(
           planPath,
           source: manualReviewCycle ? "manual" : "auto",
           presentation: "native-only",
-          reason: reviewedThisHandoff ? "reviewed" : "handoff",
+          reason: !reviewedThisHandoff
+            ? "handoff"
+            : reviewVerdictUsable
+              ? "reviewed"
+              : "aborted",
           reviewOwned: reviewedThisHandoff,
-          ...(reviewState?.verdict ? { verdict: reviewState.verdict } : {}),
-          ...(reviewState
+          ...(reviewVerdictUsable && reviewState?.verdict
+            ? { verdict: reviewState.verdict }
+            : {}),
+          ...(reviewVerdictUsable && reviewState
             ? { findingCount: reviewState.findings.length }
             : {}),
         });
@@ -44424,10 +44540,16 @@ export default function workflowExtension(
           planPath,
           source: manualReviewCycle ? "manual" : "auto",
           presentation: "plannotator-then-native",
-          reason: reviewedThisHandoff ? "reviewed" : "handoff",
+          reason: !reviewedThisHandoff
+            ? "handoff"
+            : reviewVerdictUsable
+              ? "reviewed"
+              : "aborted",
           reviewOwned: reviewedThisHandoff,
-          ...(reviewState?.verdict ? { verdict: reviewState.verdict } : {}),
-          ...(reviewState
+          ...(reviewVerdictUsable && reviewState?.verdict
+            ? { verdict: reviewState.verdict }
+            : {}),
+          ...(reviewVerdictUsable && reviewState
             ? { findingCount: reviewState.findings.length }
             : {}),
         });
