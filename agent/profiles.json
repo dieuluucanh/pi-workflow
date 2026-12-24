@@ -329,6 +329,47 @@
         "id": "muse-glimmer",
         "thinking": "medium"
       }
+    },
+    {
+      "name": "ai-z8/mistral-5-nano",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "max"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "mistral-5-nano",
+        "thinking": "medium"
+      }
     }
   ]
 }

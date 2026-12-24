@@ -51,6 +51,8 @@ import {
   Editor,
   type EditorTheme,
   type SelectItem,
+  truncateToWidth,
+  visibleWidth,
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -1156,6 +1158,7 @@ import {
 } from "./review-command.ts";
 import { splitCommandHead } from "./command-text.ts";
 import { seedPromptHistory, WorkflowTabEditor } from "./tab-editor.ts";
+import { layoutTabStripPage } from "./tab-strip.ts";
 import {
   createShellGuardRuntime,
   type ShellGuardRuntime,
@@ -1205,6 +1208,34 @@ type PlanReviewRequestOutcome =
   | { status: "timeout" | "error" | "unavailable"; reason: string };
 
 // ── Helpers ──────────────────────────────────────────────────────────
+
+/**
+ * Render one width-bounded page of tab chips. Paging keeps the active chip
+ * visible at narrow terminal widths instead of letting the overlay truncate
+ * the right side of the row.
+ */
+function renderTabStripLine(
+  chips: readonly string[],
+  activeIndex: number,
+  width: number,
+): string {
+  const W = Math.max(1, width);
+  const stripWidth = Math.max(1, W - 1);
+  const widths = chips.map((chip) => visibleWidth(chip));
+  const page = layoutTabStripPage(widths, activeIndex, stripWidth);
+  const canGutter = stripWidth >= 3;
+  const left = canGutter && page.hasPrevious ? "‹" : "";
+  const right = canGutter && page.hasNext ? "›" : "";
+  const shown: string[] = [];
+  for (let i = page.start; i < page.end; i++) {
+    let chip = chips[i] ?? "";
+    if (visibleWidth(chip) > page.chipBudget) {
+      chip = truncateToWidth(chip, page.chipBudget, "…");
+    }
+    shown.push(chip);
+  }
+  return ` ${left}${shown.join("")}${right}`;
+}
 
 function isAssistantMessage(m: AgentMessage): m is AssistantMessage {
   return m.role === "assistant" && Array.isArray((m as any).content);
@@ -4793,7 +4824,7 @@ export default function workflowExtension(
   function effectiveRoles(): Role[] {
     const base = roleConfig;
     const profileName = activeProfileName;
-    const selection = directorSelection;
+    const selection = directorSelectionActive();
     const cached = effectiveRolesCache;
     if (
       cached &&
@@ -4860,6 +4891,37 @@ export default function workflowExtension(
     // `true` left over from a Director visit must not make an ordinary Plan
     // session look like a Director tree root.
     return workflowMode === "director" || directorRun !== undefined;
+  }
+
+  /**
+   * The Director selection snapshot is authoritative only while this session
+   * owns a Director tree (root in Director mode / bound run) or is a managed
+   * child carrying an inherited selection. A snapshot left over from an
+   * authoring Director visit must never mask a later profile switch in an
+   * ordinary root session.
+   */
+  function directorSelectionActive(): DirectorSelectionSnapshot | undefined {
+    if (!directorSelection) return undefined;
+    if (isChildSession()) return directorSelection;
+    return isDirectorTreeRoot() ? directorSelection : undefined;
+  }
+
+  /**
+   * Drop Director authoring ownership when a mode transition leaves Director
+   * mode without a bound Director run. The caller assigns and persists the mode.
+   */
+  function clearDirectorSelectionOnModeExit(nextMode: WorkflowMode | null): void {
+    if (
+      workflowMode !== "director" ||
+      nextMode === "director" ||
+      directorRun !== undefined
+    ) {
+      return;
+    }
+    directorSelection = undefined;
+    directorSelectionOverride = undefined;
+    directorSelectionAppliedRevision = -1;
+    invalidateEffectiveRoles();
   }
 
   /** The model/thinking this session's SDK currently runs. */
@@ -14097,7 +14159,7 @@ export default function workflowExtension(
       // it on their own branch entry and never write a parent selection.
       ...(isChildSession()
         ? {}
-        : { directorSelection: directorSelection ?? null }),
+        : { directorSelection: directorSelectionActive() ?? null }),
       // Planner↔Reviewer negotiation: round counter, pending/settled flags and
       // the response set. A pending turn cannot survive a reload (its follow-up
       // and appendix snapshot are gone), so restore clears it and says so.
@@ -14164,6 +14226,7 @@ export default function workflowExtension(
     // Execution ownership is enforced HERE, not only before the transition was
     // queued: a run that started meanwhile still owns the session.
     if (blockModeTransitionByOwnership(ctx, "plan", opts)) return;
+    clearDirectorSelectionOnModeExit("plan");
     // Leaving Default mode: remember its model so it can be restored on return.
     if (workflowMode === null) captureDefaultModel(ctx, "plan");
     workflowMode = "plan";
@@ -14220,6 +14283,7 @@ export default function workflowExtension(
     // Refuse before assigning the mode / swapping tools / suspending review.
     if (blockModeSwitchDuringReview(ctx)) return;
     if (blockModeTransitionByOwnership(ctx, "build", opts)) return;
+    clearDirectorSelectionOnModeExit("build");
     // Leaving Default mode (e.g. /build from default): remember its model.
     if (workflowMode === null) captureDefaultModel(ctx, "build");
     workflowMode = "build";
@@ -14283,6 +14347,7 @@ export default function workflowExtension(
     // it does for `enterBuildModeFromPlan`.
     if (opts?.fromReview !== true && blockModeSwitchDuringReview(ctx)) return;
     if (blockModeTransitionByOwnership(ctx, "orchestrator", opts)) return;
+    clearDirectorSelectionOnModeExit("orchestrator");
     if (workflowMode === null) captureDefaultModel(ctx, "orchestrator");
     workflowMode = "orchestrator";
     syncLegacyFlags();
@@ -14364,6 +14429,7 @@ export default function workflowExtension(
     // Refuse before clearing the mode, restoring tools or touching the model.
     if (blockModeSwitchDuringReview(ctx)) return;
     if (blockModeTransitionByOwnership(ctx, null, opts)) return;
+    clearDirectorSelectionOnModeExit(null);
     workflowMode = null;
     syncLegacyFlags();
     syncDirectorIntentDerived();
@@ -20575,6 +20641,7 @@ export default function workflowExtension(
         let phase: "model" | "thinking" = "model";
         let showAll = catalog.scoped.length === 0;
         let cached: string[] | undefined;
+        let cachedWidth: number | undefined;
         const themeList = listThemeOf(theme);
         const isSubmitTab = () => currentTab >= tabIds.length;
         const isSaveActivate = () => currentTab === tabIds.length;
@@ -20756,7 +20823,7 @@ export default function workflowExtension(
         };
 
         const render = (width: number): string[] => {
-          if (cached) return cached;
+          if (cached && cachedWidth === width) return cached;
           const lines: string[] = [];
           const W = Math.max(1, width);
           const wrap = (s: string) => {
@@ -20816,7 +20883,7 @@ export default function workflowExtension(
                 )
               : theme.fg("success", `  ${saveOnlyLbl}`),
           );
-          lines.push(` ${chips.join("")}`);
+          lines.push(renderTabStripLine(chips, currentTab, W));
           lines.push("");
           if (isSubmitTab()) {
             lines.push(
@@ -20924,6 +20991,7 @@ export default function workflowExtension(
           lines.push(...wrap(` ${theme.fg("dim", footer)}`));
           lines.push(theme.fg("accent", "─".repeat(W)));
           cached = lines;
+          cachedWidth = width;
           return lines;
         };
 
@@ -21627,6 +21695,7 @@ export default function workflowExtension(
           let phase: "model" | "thinking" = "model";
           let showAll = catalog.scoped.length === 0;
           let cached: string[] | undefined;
+          let cachedWidth: number | undefined;
           // One filterable list per role tab for models + one shared for
           // thinking, so filter text + cursor survive tab switches.
           const listTheme = {
@@ -21813,7 +21882,7 @@ export default function workflowExtension(
           };
 
           const render = (width: number): string[] => {
-            if (cached) return cached;
+            if (cached && cachedWidth === width) return cached;
             const lines: string[] = [];
             const W = Math.max(1, width);
             const wrap = (s: string) => {
@@ -21862,7 +21931,7 @@ export default function workflowExtension(
                   )
                 : theme.fg("success", `  ${submitLbl}`),
             );
-            lines.push(` ${chips.join("")}`);
+            lines.push(renderTabStripLine(chips, currentTab, W));
             lines.push("");
             if (isSubmitTab()) {
               lines.push(
@@ -21967,6 +22036,7 @@ export default function workflowExtension(
             lines.push(...wrap(` ${theme.fg("dim", footer)}`));
             lines.push(theme.fg("accent", "─".repeat(W)));
             cached = lines;
+            cachedWidth = width;
             return lines;
           };
 
@@ -22768,13 +22838,13 @@ export default function workflowExtension(
       ...(sessionLineage?.milestoneRef
         ? { milestoneRef: sessionLineage.milestoneRef }
         : {}),
-      ...((directorSelection?.profile ??
+      ...((directorSelectionActive()?.profile ??
         activeProfileName ??
         sessionLineage?.profile) === undefined
         ? {}
         : {
             profile:
-              directorSelection?.profile ??
+              directorSelectionActive()?.profile ??
               activeProfileName ??
               sessionLineage?.profile,
           }),
@@ -30553,8 +30623,11 @@ export default function workflowExtension(
         ? {}
         : { planPathHint: input.planPathHint }),
       reviewRequired: run.reviewRequired ?? reviewEnabled(),
-      profile: directorSelection?.profile ?? activeProfileName ?? undefined,
-      ...(directorSelection ? { selection: directorSelection } : {}),
+      profile:
+        directorSelectionActive()?.profile ?? activeProfileName ?? undefined,
+      ...(directorSelectionActive()
+        ? { selection: directorSelectionActive() }
+        : {}),
       ...(directorMemory
         ? {
             memoryBrief: buildMemoryBrief(directorMemory, {
@@ -31889,8 +31962,11 @@ export default function workflowExtension(
         ...(row.recoveryBrief === undefined
           ? {}
           : { recoveryBrief: row.recoveryBrief }),
-        profile: directorSelection?.profile ?? activeProfileName ?? undefined,
-        ...(directorSelection ? { selection: directorSelection } : {}),
+        profile:
+          directorSelectionActive()?.profile ?? activeProfileName ?? undefined,
+        ...(directorSelectionActive()
+          ? { selection: directorSelectionActive() }
+          : {}),
       });
       if (!dispatched.ok) {
         prepared.release("failed");
@@ -35526,13 +35602,21 @@ export default function workflowExtension(
             // profile/none choice (or an explicit routing/thinking override)
             // survives reload; a default-seeded entry re-derives from the
             // current default profile below instead of pinning stale roles.
+            // A selection snapshot is authoritative only for a Director tree
+            // root; legacy stale snapshots restored into Build/Plan/Default-
+            // like root sessions are ignored and cleared.
             if (!isChildSession()) {
               const rawSelection = (d as any).directorSelection;
-              if (rawSelection === null) {
+              const selectionAllowed = isDirectorTreeRoot();
+              if (
+                rawSelection === null ||
+                (rawSelection !== undefined && !selectionAllowed)
+              ) {
                 directorSelection = undefined;
                 directorSelectionOverride = undefined;
                 directorSelectionAppliedRevision = -1;
-              } else if (rawSelection !== undefined) {
+                invalidateEffectiveRoles();
+              } else if (rawSelection !== undefined && selectionAllowed) {
                 const parsed = parseDirectorSelection(rawSelection);
                 if (
                   parsed.ok &&
@@ -42135,7 +42219,7 @@ export default function workflowExtension(
     const child = directorChildSession;
     const state = directorChild?.state();
     if (!child || state === undefined) return { ok: true, changed: false };
-    if (!directorSelection) {
+    if (!directorSelection && isDirectorTreeRoot()) {
       // Reconcile before every resume/recovery even when no new gesture
       // happened in this lifetime: the root still owns a selection.
       const built = buildRootDirectorSelection("launch");
@@ -42149,10 +42233,11 @@ export default function workflowExtension(
         invalidateEffectiveRoles();
       }
     }
-    if (!directorSelection) {
+    const activeSelection = directorSelectionActive();
+    if (!activeSelection) {
       return { ok: true, changed: false };
     }
-    const result = await reconcileSelectionOnDirectChild(directorSelection);
+    const result = await reconcileSelectionOnDirectChild(activeSelection);
     if (!result) return { ok: true, changed: false };
     if (!result.ok) {
       return {
@@ -42708,7 +42793,9 @@ export default function workflowExtension(
             : {}),
           sessionId: input.sessionId,
           perf: perfRecorder,
-          ...(directorSelection ? { selection: directorSelection } : {}),
+          ...(directorSelectionActive()
+            ? { selection: directorSelectionActive() }
+            : {}),
           ...(worktree ? { sessionManager: worktree.sessionManager } : {}),
           onDispose: () => {
             // Generic teardown releases resources only. The authoritative row

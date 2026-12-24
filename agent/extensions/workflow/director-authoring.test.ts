@@ -12,6 +12,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 import workflowExtension from "./index.ts";
 import { HANDOFF_APPROVE_LABEL } from "./handoff-view.ts";
@@ -927,6 +928,109 @@ async function renderCustom(
   }
   return lines;
 }
+
+/** Capture the custom overlay view so a test can drive it with handleInput. */
+async function captureCustomView(
+  ctx: any,
+  width: number,
+  invoke: () => Promise<unknown>,
+): Promise<any> {
+  let captured: any;
+  const original = ctx.ui.custom;
+  ctx.ui.custom = async (factory: any) => {
+    captured = factory(
+      { terminal: { rows: 48, columns: width }, requestRender() {} },
+      PICKER_THEME,
+      { matches: () => false, getKeys: () => [] },
+      () => {},
+    );
+    // Return a cancelled result so the command finishes and restores ctx.ui.
+    return null;
+  };
+  try {
+    await invoke();
+  } finally {
+    ctx.ui.custom = original;
+  }
+  return captured;
+}
+
+function assertLinesWithinWidth(lines: string[], width: number, label: string) {
+  for (const line of lines) {
+    assert.ok(
+      visibleWidth(line) <= width,
+      `${label}: line exceeds width ${width} (${visibleWidth(line)}): ${JSON.stringify(line)}`,
+    );
+  }
+}
+
+test("profile editor narrow width: Tab pages the tab strip and reveals both save tabs", async () => {
+  const width = 64;
+  const b = await boot({ hasUI: true });
+  try {
+    (b.ctx as any).scopedModels = [{ model: { provider: "p", id: "m" } }];
+    const view = await captureCustomView(b.ctx, width, () =>
+      b.pi.commands.profile.handler("create demo", b.ctx),
+    );
+    assert.ok(view, "profile editor view must be captured");
+    const rendered: string[] = [];
+    let sawSaveActivate = false;
+    let sawSaveOnly = false;
+    let sawRightMarker = false;
+    for (let step = 0; step < 14; step++) {
+      const lines = view.render(width);
+      assertLinesWithinWidth(lines, width, `profile editor step ${step}`);
+      const tabLine = lines.find((line: string) => line.includes("→"));
+      assert.ok(tabLine, `profile editor step ${step}: active tab row must render`);
+      if (tabLine.includes("Save & activate")) sawSaveActivate = true;
+      if (tabLine.includes("Save only")) {
+        sawSaveOnly = true;
+        assert.ok(
+          tabLine.includes("‹"),
+          `Save only must be on a paged tab row with a left marker: ${JSON.stringify(tabLine)}`,
+        );
+      }
+      if (tabLine.includes("›")) sawRightMarker = true;
+      rendered.push(tabLine);
+      view.handleInput("\t");
+    }
+    assert.ok(sawSaveActivate, `Save & activate tab must be reachable: ${JSON.stringify(rendered)}`);
+    assert.ok(sawSaveOnly, `Save only tab must be reachable: ${JSON.stringify(rendered)}`);
+    assert.ok(sawRightMarker, `a right paging marker must appear at narrow width: ${JSON.stringify(rendered)}`);
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("role picker narrow width: Tab pages the tab strip and reveals Submit", async () => {
+  const width = 56;
+  const b = await boot({ hasUI: true });
+  try {
+    (b.ctx as any).scopedModels = [{ model: { provider: "p", id: "m" } }];
+    const view = await captureCustomView(b.ctx, width, () =>
+      b.pi.commands.role.handler("config", b.ctx),
+    );
+    assert.ok(view, "role picker view must be captured");
+    let sawSubmit = false;
+    for (let step = 0; step < 14; step++) {
+      const lines = view.render(width);
+      assertLinesWithinWidth(lines, width, `role picker step ${step}`);
+      const tabLine = lines.find((line: string) => line.includes("→"));
+      assert.ok(tabLine, `role picker step ${step}: active tab row must render`);
+      if (tabLine.includes("Submit")) {
+        sawSubmit = true;
+        assert.ok(
+          tabLine.includes("‹"),
+          `Submit must be on a paged tab row with a left marker: ${JSON.stringify(tabLine)}`,
+        );
+      }
+      view.handleInput("\t");
+    }
+    assert.ok(sawSubmit, "Submit tab must be reachable at narrow width");
+  } finally {
+    await b.cleanup();
+  }
+});
 
 test("role picker: Director tab precedes Planner, and the rest keep order", async () => {
   const b = await boot({ hasUI: true });

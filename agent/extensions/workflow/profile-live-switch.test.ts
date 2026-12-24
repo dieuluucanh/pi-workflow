@@ -62,6 +62,20 @@ const PROFILE = {
   defaultModel: { provider: "p", id: "default", thinking: "medium" },
 };
 
+const ALT_PROFILE = {
+  name: "alt",
+  description: "alternate live profile",
+  roles: {
+    planner: { provider: "p", id: "alt-planner", thinking: "high" },
+    explorer: { provider: "p", id: "alt-explorer", thinking: "low" },
+    builder: { provider: "p", id: "alt-builder", thinking: "medium" },
+    reviewer: { provider: "p", id: "alt-reviewer", thinking: "xhigh" },
+    orchestrator: { provider: "p", id: "alt-orchestrator", thinking: "max" },
+    director: { provider: "p", id: "alt-director", thinking: "xhigh" },
+  },
+  defaultModel: { provider: "p", id: "alt-default", thinking: "medium" },
+};
+
 const LOOP_PLAN = [
   "# Plan: live profile",
   "",
@@ -92,6 +106,7 @@ async function boot(over: {
   reviewer?: (capture: FakeCapture) => Promise<void>;
   branch?: unknown[];
   orchestrator?: boolean;
+  profiles?: unknown[];
   /** Make the fake reviewer reject `setModel` (live-switch refusal case). */
   setModelError?: unknown;
 } = {}): Promise<Boot> {
@@ -100,7 +115,11 @@ async function boot(over: {
   process.env.PI_CODING_AGENT_DIR = agentDir;
   fs.writeFileSync(
     path.join(agentDir, "profiles.json"),
-    JSON.stringify({ version: PROFILE_CONFIG_VERSION, profiles: [PROFILE] }, null, 2),
+    JSON.stringify(
+      { version: PROFILE_CONFIG_VERSION, profiles: over.profiles ?? [PROFILE] },
+      null,
+      2,
+    ),
     "utf8",
   );
   fs.mkdirSync(path.join(cwd, ".pi", "plans"), { recursive: true });
@@ -1024,6 +1043,175 @@ test("profile switch notice: the default-profile write folds into the single act
       infos[0].message,
       /Default profile → ⚡ live \(/,
       `the default-profile write must be folded into the single notice (saw ${JSON.stringify(infos[0].message)})`,
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+// ── Issue 1: stale Director authoring selection must not mask profile switches ──
+
+/**
+ * Reproduce the reported session: Director authoring materializes a tree
+ * selection snapshot, the user leaves to Build, then activates another profile.
+ * The snapshot must not keep resolving the launch profile's builder model.
+ */
+test("profile live switch: leaving Director authoring does not pin a stale selection", async () => {
+  const b = await boot({ profiles: [PROFILE, ALT_PROFILE] });
+  try {
+    await activate(b, "use live");
+    const director = b.pi.commands["director"];
+    assert.ok(director, "director must be registered");
+    await director.handler("", b.ctx);
+    const selectionEntry = [...b.pi.entries]
+      .reverse()
+      .find((entry) => entry.type === "workflow");
+    assert.equal(
+      (selectionEntry?.data as any)?.directorSelection?.roles?.builder?.id,
+      "builder",
+      "Director authoring materializes the launch selection snapshot",
+    );
+
+    await b.pi.commands["build"].handler("", b.ctx);
+    const afterBuild = [...b.pi.entries]
+      .reverse()
+      .find((entry) => entry.type === "workflow");
+    assert.equal(
+      (afterBuild?.data as any)?.directorSelection ?? null,
+      null,
+      "leaving Director authoring clears the selection snapshot",
+    );
+
+    const before = switchEntries(b).length;
+    await activate(b, "use alt");
+    const parent = switchEntries(b)[before];
+    assert.ok(parent, "the profile activation must append a switch entry");
+    assert.equal(parent.role, "parent");
+    assert.equal(parent.reason, "profile");
+    assert.equal(parent.changed, true, `activation must move the model (saw ${JSON.stringify(parent)})`);
+    assert.equal(parent.from, "p/builder", `the prior model must be the live profile builder (saw ${JSON.stringify(parent)})`);
+    assert.equal(parent.to, "p/alt-builder", `the new profile builder must win (saw ${JSON.stringify(parent)})`);
+    assert.deepEqual(
+      (b.pi as any).getCurrentModel?.()?.id,
+      "alt-builder",
+      "the running model must be the newly activated profile's builder",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+/**
+ * The `/model` workaround must not survive the next profile activation: after a
+ * manual model pick, `/profile use alt` still resolves alt's builder model,
+ * never the stale Director snapshot from the launch profile.
+ */
+test("profile live switch: a manual /model pick is superseded by the next profile activation", async () => {
+  const b = await boot({ profiles: [PROFILE, ALT_PROFILE] });
+  try {
+    await activate(b, "use live");
+    await b.pi.commands["director"].handler("", b.ctx);
+    await b.pi.commands["build"].handler("", b.ctx);
+    await activate(b, "use alt");
+
+    (b.pi as any).setModel({ provider: "q", id: "manual", thinking: "high" });
+    assert.equal(
+      (b.pi as any).getCurrentModel?.()?.id,
+      "manual",
+      "the manual model pick is live before reactivation",
+    );
+    const before = switchEntries(b).length;
+    await activate(b, "use alt");
+    const parent = switchEntries(b)[before];
+    assert.ok(parent, "the profile activation must append a switch entry");
+    assert.equal(parent.changed, true);
+    assert.equal(parent.from, "q/manual");
+    assert.equal(parent.to, "p/alt-builder");
+    assert.equal(parent.reason, "profile");
+  } finally {
+    await b.cleanup();
+  }
+});
+
+/**
+ * A persisted legacy snapshot restored into a Build-mode session must not
+ * override the profile on resume either.
+ */
+test("profile live switch: restored Build session ignores a stale persisted Director selection", async () => {
+  const b = await boot({
+    orchestrator: true,
+    profiles: [PROFILE, ALT_PROFILE],
+    branch: [
+      {
+        type: "custom",
+        customType: "workflow",
+        data: {
+          mode: "build",
+          role: {
+            activeRole: null,
+            activeProfile: "live",
+            profileExplicit: true,
+          },
+          defaultModel: {
+            provider: "p",
+            id: "default",
+            thinking: "medium",
+          },
+          directorSelection: {
+            version: 1,
+            revision: 4,
+            rootSessionId: "stale-root",
+            origin: "launch",
+            profile: "live",
+            profileExplicit: true,
+            roles: {
+              builder: { provider: "p", id: "stale-builder", thinking: "high" },
+              planner: { provider: "p", id: "stale-planner", thinking: "high" },
+            },
+            at: 1,
+          },
+        },
+      },
+    ],
+  });
+  try {
+    const before = switchEntries(b).length;
+    await activate(b, "use alt");
+    const parent = switchEntries(b)[before];
+    assert.ok(parent, "the profile activation must append a switch entry");
+    assert.equal(parent.changed, true);
+    assert.equal(parent.to, "p/alt-builder");
+    assert.equal(parent.reason, "profile");
+    assert.deepEqual(
+      (b.pi as any).getCurrentModel?.()?.id,
+      "alt-builder",
+      "the restored session must apply the newly active profile",
+    );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+/**
+ * Director roots keep their tree-wide selection behavior: activating a profile
+ * refreshes the persisted selection and applies the Director role model.
+ */
+test("profile live switch: Director root activation still updates the tree selection", async () => {
+  const b = await boot({ profiles: [PROFILE, ALT_PROFILE] });
+  try {
+    await b.pi.commands["director"].handler("", b.ctx);
+    await activate(b, "use alt");
+    const latest = [...b.pi.entries]
+      .reverse()
+      .find((entry) => entry.type === "workflow");
+    const selection = (latest?.data as any)?.directorSelection;
+    assert.equal(selection?.profile, "alt");
+    assert.equal(selection?.roles?.builder?.id, "alt-builder");
+    assert.equal(selection?.roles?.director?.id, "alt-director");
+    assert.equal(
+      (b.pi as any).getCurrentModel?.()?.id,
+      "alt-director",
+      "the Director root applies its selected role model",
     );
   } finally {
     await b.cleanup();
