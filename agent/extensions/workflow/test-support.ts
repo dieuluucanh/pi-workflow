@@ -861,6 +861,7 @@ export interface FakePi {
   getActiveTools(): string[];
   setActiveTools(tools: string[]): void;
   getAllTools(): unknown[];
+  getSettings(): Record<string, unknown>;
   getFlagValue(name: string): FlagValue;
   setModel(model: unknown): void;
   getCurrentModel?():
@@ -898,6 +899,8 @@ export type AppendEntryFault = "before" | "after" | "torn" | "silent";
 
 export interface FakePiOptions {
   activeTools?: string[];
+  /** Effective settings returned by pi.getSettings(). */
+  settings?: Record<string, unknown>;
   model?: { provider: string; id: string; thinking?: string };
   thinkingLevel?: string;
   /** Called for every append; the call index starts at 0. */
@@ -980,6 +983,9 @@ export function makeFakePi(over: FakePiOptions = {}): FakePi {
     },
     getAllTools() {
       return [];
+    },
+    getSettings() {
+      return structuredClone(over.settings ?? {});
     },
     getFlagValue() {
       return undefined;
@@ -1867,4 +1873,63 @@ export function supportedParentToolSurface(over: {
     activeTools: names,
     capturedAt: Date.now(),
   };
+}
+
+/** A fake Pi whose event bus has only the real SDK methods. */
+export function makeSdkContractFakePi(over: FakePiOptions = {}): FakePi {
+  const pi = makeFakePi(over);
+  delete (pi.events as any).listenerCount;
+  return pi;
+}
+
+export interface FakePlannotatorHostOptions {
+  phase?: "idle" | "planning" | "executing";
+  statusResponse?: "handled" | "unavailable" | "error" | "silent";
+  reviewId?: string;
+  /** When supplied, returned as the handled review-status result. */
+  reviewStatus?: unknown;
+}
+
+/** Register the exact request/response shapes used by PLannotator 0.29.x. */
+export function registerFakePlannotatorHost(
+  pi: FakePi,
+  options: FakePlannotatorHostOptions = {},
+): { requests: any[] } {
+  const requests: any[] = [];
+  let reviewSeq = 0;
+  pi.events.on("plannotator:request", (raw) => {
+    const request = raw as any;
+    requests.push(request);
+    if (request?.action === "plan-mode" && request.payload?.mode === "status") {
+      if (options.statusResponse === "silent") return;
+      if (options.statusResponse === "unavailable") {
+        request.respond?.({ status: "unavailable", error: "context not ready" });
+        return;
+      }
+      if (options.statusResponse === "error") {
+        request.respond?.({ status: "error", error: "scripted status error" });
+        return;
+      }
+      request.respond?.({
+        status: "handled",
+        result: { phase: options.phase ?? "idle" },
+      });
+      return;
+    }
+    if (request?.action === "plan-review") {
+      const reviewId = options.reviewId ?? `review-${++reviewSeq}`;
+      request.respond?.({
+        status: "handled",
+        result: { status: "pending", reviewId },
+      });
+      return;
+    }
+    if (request?.action === "review-status") {
+      request.respond?.({
+        status: "handled",
+        result: options.reviewStatus ?? { status: "pending" },
+      });
+    }
+  });
+  return { requests };
 }

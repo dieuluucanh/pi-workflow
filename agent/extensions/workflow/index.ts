@@ -939,6 +939,11 @@ import {
   type ResolvedHandoffConfig,
 } from "./handoff-config.ts";
 import {
+  collectPlannotatorPackageDeclarations,
+  plannotatorDeclarationsFromSettings,
+  type PlannotatorPackageDeclaration,
+} from "./plannotator-detection.ts";
+import {
   approveHandoffPlan,
   attachDirectorRoster,
   beginHandoffRoute,
@@ -1205,7 +1210,12 @@ interface PlannotatorSessionEventLike {
 
 type PlanReviewRequestOutcome =
   | { status: "handled"; reviewId?: string; url?: string }
-  | { status: "timeout" | "error" | "unavailable"; reason: string };
+  | {
+      status: "timeout" | "error" | "unavailable";
+      reason: string;
+      error?: string;
+      responseStatus?: string;
+    };
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -1624,6 +1634,8 @@ export interface WorkflowExtensionDeps {
   plannotatorRequestTimeoutMs?: number;
   /** Test seam: how long a reload recovery status query waits. */
   plannotatorRecoveryTimeoutMs?: number;
+  /** Test seam: how long the non-mutating host detection probe waits. */
+  plannotatorDetectionTimeoutMs?: number;
   /** Test seam: an already-built recorder (production reads the env gate). */
   perfRecorder?: PerfRecorder;
   /** Qualified offline retrieval transport for the isolated Researcher, if any. */
@@ -4456,14 +4468,26 @@ export default function workflowExtension(
 
   // ── Plannotator bridge state ──────────────────────────────────
   /**
-   * True only when a Plannotator HOST is present: the package is listed in
-   * settings, a foreign listener is on the request bus, or a live session
-   * event was seen. Our own listener registration never sets it.
+   * Detection evidence is deliberately separate from the routing boolean.
+   * Package declarations are hints; a responsive handshake or live session is
+   * stronger evidence. Positive handshake/session evidence is retained for
+   * this extension instance, while package declarations are re-read.
    */
+  let plannotatorPackageConfigured = false;
+  let plannotatorHandshakeResponsive = false;
+  let plannotatorLiveSession = false;
   let plannotatorActive = false;
-  /** Strongest evidence behind `plannotatorActive`, for `/handoff status`. */
-  let plannotatorDetectionSource: "package" | "bus" | "session" | "none" =
-    "none";
+  let plannotatorDetectionPromise: Promise<void> | undefined;
+  let plannotatorDetectionInvalidate: (() => void) | undefined;
+  let plannotatorDetectionGeneration = 0;
+  let plannotatorDetectionProbeSeq = 0;
+  let plannotatorLastProbe:
+    | "not-attempted"
+    | "pending"
+    | "handled"
+    | "timeout"
+    | "unavailable"
+    | "error" = "not-attempted";
   let lastReviewId: string | null = null;
   let plannotatorListenersRegistered = false;
   let currentSessionCtx: ExtensionContext | null = null;
@@ -10369,18 +10393,7 @@ export default function workflowExtension(
       const paths = handoffConfigPaths(cwd, agentDir);
       const sourceLabel = (source: string): string =>
         source === "default" ? "default" : `${source} settings`;
-      const detectionLabel = (): string => {
-        switch (plannotatorDetectionSource) {
-          case "package":
-            return "@plannotator/pi-extension in settings.packages";
-          case "bus":
-            return "a listener on the plannotator:request bus";
-          case "session":
-            return "a live browser session";
-          default:
-            return "no Plannotator host detected";
-        }
-      };
+      const detectionLabel = (): string => plannotatorDetectionLabel();
       const usage = [
         "Usage: /handoff auto|native|plannotator [global|project]",
         "  auto        Plannotator when a host is detected, native otherwise",
@@ -10397,6 +10410,7 @@ export default function workflowExtension(
       ].join("\n");
 
       if (!sub || sub === "status") {
+        await refreshPlannotatorDetection(ctx as any);
         const resolved = readHandoffConfig(cwd, agentDir);
         const effective = shouldUsePlannotator(
           resolved.config.mode,
@@ -10478,6 +10492,7 @@ export default function workflowExtension(
         );
         return;
       }
+      await refreshPlannotatorDetection(ctx as any);
       const after = readHandoffConfig(cwd, agentDir);
       const effective = shouldUsePlannotator(
         after.config.mode,
@@ -14883,6 +14898,7 @@ export default function workflowExtension(
     ctx: ExtensionContext;
     cycleId?: number;
   }): Promise<{ ok: true; reviewId?: string } | { ok: false; reason: string }> {
+    await refreshPlannotatorDetection(input.ctx);
     const bus: any = (pi as any).events;
     if (!usePlannotatorHandoff()) {
       return {
@@ -14981,17 +14997,29 @@ export default function workflowExtension(
                 reviewId: res.result.reviewId,
               });
             } else {
+              const responseStatus = String(res?.status ?? "nothing");
+              const error =
+                res?.error === undefined
+                  ? undefined
+                  : String(res.error);
               settle({
-                status: "error",
-                reason: `Plannotator answered ${String(res?.status ?? "nothing")}`,
+                status: responseStatus === "unavailable" ? "unavailable" : "error",
+                reason: error
+                  ? `Plannotator answered ${responseStatus}: ${error}`
+                  : `Plannotator answered ${responseStatus}`,
+                error,
+                responseStatus,
               });
             }
           },
         });
       } catch (e: any) {
+        const error = String(e?.message ?? e);
         settle({
           status: "error",
-          reason: `Plannotator request failed: ${String(e?.message ?? e)}`,
+          reason: `Plannotator request failed: ${error}`,
+          error,
+          responseStatus: "exception",
         });
       }
     });
@@ -15012,11 +15040,19 @@ export default function workflowExtension(
         reason: response.reason,
         source: input.source,
         planPath: input.planPath,
+        mode: handoffConfigNow().config.mode,
+        detected: plannotatorActive,
+        detection: plannotatorDetectionLabel(),
+        responseStatus: response.responseStatus,
+        error: response.error,
       });
     } catch (_e) {
       void _e;
     }
-    notifyWorkflow(`Plannotator handoff unavailable — ${response.reason}.`, "warning");
+    notifyWorkflow(
+      `Plannotator handoff unavailable — ${response.reason} (mode: ${handoffConfigNow().config.mode}; detected: ${plannotatorDetectionLabel()}).`,
+      "warning",
+    );
     return { ok: false, reason: response.reason };
   }
 
@@ -15027,6 +15063,7 @@ export default function workflowExtension(
     feedback?: string;
     savedPath?: string;
   }> {
+    await refreshPlannotatorDetection(getActiveCtx() ?? undefined);
     const bus: any = (pi as any).events;
     if (!usePlannotatorHandoff() || !bus || typeof bus.emit !== "function") {
       return { status: "missing" };
@@ -15130,26 +15167,44 @@ export default function workflowExtension(
         });
         return;
       }
-      const currentFile = readCurrentPlanText(reviewCwd());
       const status = await queryPlannotatorReviewStatus(lastReviewId);
-      const decision = reviewHandoffRecovery({
+      const verifiedContent = resolvePlannotatorApprovalSnapshot({
+        targetPath: pendingHandoffPlanPath ?? "",
+        savedPath: status.savedPath,
+        feedback: status.feedback,
+        cwd: ctx.cwd,
+      });
+      let decision = reviewHandoffRecovery({
         status: status.status,
         approved: status.approved,
         feedback: status.feedback,
         savedPath: status.savedPath,
         pendingHash: pendingHandoffPlanHash ?? undefined,
-        currentHash:
-          currentFile !== undefined ? planHash(currentFile) : undefined,
+        currentHash: verifiedContent !== undefined ? planHash(verifiedContent) : undefined,
       });
+      if (
+        decision.action === "apply" &&
+        decision.approved &&
+        verifiedContent === undefined
+      ) {
+        decision = {
+          action: "clear",
+          reason: "the reviewed plan snapshot is unavailable",
+        };
+      }
       if (decision.action === "keep") {
         if (pendingHandoffSource === "manual") manualReviewCycle = true;
         // A browser gate persisted before destinations existed was shown as
         // Approve → Build. Restoring it synthesizes a LEGACY decision so that
         // meaning survives; it never becomes consent to orchestration.
-        if (!pendingHandoffDecision && pendingHandoffPlanPath) {
+        if (
+          !pendingHandoffDecision &&
+          pendingHandoffPlanPath &&
+          verifiedContent !== undefined
+        ) {
           beginHandoffDecision({
             planPath: pendingHandoffPlanPath,
-            planText: currentFile ?? "",
+            planText: verifiedContent,
             presenter: "browser",
             reviewOwned: pendingHandoffReviewOwned,
             source: pendingHandoffSource ?? "auto",
@@ -15183,10 +15238,14 @@ export default function workflowExtension(
           // A branch written before the lifecycle record existed has no
           // decision; synthesize its legacy Build RECOMMENDATION (never a
           // selection) so the approval has an identity to resume.
-          if (!pendingHandoffDecision && pendingHandoffPlanPath) {
+          if (
+            !pendingHandoffDecision &&
+            pendingHandoffPlanPath &&
+            verifiedContent !== undefined
+          ) {
             beginHandoffDecision({
               planPath: pendingHandoffPlanPath,
-              planText: currentFile ?? "",
+              planText: verifiedContent,
               presenter: "browser",
               reviewOwned: pendingHandoffReviewOwned,
               source: pendingHandoffSource ?? "auto",
@@ -15204,7 +15263,7 @@ export default function workflowExtension(
             await approvePlanAndMaybeSelectExecution(ctx, {
               decision: captured,
               via: "recovery",
-              ...(currentFile ? { planText: currentFile } : {}),
+              planText: verifiedContent,
               ...(decision.feedback ? { feedback: decision.feedback } : {}),
               autoSelect: false,
             });
@@ -15736,6 +15795,7 @@ export default function workflowExtension(
       findingCount: input.findingCount,
     });
     if (input.presentation === "plannotator-then-native") {
+      await refreshPlannotatorDetection(ctx as any);
       // `native` mode (or `auto` with no detected host) skips the bus entirely:
       // no request, no timeout, no "unavailable" warning — straight to the
       // native questionnaire below.
@@ -17173,11 +17233,88 @@ export default function workflowExtension(
   }
 
 
+  function readPlannotatorSnapshotFile(
+    filePath: string,
+    cwd: string | undefined,
+  ): string | undefined {
+    try {
+      const baseCwd = cwd ?? getActiveCtx()?.cwd ?? process.cwd();
+      const resolved = path.isAbsolute(filePath)
+        ? filePath
+        : path.resolve(baseCwd, filePath);
+      return fs.readFileSync(resolved, "utf8");
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Remove only PLannotator's exact feedback suffix from a saved snapshot. */
+  function plannotatorSnapshotPlanText(
+    content: string,
+    feedback: string | undefined,
+  ): string | undefined {
+    if (feedback && feedback !== "No changes detected.") {
+      const suffix = `\n\n---\n\n${feedback}`;
+      if (!content.endsWith(suffix)) return undefined;
+      return content.slice(0, -suffix.length);
+    }
+    return content;
+  }
+
+  /**
+   * Resolve and verify every supplied snapshot against the pending review.
+   * A savedPath is a snapshot source, never an execution target. If any
+   * supplied artifact is missing or conflicts, approval fails closed.
+   */
+  function resolvePlannotatorApprovalSnapshot(input: {
+    targetPath: string;
+    planContent?: unknown;
+    savedPath?: unknown;
+    feedback?: string;
+    cwd?: string;
+  }): string | undefined {
+    const expectedHashes = [
+      pendingHandoffPlanHash,
+      pendingHandoffDecision?.planHash,
+    ].filter((hash): hash is string => typeof hash === "string" && hash.length > 0);
+    if (expectedHashes.length === 0) return undefined;
+    const candidates: string[] = [];
+    if (input.planContent !== undefined) {
+      if (typeof input.planContent !== "string" || !input.planContent.trim()) {
+        return undefined;
+      }
+      candidates.push(input.planContent);
+    }
+    if (input.savedPath !== undefined) {
+      if (typeof input.savedPath !== "string" || !input.savedPath.trim()) {
+        return undefined;
+      }
+      const saved = readPlannotatorSnapshotFile(input.savedPath, input.cwd);
+      if (saved === undefined) return undefined;
+      const plan = plannotatorSnapshotPlanText(saved, input.feedback);
+      if (plan === undefined || !plan.trim()) return undefined;
+      candidates.push(plan);
+    }
+    if (candidates.length === 0) {
+      const pending = readPlannotatorSnapshotFile(input.targetPath, input.cwd);
+      if (pending === undefined) return undefined;
+      candidates.push(pending);
+    }
+    for (const candidate of candidates) {
+      if (!candidate.trim()) return undefined;
+      for (const expected of expectedHashes) {
+        if (planHash(candidate) !== expected) return undefined;
+      }
+    }
+    return candidates[0];
+  }
+
   async function handlePlannotatorApprove(
     planFilePath: string,
-    planContent: string,
+    planContent: string | undefined,
     feedback: string | undefined,
     cwd: string | undefined,
+    savedPath?: string,
   ): Promise<void> {
     const ctx = getActiveCtx();
     if (!ctx) return;
@@ -17210,26 +17347,27 @@ export default function workflowExtension(
     // No prompt means no decision to consume. A fresh prompt/mode switch
     // clears this, so an old browser tab cannot approve the previous plan.
     if (!awaitingDecision) return;
-    // Resolve plan path (plannotator gives cwd + relative path)
-    let resolvedPlan = planFilePath;
+    // Resolve the event path, then require it to be the pending handoff path.
+    if (!planFilePath || !pendingHandoffPlanPath) {
+      ctx.ui.notify("Ignoring a browser approval without a pending plan path.", "info");
+      return;
+    }
+    let resolvedPlan: string;
     try {
-      if (cwd && !path.isAbsolute(planFilePath)) {
-        resolvedPlan = path.join(cwd, planFilePath);
-      } else if (!path.isAbsolute(planFilePath)) {
-        resolvedPlan = path.join(
-          (ctx as any).cwd ?? cwd ?? process.cwd(),
-          planFilePath,
-        );
-      }
-    } catch (_e) {
-      void _e;
+      resolvedPlan = path.isAbsolute(planFilePath)
+        ? planFilePath
+        : path.resolve(cwd ?? ctx.cwd ?? process.cwd(), planFilePath);
+    } catch {
+      ctx.ui.notify("Ignoring a browser approval with an invalid plan path.", "info");
+      return;
     }
     // Correlate the event with the plan the current handoff prompt showed.
     // A stale browser tab must not approve an older plan after a new task.
     try {
       if (
         !pendingHandoffPlanPath ||
-        path.resolve(resolvedPlan) !== path.resolve(pendingHandoffPlanPath)
+        path.resolve(resolvedPlan) !==
+        path.resolve(cwd ?? ctx.cwd ?? process.cwd(), pendingHandoffPlanPath)
       ) {
         ctx.ui.notify(
           "Ignoring a stale browser approval from a previous plan.",
@@ -17239,16 +17377,23 @@ export default function workflowExtension(
       }
     } catch (_e) {
       void _e;
-      if (!pendingHandoffPlanPath || resolvedPlan !== pendingHandoffPlanPath)
+      if (
+        !pendingHandoffPlanPath ||
+        path.resolve(resolvedPlan) !==
+          path.resolve(cwd ?? ctx.cwd ?? process.cwd(), pendingHandoffPlanPath)
+      )
         return;
     }
-    if (
-      planContent &&
-      pendingHandoffPlanHash &&
-      planHash(planContent) !== pendingHandoffPlanHash
-    ) {
+    const verifiedPlanContent = resolvePlannotatorApprovalSnapshot({
+      targetPath: resolvedPlan,
+      planContent,
+      savedPath,
+      feedback,
+      cwd,
+    });
+    if (verifiedPlanContent === undefined) {
       ctx.ui.notify(
-        "Ignoring a stale browser approval — the plan content changed.",
+        "Ignoring a browser approval — the reviewed plan snapshot could not be verified.",
         "info",
       );
       return;
@@ -17258,9 +17403,9 @@ export default function workflowExtension(
     // replaced by a newer revision.
     if (
       pendingHandoffDecision &&
-      (!handoffDecisionMatches(pendingHandoffDecision, { planPath: resolvedPlan }) ||
-        (planContent &&
-          pendingHandoffDecision.planHash !== planHash(planContent)))
+      !handoffDecisionMatches(pendingHandoffDecision, {
+        planPath: pendingHandoffPlanPath,
+      })
     ) {
       ctx.ui.notify(
         "Ignoring a stale approval — this handoff no longer describes the plan it showed.",
@@ -17268,11 +17413,11 @@ export default function workflowExtension(
       );
       return;
     }
-    // Ensure file exists (fallback write if agent only gave content)
+    // Restore the pending target only from the verified reviewed snapshot.
     try {
-      if (!fs.existsSync(resolvedPlan) && planContent) {
+      if (!fs.existsSync(resolvedPlan)) {
         fs.mkdirSync(path.dirname(resolvedPlan), { recursive: true });
-        fs.writeFileSync(resolvedPlan, planContent, "utf8");
+        fs.writeFileSync(resolvedPlan, verifiedPlanContent, "utf8");
       }
     } catch (_e) {
       void _e;
@@ -17295,7 +17440,7 @@ export default function workflowExtension(
     await approvePlanAndMaybeSelectExecution(ctx as any, {
       decision: capturedDecision,
       via: "browser",
-      ...(planContent ? { planText: planContent } : {}),
+      planText: verifiedPlanContent,
       ...(feedback ? { feedback } : {}),
     });
     updateStatus(ctx as any);
@@ -17436,53 +17581,159 @@ export default function workflowExtension(
     });
   }
 
-  /**
-   * Recompute whether a Plannotator host is present.
-   *
-   * Call this BEFORE `ensurePlannotatorListeners()`: the listener-count signal
-   * must not count our own request handler (the self-inflation that used to
-   * make `plannotatorActive` effectively always true). Sticky — evidence only
-   * upgrades (bus < package < session), never downgrades.
-   */
-  const PLANN_DETECT_RANK = { none: 0, bus: 1, package: 2, session: 3 } as const;
-  function notePlannotatorDetected(
-    source: "package" | "bus" | "session",
-  ): void {
-    if (
-      PLANN_DETECT_RANK[source] <=
-      PLANN_DETECT_RANK[plannotatorDetectionSource]
-    ) {
-      return;
+  function plannotatorDetectionLabel(): string {
+    const evidence: string[] = [];
+    if (plannotatorPackageConfigured) {
+      evidence.push("@plannotator/pi-extension configured in settings.packages");
     }
-    plannotatorActive = true;
-    plannotatorDetectionSource = source;
+    if (plannotatorHandshakeResponsive) {
+      evidence.push("responsive plannotator:request plan-mode status handshake");
+    }
+    if (plannotatorLiveSession) evidence.push("a live browser session");
+    if (evidence.length === 0) evidence.push("no Plannotator host detected");
+    if (plannotatorLastProbe === "timeout") evidence.push("last status probe timed out");
+    if (plannotatorLastProbe === "unavailable") {
+      evidence.push("PLannotator context was not ready for the last status probe");
+    }
+    if (plannotatorLastProbe === "error") {
+      evidence.push("the last status probe returned an error");
+    }
+    return evidence.join("; ");
   }
-  function refreshPlannotatorDetection(ctx?: any): void {
-    if (plannotatorDetectionSource === "session") return;
+
+  function plannotatorDeclarationsNow(ctx?: any): PlannotatorPackageDeclaration[] {
+    const cwd = ctx?.cwd ?? currentSessionCtx?.cwd ?? reviewCwd();
+    const agentDir = reviewAgentDir();
+    let projectTrusted = false;
     try {
-      const settings: any =
-        ctx?.settings ?? (currentSessionCtx as any)?.settings ?? {};
-      const pkgs: unknown = settings.packages;
-      if (
-        Array.isArray(pkgs) &&
-        pkgs.some((p: unknown) => String(p).includes("plannotator"))
-      ) {
-        notePlannotatorDetected("package");
+      projectTrusted =
+        ctx?.isProjectTrusted?.() === true ||
+        currentSessionCtx?.isProjectTrusted?.() === true;
+    } catch {
+      projectTrusted = false;
+    }
+    const declarations = collectPlannotatorPackageDeclarations(cwd, agentDir, {
+      projectTrusted,
+    });
+    try {
+      const settings = (pi as any).getSettings?.();
+      if (settings) {
+        declarations.push(...plannotatorDeclarationsFromSettings(settings, "runtime"));
+      }
+    } catch {
+      // Older hosts and extension-loading-time callers may not have settings.
+    }
+    return declarations;
+  }
+
+  function refreshPlannotatorPackageDetection(ctx?: any): void {
+    plannotatorPackageConfigured = plannotatorDeclarationsNow(ctx).length > 0;
+    plannotatorActive =
+      plannotatorPackageConfigured ||
+      plannotatorHandshakeResponsive ||
+      plannotatorLiveSession;
+  }
+
+  function notePlannotatorDetected(source: "package" | "handshake" | "session"): void {
+    if (source === "package") plannotatorPackageConfigured = true;
+    if (source === "handshake") plannotatorHandshakeResponsive = true;
+    if (source === "session") plannotatorLiveSession = true;
+    plannotatorActive = true;
+  }
+
+  function invalidatePlannotatorDetection(): void {
+    plannotatorDetectionGeneration += 1;
+    plannotatorDetectionInvalidate?.();
+    plannotatorDetectionInvalidate = undefined;
+  }
+
+  /**
+   * Refresh package hints synchronously and, in auto mode without positive
+   * evidence, confirm a loaded host with PLannotator's non-mutating status
+   * request. The probe has its own waiter and never shares handoff correlation.
+   */
+  function refreshPlannotatorDetection(
+    ctx?: any,
+    options: { probe?: boolean } = {},
+  ): Promise<void> {
+    refreshPlannotatorPackageDetection(ctx);
+    const shouldProbe = options.probe ?? handoffConfigNow().config.mode === "auto";
+    if (
+      !shouldProbe ||
+      plannotatorHandshakeResponsive ||
+      plannotatorLiveSession
+    ) {
+      return Promise.resolve();
+    }
+    if (plannotatorDetectionPromise) return plannotatorDetectionPromise;
+    const bus: any = (pi as any).events;
+    if (!bus || typeof bus.emit !== "function") return Promise.resolve();
+
+    const generation = plannotatorDetectionGeneration;
+    const requestId = `detect-${Date.now()}-${++plannotatorDetectionProbeSeq}`;
+    const timeoutMs = Math.max(50, deps.plannotatorDetectionTimeoutMs ?? 1000);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let resolveProbe!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (retryTimer) clearTimeout(retryTimer);
+      if (plannotatorDetectionPromise === promise) {
+        plannotatorDetectionPromise = undefined;
+        plannotatorDetectionInvalidate = undefined;
+      }
+      resolveProbe();
+    };
+    plannotatorDetectionPromise = promise;
+    plannotatorDetectionInvalidate = finish;
+    plannotatorLastProbe = "pending";
+    timer = setTimeout(() => {
+      if (generation !== plannotatorDetectionGeneration) {
+        finish();
         return;
       }
-    } catch (_e) {
-      void _e;
-    }
-    try {
-      const bus: any = (pi as any).events;
-      if (!bus || typeof bus.listenerCount !== "function") return;
-      const own = plannotatorListenersRegistered ? 1 : 0;
-      if (bus.listenerCount(PLANNOTATOR_REQUEST) > own) {
-        notePlannotatorDetected("bus");
+      plannotatorLastProbe = "timeout";
+      finish();
+    }, timeoutMs);
+    const emitProbe = (): void => {
+      if (settled || generation !== plannotatorDetectionGeneration) return;
+      try {
+        bus.emit(PLANNOTATOR_REQUEST, {
+          requestId,
+          action: "plan-mode",
+          payload: { mode: "status" },
+          respond: (res: any) => {
+            if (settled || generation !== plannotatorDetectionGeneration) return;
+            const phase = res?.result?.phase;
+            if (
+              res?.status === "handled" &&
+              (phase === "idle" || phase === "planning" || phase === "executing")
+            ) {
+              plannotatorLastProbe = "handled";
+              notePlannotatorDetected("handshake");
+              finish();
+              return;
+            }
+            // An old or starting instance can answer unavailable/error. Retry
+            // within the same bounded probe instead of caching a false negative.
+            plannotatorLastProbe = res?.status === "unavailable" ? "unavailable" : "error";
+            if (retryTimer) clearTimeout(retryTimer);
+            retryTimer = setTimeout(emitProbe, 50);
+          },
+        });
+      } catch {
+        if (generation === plannotatorDetectionGeneration) plannotatorLastProbe = "error";
+        finish();
       }
-    } catch (_e) {
-      void _e;
-    }
+    };
+    emitProbe();
+    return promise;
   }
 
   function ensurePlannotatorListeners() {
@@ -17505,6 +17756,7 @@ export default function workflowExtension(
           event?.planContent,
           event?.feedback,
           event?.cwd,
+          event?.savedPath,
         ).catch((e: unknown) => {
           notifyWorkflow(
             `Plan approval failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -17525,21 +17777,18 @@ export default function workflowExtension(
           if (claimedReviewResultId === event.reviewId) return;
           claimedReviewResultId = event.reviewId;
           if (event.approved) {
-            // For review-result we need to resolve planPath from currentPlanFile or lastReviewId
-            const planPath = currentPlanFile || lastReviewId || "";
-            // planContent may not be in event — read from file if possible
-            let content = "";
-            try {
-              if (planPath && fs.existsSync(planPath))
-                content = fs.readFileSync(planPath, "utf8");
-            } catch (_e) {
-              void _e;
+            const planPath = pendingHandoffPlanPath;
+            if (!planPath) {
+              notifyWorkflow("Ignoring a browser approval without a pending plan path.", "info");
+              return;
             }
+            const content = typeof event.planContent === "string" ? event.planContent : undefined;
             void handlePlannotatorApprove(
               planPath,
               content,
               event.feedback,
               (getActiveCtx() as any)?.cwd,
+              event.savedPath,
             ).catch((e: unknown) => {
               notifyWorkflow(
                 `Plan approval failed: ${e instanceof Error ? e.message : String(e)}`,
@@ -36100,17 +36349,28 @@ export default function workflowExtension(
     // Give Tab back to autocomplete while a suggestion list is visible; the raw
     // `tab` shortcut keeps cycling modes otherwise.
     ensureWorkflowTabEditor(ctx as any);
-    // Register the Plannotator bridge (idempotent). Detection runs FIRST so
-    // our own request listener cannot be mistaken for a host.
-    refreshPlannotatorDetection(ctx as any);
+    // Refresh package hints synchronously. Recovery is deferred by one tick so
+    // every session_start listener (including PLannotator's) can initialize.
+    refreshPlannotatorPackageDetection(ctx as any);
     ensurePlannotatorListeners();
     // Own the external plan-mode bridge for this session lifetime (a losing
     // built-in factory call never installs it).
     ensureExternalPlanModeBridge();
     // Recovery is asynchronous (it may query Plannotator); session start must
     // not wait up to the status timeout. The gate is restored/cleared before
-    // the next user turn.
-    void recoverPendingHandoff(ctx as ExtensionContext, event.reason);
+    // the next user turn. The generation fence prevents a stale recovery chain
+    // from using a context after session shutdown/reload.
+    if (awaitingDecision || pendingHandoffDecision) {
+      const recoveryGeneration = plannotatorDetectionGeneration;
+      setTimeout(() => {
+        if (recoveryGeneration !== plannotatorDetectionGeneration) return;
+        void (async () => {
+          await refreshPlannotatorDetection(ctx as any);
+          if (recoveryGeneration !== plannotatorDetectionGeneration) return;
+          await recoverPendingHandoff(ctx as ExtensionContext, event.reason);
+        })();
+      }, 0);
+    }
     // Recovery of the durable integrated-evaluation stage: when a restored
     // Supervisor run has settled milestones it may resume only the safe
     // evaluation/finalization progression, never a new child admission.
@@ -36128,6 +36388,7 @@ export default function workflowExtension(
 
   pi.on("session_shutdown", async (event, ctx) => {
     custodyFence.invalidate();
+    invalidatePlannotatorDetection();
     // The session is going away: no pending nudge may outlive it.
     try {
       orchestratorContinuity?.cancel();
@@ -39802,7 +40063,7 @@ export default function workflowExtension(
     }
     // A bridge can load after workflow (or after /reload): re-detect before
     // registering so `auto` reflects the real presence at handoff time.
-    refreshPlannotatorDetection(ctx as any);
+    await refreshPlannotatorDetection(ctx as any);
     ensurePlannotatorListeners();
     // Safety valve for a prompt that bypassed `input` (host queue, another
     // extension): never let a Review turn run concurrently with a plan/build

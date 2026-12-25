@@ -1837,7 +1837,7 @@ Handoff target settings live under `workflow.handoff` (same global/project prece
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"auto"` | `"auto"` = Plannotator when a host is detected (package in `settings.packages`, a foreign `plannotator:request` listener, or a live session), native otherwise. `"native"` = always the bottom-sheet questionnaire: no bus request, no wait, no "unavailable" warning. `"plannotator"` = always attempt, even when undetected; on timeout/error fall back to native with a warning |
+| `mode` | `"auto"` | `"auto"` = Plannotator when a host is detected (an enabled package declaration in global/trusted project settings, a responsive `plan-mode` status handshake, or a live session), native otherwise. `"native"` = always the bottom-sheet questionnaire: no bus request, no wait, no "unavailable" warning. `"plannotator"` = always attempt, even when undetected; on timeout/error fall back to native with a warning |
 | `timeoutMs` | `15000` | How long an unanswered browser handoff may wait before the native questionnaire takes over (1000–300000). Only used when an attempt is made; `native` never waits |
 
 ```json
@@ -1849,6 +1849,8 @@ Handoff target settings live under `workflow.handoff` (same global/project prece
 ```
 
 `"handoff": "native"` (a bare mode string) is accepted as shorthand for `{ "mode": "native" }`. Invalid modes and non-finite timeouts fall back to the default. `/handoff` writes this key read-modify-write, touching only the patched field so a project mode override does not shadow a global `timeoutMs`. A browser gate left over from a previous mode is cleared (never queried) when the mode is `native`. `timeoutMs` is the **bus request** wait, not a limit on how long the browser decision may take; use `/handoff fallback` (or `/review abort`) to convert an unanswered pending handoff to the native questionnaire.
+
+Detection reads both global and trusted project settings as well as `pi.getSettings()`. Package declarations are configuration hints, not proof of a loaded host; a bounded, single-flight `plannotator:request` `plan-mode`/`status` handshake confirms a responsive host and is retried within its short deadline when the context is not ready yet. Native mode never probes. Browser approval keeps the pending plan path and verifies supplied or `savedPath` content against the reviewed hash (including PLannotator's exact feedback suffix). Reload recovery uses the same verification and fails closed when the snapshot or its identity is unavailable.
 
 Commit Policy settings live under `workflow.commitPolicy` (same global/project precedence, project wins field-by-field):
 
