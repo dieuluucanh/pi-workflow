@@ -138,6 +138,7 @@ import {
 import {
   acceptedKnownVerificationFailure,
   describeOpenVerification,
+  classifyInputComparison,
   parseVerificationPlan,
   planWideOutstanding,
   rowVerificationBlockers,
@@ -1173,8 +1174,10 @@ import {
   encodeShellGuardRestrictions,
   encodeShellLimitsEnv,
   decodeShellGuardRestrictions,
+  loadShellHazardResolutions,
   parseShellGuardArgs,
   readShellGuardConfig,
+  saveShellHazardResolutions,
   SHELL_GUARD_QUARANTINE_ENV,
   SHELL_GUARD_RESTRICTIONS_ENV,
   shellGuardArgumentCompletions,
@@ -4517,6 +4520,28 @@ export default function workflowExtension(
     | undefined;
   /** Last persisted shell guard version, to avoid one entry per tool result. */
   let lastPersistedShellGuardVersion = -1;
+  /** Count of durable resolutions already flushed to the sidecar store. */
+  let lastFlushedResolutionCount = -1;
+
+  /**
+   * Flush hazard resolutions to the out-of-band durable store. Resolutions
+   * are additive and rewind-proof: rewinding the branch cannot resurrect a
+   * retired hazard, and a failed flush never grants anything (the hazard
+   * stays enforced). Called only when the resolution set changed.
+   */
+  function flushShellHazardResolutions(): void {
+    try {
+      const guard = shellGuardRuntime;
+      if (!guard) return;
+      const records = guard.resolutions();
+      if (records.length === lastFlushedResolutionCount) return;
+      const ws = shellGuardWorkspaceId(currentSessionCtx ?? shellGuardCtx);
+      const result = saveShellHazardResolutions(getAgentDir(), ws, records);
+      if (result.ok) lastFlushedResolutionCount = records.length;
+    } catch (_e) {
+      void _e;
+    }
+  }
 
   function shellGuardLimitsFor(ctx: any) {
     return effectiveShellLimits(
@@ -4578,23 +4603,42 @@ export default function workflowExtension(
 
   function ensureShellGuard(ctx?: ExtensionContext | null): ShellGuardRuntime {
     if (ctx) shellGuardCtx = ctx;
+    // Creation-time context for one-time adoption; the runtime closures read
+    // the CURRENT context dynamically so an early creation cannot freeze a
+    // stale cwd/session identity into every later decision.
     const live = ctx ?? shellGuardCtx ?? currentSessionCtx;
+    const liveCtx = (): ExtensionContext | null =>
+      shellGuardCtx ?? currentSessionCtx ?? live ?? null;
     if (!shellGuardRuntime) {
       shellGuardRuntime = createShellGuardRuntime({
-        limits: () => shellGuardLimitsFor(live).config,
-        workspaceId: () => shellGuardWorkspaceId(live),
+        limits: () => shellGuardLimitsFor(liveCtx()).config,
+        workspaceId: () => shellGuardWorkspaceId(liveCtx()),
+        sessionId: () => {
+          try {
+            return String(
+              (liveCtx() as any)?.sessionManager?.getSessionId?.() ?? "",
+            );
+          } catch {
+            return "";
+          }
+        },
         operationKeyFor: (input) => shellGuardOperationKeyFor(input),
         commandMayMutate: (command) => {
           try {
-            const cwd = (live as any)?.cwd ?? process.cwd();
+            const cwd = (liveCtx() as any)?.cwd ?? process.cwd();
             return classifyShellMutation(command, cwd).mayWriteWorkspace;
           } catch {
             return true;
           }
         },
+        refuseCall: (input) =>
+          refuseDetachedVerification({
+            command: input.command,
+            toolName: String(input.toolName ?? "bash"),
+          }),
         notify: (message, level) => {
           try {
-            (live as any)?.ui?.notify?.(message, level ?? "warning");
+            (liveCtx() as any)?.ui?.notify?.(message, level ?? "warning");
           } catch (_e) {
             void _e;
           }
@@ -4629,6 +4673,7 @@ export default function workflowExtension(
             provenance: restriction.provenance,
             reason: restriction.reason,
             scope: restriction.scope,
+            origin: "inherited",
             ...(restriction.workspaceId
               ? { workspaceId: restriction.workspaceId }
               : { workspaceId: shellGuardWorkspaceId(live) }),
@@ -4647,6 +4692,20 @@ export default function workflowExtension(
           void _e;
         }
       }
+      // Durable resolutions are loaded BEFORE any snapshot adoption so a
+      // retired hazard cannot be resurrected by the branch snapshot, the
+      // legacy record, or a later rewind.
+      try {
+        const store = loadShellHazardResolutions(getAgentDir());
+        const ws = shellGuardWorkspaceId(live);
+        const records = store.workspaces[ws];
+        if (Array.isArray(records) && records.length > 0) {
+          shellGuardRuntime.adoptResolutions(records);
+        }
+        lastFlushedResolutionCount = shellGuardRuntime.resolutions().length;
+      } catch (_e) {
+        void _e;
+      }
       if (restoredShellGuardState) {
         try {
           shellGuardRuntime.restoreState(
@@ -4664,6 +4723,19 @@ export default function workflowExtension(
 
   function reapplyPersistedShellQuarantine(ctx: ExtensionContext): void {
     try {
+      // Re-check durable resolutions on every branch/tree change BEFORE the
+      // (possibly stale) snapshot overlay is applied.
+      try {
+        const guard = ensureShellGuard(ctx);
+        const store = loadShellHazardResolutions(getAgentDir());
+        const ws = shellGuardWorkspaceId(ctx);
+        const records = store.workspaces[ws];
+        if (Array.isArray(records) && records.length > 0) {
+          guard.adoptResolutions(records);
+        }
+      } catch (_e) {
+        void _e;
+      }
       if (restoredShellGuardState) {
         ensureShellGuard(ctx).restoreState(
           restoredShellGuardState,
@@ -11853,7 +11925,7 @@ export default function workflowExtension(
 
   pi.registerCommand("shell-guard", {
     description:
-      "Shell deadlines and the hang breaker: status, limits <default-seconds> <max-seconds> [global|project], reset",
+      "Shell deadlines and the hang breaker: status, limits <default-seconds> <max-seconds> [global|project], reset, reconcile <hazard-id>",
     handler: async (args, ctx) => {
       const cwd = (ctx as any)?.cwd ?? process.cwd();
       const agentDir = getAgentDir();
@@ -11906,11 +11978,146 @@ export default function workflowExtension(
         );
         return;
       }
+      if (parsed.action === "reconcile") {
+        // Operator recovery path for an already-stuck session (recovery plan
+        // step 5). This records ONE trusted interactive confirmation for one
+        // exact hazard. It is NOT available to model tools, never runs a
+        // guarded shell, and is refused for live owners, ambiguous scopes,
+        // unsupported UI, changed scope while awaiting confirmation, and
+        // anything inherited from a parent execution.
+        const guard = ensureShellGuard(ctx as ExtensionContext);
+        const hazard = guard.restrictions().find((r) => r.id === parsed.id);
+        if (!hazard) {
+          const open = guard.restrictions();
+          ctx.ui.notify(
+            `Shell guard: no active hazard ${parsed.id}. ${
+              open.length > 0
+                ? `Active hazard ids: ${open.map((r) => r.id).join(", ")}.`
+                : "No hazards are active."
+            }`,
+            "warning",
+          );
+          return;
+        }
+        if (
+          hazard.provenance === "authorization" ||
+          hazard.provenance === "inherited-authorization"
+        ) {
+          ctx.ui.notify(
+            "Shell guard: an explicit authorization restriction cannot be reconciled here; it is enforced by policy.",
+            "warning",
+          );
+          return;
+        }
+        if (hazard.origin === "inherited") {
+          ctx.ui.notify(
+            "Shell guard: this restriction was inherited from the parent execution; only the parent can retire its own record.",
+            "warning",
+          );
+          return;
+        }
+        if ((ctx as any).isIdle?.() === false) {
+          ctx.ui.notify(
+            "Shell guard: reconcile refused while a run is active. A live owner must settle first; re-run /shell-guard status afterwards.",
+            "warning",
+          );
+          return;
+        }
+        if (guard.snapshot().pending > 0) {
+          ctx.ui.notify(
+            "Shell guard: reconcile refused: a guarded shell invocation is still settling. Re-run /shell-guard status after it completes.",
+            "warning",
+          );
+          return;
+        }
+        if (typeof (ctx as any).ui?.confirm !== "function") {
+          ctx.ui.notify(
+            "Shell guard: reconcile needs an interactive confirmation surface, which this host does not provide. The hazard stays enforced.",
+            "warning",
+          );
+          return;
+        }
+        const hazardWorkspace = hazard.workspaceId ?? shellGuardWorkspaceId(ctx);
+        const ageSeconds = Math.max(
+          0,
+          Math.round((Date.now() - (hazard.at ?? Date.now())) / 1000),
+        );
+        const sessionOfHazard = hazard.sessionId ?? "current";
+        const affected = hazard.invocationId
+          ? `the cancelled call ${hazard.invocationId}`
+          : `an AGGREGATE record that may represent several coalesced calls (any job started around ${new Date(hazard.at ?? Date.now()).toISOString()}, including a detached/background launch)`;
+        const confirmed = await (ctx as any).ui.confirm(
+          "Confirm shell cleanup is complete",
+          [
+            `Hazard ${hazard.id} (${hazard.provenance}, ${hazard.scope}) in workspace ${hazardWorkspace}`,
+            `  session ${sessionOfHazard} · age ${ageSeconds}s · family ${hazard.shellFamily ?? "any"}`,
+            `  affected: ${affected}`,
+            hazard.invocationId
+              ? "First recheck WITHOUT starting a guarded shell (prefer native read tools or an independent terminal): confirm the affected process set has STOPPED and partial output/state was inspected."
+              : "This aggregate has no process handle. Confirm the ENTIRE affected set stopped (including any detached test) and partial changes were reviewed. If any part is uncertain, reject and keep the block.",
+            "Confirming records an operator attestation (identity + time), separate from machine-verified cleanup. It never accepts a verification obligation and never clears authorization, inherited, executor-health or unrelated hazards.",
+          ].join("\n"),
+        );
+        if (!confirmed) {
+          ctx.ui.notify(
+            `Shell guard: hazard ${hazard.id} remains enforced; no transition was applied.`,
+            "warning",
+          );
+          return;
+        }
+        // Re-read the state AFTER the dialog: the scope/generation must be
+        // exactly what the operator confirmed.
+        const after = guard.restrictions().find((r) => r.id === parsed.id);
+        if (
+          !after ||
+          after.provenance !== hazard.provenance ||
+          (after.at ?? 0) !== (hazard.at ?? 0) ||
+          (after.workspaceId ?? "") !== (hazard.workspaceId ?? "")
+        ) {
+          ctx.ui.notify(
+            "Shell guard: the hazard changed while confirmation was pending; nothing was applied. Re-run /shell-guard status and reconcile the current record.",
+            "warning",
+          );
+          return;
+        }
+        const result = guard.resolveHazardWithEvidence({
+          kind: "operator-confirmation",
+          hazardId: after.id,
+          workspaceId: after.workspaceId ?? hazardWorkspace,
+          at: Date.now(),
+          nonce: nodeRandomBytes(16).toString("hex"),
+          confirmedBy: operatorIdentity(),
+        });
+        if (!result.ok) {
+          ctx.ui.notify(
+            `Shell guard: reconcile refused (${result.reason ?? "rejected"}). The hazard stays enforced.`,
+            "warning",
+          );
+          return;
+        }
+        // Persist the decision and effective state BEFORE any next
+        // conflicting launch, including outside tool hooks. The durable
+        // resolution flush must succeed; a failed flush leaves the hazard
+        // enforced, so verify ordering: resolutions first, branch state next.
+        lastPersistedShellGuardVersion = guard.stateVersion();
+        flushShellHazardResolutions();
+        persistState();
+        ctx.ui.notify(
+          [
+            `Shell guard: hazard ${after.id} retired by operator confirmation (${operatorIdentity()}, ${new Date().toISOString()}).`,
+            `Confirmed: shutdown of the affected set (${affected}) and partial-state review. This is operator attestation, not machine-verified cleanup.`,
+            "Conflicting shell work in that workspace is re-admitted under normal policy; authorization, inherited, executor-health and unrelated hazards remain enforced.",
+          ].join("\n"),
+          "info",
+        );
+        return;
+      }
       const resolved = shellGuardLimitsFor(ctx as any);
       const runtime = ensureShellGuard(ctx as ExtensionContext);
       const snapshot = runtime.snapshot();
       const restrictions = runtime.restrictions();
       const reliability = runtime.reliability();
+      const resolvedRecently = runtime.resolutions().slice(-3);
       ctx.ui.notify(
         [
           `Shell guard: ${describeShellLimits(resolved.config)}`,
@@ -11923,13 +12130,49 @@ export default function workflowExtension(
           `  exhausted: ${snapshot.exhaustedOperations.length > 0 ? snapshot.exhaustedOperations.slice(0, 5).join(", ") : "none"}`,
           `  cleanup states: ${snapshot.cleanup.length > 0 ? snapshot.cleanup.slice(-5).join(", ") : "none"}`,
           restrictions.length > 0
-            ? `  restrictions: ${restrictions
-                .slice(0, 5)
-                .map((r) => `${r.provenance}:${r.scope}`)
-                .join(", ")}`
+            ? [
+                `  outstanding hazards (${restrictions.length}):`,
+                ...restrictions.slice(0, 6).map((r) => {
+                  const age = Math.max(
+                    0,
+                    Math.round((Date.now() - (r.at ?? Date.now())) / 1000),
+                  );
+                  const trigger =
+                    r.provenance === "unconfirmed-cleanup"
+                      ? "cleanup could not be confirmed after a cancelled/timed-out call"
+                      : r.provenance === "executor-health"
+                        ? "shell executor reported unavailable"
+                        : r.provenance === "legacy-unknown"
+                          ? "opaque legacy quarantine record"
+                          : "explicit authorization";
+                  const scopeBits = [
+                    r.scope,
+                    r.workspaceId ? `ws ${path.basename(r.workspaceId) || r.workspaceId}` : "",
+                    r.shellFamily ?? "any-family",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  const affected = r.invocationId
+                    ? `call ${r.invocationId}`
+                    : "aggregate: possibly several coalesced calls";
+                  const next =
+                    r.provenance === "authorization" ||
+                    r.provenance === "inherited-authorization"
+                      ? "none (policy-enforced; not reconcilable here)"
+                      : r.origin === "inherited"
+                        ? "reconcile in the parent session (children cannot release a parent block)"
+                        : `/shell-guard reconcile ${r.id} (first recheck independently, without starting a guarded shell)`;
+                  return `    ${r.id} · ${r.provenance} · ${scopeBits} · age ${age}s · trigger: ${trigger} · affected: ${affected} · next: ${next}`;
+                }),
+              ].join("\n")
             : "  restrictions: none",
-          reliability.restrictions.length > 0
-            ? `  active restriction: ${reliability.restrictions[0]!.reason} (${reliability.restrictions[0]!.provenance})`
+          resolvedRecently.length > 0
+            ? `  recently retired: ${resolvedRecently
+                .map(
+                  (res) =>
+                    `${res.hazardId} (${res.kind}${res.confirmedBy ? ` by ${res.confirmedBy}` : ""})`,
+                )
+                .join(", ")}`
             : "  recovery: operation-scoped; two unrelated timeouts never disable shell",
           `  covers: bash, powershell, explorer shells, review_bash`,
         ].join("\n"),
@@ -16350,6 +16593,9 @@ export default function workflowExtension(
     rowRef?: string;
     beforeDigest?: string | null;
     beforeFingerprint?: string | null;
+    beforeFingerprintCoverage?: "complete" | "incomplete";
+    beforeFingerprintReason?: string;
+    beforeBaseline?: AttemptBaseline;
   }
   let buildEvidenceCalls: Map<string, PendingEvidenceCall> | null = null;
   let buildEvidenceObserved: EvidenceObservation[] = [];
@@ -16727,8 +16973,15 @@ export default function workflowExtension(
     };
   }
 
-  /** Bounded, policy-guarded content fingerprint of task-relevant files. */
-  function workspaceFingerprint(cwd: string, ctx: any): string | null {
+  /** Bounded, policy-guarded content fingerprint with EXPLICIT coverage. */
+  function workspaceFingerprintCoverage(
+    cwd: string,
+    ctx: any,
+  ): {
+    fingerprint: string | null;
+    coverage: "complete" | "incomplete";
+    reason?: string;
+  } {
     try {
       const root = fs.realpathSync.native(cwd);
       const ignored = new Set([
@@ -16743,6 +16996,7 @@ export default function workflowExtension(
         ".cache",
       ]);
       const files: string[] = [];
+      let truncated = false;
       const walk = (dir: string, relDir: string): boolean => {
         const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
           a.name.localeCompare(b.name),
@@ -16754,26 +17008,84 @@ export default function workflowExtension(
           if (entry.isDirectory()) {
             if (!walk(abs, rel)) return false;
           } else if (entry.isFile() && !entry.isSymbolicLink()) {
-            if (files.length >= 400) return false;
+            if (files.length >= 400) {
+              truncated = true;
+              return false;
+            }
             files.push(rel);
           }
         }
         return true;
       };
-      if (!walk(root, "")) return null;
+      if (!walk(root, "")) {
+        return {
+          fingerprint: null,
+          coverage: "incomplete",
+          reason: truncated
+            ? "the workspace exceeds the bounded 400-file content scan"
+            : "the bounded workspace scan could not complete",
+        };
+      }
       const hash = createHash("sha256");
+      let unreadable = 0;
       for (const rel of files) {
         const read = safeEvidenceRead(rel, cwd, ctx);
-        if (!read) continue;
+        if (!read) {
+          // A relevant file the guard could not read is INCOMPLETE coverage,
+          // never a silently-skipped no-change.
+          unreadable += 1;
+          continue;
+        }
         hash.update(rel);
         hash.update("\0");
         hash.update(read.bytes);
         hash.update("\0");
       }
-      return hash.digest("hex").slice(0, 32);
+      const fingerprint = hash.digest("hex").slice(0, 32);
+      if (unreadable > 0) {
+        return {
+          fingerprint,
+          coverage: "incomplete",
+          reason: `${unreadable} relevant file(s) could not be read within policy`,
+        };
+      }
+      return { fingerprint, coverage: "complete" };
     } catch (_e) {
       void _e;
-      return null;
+      return {
+        fingerprint: null,
+        coverage: "incomplete",
+        reason: "the bounded workspace scan failed",
+      };
+    }
+  }
+
+  /** Bounded, policy-guarded content fingerprint of task-relevant files. */
+  function workspaceFingerprint(cwd: string, ctx: any): string | null {
+    return workspaceFingerprintCoverage(cwd, ctx).fingerprint;
+  }
+
+  /**
+   * Policy-guarded git baseline for an ARMED direct build (step 9): a bound
+   * check in a large repository is compared against the bounded dirty-set
+   * baseline, not a full-tree content walk. Non-git roots stay `undefined`
+   * and fall back to the coverage-aware bounded fingerprint.
+   */
+  function captureBuildBaseline(cwd: string): AttemptBaseline | undefined {
+    try {
+      const top = runEvidenceGitSync(["rev-parse", "--show-toplevel"], cwd);
+      if (!top.ok) return undefined;
+      const root = top.stdout.trim();
+      if (!root) return undefined;
+      return captureAttemptBaseline({
+        root,
+        kind: "git",
+        runGit: (args, stdin) => runEvidenceGitSync([...args], root, stdin),
+        isPathAllowed: resolveBaselinePathGuard(root),
+      });
+    } catch (_e) {
+      void _e;
+      return undefined;
     }
   }
 
@@ -16964,7 +17276,20 @@ export default function workflowExtension(
     if (toolName === "bash" || toolName === "powershell") {
       const command = String(input?.command ?? "");
       const mutation = classifyShellMutation(command, cwd);
-      if (buildVerification || mutation.mayWriteWorkspace) {
+      if (buildVerification) {
+        // Bound checks compare inputs against a policy-guarded git baseline
+        // when one exists (bounded even in huge repos); non-git roots use the
+        // coverage-aware bounded fingerprint.
+        const baseline = captureBuildBaseline(cwd);
+        if (baseline) {
+          entry.beforeBaseline = baseline;
+        } else {
+          const fp = workspaceFingerprintCoverage(cwd, ctx);
+          entry.beforeFingerprint = fp.fingerprint;
+          entry.beforeFingerprintCoverage = fp.coverage;
+          if (fp.reason) entry.beforeFingerprintReason = fp.reason;
+        }
+      } else if (mutation.mayWriteWorkspace) {
         entry.beforeFingerprint = workspaceFingerprint(cwd, ctx);
       }
     }
@@ -16977,6 +17302,7 @@ export default function workflowExtension(
     const input: any = (event as any)?.input ?? {};
     const action = String(input.action ?? "");
     const blocked: string[] = [];
+    let manualBlocked = false;
     if (action === "done" || action === "toggle" || action === "cancel") {
       if (input.step !== undefined && input.step !== null) {
         const ref = String(input.step);
@@ -16984,6 +17310,9 @@ export default function workflowExtension(
         if (item && !isDone(item)) {
           for (const obligation of rowGateBlockers(ref)) {
             blocked.push(`${ref}:${obligation.id} \`${obligation.command}\``);
+            if (/^manual:/i.test(String(obligation.command ?? ""))) {
+              manualBlocked = true;
+            }
           }
         }
       }
@@ -17017,8 +17346,102 @@ export default function workflowExtension(
       block: true,
       reason:
         `Verification for the approved plan is not satisfied at the current workspace revision: ${blocked.join(", ")}. ` +
-        "Run the exact declared command(s), fix any failure, and retry. Do not cancel, clear or rewrite bound rows to evade the gate; independent rows remain available.",
+        "Run the exact declared command(s), fix any failure, and retry. Run each ONE in the foreground as the exact declared command with an explicit finite timeout (recommended " +
+        recommendedCheckTimeoutSeconds() + "s); never a background/nohup launch, a polling sleep or a log tail — those are observations, never receipts. Do not cancel, clear or rewrite bound rows to evade the gate; independent rows remain available." +
+        (manualBlocked
+          ? " Requirements shown as `manual:` are human-only observations from the plan: never turn prose into a runnable command and never treat it as an implicit waiver — record the exact observed result through an approved plan revision (a WAIVED: line naming that requirement, then re-approve)."
+          : ""),
     } as any;
+  }
+
+  /**
+   * Largest policy-compliant explicit timeout to RECOMMEND for a known long
+   * check (step 8). Respects the effective maximum, inherited limits and the
+   * hard cap; never lowers a user default; advice only, never a rewrite.
+   */
+  function recommendedCheckTimeoutSeconds(): number {
+    try {
+      const limits = shellGuardLimitsFor(
+        currentSessionCtx ?? shellGuardCtx,
+      ).config;
+      return Math.min(300, limits.maxTimeoutSeconds);
+    } catch {
+      return 120;
+    }
+  }
+
+  /**
+   * Step 8: append the foreground/finite execution rule wherever exact
+   * outstanding commands are shown, so correct shape and correct execution
+   * are taught together.
+   */
+  function withVerificationRunHint(described: string): string {
+    if (!described) return described;
+    return `${described} — run each ONE as the exact foreground command with an explicit finite timeout (recommended ${recommendedCheckTimeoutSeconds()}s); no background launches, polling sleeps or log-tail receipts`;
+  }
+
+  /** Bounded list of the exact commands still outstanding, for refusals. */
+  function pendingCheckCommandsHint(): string {
+    try {
+      if (!buildVerification) return "the plan's declared check";
+      const passed = new Set(
+        (buildVerification.receipts ?? [])
+          .filter((r: any) => r.passed === true)
+          .map((r: any) => String(r.obligationId ?? "")),
+      );
+      const open = (buildVerification.obligations ?? [])
+        .filter((o: any) => !passed.has(String(o.id)))
+        .slice(0, 3)
+        .map((o: any) => `\`${o.command}\``)
+        .join(" · ");
+      return open || "the plan's declared check";
+    } catch {
+      return "the plan's declared check";
+    }
+  }
+
+  /**
+   * Reliably-identified detached verification wrappers are refused BEFORE
+   * launch while a plan with declared checks is armed (incident A: a nohup +
+   * background-subshell retry returned success for the LAUNCHER, then two
+   * polling sleeps were cancelled and created the durable hazard). Only
+   * high-confidence shapes refuse: a background launcher/job combined with a
+   * check-like command. Foreground exact commands are never affected.
+   */
+  function refuseDetachedVerification(input: {
+    command: string;
+    toolName: string;
+  }): { reason: string } | undefined {
+    try {
+      if (!buildVerification || !buildContinuation.isArmed()) return undefined;
+      const command = String(input.command ?? "");
+      if (!command) return undefined;
+      // Strip quoted spans first: a `&` inside quotes (echo "Tom & Jerry")
+      // is data, not job control.
+      const structural = command
+        .replace(/"[^"\n]*"|'[^'\n]*'/g, '""')
+        .replace(/\n/g, " ");
+      const launcher =
+        /(^|[\s;&|(])(?:nohup|setsid|disown)\b/i.test(structural) ||
+        /(^|[\s;&|(])(?:start-process|start)\s+\/b\b/i.test(structural) ||
+        // a trailing bare &, or a backgrounded job feeding a wait/poll tail
+        /(?:^|[^&>])&\s*(?:$|[;)])/.test(structural) ||
+        /(?:^|[^&>])&\s*(?:sleep|wait|tail|grep|cat|ping)\b/i.test(structural);
+      if (!launcher) return undefined;
+      const checkLike =
+        /\b(?:npm|pnpm|yarn|bun)\s+(?:[^&|;]*\b(?:test|check|build|lint|typecheck)\b)|\bnode\s+--test\b|\b(?:pytest|vitest|jest|playwright)\b|\bcargo\s+(?:test|clippy)\b|\bmake\s+test\b|\b(?:npm|pnpm|yarn)\s+run\b/i.test(
+          command,
+        );
+      if (!checkLike) return undefined;
+      return {
+        reason:
+          `shell guard: detached verification wrapper refused before launch — nothing started. ` +
+          `A background launch reports the LAUNCHER only; its success, a polling sleep, a log tail or a trailing echo can never become a verification receipt. ` +
+          `Run one exact declared check in the FOREGROUND with an explicit finite timeout (recommended ${recommendedCheckTimeoutSeconds()}s): ${pendingCheckCommandsHint()}.`,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   function shellReliabilityDraft(): string | null {
@@ -17031,6 +17454,17 @@ export default function workflowExtension(
           `${rel.exhaustedOperations.length} shell operation(s) exhausted; independent shell commands remain available`,
         );
       }
+      // One bounded recommendation for the NEXT long check: explicit,
+      // finite, policy-compliant. User defaults, explicit shorter limits,
+      // inherited limits and the hard cap are all preserved (this is advice
+      // on a NEW call, never a rewrite of an existing one).
+      const recommended = recommendedCheckTimeoutSeconds();
+      const limits = shellGuardLimitsFor(currentSessionCtx ?? shellGuardCtx).config;
+      if (limits.defaultTimeoutSeconds < recommended) {
+        parts.push(
+          `for a known long check, pass an explicit finite timeout up to ${recommended}s on the exact foreground command`,
+        );
+      }
       if (rel.lastOutcome === "timeout") {
         parts.push(
           `last shell outcome timeout (cleanup ${rel.lastCleanup ?? "unknown"})${
@@ -17038,6 +17472,10 @@ export default function workflowExtension(
               ? `; a justified bounded retry after reconciliation may use timeout ${rel.lastSuggestedTimeoutSeconds}s`
               : "; no further escalation is available for that operation"
           }`,
+        );
+      } else if (rel.lastOutcome === "guard-refused") {
+        parts.push(
+          "the guard refused a conflicting shell operation before launch (a refusal is a policy decision, not an executor failure and never a receipt)",
         );
       } else if (
         rel.lastOutcome === "user-cancelled" ||
@@ -17053,7 +17491,7 @@ export default function workflowExtension(
           ...new Set(rel.restrictions.map((r) => r.provenance)),
         ].join(", ");
         parts.push(
-          `${rel.restrictions.length} active shell restriction(s) (${provenances})`,
+          `${rel.restrictions.length} active shell restriction(s) (${provenances}); inspect with /shell-guard status — each cleanup hazard retires via /shell-guard reconcile <id> after independent verification`,
         );
       }
       return parts.length > 0 ? parts.join("; ") : null;
@@ -17122,10 +17560,12 @@ export default function workflowExtension(
       ...planWideGateBlockers(),
     ];
     const verification = openAll.length
-      ? describeOpenVerification(openAll, {
-          dispositions: summary?.dispositions,
-          totalOpen: summary?.open.length,
-        })
+      ? withVerificationRunHint(
+          describeOpenVerification(openAll, {
+            dispositions: summary?.dispositions,
+            totalOpen: summary?.open.length,
+          }),
+        )
       : null;
     disarmBuildContinuation(reason);
     if (buildPauseNoticeShown) return;
@@ -39607,12 +40047,21 @@ export default function workflowExtension(
     }
   });
 
-  // Shell hang guard: a native deadline is surfaced in the result text. The
-  // guard appends per-call guidance; the request budget resets on a new prompt.
+  // Shell hang guard: classify the result exactly once per invocation here.
+  // A cancelled native deadline arrives as an error result; the guard appends
+  // per-call guidance and persists durable guard state when it changed.
+  // (The previous duplicate `observeResult` in the custody handler below is
+  // consolidated into this single wired path; handler order is preserved.)
   pi.on("tool_result", async (event, ctx) => {
     try {
       const guard = ensureShellGuard(ctx as ExtensionContext);
-      return guard.observeResult(event as any) as any;
+      const patch = guard.observeResult(event as any) as any;
+      if (guard.stateVersion() !== lastPersistedShellGuardVersion) {
+        lastPersistedShellGuardVersion = guard.stateVersion();
+        persistState();
+        flushShellHazardResolutions();
+      }
+      return patch;
     } catch (_e) {
       void _e;
       return undefined;
@@ -39621,22 +40070,11 @@ export default function workflowExtension(
 
   // Release a write-custody reservation on the tool's own result as well as on
   // the execution-end event, so a host that only emits one of them cannot leak
-  // a reservation into the next call.
-  pi.on("tool_result", async (event, ctx) => {
+  // a reservation into the next call. Guard observation happens only in the
+  // handler above; a reservation release never re-observes or re-finalizes.
+  pi.on("tool_result", async (event) => {
     const callId = String((event as any)?.toolCallId ?? "");
     if (callId) custodyFence.release(callId);
-    try {
-      const guard = ensureShellGuard(ctx as ExtensionContext);
-      const patch = guard.observeResult(event as any) as any;
-      if (guard.stateVersion() !== lastPersistedShellGuardVersion) {
-        lastPersistedShellGuardVersion = guard.stateVersion();
-        persistState();
-      }
-      return patch;
-    } catch (_e) {
-      void _e;
-      return undefined;
-    }
   });
 
   // Some calls (blocked, invalid args) skip tool_result. The end event is the
@@ -39651,6 +40089,7 @@ export default function workflowExtension(
       if (guard.stateVersion() !== lastPersistedShellGuardVersion) {
         lastPersistedShellGuardVersion = guard.stateVersion();
         persistState();
+        flushShellHazardResolutions();
       }
     } catch (_e) {
       void _e;
@@ -39895,10 +40334,12 @@ export default function workflowExtension(
             ...planWideGateBlockers(),
           ];
           const verificationText = openAll.length
-            ? describeOpenVerification(openAll, {
-                dispositions: summary?.dispositions,
-                totalOpen: summary?.open.length,
-              })
+            ? withVerificationRunHint(
+                describeOpenVerification(openAll, {
+                  dispositions: summary?.dispositions,
+                  totalOpen: summary?.open.length,
+                }),
+              )
             : null;
           const head = completion.implementationComplete
             ? "Direct Build implementation complete — verification outstanding"
@@ -40651,12 +41092,14 @@ export default function workflowExtension(
       reliability: shellReliabilityDraft(),
       recoveryContext: decision.recoveryContext ?? null,
       verification:
-        describeOpenVerification([
-          ...(decision.firstOpenRef
-            ? rowGateBlockers(decision.firstOpenRef)
-            : []),
-          ...planWideGateBlockers(),
-        ]) || null,
+        withVerificationRunHint(
+          describeOpenVerification([
+            ...(decision.firstOpenRef
+              ? rowGateBlockers(decision.firstOpenRef)
+              : []),
+            ...planWideGateBlockers(),
+          ]),
+        ) || null,
     });
     return {
       entries: [
@@ -45793,24 +46236,92 @@ export default function workflowExtension(
         (shellFact?.partialEffects === "unknown" ||
           shellFact?.partialEffects === "possible"));
     const mutationUnknown =
-      mayMutateConservatively && pending.beforeFingerprint === undefined;
-    const afterFingerprint = mayMutateConservatively
-      ? workspaceFingerprint(cwd, ctx)
-      : pending.beforeFingerprint ?? null;
-    const inputChanged =
       mayMutateConservatively &&
-      !mutationUnknown &&
-      (pending.beforeFingerprint === null ||
-        afterFingerprint === null ||
-        pending.beforeFingerprint !== afterFingerprint);
-    if (mayMutateConservatively && (inputChanged || mutationUnknown)) {
-      // Conservative invalidation for a shell-mediated mutation, including a
-      // partially failed or unobservable invocation. A matched check gets a
-      // fresh input state only when its own execution left inputs unchanged.
+      pending.beforeFingerprint === undefined &&
+      pending.beforeBaseline === undefined;
+    // Explicit coverage outcome (step 9): a git-baseline delta when available,
+    // otherwise the coverage-aware fingerprint. Null NEVER implies change;
+    // incomplete coverage is its own fail-closed, actionable outcome.
+    let afterFingerprintCov:
+      | { fingerprint: string | null; coverage: "complete" | "incomplete"; reason?: string }
+      | undefined;
+    let delta: BaselineDelta | undefined;
+    let deltaFailure: string | undefined;
+    if (mayMutateConservatively && pending.beforeBaseline) {
+      try {
+        delta = collectBaselineDelta({
+          baseline: pending.beforeBaseline,
+          runGit: (args, stdin) =>
+            runEvidenceGitSync([...args], cwd, stdin),
+          isPathAllowed: resolveBaselinePathGuard(
+            pending.beforeBaseline.root || cwd,
+          ),
+        });
+      } catch (_e) {
+        void _e;
+        deltaFailure = "the bounded baseline delta comparison failed";
+      }
+    } else if (mayMutateConservatively) {
+      afterFingerprintCov = workspaceFingerprintCoverage(cwd, ctx);
+    }
+    const inputOutcome =
+      mayMutateConservatively && !mutationUnknown
+        ? classifyInputComparison({
+            ...(pending.beforeBaseline
+              ? { baselineKind: pending.beforeBaseline.kind }
+              : {}),
+            ...(pending.beforeBaseline
+              ? delta
+                ? {
+                    deltaAvailable: delta.available,
+                    deltaComplete: delta.coverage?.complete,
+                    changedPathCount:
+                      (delta.changedPaths?.length ?? 0) +
+                      (delta.committedPaths?.length ?? 0),
+                    ...(delta.available === false ||
+                    delta.coverage?.complete === false
+                      ? {
+                          deltaReason:
+                            delta.reason ??
+                            ((delta.coverage?.reasons ?? []).join("; ") ||
+                              undefined),
+                        }
+                      : {}),
+                  }
+                : {
+                    deltaAvailable: false,
+                    deltaReason: deltaFailure,
+                  }
+              : {}),
+            fingerprintBefore: pending.beforeFingerprint,
+            fingerprintAfter: afterFingerprintCov?.fingerprint ?? null,
+            fingerprintCoverageBefore: pending.beforeFingerprintCoverage,
+            fingerprintCoverageAfter: afterFingerprintCov?.coverage,
+            ...(pending.beforeFingerprintReason
+              ? { fingerprintIncompleteReason: pending.beforeFingerprintReason }
+              : {}),
+            ...(afterFingerprintCov?.reason
+              ? { fingerprintIncompleteReason: afterFingerprintCov.reason }
+              : {}),
+          })
+        : null;
+    const inputChanged = inputOutcome?.result === "changed";
+    const coverageIncomplete = inputOutcome?.result === "incomplete";
+    if (
+      mayMutateConservatively &&
+      (inputChanged || coverageIncomplete || mutationUnknown)
+    ) {
+      // Conservative invalidation with an HONEST label: a proven input change,
+      // an incomplete coverage window, or an unobservable invocation each
+      // bump the workspace revision with its own reason. A matched check gets
+      // a fresh input state only when its own execution left inputs
+      // verifiably unchanged.
       bumpBuildWorkspaceRevision(
         inputChanged
-          ? `fingerprint:${pending.beforeFingerprint}:${afterFingerprint}:${callId}`
-          : `shell-unknown:${command.slice(0, 80)}:${callId}`,
+          ? `inputs-changed:${(inputOutcome as { reason?: string }).reason ?? ""}:${callId}`.slice(0, 240)
+          : coverageIncomplete
+            ? `coverage-incomplete:${(inputOutcome as { reason?: string }).reason ?? ""}:${callId}`.slice(0, 240)
+            : `shell-unknown:${command.slice(0, 80)}:${callId}`,
       );
     }
 
@@ -45819,14 +46330,20 @@ export default function workflowExtension(
         (candidate) => candidate.id === match.obligation.id,
       );
       if (!matched) return undefined;
-      if (mayMutateConservatively && (inputChanged || mutationUnknown)) {
+      if (mayMutateConservatively && (inputChanged || coverageIncomplete || mutationUnknown)) {
+        const blockedKind = coverageIncomplete
+          ? "incomplete-coverage"
+          : "mutating-inputs";
         buildVerification!.blocked.add(matched.id);
-        buildEvidenceUnknown.push(`${matched.id}:mutating-inputs`);
+        buildEvidenceUnknown.push(`${matched.id}:${blockedKind}`);
         try {
           pi.appendEntry("workflow-build-verification-receipt", {
             obligationId: matched.id,
             command: matched.command,
-            blocked: "mutating-inputs",
+            blocked: blockedKind,
+            ...(inputOutcome && inputOutcome.result !== "unchanged"
+              ? { reason: inputOutcome.reason }
+              : {}),
             at: Date.now(),
           });
         } catch (_e) {

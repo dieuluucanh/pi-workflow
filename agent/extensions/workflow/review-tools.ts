@@ -65,6 +65,7 @@ import {
     type ShellGuardRecovery,
     type ShellLimits,
 } from "./shell-guard.ts";
+import { sharedShellExecSupervisor } from "./shell-exec-supervisor.ts";
 
 /** Result shape shared by every review tool. */
 export interface ReviewToolTextResult {
@@ -96,10 +97,31 @@ export interface ReviewBashDeps {
               onTrip?: (reason: string) => void;
           }
         | undefined;
+    /**
+     * Supervisor-bound execution handoff (recovery plan step 6). When
+     * present, each execute builds an inner shell definition whose
+     * operations are bound to THIS invocation via an execution-local
+     * closure (never a shared “last call” slot). Building is best-effort:
+     * undefined falls back to the unsupervised cached definition — the
+     * conservative path.
+     */
+    supervisedInner?: (
+        toolCallId: string,
+        command: string,
+    ) => { execute: (...args: unknown[]) => Promise<unknown> } | undefined;
 }
 
-/** Injectable shell-tool builder so this module is testable without the SDK. */
-export type BashToolDefinitionBuilder = (cwd: string) => {
+/**
+ * Injectable shell-tool builder so this module is testable without the SDK.
+ * The optional second argument mirrors the SDK's `BashToolOptions` (for
+ * example `{ operations }` from the execution supervisor). A builder that
+ * ignores it must keep producing a fully working definition: supervision is
+ * strictly additive and its absence is the conservative fallback.
+ */
+export type BashToolDefinitionBuilder = (
+    cwd: string,
+    options?: { operations?: unknown },
+) => {
     parameters: TSchema;
     execute: (...args: unknown[]) => Promise<unknown>;
 };
@@ -407,7 +429,14 @@ export function createReviewBashTool(
             }
 
             try {
-                const result = (await inner.execute(
+                // Supervisor-bound path first: a per-invocation definition
+                // whose operations record launch state and real settlement
+                // for exactly this tool call. Any construction failure
+                // falls back to the unsupervised cached definition.
+                const execFn =
+                    deps.supervisedInner?.(String(toolCallId), command)
+                        ?.execute ?? inner.execute;
+                const result = (await execFn(
                     toolCallId,
                     rawParams,
                     signal,
@@ -472,6 +501,23 @@ export function resolveBashToolDefinitionBuilder(
     )?.createBashToolDefinition;
     if (typeof candidate !== "function") return undefined;
     return candidate as BashToolDefinitionBuilder;
+}
+
+/**
+ * The SDK's supported local shell operations, when this SDK build exposes
+ * them. Used ONLY to wrap execution in the invocation-bound supervisor
+ * (recovery plan step 6); behavior is otherwise the SDK's own. Remote or
+ * custom backends never pass through here, so they stay unsupervised and
+ * conservative.
+ */
+export function resolveLocalShellOperations(
+    sdk: PiCodingAgentSdk | undefined,
+): (() => { exec: (command: string, cwd: string, options: unknown) => Promise<{ exitCode: number | null }> }) | undefined {
+    const candidate = (
+        sdk as { createLocalBashOperations?: unknown } | undefined
+    )?.createLocalBashOperations;
+    if (typeof candidate !== "function") return undefined;
+    return () => (candidate as (options?: unknown) => never)();
 }
 
 // ── Step 8: review_explore ───────────────────────────────────────────
@@ -1767,7 +1813,34 @@ export function createReviewTools(
 
     const bashBuilder = resolveBashToolDefinitionBuilder(sdk);
     if (bashBuilder) {
-        tools.push(createReviewBashTool(bashBuilder, deps));
+        // Step 6 supervision applies ONLY to the local SDK operations this
+        // SDK itself supports. Remote/custom/unknown backends are never
+        // wrapped; they stay conservative and unattested.
+        const localOps = resolveLocalShellOperations(sdk);
+        const supervisor = sharedShellExecSupervisor();
+        const supervisedInner = localOps
+            ? (toolCallId: string, command: string) => {
+                  try {
+                      const handoff = supervisor.begin({
+                          toolCallId,
+                          workspaceId: deps.cwd,
+                          command,
+                      });
+                      const definition = bashBuilder(deps.cwd, {
+                          operations: handoff.operations(localOps()),
+                      });
+                      return { execute: definition.execute };
+                  } catch {
+                      return undefined;
+                  }
+              }
+            : undefined;
+        tools.push(
+            createReviewBashTool(bashBuilder, {
+                ...deps,
+                supervisedInner,
+            }),
+        );
     } else {
         unavailable.push("review_bash (createBashToolDefinition unavailable)");
     }

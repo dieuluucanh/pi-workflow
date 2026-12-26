@@ -551,3 +551,91 @@ export function describeOpenVerification(
   }
   return rendered;
 }
+
+// ── Step 9: explicit coverage outcomes for bound-check input comparison ─
+
+/**
+ * Outcome of comparing the workspace inputs around one bound check.
+ *
+ * `changed` is a REAL input change (fail closed, re-run the check).
+ * `incomplete` means the bounded comparison could not observe enough to
+ * certify anything (fail closed too, but with a distinct, actionable reason —
+ * never silently reported as a change, and never as an unchanged pass).
+ */
+export type InputCoverageOutcome =
+  | { result: "unchanged" }
+  | { result: "changed"; reason: string }
+  | { result: "incomplete"; reason: string };
+
+export interface InputComparisonObservation {
+  /** Baseline kind observed before the call (git baseline preferred). */
+  baselineKind?: "git" | "plain" | "unavailable";
+  /** The git-baseline delta comparison produced a usable result. */
+  deltaAvailable?: boolean;
+  /** The delta covered everything it claimed (no truncation/unreadables). */
+  deltaComplete?: boolean;
+  /** Paths attributed to this window (changed + committed), bounded. */
+  changedPathCount?: number;
+  /** Safe reason when the delta was unavailable or incomplete. */
+  deltaReason?: string;
+  fingerprintBefore?: string | null;
+  fingerprintAfter?: string | null;
+  fingerprintCoverageBefore?: "complete" | "incomplete";
+  fingerprintCoverageAfter?: "complete" | "incomplete";
+  fingerprintIncompleteReason?: string;
+}
+
+/**
+ * Classify one before/after input observation WITHOUT the null-as-change
+ * shortcut: a bounded scan that could not complete is reported as
+ * `incomplete` with its reason, a proven delta over the union of baseline
+ * and final dirty paths decides `changed`/`unchanged`, and either form of
+ * uncertainty fails closed as its own distinct outcome.
+ */
+export function classifyInputComparison(
+  input: InputComparisonObservation,
+): InputCoverageOutcome {
+  if (input.baselineKind === "git") {
+    if (input.deltaAvailable === false) {
+      return {
+        result: "incomplete",
+        reason:
+          input.deltaReason ??
+          "the bounded git baseline comparison could not complete",
+      };
+    }
+    if (input.deltaComplete === false) {
+      return {
+        result: "incomplete",
+        reason:
+          input.deltaReason ??
+          "the git baseline coverage was truncated or contained unreadable paths",
+      };
+    }
+    const n = Math.max(input.changedPathCount ?? 0, 0);
+    return n > 0
+      ? { result: "changed", reason: `${n} input path(s) changed in this window` }
+      : { result: "unchanged" };
+  }
+  // Plain (non-git) root: bounded content fingerprint with explicit coverage.
+  if (
+    input.fingerprintCoverageBefore === "incomplete" ||
+    input.fingerprintCoverageAfter === "incomplete"
+  ) {
+    return {
+      result: "incomplete",
+      reason:
+        input.fingerprintIncompleteReason ??
+        "the bounded workspace scan could not cover every relevant input",
+    };
+  }
+  if (input.fingerprintBefore == null || input.fingerprintAfter == null) {
+    return {
+      result: "incomplete",
+      reason: "no bounded input fingerprint is available for this workspace",
+    };
+  }
+  return input.fingerprintBefore === input.fingerprintAfter
+    ? { result: "unchanged" }
+    : { result: "changed", reason: "workspace inputs changed during this call" };
+}

@@ -370,6 +370,47 @@
         "id": "mistral-5-nano",
         "thinking": "medium"
       }
+    },
+    {
+      "name": "ai-z8/qwen38-fn",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "qwen38-flash-next",
+        "thinking": "medium"
+      }
     }
   ]
 }

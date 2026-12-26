@@ -380,7 +380,7 @@ test(
         assert.ok(
           facts.some(
             (fact: any) =>
-              fact.outcome === "unknown" &&
+              fact.outcome === "guard-refused" &&
               fact.invocationId !== undefined &&
               guardEntries.some(
                 (entry: any) =>
@@ -388,7 +388,7 @@ test(
                   entry.data?.invocationId === fact.invocationId,
               ),
           ),
-          "the fourth unchanged attempt was refused before launch, without a duplicate timeout",
+          "the fourth unchanged attempt was refused before launch (guard-refused), without a duplicate timeout",
         );
         assert.ok(
           facts.some((fact: any) => fact.outcome === "success"),

@@ -417,6 +417,7 @@ export type ShellOutcome =
   | "empty-probe"
   | "permission-denied"
   | "user-cancelled"
+  | "guard-refused"
   | "executor-unavailable"
   | "unknown";
 
@@ -434,6 +435,17 @@ export interface ShellExecutionFact {
   durationMs?: number;
   launched: boolean | "unknown";
   cancellationRequested: boolean | "unknown";
+  /**
+   * Cause of a requested cancellation, recorded ONLY when an observation
+   * supports it: a settled native deadline is `timeout`; a bare abort event
+   * is `unknown` (the host does not say who pressed what). A human stop is
+   * recorded as `human` only when the host attests it.
+   */
+  cancellationSource?: "human" | "host" | "timeout" | "unknown";
+  /** Which observation class produced this fact (never printed output alone). */
+  evidenceSource?: "structured" | "event" | "text" | "host" | "none";
+  /** Conservative write-risk computed at admission for this invocation. */
+  effectRisk?: "none" | "possible" | "unknown";
   cleanup: CleanupState;
   partialEffects: "none" | "possible" | "unknown";
   outcomeDigest?: string;
@@ -455,6 +467,7 @@ export interface ShellOutcomeClassification {
   cleanup: CleanupState;
   partialEffects: "none" | "possible" | "unknown";
   cancellationRequested: boolean | "unknown";
+  cancellationSource?: "human" | "host" | "timeout" | "unknown";
   launched: boolean | "unknown";
   source: "structured" | "text" | "event" | "none";
 }
@@ -540,11 +553,14 @@ export function classifyShellOutcome(
     };
   }
   if (observation.aborted === true) {
+    // A bare abort request proves a cancellation was requested; it proves
+    // NOTHING about who requested it or whether the tree terminated.
     return {
       outcome: "user-cancelled",
       cleanup: "unknown",
       partialEffects: "unknown",
       cancellationRequested: true,
+      cancellationSource: "unknown",
       launched: observation.launched ?? true,
       source: "event",
     };
@@ -583,7 +599,7 @@ export function classifyShellOutcome(
       source: "text",
     };
   }
-  if (/\b(refused|permission denied|not permitted|EACCES|EPERM)\b/i.test(text)) {
+  if (/\b(permission denied|not permitted|EACCES|EPERM)\b/i.test(text)) {
     return {
       outcome: "permission-denied",
       cleanup: "not-launched",
@@ -593,12 +609,16 @@ export function classifyShellOutcome(
       source: "text",
     };
   }
-  if (/\b(Command aborted|aborted)\b/i.test(text) && !/timed out/i.test(text)) {
+  // Text fallbacks are reachable ONLY for error results (the success branch
+  // above returns first) and only for well-defined host status suffixes.
+  // Printed output can never produce a positive cleanup claim.
+  if (/\bCommand aborted\b/.test(text) && !/timed out/i.test(text)) {
     return {
       outcome: "user-cancelled",
       cleanup: "unknown",
       partialEffects: "unknown",
       cancellationRequested: true,
+      cancellationSource: "unknown",
       launched: observation.launched ?? true,
       source: "text",
     };
@@ -616,12 +636,16 @@ export function classifyShellOutcome(
       cleanup: confirmed ? "confirmed" : "unknown",
       partialEffects: "unknown",
       cancellationRequested: true,
+      cancellationSource: "timeout",
       launched: observation.launched ?? true,
       source: "text",
     };
   }
   if (
-    /No bash shell found|No PowerShell executable|ENOENT|Working directory does not exist|executor unavailable|spawn .* ENOENT/i.test(
+    // Only the host's own executor-availability failures qualify. An
+    // application-level `ENOENT` inside program output is an ordinary
+    // program failure, not proof that the shell executor is broken.
+    /No bash shell found|No PowerShell executable|Working directory does not exist|executor unavailable|spawn .* ENOENT/i.test(
       text,
     )
   ) {
@@ -672,6 +696,21 @@ export interface ShellRestriction {
   at: number;
   /** True for a positively identified old two-strike reliability latch. */
   migratableReliability?: boolean;
+  /**
+   * The invocation that created this hazard. A cleanup hazard without one is
+   * a legacy aggregate: it may represent several coalesced calls and can only
+   * be retired by explicit, scoped operator evidence — never by proving one
+   * arbitrary teardown.
+   */
+  invocationId?: string;
+  /** Owning execution identity (one guard runtime instance). */
+  executionId?: string;
+  /** Owning session identity when the host supplies one. */
+  sessionId?: string;
+  /** How this record came to exist in this runtime. */
+  origin?: "observed" | "restored" | "inherited" | "legacy";
+  /** Durable supervisor reference when a supervisor proved ownership. */
+  supervisorRef?: string;
 }
 
 export interface ShellOperationSnapshot {
@@ -746,6 +785,11 @@ export interface ShellRestrictionInput {
   commandHash?: string;
   at?: number;
   migratableReliability?: boolean;
+  invocationId?: string;
+  executionId?: string;
+  sessionId?: string;
+  origin?: ShellRestriction["origin"];
+  supervisorRef?: string;
   id?: string;
 }
 
@@ -754,6 +798,50 @@ export interface ShellGuardPersistedStateV2 {
   workspaceId: string;
   restrictions: ShellRestriction[];
   operations: ShellOperationSnapshot[];
+  savedAt: number;
+}
+
+/**
+ * Durable resolution record for a retired hazard. Keyed by the exact owner
+ * (workspace) and hazard (unique id, plus the invocation binding when one
+ * exists), so a stale snapshot cannot resurrect it — and because ids are
+ * never reused (watermark), a stale record can never clear a newer hazard.
+ */
+export interface ShellHazardResolution {
+  hazardId: string;
+  provenance: ShellRestrictionProvenance;
+  workspaceId?: string;
+  invocationId?: string;
+  at: number;
+  kind: "supervisor-proof" | "operator-confirmation" | "legacy-resolve";
+  /** Bounded digest of the typed evidence; never the raw evidence. */
+  evidenceDigest: string;
+  /** Trusted interactive operator identity (operator confirmations only). */
+  confirmedBy?: string;
+}
+
+/** Single-use, typed host evidence for retiring one exact hazard. */
+export interface ShellHazardEvidence {
+  kind: "supervisor-proof" | "operator-confirmation";
+  hazardId: string;
+  workspaceId: string;
+  at: number;
+  /** Opaque single-use nonce minted by the trusted host surface. */
+  nonce: string;
+  /** Required for supervisor-proof: the supervisor ownership reference. */
+  supervisorRef?: string;
+  /** Required for operator-confirmation: trusted operator identity. */
+  confirmedBy?: string;
+}
+
+export interface ShellGuardPersistedStateV3 {
+  version: 3;
+  workspaceId: string;
+  restrictions: ShellRestriction[];
+  operations: ShellOperationSnapshot[];
+  resolutions: ShellHazardResolution[];
+  /** Highest hazard id ever minted/restored; ids are never reused. */
+  restrictionWatermark: number;
   savedAt: number;
 }
 
@@ -772,6 +860,29 @@ export interface ShellGuardRecovery {
   }): void;
   addRestriction(input: ShellRestrictionInput): ShellRestriction;
   resolveRestriction(id: string, evidence: string): boolean;
+  /**
+   * Retire one exact hazard with validated, typed, SINGLE-USE host
+   * evidence. Free-form model text can never resolve a hazard through this
+   * path; the legacy string-evidence resolver remains only for
+   * non-hazard bookkeeping and is itself protected by durable records.
+   */
+  resolveHazardWithEvidence(evidence: ShellHazardEvidence): {
+    ok: boolean;
+    reason?: string;
+    retired?: ShellRestriction;
+  };
+  resolutions(): ShellHazardResolution[];
+  /** Adopt durable resolution records from an out-of-band store. */
+  adoptResolutions(records: unknown): number;
+  /**
+   * Retire the cleanup hazard owned by exactly one invocation. Returns the
+   * retired restriction, or undefined when no invocation-owned hazard
+   * matches (a legacy aggregate never matches).
+   */
+  resolveCleanupForInvocation(
+    invocationId: string,
+    evidence: string,
+  ): ShellRestriction | undefined;
   restrictions(): ShellRestriction[];
   restrictionFor(input: {
     workspaceId?: string;
@@ -793,8 +904,9 @@ export interface ShellGuardRecovery {
     exhaustedOperations: string[];
     restrictions: number;
     cleanup: CleanupState[];
+    resolutions?: number;
   };
-  exportState(workspaceId: string, now?: number): ShellGuardPersistedStateV2;
+  exportState(workspaceId: string, now?: number): ShellGuardPersistedStateV3;
   restoreState(state: unknown, workspaceId: string): void;
 }
 
@@ -809,6 +921,18 @@ const MAX_SEEN_INPUTS = 8;
 const MAX_TOTAL_FAILURES = 1_000;
 const MAX_RECOVERY_SUGGESTIONS = 2;
 const MAX_RESTRICTIONS = 64;
+/** Synthetic conservative block retained under capacity overflow. */
+export const OVERFLOW_RESTRICTION_ID = "overflow";
+
+function syncRestrictionSeq(
+  id: string,
+  current: number,
+): number {
+  const m = /^r(\d+)$/.exec(id);
+  if (!m) return current;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > current ? n : current;
+}
 
 function isTimeoutAtMax(
   timeoutSeconds: number | undefined,
@@ -856,6 +980,41 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
   const restrictions: ShellRestriction[] = [];
   let failures: ShellGuardFailure[] = [];
   let restrictionSeq = 0;
+  // Durable resolution records (step 4): a retired hazard's exact identity
+  // is remembered so a stale snapshot cannot resurrect it. Ids are never
+  // reused (restrictionSeq is a watermark), so a stale record can never
+  // clear a newer hazard either.
+  const MAX_RESOLUTIONS = 256;
+  const resolvedHazards: ShellHazardResolution[] = [];
+  const consumedNonces = new Set<string>();
+
+  const resolutionForId = (hazardId: string): ShellHazardResolution | undefined =>
+    resolvedHazards.find((res) => res.hazardId === hazardId);
+
+  const pushResolution = (res: ShellHazardResolution): void => {
+    if (resolvedHazards.some((r) => r.hazardId === res.hazardId)) return;
+    resolvedHazards.push(res);
+    while (resolvedHazards.length > MAX_RESOLUTIONS) resolvedHazards.shift();
+  };
+
+  const isSupersededByResolution = (input: {
+    id?: string;
+    provenance: ShellRestrictionProvenance;
+    workspaceId?: string;
+    invocationId?: string;
+  }): boolean => {
+    if (!input.id) return false;
+    const res = resolutionForId(input.id);
+    if (!res) return false;
+    if (res.provenance !== input.provenance) return false;
+    if (res.workspaceId && input.workspaceId && res.workspaceId !== input.workspaceId) {
+      return false;
+    }
+    if (res.invocationId && input.invocationId && res.invocationId !== input.invocationId) {
+      return false;
+    }
+    return true;
+  };
 
   function touchOperation(snapshot: ShellOperationSnapshot): void {
     operations.delete(snapshot.key);
@@ -932,8 +1091,14 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
       if (r.provenance === "unconfirmed-cleanup") {
         // Unknown-cleanup hazards restrict conflicting (mutating) operations
         // on the affected workspace; independent read-only diagnostics stay
-        // available.
+        // available. Shared workspace effects are matched ACROSS tool
+        // families: a bash-tree hazard must not let a PowerShell writer
+        // start beside it.
         if (input.mutating !== true) return false;
+        if (r.workspaceId && input.workspaceId && r.workspaceId !== input.workspaceId) {
+          return false;
+        }
+        return true;
       }
       if (r.workspaceId && input.workspaceId && r.workspaceId !== input.workspaceId) {
         return false;
@@ -959,17 +1124,82 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
 
     addRestriction(input) {
       const at = typeof input.at === "number" ? input.at : Date.now();
-      const existing = restrictions.find(
-        (r) =>
+      // Identity dedup. Two independent invocations are two hazards even
+      // when provenance/scope/reason/workspace match exactly; proving one
+      // teardown must never silently clear the other. Dedup is limited to:
+      //  1. the exact durable id (re-admitting a persisted record),
+      //  2. the same bound invocation (re-observing one invocation),
+      //  3. the identical identity-less durable aggregate (legacy quarantine
+      //     or inherited record: no invocation exists, so the full durable
+      //     identity including its recorded reason IS the record).
+      const existing = restrictions.find((r) => {
+        if (
+          input.id &&
+          r.id === input.id &&
+          r.provenance === input.provenance &&
+          (r.workspaceId ?? "") === (input.workspaceId ?? "")
+        ) {
+          return true;
+        }
+        if (
+          input.invocationId &&
+          r.invocationId === input.invocationId &&
+          r.provenance === input.provenance
+        ) {
+          return true;
+        }
+        return (
+          !input.invocationId &&
+          !input.id &&
           r.provenance === input.provenance &&
           r.scope === (input.scope ?? (input.operationKey ? "operation" : "capability")) &&
-          r.reason === input.reason &&
           (r.workspaceId ?? "") === (input.workspaceId ?? "") &&
-          (r.operationKey ?? "") === (input.operationKey ?? ""),
-      );
+          (r.operationKey ?? "") === (input.operationKey ?? "") &&
+          !r.invocationId &&
+          (r.reason ?? "") === input.reason
+        );
+      });
       if (existing) return existing;
+      // A record whose exact hazard was already resolved is never resurrected
+      // by a stale snapshot or a re-adopted aggregate.
+      if (
+        isSupersededByResolution({
+          id: input.id,
+          provenance: input.provenance,
+          workspaceId: input.workspaceId,
+          invocationId: input.invocationId,
+        })
+      ) {
+        const projected: ShellRestriction = {
+          id: input.id!,
+          provenance: input.provenance,
+          reason: input.reason.slice(0, 400),
+          scope: input.scope ?? (input.operationKey ? "operation" : "capability"),
+          at: at,
+          origin: input.origin,
+        };
+        return projected;
+      }
+      const legacyAggregate =
+        input.provenance === "unconfirmed-cleanup" && !input.invocationId;
+      // A requested id is honored only while free AND not previously
+      // resolved; otherwise a fresh unique id is minted past the watermark.
+      const requestedId =
+        input.id &&
+        !restrictions.some((r) => r.id === input.id) &&
+        !resolutionForId(input.id)
+          ? input.id
+          : undefined;
       const restriction: ShellRestriction = {
-        id: input.id ?? `r${++restrictionSeq}`,
+        id: (() => {
+          if (requestedId) {
+            restrictionSeq = syncRestrictionSeq(requestedId, restrictionSeq);
+            return requestedId;
+          }
+          let candidate = `r${++restrictionSeq}`;
+          while (resolutionForId(candidate)) candidate = `r${++restrictionSeq}`;
+          return candidate;
+        })(),
         provenance: input.provenance,
         reason: input.reason.slice(0, 400),
         scope: input.scope ?? (input.operationKey ? "operation" : "capability"),
@@ -979,9 +1209,59 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
         ...(input.commandHash ? { commandHash: input.commandHash } : {}),
         at,
         ...(input.migratableReliability ? { migratableReliability: true } : {}),
+        ...(input.invocationId ? { invocationId: input.invocationId } : {}),
+        ...(input.executionId ? { executionId: input.executionId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.origin
+          ? { origin: input.origin }
+          : legacyAggregate
+            ? { origin: "legacy" as const }
+            : {}),
+        ...(input.supervisorRef ? { supervisorRef: input.supervisorRef } : {}),
       };
       restrictions.push(restriction);
-      while (restrictions.length > MAX_RESTRICTIONS) restrictions.shift();
+      if (restrictions.length > MAX_RESTRICTIONS) {
+        // Backpressure, not silent loss: evict the oldest EVICTABLE record
+        // but collapse its unresolved ownership into one conservative
+        // overflow block for the workspace. Ownership is never dropped just
+        // because the record table is full; if only protected records
+        // remain, the NEW addition is refused instead of an eviction.
+        let guard = 0;
+        while (restrictions.length > MAX_RESTRICTIONS && guard++ < MAX_RESTRICTIONS + 2) {
+          const victimIndex = restrictions.findIndex(
+            (r) =>
+              r.provenance !== "authorization" &&
+              r.provenance !== "inherited-authorization" &&
+              r.origin !== "inherited" &&
+              r.id !== OVERFLOW_RESTRICTION_ID,
+          );
+          if (victimIndex < 0) {
+            const self = restrictions.findIndex((r) => r === restriction);
+            if (self >= 0) restrictions.splice(self, 1);
+            break;
+          }
+          const victim = restrictions.splice(victimIndex, 1)[0]!;
+          if (
+            victim.provenance === "unconfirmed-cleanup" ||
+            victim.provenance === "executor-health" ||
+            victim.provenance === "legacy-unknown"
+          ) {
+            const ws = victim.workspaceId;
+            if (!restrictions.some((r) => r.id === OVERFLOW_RESTRICTION_ID)) {
+              restrictions.unshift({
+                id: OVERFLOW_RESTRICTION_ID,
+                provenance: "legacy-unknown",
+                reason:
+                  "shell guard capacity overflow: unresolved hazard records exceeded the bounded table; a conservative workspace block is retained until an operator reconciles it",
+                scope: ws ? "workspace" : "capability",
+                ...(ws ? { workspaceId: ws } : {}),
+                at: victim.at,
+                origin: "observed",
+              });
+            }
+          }
+        }
+      }
       return restriction;
     },
 
@@ -998,8 +1278,176 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
       ) {
         return false;
       }
-      restrictions.splice(index, 1);
+      // A child runtime never releases its parent's block: a restriction the
+      // parent handed down stays enforced here even if the child "resolves"
+      // its local copy. The parent retires its own record.
+      if (restrictions[index]!.origin === "inherited") {
+        return false;
+      }
+      const [retired] = restrictions.splice(index, 1);
+      pushResolution({
+        hazardId: retired!.id,
+        provenance: retired!.provenance,
+        ...(retired!.workspaceId ? { workspaceId: retired!.workspaceId } : {}),
+        ...(retired!.invocationId ? { invocationId: retired!.invocationId } : {}),
+        at: Date.now(),
+        kind: "legacy-resolve",
+        evidenceDigest: shellTextDigest(evidence),
+      });
       return true;
+    },
+
+    resolveHazardWithEvidence(evidence) {
+      const fail = (reason: string) => ({ ok: false as const, reason });
+      if (!evidence || typeof evidence !== "object") return fail("malformed evidence");
+      const {
+        kind,
+        hazardId,
+        workspaceId,
+        at,
+        nonce,
+        supervisorRef,
+        confirmedBy,
+      } = evidence;
+      if (kind !== "supervisor-proof" && kind !== "operator-confirmation") {
+        return fail("unknown evidence kind");
+      }
+      if (typeof hazardId !== "string" || !hazardId) return fail("missing hazard id");
+      if (typeof workspaceId !== "string" || !workspaceId) return fail("missing workspace");
+      if (typeof nonce !== "string" || nonce.trim().length === 0) {
+        return fail("missing single-use nonce");
+      }
+      if (typeof at !== "number" || !Number.isFinite(at)) return fail("missing evidence time");
+      const index = restrictions.findIndex((r) => r.id === hazardId);
+      if (index < 0) return fail("no such hazard");
+      const hazard = restrictions[index]!;
+      if (
+        hazard.provenance === "authorization" ||
+        hazard.provenance === "inherited-authorization"
+      ) {
+        return fail("authorization is never resolvable by evidence");
+      }
+      if (hazard.origin === "inherited") {
+        return fail("a child cannot release its parent's block");
+      }
+      if (hazard.workspaceId && hazard.workspaceId !== workspaceId) {
+        return fail("evidence workspace does not match the hazard scope");
+      }
+      if (kind === "supervisor-proof") {
+        if (!hazard.invocationId) {
+          return fail("an invocation-less aggregate hazard needs operator confirmation");
+        }
+        if (typeof supervisorRef !== "string" || !supervisorRef) {
+          return fail("supervisor proof must carry its ownership reference");
+        }
+        if (hazard.supervisorRef && hazard.supervisorRef !== supervisorRef) {
+          return fail("supervisor reference does not match the hazard");
+        }
+      } else {
+        if (typeof confirmedBy !== "string" || confirmedBy.trim().length === 0) {
+          return fail("operator confirmation requires a trusted operator identity");
+        }
+      }
+      if (consumedNonces.has(nonce)) return fail("evidence nonce already consumed");
+      const [retired] = restrictions.splice(index, 1);
+      pushResolution({
+        hazardId: retired!.id,
+        provenance: retired!.provenance,
+        ...(retired!.workspaceId ? { workspaceId: retired!.workspaceId } : {}),
+        ...(retired!.invocationId ? { invocationId: retired!.invocationId } : {}),
+        at,
+        kind,
+        evidenceDigest: shellTextDigest(`${kind}|${hazardId}|${nonce}`),
+        ...(kind === "operator-confirmation" && typeof confirmedBy === "string"
+          ? { confirmedBy: confirmedBy.slice(0, 120) }
+          : {}),
+      });
+      consumedNonces.add(nonce);
+      while (consumedNonces.size > 512) {
+        const oldest = consumedNonces.values().next().value as string | undefined;
+        if (oldest === undefined) break;
+        consumedNonces.delete(oldest);
+      }
+      return { ok: true, retired };
+    },
+
+    resolutions: () => resolvedHazards.map((r) => ({ ...r })),
+
+    adoptResolutions(records) {
+      if (!Array.isArray(records)) return 0;
+      let adopted = 0;
+      for (const item of records.slice(0, MAX_RESOLUTIONS)) {
+        if (!item || typeof item !== "object") continue;
+        const raw = item as Record<string, unknown>;
+        if (typeof raw.hazardId !== "string" || !raw.hazardId) continue;
+        const provenance = raw.provenance as ShellRestrictionProvenance;
+        if (
+          provenance !== "authorization" &&
+          provenance !== "inherited-authorization" &&
+          provenance !== "executor-health" &&
+          provenance !== "unconfirmed-cleanup" &&
+          provenance !== "legacy-unknown"
+        ) {
+          continue;
+        }
+        if (resolvedHazards.some((r) => r.hazardId === raw.hazardId)) continue;
+        resolvedHazards.push({
+          hazardId: raw.hazardId,
+          provenance,
+          ...(typeof raw.workspaceId === "string"
+            ? { workspaceId: raw.workspaceId.slice(0, 500) }
+            : {}),
+          ...(typeof raw.invocationId === "string"
+            ? { invocationId: raw.invocationId.slice(0, 200) }
+            : {}),
+          at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : Date.now(),
+          kind:
+            raw.kind === "supervisor-proof" ||
+            raw.kind === "operator-confirmation" ||
+            raw.kind === "legacy-resolve"
+              ? raw.kind
+              : "legacy-resolve",
+          evidenceDigest:
+            typeof raw.evidenceDigest === "string"
+              ? String(raw.evidenceDigest).slice(0, 80)
+              : "",
+          ...(typeof raw.confirmedBy === "string"
+            ? { confirmedBy: raw.confirmedBy.slice(0, 120) }
+            : {}),
+        });
+        adopted += 1;
+      }
+      while (resolvedHazards.length > MAX_RESOLUTIONS) resolvedHazards.shift();
+      return adopted;
+    },
+
+    resolveCleanupForInvocation(invocationId, evidence) {
+      if (
+        typeof invocationId !== "string" ||
+        !invocationId ||
+        typeof evidence !== "string" ||
+        evidence.trim().length === 0
+      ) {
+        return undefined;
+      }
+      const index = restrictions.findIndex(
+        (r) =>
+          r.provenance === "unconfirmed-cleanup" &&
+          r.invocationId === invocationId &&
+          r.origin !== "inherited",
+      );
+      if (index < 0) return undefined;
+      const [retired] = restrictions.splice(index, 1);
+      pushResolution({
+        hazardId: retired!.id,
+        provenance: retired!.provenance,
+        ...(retired!.workspaceId ? { workspaceId: retired!.workspaceId } : {}),
+        invocationId,
+        at: Date.now(),
+        kind: "supervisor-proof",
+        evidenceDigest: shellTextDigest(evidence),
+      });
+      return retired;
     },
 
     restrictions: () => restrictions.map((r) => ({ ...r })),
@@ -1311,6 +1759,7 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
         exhaustedOperations: string[];
         restrictions: number;
         cleanup: CleanupState[];
+        resolutions?: number;
       } = {
         failures: failures.length,
         stopped: restrictions.length > 0,
@@ -1324,12 +1773,13 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
           .slice(-20),
       };
       if (restrictions.length > 0) snapshot.stoppedReason = restrictions[0]!.reason;
+      snapshot.resolutions = resolvedHazards.length;
       return snapshot;
     },
 
     exportState(workspaceId, now) {
       return {
-        version: 2,
+        version: 3,
         workspaceId,
         restrictions: restrictions
           .filter((r) => !r.workspaceId || r.workspaceId === workspaceId)
@@ -1337,6 +1787,8 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
         operations: [...operations.values()]
           .filter((entry) => !entry.workspaceId || entry.workspaceId === workspaceId)
           .map((entry) => ({ ...entry, seenInputDigests: [...entry.seenInputDigests] })),
+        resolutions: resolvedHazards.map((r) => ({ ...r })),
+        restrictionWatermark: restrictionSeq,
         savedAt: typeof now === "number" ? now : Date.now(),
       };
     },
@@ -1344,10 +1796,29 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
     restoreState(state, workspaceId) {
       if (!state || typeof state !== "object") return;
       const raw = state as any;
-      if (raw.version !== 2 || typeof workspaceId !== "string" || !workspaceId) return;
+      if (
+        (raw.version !== 2 && raw.version !== 3) ||
+        typeof workspaceId !== "string" ||
+        !workspaceId
+      ) {
+        return;
+      }
       // Scope restore to this workspace; foreign or malformed records are
       // ignored (never permissions, never cross-workspace history).
       if (raw.workspaceId !== workspaceId) return;
+      // v3: hydrate durable resolution records FIRST, so a restriction that
+      // was already resolved anywhere cannot be resurrected by this (possibly
+      // stale) snapshot. Resolutions are additive and never expire.
+      if (raw.version === 3) {
+        this.adoptResolutions(raw.resolutions);
+        if (
+          typeof raw.restrictionWatermark === "number" &&
+          Number.isFinite(raw.restrictionWatermark) &&
+          raw.restrictionWatermark > restrictionSeq
+        ) {
+          restrictionSeq = Math.trunc(raw.restrictionWatermark);
+        }
+      }
       if (Array.isArray(raw.restrictions)) {
         for (const item of raw.restrictions.slice(0, MAX_RESTRICTIONS)) {
           if (!item || typeof item !== "object") continue;
@@ -1390,6 +1861,25 @@ export function createShellGuardRecovery(): ShellGuardRecovery {
             ...(item.migratableReliability === true
               ? { migratableReliability: true }
               : {}),
+            ...(typeof item.invocationId === "string"
+              ? { invocationId: item.invocationId }
+              : {}),
+            ...(typeof item.executionId === "string"
+              ? { executionId: item.executionId }
+              : {}),
+            ...(typeof item.sessionId === "string"
+              ? { sessionId: item.sessionId }
+              : {}),
+            ...(typeof item.supervisorRef === "string"
+              ? { supervisorRef: item.supervisorRef }
+              : {}),
+            origin:
+              item.origin === "inherited"
+                ? "inherited"
+                : item.origin === "legacy" ||
+                    typeof item.invocationId !== "string"
+                  ? "legacy"
+                  : "restored",
           });
         }
       }

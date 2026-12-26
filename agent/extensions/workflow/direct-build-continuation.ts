@@ -853,7 +853,7 @@ export function buildPauseNotice(input: {
     const verification = input.verification
       ? ` Verification still open: ${input.verification}.`
       : "";
-    return `${head}${verification} Implementation is complete, but verification is outstanding. Run the named checks manually, fix the environment, or add an approved WAIVED: line to the plan and re-approve; then send a new Build prompt.`;
+    return `${head}${verification} Implementation is complete, but verification is outstanding. Run each named check as ONE exact foreground command with an explicit finite timeout (a background launch, a polling sleep and a log tail are observations, never receipts); fix the environment, or add an approved WAIVED: line to the plan and re-approve; then send a new Build prompt.`;
   }
   if (input.reason === "context-budget") {
     return `${head} Compact the session (/compact) or continue with a new Build prompt.`;

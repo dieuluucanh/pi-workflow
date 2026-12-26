@@ -73,3 +73,19 @@ evidenced.
 | 46 | 11 | partial | scripts/verify-packed-workflow.mjs | packed smoke output, 33/33 tests against SDK 1.9.1 in an isolated copy | no real child repair, scanner or recorder exercise; the 1.9.1 run is a 4-suite compatibility subset, not the full suite |
 | 47 | 11 | partial | EXECUTION-RECOVERY.md | mode, restore, downgrade and rollback tests | release notes and CHANGELOG not updated; full migration matrix not exercised |
 | 48 | 11 | partial | package.json registration | full suite 2616/2616, pack-only verifier 132 files, this matrix | many rows remain partial; full verifier has the known pre-existing prose-import failure; no final readiness sign-off |
+
+## 2026-12-26 — shell-guard cleanup/recovery plan (`2026-12-26-0144-shell-guard-cleanup-recovery.md`)
+
+Runtime: Node from `node --version` at verification time, Windows, `@earendil-works/pi-coding-agent` SDK as installed; workflow package 0.22.0, uncommitted working tree (host `workflow.commitPolicy: never`).
+
+| Area | Outcome | Evidence | Known gaps |
+| --- | --- | --- | --- |
+| Incident reproduction (A poll-cancel, B foreground abort, C E2E abort) | done | shell-guard-incidents.test.ts, shell-guard-incidents-extension.sdk.test.ts (real SDK abort capture; pre-spawn vs mid-flight indistinguishable through the current backend) | real OS process supervisor not implemented (no trusted PID/tree API) |
+| Cancellation / launch / cleanup / permission separation | done | shell-guarantee-v2.test.ts, incident suite (`guard-refused` outcome; program ENOENT no longer escalates to executor-health) | — |
+| Independently resolvable hazards (unique ids, per-invocation binding) | done | incident suite step-3 tests (two concurrent cancellations → two hazards) | — |
+| Durable v3 snapshot + out-of-band resolution store | done | shell-guarantee-v2-durable.test.ts, shell-guarantee-v2-persistence.test.ts (atomic tmp+rename, .bak fallback, post-write verify, capacity overflow blocks) | — |
+| Operator recovery `/shell-guard status` / `reconcile <id>` | done | shell-guard-extension.test.ts | interactive attestation exercised via fakes, not a live TUI matrix |
+| Per-invocation execution supervisor + attestation | partial | shell-exec-supervisor.test.ts (real local operations: settled-exit, pre-spawn-refusal, aborted-tree-UNPROVEN; auto-confirm OFF) | Windows Job Object / POSIX containment backend not built; nothing auto-confirms teardown yet |
+| Coverage-aware input comparison (step 9) | done | direct-build-verification.test.ts IC1–IC6; index.ts binds armed checks to the policy-guarded git baseline (collectBaselineDelta) and a coverage-aware bounded fingerprint; null is no longer treated as change; `incomplete-coverage` is distinct from `mutating-inputs` and both fail closed | production-path benchmark in a >400-file live repo not re-measured; git path relies on the shared bounded git runner |
+| Long-check observability (step 8) | done | refusal of detached verification wrappers before launch (8A/8B), foreground + finite recommended-timeout guidance in continuation drafts, row-gate refusals and reliability draft | progress heartbeat during a single long foreground command is still the host renderer's job |
+| Last-row actionability (step 10) | done | manual/prose requirements are named in the gate refusal with the WAIVED plan-revision path; implementation vs verified completion stay separate (direct-build-continuation.test.ts) | no authenticated operator channel to record a human observation against a revision — the approved-plan-revision route is the shipped path |

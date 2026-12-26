@@ -310,7 +310,9 @@ test("SG-T24: persisted v2 state is workspace-scoped and retains exhausted histo
     workspaceId: "/w",
   });
   const state = guard.exportState("/w", 123);
-  assert.equal(state.version, 2);
+  // [STEP 4] the durable successor keeps the v2 shape and adds resolutions
+  // + an id watermark; v2 readers/records still restore unchanged.
+  assert.equal(state.version, 3);
   const restored = createShellGuardRecovery();
   restored.restoreState(state, "/w");
   assert.equal(

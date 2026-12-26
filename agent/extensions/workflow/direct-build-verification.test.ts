@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  classifyInputComparison,
   describeOpenVerification,
   dispositionFor,
   normalizeVerificationCommand,
@@ -225,4 +226,86 @@ test("verification: describeOpenVerification never silently hides obligations af
   assert.doesNotMatch(text, /v9/);
   const limited = describeOpenVerification(obligations, { limit: 3, totalOpen: 8 });
   assert.match(limited, /\+5 more, 8 open/);
+});
+
+// ── Step 9: explicit coverage outcomes (no null-as-change shortcut) ────
+
+test("IC1: a complete, empty git delta accepts the check in a huge repo", () => {
+  const r = classifyInputComparison({
+    baselineKind: "git",
+    deltaAvailable: true,
+    deltaComplete: true,
+    changedPathCount: 0,
+    // No fingerprint at all: the bounded scan refused on size — irrelevant
+    // because the git baseline covered the inputs.
+    fingerprintBefore: null,
+    fingerprintAfter: null,
+  });
+  assert.deepEqual(r, { result: "unchanged" });
+});
+
+test("IC2: a proven delta over the union reports changed, distinctly", () => {
+  const r = classifyInputComparison({
+    baselineKind: "git",
+    deltaAvailable: true,
+    deltaComplete: true,
+    changedPathCount: 2,
+  });
+  assert.equal(r.result, "changed");
+});
+
+test("IC3: a truncated/unreadable git delta is INCOMPLETE, never changed and never unchanged", () => {
+  const r = classifyInputComparison({
+    baselineKind: "git",
+    deltaAvailable: true,
+    deltaComplete: false,
+    deltaReason: "the dirty path list was truncated",
+    changedPathCount: 0,
+  });
+  assert.equal(r.result, "incomplete");
+  assert.match(r.reason ?? "", /truncated/);
+});
+
+test("IC4: an over-large plain workspace is incomplete with a safe reason", () => {
+  const r = classifyInputComparison({
+    baselineKind: "plain",
+    fingerprintBefore: null,
+    fingerprintCoverageBefore: "incomplete",
+    fingerprintIncompleteReason:
+      "the workspace exceeds the bounded 400-file content scan",
+  });
+  assert.equal(r.result, "incomplete");
+  assert.match(r.reason ?? "", /400-file/);
+});
+
+test("IC5: matching complete fingerprints accept; differing ones fail", () => {
+  assert.deepEqual(
+    classifyInputComparison({
+      fingerprintBefore: "abc",
+      fingerprintAfter: "abc",
+      fingerprintCoverageBefore: "complete",
+      fingerprintCoverageAfter: "complete",
+    }),
+    { result: "unchanged" },
+  );
+  assert.equal(
+    classifyInputComparison({
+      fingerprintBefore: "abc",
+      fingerprintAfter: "abd",
+      fingerprintCoverageBefore: "complete",
+      fingerprintCoverageAfter: "complete",
+    }).result,
+    "changed",
+  );
+});
+
+test("IC6: an unreadable relevant file is incomplete, not a silent pass", () => {
+  const r = classifyInputComparison({
+    fingerprintBefore: "abc",
+    fingerprintAfter: "abc",
+    fingerprintCoverageBefore: "complete",
+    fingerprintCoverageAfter: "incomplete",
+    fingerprintIncompleteReason: "1 relevant file(s) could not be read within policy",
+  });
+  assert.equal(r.result, "incomplete");
 });

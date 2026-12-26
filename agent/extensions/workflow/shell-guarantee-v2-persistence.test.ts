@@ -296,8 +296,12 @@ test("SG-T27: reset retains an active cleanup hazard and still allows read-only 
     const status = b.notifies.map((n) => n.message).join("\n");
     assert.match(status, /unconfirmed-cleanup/);
     // Recovery history (including recorded cleanup states) is cleared by reset;
-    // the restriction itself and its provenance remain visible.
-    assert.match(status, /active restriction: unconfirmed cleanup/);
+    // the restriction itself stays listed with its id and a next action
+    // (step 5 replaced the bare "active restriction:" line with the full
+    // hazard report).
+    assert.match(status, /outstanding hazards \(1\)/);
+    assert.match(status, /cleanup could not be confirmed after/);
+    assert.match(status, /\/shell-guard reconcile/);
   } finally {
     await b.cleanup();
   }

@@ -36,7 +36,9 @@ import {
   type CleanupState,
   type ShellExecutionFact,
   type ShellGuardFailureKind,
-  type ShellGuardPersistedStateV2,
+  type ShellGuardPersistedStateV3,
+  type ShellHazardEvidence,
+  type ShellHazardResolution,
   type ShellGuardRecovery,
   type ShellGuardToolName,
   type ShellLimits,
@@ -59,7 +61,12 @@ export interface PreparedShellCall {
   addedDefault: boolean;
   capped: boolean;
   /** The guard blocked this call before execution. */
-  blocked?: "empty-probe" | "invalid-timeout" | "operation-exhausted" | "restriction";
+  blocked?:
+    | "empty-probe"
+    | "invalid-timeout"
+    | "operation-exhausted"
+    | "restriction"
+    | "policy-refused";
   blockedReason?: string;
   blockedOutcome?: ShellOutcome;
   executionId: string;
@@ -68,6 +75,8 @@ export interface PreparedShellCall {
   inputDigest: string;
   workspaceId: string;
   shellFamily: string;
+  /** Conservative write-risk from admission-time mutation classification. */
+  effectRisk?: "none" | "possible" | "unknown";
   startedAt: number;
   durationMs?: number;
   finalized?: boolean;
@@ -116,6 +125,18 @@ export interface ShellGuardRuntimeDeps {
   }) => { operationKey?: string; inputDigest?: string; lineage?: string } | undefined;
   /** Conservative mutation classification for cleanup-hazard conflicts. */
   commandMayMutate?: (command: string, toolName: string) => boolean;
+  /**
+   * Trusted pre-launch refusal (recovery plan step 8): a policy that can
+   * RELIABLY identify a shape that must never start — for example a detached
+   * verification wrapper (`nohup … &`) around the armed plan's checks. A
+   * refusal is a policy decision recorded before launch, never a receipt.
+   */
+  refuseCall?: (input: {
+    command: string;
+    toolName: ShellGuardToolName;
+  }) => { reason: string } | undefined;
+  /** Current session identity, recorded on hazards for durable ownership. */
+  sessionId?: () => string;
 }
 
 export interface ShellGuardRuntime {
@@ -152,6 +173,11 @@ export interface ShellGuardRuntime {
     operationKey?: string;
     commandHash?: string;
     at?: number;
+    invocationId?: string;
+    executionId?: string;
+    sessionId?: string;
+    origin?: ShellRestriction["origin"];
+    supervisorRef?: string;
   }): ShellRestriction;
   addRestriction(input: {
     provenance: ShellRestrictionProvenance;
@@ -162,8 +188,25 @@ export interface ShellGuardRuntime {
     operationKey?: string;
     commandHash?: string;
     at?: number;
+    invocationId?: string;
+    executionId?: string;
+    sessionId?: string;
+    origin?: ShellRestriction["origin"];
+    supervisorRef?: string;
   }): ShellRestriction;
   resolveRestriction(id: string, evidence: string): boolean;
+  /**
+   * Independent cleanup proof for ONE invocation. A confirmed teardown of a
+   * bound hazard retires exactly that hazard — never any other outstanding
+   * hazard — and never rewrites the original invocation's outcome.
+   * Returns "retired", "not-found" (unknown/legacy aggregate), or
+   * "rejected" (missing proof).
+   */
+  recordCleanupConfirmed(input: {
+    invocationId: string;
+    evidence: string;
+    supervisorRef?: string;
+  }): { status: "retired" | "not-found"; retired?: ShellRestriction };
   restrictions(): ShellRestriction[];
   quarantineInfo(): { reason: string; commandHash?: string; at: number } | undefined;
   isStopped(): boolean;
@@ -186,8 +229,18 @@ export interface ShellGuardRuntime {
     pending: number;
     blocked: number;
   };
-  exportState(workspaceId?: string, now?: number): ShellGuardPersistedStateV2;
+  exportState(workspaceId?: string, now?: number): ShellGuardPersistedStateV3;
   restoreState(state: unknown, workspaceId?: string): void;
+  /** Validate and apply typed, single-use hazard evidence for one hazard. */
+  resolveHazardWithEvidence(evidence: ShellHazardEvidence): {
+    ok: boolean;
+    reason?: string;
+    retired?: ShellRestriction;
+  };
+  /** Durable resolution records (for display and out-of-band persistence). */
+  resolutions(): ShellHazardResolution[];
+  /** Adopt resolution records from the durable out-of-band store. */
+  adoptResolutions(records: unknown): void;
   restoreLegacyQuarantine(input: {
     reason: string;
     commandHash?: string;
@@ -436,6 +489,8 @@ export function createShellGuardRuntime(
       outcomeOverride?: ShellOutcome;
       cleanupOverride?: CleanupState;
       partialEffectsOverride?: "none" | "possible" | "unknown";
+      /** Trusted origin of an override (host adapter), never printed text. */
+      evidenceSource?: "structured" | "event" | "text" | "host" | "none";
     },
   ): { fact: ShellExecutionFact; classification: ShellOutcomeClassification } => {
     const durationMs =
@@ -477,10 +532,17 @@ export function createShellGuardRuntime(
         outcome === "empty-probe" ||
         outcome === "invalid-arguments" ||
         outcome === "permission-denied" ||
+        outcome === "guard-refused" ||
         outcome === "executor-unavailable"
           ? false
           : true,
       cancellationRequested: classification.cancellationRequested,
+      ...(classification.cancellationSource
+        ? { cancellationSource: classification.cancellationSource }
+        : {}),
+      evidenceSource:
+        observation.evidenceSource ?? classification.source,
+      ...(call.effectRisk ? { effectRisk: call.effectRisk } : {}),
       cleanup,
       partialEffects,
       ...(textDigestForOutcome(observation.text ?? "")
@@ -500,12 +562,19 @@ export function createShellGuardRuntime(
       return facts.get(call.toolCallId)!;
     }
     call.finalized = true;
+    // A pre-launch refusal never launches, so no result/end will ever arrive
+    // to evict it: drop the prepared entry immediately. The finalized fact
+    // stays memoized, so a late or duplicate end event cannot re-finalize.
+    prepared.delete(call.toolCallId);
     const { fact } = finalizeFact(call, {
       via: "tool_execution_end",
       isError: true,
       outcomeOverride: outcome,
       cleanupOverride: "not-launched",
       partialEffectsOverride: "none",
+      // The refusal is decided by the guard/host before any launch; it is
+      // never derived from printed text.
+      evidenceSource: "host",
       text: reasonCode,
     });
     return fact;
@@ -520,6 +589,11 @@ export function createShellGuardRuntime(
     operationKey?: string;
     commandHash?: string;
     at?: number;
+    invocationId?: string;
+    executionId?: string;
+    sessionId?: string;
+    origin?: ShellRestriction["origin"];
+    supervisorRef?: string;
   }): ShellRestriction => {
     const restriction = recovery.addRestriction({
       ...input,
@@ -536,6 +610,8 @@ export function createShellGuardRuntime(
       shellFamily: restriction.shellFamily,
       operationKey: restriction.operationKey,
       commandHash: restriction.commandHash,
+      ...(restriction.invocationId ? { invocationId: restriction.invocationId } : {}),
+      ...(restriction.origin ? { origin: restriction.origin } : {}),
     });
     return restriction;
   };
@@ -548,30 +624,34 @@ export function createShellGuardRuntime(
     if (cleanup === "confirmed" || cleanup === "not-launched") return;
     // Unknown/unconfirmed cleanup restricts conflicting (mutating) operations
     // on the affected workspace; independent read-only diagnostics stay open.
+    // EACH invocation gets its OWN bound hazard: proving one teardown retires
+    // only that invocation, so two concurrent cancellations never collapse
+    // into one record that could be cleared by proving the other.
     const reason = `unconfirmed cleanup after ${outcome}; conflicting operations are restricted until independently reconciled`;
-    const existing = recovery.restrictionFor({
+    const added = addRestriction({
+      provenance: "unconfirmed-cleanup",
+      reason,
+      scope: "workspace",
       workspaceId: call.workspaceId,
       shellFamily: call.shellFamily,
-      mutating: true,
+      operationKey: call.operationKey,
+      invocationId: call.toolCallId || undefined,
+      executionId: call.executionId,
+      sessionId: deps.sessionId?.(),
+      origin: "observed",
+      at: now(),
     });
-    if (!existing) {
-      addRestriction({
-        provenance: "unconfirmed-cleanup",
-        reason,
-        scope: "workspace",
-        workspaceId: call.workspaceId,
-        shellFamily: call.shellFamily,
-        at: now(),
-      });
-      const key = `cleanup:${call.workspaceId}:${call.shellFamily}`;
-      if (!notified.has(key)) {
-        notified.add(key);
-        notify(
-          "Shell guard: command cleanup could not be confirmed. Mutating shell operations in this workspace are restricted until cleanup is independently reconciled; read-only diagnostics remain available.",
-          "warning",
-        );
-      }
+    // Notifications dedupe per workspace+family independently from hazard
+    // identity: many hazards, one actionable notice per affected workspace.
+    const key = `cleanup:${call.workspaceId}:${call.shellFamily}`;
+    if (!notified.has(key)) {
+      notified.add(key);
+      notify(
+        "Shell guard: command cleanup could not be confirmed. Mutating shell operations in this workspace are restricted until cleanup is independently reconciled; read-only diagnostics remain available. Use /shell-guard status and reconcile the listed hazard.",
+        "warning",
+      );
     }
+    void added;
   };
 
   const recordTimedOutDecision = (
@@ -636,9 +716,10 @@ export function createShellGuardRuntime(
     const exitCode = structuredExitCode(event);
     const text = resultText(event);
     const isError = resultIsError(event);
-    const aborted =
-      (event as { aborted?: unknown }).aborted === true ||
-      /\bCommand aborted\b/.test(text);
+    // Only the structured host flag attests a cancellation request. Printed
+    // output can never flip a call to cancelled; the classify text fallback
+    // stays behind the error-result gate.
+    const aborted = (event as { aborted?: unknown }).aborted === true;
     const { fact } = finalizeFact(call, {
       ...(exitCode !== undefined ? { exitCode } : {}),
       isError,
@@ -759,6 +840,7 @@ export function createShellGuardRuntime(
       const call = nextPrepared(event, toolName, command, meta);
       const mutating =
         meta?.mutating ?? deps.commandMayMutate?.(command, toolName) ?? defaultCommandMayMutate(command);
+      call.effectRisk = mutating ? "possible" : "none";
 
       // An active capability/hazard restriction is authorization/operational
       // truth, not a timeout count. It blocks the affected scope only.
@@ -771,12 +853,14 @@ export function createShellGuardRuntime(
       if (restriction) {
         call.blocked = "restriction";
         call.blockedReason = restriction.reason;
+        // A guard restriction is a POLICY refusal decided before launch. It
+        // is recorded as such; it never impersonates a broken executor.
         call.blockedOutcome =
           restriction.provenance === "authorization" ||
           restriction.provenance === "inherited-authorization" ||
           restriction.provenance === "legacy-unknown"
             ? "permission-denied"
-            : "executor-unavailable";
+            : "guard-refused";
         prepared.set(toolCallId, call);
         trimPrepared();
         finalizeBlocked(call, call.blockedOutcome, `restriction:${restriction.provenance}`);
@@ -798,7 +882,7 @@ export function createShellGuardRuntime(
         call.blocked = "operation-exhausted";
         call.blockedReason =
           "recovery for this unchanged shell operation is exhausted; independent shell commands remain available";
-        call.blockedOutcome = "unknown";
+        call.blockedOutcome = "guard-refused";
         prepared.set(toolCallId, call);
         trimPrepared();
         finalizeBlocked(call, call.blockedOutcome, "operation-exhausted");
@@ -816,6 +900,28 @@ export function createShellGuardRuntime(
       }
 
       const limits = deps.limits();
+      // Reliably-identified detached verification wrappers are refused BEFORE
+      // they start (step 8): a launch success, a log tail or a polling sleep
+      // can never become a verification receipt, so the evasion path is shut
+      // at admission instead of discovered after a cancelled background job.
+      const refused = deps.refuseCall?.({ command, toolName });
+      if (refused) {
+        call.blocked = "policy-refused";
+        call.blockedReason = refused.reason;
+        call.blockedOutcome = "guard-refused";
+        prepared.set(toolCallId, call);
+        trimPrepared();
+        finalizeBlocked(call, "guard-refused", "policy-refused");
+        audit({
+          kind: "invocation-refused",
+          invocationId: toolCallId,
+          operationId: call.operationId,
+          outcome: "guard-refused",
+          reason: "detached-or-refused-call",
+        });
+        return { block: true, reason: refused.reason };
+      }
+
       const probe = detectEmptyInterpreterProbe(command);
       if (probe.kind === "empty-probe") {
         call.blocked = "empty-probe";
@@ -908,7 +1014,10 @@ export function createShellGuardRuntime(
       // Out-of-order result without a prepared call: still finalize exactly
       // once from the authoritative event, never leaving an unobserved pass.
       if (!call) {
-        if (facts.has(id)) return undefined;
+        if (facts.has(id)) {
+          applyLateSettlementProof(id, event);
+          return undefined;
+        }
         const command = eventCommand(event);
         call = nextPrepared(
           {
@@ -923,7 +1032,15 @@ export function createShellGuardRuntime(
         prepared.set(id, call);
         trimPrepared();
       }
-      if (call.finalized) return undefined;
+      if (call.finalized) {
+        // The invocation already settled once (possibly via an end-only
+        // observation). A late authoritative settlement is independent
+        // CLEANUP evidence: it may retire that invocation's hazard exactly
+        // once; it never rewrites the original outcome and never emits a
+        // second fact.
+        applyLateSettlementProof(id, event);
+        return undefined;
+      }
       const { guidance } = handleOutcome(call, event, "tool_result");
       if (!guidance) return undefined;
       return appendGuidance(event, guidance);
@@ -934,8 +1051,16 @@ export function createShellGuardRuntime(
       const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (!id) return;
       const call = prepared.get(id);
-      if (!call) return;
+      if (!call) {
+        // A call that disappeared between launch and observation may still
+        // carry a hazard; an authoritative exit seen only at end time is
+        // still independent cleanup evidence for an already-finalized
+        // invocation.
+        if (facts.has(id)) applyLateSettlementProof(id, event);
+        return;
+      }
       if (call.finalized) {
+        applyLateSettlementProof(id, event);
         prepared.delete(id);
         return;
       }
@@ -1012,6 +1137,29 @@ export function createShellGuardRuntime(
       return ok;
     },
 
+    recordCleanupConfirmed({ invocationId, evidence, supervisorRef }) {
+      const retired = recovery.resolveCleanupForInvocation(invocationId, evidence);
+      if (!retired) {
+        audit({
+          kind: "cleanup-proof-unmatched",
+          invocationId,
+          ...(supervisorRef ? { supervisorRef } : {}),
+        });
+        return { status: "not-found" as const };
+      }
+      bump();
+      audit({
+        kind: "restriction-resolved",
+        restrictionId: retired.id,
+        invocationId,
+        byCleanupProof: true,
+        ...(supervisorRef ? { supervisorRef } : {}),
+        // The originating fact's outcome is deliberately NOT rewritten: a
+        // cancelled call stays cancelled; only the hazard retires.
+      });
+      return { status: "retired" as const, retired };
+    },
+
     restrictions: () => recovery.restrictions(),
 
     quarantineInfo() {
@@ -1054,6 +1202,31 @@ export function createShellGuardRuntime(
 
     exportState(ws, at) {
       return recovery.exportState(ws ?? workspaceId(), at ?? now());
+    },
+
+    resolveHazardWithEvidence(evidence) {
+      const result = recovery.resolveHazardWithEvidence(evidence);
+      if (result.ok && result.retired) {
+        bump();
+        audit({
+          kind: "restriction-resolved",
+          restrictionId: result.retired.id,
+          byTypedEvidence: true,
+          evidenceKind: evidence.kind,
+          ...(evidence.supervisorRef ? { supervisorRef: evidence.supervisorRef } : {}),
+        });
+      }
+      return result;
+    },
+
+    resolutions: () => recovery.resolutions(),
+
+    adoptResolutions(records) {
+      const adopted = recovery.adoptResolutions(records);
+      if (adopted > 0) {
+        bump();
+        audit({ kind: "resolutions-adopted", adopted });
+      }
     },
 
     restoreState(state, ws) {
@@ -1106,6 +1279,37 @@ export function createShellGuardRuntime(
 
   function prepareCleanupHazardForUnknown(call: PreparedShellCall): void {
     ensureCleanupHazard(call, "unknown", "unknown");
+  }
+
+  /**
+   * Late settlement proof (recovery plan steps 2/6/7): if an invocation
+   * already finalized (end-only, abort text, or a timeout whose cleanup was
+   * unprovable) and the native executor NOW delivers an authoritative
+   * structured exit for that same invocation, the executor settled its
+   * promise only after process-tree cancellation and child close. That is
+   * trusted cleanup evidence for exactly that invocation: retire its bound
+   * hazard once. It never rewrites the original outcome, never emits a
+   * second fact, never replays work and never advances a TODO.
+   */
+  function applyLateSettlementProof(
+    invocationId: string,
+    event: ShellGuardResultEvent,
+  ): void {
+    if (structuredExitCode(event) === undefined) return;
+    const result = recovery.resolveCleanupForInvocation(
+      invocationId,
+      "late native executor settlement: structured exit observed after earlier unconfirmed cleanup",
+    );
+    if (!result) return;
+    bump();
+    audit({
+      kind: "restriction-resolved",
+      restrictionId: result.id,
+      invocationId,
+      byLateProof: true,
+      supervisorRef: "native-executor-settlement",
+      // The finalized fact intentionally remains unchanged.
+    });
   }
 
   return runtime;
