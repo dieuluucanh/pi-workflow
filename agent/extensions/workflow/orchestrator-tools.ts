@@ -16,7 +16,7 @@
  * Nothing here launches a session, calls a model or writes a file.
  */
 
-export const TOOLS_SCHEMA_VERSION = 10 as const;
+export const TOOLS_SCHEMA_VERSION = 11 as const;
 export const MAX_RECEIPT_TEXT = 1_000;
 export const MAX_STATUS_ROWS = 100;
 export const MAX_STEPS = 200;
@@ -28,6 +28,8 @@ export const ORCHESTRATOR_TOOL_NAMES = [
   "orchestrator_dispatch",
   "orchestrator_continue",
   "orchestrator_status",
+  "orchestrator_resume",
+  "orchestrator_steer",
   "orchestrator_retry",
   "orchestrator_abort",
   "orchestrator_accept",
@@ -79,6 +81,13 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
                     type: "string",
                     description:
                       "Declared workspace id for this row; omit for the primary root.",
+                  },
+                  dependsOn: {
+                    type: "array",
+                    maxItems: 50,
+                    items: { type: "string" },
+                    description:
+                      "Earlier row refs this row declares as prerequisites. Invalid, empty or non-earlier refs are refused at start.",
                   },
                   hardConstraints: {
                     type: "array",
@@ -250,6 +259,62 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
         },
       },
       required: [],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_resume",
+    description:
+      "Parent-only run-level resume: release the CURRENT explicit user pause and take the best permitted recovery action through the shared decision table (same warm suspended invocation in place with no new round; reconcile a report/failure that arrived at the pause boundary and let the parent review it before any new round; restore pending parent work between rows; recover a reopened run with a fresh capped retry; never clear an unrelated row hold). Requires the exact current run id and a current explicit user request; it refuses and keeps the pause when an owner refuses or a blocker remains. This is distinct from orchestrator_resume_row, which rechecks one row hold with evidence.",
+    parameters: {
+      type: "object",
+      properties: {
+        expectedRunId: {
+          type: "string",
+          description: "The current run id from orchestrator_status.",
+        },
+        expectedPauseId: {
+          type: "string",
+          description: "Optional pauseId from orchestrator_status; a stale id is refused.",
+        },
+        note: {
+          type: "string",
+          maxLength: 4000,
+          description: "Optional parent-approved continuation note for a suspended warm Builder; delivered once after a successful resume.",
+        },
+      },
+      required: ["expectedRunId"],
+      additionalProperties: false,
+    },
+    bounded: true,
+  },
+  {
+    name: "orchestrator_steer",
+    description:
+      "Parent-only, scoped instruction to the CURRENT Builder. You decide and select the bounded task-specific text; a raw user prompt is never copied automatically. It verifies current run/row/attempt identity and uses the existing controller internally. A running Builder receives one prompt; a paused or not-yet-started Builder receives a pending instruction retained at the parent (in order, deduplicated by delivery identity) only after an authorized resume. It never widens access, never accepts a row, and never starts work by itself.",
+    parameters: {
+      type: "object",
+      properties: {
+        text: {
+          type: "string",
+          maxLength: 4000,
+          description: "Bounded task-specific instruction selected by the parent.",
+        },
+        expectedRunId: {
+          type: "string",
+          description: "The current run id from orchestrator_status.",
+        },
+        rowRef: {
+          type: "string",
+          description: "Optional row ref; must match the current child/row when supplied.",
+        },
+        expectedAttemptId: {
+          type: "string",
+          description: "Optional latest attempt id; a mismatch is refused.",
+        },
+      },
+      required: ["text", "expectedRunId"],
       additionalProperties: false,
     },
     bounded: true,
@@ -526,7 +591,7 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
             "For host/preflight holds: what you verified. Ignored for custody/prerequisite rechecks.",
         },
       },
-      required: ["rowRef", "expectedRevision"],
+      required: ["rowRef", "expectedHoldId", "expectedRevision"],
       additionalProperties: false,
     },
     bounded: true,

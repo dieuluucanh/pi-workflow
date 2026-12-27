@@ -47,7 +47,7 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 9 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 10 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
@@ -57,6 +57,7 @@ export const ORCHESTRATOR_RUN_V5_SCHEMA_VERSION = 5 as const;
 export const ORCHESTRATOR_RUN_V6_SCHEMA_VERSION = 6 as const;
 export const ORCHESTRATOR_RUN_V7_SCHEMA_VERSION = 7 as const;
 export const ORCHESTRATOR_RUN_V8_SCHEMA_VERSION = 8 as const;
+export const ORCHESTRATOR_RUN_V9_SCHEMA_VERSION = 9 as const;
 /**
  * The schema that introduced actionable parent Git handoffs. Pinned so a later
  * schema bump does not reclassify existing handoffs as archive-only.
@@ -73,6 +74,7 @@ const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_V6_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V7_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V8_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V9_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
@@ -667,6 +669,26 @@ export interface OrchestratorRunStepObject {
 
 export type OrchestratorRunStep = string | OrchestratorRunStepObject;
 
+export type OrchestratorUserPauseSource =
+  | "operator_pause"
+  | "composer_escape"
+  | "host_pause"
+  | "overlay";
+
+/**
+ * A durable USER pause of the whole run, separate from row holds, attempt-cap
+ * pauses, interruption and stop. A write here records the pause fence before
+ * any await; live suspended-owner identities stay in memory.
+ */
+export interface OrchestratorRunUserPause {
+  pauseId: string;
+  requestedAt: number;
+  source: OrchestratorUserPauseSource;
+  state: "pausing" | "paused";
+  settledAt?: number;
+  reason?: string;
+}
+
 export interface OrchestratorRun {
   schemaVersion: typeof ORCHESTRATOR_RUN_SCHEMA_VERSION;
   runId: string;
@@ -688,6 +710,8 @@ export interface OrchestratorRun {
   phaseUnsupported?: string;
   /** Set on a successor run created by linked recovery. */
   recoveredFrom?: OrchestratorRunRecoveredFrom;
+  /** A durable USER pause of parent work, separate from holds/stop/cap. */
+  userPause?: OrchestratorRunUserPause;
   createdAt: number;
   updatedAt: number;
 }
@@ -1610,7 +1634,9 @@ export function recordReportIfCurrent(
     run: touch(
       clearBlockedReason(run),
       {
-        phase: "idle",
+        // A user pause stays effective through settlement: record the report
+        // once without clearing the root pause fence.
+        phase: run.userPause ? "paused" : "idle",
         rows: run.rows.map((candidate) =>
           candidate.ref === rowRef
             ? {
@@ -1829,7 +1855,7 @@ export function recordFailureIfCurrent(
     run: touch(
       run,
       {
-        phase: "interrupted",
+        phase: run.userPause ? "paused" : "interrupted",
         blockedReason: reason,
         rows: run.rows.map((candidate) =>
           candidate.ref === rowRef
@@ -2572,7 +2598,11 @@ export function setRunPhase(
     phase === "interrupted" || phase === "paused"
       ? run
       : clearBlockedReason(run);
-  return touch(base, { phase });
+  const withoutPause =
+    isTerminalRunPhase(phase) && base.userPause !== undefined
+      ? (({ userPause: _drop, ...rest }) => rest)(base)
+      : base;
+  return touch(withoutPause, { phase });
 }
 
 /**
@@ -2844,6 +2874,73 @@ export function recordStopRecheck(
   );
 }
 
+/** True while a durable USER pause fence is held on this run. */
+export function userPauseActive(run: OrchestratorRun | undefined): boolean {
+  return run?.userPause !== undefined;
+}
+
+/** Establish the durable user-pause fence BEFORE any awaited quiesce. */
+export function beginUserPause(
+  run: OrchestratorRun,
+  input: {
+    pauseId: string;
+    source: OrchestratorUserPauseSource;
+    reason?: string;
+    now?: number;
+  },
+): OrchestratorRun {
+  if (isTerminalRunPhase(run.phase)) return run;
+  const at = input.now ?? Date.now();
+  return touch(
+    run,
+    {
+      phase: "paused",
+      userPause: {
+        pauseId: cleanText(input.pauseId),
+        requestedAt: at,
+        source: input.source,
+        state: "pausing",
+        ...(input.reason
+          ? { reason: cleanText(input.reason).slice(0, 500) }
+          : {}),
+      },
+    },
+    at,
+  );
+}
+
+/** Mark the exact user pause acknowledged/settled; idempotent on a match. */
+export function settleUserPause(
+  run: OrchestratorRun,
+  input: { pauseId: string; now?: number },
+): OrchestratorRun {
+  const pause = run.userPause;
+  if (!pause || pause.pauseId !== cleanText(input.pauseId)) return run;
+  if (pause.state === "paused") return run;
+  const at = input.now ?? Date.now();
+  return touch(
+    run,
+    { userPause: { ...pause, state: "paused", settledAt: at } },
+    at,
+  );
+}
+
+/** Clear the exact user pause, optionally writing the next phase. */
+export function clearUserPause(
+  run: OrchestratorRun,
+  input: { pauseId?: string; phase?: OrchestratorRunPhase; now?: number } = {},
+): OrchestratorRun {
+  const pause = run.userPause;
+  if (!pause) return input.phase ? touch(run, { phase: input.phase }, input.now) : run;
+  if (input.pauseId && pause.pauseId !== cleanText(input.pauseId)) return run;
+  const { userPause: _drop, ...rest } = run;
+  return touch(
+    rest,
+    input.phase ? { phase: input.phase } : {},
+    input.now,
+  );
+}
+
 /** Persist a durable nonterminal hold on one row. */
 export function setRowHold(
   run: OrchestratorRun,
@@ -2859,6 +2956,21 @@ export function setRowHold(
   const row = runRow(run, rowRef);
   if (!row) return run;
   if (row.disposition || row.acceptance.status === "accepted") return run;
+  if (input.cause === "prerequisite") {
+    const edges = row.dependsOn ?? [];
+    const valid =
+      edges.length > 0 &&
+      edges.every((dep) => {
+        const refNum = Number(dep);
+        return (
+          /^\d+$/.test(dep) &&
+          refNum > 0 &&
+          refNum < Number(row.ref) &&
+          runRow(run, dep) !== undefined
+        );
+      });
+    if (!valid) return run;
+  }
   const at = input.now ?? Date.now();
   const revision = nextRevision(row.revision);
   const hold: OrchestratorRunHold = {
@@ -4796,6 +4908,45 @@ export function restoreOrchestratorRunOutcome(
       };
 }
 
+function restoreUserPause(value: unknown): OrchestratorRunUserPause | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const pauseId =
+    typeof record.pauseId === "string" ? record.pauseId.trim() : "";
+  if (!pauseId) return undefined;
+  const source = record.source;
+  if (
+    source !== "operator_pause" &&
+    source !== "composer_escape" &&
+    source !== "host_pause" &&
+    source !== "overlay"
+  ) {
+    return undefined;
+  }
+  if (record.state !== "pausing" && record.state !== "paused") return undefined;
+  const requestedAt =
+    typeof record.requestedAt === "number" && Number.isFinite(record.requestedAt)
+      ? record.requestedAt
+      : undefined;
+  if (requestedAt === undefined) return undefined;
+  const settledAt =
+    typeof record.settledAt === "number" && Number.isFinite(record.settledAt)
+      ? record.settledAt
+      : undefined;
+  const reason =
+    typeof record.reason === "string" && record.reason.trim()
+      ? record.reason.trim().slice(0, 500)
+      : undefined;
+  return {
+    pauseId,
+    requestedAt,
+    source,
+    state: record.state,
+    ...(settledAt === undefined ? {} : { settledAt }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
 function restoreOrchestratorRunValue(
   value: unknown,
   version: number,
@@ -4865,6 +5016,8 @@ function restoreOrchestratorRunValue(
   const stopReceipt =
     phase === "cancelled" ? restoreStopReceipt(record.stopReceipt, runId) : undefined;
   const recoveredFrom = restoreRecoveredFrom(record.recoveredFrom);
+  const userPause =
+    phase === "paused" ? restoreUserPause(record.userPause) : undefined;
   return migrateRunToV9({
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
     runId,
@@ -4884,6 +5037,7 @@ function restoreOrchestratorRunValue(
       ? { phaseUnsupported: restoredPhase.unsupportedPhase }
       : {}),
     ...(recoveredFrom ? { recoveredFrom } : {}),
+    ...(userPause ? { userPause } : {}),
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : Date.now(),
   });

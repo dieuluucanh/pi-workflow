@@ -75,6 +75,7 @@ test("every curated id is reasoning, text-only, zero-cost, with its decided wind
 		"muse-glimmer": 524_288,
 		"qwen38-flash-next": 262_144,
 		"hy4-flash": 262_144,
+		"hy41-flash": 262_144,
 	};
 
 	for (const [id, window] of Object.entries(expectedWindows)) {
@@ -119,6 +120,24 @@ test("the four pre-existing ids keep their verbatim thinkingLevelMap values", ()
 		off: "none", minimal: null, low: "low", medium: "medium",
 		high: "high", xhigh: "xhigh", max: null,
 	});
+});
+
+test("hy41-flash is curated reasoning with only off and high visible", () => {
+	const model = asChat(toModelConfig({ id: "hy41-flash" }));
+	assert.equal(model.reasoning, true);
+	assert.equal(model.contextWindow, 262_144);
+	assert.deepEqual(model.thinkingLevelMap, {
+		off: "none",
+		minimal: null,
+		low: null,
+		medium: null,
+		high: "high",
+		xhigh: null,
+		max: null,
+	});
+	const compat = compatFlags(model);
+	assert.equal(compat.supportsReasoningEffort, true);
+	assert.equal(compat.thinkingFormat, "openai");
 });
 
 test("unknown ids get safe non-reasoning defaults", () => {

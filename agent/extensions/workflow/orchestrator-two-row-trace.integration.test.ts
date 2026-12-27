@@ -197,7 +197,7 @@ test("two rows: one packet per row, one check per unchanged state, parent advanc
             { id: "review", text: "Parent reviews the diff" },
           ],
         },
-        { text: "Row two" },
+        { text: "Row two", dependsOn: ["1"] },
       ],
     });
     assert.match(started.text, /created with 2 row/);
@@ -272,7 +272,8 @@ test("two rows: one packet per row, one check per unchanged state, parent advanc
     });
     assert.equal(accepted.details.code, undefined, accepted.text);
     assert.match(accepted.text, /Next: /);
-    assert.match(accepted.text, /held row 2/);
+    assert.match(accepted.text, /Outstanding waits remain.*row 2 prerequisite/);
+    assert.match(accepted.text, /orchestrator_resume_row/);
     assert.equal(
       b.fake.created.length,
       createdBeforeAccept,

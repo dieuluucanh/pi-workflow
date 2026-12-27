@@ -786,8 +786,10 @@ test("status: a held row is a wait, not a skip or a retry", () => {
     now: 3,
   });
   const action = selectNextAction(statusInput(held));
-  assert.equal(action.kind, "operator_resume");
-  assert.match(action.text, /hold/);
+  assert.equal(action.kind, "wait");
+  assert.match(action.text, /Outstanding waits/);
+  assert.match(action.text, /orchestrator_resume_row/);
+  assert.doesNotMatch(action.text, /resume \d|\/orchestrator resume/);
   const text = formatOrchestratorStatus(statusInput(held));
   assert.match(text, /HELD: custody/);
 });

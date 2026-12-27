@@ -200,10 +200,10 @@ test("restore: v9 round trip, v8 compatibility, future/unknown records stay visi
     schemaVersion: 8,
   };
   const restoredV8 = restoreOrchestratorRun(v8);
-  assert.equal(restoredV8?.schemaVersion, 9);
+  assert.equal(restoredV8?.schemaVersion, 10);
   assert.equal(restoredV8?.phase, "idle");
 
-  const future = restoreOrchestratorRunOutcome({ ...v8, schemaVersion: 10 });
+  const future = restoreOrchestratorRunOutcome({ ...v8, schemaVersion: 11 });
   assert.equal(future.kind, "unreadable");
 
   const unknownPhase = restoreOrchestratorRun({ ...v8, phase: "awaiting-magic" });
@@ -394,5 +394,11 @@ test("tools: the hold and row-resume ports are registered for the parent", async
   const resume = ORCHESTRATOR_TOOLS.find(
     (tool) => tool.name === "orchestrator_resume_row",
   );
-  assert.deepEqual(resume?.parameters.required, ["rowRef", "expectedRevision"]);
+  assert.deepEqual(resume?.parameters.required, [
+    "rowRef",
+    "expectedHoldId",
+    "expectedRevision",
+  ]);
+  assert.ok(ORCHESTRATOR_TOOL_NAMES.includes("orchestrator_resume"));
+  assert.ok(ORCHESTRATOR_TOOL_NAMES.includes("orchestrator_steer"));
 });

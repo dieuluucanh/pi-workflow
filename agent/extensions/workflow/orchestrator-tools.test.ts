@@ -21,12 +21,14 @@ import {
 } from "./orchestrator-tools.ts";
 import { normalizeToolSteps } from "./orchestrator-tool-runtime.ts";
 
-test("the parent tool surface is exactly the twelve model tools", () => {
+test("the parent tool surface is exactly the fourteen model tools", () => {
   assert.deepEqual([...ORCHESTRATOR_TOOL_NAMES], [
     "orchestrator_start",
     "orchestrator_dispatch",
     "orchestrator_continue",
     "orchestrator_status",
+    "orchestrator_resume",
+    "orchestrator_steer",
     "orchestrator_retry",
     "orchestrator_abort",
     "orchestrator_accept",
@@ -40,7 +42,7 @@ test("the parent tool surface is exactly the twelve model tools", () => {
     ORCHESTRATOR_TOOLS.map((tool) => tool.name),
     [...ORCHESTRATOR_TOOL_NAMES],
   );
-  assert.equal(TOOLS_SCHEMA_VERSION, 10);
+  assert.equal(TOOLS_SCHEMA_VERSION, 11);
 });
 
 test("every descriptor is bounded, closed and has a description", () => {
@@ -125,6 +127,8 @@ test("descriptors state their real guarantee, not a blanket acceptance claim", (
     ["orchestrator_dispatch", /decision maker/i],
     ["orchestrator_continue", /never accepts a row/i],
     ["orchestrator_status", /Read-only/i],
+    ["orchestrator_resume", /shared decision table|never clear an unrelated row hold/i],
+    ["orchestrator_steer", /raw user prompt is never copied automatically/i],
     ["orchestrator_retry", /recovery, not acceptance/i],
     ["orchestrator_abort", /never marks the row done/i],
     ["orchestrator_accept", /row revision/i],

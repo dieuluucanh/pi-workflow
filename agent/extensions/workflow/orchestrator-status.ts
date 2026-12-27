@@ -40,6 +40,7 @@ import {
   type AcceptanceEvaluation,
 } from "./orchestrator-accept.ts";
 import {
+  classifyOrchestratorRun,
   isTerminalRunPhase,
   latestAttempt,
   runRow,
@@ -186,6 +187,20 @@ function describeEvaluationRemaining(
 
 function reportUnreviewed(row: OrchestratorRunRow): boolean {
   return row.lastReport !== undefined && row.acceptance.status !== ACCEPTED;
+}
+
+function currentOwnerLabel(
+  run: OrchestratorRun,
+  child: OrchestratorChildState | undefined,
+): string {
+  if (
+    child &&
+    child.phase !== "idle" &&
+    child.phase !== "disposed"
+  ) {
+    return `Builder ${child.phase} row ${child.ref ?? "?"}`;
+  }
+  return run.currentRef ? `parent (row ${run.currentRef})` : "parent";
 }
 
 /** The one-line classification of the latest retained report. */
@@ -373,6 +388,20 @@ export function selectNextAction(
     return {
       kind: "wait",
       text: `Run ${run.runId} is stopping — reconciliation required (${reason}). Do not accept, retry, resume or start work. Recheck the SAME intent with orchestrator_abort {recheck:true, intentId} or /orchestrator stop; only proved evidence may seal it cancelled.`,
+    };
+  }
+  if (run.userPause) {
+    const currentRow = run.currentRef ? runRow(run, run.currentRef) : undefined;
+    const boundary =
+      currentRow &&
+      currentRow.hold === undefined &&
+      reportUnreviewed(currentRow)
+        ? ` A matching report is recorded on row ${currentRow.ref} (attempt ${latestAttempt(currentRow)?.attemptId ?? "none"}); resume reconciles and delivers its decision to the parent for review before any new round.`
+        : "";
+    return {
+      kind: "operator_resume",
+      ...(run.currentRef ? { rowRef: run.currentRef } : {}),
+      text: `Run ${run.runId} is paused by the user (${run.userPause.state}, ${run.userPause.pauseId}). Release only on an explicit current user request via orchestrator_resume or /orchestrator resume; the shared operation resumes the exact suspended warm Builder in place with no new round, reconciles a boundary report first, never clears an unrelated row hold and keeps the pause on any refusal.${boundary}`,
     };
   }
   const isSettled = (row: OrchestratorRunRow): boolean => {
@@ -595,9 +624,13 @@ export function selectNextAction(
     };
   }
 
-  const firstHeld = run.rows.find((row) => row.hold);
-  const heldNow = heldAction(firstHeld);
-  if (heldNow) return heldNow;
+  // A hold belongs to its row: never let it preempt another eligible row or a
+  // current pending decision. Held rows are filtered from implicit work via
+  // isSettled; they are reported only when nothing else is eligible.
+  if (current?.hold) {
+    const heldCurrent = heldAction(current);
+    if (heldCurrent) return heldCurrent;
+  }
 
   if (run.phase === "paused" || run.phase === "interrupted") {
     const row = current ?? run.rows.find((candidate) => !isSettled(candidate));
@@ -665,16 +698,29 @@ export function selectNextAction(
     }
     if (isSettled(current)) {
       const pending = run.rows.find((row) => !isSettled(row));
-      return pending
-        ? {
-            kind: "dispatch",
-            rowRef: pending.ref,
-            text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
-          }
-        : {
-            kind: "finished",
-            text: "Every row is done; run the plan's final verification if it has one.",
-          };
+      if (pending) {
+        return {
+          kind: "dispatch",
+          rowRef: pending.ref,
+          text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
+        };
+      }
+      const heldAfter = run.rows.filter((row) => row.hold);
+      if (heldAfter.length > 0) {
+        return {
+          kind: "wait",
+          text: `Outstanding waits remain (${heldAfter
+            .map(
+              (row) =>
+                `row ${row.ref} ${row.hold!.cause}: ${row.hold!.outstanding.join(", ") || "waiting"}`,
+            )
+            .join("; ")}). This is NOT completion: no eligible row remains and no hold was cleared. Recheck one specific held row with orchestrator_resume_row only when its blocker is verified and evidenced.`,
+        };
+      }
+      return {
+        kind: "finished",
+        text: "Every row is done; run the plan's final verification if it has one.",
+      };
     }
     if (current.acceptance.status === ACCEPTED) {
       return {
@@ -713,16 +759,26 @@ export function selectNextAction(
   }
 
   const pending = run.rows.find((row) => !isSettled(row));
-  return pending
-    ? {
-        kind: "dispatch",
-        rowRef: pending.ref,
-        text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
-      }
-    : {
-        kind: "finished",
-        text: "Every row is done; run the plan's final verification if it has one.",
-      };
+  if (pending) {
+    return {
+      kind: "dispatch",
+      rowRef: pending.ref,
+      text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
+    };
+  }
+  const heldRows = run.rows.filter((row) => row.hold);
+  if (heldRows.length > 0) {
+    return {
+      kind: "wait",
+      text: `Outstanding waits remain (${heldRows
+        .map((row) => `row ${row.ref} ${row.hold!.cause}: ${row.hold!.outstanding.join(", ") || "waiting"}`)
+        .join("; ")}). This is NOT completion: no eligible row remains and no hold was cleared. Recheck one specific held row with orchestrator_resume_row only when its blocker is verified and evidenced.`,
+    };
+  }
+  return {
+    kind: "finished",
+    text: "Every row is done; run the plan's final verification if it has one.",
+  };
 }
 
 /** Format the bounded default status. Read-only and clock-injected. */
@@ -748,6 +804,36 @@ export function formatOrchestratorStatus(
       `Phase: unrecognized persisted value "${run.phaseUnsupported}" — reconcile this run before starting anything new.`,
     );
   }
+  if (run.userPause) {
+    lines.push(
+      `User pause: ${run.userPause.state} (${run.userPause.pauseId}, requested ${iso(run.userPause.requestedAt)}${run.userPause.settledAt === undefined ? "" : `, settled ${iso(run.userPause.settledAt)}`}) — advancement is fenced; release only via explicit /orchestrator resume or orchestrator_resume.`,
+    );
+  }
+  const classification = classifyOrchestratorRun(run);
+  const heldRefs = run.rows.filter((row) => row.hold).map((row) => row.ref);
+  const openReportRefs = run.rows
+    .filter(
+      (row) =>
+        !row.disposition &&
+        row.acceptance.status !== "accepted" &&
+        row.lastReport !== undefined,
+    )
+    .map((row) => row.ref);
+  const eligibleRef = run.rows.find((row) => {
+    if (
+      row.disposition ||
+      row.acceptance.status === "accepted" ||
+      row.hold ||
+      row.lastReport !== undefined
+    ) {
+      return false;
+    }
+    const state = input.todo?.(row.ref);
+    return state?.completed !== true && state?.cancelled !== true;
+  })?.ref;
+  lines.push(
+    `Summary: accepted ${classification.accepted} · disposed ${classification.disposed} · open ${classification.open} · reported ${classification.reported} · held ${classification.held} · current owner ${currentOwnerLabel(run, child)} · eligible dispatch ${eligibleRef ?? "none"} · open reports ${openReportRefs.length > 0 ? openReportRefs.join(",") : "none"} · outstanding waits ${heldRefs.length > 0 ? heldRefs.join(",") : "none"}`,
+  );
   if (run.recoveredFrom) {
     lines.push(
       `Recovered from ${run.recoveredFrom.runId}/${run.recoveredFrom.ref} (logical ${run.recoveredFrom.logicalId}).`,

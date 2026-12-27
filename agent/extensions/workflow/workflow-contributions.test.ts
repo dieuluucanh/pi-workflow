@@ -967,7 +967,12 @@ test("orchestrator child rows: the run controls are one inline group and no chil
     placement: "inline",
   };
   for (const [id, label, description, args] of [
-    ["orchestrator-pause", "Pause child", "/orchestrator pause", "pause"],
+    [
+      "orchestrator-pause",
+      "Pause run",
+      "Pause the run at the parent (/orchestrator pause)",
+      "pause",
+    ],
     ["orchestrator-abort", "Abort child", "/orchestrator abort", "abort"],
   ] as const) {
     const action = byId.get(id);
@@ -1005,8 +1010,11 @@ test("a paused child publishes the canonical resume command and hint", () => {
   const byId = new Map(contributions.map((entry) => [entry.id, entry]));
   const resume = byId.get("orchestrator-resume");
   assert.ok(resume && resume.kind === "action");
-  assert.equal(resume.label, "Resume child");
-  assert.equal(resume.description, "/orchestrator resume");
+  assert.equal(resume.label, "Resume run");
+  assert.equal(
+    resume.description,
+    "Resume the paused run at the parent (/orchestrator resume)",
+  );
   assert.deepEqual(resume.command, { name: "orchestrator", args: "resume" });
   assert.deepEqual(resume.group, {
     id: "run-controls",
@@ -1021,7 +1029,7 @@ test("a paused child publishes the canonical resume command and hint", () => {
   );
   assert.equal(
     String((byId.get("orchestrator-input-hint") as { text?: string })?.text),
-    "paused — prompts are queued; /orchestrator resume delivers them",
+    "Builder paused — prompts still reach the parent; Resume run (/orchestrator resume) continues the same invocation",
   );
 });
 
@@ -1452,7 +1460,7 @@ test("desktop: a busy parent marks the retained report Working and restores it a
     );
     assert.match(
       String(active),
-      /\/orchestrator resume to repair on the warm session/,
+      /Resume run \(\/orchestrator resume\)/,
     );
     assert.match(String(active), /\/orchestrator retry starts a fresh child/);
 

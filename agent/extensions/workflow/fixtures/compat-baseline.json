@@ -32,11 +32,13 @@
     "orchestrator_hold",
     "orchestrator_recover",
     "orchestrator_release",
+    "orchestrator_resume",
     "orchestrator_resume_row",
     "orchestrator_retry",
     "orchestrator_skip",
     "orchestrator_start",
     "orchestrator_status",
+    "orchestrator_steer",
     "plan_revision_done",
     "questionnaire",
     "workflow_todo"

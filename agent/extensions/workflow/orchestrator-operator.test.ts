@@ -74,6 +74,18 @@ function harness(overrides: Partial<OperatorRuntimePorts> = {}) {
       calls.push("resumeChild");
       return true;
     },
+    pauseRun: async (input) => {
+      calls.push(`pauseRun:${input?.source ?? ""}`);
+      return { ok: true, text: "Run paused at the parent." };
+    },
+    resumeRun: async (input) => {
+      calls.push(`resumeRun:${input?.source ?? ""}`);
+      return { ok: true, text: "Resumed at the parent." };
+    },
+    say: async (text) => {
+      calls.push(`say:${text}`);
+      return { ok: true, text: "Submitted to parent conversation." };
+    },
     start: async (path) => {
       calls.push(`start:${path}`);
       return { ok: true, text: `Plan ${path || "(bare)"} recorded.` };
@@ -102,7 +114,7 @@ function harness(overrides: Partial<OperatorRuntimePorts> = {}) {
 }
 
 test("the operator schema version tracks the schema-driven grammar", () => {
-  assert.equal(OPERATOR_SCHEMA_VERSION, 6);
+  assert.equal(OPERATOR_SCHEMA_VERSION, 7);
 });
 
 test("parse: bare is mode entry, extras and unknown verbs are errors", () => {
@@ -337,84 +349,68 @@ test("a wired mode port refuses mode-required verbs outside Orchestrator mode", 
   assert.equal((await operator.run("inspect 2")).ok, true);
 });
 
-test("pause controls the child and records the phase", async () => {
+test("pause delegates to the parent run operation", async () => {
   const { operator, calls } = harness();
   const result = await operator.run("pause");
   assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["pauseChild", "phase:paused"]);
+  assert.deepEqual(calls, ["pauseRun:operator_pause"]);
 });
 
-test("pause refuses a terminal run and a missing child", async () => {
-  const done = harness({ run: () => setRunPhase(boundRun(), "completed") });
-  assert.match((await done.operator.run("pause")).text, /cannot be paused/);
-
+test("pause can still pause parent work without a live child", async () => {
   const idle = harness({ child: () => undefined });
-  assert.match((await idle.operator.run("pause")).text, /No live child to pause/);
-
-  const paused = harness({ child: () => ({ phase: "paused", todos: [] }) });
-  assert.match((await paused.operator.run("pause")).text, /already paused/);
-});
-
-test("resume continues a warm paused child and records running", async () => {
-  const { operator, calls } = harness({ child: () => ({ phase: "paused", todos: [] }) });
-  const result = await operator.run("resume");
+  const result = await idle.operator.run("pause");
   assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["resumeChild", "phase:running"]);
+  assert.deepEqual(idle.calls, ["pauseRun:operator_pause"]);
 });
 
-test("resume without a warm child re-dispatches the current row", async () => {
-  const { operator, calls } = harness({ child: () => undefined });
-  const result = await operator.run("resume");
-  assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["retry:2"]);
-  assert.match(result.text, /Fresh child started for row 2/);
+test("pause refuses a terminal run through the parent operation", async () => {
+  const done = harness({
+    run: () => setRunPhase(boundRun(), "completed"),
+    pauseRun: async () => ({
+      ok: false,
+      code: "terminal",
+      text: "Run x is completed; a terminal run cannot be paused.",
+    }),
+  });
+  assert.match((await done.operator.run("pause")).text, /cannot be paused/);
 });
 
-test("a settling child is not resumed and never starts a fresh child", async () => {
+test("resume delegates once to the parent run operation", async () => {
+  for (const child of [
+    { phase: "paused", todos: [] },
+    { phase: "reported", todos: [] },
+    { phase: "running", todos: [] },
+    { phase: "settling", todos: [] },
+    undefined,
+  ]) {
+    const { operator, calls } = harness({ child: () => child });
+    const result = await operator.run("resume");
+    assert.equal(result.ok, true);
+    assert.deepEqual(calls, ["resumeRun:operator_command"]);
+    assert.match(result.text, /Resumed at the parent/);
+  }
+});
+
+test("resume refusal from the parent operation keeps the pause and calls no child path", async () => {
   const { operator, calls } = harness({
     child: () => ({ phase: "settling", todos: [] }),
-  });
-  const result = await operator.run("resume");
-  assert.equal(result.ok, false);
-  assert.deepEqual(calls, [], "settling is neither resumable nor a fresh-retry trigger");
-  assert.match(result.text, /report is still being recorded/);
-});
-
-test("a released child falls back to the explicit fresh child path", async () => {
-  const { operator, calls } = harness({ child: () => undefined });
-  const result = await operator.run("resume");
-  assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["retry:2"]);
-  assert.match(result.text, /Fresh child started for row 2 \(no warm child was retained\)/);
-});
-
-test("resume on a reported child goes through the SAME continuation admission", async () => {
-  const { operator, calls } = harness({
-    child: () => ({ phase: "reported", todos: [] }),
     continueChild: async () => {
       calls.push("continueChild");
-      return { ok: true, text: "continued on the warm session" };
+      return { ok: true, text: "continued" };
     },
-  });
-  const result = await operator.run("resume");
-  assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["continueChild", "phase:running"]);
-  assert.match(result.text, /Continuation admitted on the warm child/);
-  assert.match(result.text, /continued on the warm session/);
-});
-
-test("resume on a reported child never invents a second round when admission refuses", async () => {
-  const { operator, calls } = harness({
-    child: () => ({ phase: "reported", todos: [] }),
-    continueChild: async () => {
-      calls.push("continueChild");
-      return { ok: false, text: "child released — use orchestrator_retry (fresh)" };
+    retry: async () => {
+      calls.push("retry");
+      return { ok: true, text: "retried" };
+    },
+    resumeRun: async (input) => {
+      calls.push(`resumeRun:${input?.source ?? ""}`);
+      return { ok: false, code: "settling", text: "The pause has not settled; pause kept." };
     },
   });
   const result = await operator.run("resume");
   assert.equal(result.ok, false);
-  assert.deepEqual(calls, ["continueChild"], "no independent retry/phase change");
-  assert.match(result.text, /child released/);
+  assert.deepEqual(calls, ["resumeRun:operator_command"]);
+  assert.match(result.text, /pause kept/);
 });
 
 test("abort delegates to the abort port and pauses only when it aborted", async () => {
@@ -586,28 +582,21 @@ test("retry re-dispatches the stored instruction for the current or named row", 
   assert.deepEqual(named.calls, ["retry:1"]);
 });
 
-test("say delivers to the live child and refuses without one", async () => {
+test("say submits once to the parent conversation, never directly to a child", async () => {
   const delivered = harness();
   const result = await delivered.operator.run("say continue");
   assert.equal(result.ok, true);
-  assert.match(result.text, /Message delivered to the child: continue/);
-  assert.deepEqual(delivered.calls, ["deliver:continue"]);
+  assert.match(result.text, /Submitted to parent conversation/);
+  assert.deepEqual(delivered.calls, ["say:continue"]);
 
-  const calls: string[] = [];
-  const queued = harness({
-    deliver: async (text) => {
-      calls.push(`deliver:${text}`);
-      return { ok: true, queued: true };
-    },
-  });
-  const queuedResult = await queued.operator.run("say hold on");
+  const paused = harness({ child: () => ({ phase: "paused", todos: [] }) });
+  const queuedResult = await paused.operator.run("say hold on");
   assert.equal(queuedResult.ok, true);
-  assert.match(queuedResult.text, /queued for the paused child/);
-  assert.deepEqual(calls, ["deliver:hold on"]);
+  assert.deepEqual(paused.calls, ["say:hold on"]);
 
   const none = harness({ child: () => undefined });
-  assert.equal((await none.operator.run("say hi")).ok, false);
-  assert.deepEqual(none.calls, []);
+  assert.equal((await none.operator.run("say hi")).ok, true);
+  assert.deepEqual(none.calls, ["say:hi"]);
 });
 
 test("over-length say fails and delivers nothing; the text is never sliced", async () => {
@@ -621,7 +610,7 @@ test("over-length say fails and delivers nothing; the text is never sliced", asy
   const exact = harness();
   assert.equal((await exact.operator.run(`say ${"y".repeat(MAX_SAY_CHARS)}`)).ok, true);
   assert.equal(exact.calls.length, 1);
-  assert.equal(exact.calls[0], `deliver:${"y".repeat(MAX_SAY_CHARS)}`);
+  assert.equal(exact.calls[0], `say:${"y".repeat(MAX_SAY_CHARS)}`);
 });
 
 test("inspect shows the row instruction, last report and root", async () => {
@@ -665,70 +654,44 @@ test("input routing: slash commands and empty text always pass", () => {
   );
 });
 
-test("input routing: a live child forwards, queues, or refuses briefly per phase", () => {
-  assert.deepEqual(
-    orchestratorInputDecision("keep going", { childPhase: "running", runPhase: "running" }),
-    { action: "forward" },
-  );
-  assert.deepEqual(
-    orchestratorInputDecision("keep going", { childPhase: "paused", runPhase: "paused" }),
-    { action: "queue" },
-  );
-
-  const starting = orchestratorInputDecision("keep going", {
-    childPhase: "starting",
-    runPhase: "running",
-  });
-  assert.equal(starting.action, "refuse");
-  if (starting.action !== "refuse") return;
-  assert.match(starting.notice, /child is starting/i);
-  assert.doesNotMatch(starting.notice, /orchestrator retry|Resume only continues/);
-
-  const settling = orchestratorInputDecision("keep going", {
-    childPhase: "settling",
-    runPhase: "running",
-  });
-  assert.equal(settling.action, "refuse");
-  if (settling.action !== "refuse") return;
-  assert.match(settling.notice, /settled/);
-  assert.match(settling.notice, /report is still being recorded/);
-  assert.match(settling.notice, /orchestrator status/);
-  // Abort only applies to starting|running|paused, so it must not be offered.
-  assert.doesNotMatch(settling.notice, /orchestrator abort/);
-  assert.doesNotMatch(settling.notice, /orchestrator retry|Resume only continues/);
-
-  for (const childPhase of ["idle", "disposed", undefined] as const) {
-    assert.deepEqual(
-      orchestratorInputDecision("keep going", { childPhase, runPhase: "idle" }),
-      { action: "allow" },
-    );
-  }
-});
-
-test("input routing: only a running run owns the turn between children", () => {
-  for (const runPhase of [
+test("input routing: EVERY ordinary prompt always reaches the parent for every child/run phase", () => {
+  const childPhases = [
     "idle",
+    "starting",
+    "running",
+    "paused",
+    "settling",
+    "reported",
+    "disposed",
+    undefined,
+  ] as const;
+  const runPhases = [
+    "idle",
+    "running",
     "paused",
     "interrupted",
+    "stopping",
     "cancelled",
     "completed",
+    "incomplete",
     undefined,
-  ] as const) {
-    assert.deepEqual(
-      orchestratorInputDecision("keep going", { childPhase: "idle", runPhase }),
-      { action: "allow" },
-    );
-  }
-
-  for (const childPhase of ["idle", "disposed", undefined] as const) {
-    const decision = orchestratorInputDecision("keep going", {
-      childPhase,
-      runPhase: "running",
-    });
-    assert.equal(decision.action, "refuse");
-    if (decision.action !== "refuse") return;
-    assert.match(decision.notice, /orchestrator status/);
-    assert.doesNotMatch(decision.notice, /orchestrator retry|Resume only continues/);
+  ] as const;
+  for (const childPhase of childPhases) {
+    for (const runPhase of runPhases) {
+      for (const text of [
+        "pls check and revise todo list and continue where you left off",
+        "What is happening?",
+        "/orchestrator status",
+        "",
+        "   ",
+      ]) {
+        assert.deepEqual(
+          orchestratorInputDecision(text, { childPhase, runPhase }),
+          { action: "allow" },
+          `${childPhase}/${runPhase}: ${text}`,
+        );
+      }
+    }
   }
 });
 
@@ -791,7 +754,7 @@ test("a second stop rechecks the persisted intent instead of relabelling", async
   assert.deepEqual(calls, ["recheck:stop-bound"]);
 });
 
-test("resume rechecks a held row instead of starting a child", async () => {
+test("resume never rechecks an unrelated hold or starts a child itself", async () => {
   const held = setRowHold(boundRun(), {
     rowRef: "1",
     cause: "custody",
@@ -803,7 +766,11 @@ test("resume rechecks a held row instead of starting a child", async () => {
     run: () => held,
     resumeRow: async (input) => {
       calls.push(`resumeRow:${input.rowRef}`);
-      return { ok: true, text: "Hold cleared; dispatch is the next legal action." };
+      return { ok: true, text: "Hold cleared." };
+    },
+    resumeRun: async (input) => {
+      calls.push(`resumeRun:${input?.source ?? ""}`);
+      return { ok: true, text: "Resumed at the parent." };
     },
     continueChild: async () => {
       calls.push("continueChild");
@@ -816,5 +783,5 @@ test("resume rechecks a held row instead of starting a child", async () => {
   });
   const result = await operator.run("resume");
   assert.equal(result.ok, true);
-  assert.deepEqual(calls, ["resumeRow:1"], "no round is started by a hold recheck");
+  assert.deepEqual(calls, ["resumeRun:operator_command"], "resume delegates to the parent operation only");
 });

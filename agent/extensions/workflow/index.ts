@@ -408,8 +408,13 @@ import {
   setRowHold,
   clearRowHold,
   setRunPhase,
+  beginUserPause,
+  settleUserPause,
+  clearUserPause,
+  userPauseActive,
   workspaceForRow,
   type OrchestratorRun,
+  type OrchestratorRunPhase,
   type OrchestratorRunRow,
   type OrchestratorRunStep,
 } from "./orchestrator-run.ts";
@@ -2492,13 +2497,136 @@ export default function workflowExtension(
   /** Owner-control hold: no automatic wake may arm while the Director paused us. */
   let nestedOwnerPaused = false;
 
+  // ── Parent run pause / resume / steering state (standalone Orchestrator) ──
+  // Only the live scope and suspended-owner identities stay in memory; the
+  // durable pause record is on the run (`userPause`).
+  let orchestratorPauseScope:
+    | {
+        pauseId: string;
+        runId: string;
+        generation: number;
+        suspended: string[];
+        sessionRef: string;
+      }
+    | undefined;
+  let orchestratorRootPauseGeneration = 0;
+  let orchestratorPauseSequence = 0;
+  let orchestratorWakeEpoch = 0;
+  let orchestratorPausedReportWake:
+    | {
+        runId: string;
+        ref: string;
+        report: string;
+        outcome: "settled" | "failed" | "aborted";
+        attemptId: string;
+        revision: number;
+      }
+    | undefined;
+  const orchestratorDeliveredReportWake = new Set<string>();
+  let orchestratorParentMutationDepth = 0;
+  let orchestratorHumanRequest:
+    | { id: string; generation: number; text: string; at: number }
+    | undefined;
+  let pendingOrchestratorRootSay: { id: string; text: string } | undefined;
+  let orchestratorRootSaySequence = 0;
+  let lastOrchestratorRefusal:
+    | { code?: string; text: string; at: number }
+    | undefined;
+  let orchestratorInstructionFlushInFlight = false;
+  let orchestratorPendingInstructions: Array<{
+    id: string;
+    runId: string;
+    rowRef?: string;
+    attemptId?: string;
+    text: string;
+    createdAt: number;
+    deliveredAt?: number;
+  }> = [];
+  const MAX_ORCHESTRATOR_PENDING_INSTRUCTIONS = 20;
+
+  function noteOrchestratorRefusal(text: string, code?: string): void {
+    lastOrchestratorRefusal = {
+      ...(code ? { code } : {}),
+      text: text.slice(0, 600),
+      at: Date.now(),
+    };
+  }
+
+  function orchestratorUserPauseFenceActive(): boolean {
+    return userPauseActive(orchestratorRun) || nestedOwnerPaused;
+  }
+
+  function orchestratorAdvanceRefusal(
+    action: string,
+  ): { ok: false; code: string; text: string } | undefined {
+    const run = orchestratorRun;
+    if (run?.userPause) {
+      const text =
+        "Run " + run.runId + " is paused by the user (pause " + run.userPause.pauseId +
+        "); " + action + " is fenced until an explicit /orchestrator resume or orchestrator_resume. Nothing changed.";
+      noteOrchestratorRefusal(text, "paused");
+      return { ok: false, code: "paused", text };
+    }
+    if (
+      run &&
+      (run.phase === "stopping" ||
+        (run.phase === "interrupted" &&
+          run.stopIntent?.state === "reconciliation_required"))
+    ) {
+      const text =
+        "Run " + run.runId + " has an unproven stop intent; " + action +
+        " is refused until it is reconciled. Nothing changed.";
+      noteOrchestratorRefusal(text, "stopping");
+      return { ok: false, code: "stopping", text };
+    }
+    if (run && run.phaseUnsupported !== undefined) {
+      const text =
+        "Run " + run.runId + " has an unrecognized persisted phase; reconcile it before " + action +
+        ". Nothing changed.";
+      noteOrchestratorRefusal(text, "unreadable");
+      return { ok: false, code: "unreadable", text };
+    }
+    return undefined;
+  }
+
+  function markOrchestratorParentMutation<T>(fn: () => Promise<T>): Promise<T> {
+    orchestratorParentMutationDepth += 1;
+    return fn().finally(() => {
+      orchestratorParentMutationDepth = Math.max(
+        0,
+        orchestratorParentMutationDepth - 1,
+      );
+    });
+  }
+
+  function recordOrchestratorHumanRequest(text: string): void {
+    orchestratorHumanRequest = {
+      id: "user-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
+      generation: modeSessionGeneration,
+      text: String(text ?? "").slice(0, 4000),
+      at: Date.now(),
+    };
+  }
+
+  function clearOrchestratorHumanAuthority(): void {
+    orchestratorHumanRequest = undefined;
+  }
+
+  function hasCurrentHumanRequest(): boolean {
+    return (
+      orchestratorHumanRequest !== undefined &&
+      orchestratorHumanRequest.generation === modeSessionGeneration
+    );
+  }
+
   function continuityFingerprint(): string | undefined {
     const run = orchestratorRun;
     if (!run) return undefined;
     const row = run.currentRef ? runRow(run, run.currentRef) : undefined;
     const latest = row ? latestAttempt(row) : undefined;
     return JSON.stringify({
-      phase: run.phase,
+      // Pause/resume changes phase without changing the decision identity; do
+      // not let a paused report/failure be discarded as progress.
       currentRef: run.currentRef ?? null,
       revision: row?.revision ?? null,
       acceptance: row?.acceptance.status ?? null,
@@ -2519,7 +2647,7 @@ export default function workflowExtension(
           // report itself is already recorded in the run; this gate only
           // stops the root turn it would start. An explicit owner pause keeps
           // the whole continuity owner held even before phases move.
-          if (nestedOwnerPaused) return;
+          if (nestedOwnerPaused || userPauseActive(orchestratorRun)) return;
           const childNow = orchestratorChild?.state();
           if (
             childNow?.phase === "starting" ||
@@ -7147,6 +7275,14 @@ export default function workflowExtension(
           }
         : {}),
       view: orchestratorChildView,
+      ...(run.userPause
+        ? {
+            userPause: {
+              pauseId: run.userPause.pauseId,
+              state: run.userPause.state,
+            },
+          }
+        : {}),
       childTodoAvailable: childTodoAvailable(),
     };
   }
@@ -7322,21 +7458,20 @@ export default function workflowExtension(
    * neither layer ever escalates a pause into an abort.
    */
   async function pauseOrchestratorFromComposer(): Promise<void> {
-    const child = orchestratorChild;
     const ctx = currentSessionCtx;
-    if (!child || !ctx) return;
+    if (!ctx) return;
+    if (!orchestratorRun) return;
     if (orchestratorPauseInFlight) return;
     orchestratorPauseInFlight = true;
     try {
-      const operator = await ensureOrchestratorOperator(ctx);
-      const result = await operator.run("pause");
-      if (!result.ok && !/already paused/i.test(result.text)) {
-        notifyWorkflow(result.text, "info");
+      const result = await pauseOrchestratorRun({ source: "composer_escape" });
+      if (!result.ok) {
+        notifyWorkflow(result.text, "warning");
       }
       updateStatusIfBound();
     } catch (error: unknown) {
       notifyWorkflow(
-        `The Builder could not be paused: ${
+        `The run could not be paused: ${
           error instanceof Error ? error.message : String(error)
         }`,
         "warning",
@@ -18807,6 +18942,30 @@ export default function workflowExtension(
           await switchWorkflowMode("orchestrator", ctx as any);
           return;
         }
+        // Execution-time ownership check: a stale Desktop/UI payload bound to
+        // an older session context cannot mutate the live root run.
+        try {
+          const head = text.split(/\s+/)[0]?.toLowerCase() ?? "";
+          const readOnly = ["status", "inspect", "view", "help"].includes(head);
+          const ctxId = (ctx as any)?.sessionManager?.getSessionId?.();
+          const liveId = (currentSessionCtx as any)?.sessionManager?.getSessionId?.();
+          if (
+            !readOnly &&
+            typeof ctxId === "string" &&
+            ctxId.length > 0 &&
+            typeof liveId === "string" &&
+            liveId.length > 0 &&
+            ctxId !== liveId
+          ) {
+            const staleText =
+              "This Orchestrator control belongs to a stale session; the live run in this session was left unchanged.";
+            noteOrchestratorRefusal(staleText, "stale_session");
+            ctx.ui.notify(staleText, "warning");
+            return;
+          }
+        } catch (_e) {
+          void _e;
+        }
         try {
           const operator = await ensureOrchestratorOperator(
             ctx as ExtensionContext,
@@ -23590,6 +23749,8 @@ export default function workflowExtension(
         text: `Run ${run.runId} is ${run.phase}; a terminal run accepts no further dispatch. Call orchestrator_start with new rows to start a new run.`,
       };
     }
+    const advanceRefusal = orchestratorAdvanceRefusal("dispatch");
+    if (advanceRefusal) return advanceRefusal;
     const childState = orchestratorChild?.state();
     const phase = childState?.phase;
     /**
@@ -24231,6 +24392,8 @@ export default function workflowExtension(
         text: `Run ${run.runId} is ${run.phase}; a terminal run cannot be retried. Call orchestrator_start with new rows to start a new run.`,
       };
     }
+    const advanceRefusal = orchestratorAdvanceRefusal("retry");
+    if (advanceRefusal) return { ok: false, text: advanceRefusal.text };
     const ref =
       rowRef ??
       run.currentRef ??
@@ -24294,6 +24457,8 @@ export default function workflowExtension(
         text: `Run ${run.runId} is ${run.phase}; a terminal run accepts no continuation. Call orchestrator_start with new rows to start a new run.`,
       };
     }
+    const advanceRefusal = orchestratorAdvanceRefusal("continuation");
+    if (advanceRefusal) return advanceRefusal;
     const controller = orchestratorChild;
     const state = controller?.state();
     const phase = state?.phase;
@@ -25307,6 +25472,18 @@ export default function workflowExtension(
     if (!run) {
       return { ok: false, code: "unavailable", text: "No Orchestrator run is bound." };
     }
+    if (run.phaseUnsupported !== undefined) {
+      return { ok: false, code: "unreadable", text: "The persisted run phase is unrecognized; reconcile it before mutating holds. Nothing changed." };
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      return { ok: false, code: "terminal", text: `Run ${run.runId} is ${run.phase} (sealed); holds are immutable. Nothing changed.` };
+    }
+    if (
+      run.phase === "stopping" ||
+      (run.phase === "interrupted" && run.stopIntent?.state === "reconciliation_required")
+    ) {
+      return { ok: false, code: "stopping", text: `Run ${run.runId} has an unproven stop intent; reconcile it before mutating holds. Nothing changed.` };
+    }
     const row = runRow(run, input.rowRef);
     if (!row) {
       return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
@@ -25324,6 +25501,22 @@ export default function workflowExtension(
         code: "closed_row",
         text: `Row ${row.ref} is already closed; closed work is never reopened. Use orchestrator_recover for remaining approved work.`,
       };
+    }
+    if (input.cause === "prerequisite") {
+      const edges = row.dependsOn ?? [];
+      const validEdges =
+        edges.length > 0 &&
+        edges.every((dep) => {
+          const n = Number(dep);
+          return /^\d+$/.test(dep) && n > 0 && n < Number(row.ref) && runRow(run, dep) !== undefined;
+        });
+      if (!validEdges) {
+        return {
+          ok: false,
+          code: "invalid_prerequisite",
+          text: `Row ${row.ref} has no valid declared prerequisite edge; a prerequisite hold cannot be created from an empty or invalid dependsOn. Nothing changed.`,
+        };
+      }
     }
     if (row.hold) {
       return {
@@ -25374,6 +25567,18 @@ export default function workflowExtension(
     if (!run) {
       return { ok: false, code: "unavailable", text: "No Orchestrator run is bound." };
     }
+    if (run.phaseUnsupported !== undefined) {
+      return { ok: false, code: "unreadable", text: "The persisted run phase is unrecognized; reconcile it before rechecking holds. Nothing changed." };
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      return { ok: false, code: "terminal", text: `Run ${run.runId} is ${run.phase} (sealed); holds are immutable and no row is mutated. Nothing changed.` };
+    }
+    if (
+      run.phase === "stopping" ||
+      (run.phase === "interrupted" && run.stopIntent?.state === "reconciliation_required")
+    ) {
+      return { ok: false, code: "stopping", text: `Run ${run.runId} has an unproven stop intent; reconcile it before rechecking holds. Nothing changed.` };
+    }
     const row = runRow(run, input.rowRef);
     if (!row) {
       return { ok: false, code: "unknown_row", text: `Unknown row ${input.rowRef}.` };
@@ -25393,7 +25598,14 @@ export default function workflowExtension(
         text: `Row ${row.ref} is not held; nothing to recheck.`,
       };
     }
-    if (input.expectedHoldId && input.expectedHoldId !== hold.holdId) {
+    if (!input.expectedHoldId) {
+      return {
+        ok: false,
+        code: "invalid",
+        text: `orchestrator_resume_row requires expectedHoldId for row ${row.ref}; nothing changed.`,
+      };
+    }
+    if (input.expectedHoldId !== hold.holdId) {
       return {
         ok: false,
         code: "stale_hold",
@@ -25410,25 +25622,49 @@ export default function workflowExtension(
         ? "parent custody is released"
         : "a parent tool still owns the worktree";
     } else if (hold.cause === "prerequisite") {
-      const unmet = (row.dependsOn ?? []).filter((dep) => {
-        const depRow = runRow(run, dep);
-        return !depRow || rowAuthority(depRow) !== "accepted";
-      });
-      cleared = unmet.length === 0;
-      detail = cleared
-        ? "every declared prerequisite is accepted"
-        : `prerequisite ${unmet.join(", ")} is not accepted`;
+      const edges = row.dependsOn ?? [];
+      if (edges.length === 0) {
+        cleared = false;
+        detail =
+          "legacy prerequisite hold has no declared prerequisite edge; reconcile it explicitly instead of treating it as vacuous success";
+      } else {
+        const invalid = edges.filter((dep) => {
+          const n = Number(dep);
+          return !/^\d+$/.test(dep) || n <= 0 || n >= Number(row.ref) || !runRow(run, dep);
+        });
+        if (invalid.length > 0) {
+          cleared = false;
+          detail = `prerequisite edge ${invalid.join(", ")} is invalid and requires reconciliation`;
+        } else {
+          const unmet = edges.filter((dep) => {
+            const depRow = runRow(run, dep);
+            return !depRow || rowAuthority(depRow) !== "accepted";
+          });
+          cleared = unmet.length === 0;
+          detail = cleared
+            ? "every declared prerequisite is accepted"
+            : `prerequisite ${unmet.join(", ")} is not accepted`;
+        }
+      }
     } else {
-      cleared = Boolean(input.evidence && input.evidence.trim());
+      const evidenceText = input.evidence?.trim() ?? "";
+      const generic = /^(continue|resume|go on|proceed|carry on|yes|ok|okay)[.!]?$/i.test(
+        evidenceText,
+      );
+      cleared = evidenceText.length > 0 && !generic;
       detail = cleared
-        ? `verified: ${input.evidence!.trim()}`
-        : "no verified evidence was supplied";
+        ? `verified: ${evidenceText}`
+        : generic
+          ? "a generic continuation phrase is not host-verified evidence"
+          : "no verified evidence was supplied";
     }
     if (!cleared) {
       return {
         ok: false,
         code: "still_held",
-        text: `Row ${row.ref} stays held: ${detail}. Nothing changed.`,
+        text: `Row ${row.ref} stays held: ${detail}. Outstanding checks: ${
+          hold.outstanding.join(", ") || "waiting"
+        }. Nothing changed.`,
       };
     }
     const result = clearRowHold(run, {
@@ -25716,7 +25952,27 @@ export default function workflowExtension(
     dispatch: async (input) => dispatchOrchestratorRow(input),
     continueWork: async (input) => continueOrchestratorRow(input),
     abort: async (input) => abortOrchestratorRow(input.reason),
+    resumeRun: (input) =>
+      resumeOrchestratorRun({
+        source: "parent_tool",
+        ...(input.expectedRunId ? { expectedRunId: input.expectedRunId } : {}),
+        ...(input.pauseId ? { pauseId: input.pauseId } : {}),
+        ...(input.note ? { note: input.note } : {}),
+      }),
+    steer: (input) =>
+      steerOrchestratorCurrent({
+        text: input.text,
+        ...(input.expectedRunId ? { expectedRunId: input.expectedRunId } : {}),
+        ...(input.rowRef ? { rowRef: input.rowRef } : {}),
+        ...(input.expectedAttemptId
+          ? { expectedAttemptId: input.expectedAttemptId }
+          : {}),
+      }),
     accept: async (input) => {
+      const advanceRefusal = orchestratorAdvanceRefusal("acceptance");
+      if (advanceRefusal) {
+        return { ok: false as const, code: advanceRefusal.code, text: advanceRefusal.text };
+      }
       const perfAccept = perfRecorder.begin("parent.accept");
       const outcome = await orchestratorAcceptance.accept(input);
       if (!outcome.ok) {
@@ -34652,8 +34908,29 @@ export default function workflowExtension(
     // the existing handler so the host still sees exactly one input result.
     try {
       const source = String((event as any)?.source ?? "");
+      const inputText = String((event as any)?.text ?? "");
       if (source === "interactive" || source === "rpc") {
-        recoveryRuntime.userInput(String((event as any)?.text ?? ""));
+        recoveryRuntime.userInput(inputText);
+      }
+      // One-shot origin-bound root submission for /orchestrator say: the
+      // command itself is human-originated, and the SDK re-enters here as
+      // source "extension". Generic extension messages never get this
+      // authority; the token is consumed exactly once.
+      const authorizedSay =
+        source === "extension" &&
+        pendingOrchestratorRootSay !== undefined &&
+        pendingOrchestratorRootSay.text === inputText;
+      if (authorizedSay) {
+        pendingOrchestratorRootSay = undefined;
+      }
+      if (!isChildSession()) {
+        if (source === "interactive" || source === "rpc" || authorizedSay) {
+          recordOrchestratorHumanRequest(inputText);
+        } else if (source === "extension") {
+          // A generic extension message is not human authority for releasing a
+          // user pause or resetting human-only state.
+          clearOrchestratorHumanAuthority();
+        }
       }
     } catch (_e) {
       void _e;
@@ -34703,56 +34980,12 @@ export default function workflowExtension(
         return { action: "handled" } as any;
       }
     }
-    // Orchestrator child owns execution: plain prose is forwarded to it, not
-    // processed by the parent model. Slash commands still pass through.
-    const liveChild = orchestratorChild?.state();
-    const orchestratorDecision =
-      event.source === "extension"
-        ? ({ action: "allow" } as const)
-        : orchestratorInputDecision(
-            typeof event.text === "string" ? event.text : "",
-            {
-              childPhase: liveChild?.phase,
-              runPhase: orchestratorRun?.phase,
-            },
-          );
-    if (orchestratorDecision.action === "refuse") {
-      notifyWorkflow(orchestratorDecision.notice, "warning");
-      return { action: "handled" } as any;
-    }
-    if (
-      orchestratorDecision.action === "forward" ||
-      orchestratorDecision.action === "queue"
-    ) {
-      const delivery = await orchestratorChild!.deliver(event.text);
-      if (delivery.ok) {
-        try {
-          pi.appendEntry(ORCHESTRATOR_CHILD_TRANSCRIPT_ENTRY, {
-            runId: orchestratorRun?.runId ?? "",
-            taskId: liveChild?.taskId ?? "",
-            ref: liveChild?.ref ?? "",
-            total: liveChild?.total ?? 0,
-            lines: [
-              { kind: "text", text: `you → child: ${event.text.trim()}` },
-            ],
-          });
-        } catch {
-          /* display-only */
-        }
-        if (delivery.queued) {
-          notifyWorkflow(
-            "Message queued for the paused child — /orchestrator resume delivers it.",
-            "info",
-          );
-        }
-        return { action: "handled" } as any;
-      }
-      notifyWorkflow(
-        `The child could not receive the message: ${delivery.error ?? "unknown"}`,
-        "warning",
-      );
-      return { action: "handled" } as any;
-    }
+    // The user talks to ONE root session. Every Orchestrator prose prompt
+    // (question, progress request, correction, steering, follow-up, RPC or
+    // attachment) proceeds normally to the parent model exactly once through
+    // the SDK. Nothing is forwarded to, queued for or refused on behalf of
+    // the Builder here; only the parent's deliberate orchestrator_steer tool
+    // sends a scoped downstream instruction.
     // A genuinely new, idle user prompt is the recovery boundary. Steering,
     // follow-ups, extension-authored messages and automatic continuations must
     // not re-arm a tripped request.
@@ -36992,6 +37225,14 @@ export default function workflowExtension(
     todoChildBranchGeneration += 1;
     todoChildLaunchClaim = undefined;
     custodyFence.invalidate();
+    // A rewind expires live pause scope, pending instructions and any unused
+    // human release authority; restored state is read passively from the branch.
+    clearOrchestratorHumanAuthority();
+    orchestratorPauseScope = undefined;
+    orchestratorPausedReportWake = undefined;
+    orchestratorPendingInstructions = [];
+    orchestratorWakeEpoch += 1;
+    pendingOrchestratorRootSay = undefined;
     // A rewind changes the branch: the previous runtime generation is fenced.
     advanceDirectorRuntimeGeneration();
     // A rewind is a branch boundary for Director too: no run, intent or
@@ -38896,6 +39137,7 @@ export default function workflowExtension(
         parent: true,
         hasRun: hasCoordinatorRun(),
         childPhase: coordinatorChildPhase(),
+        userPaused: userPauseActive(orchestratorRun) || nestedOwnerPaused,
         toolName: event.toolName,
         command: (event.input as any)?.command,
       });
@@ -40261,6 +40503,9 @@ export default function workflowExtension(
   });
 
   pi.on("agent_settled", async (event, settledCtx) => {
+    // A completed turn consumes any unused human pause-release authority: a
+    // later automatic wake or tool result cannot reuse a previous message.
+    clearOrchestratorHumanAuthority();
     // Real progress (or a consumed decision) cancels pending nudges. A parent
     // turn that took no action leaves the fingerprint unchanged and the
     // bounded nudge timer stays armed.
@@ -40470,6 +40715,11 @@ export default function workflowExtension(
     // CONTINUES the current review cycle, while the todo-list/follow-up
     // deliveries arrive as `custom` runs. Neither is a new task.
     const messageType = (event as { messageType?: string }).messageType;
+    if (messageType !== undefined && messageType !== "user") {
+      // An automatic wake / custom continuation / report steer is not a
+      // current explicit user request; expire any unused pause-release authority.
+      clearOrchestratorHumanAuthority();
+    }
     const runPrompt = String((event as any).prompt ?? (event as any).text ?? "");
     const plannerFollowUp = isPlannerFollowUpRun(messageType, runPrompt);
     // Any other non-user run while a Planner revision turn is open is a
@@ -40687,6 +40937,16 @@ export default function workflowExtension(
       const sourceLabel = run?.planPath ?? "standalone steps";
       const scopeKey = `${crossRunScopeKey("orchestrator")}|${phase}|${sourceLabel}`;
       const countsKey = `${done}/${total}`;
+      // Every intervention gets a compact, freshly-derived state brief even
+      // when the full mission/task counts are deduplicated.
+      const interventionBrief =
+        run &&
+        (messageType === "user" ||
+          messageType === undefined ||
+          run.userPause !== undefined)
+          ? orchestratorInterventionBrief()
+          : "";
+      const briefBlock = interventionBrief ? `\n\n${interventionBrief}` : "";
       if (lastOrchestratorGuidanceKey !== scopeKey) {
         lastOrchestratorGuidanceKey = scopeKey;
         lastOrchestratorCountsKey = countsKey;
@@ -40697,6 +40957,9 @@ export default function workflowExtension(
                 runId: run.runId,
                 sourceLabel,
                 taskCounts: { done, total },
+                ...(interventionBrief
+                  ? { currentBrief: interventionBrief }
+                  : {}),
               }
             : {}),
         });
@@ -40719,12 +40982,26 @@ export default function workflowExtension(
         return {
           message: {
             customType: ORCHESTRATOR_CONTEXT_ENTRY,
-            content: `[ORCHESTRATOR STATUS] Tasks: ${done}/${total}. This snapshot supersedes earlier task counts.${btwInline}`,
+            content: `[ORCHESTRATOR STATUS] Tasks: ${done}/${total}. This snapshot supersedes earlier task counts.${briefBlock}${btwInline}`,
             display: false,
             details: guidanceFor("orchestrator", {
               scopeKey,
               snapshot: true,
               purpose: "counts",
+            }),
+          },
+        } as any;
+      }
+      if (interventionBrief) {
+        return {
+          message: {
+            customType: ORCHESTRATOR_CONTEXT_ENTRY,
+            content: `${interventionBrief}${btwInline}`,
+            display: false,
+            details: guidanceFor("orchestrator", {
+              scopeKey,
+              snapshot: true,
+              purpose: "intervention-brief",
             }),
           },
         } as any;
@@ -43631,6 +43908,15 @@ export default function workflowExtension(
         } catch {
           /* display-only */
         }
+        // A pending user pause settles once the controller proves the child
+        // acknowledged it (paused and no longer pausePending, or a report/row
+        // boundary reached with no live turn).
+        if (orchestratorRun?.userPause?.state === "pausing") {
+          settleOrchestratorUserPauseIfReady();
+        }
+        if (state.phase === "running" && !orchestratorUserPauseFenceActive()) {
+          void flushPendingOrchestratorInstructions();
+        }
         // A child that publishes `idle` has already been released; a `reported`
         // child is still owned and must NOT complete the run (the completion
         // helper refuses anyway, but this keeps the cheap path honest).
@@ -43920,13 +44206,51 @@ export default function workflowExtension(
   ): void {
     // The report is already recorded by the caller; a paused owner must not
     // start a root turn. This is the producer-side half of the fence.
+    if (nestedOwnerPaused || userPauseActive(orchestratorRun)) {
+      // Keep the current decision parked until an authorized resume; never
+      // deliver a report wake into a hidden queue while the parent is paused.
+      const runNow = orchestratorRun;
+      const rowNow = runNow ? runRow(runNow, ref) : undefined;
+      const latestNow = rowNow ? latestAttempt(rowNow) : undefined;
+      if (runNow && rowNow) {
+        orchestratorPausedReportWake = {
+          runId: runNow.runId,
+          ref,
+          report,
+          outcome,
+          attemptId: latestNow?.attemptId ?? "none",
+          revision: rowNow.revision,
+        };
+        orchestratorContinuity?.park("owner-paused");
+      }
+      return;
+    }
     if (
-      nestedOwnerPaused ||
-      orchestratorChild?.state().phase === "paused" ||
-      orchestratorRun?.phase === "paused"
+      orchestratorChild?.state().phase === "paused" &&
+      !userPauseActive(orchestratorRun)
     ) {
       return;
     }
+    const wakeRun = orchestratorRun;
+    const wakeRow = wakeRun ? runRow(wakeRun, ref) : undefined;
+    const wakeLatest = wakeRow ? latestAttempt(wakeRow) : undefined;
+    const wakeKey = wakeRun
+      ? wakeRun.runId +
+        "|" +
+        ref +
+        "|" +
+        (wakeLatest?.attemptId ?? "none") +
+        "|" +
+        (wakeRow?.revision ?? 0) +
+        "|" +
+        outcome
+      : undefined;
+    if (wakeKey && orchestratorDeliveredReportWake.has(wakeKey)) {
+      return;
+    }
+    const markWakeDelivered = (): void => {
+      if (wakeKey) orchestratorDeliveredReportWake.add(wakeKey);
+    };
     const perfWake = perfRecorder.begin("parent.wake", {
       refs: { rowRef: ref },
     });
@@ -43973,6 +44297,8 @@ export default function workflowExtension(
         },
         fingerprint: continuityFingerprint() ?? "none",
         send: () => {
+          if (orchestratorUserPauseFenceActive()) return;
+          markWakeDelivered();
           try {
             void (pi as any).sendMessage?.(
               {
@@ -43992,17 +44318,20 @@ export default function workflowExtension(
       exportPerfRecorder();
       return;
     }
-    try {
-      void (pi as any).sendMessage?.(
-        {
-          customType: "workflow-orchestrator-report",
-          content: text,
-          display: true,
-        },
-        { triggerTurn: true, deliverAs: "steer" },
-      );
-    } catch {
-      /* display-only */
+    if (!orchestratorUserPauseFenceActive()) {
+      markWakeDelivered();
+      try {
+        void (pi as any).sendMessage?.(
+          {
+            customType: "workflow-orchestrator-report",
+            content: text,
+            display: true,
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      } catch {
+        /* display-only */
+      }
     }
     perfWake?.end(outcome === "settled" ? "ok" : "failed");
     exportPerfRecorder();
@@ -44043,6 +44372,1054 @@ export default function workflowExtension(
     return { ok: result.ok, stdout: result.stdout, stderr: result.stderr };
   }
 
+  /**
+   * Settle a pending user pause once the live child confirms it stopped.
+   * Called from child state transitions and repeated pause requests.
+   */
+  function settleOrchestratorUserPauseIfReady(): boolean {
+    const run = orchestratorRun;
+    const pause = run?.userPause;
+    if (!run || !pause || pause.state !== "pausing") return false;
+    const childState = orchestratorChild?.state();
+    if (childState) {
+      if (childState.pausePending === true) return false;
+      if (childState.phase === "starting" || childState.phase === "running") return false;
+      if (childState.phase === "settling") return false;
+    }
+    orchestratorRun = settleUserPause(run, { pauseId: pause.pauseId });
+    persistState();
+    updateStatusIfBound();
+    return true;
+  }
+
+  /** Re-apply the exact user pause after a refused resume (keep the pause). */
+  function restoreOrchestratorUserPause(
+    pause: NonNullable<OrchestratorRun["userPause"]>,
+  ): void {
+    const run = orchestratorRun;
+    if (!run || run.userPause) return;
+    const restored = beginUserPause(run, {
+      pauseId: pause.pauseId,
+      source: pause.source,
+      now: pause.requestedAt,
+      ...(pause.reason ? { reason: pause.reason } : {}),
+    });
+    orchestratorRun = {
+      ...restored,
+      userPause: {
+        ...pause,
+        state: pause.state,
+        ...(pause.settledAt === undefined ? {} : { settledAt: pause.settledAt }),
+      },
+    };
+    persistState();
+    updateStatusIfBound();
+  }
+
+  /**
+   * ONE parent-run pause operation for `/orchestrator pause`, Esc, host and
+   * overlay controls. Establishes the durable fence BEFORE any await, joins
+   * repeated requests, parks parent decisions and quiesces the live Builder.
+   */
+  async function pauseOrchestratorRun(input: {
+    source: "operator_pause" | "composer_escape" | "host_pause" | "overlay";
+  }): Promise<{
+    ok: boolean;
+    text: string;
+    code?: string;
+    details?: Record<string, unknown>;
+  }> {
+    const run = orchestratorRun;
+    if (!run) {
+      return {
+        ok: false,
+        code: "unavailable",
+        text: "No Orchestrator run is bound; nothing was paused.",
+      };
+    }
+    if (run.phaseUnsupported !== undefined) {
+      const text =
+        "Run " + run.runId + " has an unrecognized persisted phase; reconcile it before pausing. Nothing changed.";
+      noteOrchestratorRefusal(text, "unreadable");
+      return { ok: false, code: "unreadable", text };
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      const text =
+        "Run " + run.runId + " is " + run.phase + "; a terminal run cannot be paused.";
+      noteOrchestratorRefusal(text, "terminal");
+      return { ok: false, code: "terminal", text };
+    }
+    if (
+      run.phase === "stopping" ||
+      (run.phase === "interrupted" && run.stopIntent?.state === "reconciliation_required")
+    ) {
+      const text =
+        "Run " + run.runId +
+        " has an unproven stop intent; reconcile it before pausing. Nothing changed.";
+      noteOrchestratorRefusal(text, "stopping");
+      return { ok: false, code: "stopping", text };
+    }
+    if (nestedOwnerPaused) {
+      return {
+        ok: true,
+        text:
+          "The enclosing Director pause already holds this nested Orchestrator; no separate pause was recorded.",
+        details: { nestedOwnerPaused: true },
+      };
+    }
+    if (run.userPause) {
+      const settled = settleOrchestratorUserPauseIfReady();
+      const current = orchestratorRun?.userPause ?? run.userPause;
+      return {
+        ok: true,
+        text:
+          "Run " + run.runId + " is already paused (" + current.state + ", pause " + current.pauseId +
+          "). Repeated pause requests are joined; no child was re-prompted or aborted.",
+        details: {
+          pauseId: current.pauseId,
+          state: settled ? "paused" : current.state,
+          joined: true,
+        },
+      };
+    }
+    const pauseId =
+      "pause-" + run.runId + "-" + (++orchestratorPauseSequence).toString(36) + "-" + Date.now().toString(36);
+    orchestratorRootPauseGeneration += 1;
+    orchestratorWakeEpoch += 1;
+    const childBefore = orchestratorChild?.state();
+    const suspended: string[] = [];
+    if (
+      childBefore &&
+      childBefore.phase !== "idle" &&
+      childBefore.phase !== "disposed"
+    ) {
+      suspended.push(
+        "child:" +
+          (childBefore.sessionId ?? childBefore.ref ?? "builder") +
+          ":" +
+          (childBefore.attemptId ?? "none") +
+          ":" +
+          childBefore.phase,
+      );
+    }
+    if (childBefore?.ref) suspended.push("row:" + childBefore.ref);
+    orchestratorPauseScope = {
+      pauseId,
+      runId: run.runId,
+      generation: orchestratorRootPauseGeneration,
+      suspended,
+      sessionRef: sessionRefFor(),
+    };
+    // Establish the fence durably BEFORE any await.
+    orchestratorRun = beginUserPause(run, {
+      pauseId,
+      source: input.source,
+      reason: "user pause",
+    });
+    clearOrchestratorHumanAuthority();
+    orchestratorContinuity?.park("owner-paused");
+    persistState();
+    updateStatusIfBound();
+    let settled = true;
+    let childNote = "No live Builder; parent work between rows is paused.";
+    const controller = orchestratorChild;
+    if (controller) {
+      await markOrchestratorParentMutation(async () => {
+        const before = controller.state();
+        if (before.phase === "starting" || before.phase === "running") {
+          const paused = await controller.pause();
+          const after = controller.state();
+          if (after.phase === "paused") {
+            if (after.pausePending === true) {
+              settled = false;
+              childNote =
+                "The Build child accepted the pause but its current turn is still settling.";
+            } else {
+              childNote = "The warm Build child is paused; its session and TODOs are kept.";
+            }
+          } else if (paused === false) {
+            settled = false;
+            childNote = "The Build child did not acknowledge the pause (" + after.phase + ").";
+          }
+        } else if (before.phase === "settling") {
+          settled = false;
+          childNote =
+            "The Build child is recording its report; the user pause stays effective through settlement.";
+        } else if (before.phase === "paused") {
+          if (before.pausePending === true) {
+            settled = false;
+            childNote = "The Build child pause is still settling.";
+          } else {
+            childNote = "The warm Build child is already paused.";
+          }
+        } else if (before.phase === "reported") {
+          childNote =
+            "A report is retained warm for review; no new round, acceptance or commit advances while paused.";
+        }
+      });
+    }
+    const current = orchestratorRun;
+    if (current?.runId === run.runId && current.userPause?.pauseId === pauseId) {
+      if (settled) {
+        orchestratorRun = settleUserPause(current, { pauseId });
+      }
+      persistState();
+    }
+    updateStatusIfBound();
+    const finalPause = orchestratorRun?.userPause;
+    const state = finalPause?.state ?? (settled ? "paused" : "pausing");
+    const text = settled
+      ? "Run " + run.runId + " paused at the parent (pause " + pauseId + "). " + childNote +
+        " No row, hold, TODO or attempt was changed. Use /orchestrator resume or orchestrator_resume to continue."
+      : "Run " + run.runId + " pause " + pauseId + " recorded; advancement is fenced. " + childNote +
+        " Resume is refused until the pause settlement is proved.";
+    return {
+      ok: true,
+      text,
+      details: { pauseId, state, settled, suspended: [...suspended] },
+    };
+  }
+
+  /**
+   * ONE parent-run resume operation implementing the shared resume decision
+   * table. It never scans unrelated holds and never fabricates consent.
+   */
+  async function resumeOrchestratorRun(input: {
+    source: "operator_command" | "parent_tool" | "composer";
+    note?: string;
+    pauseId?: string;
+    expectedRunId?: string;
+  }): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const fail = (code: string, text: string): {
+      ok: false;
+      code: string;
+      text: string;
+    } => {
+      noteOrchestratorRefusal(text, code);
+      return { ok: false, code, text };
+    };
+    const run = orchestratorRun;
+    if (!run) {
+      return fail("unavailable", "No Orchestrator run is bound; nothing was resumed.");
+    }
+    if (input.expectedRunId && input.expectedRunId !== run.runId) {
+      return fail(
+        "stale_run",
+        "Expected run " + input.expectedRunId + ", but the bound run is " + run.runId + "; nothing was resumed.",
+      );
+    }
+    if (workflowMode !== "orchestrator") {
+      return fail(
+        "wrong_mode",
+        "Run " + run.runId + " can only be resumed in Orchestrator mode; nothing changed.",
+      );
+    }
+    if (run.phaseUnsupported !== undefined) {
+      return fail(
+        "unreadable",
+        "Run " + run.runId + " has an unrecognized persisted phase; reconcile the session entry before resuming.",
+      );
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      return fail(
+        "terminal",
+        "Run " + run.runId + " is " + run.phase +
+          "; a terminal run cannot be resumed. Call orchestrator_start with new rows.",
+      );
+    }
+    if (
+      run.phase === "stopping" ||
+      (run.phase === "interrupted" && run.stopIntent?.state === "reconciliation_required")
+    ) {
+      return fail(
+        "stopping",
+        "Run " + run.runId +
+          " has an unproven stop intent; reconcile it with /orchestrator stop before resuming. Nothing changed.",
+      );
+    }
+    if (nestedOwnerPaused) {
+      return fail(
+        "enclosing_pause",
+        "An enclosing Director pause still holds this Orchestrator; only the Director can release it. Nothing changed.",
+      );
+    }
+    if (input.source === "parent_tool" && !hasCurrentHumanRequest()) {
+      return fail(
+        "no_user_request",
+        "orchestrator_resume can release a user pause only for the current explicit user request; an automatic wake, earlier message, tool result or failure is not consent. The pause was kept.",
+      );
+    }
+    const pause = run.userPause;
+    if (pause) {
+      if (input.pauseId && input.pauseId !== pause.pauseId) {
+        return fail(
+          "stale_pause",
+          "Expected pause " + input.pauseId + ", but the current user pause is " + pause.pauseId +
+            "; the pause was kept.",
+        );
+      }
+      if (pause.state === "pausing") {
+        const childState = orchestratorChild?.state();
+        if (
+          (childState && childState.pausePending === true) ||
+          (childState &&
+            (childState.phase === "starting" ||
+              childState.phase === "running" ||
+              childState.phase === "settling"))
+        ) {
+          return fail(
+            "settling",
+            "Run " + run.runId + " pause " + pause.pauseId +
+              " has not settled (child is " + (childState?.phase ?? "settling") +
+              (childState?.pausePending ? ", pause pending" : "") +
+              "). The pause was kept; retry after settlement is proved.",
+          );
+        }
+        orchestratorRun = settleUserPause(run, { pauseId: pause.pauseId });
+        persistState();
+        updateStatusIfBound();
+      }
+    }
+    if (orchestratorParentMutationDepth > 0) {
+      return fail(
+        "busy",
+        "A parent mutation is active; wait for it to finish before resuming. The pause was kept.",
+      );
+    }
+    const childState = orchestratorChild?.state();
+    if (childState && (childState.phase === "starting" || childState.phase === "running")) {
+      return fail(
+        "busy",
+        "The Build child is still " + childState.phase +
+          "; wait for the pause to settle before resuming. The pause was kept.",
+      );
+    }
+    if (childState && childState.phase === "settling") {
+      return fail(
+        "settling",
+        "The Build child settled and its report is still being recorded; resume waits for report-ready. The pause was kept.",
+      );
+    }
+    if (orchestratorPauseScope?.runId && orchestratorPauseScope.runId !== run.runId) {
+      orchestratorPauseScope = undefined;
+    }
+    const runNow = orchestratorRun ?? run;
+    const currentRef =
+      childState?.ref ?? runNow.currentRef ?? undefined;
+    const currentRow = currentRef ? runRow(runNow, currentRef) : undefined;
+    const suspendedRow = currentRow;
+    if (suspendedRow) {
+      if (suspendedRow.hold) {
+        return fail(
+          "row_held",
+          "Run " + runNow.runId + " pause is preserved: suspended row " +
+            suspendedRow.ref + " is HELD (" + suspendedRow.hold.cause + ": " +
+            (suspendedRow.hold.outstanding.join(", ") || "waiting") + "; hold " +
+            suspendedRow.hold.holdId +
+            "). Recheck that specific row with orchestrator_resume_row when its blocker is verified; no other row was started.",
+        );
+      }
+      if (
+        suspendedRow.disposition ||
+        suspendedRow.acceptance.status === "accepted"
+      ) {
+        return fail(
+          "row_closed",
+          "Run " + runNow.runId + " pause is preserved: suspended row " +
+            suspendedRow.ref + " is already closed; reconcile the current row with orchestrator_status before resuming. Nothing jumped to another row.",
+        );
+      }
+      const rowRefusal = rowActionRefusal(runNow, suspendedRow);
+      if (rowRefusal) {
+        return fail(
+          "row_blocked",
+          "Run " + runNow.runId + " pause is preserved: " + rowRefusal,
+        );
+      }
+      if (
+        childState?.phase === "paused" &&
+        childState.contractKey !== undefined &&
+        childState.contractKey !== childContractKey(suspendedRow.contract)
+      ) {
+        return fail(
+          "contract_changed",
+          "Run " + runNow.runId + " pause is preserved: row " + suspendedRow.ref +
+            "'s contract changed while the Builder was paused, so the warm child cannot keep stronger permissions. Reconcile with orchestrator_status; a distinct fresh retry is required.",
+        );
+      }
+    }
+    const releasePause = (nextPhase: OrchestratorRunPhase): void => {
+      const current = orchestratorRun;
+      if (!current) return;
+      orchestratorRun = pause
+        ? clearUserPause(current, { pauseId: pause.pauseId, phase: nextPhase })
+        : setRunPhase(current, nextPhase);
+      orchestratorPauseScope = undefined;
+      clearOrchestratorHumanAuthority();
+      persistState();
+      updateStatusIfBound();
+    };
+    const pendingFor = (rowRef: string, attemptId?: string) =>
+      orchestratorPendingInstructions.filter(
+        (item) =>
+          item.runId === runNow.runId &&
+          item.deliveredAt === undefined &&
+          (item.rowRef === undefined || item.rowRef === rowRef) &&
+          (item.attemptId === undefined ||
+            attemptId === undefined ||
+            item.attemptId === attemptId),
+      );
+    const markPendingDelivered = (
+      items: typeof orchestratorPendingInstructions,
+    ): void => {
+      const ids = new Set(items.map((item) => item.id));
+      const at = Date.now();
+      orchestratorPendingInstructions = orchestratorPendingInstructions.map(
+        (item) => (ids.has(item.id) ? { ...item, deliveredAt: at } : item),
+      );
+    };
+    // Row 3: a matching report/failure decision arrived at the pause boundary.
+    const latestRow = suspendedRow ? latestAttempt(suspendedRow) : undefined;
+    const boundaryReport = Boolean(
+      suspendedRow &&
+        latestRow &&
+        suspendedRow.lastReport !== undefined &&
+        (latestRow.outcome === "reported" ||
+          latestRow.outcome === "failed" ||
+          latestRow.outcome === "aborted"),
+    );
+    if (boundaryReport && suspendedRow && latestRow) {
+      releasePause("idle");
+      const outcome: "settled" | "failed" | "aborted" = childState?.phase === "reported" ? "settled" : "failed";
+      const key =
+        runNow.runId + "|" + suspendedRow.ref + "|" + latestRow.attemptId + "|" +
+        suspendedRow.revision + "|" + (latestRow.outcome ?? outcome);
+      orchestratorContinuity?.cancel();
+      if (!orchestratorDeliveredReportWake.has(key)) {
+        wakeParentWithReport(
+          suspendedRow.ref,
+          suspendedRow.lastReport ?? "",
+          latestRow.outcome === "reported" ? "settled" : latestRow.outcome === "aborted" ? "aborted" : "failed",
+        );
+      }
+      return {
+        ok: true,
+        text:
+          "Resumed run " + runNow.runId +
+          ". The report/failure decision for row " + suspendedRow.ref +
+          " (attempt " + latestRow.attemptId + ") was reconciled and delivered to the parent for review once; no acceptance, repair round or fresh child was started automatically.",
+        details: {
+          runId: runNow.runId,
+          rowRef: suspendedRow.ref,
+          attemptId: latestRow.attemptId,
+          outcome: latestRow.outcome,
+          decisionDelivered: true,
+        },
+      };
+    }
+    // Row 5: unfinished matching warm Builder suspended by this root.
+    if (
+      childState?.phase === "paused" &&
+      childState.pausePending !== true &&
+      suspendedRow &&
+      (!childState.ref || childState.ref === suspendedRow.ref)
+    ) {
+      const controller = orchestratorChild;
+      if (!controller) {
+        return fail("unavailable", "The paused Builder controller is not available; the pause was kept.");
+      }
+      const pending = pendingFor(suspendedRow.ref, childState.attemptId);
+      const note = [
+        ...pending.map((item) => item.text),
+        input.note?.trim() ?? "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      const runIdAt = runNow.runId;
+      const pauseIdAt = pause?.pauseId;
+      const resumed = await markOrchestratorParentMutation(async () => {
+        const ok = await controller.resume(note || undefined);
+        return ok;
+      });
+      if (!resumed) {
+        return fail(
+          "owner_refused",
+          "The paused Build child refused resume (it may be settling, changed or no longer owned); the run pause was kept and no new round was charged.",
+        );
+      }
+      const afterRun = orchestratorRun;
+      const afterChild = controller.state();
+      if (
+        !afterRun ||
+        afterRun.runId !== runIdAt ||
+        (pauseIdAt && afterRun.userPause?.pauseId !== pauseIdAt) ||
+        afterChild.phase !== "running"
+      ) {
+        return fail(
+          "superseded",
+          "The run or Builder changed while resume was being admitted; the pause state was left for reconciliation (no row/TODO/attempt was rewritten).",
+        );
+      }
+      markPendingDelivered(pending);
+      releasePause("running");
+      const parked = orchestratorContinuity?.parked();
+      if (parked && parked.fingerprint === (continuityFingerprint() ?? "none")) {
+        orchestratorContinuity?.resumeParked();
+      }
+      return {
+        ok: true,
+        text:
+          "Resumed run " + runNow.runId + ": the SAME suspended Builder invocation for row " +
+          suspendedRow.ref + " (attempt " + (afterChild.attemptId ?? childState.attemptId ?? "unknown") +
+          ") continues with its session, TODOs, evidence, baseline, row revision and budget preserved; no new work round was charged and no unrelated hold was touched." +
+          (note ? " The parent-approved instruction was delivered once." : ""),
+        details: {
+          runId: runNow.runId,
+          rowRef: suspendedRow.ref,
+          attemptId: afterChild.attemptId ?? childState.attemptId,
+          warmResume: true,
+          instructionDelivered: Boolean(note),
+          pauseId: pause?.pauseId,
+        },
+      };
+    }
+    // A retained report-ready child (without a boundary report row match) keeps
+    // the parent in review instead of silently spending a repair round.
+    if (childState && childState.phase === "reported") {
+      releasePause("idle");
+      const row = suspendedRow ?? (currentRef ? runRow(runNow, currentRef) : undefined);
+      if (row && row.lastReport !== undefined) {
+        const latest = latestAttempt(row);
+        const key =
+          runNow.runId + "|" + row.ref + "|" + (latest?.attemptId ?? "none") + "|" +
+          row.revision + "|reported";
+        orchestratorContinuity?.cancel();
+        if (!orchestratorDeliveredReportWake.has(key)) {
+          wakeParentWithReport(row.ref, row.lastReport, "settled");
+        }
+      }
+      return {
+        ok: true,
+        text:
+          "Resumed run " + runNow.runId +
+          ". A retained report-ready Builder is available for the parent's review; resume did not silently continue it or spend a repair round.",
+        details: { runId: runNow.runId, retainedReport: true },
+      };
+    }
+    // Row 7: reopened run without a retained controller (e.g. restored v9 pause).
+    const hasRetainedController = Boolean(orchestratorChild);
+    const restoredCandidate = suspendedRow ?? (runNow.currentRef ? runRow(runNow, runNow.currentRef) : undefined);
+    if (!hasRetainedController || !childState || childState.phase === "idle" || childState.phase === "disposed") {
+      // Between rows or awaiting a parent decision: schedule one bounded parent continuation.
+      const hasEligibleOpenWork = runNow.rows.some((row) => {
+        if (row.disposition || row.acceptance.status === "accepted" || row.hold) return false;
+        const item = runTodos.items.find((candidate) => todoRef(candidate) === row.ref);
+        const status = item ? itemStatus(item) : undefined;
+        return status !== "completed" && status !== "cancelled";
+      });
+      if (restoredCandidate) {
+        const latest = latestAttempt(restoredCandidate);
+        const budget = resolveRowRoundBudget(
+          restoredCandidate,
+          orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+        );
+        const restoredUnfinished =
+          !hasRetainedController &&
+          latest?.outcome === "running" &&
+          restoredCandidate.lastReport === undefined;
+        if (restoredUnfinished) {
+          if (budget.state !== "ok") {
+            return fail(
+              budget.unknown ? "budget_unknown" : "budget_exhausted",
+              "Run " + runNow.runId + " pause is preserved: row " + restoredCandidate.ref +
+                " has " + (budget.unknown ? "UNKNOWN work-round history" : "an exhausted work-round budget") +
+                "; no new attempt may start. Review the retained history and accept/skip/recover explicitly.",
+            );
+          }
+          releasePause("running");
+          const retried = await markOrchestratorParentMutation(() =>
+            retryOrchestratorRow(restoredCandidate.ref),
+          );
+          if (!retried.ok) {
+            if (pause) restoreOrchestratorUserPause(pause);
+            return fail(
+              "retry_refused",
+              "The reopened run could not start a fresh capped retry for row " + restoredCandidate.ref +
+                ": " + retried.text + ". The pause was kept.",
+            );
+          }
+          return {
+            ok: true,
+            text:
+              "Resumed reopened run " + runNow.runId + ": no live Builder/controller survived, so row " +
+              restoredCandidate.ref +
+              " was recovered with a fresh capped retry from its stored instruction. Prior history, accepted rows and all unrelated holds are preserved; in-memory child TODOs/notes cannot be promised.",
+            details: {
+              runId: runNow.runId,
+              rowRef: restoredCandidate.ref,
+              freshRecovery: true,
+              attemptId: latestAttempt(runRow(orchestratorRun ?? runNow, restoredCandidate.ref))?.attemptId,
+            },
+          };
+        }
+      }
+      const heldRows = runNow.rows.filter((row) => row.hold);
+      if (heldRows.length > 0 && !hasEligibleOpenWork) {
+        releasePause("idle");
+        return {
+          ok: true,
+          text:
+            "Resumed run " + runNow.runId +
+            ": the user pause was released and only outstanding waits remain (" +
+            heldRows.map((row) => "row " + row.ref + " held: " + row.hold!.cause).join("; ") +
+            "). No hold was cleared, no child was started and the run is not complete; recheck a specific row with orchestrator_resume_row only when its blocker is verified and evidenced.",
+          details: {
+            runId: runNow.runId,
+            waitsOnly: true,
+            heldRows: heldRows.map((row) => row.ref),
+          },
+        };
+      }
+      // Parent paused between rows / awaiting a decision: restore pending parent work.
+      if (hasEligibleOpenWork) {
+        releasePause("idle");
+        const send = (pi as any).sendMessage;
+        const ctxNow = currentSessionCtx as { isIdle?: () => boolean } | undefined;
+        const streaming = ctxNow?.isIdle?.() === false;
+        const content =
+          "[ORCHESTRATOR RESUME] Run " + runNow.runId +
+          " user pause was released with no live Builder to wake. Inspect the live state with orchestrator_status, then take the next permitted action yourself; do not guess an unchecked row and do not clear unrelated holds. " +
+          orchestratorInterventionBrief();
+        if (typeof send === "function") {
+          try {
+            void send.call(
+              pi,
+              {
+                customType: "workflow-orchestrator-resume",
+                content,
+                display: true,
+              },
+              {
+                triggerTurn: true,
+                deliverAs: streaming ? "steer" : "followUp",
+              },
+            );
+          } catch {
+            /* bounded continuation best-effort */
+          }
+        }
+        return {
+          ok: true,
+          text:
+            "Resumed run " + runNow.runId +
+            ": the user pause was released and one bounded parent continuation was scheduled to restore the pending parent work; no row was dispatched automatically.",
+          details: { runId: runNow.runId, scheduledParentContinuation: true },
+        };
+      }
+      releasePause("idle");
+      return {
+        ok: true,
+        text:
+          "Resumed run " + runNow.runId +
+          ": the user pause was released, but no eligible open row or runnable Builder remains and the run is not marked complete. Inspect orchestrator_status.",
+        details: { runId: runNow.runId, noEligibleWork: true },
+      };
+    }
+    // No user pause existed and the child is in another live phase; report it.
+    return fail(
+      "state",
+      "Run " + runNow.runId + " cannot be resumed from the current state (child " +
+        (childState?.phase ?? "none") + "); nothing was changed.",
+    );
+  }
+
+  /** Compact, always-fresh state brief for a parent intervention turn. */
+  function orchestratorInterventionBrief(): string {
+    const run = orchestratorRun;
+    if (!run) return "Current state: no Orchestrator run is bound.";
+    const child = orchestratorChild?.state();
+    const currentRow = child?.ref
+      ? runRow(run, child.ref)
+      : run.currentRef
+        ? runRow(run, run.currentRef)
+        : undefined;
+    const latest = currentRow ? latestAttempt(currentRow) : undefined;
+    const budget = currentRow
+      ? resolveRowRoundBudget(
+          currentRow,
+          orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+        )
+      : undefined;
+    const holds = run.rows.filter((row) => row.hold);
+    const openReports = run.rows.filter(
+      (row) =>
+        !row.disposition &&
+        row.acceptance.status !== "accepted" &&
+        row.lastReport !== undefined,
+    );
+    const nextAction = selectNextAction(orchestratorStatusInput(run));
+    const eligible = run.rows.find((row) => {
+      if (row.disposition || row.acceptance.status === "accepted" || row.hold) {
+        return false;
+      }
+      const item = runTodos.items.find((candidate) => todoRef(candidate) === row.ref);
+      const status = item ? itemStatus(item) : undefined;
+      return status !== "completed" && status !== "cancelled";
+    });
+    const pendingInstructions = orchestratorPendingInstructions.filter(
+      (item) => item.runId === run.runId && item.deliveredAt === undefined,
+    );
+    const childTodos = child?.todos ?? [];
+    const custodyHeld = custodyFence.held(parentCustodyScope());
+    const lines = [
+      "[ORCHESTRATOR CURRENT STATE — authoritative snapshot, not a new command]",
+      "run " + run.runId + " · phase " + run.phase +
+        (run.userPause
+          ? " · USER PAUSE " + run.userPause.pauseId + " (" + run.userPause.state + ")"
+          : " · no user pause") +
+        (run.blockedReason ? " · blocked: " + run.blockedReason.slice(0, 180) : ""),
+      "owner: " +
+        (child && child.phase !== "idle" && child.phase !== "disposed"
+          ? "Builder " + child.phase + " on row " + (child.ref ?? "?") +
+            (child.attemptId ? " attempt " + child.attemptId : "") +
+            (child.sessionId ? " session " + child.sessionId : "") +
+            (child.pausePending ? " (pause pending)" : "")
+          : "parent (no live Builder)") +
+        " · custody " + (custodyHeld ? "parent mutation active" : "free"),
+      "row: " +
+        (currentRow
+          ? currentRow.ref + " revision " + currentRow.revision +
+            " · latest attempt " + (latest?.attemptId ?? "none") +
+            " · outcome " + (latest?.outcome ?? "none") +
+            " · budget " +
+            (budget
+              ? budget.unknown
+                ? "unknown"
+                : budget.used + "/" + budget.max + " (" + budget.remaining + " left)"
+              : "unknown")
+          : "none selected"),
+      "child TODOs: " +
+        (childTodos.length > 0
+          ? childTodos.filter((item) => item.completed).length + "/" + childTodos.length + " done"
+          : "none captured"),
+      "holds: " +
+        (holds.length > 0
+          ? holds
+              .map(
+                (row) =>
+                  row.ref + " " + row.hold!.cause + " [" + row.hold!.holdId + "]: " +
+                  (row.hold!.outstanding.join(", ") || "waiting"),
+              )
+              .join(" | ")
+          : "none"),
+      "open reports: " +
+        (openReports.length > 0
+          ? openReports
+              .map((row) => row.ref + (row.ref === run.currentRef ? " (current)" : ""))
+              .join(", ")
+          : "none"),
+      "eligible dispatch: " + (eligible ? eligible.ref : "none"),
+      "parent pending instructions: " + pendingInstructions.length +
+        (pendingInstructions.length > 0
+          ? " (" + pendingInstructions.map((item) => item.id).join(", ") + ")"
+          : ""),
+      "next allowed action: " + nextAction.kind + " — " + nextAction.text.slice(0, 500),
+      ...(currentRow?.lastReport
+        ? ["last report (row " + currentRow.ref + "): " + currentRow.lastReport.slice(0, 900)]
+        : []),
+      ...(lastOrchestratorRefusal
+        ? ["last refusal: " + (lastOrchestratorRefusal.code ?? "state") + " — " + lastOrchestratorRefusal.text]
+        : []),
+    ];
+    return lines.join("\n");
+  }
+
+  function orchestratorInstructionId(input: {
+    runId: string;
+    rowRef?: string;
+    attemptId?: string;
+    text: string;
+  }): string {
+    return (
+      input.runId +
+      "|" +
+      (input.rowRef ?? "current") +
+      "|" +
+      (input.attemptId ?? "any") +
+      "|" +
+      createHash("sha256").update(input.text).digest("hex").slice(0, 16)
+    );
+  }
+
+  function rememberPendingInstruction(input: {
+    runId: string;
+    rowRef?: string;
+    attemptId?: string;
+    text: string;
+  }): { ok: true; item: (typeof orchestratorPendingInstructions)[number]; deduped: boolean } | { ok: false; text: string } {
+    const id = orchestratorInstructionId(input);
+    const existing = orchestratorPendingInstructions.find((item) => item.id === id);
+    if (existing) return { ok: true, item: existing, deduped: true };
+    const pendingCount = orchestratorPendingInstructions.filter(
+      (item) => item.runId === input.runId && item.deliveredAt === undefined,
+    ).length;
+    if (pendingCount >= MAX_ORCHESTRATOR_PENDING_INSTRUCTIONS) {
+      return {
+        ok: false,
+        text:
+          "The parent pending-instruction queue already holds " + pendingCount +
+          " distinct instruction(s) (limit " + MAX_ORCHESTRATOR_PENDING_INSTRUCTIONS +
+          "); the new instruction was refused instead of silently dropping older text. Resume or wait for delivery first.",
+      };
+    }
+    const item = {
+      id,
+      runId: input.runId,
+      ...(input.rowRef === undefined ? {} : { rowRef: input.rowRef }),
+      ...(input.attemptId === undefined ? {} : { attemptId: input.attemptId }),
+      text: input.text,
+      createdAt: Date.now(),
+    };
+    orchestratorPendingInstructions.push(item);
+    // Keep the bounded history small (delivered entries are only dedupe aids).
+    const delivered = orchestratorPendingInstructions.filter((entry) => entry.deliveredAt !== undefined);
+    if (delivered.length > 50) {
+      const drop = new Set(delivered.slice(0, delivered.length - 50).map((entry) => entry.id));
+      orchestratorPendingInstructions = orchestratorPendingInstructions.filter((entry) => !drop.has(entry.id));
+    }
+    return { ok: true, item, deduped: false };
+  }
+
+  async function flushPendingOrchestratorInstructions(): Promise<void> {
+    if (orchestratorInstructionFlushInFlight) return;
+    const run = orchestratorRun;
+    const controller = orchestratorChild;
+    if (!run || !controller || orchestratorUserPauseFenceActive()) return;
+    const state = controller.state();
+    if (state.phase !== "running") return;
+    const items = orchestratorPendingInstructions.filter(
+      (item) =>
+        item.runId === run.runId &&
+        item.deliveredAt === undefined &&
+        (item.rowRef === undefined || item.rowRef === state.ref) &&
+        (item.attemptId === undefined || item.attemptId === state.attemptId),
+    );
+    if (items.length === 0) return;
+    orchestratorInstructionFlushInFlight = true;
+    try {
+      const combined = items.map((item) => item.text).join("\n\n");
+      const delivered = await controller.deliver(combined);
+      if (delivered.ok) {
+        const at = Date.now();
+        const ids = new Set(items.map((item) => item.id));
+        orchestratorPendingInstructions = orchestratorPendingInstructions.map((item) =>
+          ids.has(item.id) ? { ...item, deliveredAt: at } : item,
+        );
+        updateStatusIfBound();
+      }
+    } finally {
+      orchestratorInstructionFlushInFlight = false;
+    }
+  }
+
+  /**
+   * Parent-only scoped steering to the CURRENT Builder. The parent writes the
+   * text; a user prompt is never copied automatically. Running: one prompt.
+   * Paused/starting/between rows: retained at the parent and delivered once on
+   * an authorized resume / running transition.
+   */
+  async function steerOrchestratorCurrent(input: {
+    text: string;
+    expectedRunId?: string;
+    rowRef?: string;
+    expectedAttemptId?: string;
+  }): Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  > {
+    const fail = (code: string, text: string) => {
+      noteOrchestratorRefusal(text, code);
+      return { ok: false as const, code, text };
+    };
+    if (workflowMode !== "orchestrator") {
+      return fail(
+        "unavailable",
+        "Orchestrator steering is available in Orchestrator mode only; nothing was sent.",
+      );
+    }
+    const run = orchestratorRun;
+    if (!run) return fail("unavailable", "No Orchestrator run is bound; nothing was sent.");
+    if (run.phaseUnsupported !== undefined) {
+      return fail("unreadable", "The run phase is unrecognized; reconcile it before steering.");
+    }
+    if (isTerminalRunPhase(run.phase)) {
+      return fail("terminal", "Run " + run.runId + " is " + run.phase + "; nothing was sent.");
+    }
+    if (input.expectedRunId && input.expectedRunId !== run.runId) {
+      return fail(
+        "stale_run",
+        "Expected run " + input.expectedRunId + ", but the bound run is " + run.runId + "; nothing was sent.",
+      );
+    }
+    const text = input.text.trim();
+    if (!text) return fail("invalid", "An instruction is required; nothing was sent.");
+    if (text.length > 4_000) {
+      return fail("invalid", "The instruction is bounded to 4000 characters; nothing was sent.");
+    }
+    const child = orchestratorChild?.state();
+    const rowRef = input.rowRef?.trim() || child?.ref || run.currentRef;
+    if (!rowRef) return fail("invalid", "No current row is available to steer; nothing was sent.");
+    if (child?.ref && input.rowRef && child.ref !== input.rowRef.trim()) {
+      return fail(
+        "stale_identity",
+        "The live Builder belongs to row " + child.ref + ", not " + input.rowRef.trim() +
+          "; nothing was sent across rows.",
+      );
+    }
+    const row = runRow(run, rowRef);
+    if (!row) return fail("unknown_row", "Unknown row " + rowRef + "; nothing was sent.");
+    if (row.disposition || row.acceptance.status === "accepted") {
+      return fail("closed_row", "Row " + row.ref + " is closed; steering never reopens it.");
+    }
+    const latest = latestAttempt(row);
+    if (
+      input.expectedAttemptId &&
+      input.expectedAttemptId !== (child?.attemptId ?? latest?.attemptId)
+    ) {
+      return fail(
+        "stale_attempt",
+        "Expected attempt " + input.expectedAttemptId + ", but the current identity is " +
+          (child?.attemptId ?? latest?.attemptId ?? "none") + "; nothing was sent.",
+      );
+    }
+    if (child && child.phase === "settling") {
+      return fail(
+        "settling",
+        "The Builder is recording its report; wait for report-ready before steering. Nothing was sent.",
+      );
+    }
+    if (child && child.phase === "reported") {
+      return fail(
+        "reported",
+        "The Builder is report-ready; review the report and use orchestrator_continue with a bounded repair, or pause/resume. Nothing was sent.",
+      );
+    }
+    if (
+      row.hold ||
+      run.userPause ||
+      (child && child.phase !== "running")
+    ) {
+      const queued = rememberPendingInstruction({
+        runId: run.runId,
+        rowRef: row.ref,
+        ...(child?.attemptId ? { attemptId: child.attemptId } : {}),
+        text,
+      });
+      if (!queued.ok) return fail("overflow", queued.text);
+      return {
+        ok: true,
+        text: queued.deduped
+          ? "Instruction is already pending at the parent for row " + row.ref + " (deduplicated by delivery identity); nothing was delivered twice."
+          : "Instruction retained at the parent for row " + row.ref +
+            " (id " + queued.item.id + "). It was NOT delivered to the Builder while " +
+            (run.userPause ? "the run is paused" : child ? "the Builder is " + child.phase : "no live Builder is running") +
+            "; it will be applied once in order after an authorized resume/dispatch.",
+        details: {
+          runId: run.runId,
+          rowRef: row.ref,
+          pendingId: queued.item.id,
+          delivered: false,
+          pending: true,
+        },
+      };
+    }
+    if (child && child.phase === "running") {
+      const controller = orchestratorChild;
+      if (!controller) return fail("unavailable", "No Builder controller is available; nothing was sent.");
+      const identity = latestAttempt(row);
+      const deliveryId = orchestratorInstructionId({
+        runId: run.runId,
+        rowRef: row.ref,
+        ...(child.attemptId ? { attemptId: child.attemptId } : {}),
+        text,
+      });
+      const already = orchestratorPendingInstructions.find(
+        (item) => item.id === deliveryId,
+      );
+      if (already) {
+        return {
+          ok: true,
+          text:
+            "This exact instruction was already " +
+            (already.deliveredAt === undefined ? "queued" : "delivered") +
+            " for row " + row.ref + " (deduplicated by delivery identity); nothing was sent twice.",
+          details: {
+            runId: run.runId,
+            rowRef: row.ref,
+            pendingId: already.id,
+            delivered: already.deliveredAt !== undefined,
+            deduplicated: true,
+          },
+        };
+      }
+      const result = await markOrchestratorParentMutation(() => controller.deliver(text));
+      if (!result.ok) {
+        return fail(
+          "delivery_failed",
+          "The Builder could not receive the scoped instruction: " +
+            (result.error ?? "unknown") + "; nothing was queued instead.",
+        );
+      }
+      const queued = rememberPendingInstruction({
+        runId: run.runId,
+        rowRef: row.ref,
+        ...(child.attemptId ? { attemptId: child.attemptId } : {}),
+        text,
+      });
+      if (queued.ok) {
+        const at = Date.now();
+        orchestratorPendingInstructions = orchestratorPendingInstructions.map((item) =>
+          item.id === queued.item.id && item.deliveredAt === undefined
+            ? { ...item, deliveredAt: at }
+            : item,
+        );
+      }
+      return {
+        ok: true,
+        text:
+          "Delivered ONE scoped instruction from the parent to the running Builder for row " +
+          row.ref + " (attempt " + (child.attemptId ?? identity?.attemptId ?? "unknown") +
+          "). No raw relay or second writer was created.",
+        details: {
+          runId: run.runId,
+          rowRef: row.ref,
+          attemptId: child.attemptId ?? identity?.attemptId,
+          delivered: true,
+          pending: false,
+        },
+      };
+    }
+    // No live child / idle / disposed: retain it for the next dispatch/round.
+    const queued = rememberPendingInstruction({
+      runId: run.runId,
+      rowRef: row.ref,
+      ...(latest?.attemptId ? { attemptId: latest.attemptId } : {}),
+      text,
+    });
+    if (!queued.ok) return fail("overflow", queued.text);
+    return {
+      ok: true,
+      text: queued.deduped
+        ? "Instruction is already pending at the parent for row " + row.ref + " (deduplicated)."
+        : "Instruction retained at the parent for row " + row.ref +
+          " (id " + queued.item.id + "); no live Builder was running, so nothing was delivered yet.",
+      details: { runId: run.runId, rowRef: row.ref, pendingId: queued.item.id, delivered: false, pending: true },
+    };
+  }
+
   function resetOrchestratorComposition(): void {
     // A rebind/shutdown must not leave a repaint interval behind: it would
     // write into a session that no longer exists.
@@ -44063,6 +45440,13 @@ export default function workflowExtension(
     orchestratorDialogActive = false;
     orchestratorPauseInFlight = false;
     directorPauseInFlight = false;
+    // A rebind supersedes live pause scope and any unused release authority.
+    clearOrchestratorHumanAuthority();
+    orchestratorPauseScope = undefined;
+    orchestratorPausedReportWake = undefined;
+    orchestratorPendingInstructions = [];
+    orchestratorWakeEpoch += 1;
+    pendingOrchestratorRootSay = undefined;
     try {
       workflowEditor?.disposeStatus();
     } catch (_e) {
@@ -44095,6 +45479,89 @@ export default function workflowExtension(
    * run without steps: it records the plan and asks the model to read it and
    * call orchestrator_start with one row per step and the declared workspaces.
    */
+  /**
+   * One root-conversation submission for the compatibility `/orchestrator
+   * say <text>` command. The payload is never interpreted as another slash
+   * command (expandPromptTemplates stays false) and never reaches a Builder
+   * directly; the parent model receives it first and decides what to do.
+   */
+  async function submitOrchestratorSayRoot(
+    text: string,
+  ): Promise<{ ok: boolean; text: string; code?: string }> {
+    if (isChildSession()) {
+      return {
+        ok: false,
+        code: "wrong_owner",
+        text: "A child session cannot submit to the root conversation; nothing was sent.",
+      };
+    }
+    const ctxNow = currentSessionCtx as
+      | { isIdle?: () => boolean }
+      | undefined;
+    const streaming = ctxNow?.isIdle?.() === false;
+    const seq = ++orchestratorRootSaySequence;
+    const id = "say-" + seq;
+    pendingOrchestratorRootSay = { id, text };
+    recordOrchestratorHumanRequest(text);
+    try {
+      const sendUser = (pi as any).sendUserMessage;
+      if (typeof sendUser === "function") {
+        await sendUser.call(
+          pi,
+          text,
+          {
+            expandPromptTemplates: false,
+            ...(streaming ? { deliverAs: "steer" } : {}),
+          },
+        );
+      } else {
+        const send = (pi as any).sendMessage;
+        if (typeof send !== "function") {
+          if (pendingOrchestratorRootSay?.id === id) {
+            pendingOrchestratorRootSay = undefined;
+          }
+          clearOrchestratorHumanAuthority();
+          return {
+            ok: false,
+            code: "unavailable",
+            text: "No root-conversation delivery is available in this session; nothing was sent.",
+          };
+        }
+        send.call(
+          pi,
+          {
+            customType: "workflow-orchestrator-say",
+            content: text,
+            display: true,
+          },
+          { triggerTurn: true, deliverAs: streaming ? "steer" : "followUp" },
+        );
+      }
+      return {
+        ok: true,
+        text: "Submitted to the parent Orchestrator conversation. The parent decides whether any Builder instruction is needed; nothing was sent directly to a child.",
+      };
+    } catch (error: unknown) {
+      if (pendingOrchestratorRootSay?.id === id) {
+        pendingOrchestratorRootSay = undefined;
+      }
+      clearOrchestratorHumanAuthority();
+      return {
+        ok: false,
+        code: "delivery_failed",
+        text: "The message could not be submitted to the parent conversation: " +
+          (error instanceof Error ? error.message : String(error)),
+      };
+    } finally {
+      // The SDK input hook consumes this token synchronously during the send;
+      // clearing any leftover prevents a later generic extension message from
+      // reusing stale origin authority.
+      if (pendingOrchestratorRootSay?.id === id) {
+        pendingOrchestratorRootSay = undefined;
+      }
+    }
+  }
+
   function sendOrchestratorStartKickoff(
     planPath: string,
     planText?: string,
@@ -44246,6 +45713,10 @@ export default function workflowExtension(
         if (!orchestratorRun) return undefined;
         const intentId = `stop-${orchestratorRun.runId}-${Date.now().toString(36)}`;
         const child = orchestratorChild?.state();
+        clearOrchestratorHumanAuthority();
+        orchestratorPauseScope = undefined;
+        orchestratorWakeEpoch += 1;
+        orchestratorContinuity?.cancel();
         orchestratorRun = beginStop(orchestratorRun, {
           intentId,
           source,
@@ -44258,7 +45729,7 @@ export default function workflowExtension(
       },
       recheckStop: (intentId) => recheckOrchestratorStop(intentId),
       todos: () =>
-        todos.snapshot().items.map((item) => {
+        runTodos.snapshot().items.map((item) => {
           const status = itemStatus(item);
           return {
             ref: item.ref ?? String(item.step),
@@ -44302,6 +45773,17 @@ export default function workflowExtension(
         };
       },
       pauseChild: async () => (await orchestratorChild?.pause()) === true,
+      pauseRun: (input) =>
+        pauseOrchestratorRun({
+          source: input?.source ?? "operator_pause",
+        }),
+      resumeRun: (input) =>
+        resumeOrchestratorRun({
+          source: input?.source === "parent_tool" ? "parent_tool" : "operator_command",
+          ...(input?.note ? { note: input.note } : {}),
+          ...(input?.pauseId ? { pauseId: input.pauseId } : {}),
+        }),
+      say: (text) => submitOrchestratorSayRoot(text),
       resumeRow: async (input) => {
         const outcome = await resumeOrchestratorRow({
           rowRef: input.rowRef,
@@ -44360,11 +45842,11 @@ export default function workflowExtension(
       stopChild: async () => {
         await orchestratorChild?.dispose();
       },
-      deliver: async (text) =>
-        (await orchestratorChild?.deliver(text)) ?? {
-          ok: false,
-          error: "no child is bound",
-        },
+      deliver: async () => ({
+        ok: false,
+        error:
+          "direct child delivery is disabled: user messages go to the parent conversation and only the parent's orchestrator_steer instruction may reach a Builder",
+      }),
       view: () => orchestratorChildView,
       setView: (next) => {
         orchestratorChildView = next;

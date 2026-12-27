@@ -61,7 +61,7 @@ test("the mission teaches the canonical Orchestrator grammar", () => {
     text,
     /\/orchestrator pause, resume, abort, view, inspect\./,
   );
-  assert.match(text, /\/orchestrator resume continues a warm PAUSED invocation/);
+  assert.match(text, /\/orchestrator resume or orchestrator_resume/);
   assert.doesNotMatch(
     text,
     /\/orchestrator-(?:pause|resume|abort|view)\b/,
@@ -113,10 +113,10 @@ test("the mission teaches that a terminal run is replaceable", () => {
 });
 
 test("the mission version is bumped for the contract change", () => {
-  assert.equal(ORCHESTRATOR_MISSION_VERSION, 13);
+  assert.equal(ORCHESTRATOR_MISSION_VERSION, 14);
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
-    /mission v13/,
+    /mission v14/,
   );
 });
 

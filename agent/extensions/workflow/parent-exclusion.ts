@@ -36,6 +36,8 @@ export interface ParentMutationInput {
   /** True when this session has a bound Orchestrator run. */
   hasRun: boolean;
   childPhase?: OrchestratorChildPhase;
+  /** True while a durable parent-run user pause fences advancement/mutation. */
+  userPaused?: boolean;
   toolName: string;
   /** The `command` input for `bash`; ignored for other tools. */
   command?: unknown;
@@ -71,13 +73,22 @@ export function parentMutationRefusal(
   input: ParentMutationInput,
 ): ParentMutationDecision {
   if (!input.parent || !input.hasRun) return { refuse: false };
+  const tool = input.toolName.trim().toLowerCase();
+  const mutating =
+    FILE_WRITE_TOOLS.includes(tool) ||
+    tool === "powershell" ||
+    (tool === "bash" && shellCommandMayMutate(input.command));
+  if (input.userPaused === true && mutating) {
+    return {
+      refuse: true,
+      reason:
+        "The Orchestrator run is paused by the user; mutations, commits and other advancing effects are fenced until an explicit /orchestrator resume or orchestrator_resume. The pause was kept.",
+    };
+  }
   if (!input.childPhase || !EXCLUSIVE_CHILD_PHASES.includes(input.childPhase)) {
     return { refuse: false };
   }
-  const tool = input.toolName.trim().toLowerCase();
-  if (FILE_WRITE_TOOLS.includes(tool)) return refuse();
-  if (tool === "powershell") return refuse();
-  if (tool === "bash" && shellCommandMayMutate(input.command)) return refuse();
+  if (mutating) return refuse();
   return { refuse: false };
 }
 

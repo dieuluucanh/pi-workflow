@@ -95,13 +95,13 @@ export interface OrchestratorActivity {
   esc: OrchestratorEscAction;
 }
 
-const PAUSE_CMD = "/orchestrator pause";
-const PAUSE_HINT_ESC = "ESC or /orchestrator pause";
-const PAUSE_COMPACT_ESC = "Working · ESC to pause";
+const PAUSE_CMD = "/orchestrator pause (Pause run)";
+const PAUSE_HINT_ESC = "ESC or /orchestrator pause (Pause run)";
+const PAUSE_COMPACT_ESC = "Working · ESC to pause run";
 const PAUSE_COMPACT_CMD = "Working · /orchestrator pause";
-const RESUME_CMD = "/orchestrator resume to continue";
+const RESUME_CMD = "Resume run (/orchestrator resume)";
 const ABORT_CMD = "/orchestrator abort to stop";
-const REPAIR_CMD = "/orchestrator resume to repair on the warm session";
+const REPAIR_CMD = "Resume run (/orchestrator resume)";
 const FRESH_CMD = "/orchestrator retry starts a fresh child";
 
 function childLive(phase: OrchestratorChildPhase | undefined): boolean {
@@ -240,7 +240,7 @@ export function orchestratorActivity(
       }
       return {
         line: `Paused · ${RESUME_CMD} · ${ABORT_CMD}`,
-        compact: "Paused · /orchestrator resume",
+        compact: "Paused · Resume run",
         busy: false,
         paused: true,
         esc: "swallow",
@@ -259,7 +259,7 @@ export function orchestratorActivity(
   // No live child. Recovery states are guidance, not a Working claim.
   if (input.heldRowRef) {
     return {
-      line: `Row ${input.heldRowRef} held — /orchestrator resume rechecks it · /orchestrator status`,
+      line: `Row ${input.heldRowRef} held — recheck with orchestrator_resume_row when verified · /orchestrator status`,
       compact: `Held row ${input.heldRowRef}`,
       busy: false,
       paused: false,
@@ -278,8 +278,8 @@ export function orchestratorActivity(
   }
   if (input.runPhase === "paused") {
     return {
-      line: `Run paused — a warm child may still be held; /orchestrator resume continues it, ${FRESH_CMD} · /orchestrator status`,
-      compact: `Run paused · /orchestrator resume|retry`,
+      line: `Run paused · Resume run (/orchestrator resume) · prompts still reach the parent · ${FRESH_CMD} · /orchestrator status`,
+      compact: "Run paused · Resume run",
       busy: false,
       paused: false,
       esc: "pass",

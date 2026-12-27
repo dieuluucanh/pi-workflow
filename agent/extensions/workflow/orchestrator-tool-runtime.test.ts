@@ -59,7 +59,7 @@ function harness(overrides: Partial<ParentToolPorts> = {}) {
 }
 
 test("the adapter schema version tracks the changed surface", () => {
-  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 8);
+  assert.equal(TOOL_ADAPTER_SCHEMA_VERSION, 9);
 });
 
 test("start forwards the step union and workspace declarations", async () => {
@@ -267,7 +267,7 @@ test("retry forwards an amended instruction so the parent can loop back", async 
   });
 });
 
-test("registration exposes exactly the seven descriptors", () => {
+test("registration exposes exactly the fourteen descriptors", () => {
   const { runtime } = harness();
   const registered: string[] = [];
   const outcome = runtime.register({
@@ -281,6 +281,8 @@ test("registration exposes exactly the seven descriptors", () => {
     "orchestrator_dispatch",
     "orchestrator_continue",
     "orchestrator_status",
+    "orchestrator_resume",
+    "orchestrator_steer",
     "orchestrator_retry",
     "orchestrator_abort",
     "orchestrator_accept",

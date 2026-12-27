@@ -42,7 +42,7 @@ import {
   type VerificationObligationContract,
 } from "./orchestrator-obligations.ts";
 
-export const TOOL_ADAPTER_SCHEMA_VERSION = 8 as const;
+export const TOOL_ADAPTER_SCHEMA_VERSION = 9 as const;
 export const MAX_TOOL_TEXT = 2_000;
 const MAX_ABORT_REASON_CHARS = 500;
 const MAX_ACCEPT_EVIDENCE_CHARS = 2_000;
@@ -138,6 +138,25 @@ export interface ParentToolPorts {
     outstanding: readonly string[];
     note?: string;
     expectedRevision: number;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Parent-only run-level resume through the shared checked operation. */
+  resumeRun?: (input: {
+    expectedRunId?: string;
+    pauseId?: string;
+    note?: string;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Parent-selected scoped instruction to the current Builder. */
+  steer?: (input: {
+    text: string;
+    expectedRunId?: string;
+    rowRef?: string;
+    expectedAttemptId?: string;
   }) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
@@ -296,14 +315,14 @@ function normalizeToolRequiredGit(
   return { branch, firstParent, source };
 }
 
-/** `dependsOn` accepts only earlier numeric row refs (1..index). */
+/** Keep every declared prerequisite so ledger validation can reject an invalid edge. */
 function normalizeStepDependsOn(record: Record<string, unknown>): string[] {
   if (!Array.isArray(record.dependsOn)) return [];
   return [
     ...new Set(
       record.dependsOn
         .map((ref) => String(ref ?? "").trim())
-        .filter((ref) => /^\d+$/.test(ref) && Number(ref) > 0),
+        .filter((ref) => ref.length > 0),
     ),
   ];
 }
@@ -344,9 +363,7 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
       ? normalizeOrchestratorChildContract(record)
       : undefined;
     const acceptance = normalizeToolAcceptance(record.acceptance);
-    const dependsOn = normalizeStepDependsOn(record).filter(
-      (ref) => Number(ref) <= index,
-    );
+    const dependsOn = normalizeStepDependsOn(record);
     const requiredGit = normalizeToolRequiredGit(record.requiredGit);
     steps.push({
       text,
@@ -977,6 +994,14 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         if (!rowRef) {
           return { ok: false, tool: name, code: "invalid", text: "orchestrator_resume_row requires `rowRef`." };
         }
+        if (!expectedHoldId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_resume_row requires the exact `expectedHoldId` from orchestrator_status; nothing changed.",
+          };
+        }
         if (
           typeof expectedRevision !== "number" ||
           !Number.isSafeInteger(expectedRevision) ||
@@ -1175,6 +1200,104 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
               code: aborted.code,
               text: aborted.text,
             };
+      }
+
+      if (name === "orchestrator_resume") {
+        const resumeRun = ports.resumeRun;
+        if (!resumeRun) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The parent run-resume operation is not bound in this session; nothing changed.",
+          };
+        }
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        if (!expectedRunId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_resume requires expectedRunId from orchestrator_status.",
+          };
+        }
+        const pauseId =
+          typeof input.expectedPauseId === "string"
+            ? input.expectedPauseId.trim()
+            : undefined;
+        const note =
+          typeof input.note === "string" ? input.note.trim() : undefined;
+        if (note !== undefined && note.length > 4_000) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_resume note is bounded to 4000 characters; nothing changed.",
+          };
+        }
+        const outcome = await resumeRun({
+          expectedRunId,
+          ...(pauseId ? { pauseId } : {}),
+          ...(note ? { note } : {}),
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
+      }
+
+      if (name === "orchestrator_steer") {
+        const steer = ports.steer;
+        if (!steer) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The parent steering operation is not bound in this session; nothing was sent.",
+          };
+        }
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        const text = typeof input.text === "string" ? input.text.trim() : "";
+        if (!expectedRunId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_steer requires expectedRunId from orchestrator_status.",
+          };
+        }
+        if (!text) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_steer requires a bounded task-specific instruction.",
+          };
+        }
+        if (text.length > 4_000) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_steer text is bounded to 4000 characters; nothing was sent.",
+          };
+        }
+        const rowRef =
+          typeof input.rowRef === "string" ? input.rowRef.trim() : undefined;
+        const expectedAttemptId =
+          typeof input.expectedAttemptId === "string"
+            ? input.expectedAttemptId.trim()
+            : undefined;
+        const outcome = await steer({
+          text,
+          expectedRunId,
+          ...(rowRef ? { rowRef } : {}),
+          ...(expectedAttemptId ? { expectedAttemptId } : {}),
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
       }
 
       const run = ports.run();

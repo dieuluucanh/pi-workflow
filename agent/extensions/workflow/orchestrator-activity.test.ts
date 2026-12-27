@@ -70,7 +70,7 @@ test("starting shows only the phase and the real pause/abort commands", () => {
   assert.equal(activity.esc, "pause");
   assert.equal(
     activity.line,
-    "Starting… · ESC or /orchestrator pause · /orchestrator abort to stop",
+    "Starting… · ESC or /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
   assert.equal(activity.compact, "Starting…");
   assert.doesNotMatch(activity.line, /orchestrator-retry/);
@@ -96,9 +96,9 @@ test("running names the phase and the controls, never the tool", () => {
   assert.equal(activity.esc, "pause");
   assert.equal(
     activity.line,
-    "Working · ESC or /orchestrator pause · /orchestrator abort to stop",
+    "Working · ESC or /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Working · ESC to pause");
+  assert.equal(activity.compact, "Working · ESC to pause run");
 });
 
 test("a wider host without the editor route omits the ESC hint", () => {
@@ -115,7 +115,7 @@ test("a wider host without the editor route omits the ESC hint", () => {
   assert.doesNotMatch(activity.line, /ESC/);
   assert.equal(
     activity.line,
-    "Working · /orchestrator pause · /orchestrator abort to stop",
+    "Working · /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
 });
 
@@ -133,7 +133,7 @@ test("provider retry is still Working, not a failure", () => {
   assert.equal(activity.busy, true);
   assert.equal(
     activity.line,
-    "Working · retrying… · /orchestrator pause · /orchestrator abort to stop",
+    "Working · retrying… · /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
   assert.equal(activity.compact, "Working · retrying…");
   assert.doesNotMatch(activity.line, /blocked|failed/i);
@@ -179,9 +179,9 @@ test("a warm pause advertises resume and consumes Esc", () => {
   assert.equal(activity.esc, "swallow");
   assert.equal(
     activity.line,
-    "Paused · /orchestrator resume to continue · /orchestrator abort to stop",
+    "Paused · Resume run (/orchestrator resume) · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Paused · /orchestrator resume");
+  assert.equal(activity.compact, "Paused · Resume run");
   assert.doesNotMatch(activity.line, /ESC/);
 });
 
@@ -409,7 +409,7 @@ test("activity: a busy parent prefixes only the retained report line", () => {
   assert.ok(active);
   assert.equal(
     active.line,
-    "Working · Report ready · warm child retained · /orchestrator resume to repair on the warm session · /orchestrator retry starts a fresh child",
+    "Working · Report ready · warm child retained · Resume run (/orchestrator resume) · /orchestrator retry starts a fresh child",
   );
   assert.equal(active.compact, "Working · Report ready · warm");
   assert.equal(active.busy, true);
@@ -426,7 +426,7 @@ test("activity: a busy parent prefixes only the retained report line", () => {
   assert.ok(idle);
   assert.equal(
     idle.line,
-    "Report ready · warm child retained · /orchestrator resume to repair on the warm session · /orchestrator retry starts a fresh child",
+    "Report ready · warm child retained · Resume run (/orchestrator resume) · /orchestrator retry starts a fresh child",
   );
   assert.equal(idle.compact, "Report ready · warm");
   assert.equal(idle.busy, false);
@@ -542,7 +542,8 @@ test("activity: a held row names the resume command, never a retry", () => {
   const held = orchestratorActivity(input(undefined, { runPhase: "idle", heldRowRef: "1" }));
   assert.ok(held);
   assert.match(held.line, /held/);
-  assert.match(held.line, /orchestrator resume/);
+  assert.match(held.line, /orchestrator_resume_row/);
+  assert.doesNotMatch(held.line, /\/orchestrator resume/);
   assert.doesNotMatch(held.line, /retry starts a fresh child/);
   assert.equal(held.busy, false);
 });

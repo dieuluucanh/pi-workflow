@@ -102,12 +102,12 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/orchestrator start [path]` | Record the approved plan and send the start kickoff; the model then calls `orchestrator_start` with the rows. Replaces a completed or cancelled (or fully settled) run when no child is live; an active run must be stopped or retried first. Bare start uses the current/last plan and otherwise refuses with `/orchestrator start <path>` |
 | `/orchestrator status` | Report the bound run, row progress, the live child and the next row |
 | `/orchestrator inspect [rowRef]` | Show one run row: root, instruction, last report and child detail |
-| `/orchestrator pause` | Pause the in-process Build child (warm session kept) |
-| `/orchestrator resume` | Continue the warm child: a **paused** invocation resumes in the same round; a **report-ready** (`reported`) child starts a new work round on the SAME session through the same admission as `orchestrator_continue`; with no retained child it explicitly falls back to a **fresh** child through the capped retry admission. Never revives a completed or cancelled run |
+| `/orchestrator pause` | Pause the **run at the parent**: fence all advancement (dispatch, continuation, acceptance, commits, automatic wakes), record the durable user pause, park outstanding decisions and quiesce a live Builder (a missing child still lets parent work between rows pause) |
+| `/orchestrator resume` | Resume the **run at the parent** through one shared decision table: the exact suspended warm invocation resumes in place (no new round, session/TODOs/evidence/budget preserved), a matching boundary report/failure is reconciled and delivered to the parent once for review, pending parent work is restored, or a reopened run uses a fresh capped retry. Never clears an unrelated row hold, preserves the pause on refusal, and never revives a completed or cancelled run |
 | `/orchestrator abort` | Abort the in-process Build child and leave the row retryable |
 | `/orchestrator retry [rowRef]` | Start an explicitly **fresh** child for the named row (or the current/next row) with its stored instruction; a retained report-ready child is released first. A completed or cancelled run is not revivable (use `/orchestrator start`) |
 | `/orchestrator stop` | Stop the run: dispose the child and cancel the run record. The escape when the rows can no longer settle |
-| `/orchestrator say <text>` | Deliver a message to the running or paused child |
+| `/orchestrator say <text>` | Submit a message once to the **parent Orchestrator conversation** (never directly to a Builder; a payload is never interpreted as another slash command) |
 | `/orchestrator view [child\|parent\|auto]` | Show or set which session the pinned panel and footer follow. `auto` follows a current owned child (including a retained report) and returns to the effective parent scope when it is released, disposed, absent or detached by a rewind; `child` falls back to that parent scope while no child is eligible; `parent` stays pinned |
 | `/orchestrator help [verb]` | Print the verb list, or the usage and guards for one verb |
 | `/prompt-refine-companion` | Internal grant-only bootstrap a `composer-transform` host invokes for prompt refinement; not a normal user command |
@@ -306,8 +306,10 @@ short Plan → Review → Build work keeps its current behavior.
 - **A wait is a hold, not a disposition.** `orchestrator_hold` puts one open row
   on a durable, nonterminal hold (custody, host precondition or prerequisite).
   It creates no attempt, discards no report and spends no round. Recheck it with
-  `orchestrator_resume_row` (or `/orchestrator resume`); a still-live blocker
-  stays held. Never close a waiting row with `orchestrator_skip`.
+  `orchestrator_resume_row` with the exact `expectedHoldId` and row revision; a
+  still-live blocker stays held. Bare `/orchestrator resume` and
+  `orchestrator_resume` never clear even a sole unrelated hold; a still-live
+  blocker stays held. Never close a waiting row with `orchestrator_skip`.
 - **A stop is proved, not assumed.** `/orchestrator stop` persists a
   `stopIntent`, tears the child down, and only records `cancelled` plus a stop
   receipt when the recheck proves the same intent (`no_child`/`drained`). On
@@ -332,15 +334,16 @@ short Plan → Review → Build work keeps its current behavior.
 - **Mode entry is not execution.** Tab or `/orchestrator` enters the mode;
   nothing runs until the user approves a plan (or explicitly agrees the
   standalone steps) and picks an execution destination.
-- **Ownership is execution-phase based, not record based.** A run owns the
-  interactive turn only while a child is `starting|running|paused|settling|
-  reported` (a report-ready child is retained warm), or while the run phase is
-  `running` between rows. A record in `idle`, `interrupted`, `paused`,
-  `completed` or `cancelled` with no owned child never blocks a prompt — in
-  Orchestrator or any other mode — so the parent can answer between children.
-  While a child is live, prose still reaches it (steering), a paused child
-  queues the note, and a report-ready child refuses prose until the explicit
-  continue/retry/accept decision.
+- **One root session owns the conversation.** The user talks to the parent
+  Orchestrator. Every ordinary prompt, question, correction, steering,
+  follow-up, attachment or RPC reaches the parent model exactly once through
+  the SDK, in Parent, Child and Auto views, regardless of whether the Builder
+  is starting, running, paused, settling, reported, released or between rows.
+  No user prose is forwarded to, queued for or refused on behalf of a Builder,
+  and no synthetic `you → child` echo is written. Only the parent's deliberate
+  `orchestrator_steer` tool may send a bounded task-specific instruction
+  downstream (running: one prompt; paused/between rows: retained at the parent
+  in order, deduplicated, applied once after resume/dispatch).
 - **A settled run completes itself.** When every run row is `completed` or
   `cancelled` and no child is live, the run phase moves to `completed` — from a
   TODO write, a child settle, or a session restore. A recorded failure or abort
@@ -437,6 +440,18 @@ short Plan → Review → Build work keeps its current behavior.
   fenced path without rewriting the recorded report. Dispatch and continue are
   short admissions: they return as soon as the child accepts the prompt, so the
   parent must end its turn rather than poll `orchestrator_status`.
+- **Human pause/resume is a parent-run transition.** `/orchestrator pause`, Esc,
+  host and overlay controls route through one parent operation that records a
+  durable `userPause` on the run before any await (separate from row holds,
+  attempt-cap pauses, interruption and stop). While paused, dispatch,
+  continuation, acceptance, commits and automatic wakes are fenced; status,
+  dialogue and explicit recovery controls stay available. Releasing a user pause
+  requires the current explicit user request: `/orchestrator resume` (direct)
+  or `orchestrator_resume` (parent tool, exact run/pause identity). A refusal
+  keeps the pause and any pending parent instruction. A boundary report is
+  reconciled and delivered to the parent once before any new round; resume
+  alone never spends a repair round. A reopened run with no live controller
+  uses a fresh capped retry and never promises surviving in-memory TODOs.
 - **Reload is a lost child.** `restoreOrchestratorRun` restores the record; a
   `running` phase becomes `interrupted` and the footer says so. Old journals,
   frozen snapshots and run directories are never read or migrated.
@@ -570,10 +585,11 @@ rows it already understands.
   never the retired hyphenated spellings.
 - **One child status surface.** No `orchestrator-child` status row is published;
   the `workflow-orchestrator` setStatus line already carries the child
-  telemetry. The child action set is the TODO view toggle plus `Pause child` /
-  `Resume child` / `Abort child` in `run-controls` (the `orchestrator` command
-  uses the verb grammar: `{ name: "orchestrator", args: "pause" }`, and Review
-  uses `{ name: "review", args: "pause" }`).
+  telemetry. The run control set is the TODO view toggle plus `Pause run` /
+  `Resume run` (parent capabilities, available without a live child too) and
+  `Abort child` in `run-controls` (the `orchestrator` command uses the verb
+  grammar: `{ name: "orchestrator", args: "pause" }`, and Review uses
+  `{ name: "review", args: "pause" }`).
 - **Working-message ownership.** On a generic-contribution Desktop host the
   extension writes `setWorkingMessage` only while it owns the turn. The line is
   the live child hint surface (pause/abort hints and the paused/settling
@@ -669,7 +685,7 @@ verdicts.
   mutable TODO row list and its persistence, the model-driven dispatch
   lifecycle (short admission → child runs → settle report → **retained
   report-ready child** → continue or release → next row), the seven parent
-  tools (`orchestrator_start|dispatch|continue|status|retry|abort|accept`),
+  tools (`orchestrator_start|dispatch|continue|status|resume|steer|retry|abort|accept|release|skip|hold|resume_row|recover`),
   the child lifecycle controller, the transcript entries, the operator commands
   (`/orchestrator start|status|inspect|pause|resume|abort|retry|stop|say|view|
   help`), and the neutral execution chooser.

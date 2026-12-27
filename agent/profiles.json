@@ -411,6 +411,47 @@
         "id": "qwen38-flash-next",
         "thinking": "medium"
       }
+    },
+    {
+      "name": "ai-z8/auto",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "auto",
+        "thinking": "medium"
+      }
     }
   ]
 }
