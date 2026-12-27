@@ -772,6 +772,47 @@ import {
 } from "./orchestrator-evidence.ts";
 import { orchestratorActivity } from "./orchestrator-activity.ts";
 import {
+  reportIdentityMatches,
+  selectOrchestratorRecovery,
+} from "./orchestrator-recovery.ts";
+import {
+  classifyOrchestratorUserRequest,
+  type OrchestratorRequestKind,
+} from "./orchestrator-request.ts";
+import {
+  createRootActivityTracker,
+  noteRootSettled,
+  noteRootStarted,
+  noteRootTurnOutcome,
+  readRootActivity,
+  resetRootActivityTracker,
+  type RootActivityState,
+} from "./composer-activity.ts";
+import {
+  beginParentRequest,
+  boundProviderHealthState,
+  clearPendingProviderDecision,
+  clearProviderRouteFailure,
+  createProviderHealthState,
+  modelRouteRef,
+  noteBuilderFailure,
+  noteParentSuccess,
+  noteParentTurnCandidate,
+  parkProviderDecision,
+  providerAdmission,
+  providerIncidentNotice,
+  providerLocalControlLine,
+  providerStatusFacts,
+  providerUnavailableLine,
+  restoreProviderHealthState,
+  routeFailureFor,
+  routeRefKey,
+  settleParentRequest,
+  shouldNotifyProviderIncident,
+  type ProviderFailureRecord,
+  type ProviderPendingDecision,
+} from "./provider-health.ts";
+import {
   composerPauseOwner,
   directorActivity,
 } from "./director-activity.ts";
@@ -1105,6 +1146,7 @@ import {
   diagnoseHistoricalWorktreeOutcomes,
 } from "./worktree-outcomes.ts";
 import {
+  WORKTREE_LIMITS,
   sanitizeWorktreeId,
   isLiveStatus,
   isTerminalStatus,
@@ -2525,8 +2567,23 @@ export default function workflowExtension(
   const orchestratorDeliveredReportWake = new Set<string>();
   let orchestratorParentMutationDepth = 0;
   let orchestratorHumanRequest:
-    | { id: string; generation: number; text: string; at: number }
+    | {
+        id: string;
+        generation: number;
+        text: string;
+        at: number;
+        kind: OrchestratorRequestKind;
+        authorizesRecovery: boolean;
+        requiresPrerequisiteCheck: boolean;
+        runId?: string;
+        pauseId?: string;
+        rowRef?: string;
+      }
     | undefined;
+  let orchestratorCurrentTurnRequest:
+    | (NonNullable<typeof orchestratorHumanRequest> & { boundTurnSeq?: number })
+    | undefined;
+  let orchestratorTurnSeq = 0;
   let pendingOrchestratorRootSay: { id: string; text: string } | undefined;
   let orchestratorRootSaySequence = 0;
   let lastOrchestratorRefusal:
@@ -2600,23 +2657,73 @@ export default function workflowExtension(
   }
 
   function recordOrchestratorHumanRequest(text: string): void {
+    const raw = String(text ?? "").slice(0, 4000);
+    const classified = classifyOrchestratorUserRequest(raw);
+    const run = orchestratorRun;
+    const child = orchestratorChild?.state();
     orchestratorHumanRequest = {
       id: "user-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
       generation: modeSessionGeneration,
-      text: String(text ?? "").slice(0, 4000),
+      text: raw,
       at: Date.now(),
+      kind: classified.kind,
+      authorizesRecovery: classified.authorizesRecovery,
+      requiresPrerequisiteCheck: classified.requiresPrerequisiteCheck,
+      ...(run ? { runId: run.runId } : {}),
+      ...(run?.userPause ? { pauseId: run.userPause.pauseId } : {}),
+      ...(child?.ref || run?.currentRef
+        ? { rowRef: child?.ref ?? run?.currentRef }
+        : {}),
     };
+    // A replacement input expires any authority bound to the older turn. A
+    // queued message is bound only when its own turn consumes it.
+    orchestratorCurrentTurnRequest = undefined;
   }
 
   function clearOrchestratorHumanAuthority(): void {
     orchestratorHumanRequest = undefined;
+    orchestratorCurrentTurnRequest = undefined;
+  }
+
+  function currentHumanRequest():
+    | NonNullable<typeof orchestratorHumanRequest>
+    | undefined {
+    if (orchestratorCurrentTurnRequest) {
+      return orchestratorCurrentTurnRequest.generation === modeSessionGeneration
+        ? orchestratorCurrentTurnRequest
+        : undefined;
+    }
+    // Test/disposable hosts may submit input and invoke a tool without
+    // emitting turn_start. Only the zero-turn boundary may lazily bind; a
+    // real active turn never borrows a later queued request.
+    if (
+      orchestratorTurnSeq === 0 &&
+      orchestratorHumanRequest &&
+      orchestratorHumanRequest.generation === modeSessionGeneration
+    ) {
+      orchestratorCurrentTurnRequest = orchestratorHumanRequest;
+      return orchestratorHumanRequest;
+    }
+    return undefined;
   }
 
   function hasCurrentHumanRequest(): boolean {
-    return (
-      orchestratorHumanRequest !== undefined &&
-      orchestratorHumanRequest.generation === modeSessionGeneration
-    );
+    const request = currentHumanRequest();
+    if (!request || request.generation !== modeSessionGeneration) return false;
+    if (!request.authorizesRecovery) return false;
+    const run = orchestratorRun;
+    if (request.runId !== undefined && run?.runId !== request.runId) return false;
+    if (
+      request.pauseId !== undefined &&
+      run?.userPause?.pauseId !== request.pauseId
+    ) {
+      return false;
+    }
+    const target = orchestratorChild?.state().ref ?? run?.currentRef;
+    if (request.rowRef !== undefined && target !== undefined && request.rowRef !== target) {
+      return false;
+    }
+    return true;
   }
 
   function continuityFingerprint(): string | undefined {
@@ -2698,21 +2805,90 @@ export default function workflowExtension(
           ) {
             return;
           }
+          const automaticAdmission = providerAdmission(providerHealth, {
+            role: "parent",
+            route: parentProviderRoute(),
+            now: Date.now(),
+            automatic: true,
+          });
+          if (!automaticAdmission.allowed) {
+            const runNow = orchestratorRun;
+            const pendingNow = orchestratorContinuity?.pending();
+            if (runNow && pendingNow) {
+              const pendingDecision: ProviderPendingDecision = {
+                key: reportWakeKey(
+                  pendingNow.key.runId,
+                  pendingNow.key.rowRef,
+                  pendingNow.key.attemptId,
+                  pendingNow.key.revision,
+                  pendingNow.key.actionKind,
+                ),
+                runId: pendingNow.key.runId,
+                rowRef: pendingNow.key.rowRef,
+                attemptId: pendingNow.key.attemptId,
+                revision: pendingNow.key.revision,
+                outcome: pendingNow.key.actionKind,
+                parkedAt: Date.now(),
+                reason: "provider_unavailable",
+              };
+              providerWakeDecision = pendingDecision;
+              parkProviderDecision(providerHealth, pendingDecision);
+              persistState();
+            }
+            orchestratorContinuity?.park("owner-paused");
+            return;
+          }
           try {
-            void (pi as any).sendMessage?.(
-              {
-                customType: "workflow-orchestrator-report",
-                content: value,
-                display: true,
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
+            const send = (pi as any).sendMessage;
+            if (typeof send === "function") {
+              send.call(
+                pi,
+                {
+                  customType: "workflow-orchestrator-report",
+                  content: value,
+                  display: true,
+                },
+                { triggerTurn: true, deliverAs: "steer" },
+              );
+            }
           } catch {
             /* display-only */
           }
         },
         isIdle: () => ctx?.isIdle?.() ?? true,
         onExhausted: (key, attempts) => {
+          const providerBlocked =
+            !providerAdmission(providerHealth, {
+              role: "parent",
+              route: parentProviderRoute(),
+              now: Date.now(),
+              automatic: true,
+            }).allowed &&
+            routeFailureFor(providerHealth, parentProviderRoute(), "parent") !== undefined;
+          if (providerBlocked) {
+            const pendingDecision: ProviderPendingDecision = {
+              key: reportWakeKey(
+                key.runId,
+                key.rowRef,
+                key.attemptId,
+                key.revision,
+                key.actionKind,
+              ),
+              runId: key.runId,
+              rowRef: key.rowRef,
+              attemptId: key.attemptId,
+              revision: key.revision,
+              outcome: key.actionKind,
+              parkedAt: Date.now(),
+              reason: "provider_unavailable",
+            };
+            providerWakeDecision = pendingDecision;
+            parkProviderDecision(providerHealth, pendingDecision);
+            orchestratorContinuity?.park("owner-paused");
+            persistState();
+            updateStatusIfBound();
+            return;
+          }
           // Publish exhaustion upstream as a durable fact, not only a nested
           // UI toast: the report stays retained and the run is not completed.
           try {
@@ -4371,6 +4547,185 @@ export default function workflowExtension(
   let orchestratorFallbackApplied: string | null = null;
   /** True when Orchestrator owns the host working message (Desktop path). */
   let orchestratorWorkingMessageOwned = false;
+  /** Transient root-session activity; never persisted into a run/session. */
+  const rootActivityTracker = createRootActivityTracker();
+  /** Bounded provider-route health facts; transient candidates stay in memory. */
+  let providerHealth = createProviderHealthState();
+  let providerParentRequestSeq = 0;
+  let providerWakeDecision: ProviderPendingDecision | undefined;
+
+  function parentProviderRoute(): string {
+    try {
+      const model = (currentSessionCtx as any)?.model;
+      return routeRefKey(modelRouteRef(model));
+    } catch {
+      return "unknown/unknown";
+    }
+  }
+
+  function builderProviderRoute(): string {
+    try {
+      const state = orchestratorChild?.state();
+      if (state?.stats?.model) return routeRefKey(modelRouteRef(state.stats.model));
+      if (state?.modelLabel) {
+        const slash = state.modelLabel.indexOf("/");
+        return slash > 0
+          ? routeRefKey({
+              provider: state.modelLabel.slice(0, slash),
+              model: state.modelLabel.slice(slash + 1),
+            })
+          : routeRefKey(state.modelLabel);
+      }
+    } catch {
+      /* fall through to parent route */
+    }
+    return parentProviderRoute();
+  }
+
+  function plannedBuilderProviderRoute(): string {
+    try {
+      const plan = builderModelPlan();
+      if (plan) {
+        return routeRefKey({ provider: plan.provider, model: plan.id });
+      }
+    } catch {
+      /* fall through to the live/parent route */
+    }
+    return builderProviderRoute();
+  }
+
+  function providerDecisionFor(
+    run: OrchestratorRun | undefined,
+    ref: string,
+    outcome: string,
+  ): ProviderPendingDecision | undefined {
+    if (!run) return undefined;
+    const row = runRow(run, ref);
+    if (!row) return undefined;
+    const latest = latestAttempt(row);
+    const attemptId = latest?.attemptId ?? "none";
+    return {
+      key: `
+        ${run.runId}|${ref}|${attemptId}|${row.revision}|${outcome}`.replace(/\s+/g, ""),
+      runId: run.runId,
+      rowRef: ref,
+      attemptId,
+      revision: row.revision,
+      outcome,
+      parkedAt: Date.now(),
+      reason: "provider_unavailable",
+    };
+  }
+
+  function lastProductiveRoundNumber(row: OrchestratorRunRow | undefined): number | undefined {
+    if (!row) return undefined;
+    for (let index = row.attempts.length - 1; index >= 0; index -= 1) {
+      const attempt = row.attempts[index];
+      if (!attempt) continue;
+      const evidence = attempt.evidence;
+      const productive =
+        attempt.outcome === "reported" ||
+        Boolean(attempt.report) ||
+        (evidence?.commands?.length ?? 0) > 0 ||
+        (evidence?.mutations?.length ?? 0) > 0 ||
+        (attempt.todos?.completed ?? 0) > 0 ||
+        (attempt.todos?.open ?? 0) > 0;
+      if (productive) return index + 1;
+    }
+    return undefined;
+  }
+
+  function providerRunFacts(): {
+    runId?: string;
+    rowRef?: string;
+    attemptId?: string;
+    roundsUsed?: number;
+    roundsMax?: number;
+    lastProductiveRound?: number;
+  } {
+    const run = orchestratorRun;
+    if (!run) return {};
+    const ref = orchestratorChild?.state().ref ?? run.currentRef;
+    const row = ref ? runRow(run, ref) : undefined;
+    const budget = row
+      ? resolveRowRoundBudget(
+          row,
+          orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+        )
+      : undefined;
+    return {
+      runId: run.runId,
+      ...(ref ? { rowRef: ref } : {}),
+      ...(row ? { attemptId: latestAttempt(row)?.attemptId } : {}),
+      ...(budget && !budget.unknown
+        ? { roundsUsed: budget.used, roundsMax: budget.max }
+        : {}),
+      ...(lastProductiveRoundNumber(row) !== undefined
+        ? { lastProductiveRound: lastProductiveRoundNumber(row) }
+        : {}),
+    };
+  }
+
+  function providerOutageForActivity() {
+    const facts = providerStatusFacts(providerHealth, {
+      route: builderProviderRoute(),
+      now: Date.now(),
+      ...(orchestratorChild ? { childPhase: orchestratorChild.state().phase } : {}),
+    });
+    if (!facts?.unavailable) return undefined;
+    const local = providerRunFacts();
+    return {
+      status: facts.status,
+      kind: facts.kind,
+      route: facts.route,
+      shared: facts.role !== "parent",
+      ...local,
+    };
+  }
+
+  function providerStatusLines(): string[] {
+    const parentRoute = parentProviderRoute();
+    const builderRoute = builderProviderRoute();
+    const parentFailure = routeFailureFor(providerHealth, parentRoute, "parent");
+    const builderFailure = routeFailureFor(providerHealth, builderRoute, "builder");
+    const child = orchestratorChild?.state();
+    const autoWake = providerHealth.pendingDecision
+      ? `parked (decision ${providerHealth.pendingDecision.key}, ${providerHealth.pendingDecision.reason})`
+      : providerAdmission(providerHealth, {
+            role: "parent",
+            route: parentRoute,
+            now: Date.now(),
+            automatic: true,
+          }).allowed
+        ? "available"
+        : "suppressed (route unavailable)";
+    const describe = (label: string, route: string, failure: ProviderFailureRecord | undefined, retrying?: boolean) =>
+      `${label}: ${route} — ${
+        failure
+          ? `unavailable (${failure.summary}${failure.exhaustedAt ? "" : ", candidate"})`
+          : "available"
+      }${retrying ? " · host retry active" : ""}`;
+    return [
+      describe("Parent provider/model", parentRoute, parentFailure),
+      describe(
+        "Builder provider/model",
+        builderRoute,
+        builderFailure,
+        child?.retrying === true,
+      ),
+      `Provider outage record: ${
+        Object.keys(providerHealth.routes).length > 0 ? Object.keys(providerHealth.routes).join(", ") : "none"
+      }`,
+      `Automatic parent wake: ${autoWake}`,
+      `Active child: ${
+        child && child.phase !== "idle" && child.phase !== "disposed"
+          ? `${child.phase} on row ${child.ref ?? "?"} attempt ${child.attemptId ?? "none"}`
+          : "none"
+      }`,
+      `Host SDK retry: ${child?.retrying === true ? "active (bounded by SDK)" : "not active"}`,
+      `Local recovery: ${providerLocalControlLine(providerRunFacts())}`,
+    ];
+  }
   /** One deterministic pause request at a time; repeated Esc is a no-op. */
   let orchestratorPauseInFlight = false;
   /** The Director root's own Esc pause guard. */
@@ -7221,6 +7576,7 @@ export default function workflowExtension(
           todoTotal?: number;
         };
         view?: "auto" | "parent" | "child";
+        providerOutage?: { line: string; local: string };
         /** The child TODO panel may be shown for the current launch. */
         childTodoAvailable?: boolean;
       }
@@ -7247,8 +7603,27 @@ export default function workflowExtension(
     const nextRow = isTerminalRunPhase(run.phase)
       ? undefined
       : nextPendingRow(run, (ref) => settledRefs.has(ref));
+    const outageFacts = providerStatusFacts(providerHealth, {
+      route: builderProviderRoute(),
+      now: Date.now(),
+      ...(child ? { childPhase: child.phase } : {}),
+    });
+    const outageRunFacts = providerRunFacts();
+    const providerOutage = outageFacts?.unavailable
+      ? {
+          line: providerUnavailableLine({
+            ...(outageFacts.status === undefined ? {} : { status: outageFacts.status }),
+            kind: outageFacts.kind,
+            ...(outageRunFacts.rowRef ? { rowRef: outageRunFacts.rowRef } : {}),
+            childRunning: childLive,
+            shared: outageFacts.role !== "parent",
+          }),
+          local: providerLocalControlLine(outageRunFacts),
+        }
+      : undefined;
     return {
       phase: run.phase,
+      ...(providerOutage ? { providerOutage } : {}),
       ...(blocked ? { blockedReason: blocked } : {}),
       ...(nextRow ? { nextTaskId: nextRow.ref } : {}),
       ...(childLive
@@ -7337,21 +7712,33 @@ export default function workflowExtension(
   const ORCHESTRATOR_ACTIVITY_WIDGET = "workflow-orchestrator-activity";
 
   /**
-   * True only for the PARENT session while it runs a turn in Orchestrator mode.
+   * Shared root activity reader for Orchestrator and Director roots only.
    *
-   * The in-process child loads this same extension and fires its own agent
-   * hooks, so the child instance must never project a parent Working line. A
-   * missing or throwing `isIdle` leaves the existing guidance untouched.
+   * The host's `isIdle` is authoritative when it returns a boolean. Missing or
+   * throwing host signals fall back to the start/turn/settled lifecycle. Child
+   * instances, Review turns and other modes keep their native surfaces.
    */
-  function parentWorkingFor(ctx: ExtensionContext | undefined): boolean {
+  function rootActivityFor(
+    ctx: ExtensionContext | undefined,
+  ): RootActivityState | undefined {
     try {
-      if (!ctx || isChildSession()) return false;
-      if (workflowMode !== "orchestrator") return false;
-      if (reviewTurn !== "idle") return false;
-      if (typeof (ctx as any).isIdle !== "function") return false;
-      return (ctx as any).isIdle() === false;
+      if (!ctx || isChildSession()) return undefined;
+      if (workflowMode !== "orchestrator" && workflowMode !== "director") {
+        return undefined;
+      }
+      if (reviewTurn !== "idle") return undefined;
+      const root = readRootActivity(ctx as any, rootActivityTracker);
+      const parentOutage = providerStatusFacts(providerHealth, {
+        route: parentProviderRoute(),
+        now: Date.now(),
+        role: "parent",
+      });
+      if (parentOutage?.unavailable && parentOutage.role === "parent") {
+        return { ...root, status: "unavailable" };
+      }
+      return root;
     } catch {
-      return false;
+      return undefined;
     }
   }
 
@@ -7382,15 +7769,24 @@ export default function workflowExtension(
     | ReturnType<typeof orchestratorActivity>
     | ReturnType<typeof directorActivity> {
     try {
-      // The Director root owns its own composer line; a Director child session
-      // is an Orchestrator/Planner and keeps the orchestrator projection.
-      if (workflowMode === "director" && !isChildSession()) {
+      // Only the Orchestrator and Director ROOTS own this projection. Child
+      // instances, Review (its own controls/indicator) and Plan/Default keep
+      // native parent activity. A stale child ID alone never creates a line.
+      if (isChildSession()) return undefined;
+      if (reviewTurn !== "idle") return undefined;
+      if (workflowMode !== "orchestrator" && workflowMode !== "director") {
+        return undefined;
+      }
+      const rootActivity = rootActivityFor(parentCtx)?.status ?? "ready";
+      // The Director root owns its own composer line.
+      if (workflowMode === "director") {
         return directorActivity({
           ...(directorRun ? { runPhase: directorRun.phase } : {}),
           ...(directorChild
             ? { childPhase: directorChild.state().phase }
             : {}),
           escAvailable: workflowEditor !== undefined,
+          rootActivity,
         });
       }
       const run = orchestratorRun;
@@ -7418,7 +7814,10 @@ export default function workflowExtension(
         ...(childLive ? { child } : {}),
         awaitingDialog: orchestratorDialogActive,
         escAvailable: workflowEditor !== undefined,
-        parentWorking: parentWorkingFor(parentCtx),
+        rootActivity,
+        ...(providerOutageForActivity()
+          ? { providerOutage: providerOutageForActivity() }
+          : {}),
       });
     } catch (_e) {
       void _e;
@@ -7496,8 +7895,13 @@ export default function workflowExtension(
         void _e;
       }
 
+      // If the host owns the border indicator (retry/compaction/unknown kind),
+      // or there is no editor, put the workflow guidance on the existing
+      // secondary widget instead of replacing the host's native indicator.
+      const secondarySurface =
+        !workflowEditor || workflowEditor.hostOwnsBorderIndicator();
       const fallbackText =
-        reviewWidgetHost() && !workflowEditor && activity ? activity.line : "";
+        reviewWidgetHost() && secondarySurface && activity ? activity.line : "";
       if (fallbackText !== orchestratorFallbackApplied) {
         orchestratorFallbackApplied = fallbackText;
         setWorkflowWidget(
@@ -7510,25 +7914,19 @@ export default function workflowExtension(
 
       const ui = (ctx as any).ui;
       const hasUI = (ctx as any).hasUI === true;
-      const idle = typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
-      const parentWorking = parentWorkingFor(ctx);
+      const rootStatus = rootActivityFor(ctx)?.status ?? "ready";
       // Review owns the working message while it runs; never overwrite it.
       const reviewOwnsTurn = reviewTurn !== "idle";
-      // A retained report is the ONE busy-parent case that owns the working
-      // message: it carries the repair routes, which the host's generic busy
-      // row cannot. Every other busy turn keeps the host's own text.
-      const retainedReport = orchestratorChild?.state().phase === "reported";
+      // Desktop keeps the host's busy row while the root is active. The
+      // workflow guidance owns the line only when the host is idle (ready) and
+      // no other owner (Review) owns the turn.
       const desktopPath =
         !reviewWidgetHost() &&
         hasUI &&
         !reviewOwnsTurn &&
         activity !== undefined &&
-        (idle || (parentWorking && retainedReport));
+        rootStatus === "ready";
       if (desktopPath && activity) {
-        // The host renders this line verbatim, so the live child hints (pause /
-        // abort) and the paused/settling guidance are the surface, not just a
-        // busy spinner. `setWorkingVisible(true)` only rides with a message we
-        // own.
         ui?.setWorkingVisible?.(true);
         ui?.setWorkingMessage?.(activity.line);
         orchestratorWorkingMessageOwned = true;
@@ -8555,56 +8953,151 @@ export default function workflowExtension(
     const run = directorRun;
     try {
       const current = readNode(reviewAgentDir(), rootId, "root");
-      if (!current) return;
-      const terminal = new Set(["reported", "accepted", "failed", "cancelled"]);
+      if (!current || isTerminalStatus(current.status)) return;
+      let desiredStatus: "starting" | "running" | "paused" | "waiting" | "reported" =
+        current.status as "starting" | "running" | "paused" | "waiting" | "reported";
+      let desiredTool = current.activity?.tool;
+      let desiredStep = current.activity?.step;
+      let desiredTodos = current.activity?.todos;
       if (run === undefined) {
-        // Outside Director a root is not permanently "running": keep a
-        // terminal record, and never relabel another mode's activity.
-        updateWorktreeNode({
-          agentDir: reviewAgentDir(),
-          rootId,
-          nodeId: "root",
-          patch: {
-            ...(terminal.has(current.status)
-              ? {}
-              : { status: "running" as const }),
-            activity: { ...(current.activity ?? {}), lastAt: Date.now() },
-          },
+        const orchRun = orchestratorRun;
+        const child = orchestratorChild?.state();
+        const liveChild =
+          child &&
+          (child.phase === "starting" ||
+            child.phase === "running" ||
+            child.phase === "settling")
+            ? child
+            : undefined;
+        const providerFacts = providerStatusFacts(providerHealth, {
+          route: builderProviderRoute(),
+          now: Date.now(),
+          ...(child ? { childPhase: child.phase } : {}),
         });
-        return;
+        if (providerFacts?.unavailable) {
+          desiredStatus = "waiting";
+          desiredTool = "provider";
+          const factsNow = providerRunFacts();
+          const outage = providerUnavailableLine({
+            ...(providerFacts.status === undefined ? {} : { status: providerFacts.status }),
+            kind: providerFacts.kind,
+            ...(factsNow.rowRef ? { rowRef: factsNow.rowRef } : {}),
+            childRunning: Boolean(liveChild),
+            shared: true,
+          });
+          desiredStep = [
+            outage,
+            providerLocalControlLine(factsNow),
+          ].join(" · ").slice(0, WORKTREE_LIMITS.maxActivityStepChars);
+        } else if (liveChild) {
+          desiredStatus = liveChild.phase === "settling" ? "running" : liveChild.phase === "starting" ? "starting" : "running";
+          desiredTool = "builder";
+          desiredStep = `row ${liveChild.ref ?? "?"} attempt ${liveChild.attemptId ?? "none"}`;
+        } else if (child?.phase === "paused") {
+          desiredStatus = "paused";
+          desiredTool = "builder";
+          desiredStep = `row ${child.ref ?? "?"} paused`;
+        } else if (child?.phase === "reported") {
+          desiredStatus = "reported";
+          desiredTool = "builder";
+          desiredStep = `row ${child.ref ?? "?"} report ready`;
+        } else if (orchRun) {
+          const ref = orchRun.currentRef;
+          const row = ref ? runRow(orchRun, ref) : undefined;
+          const latest = row ? latestAttempt(row) : undefined;
+          const reported =
+            orchRun.phase !== "completed" &&
+            orchRun.phase !== "cancelled" &&
+            orchRun.phase !== "incomplete" &&
+            latest?.outcome === "reported";
+          desiredStatus =
+            orchRun.phase === "completed" ||
+            orchRun.phase === "cancelled" ||
+            orchRun.phase === "incomplete"
+              ? "reported"
+              : reported
+                ? "reported"
+                : "paused";
+          const budget = row
+            ? resolveRowRoundBudget(
+                row,
+                orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+              )
+            : undefined;
+          desiredTool = "orchestrator";
+          const failedRow = orchRun.rows.find((candidate) =>
+            candidate.attempts.some((attempt) => attempt.outcome === "failed" || attempt.outcome === "aborted"),
+          );
+          desiredStep = [
+            `run ${orchRun.phase}`,
+            failedRow ? `row ${failedRow.ref} ${latestAttempt(failedRow)?.outcome ?? "interrupted"}` : "",
+            budget && !budget.unknown ? `${budget.used}/${budget.max} rounds` : "history unknown",
+            row ? `row ${row.ref} rev ${row.revision}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")
+            .slice(0, WORKTREE_LIMITS.maxActivityStepChars);
+        } else if (
+          current.status === "running" ||
+          current.status === "starting"
+        ) {
+          // No live run/child owns the clock. Do not manufacture activity.
+          desiredStatus = "reported";
+          desiredTool = "idle";
+          desiredStep = "no active work";
+        }
+      } else {
+        const total = run.rows.length;
+        const settled = run.rows.filter(
+          (row) =>
+            row.status === "accepted" ||
+            row.status === "skipped" ||
+            row.status === "failed",
+        ).length;
+        const childPhase = directorChild?.state().phase;
+        desiredStatus = directorRootStatus({
+          runPhase: run.phase,
+          childPresent: directorChild !== undefined,
+          ...(childPhase === undefined ? {} : { childPhase }),
+          activeDescendants: directorActiveDescendants(),
+        }) as "starting" | "running" | "paused" | "waiting" | "reported";
+        desiredTool = "director";
+        desiredStep = `${settled}/${total} milestones`;
+        desiredTodos = total > 0 ? { done: settled, total } : undefined;
       }
-      const total = run.rows.length;
-      const settled = run.rows.filter(
-        (row) =>
-          row.status === "accepted" ||
-          row.status === "skipped" ||
-          row.status === "failed",
-      ).length;
-      const childPhase = directorChild?.state().phase;
-      const status = directorRootStatus({
-        runPhase: run.phase,
-        childPresent: directorChild !== undefined,
-        ...(childPhase === undefined ? {} : { childPhase }),
-        activeDescendants: directorActiveDescendants(),
-      });
+      const changed =
+        desiredStatus !== current.status ||
+        desiredTool !== current.activity?.tool ||
+        desiredStep !== current.activity?.step ||
+        JSON.stringify(desiredTodos ?? null) !==
+          JSON.stringify(current.activity?.todos ?? null);
+      if (!changed) return;
+      const activity = {
+        ...(current.activity ?? {}),
+        ...(desiredTool === undefined ? {} : { tool: desiredTool }),
+        ...(desiredStep === undefined ? {} : { step: desiredStep }),
+        ...(desiredTodos === undefined ? {} : { todos: desiredTodos }),
+        model:
+          builderFailureRecordRoute() ??
+          current.activity?.model ??
+          parentProviderRoute(),
+        lastAt: Date.now(),
+      };
+      if (desiredTodos === undefined) delete (activity as { todos?: unknown }).todos;
       updateWorktreeNode({
         agentDir: reviewAgentDir(),
         rootId,
         nodeId: "root",
-        patch: {
-          status,
-          activity: {
-            ...current.activity,
-            tool: "director",
-            step: `${settled}/${total} milestones`,
-            ...(total > 0 ? { todos: { done: settled, total } } : {}),
-            lastAt: Date.now(),
-          },
-        },
+        patch: { status: desiredStatus, activity },
       });
     } catch {
       /* the root record is best-effort */
     }
+  }
+
+  function builderFailureRecordRoute(): string | undefined {
+    const route = routeFailureFor(providerHealth, builderProviderRoute(), "builder")?.route;
+    return route ? `${route}` : undefined;
   }
 
   function refreshWorktreeWidget(ctx: ExtensionContext): void {
@@ -8753,11 +9246,10 @@ export default function workflowExtension(
    * child is paused.
    */
   function isTickerLiveStatus(status: WorktreeNodeRecord["status"]): boolean {
-    if (status === "paused") {
-      return (
-        directorRun?.phase === "paused" ||
-        directorChild?.state().phase === "paused"
-      );
+    // A provider wait, report-ready outcome and paused/frozen node have no
+    // time-dependent work; only actually running/starting/settling work ticks.
+    if (status === "paused" || status === "waiting" || status === "reported") {
+      return false;
     }
     return isLiveStatus(status);
   }
@@ -8775,9 +9267,19 @@ export default function workflowExtension(
         live = false;
       }
     }
-    const bound =
-      worktreeWidgetEnabled &&
-      (directorRun !== undefined || orchestratorRun !== undefined);
+    const orchChildPhase = orchestratorChild?.state().phase;
+    const orchWorking =
+      orchestratorRun !== undefined &&
+      (orchChildPhase === "starting" ||
+        orchChildPhase === "running" ||
+        orchChildPhase === "settling");
+    const directorChildPhase = directorChild?.state().phase;
+    const directorWorking =
+      directorRun !== undefined &&
+      (directorChildPhase === "starting" ||
+        directorChildPhase === "running" ||
+        directorActiveDescendants());
+    const bound = worktreeWidgetEnabled && (orchWorking || directorWorking);
     if (worktreeClock === undefined) {
       worktreeClock = createStatsClock({
         onTick: () => {
@@ -14531,6 +15033,7 @@ export default function workflowExtension(
       orchestratorRun: orchestratorRun ?? null,
       pendingOrchestratorObligations: pendingOrchestratorObligations ?? null,
       pendingResearchReturn: pendingResearchReturn ?? null,
+      providerHealth: boundProviderHealthState(providerHealth),
       // The shell guard survives a reload through this entry, not through the
       // removed execution state. v2 carries provenance/operation history;
       // shellQuarantine keeps legacy readers and explicit child-contract data.
@@ -23362,7 +23865,7 @@ export default function workflowExtension(
       return "No Orchestrator run is bound to this session. Call orchestrator_start with the plan's steps.";
     }
     const base = formatOrchestratorStatus(orchestratorStatusInput(run));
-    const lines = [base];
+    const lines = [base, ...providerStatusLines()];
     if (todoScopeRepairReason) {
       lines.push(`Parent TODO scope: ${todoScopeRepairReason}`);
     }
@@ -23751,6 +24254,20 @@ export default function workflowExtension(
     }
     const advanceRefusal = orchestratorAdvanceRefusal("dispatch");
     if (advanceRefusal) return advanceRefusal;
+    const plannedRoute = plannedBuilderProviderRoute();
+    const builderAdmission = providerAdmission(providerHealth, {
+      role: "builder",
+      route: plannedRoute,
+      now: Date.now(),
+    });
+    if (!builderAdmission.allowed) {
+      noteOrchestratorRefusal(builderAdmission.reason, "provider_unavailable");
+      return {
+        ok: false,
+        code: builderAdmission.status === "cooldown" ? "provider_cooldown" : "provider_unavailable",
+        text: `${builderAdmission.reason} ${providerLocalControlLine(providerRunFacts())} No round was charged and no Builder was launched.`,
+      };
+    }
     const childState = orchestratorChild?.state();
     const phase = childState?.phase;
     /**
@@ -24459,6 +24976,20 @@ export default function workflowExtension(
     }
     const advanceRefusal = orchestratorAdvanceRefusal("continuation");
     if (advanceRefusal) return advanceRefusal;
+    const plannedRoute = plannedBuilderProviderRoute();
+    const builderAdmission = providerAdmission(providerHealth, {
+      role: "builder",
+      route: plannedRoute,
+      now: Date.now(),
+    });
+    if (!builderAdmission.allowed) {
+      noteOrchestratorRefusal(builderAdmission.reason, "provider_unavailable");
+      return {
+        ok: false,
+        code: builderAdmission.status === "cooldown" ? "provider_cooldown" : "provider_unavailable",
+        text: `${builderAdmission.reason} ${providerLocalControlLine(providerRunFacts())} No round was charged and nothing was continued.`,
+      };
+    }
     const controller = orchestratorChild;
     const state = controller?.state();
     const phase = state?.phase;
@@ -36377,6 +36908,9 @@ export default function workflowExtension(
                 d.pendingOrchestratorObligations,
               );
             }
+            if (d.providerHealth !== undefined) {
+              providerHealth = restoreProviderHealthState(d.providerHealth);
+            }
             if (d.pendingResearchReturn !== undefined) {
               const rawReturn = d.pendingResearchReturn;
               pendingResearchReturn =
@@ -37374,6 +37908,9 @@ export default function workflowExtension(
             pendingOrchestratorObligations = restoreVerificationObligationContract(
               e.data.pendingOrchestratorObligations,
             );
+          }
+          if (e.data?.providerHealth !== undefined) {
+            providerHealth = restoreProviderHealthState(e.data.providerHealth);
           }
           if (e.data?.pendingResearchReturn !== undefined) {
             const rawReturn = e.data.pendingResearchReturn;
@@ -40453,6 +40990,18 @@ export default function workflowExtension(
   });
 
   pi.on("turn_start", async (_event, ctx) => {
+    orchestratorTurnSeq += 1;
+    if (
+      orchestratorHumanRequest &&
+      orchestratorHumanRequest.generation === modeSessionGeneration
+    ) {
+      orchestratorCurrentTurnRequest = {
+        ...orchestratorHumanRequest,
+        boundTurnSeq: orchestratorTurnSeq,
+      };
+    }
+    noteRootStarted(rootActivityTracker);
+    refreshParentComposer(ctx as ExtensionContext);
     footerInjectedThisTurn = false;
     // A new turn = a new answer for the write gate (the batch's own
     // message_end already resets it; this is the defensive second guard).
@@ -40643,9 +41192,56 @@ export default function workflowExtension(
     readGateBatchCallIds = new Set();
     readGateTurnGrantedRoots.clear();
     readGateTurnUncertainAllowed.clear();
+    // Final settlement finalizes any provider candidate error for the parent
+    // request and parks the matching decision before any redraw/idle clears it.
+    if (!isChildSession()) {
+      try {
+        const rootOutcomeBeforeSettle = rootActivityTracker.outcome;
+        const activeDecisionKey = providerHealth.parentRequest?.decisionKey;
+        const pendingForFailure = providerWakeDecision;
+        const settleOutcome = aborted
+          ? "aborted"
+          : rootOutcomeBeforeSettle === "error" || providerHealth.parentRequest?.candidate
+            ? "error"
+            : "completed";
+        const finalized = settleParentRequest(providerHealth, {
+          aborted,
+          outcome: settleOutcome,
+          at: Date.now(),
+        });
+        if (finalized) {
+          if (
+            pendingForFailure &&
+            (!activeDecisionKey || pendingForFailure.key === activeDecisionKey)
+          ) {
+            parkProviderDecision(providerHealth, pendingForFailure);
+          }
+          if (shouldNotifyProviderIncident(providerHealth, finalized, Date.now())) {
+            const factsNow = providerRunFacts();
+            notifyWorkflow(
+              providerIncidentNotice({
+                failure: finalized,
+                ...factsNow,
+                builderActive: Boolean(
+                  orchestratorChild &&
+                    orchestratorChild.state().phase !== "idle" &&
+                    orchestratorChild.state().phase !== "disposed",
+                ),
+              }),
+              "warning",
+            );
+          }
+          persistState();
+          updateStatusIfBound();
+        }
+      } catch (_e) {
+        void _e;
+      }
+    }
     // Final settlement is the only proof the parent stopped working: restore
     // the idle guidance (or clear an owned line) exactly once per run. This is
     // deliberately NOT done in `agent_end`, which may still retry/continue.
+    noteRootSettled(rootActivityTracker, aborted);
     refreshParentComposer((settledCtx ?? currentSessionCtx) as ExtensionContext);
     // keep persisted CustomEntry for reload, clear in-memory tombstone only on explicit prune; for now no clear to survive fork
   });
@@ -40703,9 +41299,61 @@ export default function workflowExtension(
     }
   });
 
+  pi.on("session_start", async (_event, ctx) => {
+    resetRootActivityTracker(rootActivityTracker);
+    refreshParentComposer(ctx as ExtensionContext);
+  });
+  pi.on("session_tree", async (_event, ctx) => {
+    resetRootActivityTracker(rootActivityTracker);
+    clearOrchestratorHumanAuthority();
+    refreshParentComposer(ctx as ExtensionContext);
+  });
+  pi.on("session_shutdown", async () => {
+    resetRootActivityTracker(rootActivityTracker);
+    providerHealth.parentRequest = undefined;
+    providerWakeDecision = undefined;
+    orchestratorWorkingMessageOwned = false;
+    orchestratorFallbackApplied = null;
+  });
+  pi.on("agent_end", async (event) => {
+    if (isChildSession()) return;
+    try {
+      const messages = Array.isArray((event as any)?.messages)
+        ? ((event as any).messages as Array<Record<string, unknown>>)
+        : [];
+      const last = [...messages].reverse().find((m) => m?.role === "assistant");
+      const stopReason = typeof last?.stopReason === "string" ? last.stopReason : "";
+      if (stopReason === "error" || stopReason === "aborted") {
+        noteParentTurnCandidate(providerHealth, {
+          route: parentProviderRoute(),
+          outcome: stopReason === "aborted" ? "aborted" : "error",
+          message: typeof last?.errorMessage === "string" ? last.errorMessage : "",
+          aborted: stopReason === "aborted",
+          at: Date.now(),
+        });
+      }
+    } catch (_e) {
+      void _e;
+    }
+  });
+  pi.on("agent_start", async (_event, ctx) => {
+    noteRootStarted(rootActivityTracker);
+    refreshParentComposer(ctx as ExtensionContext);
+  });
+
   // Inject plan/build context + btw notes
   pi.on("before_agent_start", async (event, ctx) => {
     currentSessionCtx = ctx as any;
+    noteRootStarted(rootActivityTracker);
+    if (!isChildSession()) {
+      const requestId = `parent-req-${modeSessionGeneration}-${++providerParentRequestSeq}`;
+      beginParentRequest(providerHealth, {
+        requestId,
+        route: parentProviderRoute(),
+        ...(providerWakeDecision ? { decisionKey: providerWakeDecision.key } : {}),
+        at: Date.now(),
+      });
+    }
     // A parent run just started (a user prompt OR a custom report wake, which
     // is exactly the retained-report repair window): repaint the composer so
     // the idle report line becomes the parent's Working line. The child
@@ -41433,6 +42081,7 @@ export default function workflowExtension(
     let hasTaggedPlanContext = false;
     let hasTaggedOrchestrator = false;
     let hasTaggedDirector = false;
+    let lastTaggedOrchestratorIndex = -1;
     let lastLegacyPlanIndex = -1;
     let lastLegacyOrchestratorIndex = -1;
     let lastLegacyDirectorIndex = -1;
@@ -41455,8 +42104,12 @@ export default function workflowExtension(
         }
       }
       if (m?.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
-        if (g) hasTaggedOrchestrator = true;
-        else lastLegacyOrchestratorIndex = index;
+        if (g) {
+          hasTaggedOrchestrator = true;
+          lastTaggedOrchestratorIndex = index;
+        } else {
+          lastLegacyOrchestratorIndex = index;
+        }
       }
       if (m?.customType === "workflow-director-context") {
         if (g) hasTaggedDirector = true;
@@ -41537,7 +42190,14 @@ export default function workflowExtension(
       if (m?.customType === ORCHESTRATOR_CONTEXT_ENTRY) {
         if (!isOrchestrator) return false;
         if (g) {
-          return g.kind === "orchestrator" && g.scopeKey === orchestratorScopeKey;
+          if (g.kind !== "orchestrator" || g.scopeKey !== orchestratorScopeKey) {
+            return false;
+          }
+          // Snapshot briefs/missions are point-in-time state: retain only the
+          // newest matching snapshot so superseded state never accumulates.
+          return g.snapshot === true
+            ? index === lastTaggedOrchestratorIndex
+            : true;
         }
         return (
           !hasTaggedOrchestrator && index === lastLegacyOrchestratorIndex
@@ -41592,6 +42252,40 @@ export default function workflowExtension(
   // entries to the session after the finalized turn + tool batch, so the next
   // request sees an append-only prefix. Returned drafts omit `continue`.
   pi.on("turn_end", async (event, ctx) => {
+    const rootTurnOutcome = String((event as any)?.outcome ?? "completed");
+    noteRootTurnOutcome(rootActivityTracker, rootTurnOutcome);
+    if (!isChildSession()) {
+      try {
+        const message = (event as any)?.message as Record<string, unknown> | undefined;
+        const errorText = typeof message?.errorMessage === "string" ? message.errorMessage : "";
+        noteParentTurnCandidate(providerHealth, {
+          route: parentProviderRoute(),
+          outcome: rootTurnOutcome,
+          message: errorText,
+          aborted: rootTurnOutcome === "aborted",
+          at: Date.now(),
+        });
+        if (rootTurnOutcome === "completed") {
+          const decisionKey = providerHealth.parentRequest?.decisionKey;
+          noteParentSuccess(providerHealth, {
+            route: parentProviderRoute(),
+            at: Date.now(),
+            ...(decisionKey ? { decisionKey } : {}),
+          });
+          if (
+            providerWakeDecision &&
+            (!decisionKey || providerWakeDecision.key === decisionKey)
+          ) {
+            providerWakeDecision = undefined;
+          }
+          persistState();
+          updateStatusIfBound();
+        }
+      } catch (_e) {
+        void _e;
+      }
+    }
+    refreshParentComposer(ctx as ExtensionContext);
     // NOTE: do NOT disarm the /commit authorization here. `turn_end` fires
     // after EVERY assistant response, but /commit is multi-turn (read diff →
     // confirm → commit), so disarming per turn kills the exemption before the
@@ -43883,26 +44577,46 @@ export default function workflowExtension(
             state.taskId &&
             (phase === "running" ||
               phase === "paused" ||
-              phase === "settling" ||
               phase === "disposed") &&
             phase !== lastBandPhase
           ) {
             lastBandPhase = phase;
+            // Closure/disposal is not proof of successful completion. Only a
+            // recorded report (and no abort/failure marker) may render done;
+            // failures and interrupted closures keep their own truthful band.
+            let bandPhase: "start" | "done" | "failed" | "paused" | "aborted";
+            if (phase === "running") bandPhase = "start";
+            else if (phase === "paused") bandPhase = "paused";
+            else if (state.lastError) bandPhase = "failed";
+            else {
+              const run = orchestratorRun;
+              const row = run && state.ref ? runRow(run, state.ref) : undefined;
+              const latest = row?.attempts.at(-1);
+              const abortedRelease =
+                state.lastRelease?.reason === "abort" ||
+                state.lastRelease?.reason === "stop" ||
+                /^\s*aborted\b/i.test(run?.blockedReason ?? "");
+              if (abortedRelease) bandPhase = "aborted";
+              else if (latest?.outcome === "failed") bandPhase = "failed";
+              else if (latest?.outcome === "aborted") bandPhase = "aborted";
+              else if (latest?.outcome === "reported") bandPhase = "done";
+              else bandPhase = "aborted";
+            }
+            const progress = formatOrchestratorChildProgress(state);
             pi.appendEntry(ORCHESTRATOR_CHILD_BAND_ENTRY, {
               runId: orchestratorRun?.runId ?? "",
               taskId: state.taskId,
               ref: state.ref ?? "?",
               total: state.total ?? 0,
-              phase:
-                phase === "paused"
-                  ? "paused"
-                  : phase === "disposed" || phase === "settling"
-                    ? "done"
-                    : "start",
+              phase: bandPhase,
               ...(state.modelLabel ? { model: state.modelLabel } : {}),
-              ...(formatOrchestratorChildProgress(state)
-                ? { detail: formatOrchestratorChildProgress(state) }
-                : {}),
+              ...(bandPhase === "failed"
+                ? { detail: "request failed" }
+                : bandPhase === "aborted" && !progress
+                  ? { detail: "stopped before report" }
+                  : progress
+                    ? { detail: progress }
+                    : {}),
             });
           }
         } catch {
@@ -43933,6 +44647,9 @@ export default function workflowExtension(
       },
       onSettled: async (settled) => {
         setBuilderWorktreeStatus("reported", settled.attemptId);
+        // A real completed Builder round is success evidence for its route
+        // only; it clears the Builder failure record for that exact route.
+        clearProviderRouteFailure(providerHealth, "builder", builderProviderRoute());
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
         if (run && ref) {
@@ -44077,6 +44794,7 @@ export default function workflowExtension(
       }) => {
         const run = orchestratorRun;
         const ref = orchestratorChild?.state().ref ?? run?.currentRef;
+        const builderRouteAtFailure = builderProviderRoute();
         if (run && ref) {
           const row = runRow(run, ref);
           const evidence = attemptEvidenceFor({
@@ -44121,9 +44839,31 @@ export default function workflowExtension(
             attemptId,
           });
           orchestratorRun = applied.run;
+          const builderFailure = noteBuilderFailure(providerHealth, {
+            route: builderRouteAtFailure,
+            message: error,
+            failureKind,
+            at: Date.now(),
+            attemptId,
+            rowRef: ref,
+            runId: run.runId,
+          });
           clearPendingBaselineFor(attemptId, applied.recorded);
-          if (applied.recorded) {
+          if (builderFailure && shouldNotifyProviderIncident(providerHealth, builderFailure, Date.now())) {
+            const factsNow = providerRunFacts();
+            notifyWorkflow(
+              providerIncidentNotice({
+                failure: builderFailure,
+                ...factsNow,
+                builderActive: false,
+              }),
+              "warning",
+            );
+          }
+          if (applied.recorded || builderFailure) {
             persistState();
+          }
+          if (applied.recorded) {
             wakeParentWithReport(
               ref,
               runRow(applied.run, ref)?.lastReport ?? "",
@@ -44199,11 +44939,28 @@ export default function workflowExtension(
     return orchestratorChild;
   }
 
+  function reportWakeKey(
+    runId: string,
+    ref: string,
+    attemptId: string,
+    revision: number,
+    outcome: string,
+  ): string {
+    const normalized =
+      outcome === "settled" || outcome === "reported" ? "settled" : outcome;
+    return runId + "|" + ref + "|" + attemptId + "|" + revision + "|" + normalized;
+  }
+
   function wakeParentWithReport(
     ref: string,
     report: string,
     outcome: "settled" | "failed" | "aborted" = "settled",
-  ): void {
+    force = false,
+  ): {
+    status: "submitted" | "already_handled" | "parked" | "suppressed" | "failed";
+    submitted: boolean;
+    decisionKey?: string;
+  } {
     // The report is already recorded by the caller; a paused owner must not
     // start a root turn. This is the producer-side half of the fence.
     if (nestedOwnerPaused || userPauseActive(orchestratorRun)) {
@@ -44223,33 +44980,100 @@ export default function workflowExtension(
         };
         orchestratorContinuity?.park("owner-paused");
       }
-      return;
+      return { status: "parked", submitted: false };
     }
     if (
       orchestratorChild?.state().phase === "paused" &&
       !userPauseActive(orchestratorRun)
     ) {
-      return;
+      return { status: "suppressed", submitted: false };
     }
     const wakeRun = orchestratorRun;
     const wakeRow = wakeRun ? runRow(wakeRun, ref) : undefined;
     const wakeLatest = wakeRow ? latestAttempt(wakeRow) : undefined;
     const wakeKey = wakeRun
-      ? wakeRun.runId +
-        "|" +
-        ref +
-        "|" +
-        (wakeLatest?.attemptId ?? "none") +
-        "|" +
-        (wakeRow?.revision ?? 0) +
-        "|" +
-        outcome
+      ? reportWakeKey(
+          wakeRun.runId,
+          ref,
+          wakeLatest?.attemptId ?? "none",
+          wakeRow?.revision ?? 0,
+          outcome,
+        )
       : undefined;
-    if (wakeKey && orchestratorDeliveredReportWake.has(wakeKey)) {
-      return;
+    if (!force && wakeKey && orchestratorDeliveredReportWake.has(wakeKey)) {
+      return { status: "already_handled", submitted: false, ...(wakeKey ? { decisionKey: wakeKey } : {}) };
+    }
+    const parentRoute = parentProviderRoute();
+    const parentAdmission = providerAdmission(providerHealth, {
+      role: "parent",
+      route: parentRoute,
+      now: Date.now(),
+      automatic: true,
+    });
+    const pendingDecision = providerDecisionFor(wakeRun, ref, outcome);
+    if (!parentAdmission.allowed) {
+      if (pendingDecision) {
+        providerWakeDecision = pendingDecision;
+        parkProviderDecision(providerHealth, pendingDecision);
+      }
+      orchestratorContinuity?.park("owner-paused");
+      const failure = routeFailureFor(providerHealth, parentRoute, "parent");
+      if (failure && shouldNotifyProviderIncident(providerHealth, failure, Date.now())) {
+        const factsNow = providerRunFacts();
+        notifyWorkflow(
+          providerIncidentNotice({
+            failure,
+            ...factsNow,
+            builderActive: false,
+          }),
+          "warning",
+        );
+      }
+      persistState();
+      updateStatusIfBound();
+      return {
+        status: "parked",
+        submitted: false,
+        ...(pendingDecision ? { decisionKey: pendingDecision.key } : {}),
+      };
     }
     const markWakeDelivered = (): void => {
       if (wakeKey) orchestratorDeliveredReportWake.add(wakeKey);
+    };
+    const submit = (content: string): boolean => {
+      if (orchestratorUserPauseFenceActive()) return false;
+      const recheck = providerAdmission(providerHealth, {
+        role: "parent",
+        route: parentProviderRoute(),
+        now: Date.now(),
+        automatic: true,
+      });
+      if (!recheck.allowed) {
+        if (pendingDecision) {
+          providerWakeDecision = pendingDecision;
+          parkProviderDecision(providerHealth, pendingDecision);
+        }
+        orchestratorContinuity?.park("owner-paused");
+        return false;
+      }
+      try {
+        const send = (pi as any).sendMessage;
+        if (typeof send !== "function") return false;
+        send.call(
+          pi,
+          {
+            customType: "workflow-orchestrator-report",
+            content,
+            display: true,
+          },
+          { triggerTurn: true, deliverAs: "steer" },
+        );
+      } catch {
+        return false;
+      }
+      if (pendingDecision) providerWakeDecision = pendingDecision;
+      markWakeDelivered();
+      return true;
     };
     const perfWake = perfRecorder.begin("parent.wake", {
       refs: { rowRef: ref },
@@ -44286,6 +45110,8 @@ export default function workflowExtension(
       const run = orchestratorRun;
       const row = run ? runRow(run, ref) : undefined;
       const latest = row ? latestAttempt(row) : undefined;
+      let submitted = false;
+      let failed = false;
       coordinator.wake({
         key: {
           sessionGeneration: `gen-${modeSessionGeneration}`,
@@ -44297,44 +45123,49 @@ export default function workflowExtension(
         },
         fingerprint: continuityFingerprint() ?? "none",
         send: () => {
-          if (orchestratorUserPauseFenceActive()) return;
-          markWakeDelivered();
-          try {
-            void (pi as any).sendMessage?.(
-              {
-                customType: "workflow-orchestrator-report",
-                content: text,
-                display: true,
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          } catch {
-            /* display-only */
-          }
+          submitted = submit(text);
+          if (!submitted) failed = true;
         },
         nudge: `[ORCHESTRATOR CONTINUITY — row ${ref}] The recorded ${outcome} report still needs your next permitted action (accept, a bounded warm repair, or record the row undone). Read orchestrator_status and act; do not wait for the user.`,
       });
-      perfWake?.end("ok");
-      exportPerfRecorder();
-      return;
-    }
-    if (!orchestratorUserPauseFenceActive()) {
-      markWakeDelivered();
-      try {
-        void (pi as any).sendMessage?.(
-          {
-            customType: "workflow-orchestrator-report",
-            content: text,
-            display: true,
-          },
-          { triggerTurn: true, deliverAs: "steer" },
-        );
-      } catch {
-        /* display-only */
+      // A parked provider decision has a durable pending record; the generic
+      // coordinator dedupe remains distinct from an accepted submission.
+      if (providerHealth.pendingDecision && !submitted) {
+        perfWake?.end("failed");
+        exportPerfRecorder();
+        return {
+          status: "parked",
+          submitted: false,
+          ...(providerHealth.pendingDecision.key
+            ? { decisionKey: providerHealth.pendingDecision.key }
+            : {}),
+        };
       }
+      if (submitted) {
+        perfWake?.end("ok");
+        exportPerfRecorder();
+        return {
+          status: "submitted",
+          submitted: true,
+          ...(pendingDecision ? { decisionKey: pendingDecision.key } : {}),
+        };
+      }
+      perfWake?.end(failed ? "failed" : "ok");
+      exportPerfRecorder();
+      return {
+        status: failed ? "failed" : "already_handled",
+        submitted: false,
+        ...(pendingDecision ? { decisionKey: pendingDecision.key } : {}),
+      };
     }
-    perfWake?.end(outcome === "settled" ? "ok" : "failed");
+    const submitted = submit(text);
+    perfWake?.end(submitted ? "ok" : "failed");
     exportPerfRecorder();
+    return {
+      status: submitted ? "submitted" : "failed",
+      submitted,
+      ...(pendingDecision ? { decisionKey: pendingDecision.key } : {}),
+    };
   }
 
   /**
@@ -44599,6 +45430,9 @@ export default function workflowExtension(
       text: string;
     } => {
       noteOrchestratorRefusal(text, code);
+      // A refused resume expires the request authority so it cannot be
+      // replayed later; ordinary chat remains available for a new request.
+      clearOrchestratorHumanAuthority();
       return { ok: false, code, text };
     };
     const run = orchestratorRun;
@@ -44682,6 +45516,46 @@ export default function workflowExtension(
         persistState();
         updateStatusIfBound();
       }
+    }
+    // Provider-aware admission is shared by pause release, warm resume and
+    // fresh recovery. During an outage the exact cause is kept and the local
+    // recovery choice is returned without claiming delivery or spending a round.
+    const childStateBeforeProvider = orchestratorChild?.state();
+    const warmOwnerPresent =
+      childStateBeforeProvider?.phase === "paused" ||
+      childStateBeforeProvider?.phase === "reported";
+    const parentProviderAdmission = providerAdmission(providerHealth, {
+      role: "parent",
+      route: parentProviderRoute(),
+      now: Date.now(),
+      explicit: true,
+    });
+    const builderProviderAdmission = providerAdmission(providerHealth, {
+      role: "builder",
+      route: plannedBuilderProviderRoute(),
+      now: Date.now(),
+      explicit: true,
+    });
+    if (
+      !parentProviderAdmission.allowed ||
+      (warmOwnerPresent && !builderProviderAdmission.allowed)
+    ) {
+      const blocker = !parentProviderAdmission.allowed
+        ? parentProviderAdmission
+        : builderProviderAdmission;
+      const failure = blocker.failure;
+      const line = providerUnavailableLine({
+        ...(failure?.status === undefined ? {} : { status: failure.status }),
+        ...(failure?.kind === undefined ? {} : { kind: failure.kind }),
+        ...(run.currentRef ? { rowRef: run.currentRef } : {}),
+        childRunning: false,
+        shared: true,
+      });
+      const local = providerLocalControlLine(providerRunFacts());
+      return fail(
+        "provider_unavailable",
+        `${line} · ${local}. ${blocker.reason} The pause/source state was kept; no delivery was claimed and no work round was spent.`,
+      );
     }
     if (orchestratorParentMutationDepth > 0) {
       return fail(
@@ -44783,26 +45657,48 @@ export default function workflowExtension(
     };
     // Row 3: a matching report/failure decision arrived at the pause boundary.
     const latestRow = suspendedRow ? latestAttempt(suspendedRow) : undefined;
+    const latestReportMatches =
+      suspendedRow !== undefined &&
+      latestRow !== undefined &&
+      latestRow.outcome === "reported" &&
+      latestRow.report?.attemptId === latestRow.attemptId &&
+      suspendedRow.lastReport !== undefined;
     const boundaryReport = Boolean(
       suspendedRow &&
         latestRow &&
         suspendedRow.lastReport !== undefined &&
-        (latestRow.outcome === "reported" ||
+        (latestReportMatches ||
           latestRow.outcome === "failed" ||
           latestRow.outcome === "aborted"),
     );
     if (boundaryReport && suspendedRow && latestRow) {
+      const wakeOutcome: "settled" | "failed" | "aborted" =
+        latestRow.outcome === "reported"
+          ? "settled"
+          : latestRow.outcome === "aborted"
+            ? "aborted"
+            : "failed";
+      const recoveringProviderFailure =
+        routeFailureFor(providerHealth, parentProviderRoute(), "parent") !== undefined ||
+        providerHealth.pendingDecision !== undefined;
+      const runBeforeWake = orchestratorRun;
       releasePause("idle");
-      const outcome: "settled" | "failed" | "aborted" = childState?.phase === "reported" ? "settled" : "failed";
-      const key =
-        runNow.runId + "|" + suspendedRow.ref + "|" + latestRow.attemptId + "|" +
-        suspendedRow.revision + "|" + (latestRow.outcome ?? outcome);
       orchestratorContinuity?.cancel();
-      if (!orchestratorDeliveredReportWake.has(key)) {
-        wakeParentWithReport(
-          suspendedRow.ref,
-          suspendedRow.lastReport ?? "",
-          latestRow.outcome === "reported" ? "settled" : latestRow.outcome === "aborted" ? "aborted" : "failed",
+      const delivery = wakeParentWithReport(
+        suspendedRow.ref,
+        suspendedRow.lastReport ?? "",
+        wakeOutcome,
+        recoveringProviderFailure,
+      );
+      if (delivery.status === "failed" || delivery.status === "parked" || delivery.status === "suppressed") {
+        orchestratorRun = runBeforeWake;
+        if (pause) restoreOrchestratorUserPause(pause);
+        persistState();
+        updateStatusIfBound();
+        return fail(
+          "delivery_failed",
+          "Resumed run " + runNow.runId + ": the decision for row " + suspendedRow.ref +
+            " (attempt " + latestRow.attemptId + ") was NOT submitted to the parent; the prior state was kept and retry remains available.",
         );
       }
       return {
@@ -44810,13 +45706,15 @@ export default function workflowExtension(
         text:
           "Resumed run " + runNow.runId +
           ". The report/failure decision for row " + suspendedRow.ref +
-          " (attempt " + latestRow.attemptId + ") was reconciled and delivered to the parent for review once; no acceptance, repair round or fresh child was started automatically.",
+          " (attempt " + latestRow.attemptId + ") was reconciled; delivery status " +
+          delivery.status + ". No acceptance, repair round or fresh child was started automatically.",
         details: {
           runId: runNow.runId,
           rowRef: suspendedRow.ref,
           attemptId: latestRow.attemptId,
           outcome: latestRow.outcome,
-          decisionDelivered: true,
+          decisionDelivered: delivery.status === "submitted",
+          delivery: delivery.status,
         },
       };
     }
@@ -44889,24 +45787,49 @@ export default function workflowExtension(
     // A retained report-ready child (without a boundary report row match) keeps
     // the parent in review instead of silently spending a repair round.
     if (childState && childState.phase === "reported") {
-      releasePause("idle");
       const row = suspendedRow ?? (currentRef ? runRow(runNow, currentRef) : undefined);
-      if (row && row.lastReport !== undefined) {
-        const latest = latestAttempt(row);
-        const key =
-          runNow.runId + "|" + row.ref + "|" + (latest?.attemptId ?? "none") + "|" +
-          row.revision + "|reported";
+      const latest = row ? latestAttempt(row) : undefined;
+      const recoveringProviderFailure =
+        routeFailureFor(providerHealth, parentProviderRoute(), "parent") !== undefined ||
+        providerHealth.pendingDecision !== undefined;
+      const runBeforeWake = orchestratorRun;
+      releasePause("idle");
+      let delivery: ReturnType<typeof wakeParentWithReport> = {
+        status: "suppressed",
+        submitted: false,
+      };
+      if (row && row.lastReport !== undefined && reportIdentityMatches(row, latest)) {
         orchestratorContinuity?.cancel();
-        if (!orchestratorDeliveredReportWake.has(key)) {
-          wakeParentWithReport(row.ref, row.lastReport, "settled");
-        }
+        delivery = wakeParentWithReport(
+          row.ref,
+          row.lastReport,
+          "settled",
+          recoveringProviderFailure,
+        );
+      }
+      if (delivery.status === "failed" || delivery.status === "parked") {
+        orchestratorRun = runBeforeWake;
+        if (pause) restoreOrchestratorUserPause(pause);
+        persistState();
+        updateStatusIfBound();
+        return fail(
+          "delivery_failed",
+          "Resumed run " + runNow.runId +
+            ": the retained report decision was NOT submitted to the parent; the prior state was kept.",
+        );
       }
       return {
         ok: true,
         text:
           "Resumed run " + runNow.runId +
-          ". A retained report-ready Builder is available for the parent's review; resume did not silently continue it or spend a repair round.",
-        details: { runId: runNow.runId, retainedReport: true },
+          ". A retained report-ready Builder is available for the parent's review; delivery status " +
+          delivery.status + "; resume did not silently continue it or spend a repair round.",
+        details: {
+          runId: runNow.runId,
+          retainedReport: true,
+          delivery: delivery.status,
+          decisionDelivered: delivery.status === "submitted",
+        },
       };
     }
     // Row 7: reopened run without a retained controller (e.g. restored v9 pause).
@@ -44939,16 +45862,22 @@ export default function workflowExtension(
                 "; no new attempt may start. Review the retained history and accept/skip/recover explicitly.",
             );
           }
+          const runBeforeRetry = orchestratorRun;
           releasePause("running");
           const retried = await markOrchestratorParentMutation(() =>
             retryOrchestratorRow(restoredCandidate.ref),
           );
           if (!retried.ok) {
+            orchestratorRun = runBeforeRetry;
             if (pause) restoreOrchestratorUserPause(pause);
+            else {
+              persistState();
+              updateStatusIfBound();
+            }
             return fail(
               "retry_refused",
               "The reopened run could not start a fresh capped retry for row " + restoredCandidate.ref +
-                ": " + retried.text + ". The pause was kept.",
+                ": " + retried.text + ". The prior state was kept.",
             );
           }
           return {
@@ -44985,38 +45914,64 @@ export default function workflowExtension(
       }
       // Parent paused between rows / awaiting a decision: restore pending parent work.
       if (hasEligibleOpenWork) {
-        releasePause("idle");
         const send = (pi as any).sendMessage;
+        if (typeof send !== "function") {
+          return fail(
+            "unavailable",
+            "Resumed run " + runNow.runId +
+              ": no root-conversation sender is available to restore the pending parent work; the pause/source state was kept and nothing was marked delivered.",
+          );
+        }
+        const runBeforeSend = orchestratorRun;
         const ctxNow = currentSessionCtx as { isIdle?: () => boolean } | undefined;
         const streaming = ctxNow?.isIdle?.() === false;
         const content =
           "[ORCHESTRATOR RESUME] Run " + runNow.runId +
           " user pause was released with no live Builder to wake. Inspect the live state with orchestrator_status, then take the next permitted action yourself; do not guess an unchecked row and do not clear unrelated holds. " +
           orchestratorInterventionBrief();
-        if (typeof send === "function") {
-          try {
-            void send.call(
-              pi,
-              {
-                customType: "workflow-orchestrator-resume",
-                content,
-                display: true,
-              },
-              {
-                triggerTurn: true,
-                deliverAs: streaming ? "steer" : "followUp",
-              },
-            );
-          } catch {
-            /* bounded continuation best-effort */
+        releasePause("idle");
+        let submitted = false;
+        try {
+          const sent = send.call(
+            pi,
+            {
+              customType: "workflow-orchestrator-resume",
+              content,
+              display: true,
+            },
+            {
+              triggerTurn: true,
+              deliverAs: streaming ? "steer" : "followUp",
+            },
+          );
+          if (sent && typeof (sent as Promise<unknown>).then === "function") {
+            await sent;
           }
+          submitted = true;
+        } catch {
+          submitted = false;
+        }
+        if (!submitted) {
+          orchestratorRun = runBeforeSend;
+          persistState();
+          updateStatusIfBound();
+          return fail(
+            "delivery_failed",
+            "Resumed run " + runNow.runId +
+              ": the root continuation request failed to submit; the prior state was kept and retry remains available.",
+          );
         }
         return {
           ok: true,
           text:
             "Resumed run " + runNow.runId +
-            ": the user pause was released and one bounded parent continuation was scheduled to restore the pending parent work; no row was dispatched automatically.",
-          details: { runId: runNow.runId, scheduledParentContinuation: true },
+            ": the user pause was released and one bounded parent continuation request was submitted (not yet observed); no row was dispatched automatically.",
+          details: {
+            runId: runNow.runId,
+            scheduledParentContinuation: true,
+            parentContinuation: "submitted",
+            observed: false,
+          },
         };
       }
       releasePause("idle");
@@ -45040,31 +45995,51 @@ export default function workflowExtension(
   function orchestratorInterventionBrief(): string {
     const run = orchestratorRun;
     if (!run) return "Current state: no Orchestrator run is bound.";
+    const sanitize = (value: unknown, max = 180): string => {
+      const text = String(value ?? "")
+        .replace(/\x1b\[[0-9;]*m/g, "")
+        .replace(/[\x00-\x1f\x7f]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+      return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+    };
     const child = orchestratorChild?.state();
-    const currentRow = child?.ref
-      ? runRow(run, child.ref)
+    const maxAttempts = orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow;
+    const liveOwner = child && child.phase !== "idle" && child.phase !== "disposed" ? child : undefined;
+    const currentRow = liveOwner?.ref
+      ? runRow(run, liveOwner.ref)
       : run.currentRef
         ? runRow(run, run.currentRef)
         : undefined;
     const latest = currentRow ? latestAttempt(currentRow) : undefined;
-    const budget = currentRow
-      ? resolveRowRoundBudget(
-          currentRow,
-          orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
-        )
-      : undefined;
+    const previous =
+      currentRow && currentRow.attempts.length > 1
+        ? currentRow.attempts[currentRow.attempts.length - 2]
+        : undefined;
+    const budget = currentRow ? resolveRowRoundBudget(currentRow, maxAttempts) : undefined;
+    const recovery = selectOrchestratorRecovery({
+      run,
+      ...(child ? { child } : {}),
+      maxAttemptsPerRow: maxAttempts,
+      now: Date.now(),
+      liveController: Boolean(orchestratorChild),
+      todo: (ref) => {
+        const item = runTodos.items.find((candidate) => todoRef(candidate) === ref);
+        if (!item) return undefined;
+        const status = itemStatus(item);
+        return { status, completed: status === "completed", cancelled: status === "cancelled" };
+      },
+    });
     const holds = run.rows.filter((row) => row.hold);
     const openReports = run.rows.filter(
       (row) =>
         !row.disposition &&
         row.acceptance.status !== "accepted" &&
-        row.lastReport !== undefined,
+        reportIdentityMatches(row, latestAttempt(row), run.runId),
     );
     const nextAction = selectNextAction(orchestratorStatusInput(run));
     const eligible = run.rows.find((row) => {
-      if (row.disposition || row.acceptance.status === "accepted" || row.hold) {
-        return false;
-      }
+      if (row.disposition || row.acceptance.status === "accepted" || row.hold) return false;
       const item = runTodos.items.find((candidate) => todoRef(candidate) === row.ref);
       const status = item ? itemStatus(item) : undefined;
       return status !== "completed" && status !== "cancelled";
@@ -45072,39 +46047,97 @@ export default function workflowExtension(
     const pendingInstructions = orchestratorPendingInstructions.filter(
       (item) => item.runId === run.runId && item.deliveredAt === undefined,
     );
-    const childTodos = child?.todos ?? [];
-    const custodyHeld = custodyFence.held(parentCustodyScope());
+    const ownerConfidence = liveOwner
+      ? latest && liveOwner.attemptId === latest.attemptId
+        ? "exact live controller/attempt match"
+        : "unverified live snapshot: child attempt differs from latest recorded attempt"
+      : "no live owner (stored child/session ids prove no ownership)";
+    const attemptText = (attempt: typeof latest): string =>
+      attempt
+        ? `${attempt.attemptId} ${attempt.kind} ${attempt.outcome}${attempt.reason ? ` (${sanitize(attempt.reason, 100)})` : ""}`
+        : "unavailable (no recorded attempt)";
+    const todoSource = liveOwner?.todos?.length
+      ? {
+          source: "live child snapshot",
+          age:
+            liveOwner.startedAt !== undefined
+              ? `${Math.max(0, Math.round((Date.now() - liveOwner.startedAt) / 1000))}s since launch`
+              : "age unavailable",
+          items: liveOwner.todos
+            .filter((item) => !item.completed && (item as any).status !== "cancelled")
+            .map((item) => sanitize(item.text, 120)),
+        }
+      : latest?.todos
+        ? {
+            source: "saved attempt snapshot",
+            age: latest.endedAt !== undefined ? `ended ${Math.round((Date.now() - latest.endedAt) / 1000)}s ago` : "age unavailable",
+            items: latest.todos.openItems.map((item) => sanitize(item.text, 120)),
+          }
+        : undefined;
+    const evidence = latest?.evidence;
+    const successfulEdits = (evidence?.mutations ?? [])
+      .slice(-5)
+      .map((m) => `${m.tool} ${sanitize(m.path, 100)}`);
+    const successfulChecks = (evidence?.commands ?? [])
+      .filter((c) => c.status === "exit" && c.exitCode === 0)
+      .slice(-5)
+      .map((c) => sanitize(c.command, 100));
+    const lastRefusalFromEvidence = (evidence?.skipped ?? []).slice(-1)[0];
+    const reportMatches = currentRow
+      ? reportIdentityMatches(currentRow, latest, run.runId)
+      : false;
+    const reportAttempt = latest?.report?.attemptId ?? latest?.attemptId ?? "unknown";
     const lines = [
       "[ORCHESTRATOR CURRENT STATE — authoritative snapshot, not a new command]",
       "run " + run.runId + " · phase " + run.phase +
         (run.userPause
           ? " · USER PAUSE " + run.userPause.pauseId + " (" + run.userPause.state + ")"
           : " · no user pause") +
-        (run.blockedReason ? " · blocked: " + run.blockedReason.slice(0, 180) : ""),
+        (run.blockedReason ? " · blocked: " + sanitize(run.blockedReason, 180) : ""),
+      "selector: " + recovery.kind +
+        (recovery.rowRef ? " row " + recovery.rowRef : "") +
+        (recovery.reason ? " — " + sanitize(recovery.reason, 160) : ""),
       "owner: " +
-        (child && child.phase !== "idle" && child.phase !== "disposed"
-          ? "Builder " + child.phase + " on row " + (child.ref ?? "?") +
-            (child.attemptId ? " attempt " + child.attemptId : "") +
-            (child.sessionId ? " session " + child.sessionId : "") +
-            (child.pausePending ? " (pause pending)" : "")
+        (liveOwner
+          ? "Builder " + liveOwner.phase + " on row " + (liveOwner.ref ?? "?") +
+            (liveOwner.attemptId ? " attempt " + liveOwner.attemptId : "") +
+            (liveOwner.sessionId ? " session " + liveOwner.sessionId : "") +
+            (liveOwner.pausePending ? " (pause pending)" : "")
           : "parent (no live Builder)") +
-        " · custody " + (custodyHeld ? "parent mutation active" : "free"),
+        " · confidence: " + ownerConfidence +
+        " · custody " + (custodyFence.held(parentCustodyScope()) ? "parent mutation active" : "free"),
       "row: " +
         (currentRow
           ? currentRow.ref + " revision " + currentRow.revision +
-            " · latest attempt " + (latest?.attemptId ?? "none") +
-            " · outcome " + (latest?.outcome ?? "none") +
+            " · latest attempt " + attemptText(latest) +
+            " · previous attempt " + attemptText(previous) +
             " · budget " +
             (budget
               ? budget.unknown
-                ? "unknown"
+                ? "unknown (migrated history)"
                 : budget.used + "/" + budget.max + " (" + budget.remaining + " left)"
-              : "unknown")
+              : "unavailable")
           : "none selected"),
-      "child TODOs: " +
-        (childTodos.length > 0
-          ? childTodos.filter((item) => item.completed).length + "/" + childTodos.length + " done"
-          : "none captured"),
+      "unfinished TODOs: " +
+        (todoSource
+          ? `${todoSource.source} (${todoSource.age}): ${
+              todoSource.items.length > 0
+                ? todoSource.items.join("; ")
+                : "0 open items in snapshot"
+            }`
+          : "unavailable (no live child snapshot or saved attempt TODO list)"),
+      "last successful edits: " +
+        (evidence
+          ? successfulEdits.length > 0
+            ? successfulEdits.join("; ")
+            : "0 observed edits in this attempt (unknown changes remain possible)"
+          : "unavailable (no retained attempt evidence)"),
+      "last successful checks: " +
+        (evidence
+          ? successfulChecks.length > 0
+            ? successfulChecks.join("; ")
+            : "0 successful checks observed in this attempt"
+          : "unavailable (no retained attempt evidence)"),
       "holds: " +
         (holds.length > 0
           ? holds
@@ -45115,26 +46148,33 @@ export default function workflowExtension(
               )
               .join(" | ")
           : "none"),
-      "open reports: " +
+      "open matching reports: " +
         (openReports.length > 0
-          ? openReports
-              .map((row) => row.ref + (row.ref === run.currentRef ? " (current)" : ""))
-              .join(", ")
+          ? openReports.map((row) => row.ref + (row.ref === run.currentRef ? " (current)" : "")).join(", ")
           : "none"),
       "eligible dispatch: " + (eligible ? eligible.ref : "none"),
       "parent pending instructions: " + pendingInstructions.length +
         (pendingInstructions.length > 0
-          ? " (" + pendingInstructions.map((item) => item.id).join(", ") + ")"
+          ? " — " + pendingInstructions.map((item) => sanitize(item.text, 160)).join(" | ")
           : ""),
-      "next allowed action: " + nextAction.kind + " — " + nextAction.text.slice(0, 500),
+      "next allowed action: " + nextAction.kind + " — " + sanitize(nextAction.text, 500),
+      "local recovery: " + providerLocalControlLine(providerRunFacts()),
+      ...providerStatusLines(),
+      ...(lastRefusalFromEvidence
+        ? ["last evidence refusal: " + sanitize(`${lastRefusalFromEvidence.check}: ${lastRefusalFromEvidence.reason}`, 220)]
+        : []),
       ...(currentRow?.lastReport
-        ? ["last report (row " + currentRow.ref + "): " + currentRow.lastReport.slice(0, 900)]
+        ? [
+            `last report (attempt ${reportAttempt}${reportMatches ? ", current" : ", HISTORICAL — NOT the latest attempt's completion report"}): ` +
+              sanitize(currentRow.lastReport, 900),
+          ]
         : []),
       ...(lastOrchestratorRefusal
-        ? ["last refusal: " + (lastOrchestratorRefusal.code ?? "state") + " — " + lastOrchestratorRefusal.text]
+        ? ["last refusal: " + (lastOrchestratorRefusal.code ?? "state") + " — " + sanitize(lastOrchestratorRefusal.text, 400)]
         : []),
+      "fresh-read rule: before consequential recovery, re-read orchestrator_status if this context may be out of date; honor the user's specific prerequisites.",
     ];
-    return lines.join("\n");
+    return lines.join("\n").slice(0, 12_000);
   }
 
   function orchestratorInstructionId(input: {
@@ -45709,6 +46749,7 @@ export default function workflowExtension(
       mode: () => workflowMode,
       maxAttemptsPerRow: () =>
         orchestratorLimitsFor(currentSessionCtx).config.maxAttemptsPerRow,
+      providerStatusLines: () => providerStatusLines(),
       beginStop: (source) => {
         if (!orchestratorRun) return undefined;
         const intentId = `stop-${orchestratorRun.runId}-${Date.now().toString(36)}`;

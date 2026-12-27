@@ -199,6 +199,18 @@ export class WorkflowTabEditor extends CustomEditor {
     else this.syncTicker();
   }
 
+  /**
+   * True when the host's indicator owns the top border (retry, compaction,
+   * branch summary, or an older indicator whose kind cannot be distinguished).
+   * Guidance is then routed to the existing secondary widget instead of
+   * overwriting the host's own status.
+   */
+  hostOwnsBorderIndicator(): boolean {
+    if (!this.hostIndicator) return false;
+    const kind = (this.hostIndicator as unknown as { kind?: unknown }).kind;
+    return kind !== "working";
+  }
+
   /** Repaint after a projected activity/state change. */
   refreshStatus(): void {
     const activity = this.readActivity();
@@ -262,6 +274,11 @@ export class WorkflowTabEditor extends CustomEditor {
     width: number,
     hiddenLineCount: number,
   ): string {
+    // Preserve native retry, compaction, branch-summary and Review indicators
+    // by delegating whenever the host owns the border indicator.
+    if (this.hostOwnsBorderIndicator()) {
+      return super.renderTopBorder(width, hiddenLineCount);
+    }
     const activity = this.readActivity();
     if (!activity || !activity.line) {
       return super.renderTopBorder(width, hiddenLineCount);
@@ -308,7 +325,12 @@ export class WorkflowTabEditor extends CustomEditor {
   private statusGlyph(activity: WorkflowEditorActivity): string {
     if (activity.busy) {
       if (this.hostIndicator) {
-        return this.hostIndicator.renderSpinnerInBorder(4).trimEnd();
+        try {
+          const rendered = this.hostIndicator.renderSpinnerInBorder(4).trimEnd();
+          if (rendered) return rendered;
+        } catch {
+          /* fall back to the editor's own frame */
+        }
       }
       return SPINNER_FRAMES[this.frame % SPINNER_FRAMES.length] ?? "⠋";
     }

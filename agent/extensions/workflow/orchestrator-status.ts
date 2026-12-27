@@ -56,6 +56,10 @@ import { MAX_KICKOFF_CHARS } from "./orchestrator-child-contract.ts";
 import { childContractKey } from "./orchestrator-child-contract.ts";
 import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
 import { summarizeChildTodos } from "./orchestrator-report.ts";
+import {
+  rowHasCurrentReport,
+  selectOrchestratorRecovery,
+} from "./orchestrator-recovery.ts";
 
 /** The default status stays readable; every line below is additionally bounded. */
 export const STATUS_MAX_CHARS = 12_000;
@@ -186,7 +190,13 @@ function describeEvaluationRemaining(
 }
 
 function reportUnreviewed(row: OrchestratorRunRow): boolean {
-  return row.lastReport !== undefined && row.acceptance.status !== ACCEPTED;
+  return (
+    row.acceptance.status !== ACCEPTED &&
+    (rowHasCurrentReport(row) ||
+      (row.attemptsUnknown === true &&
+        row.attempts.length === 0 &&
+        row.lastReport !== undefined))
+  );
 }
 
 function currentOwnerLabel(
@@ -375,6 +385,7 @@ export function selectNextAction(
     };
   }
   const current = run.currentRef ? runRow(run, run.currentRef) : undefined;
+  const recovery = selectOrchestratorRecovery(input);
   if (
     run.phase === "stopping" ||
     run.phaseUnsupported !== undefined ||
@@ -395,9 +406,12 @@ export function selectNextAction(
     const boundary =
       currentRow &&
       currentRow.hold === undefined &&
+      recovery.reportMatches &&
       reportUnreviewed(currentRow)
         ? ` A matching report is recorded on row ${currentRow.ref} (attempt ${latestAttempt(currentRow)?.attemptId ?? "none"}); resume reconciles and delivers its decision to the parent for review before any new round.`
-        : "";
+        : recovery.kind === "released_abort"
+          ? ` The released abort has no warm route; an explicit continuation may reconcile evidence and perform one capped fresh retry when authorized.`
+          : "";
     return {
       kind: "operator_resume",
       ...(run.currentRef ? { rowRef: run.currentRef } : {}),
@@ -544,7 +558,68 @@ export function selectNextAction(
     };
   }
 
-  // No owned child from here on.
+  // No owned child from here on. Exact identity decides which attempt owns
+  // the displayed report before any accept/continue/retry hint is produced.
+  if (recovery.kind === "identity_mismatch") {
+    const row = recovery.rowRef ? runRow(run, recovery.rowRef) : undefined;
+    const identityBits = [
+      recovery.reportAttemptId
+        ? `report attempt ${recovery.reportAttemptId}`
+        : "no matching report attempt",
+      recovery.attemptId
+        ? `latest attempt ${recovery.attemptId}`
+        : "no latest attempt",
+    ].join(", ");
+    return {
+      kind: "escalate",
+      ...(row ? { rowRef: row.ref } : {}),
+      text: `Row ${recovery.rowRef ?? "?"} has a displayed report that does not match the current attempt identity (${identityBits}). ${recovery.reason ? `Reason: ${oneLine(recovery.reason, 180)}. ` : ""}Do not accept or continue the old text as the latest attempt's report. Inspect orchestrator_status with the exact row/attempt ids, then reconcile or use a permitted fresh retry.`,
+    };
+  }
+  if (recovery.kind === "lost_owner") {
+    const row = recovery.rowRef ? runRow(run, recovery.rowRef) : undefined;
+    const budget = row ? budgetOf(row, input.maxAttemptsPerRow) : undefined;
+    if (row && budget?.state !== "ok") {
+      return {
+        kind: "escalate",
+        rowRef: row.ref,
+        text: `Row ${row.ref}'s latest attempt is recorded as running but no child owns the session (reload/interruption), and no further round can start (${budget?.unknown ? "UNKNOWN work-round history" : "work-round cap reached"}). Inspect the retained evidence and reconcile before acting; do not dispatch blindly.`,
+      };
+    }
+    return {
+      kind: "escalate",
+      ...(recovery.rowRef ? { rowRef: recovery.rowRef } : {}),
+      text: `Row ${recovery.rowRef ?? "?"}'s latest attempt is recorded as running but no child owns the session (reload/interruption). Reconcile the run record (orchestrator_status with rowRef ${recovery.rowRef ?? "?"}${recovery.attemptId ? ` and attemptId ${recovery.attemptId}` : ""}) or retry fresh if its budget allows; do not dispatch another row blindly.`,
+    };
+  }
+  if (recovery.kind === "released_abort" || recovery.kind === "released_failure") {
+    const row = recovery.rowRef ? runRow(run, recovery.rowRef) : current;
+    if (row) {
+      const latest = latestAttempt(row);
+      const budget = budgetOf(row, input.maxAttemptsPerRow);
+      if (budget.state !== "ok") {
+        return {
+          kind: "escalate",
+          rowRef: row.ref,
+          text: `Row ${row.ref}'s last round ${latest?.outcome ?? recovery.kind} and ${
+            budget.unknown
+              ? "its work-round history is UNKNOWN"
+              : `it is at its ${budget.max}-round cap (${describeRoundHistory(budget)})`
+          }. Inspect the failure/evidence (orchestrator_status with rowRef ${row.ref}${latest ? ` and attemptId ${latest.attemptId}` : ""}), then decide with the user instead of silently starting another round. ${ATTEMPT_CAP_AUDIT_HINT}`,
+        };
+      }
+      return {
+        kind: "retry",
+        rowRef: row.ref,
+        text: `Row ${row.ref}'s latest round ${latest?.outcome ?? recovery.kind}${
+          latest?.reason ? ` (${oneLine(latest.reason, 180)})` : ""
+        }. A failed/aborted round has no warm completion report to accept or continue; separate any older row report from this attempt, then ${retryText(
+          row,
+          budget,
+        )} with an amended instruction when the remaining work is in scope.`,
+      };
+    }
+  }
   const reportRow = pickReportRow();
   if (reportRow) {
     const heldReport = heldAction(reportRow);

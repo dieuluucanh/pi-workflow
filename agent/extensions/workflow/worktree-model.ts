@@ -50,6 +50,7 @@ export type WorktreeNodeStatus =
   | "starting"
   | "running"
   | "paused"
+  | "waiting"
   | "reported"
   | "accepted"
   | "failed"
@@ -85,6 +86,7 @@ export const WORKTREE_STATUSES: readonly WorktreeNodeStatus[] = [
   "starting",
   "running",
   "paused",
+  "waiting",
   "reported",
   "accepted",
   "failed",
@@ -491,6 +493,11 @@ export function isLiveStatus(status: WorktreeNodeStatus): boolean {
   );
 }
 
+/** A recoverable provider wait is neither terminal nor a busy/live clock. */
+export function isRecoverableWaitStatus(status: WorktreeNodeStatus): boolean {
+  return status === "waiting";
+}
+
 /** A compact, terminal-safe glyph for the tree and the widget. */
 export function statusGlyph(status: WorktreeNodeStatus): string {
   switch (status) {
@@ -500,6 +507,8 @@ export function statusGlyph(status: WorktreeNodeStatus): string {
       return "◐";
     case "paused":
       return "⏸";
+    case "waiting":
+      return "◍";
     case "reported":
       return "●";
     case "accepted":

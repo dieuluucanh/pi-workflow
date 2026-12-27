@@ -32,9 +32,9 @@ function input(
 }
 
 /** The widest line the border may ever render, in visible columns. */
-const MAX_LINE = 96;
+const MAX_LINE = 120;
 /** The narrow-terminal fallback must stay useful on a ~30-column border. */
-const MAX_COMPACT = 30;
+const MAX_COMPACT = 40;
 /** Recovery copy keeps its command guidance, so it gets a slightly wider bound. */
 const MAX_RECOVERY_COMPACT = 40;
 
@@ -70,9 +70,9 @@ test("starting shows only the phase and the real pause/abort commands", () => {
   assert.equal(activity.esc, "pause");
   assert.equal(
     activity.line,
-    "Starting… · ESC or /orchestrator pause (Pause run) · /orchestrator abort to stop",
+    "Builder starting · ESC or /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Starting…");
+  assert.equal(activity.compact, "Builder starting");
   assert.doesNotMatch(activity.line, /orchestrator-retry/);
 });
 
@@ -96,9 +96,9 @@ test("running names the phase and the controls, never the tool", () => {
   assert.equal(activity.esc, "pause");
   assert.equal(
     activity.line,
-    "Working · ESC or /orchestrator pause (Pause run) · /orchestrator abort to stop",
+    "Builder working · ESC or /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Working · ESC to pause run");
+  assert.equal(activity.compact, "Builder working");
 });
 
 test("a wider host without the editor route omits the ESC hint", () => {
@@ -115,7 +115,7 @@ test("a wider host without the editor route omits the ESC hint", () => {
   assert.doesNotMatch(activity.line, /ESC/);
   assert.equal(
     activity.line,
-    "Working · /orchestrator pause (Pause run) · /orchestrator abort to stop",
+    "Builder working · /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
 });
 
@@ -133,9 +133,9 @@ test("provider retry is still Working, not a failure", () => {
   assert.equal(activity.busy, true);
   assert.equal(
     activity.line,
-    "Working · retrying… · /orchestrator pause (Pause run) · /orchestrator abort to stop",
+    "Builder retrying… · /orchestrator pause (Pause run) · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Working · retrying…");
+  assert.equal(activity.compact, "Builder retrying…");
   assert.doesNotMatch(activity.line, /blocked|failed/i);
 });
 
@@ -154,9 +154,9 @@ test("a forwarded dialog is waiting, not Working with an Esc pause", () => {
   assert.ok(activity);
   assert.equal(
     activity.line,
-    "Waiting · answer the dialog · /orchestrator abort to stop",
+    "Builder waiting · answer the dialog · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Waiting · answer the dialog");
+  assert.equal(activity.compact, "Builder waiting");
   assert.equal(activity.esc, "swallow");
   assert.doesNotMatch(activity.line, /ESC/);
 });
@@ -179,9 +179,9 @@ test("a warm pause advertises resume and consumes Esc", () => {
   assert.equal(activity.esc, "swallow");
   assert.equal(
     activity.line,
-    "Paused · Resume run (/orchestrator resume) · /orchestrator abort to stop",
+    "Orchestrator ready · Builder paused · Resume run (/orchestrator resume) · /orchestrator abort to stop",
   );
-  assert.equal(activity.compact, "Paused · Resume run");
+  assert.equal(activity.compact, "Orchestrator ready · Builder paused");
   assert.doesNotMatch(activity.line, /ESC/);
 });
 
@@ -202,8 +202,8 @@ test("a pause still settling is Pausing, never a second pause", () => {
   assert.equal(activity.paused, false);
   assert.equal(activity.busy, false);
   assert.equal(activity.esc, "swallow");
-  assert.equal(activity.line, "Pausing… · /orchestrator abort to stop");
-  assert.equal(activity.compact, "Pausing…");
+  assert.equal(activity.line, "Builder pausing… · /orchestrator abort to stop");
+  assert.equal(activity.compact, "Builder pausing…");
   assert.doesNotMatch(activity.line, /ESC/);
 });
 
@@ -221,8 +221,8 @@ test("verifying is guidance-only and consumes Esc", () => {
   );
   assert.ok(activity);
   assert.equal(activity.esc, "swallow");
-  assert.equal(activity.line, "Verifying · /orchestrator abort to stop");
-  assert.equal(activity.compact, "Verifying");
+  assert.equal(activity.line, "Builder verifying · /orchestrator abort to stop");
+  assert.equal(activity.compact, "Builder verifying");
   assert.doesNotMatch(activity.line, /\/orchestrator pause|orchestrator-pause|ESC/);
 });
 
@@ -234,15 +234,15 @@ test("blocked and paused runs without a warm child offer recovery, not Working",
   assert.ok(blocked);
   assert.equal(blocked.busy, false);
   assert.equal(blocked.esc, "pass");
-  assert.match(blocked.line, /Run blocked — check failed in row 3/);
-  assert.match(blocked.line, /\/orchestrator retry/);
+  assert.match(blocked.line, /Orchestrator ready · Builder blocked — check failed in row 3/);
+  assert.match(blocked.line, /ask me to continue/);
 
   const paused = orchestratorActivity({ runPhase: "paused" });
   assert.ok(paused);
   assert.equal(paused.busy, false);
   assert.equal(paused.paused, false);
   assert.equal(paused.esc, "pass");
-  assert.match(paused.line, /Run paused/);
+  assert.match(paused.line, /Orchestrator ready · Run paused/);
   assert.match(paused.line, /\/orchestrator retry/);
 });
 
@@ -317,7 +317,6 @@ test("no border line can echo the last tool, command or row counter", () => {
     const activity = orchestratorActivity(input(leaky, { escAvailable }));
     assert.ok(activity);
     for (const text of [activity.line, activity.compact]) {
-      assert.doesNotMatch(text, /Builder/, text);
       assert.doesNotMatch(text, /\d+\s*\/\s*\d+/, text);
       assert.doesNotMatch(
         text,
@@ -409,14 +408,14 @@ test("activity: a busy parent prefixes only the retained report line", () => {
   assert.ok(active);
   assert.equal(
     active.line,
-    "Working · Report ready · warm child retained · Resume run (/orchestrator resume) · /orchestrator retry starts a fresh child",
+    "Orchestrator working · Report ready · warm child retained · Resume run (/orchestrator resume) · /orchestrator retry starts a fresh child",
   );
-  assert.equal(active.compact, "Working · Report ready · warm");
+  assert.equal(active.compact, "Orchestrator working · Report ready");
   assert.equal(active.busy, true);
   assert.equal(active.paused, false);
   assert.equal(active.esc, "swallow");
-  assert.ok(active.line.length <= 140, `${active.line.length} > 140`);
-  assert.ok(active.compact.length <= MAX_COMPACT);
+  assert.ok(active.line.length <= 160, `${active.line.length} > 160`);
+  assert.ok(active.compact.length <= 40);
 
   // The idle variant is unchanged, byte for byte.
   const idle = orchestratorActivity({
@@ -426,9 +425,9 @@ test("activity: a busy parent prefixes only the retained report line", () => {
   assert.ok(idle);
   assert.equal(
     idle.line,
-    "Report ready · warm child retained · Resume run (/orchestrator resume) · /orchestrator retry starts a fresh child",
+    "Orchestrator ready · Report ready · warm child retained · Resume run (/orchestrator resume) · /orchestrator retry starts a fresh child",
   );
-  assert.equal(idle.compact, "Report ready · warm");
+  assert.equal(idle.compact, "Orchestrator ready · Report ready");
   assert.equal(idle.busy, false);
 
   // Esc ownership is identical: the child still owns the repeated press.
@@ -443,7 +442,7 @@ test("activity: a busy parent prefixes only the retained report line", () => {
   );
 });
 
-test("activity: a busy parent leaves every non-report branch untouched", () => {
+test("activity: the root actor changes on every branch while execution invariants stay put", () => {
   const cases: Array<{
     name: string;
     input: OrchestratorActivityInput;
@@ -488,11 +487,117 @@ test("activity: a busy parent leaves every non-report branch untouched", () => {
 
   for (const { name, input: base } of cases) {
     const idle = orchestratorActivity(base);
-    const busy = orchestratorActivity({ ...base, parentWorking: true });
+    const busy = orchestratorActivity({ ...base, rootActivity: "working" });
     assert.ok(idle, `${name}: idle activity`);
-    assert.ok(busy, `${name}: busy activity`);
-    assert.deepEqual(busy, idle, `${name} must not change while the parent works`);
+    assert.ok(busy, `${name}: active activity`);
+    assert.notEqual(busy.line, idle.line, `${name}: root activity must be visible`);
+    assert.match(busy.line, /^Orchestrator (working|answering) · /, name);
+    assert.equal(busy.busy, true, `${name}: root activity drives the spinner`);
+    assert.equal(busy.esc, idle.esc, `${name}: Esc ownership is independent`);
+    assert.equal(busy.paused, idle.paused, `${name}: work pause state is independent`);
+    assert.equal(busy.line.includes("Stop") || busy.line.includes("stopping") || busy.line.includes("Stopping"), idle.line.includes("Stop") || idle.line.includes("stopping") || idle.line.includes("Stopping"), `${name}: stop warning stays visible`);
   }
+});
+
+test("incident fixtures: A aborted and B warm-paused both show the root actor", () => {
+  // Synthetic P217 relationship: released after abort, run paused, no live child.
+  const aAbort: OrchestratorActivityInput = {
+    runPhase: "paused",
+    blockedReason: "Aborted: user abort",
+    escAvailable: true,
+  };
+  const aIdle = orchestratorActivity(aAbort);
+  assert.ok(aIdle);
+  assert.match(aIdle.line, /^Orchestrator ready · Builder aborted/);
+  assert.match(aIdle.line, /continue/);
+  assert.doesNotMatch(aIdle.line, /Run blocked/);
+  assert.equal(aIdle.esc, "pass");
+  assert.equal(aIdle.busy, false);
+
+  const aActive = orchestratorActivity({ ...aAbort, rootActivity: "working" });
+  assert.ok(aActive);
+  assert.match(aActive.line, /^Orchestrator working · Builder aborted/);
+  assert.equal(aActive.busy, true);
+  assert.equal(aActive.esc, "pass", "an active parent still owns Esc for native interrupt");
+
+  // Synthetic P261 relationship: B paused warm while the row still carries A's
+  // old report; the old report must not label B as reported.
+  const bPause: OrchestratorActivityInput = {
+    runPhase: "paused",
+    child: { phase: "paused", pausePending: false } as never,
+    escAvailable: true,
+  };
+  const bIdle = orchestratorActivity(bPause);
+  assert.ok(bIdle);
+  assert.match(bIdle.line, /^Orchestrator ready · Builder paused/);
+  assert.match(bIdle.line, /\/orchestrator resume/);
+  assert.equal(bIdle.paused, true);
+  assert.equal(bIdle.esc, "swallow");
+  assert.equal(bIdle.busy, false);
+
+  const bActive = orchestratorActivity({ ...bPause, rootActivity: "working" });
+  assert.ok(bActive);
+  assert.match(bActive.line, /^Orchestrator working · Builder paused/);
+  assert.equal(bActive.busy, true);
+  assert.equal(bActive.paused, true);
+  assert.equal(bActive.esc, "swallow", "a warm paused Builder still consumes repeated Esc");
+});
+
+test("provider outage display separates parent unavailability from live Builder work", () => {
+  const parentDown = orchestratorActivity({
+    runPhase: "running",
+    child: { phase: "running" } as never,
+    rootActivity: "unavailable",
+  });
+  assert.ok(parentDown);
+  assert.match(parentDown.line, /^Parent unavailable · Builder running/);
+  assert.equal(parentDown.busy, true, "the live Builder still drives the spinner");
+  assert.equal(parentDown.esc, "pause");
+
+  const shared = orchestratorActivity({
+    runPhase: "interrupted",
+    blockedReason: "provider retry budget exhausted",
+    providerOutage: {
+      shared: true,
+      status: 503,
+      rowRef: "1",
+      roundsUsed: 3,
+      roundsMax: 5,
+      lastProductiveRound: 1,
+    },
+  });
+  assert.ok(shared);
+  assert.match(shared.line, /^Provider unavailable \(503\) · Row 1 interrupted · No Builder running/);
+  assert.match(shared.line, /3\/5 rounds used/);
+  assert.match(shared.line, /Last work in round 1/);
+  assert.match(shared.line, /Use \/orchestrator status for recovery/);
+  assert.equal(shared.compact, "Provider unavailable (503) · Row 1 interrupted · No Builder running");
+  assert.equal(shared.busy, false);
+  assert.equal(shared.esc, "pass");
+  assert.doesNotMatch(shared.line, /Run blocked/);
+});
+
+test("root interruption and failure are truthful and preserve the child state", () => {
+  const paused = orchestratorActivity({
+    runPhase: "paused",
+    child: { phase: "paused" } as never,
+    rootActivity: "interrupted",
+  });
+  assert.ok(paused);
+  assert.match(paused.line, /^Parent reply interrupted · Builder paused/);
+  assert.equal(paused.busy, false);
+  assert.equal(paused.paused, true);
+  assert.equal(paused.esc, "swallow");
+
+  const failed = orchestratorActivity({
+    runPhase: "paused",
+    child: { phase: "paused" } as never,
+    rootActivity: "failed",
+  });
+  assert.ok(failed);
+  assert.match(failed.line, /^Parent request failed · Builder paused/);
+  assert.equal(failed.busy, false);
+  assert.equal(failed.paused, true);
 });
 
 test("activity: a busy parent with no guidance adds no Working line", () => {
@@ -525,7 +630,7 @@ test("activity: an unproven stop is never rendered as Working or idle", () => {
     }),
   );
   assert.ok(stopping);
-  assert.match(stopping.line, /Stopping — reconciliation required/);
+  assert.match(stopping.line, /Stop pending · reconciliation required/);
   assert.equal(stopping.busy, false);
 
   const interrupted = orchestratorActivity(
@@ -535,7 +640,7 @@ test("activity: an unproven stop is never rendered as Working or idle", () => {
     }),
   );
   assert.ok(interrupted);
-  assert.match(interrupted.line, /Stopping/);
+  assert.match(interrupted.line, /Stop pending/);
 });
 
 test("activity: a held row names the resume command, never a retry", () => {

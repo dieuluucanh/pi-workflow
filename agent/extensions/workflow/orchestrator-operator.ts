@@ -109,6 +109,8 @@ export interface OperatorRuntimePorts {
   todos?: () => OperatorTodoRow[];
   /** The live per-row work-round limit, so the operator reads the SAME cap. */
   maxAttemptsPerRow?: () => number;
+  /** Local provider/model/outage facts (zero network calls). */
+  providerStatusLines?: () => string[];
   now?: () => number;
   /** The live in-process child, when one exists. */
   child?: () => OperatorChildSnapshot | undefined;
@@ -402,10 +404,11 @@ export function createOperatorRuntime(ports: OperatorRuntimePorts): OperatorRunt
               ...(line ? [line] : []),
               ...(child?.phase === "reported"
                 ? [
-                    "report ready · /orchestrator resume continues the warm session (new round) · /orchestrator retry starts a fresh child · parent accepts with orchestrator_accept",
+                    "report ready · warm session retained · /orchestrator resume reconciles the boundary decision (no new round) · /orchestrator retry starts a fresh child · parent accepts with orchestrator_accept",
                   ]
                 : []),
               ...(run.blockedReason ? [`blocked: ${run.blockedReason}`] : []),
+              ...(ports.providerStatusLines?.() ?? []),
               ...(currentRow?.lastReport
                 ? [
                     `report (row ${currentRow.ref}):`,

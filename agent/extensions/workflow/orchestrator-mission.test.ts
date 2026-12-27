@@ -22,6 +22,16 @@ test("the mission remains valid without a multi-root set", () => {
   assert.match(text, /orchestrator_start/);
 });
 
+test("the mission requires prerequisites, a fresh state read and truthful pause/resume semantics", () => {
+  const text = buildOrchestratorMission({ phase: "paused", runId: "r1" });
+  assert.match(text, /prerequisites literally/i);
+  assert.match(text, /generic \"pls continue\" does not waive a specific earlier condition/i);
+  assert.match(text, /fresh orchestrator_status read/i);
+  assert.match(text, /warm paused→resume and a boundary-decision reconcile consume NO round/i);
+  assert.match(text, /resume never unconditionally starts a repair round and never clears a held row/i);
+  assert.match(text, /A released abort has no warm route/i);
+});
+
 test("the mission describes the dispatcher contract, not the frozen engine", () => {
   const text = buildOrchestratorMission({ phase: "idle" });
   assert.match(text, /one row is one repository root/i);

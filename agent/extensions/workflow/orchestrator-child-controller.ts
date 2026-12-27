@@ -614,10 +614,20 @@ export function createOrchestratorChildController(
   let observedCommands: ObservedCommand[] = [];
   /** Successful write/edit calls, so a plain root still has audited mutations. */
   let observedMutations: ObservedMutation[] = [];
+  /** All observed mutation outcomes, including ones omitted by retention. */
+  let observedMutationTotal = 0;
+  /** Started write/edit calls, keyed by host call identity. */
+  let pendingMutations: Array<{ key: string; tool: string; path: string }> = [];
+  /** Duplicate end events for a real call identity never double-count. */
+  const seenMutationEnds = new Set<string>();
   /** Monotonic fallback identity for an event without a toolCallId. */
   let commandSequence = 0;
+  let mutationSequence = 0;
+  const MAX_RETAINED_MUTATIONS = 100;
   let toolCalls = 0;
   let summary = "";
+  /** Final assistant error observed without a following retry event. */
+  let terminalProviderError: string | undefined;
   let startedAt = 0;
   /** Activity watch for the current round; canceled on pause/settle. */
   let stallWatch: StallWatch | undefined;
@@ -848,10 +858,10 @@ export function createOrchestratorChildController(
       },
       mutations,
       mutationRetention: {
-        observed: mutations.length,
+        observed: observedMutationTotal,
         retained: mutations.length,
-        omitted: 0,
-        truncated: false,
+        omitted: Math.max(0, observedMutationTotal - mutations.length),
+        truncated: observedMutationTotal > mutations.length,
       },
       skipped: retainedSkipped.checks,
       skippedRetention: {
@@ -867,8 +877,32 @@ export function createOrchestratorChildController(
     pendingCommands = [];
     observedCommands = [];
     observedMutations = [];
+    observedMutationTotal = 0;
+    pendingMutations = [];
+    seenMutationEnds.clear();
     policyRefusalFacts = [];
+    terminalProviderError = undefined;
     commandSequence = 0;
+    mutationSequence = 0;
+  };
+
+  const mutationPathFromArgs = (rawArgs: unknown): string => {
+    if (!rawArgs || typeof rawArgs !== "object") return "";
+    const args = rawArgs as Record<string, unknown>;
+    const raw = args.path ?? args.file ?? args.filePath ?? args.file_path;
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+
+  /** Remember a started write/edit call; its end may omit arguments. */
+  const noteMutationStart = (event: Record<string, unknown>): void => {
+    const tool = typeof event.toolName === "string" ? event.toolName : "";
+    if (tool !== "write" && tool !== "edit") return;
+    const path = mutationPathFromArgs(event.args);
+    if (!path) return;
+    const callId = typeof event.toolCallId === "string" ? event.toolCallId.trim() : "";
+    mutationSequence += 1;
+    const key = callId || `${tool}@${mutationSequence}`;
+    pendingMutations.push({ key, tool, path });
   };
 
   /** Remember a started shell call so its end can be matched by identity. */
@@ -911,8 +945,37 @@ export function createOrchestratorChildController(
       observedCommands.push(commandFromEnd(entry.pending, event, now()));
       return;
     }
-    const mutation = mutationFromEnd(event, now());
-    if (mutation) observedMutations.push(mutation);
+    if (tool !== "write" && tool !== "edit") return;
+    const callId = typeof event.toolCallId === "string" ? event.toolCallId.trim() : "";
+    if (callId && seenMutationEnds.has(callId)) return;
+    let index = -1;
+    if (callId) {
+      index = pendingMutations.findIndex((entry) => entry.key === callId);
+    }
+    if (index < 0) {
+      for (let cursor = pendingMutations.length - 1; cursor >= 0; cursor -= 1) {
+        if (pendingMutations[cursor]?.tool === tool) {
+          index = cursor;
+          break;
+        }
+      }
+    }
+    const pending = index >= 0 ? pendingMutations.splice(index, 1)[0] : undefined;
+    const endPath = mutationPathFromArgs(event.args);
+    const path = endPath || pending?.path || "";
+    if (callId) seenMutationEnds.add(callId);
+    // A blocked/errored/cancelled call is not a successful mutation. A path
+    // from neither end arguments nor a matching start stays unproved unknown.
+    const mutation = mutationFromEnd(
+      { ...event, ...(path ? { args: { path } } : {}) },
+      now(),
+    );
+    if (!mutation) return;
+    observedMutations.push(mutation);
+    observedMutationTotal += 1;
+    if (observedMutations.length > MAX_RETAINED_MUTATIONS) {
+      observedMutations.splice(0, observedMutations.length - MAX_RETAINED_MUTATIONS);
+    }
   };
 
   /** Remember a refusal without letting a retry loop unbounded the list. */
@@ -1352,6 +1415,7 @@ export function createOrchestratorChildController(
         }
       }
       noteCommandStart(event);
+      noteMutationStart(event);
       if (toolCalls > maxToolCalls) {
         expectedAbort = "abort";
         void child.abort();
@@ -1403,7 +1467,35 @@ export function createOrchestratorChildController(
       }
       return;
     }
+    if (type === "message_end") {
+      const message = event.message as Record<string, unknown> | undefined;
+      if (message?.role === "assistant") {
+        const stopReason = typeof message.stopReason === "string" ? message.stopReason : "";
+        if (stopReason === "error") {
+          terminalProviderError =
+            typeof message.errorMessage === "string" && message.errorMessage.trim()
+              ? message.errorMessage
+              : "provider error";
+        } else if (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") {
+          terminalProviderError = undefined;
+        }
+      }
+      return;
+    }
     if (type === "agent_end") {
+      const messages = Array.isArray(event.messages)
+        ? (event.messages as Array<Record<string, unknown>>)
+        : [];
+      const lastAssistant = [...messages].reverse().find((m) => m?.role === "assistant");
+      const stopReason = typeof lastAssistant?.stopReason === "string" ? lastAssistant.stopReason : "";
+      if (stopReason === "error") {
+        terminalProviderError =
+          typeof lastAssistant?.errorMessage === "string" && lastAssistant.errorMessage.trim()
+            ? lastAssistant.errorMessage
+            : terminalProviderError ?? "provider error";
+      } else if (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") {
+        terminalProviderError = undefined;
+      }
       const text = assistantText(event.messages);
       if (text) summary = text;
       lastProgressAt = now();
@@ -1427,6 +1519,17 @@ export function createOrchestratorChildController(
       }
       if (expectedAbort !== undefined) {
         expectedAbort = undefined;
+        return;
+      }
+      // An error-only assistant message followed by settlement (hosts without
+      // auto_retry_end, or a non-retryable error) must fail exactly once, not
+      // become a settled completion report.
+      if (terminalProviderError) {
+        expectedAbort = "abort";
+        release();
+        fail(`provider error: ${terminalProviderError.slice(0, 400)}`, {
+          kind: "provider",
+        });
         return;
       }
       finish();
@@ -1468,6 +1571,7 @@ export function createOrchestratorChildController(
       }
       publish({ retrying: false });
       if (event.success !== false) {
+        terminalProviderError = undefined;
         // The retry event itself is activity; the watch already renewed above.
         return;
       }

@@ -31,6 +31,7 @@ import {
   orchestratorChildReported,
 } from "./orchestrator-child-controller.ts";
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import { orchestratorBlockedLabel } from "./orchestrator-activity.ts";
 import {
   COMPOSER_CONTROL_KIND,
   COMPOSER_CONTROL_SLOT,
@@ -149,6 +150,11 @@ export interface WorkflowContributionInput {
     };
     /** Which TODO panel the pinned widget shows; display-only. */
     view?: "auto" | "parent" | "child";
+    /** Local provider outage facts shared with the composer/footer. */
+    providerOutage?: {
+      line: string;
+      local: string;
+    };
     /**
      * Whether the current child snapshot belongs to the current launch and may
      * own the TODO panel. A live-but-detached child (for example after a
@@ -595,9 +601,11 @@ export function buildWorkflowContributions(
         enabled: true,
       });
     }
+    // Resume is advertised only for a real suspended owner (user pause, a warm
+    // paused child, or a retained report). A released abort has no warm route,
+    // so it must not publish a dead Resume action.
     if (
       run.userPause ||
-      run.phase === "paused" ||
       child?.phase === "paused" ||
       orchestratorChildReported(child?.phase)
     ) {
@@ -614,29 +622,48 @@ export function buildWorkflowContributions(
         enabled: true,
       });
     }
-    if (run.blockedReason) {
+    if (run.providerOutage) {
       out.push({
-        id: "orchestrator-blocked",
+        id: "orchestrator-provider",
         kind: "status",
         slot: "status",
-        text: `blocked: ${run.blockedReason.slice(0, 160)}`,
+        text: `${run.providerOutage.line} · ${run.providerOutage.local}`.slice(0, 360),
         tone: "warning",
         order: 46,
       });
     }
-    if (childLive || run.userPause) {
-      // The user talks to ONE root session: every prompt reaches the parent.
+    if (run.blockedReason) {
+      const label = orchestratorBlockedLabel(run.blockedReason);
+      out.push({
+        id: "orchestrator-blocked",
+        kind: "status",
+        slot: "status",
+        text: `${label}: ${run.blockedReason.slice(0, 160)}`,
+        tone: "warning",
+        order: 46,
+      });
+    }
+    {
+      // The user talks to ONE root session: every prompt reaches the parent,
+      // including while a released abort is waiting for a fresh request.
+      const label = run.blockedReason
+        ? orchestratorBlockedLabel(run.blockedReason)
+        : undefined;
       const hint = run.userPause
         ? `run paused (${run.userPause.state}) — prompts still reach the parent; Resume run (/orchestrator resume) continues the exact suspended work`
         : child?.phase === "paused"
           ? "Builder paused — prompts still reach the parent; Resume run (/orchestrator resume) continues the same invocation"
           : orchestratorChildReported(child?.phase)
             ? "report ready — prompts still reach the parent; /orchestrator resume repairs on the warm session or /orchestrator retry starts fresh"
-            : child?.phase === "starting"
-              ? "Builder starting — prompts still reach the parent; nothing is forwarded automatically"
-              : child?.phase === "settling"
-                ? "Builder verifying — prompts still reach the parent; the report will wake it"
-                : "prompts reach the parent Orchestrator; only the parent's scoped steer instruction reaches the Builder";
+            : label
+              ? `${label} — prompts still reach the parent; ask me to continue`
+              : child?.phase === "starting"
+                ? "Builder starting — prompts still reach the parent; nothing is forwarded automatically"
+                : child?.phase === "settling"
+                  ? "Builder verifying — prompts still reach the parent; the report will wake it"
+                  : child?.phase === "running"
+                    ? "Builder running — prompts still reach the parent; only the parent's scoped steer instruction reaches the Builder"
+                    : "prompts reach the parent Orchestrator; only the parent's scoped steer instruction reaches the Builder";
       out.push({
         id: "orchestrator-input-hint",
         kind: "status",

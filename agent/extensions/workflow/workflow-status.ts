@@ -23,6 +23,7 @@ import {
   sanitizeStatLine,
 } from "./child-stats.ts";
 import { orchestratorChildOwned } from "./orchestrator-child-controller.ts";
+import { orchestratorBlockedLabel } from "./orchestrator-activity.ts";
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
 import { DIRECTOR_MODE_PRESENTATION } from "./workflow-mode.ts";
 
@@ -104,6 +105,11 @@ export interface WorkflowStatusInput {
       todoTotal?: number;
     };
     view?: "auto" | "parent" | "child";
+    /** Local provider outage facts shared with the composer/root view. */
+    providerOutage?: {
+      line: string;
+      local: string;
+    };
   };
   /** Director run state, when one is bound to this session. */
   director?: {
@@ -149,8 +155,18 @@ export function buildOrchestrationSegment(
   orchestration: WorkflowStatusInput["orchestration"],
 ): string {
   if (!orchestration) return "";
+  if (orchestration.providerOutage) {
+    return [orchestration.providerOutage.line, orchestration.providerOutage.local]
+      .map((part) => sanitizeStatLine(part).slice(0, 180))
+      .filter(Boolean)
+      .join(" · ");
+  }
   const blocked = orchestration.blockedReason
-    ? `blocked: ${sanitizeStatLine(orchestration.blockedReason).slice(0, 120)}`
+    ? `${orchestratorBlockedLabel(orchestration.blockedReason)}: ${sanitizeStatLine(
+        orchestration.blockedReason,
+      )
+        .replace(/^Aborted:\s*/i, "")
+        .slice(0, 120)}`
     : "";
   const runLine =
     `run ${orchestration.phase}` +

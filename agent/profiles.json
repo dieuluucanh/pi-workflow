@@ -249,43 +249,43 @@
       }
     },
     {
-      "name": "ai-z8/hy4-flash",
+      "name": "ai-z8/hy41-flash",
       "description": "",
       "roles": {
         "planner": {
           "provider": "ai-z8",
-          "id": "hy4-flash",
+          "id": "hy41-flash",
           "thinking": "high"
         },
         "explorer": {
           "provider": "ai-z8",
-          "id": "hy4-flash",
+          "id": "hy41-flash",
           "thinking": "low"
         },
         "builder": {
           "provider": "ai-z8",
-          "id": "hy4-flash",
+          "id": "hy41-flash",
           "thinking": "medium"
         },
         "reviewer": {
           "provider": "ai-z8",
-          "id": "hy4-flash",
+          "id": "hy41-flash",
           "thinking": "high"
         },
         "orchestrator": {
           "provider": "ai-z8",
-          "id": "hy4-flash",
+          "id": "hy41-flash",
           "thinking": "high"
         },
         "director": {
           "provider": "ai-z8",
-          "id": "hy4-flash",
+          "id": "hy41-flash",
           "thinking": "xhigh"
         }
       },
       "defaultModel": {
         "provider": "ai-z8",
-        "id": "muse-glimmer",
+        "id": "hy41-flash",
         "thinking": "medium"
       }
     },

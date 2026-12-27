@@ -389,6 +389,77 @@ test("incident: pause/resume continues the same warm attempt, preserves TODOs an
   }
 });
 
+test("request authority: questions/negation cannot release a pause; a clear continuation can once and replacement expires old authority", async () => {
+  const b = await boot({ holdPrompt: true });
+  try {
+    await callTool(b, "orchestrator_start", { title: "Authority", steps: ["Row one"] });
+    await callTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = b.fake.created[0];
+    assert.ok(child);
+    await (b.pi.commands.orchestrator.handler("pause", b.ctx) as Promise<void>);
+    const paused = lastRun(b);
+    assert.ok(paused.userPause);
+
+    await b.pi.emit("input", { text: "What is paused? Do not resume.", source: "interactive" }, b.ctx);
+    const refused = await callTool(b, "orchestrator_resume", {
+      expectedRunId: paused.runId,
+      expectedPauseId: paused.userPause.pauseId,
+    });
+    assert.equal(refused.details.code, "no_user_request", refused.text);
+    assert.equal(lastRun(b).userPause?.pauseId, paused.userPause.pauseId);
+    assert.equal(child.promptCalls, 1);
+
+    // Simulate a new request bound to a turn, then a queued replacement that
+    // arrives while that turn is still acting: the turn cannot borrow it.
+    await b.pi.emit("input", { text: "pls continue", source: "interactive" }, b.ctx);
+    await b.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "pls continue" },
+      b.ctx,
+    );
+    await b.pi.emit("turn_start", { type: "turn_start", turnIndex: 1, timestamp: Date.now() }, b.ctx);
+    await b.pi.emit(
+      "input",
+      { text: "What is paused? Do not resume.", source: "interactive" },
+      b.ctx,
+    );
+    const staleBorrow = await callTool(b, "orchestrator_resume", {
+      expectedRunId: paused.runId,
+      expectedPauseId: paused.userPause.pauseId,
+    });
+    assert.equal(staleBorrow.details.code, "no_user_request", staleBorrow.text);
+    assert.equal(child.promptCalls, 1, "an older in-flight turn cannot borrow the queued replacement");
+
+    // A fresh turn consumes the queued question/negation; it still cannot
+    // authorize releasing the pause. Then a genuine new continuation can.
+    await b.pi.emit("turn_start", { type: "turn_start", turnIndex: 2, timestamp: Date.now() }, b.ctx);
+    assert.equal(
+      (await callTool(b, "orchestrator_resume", { expectedRunId: paused.runId })).details.code,
+      "no_user_request",
+    );
+    await b.pi.emit("input", { text: "pls continue", source: "interactive" }, b.ctx);
+    await b.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "pls continue" },
+      b.ctx,
+    );
+    await b.pi.emit("turn_start", { type: "turn_start", turnIndex: 3, timestamp: Date.now() }, b.ctx);
+    const resumed = await callTool(b, "orchestrator_resume", {
+      expectedRunId: paused.runId,
+      expectedPauseId: paused.userPause.pauseId,
+    });
+    assert.equal(resumed.details.code, undefined, resumed.text);
+    assert.equal(lastRun(b).phase, "running");
+    assert.equal(child.promptCalls, 2);
+    // Authority was consumed on use: a duplicate call cannot act again.
+    const duplicate = await callTool(b, "orchestrator_resume", { expectedRunId: paused.runId });
+    assert.equal(duplicate.details.code, "no_user_request", duplicate.text);
+    assert.equal(child.promptCalls, 2);
+  } finally {
+    await b.cleanup();
+  }
+});
+
 test(
   "forced slash-path resume failure still leaves the exact incident text in the parent conversation and permits checked recovery",
   { timeout: 30_000 },

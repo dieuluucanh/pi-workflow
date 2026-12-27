@@ -1,23 +1,18 @@
 /**
  * Workflow Extension — pure composer projection for the Director root.
  *
- * The Director's direct child is a separate Workflow session, so the root
- * composer must project its own activity line. This module decides text and
- * Esc ownership only; the editor owns rendering and the host wiring owns the
- * lifecycle. It mirrors `orchestrator-activity.ts` so both modes share one
- * composer seam.
- *
- * Esc rules:
- *   - an active child turn (`starting`/`running`) or a pending question can be
- *     paused, so Esc requests the Director-wide pause;
- *   - a retained/held child (`paused`, `plan_ready`, `run_end`) swallows Esc so
- *     a repeat press can never become a resume/continue/abort;
- *   - a failed/timed-out/disposed child passes Esc to the host;
- *   - while the durable run is paused, Esc is swallowed (use `/director resume`).
+ * Mirrors `orchestrator-activity.ts`: the Director root's own activity is shown
+ * first, while the direct child/tree state stays independent. Esc ownership
+ * follows the child/run transition and is not coupled to the spinner choice.
  */
 
 import type { DirectorChildPhase } from "./director-child-controller.ts";
 import type { WorkflowMode } from "./workflow-mode.ts";
+import {
+  composeRootComposerActivity,
+  type ComposerWorkFacts,
+  type RootActivityInput,
+} from "./composer-activity.ts";
 
 export type DirectorEscAction = "pause" | "swallow" | "pass";
 
@@ -30,6 +25,10 @@ export interface DirectorActivityInput {
   escAvailable?: boolean;
   /** The snapshot belongs to the current run/child. */
   owned?: boolean;
+  /** Current root-session activity (the user-facing Director turn). */
+  rootActivity?: RootActivityInput;
+  /** Legacy boolean form kept for callers that only know busy/not-busy. */
+  parentWorking?: boolean;
 }
 
 export interface DirectorActivity {
@@ -37,9 +36,9 @@ export interface DirectorActivity {
   line: string;
   /** Hint-free border line for narrow terminals. */
   compact: string;
-  /** True while the child is doing work (drives the spinner). */
+  /** True while the root or the child is visibly working (drives spinner). */
   busy: boolean;
-  /** True only for a warm paused/holding child. */
+  /** True only for a warm paused/holding child or run pause. */
   paused: boolean;
   /** How the focused composer must treat Esc. */
   esc: DirectorEscAction;
@@ -57,7 +56,7 @@ export function composerPauseOwner(
   return "none";
 }
 
-/** Project the current run/child onto the Director root composer. */
+/** Project the current root/run/child onto the Director root composer. */
 export function directorActivity(
   input: DirectorActivityInput,
 ): DirectorActivity | undefined {
@@ -65,89 +64,125 @@ export function directorActivity(
   const escAvailable = input.escAvailable === true;
   const pauseHint = escAvailable ? "ESC or /director pause" : "/director pause";
   const pauseCompact = escAvailable ? "ESC to pause" : "/director pause";
+  const root: RootActivityInput =
+    input.rootActivity !== undefined
+      ? input.rootActivity
+      : input.parentWorking === true
+        ? "working"
+        : "ready";
+  const compose = (work: ComposerWorkFacts): DirectorActivity => {
+    const composed = composeRootComposerActivity({
+      actor: "Director",
+      root,
+      work,
+    });
+    return {
+      line: composed.line,
+      compact: composed.compact,
+      busy: composed.busy,
+      paused: composed.paused,
+      esc: composed.esc,
+    };
+  };
 
   // The durable Director-wide pause wins over any child phase: resume is the
   // only route, and Esc must not abort the root turn.
   if (input.runPhase === "paused") {
-    return {
-      line: `Paused · ${RESUME_CMD} · ${STATUS_CMD}`,
-      compact: "Paused · /director resume",
-      busy: false,
+    return compose({
+      state: "Run paused",
+      compact: "Run paused",
+      guidance: `${RESUME_CMD} · ${STATUS_CMD}`,
       paused: true,
+      executionBusy: false,
       esc: "swallow",
-    };
+    });
   }
 
   const phase = input.childPhase;
   switch (phase) {
     case "starting":
-      return {
-        line: `Starting… · ${pauseHint} · ${STATUS_CMD}`,
-        compact: "Starting…",
-        busy: true,
+      return compose({
+        state: "Child starting",
+        compact: "Child starting",
+        readyLead: "Child starting",
+        guidance: `${pauseHint} · ${STATUS_CMD}`,
         paused: false,
+        executionBusy: true,
         esc: "pause",
-      };
+      });
     case "running":
-      return {
-        line: `Working · ${pauseHint} · ${STATUS_CMD}`,
-        compact: `Working · ${pauseCompact}`,
-        busy: true,
+      return compose({
+        state: "Child running",
+        compact: "Child running",
+        readyLead: "Child working",
+        readyLeadCompact: "Child working",
+        guidance: `${pauseHint} · ${STATUS_CMD}`,
         paused: false,
+        executionBusy: true,
         esc: "pause",
-      };
+      });
     case "paused":
-      return {
-        line: `Paused · ${RESUME_CMD} · ${STATUS_CMD}`,
-        compact: "Paused · /director resume",
-        busy: false,
+      return compose({
+        state: "Child paused",
+        compact: "Child paused",
+        guidance: `${RESUME_CMD} · ${STATUS_CMD}`,
         paused: true,
+        executionBusy: false,
         esc: "swallow",
-      };
+      });
     case "question_pending":
       // A pending question owns no turn, but the pause is legal and preserves
       // the question, so Esc must not fall through to the host abort.
-      return {
-        line: `Question pending · ${pauseHint} · answer with director_answer`,
-        compact: `Question pending · ${pauseCompact}`,
-        busy: false,
+      return compose({
+        state: "Question pending",
+        compact: "Question pending",
+        readyLead: "Question pending",
+        guidance: `${pauseHint} · answer with director_answer`,
         paused: false,
+        executionBusy: false,
         esc: "pause",
-      };
+      });
     case "plan_ready":
-      return {
-        line: `Plan ready · /director delegate-review or /director retry · ${STATUS_CMD}`,
-        compact: "Plan ready · delegate-review|retry",
-        busy: false,
+      return compose({
+        state: "Plan ready",
+        compact: "Plan ready",
+        guidance: `/director delegate-review or /director retry · ${STATUS_CMD}`,
         paused: false,
+        executionBusy: false,
         esc: "swallow",
-      };
+      });
     case "run_end":
-      return {
-        line: `Report ready · /director retry · ${STATUS_CMD}`,
-        compact: "Report ready · /director retry",
-        busy: false,
+      return compose({
+        state: "Report ready",
+        compact: "Report ready",
+        guidance: `/director retry · ${STATUS_CMD}`,
         paused: false,
+        executionBusy: false,
         esc: "swallow",
-      };
+      });
     case "failed":
-      return {
-        line: `Failed · /director resume to continue · /director retry for a fresh attempt · ${STATUS_CMD}`,
-        compact: "Failed · /director resume|retry",
-        busy: false,
+      return compose({
+        state: "Child failed",
+        compact: "Child failed",
+        readyLead: "Child failed",
+        guidance: `/director resume to continue · /director retry for a fresh attempt · ${STATUS_CMD}`,
         paused: false,
+        executionBusy: false,
         esc: "pass",
-      };
+      });
     case "timeout":
-      return {
-        line: `Timed out · /director retry or /director abort · ${STATUS_CMD}`,
-        compact: "Timed out · /director retry",
-        busy: false,
+      return compose({
+        state: "Child timed out",
+        compact: "Child timed out",
+        readyLead: "Child timed out",
+        guidance: `/director retry or /director abort · ${STATUS_CMD}`,
         paused: false,
+        executionBusy: false,
         esc: "pass",
-      };
+      });
     default:
       // idle/disposed/undefined: no Director surface owns the composer.
+      void pauseCompact;
       return undefined;
   }
 }

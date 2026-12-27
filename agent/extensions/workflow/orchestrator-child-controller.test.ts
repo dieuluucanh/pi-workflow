@@ -2100,6 +2100,111 @@ test("controller: stop and abort release a reported child once and keep the repo
   assert.equal(aborted.settled(), 1, "abort never rewrites the landed report");
 });
 
+test("controller: SDK-shaped write/edit ends join starts, dedupe ends and ignore errors", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  // SDK shape: arguments are on the start; the end has no args.
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m1",
+    toolName: "edit",
+    args: { path: "src/a.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m1",
+    toolName: "edit",
+    isError: false,
+    durationMs: 5,
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m1",
+    toolName: "edit",
+    isError: false,
+    durationMs: 5,
+  });
+  // Out-of-order parallel calls still join by call id.
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m2",
+    toolName: "write",
+    args: { path: "src/b.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m3",
+    toolName: "write",
+    args: { path: "src/c.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m3",
+    toolName: "write",
+    isError: false,
+    durationMs: 2,
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m2",
+    toolName: "write",
+    isError: false,
+    durationMs: 3,
+  });
+  // Denied/errored and unproved calls never become mutations.
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m4",
+    toolName: "edit",
+    args: { path: "src/denied.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m4",
+    toolName: "edit",
+    isError: true,
+    durationMs: 1,
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m5",
+    toolName: "edit",
+    isError: false,
+    durationMs: 1,
+  });
+  fake.emit({ type: "agent_end", messages: [{ role: "assistant", content: "done" }] });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  const input = settled[0] as ChildSettledInput;
+  assert.deepEqual(input.evidence.mutations.map((m) => m.path).sort(), ["src/a.ts", "src/b.ts", "src/c.ts"]);
+  assert.equal(input.evidence.mutationRetention?.observed, 3);
+});
+
+test("controller: an error-only assistant message fails once without a retry event", async () => {
+  const fake = makeChild();
+  const { controller, errors, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503 service unavailable" },
+  });
+  fake.emit({
+    type: "agent_end",
+    messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 503 service unavailable" }],
+  });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0] ?? "", /HTTP 503/);
+  assert.equal(settled.length, 0, "an error-only settlement is not a completion report");
+  assert.equal(controller.state().phase, "disposed");
+});
+
 // ── Deadline nudge composition (plan row 15) ─────────────────────────
 
 test("deadline nudge names the outstanding check and never fails a quiet child", () => {

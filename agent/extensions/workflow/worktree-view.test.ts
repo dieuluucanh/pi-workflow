@@ -704,6 +704,22 @@ test("the activity preview is bounded by lines and bytes and says so", () => {
   });
 });
 
+test("a recoverable provider wait renders as waiting, frozen and never active", () => {
+  const nodes = [
+    node({ nodeId: "root", role: "root", status: "waiting", activity: { lastAt: 100, step: "Provider unavailable (503) · Row 1 interrupted · No Builder running" } }),
+    node({ nodeId: "builder-failed", role: "builder", parentNodeId: "root", status: "failed", failure: { kind: "provider", reason: "HTTP 503", at: 50 } }),
+  ];
+  const view = buildWorktreeView(nodes, { now: 10_000 });
+  const root = view.rows.find((row) => row.node.nodeId === "root")!;
+  assert.match(root.status, /◍ waiting/);
+  assert.equal(root.active, false, "a provider wait is not an active busy clock");
+  assert.equal(root.elapsed, view.rows.find((row) => row.node.nodeId === "root")?.elapsed);
+  const at10 = root.elapsed;
+  const later = buildWorktreeView(nodes, { now: 90_000 }).rows.find((r) => r.node.nodeId === "root")!;
+  assert.equal(later.elapsed, at10, "waiting elapsed is frozen, not silently advancing");
+  assert.match(buildWorktreeView(nodes, { now: 10_000 }).rows[0]?.activity ?? "", /Provider unavailable/);
+});
+
 test("the node detail renders a bounded recent activity window", () => {
   const recent = Array.from(
     { length: 30 },

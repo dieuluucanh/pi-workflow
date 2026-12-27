@@ -220,7 +220,10 @@ function elapsedText(node: WorktreeNodeRecord, now: number): string | undefined 
   // an outcome history row: its active work stopped at the last update, so its
   // elapsed time must not keep ticking while it awaits a decision/expiry.
   const end =
-    isTerminalStatus(node.status) || node.status === "reported"
+    isTerminalStatus(node.status) ||
+    node.status === "reported" ||
+    node.status === "waiting" ||
+    node.status === "paused"
       ? node.updatedAt
       : now;
   const elapsed = end - node.createdAt;

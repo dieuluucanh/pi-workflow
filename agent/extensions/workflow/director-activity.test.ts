@@ -42,7 +42,7 @@ test("starting and running advertise the Esc pause", () => {
   assert.ok(starting);
   assert.equal(
     starting.line,
-    "Starting… · ESC or /director pause · /director status",
+    "Child starting · ESC or /director pause · /director status",
   );
   assert.equal(starting.esc, "pause");
   assert.equal(starting.busy, true);
@@ -51,9 +51,9 @@ test("starting and running advertise the Esc pause", () => {
   assert.ok(running);
   assert.equal(
     running.line,
-    "Working · ESC or /director pause · /director status",
+    "Child working · ESC or /director pause · /director status",
   );
-  assert.equal(running.compact, "Working · ESC to pause");
+  assert.equal(running.compact, "Child working");
   assert.equal(running.esc, "pause");
   assert.equal(running.busy, true);
 });
@@ -91,7 +91,7 @@ test("a Director-wide pause overrides every child phase", () => {
     assert.ok(activity, phase);
     assert.equal(
       activity.line,
-      "Paused · /director resume to continue · /director status",
+      "Director ready · Run paused · /director resume to continue · /director status",
     );
     assert.equal(activity.esc, "swallow", phase);
     assert.equal(activity.paused, true, phase);
@@ -101,10 +101,28 @@ test("a Director-wide pause overrides every child phase", () => {
 test("without the Workflow editor the hint names the command, not Esc", () => {
   const running = directorActivity(input("running", { escAvailable: false }));
   assert.ok(running);
-  assert.equal(running.line, "Working · /director pause · /director status");
-  assert.equal(running.compact, "Working · /director pause");
+  assert.equal(running.line, "Child working · /director pause · /director status");
+  assert.equal(running.compact, "Child working");
   // Esc ownership does not change: the host can still not abort the turn.
   assert.equal(running.esc, "pause");
+});
+
+test("the Director root actor changes while child facts stay independent", () => {
+  for (const childPhase of ["running", "paused", "plan_ready", "run_end"] as const) {
+    const idle = directorActivity(input(childPhase));
+    const active = directorActivity(input(childPhase, { rootActivity: "working" }));
+    assert.ok(idle, childPhase);
+    assert.ok(active, childPhase);
+    assert.notEqual(active, undefined);
+    assert.notEqual(active.line, idle.line, childPhase);
+    assert.match(active.line, /^Director working · /, childPhase);
+    assert.equal(active.busy, true, childPhase);
+    assert.equal(active.esc, idle.esc, childPhase);
+    assert.equal(active.paused, idle.paused, childPhase);
+  }
+  const failed = directorActivity(input("paused", { rootActivity: "failed" }));
+  assert.ok(failed);
+  assert.match(failed.line, /^Parent request failed · /);
 });
 
 test("composerPauseOwner keeps one route per mode", () => {
