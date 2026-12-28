@@ -31,6 +31,14 @@ import {
 
 interface BootOptions {
   idle?: boolean;
+  hasUI?: boolean;
+  settings?: Record<string, unknown>;
+  appendEntryFault?: (type: string, data: unknown, index: number) => any;
+  contextTokens?: number;
+  contextWindow?: number;
+  branch?: unknown[];
+  tree?: unknown;
+  sessionId?: string;
 }
 
 async function boot(over: BootOptions = {}) {
@@ -42,7 +50,11 @@ async function boot(over: BootOptions = {}) {
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
 
-  const pi = makeFakePi({ activeTools: ["read", "write", "edit", "bash"] });
+  const pi = makeFakePi({
+    activeTools: ["read", "write", "edit", "bash"],
+    settings: over.settings,
+    appendEntryFault: over.appendEntryFault,
+  });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: synthetic") });
   // Loaded AFTER the env is bound: production `getAgentDir()` reads the env.
   const workflowExtension = (
@@ -56,8 +68,10 @@ async function boot(over: BootOptions = {}) {
   });
   const made = makeFakeCtx({
     cwd,
-    hasUI: false,
-    branch: [],
+    hasUI: over.hasUI ?? false,
+    branch: over.branch ?? [],
+    tree: over.tree,
+    sessionId: over.sessionId,
     idle: over.idle ?? true,
   });
   await pi.emit("session_start", { reason: "startup" }, made.ctx);
@@ -65,8 +79,17 @@ async function boot(over: BootOptions = {}) {
   const ctx = made.ctx as any;
   // A capable host reports effective usage and the model window; the boundary
   // treats unknown headroom as a stop, so tests must model a real host here.
-  ctx.getContextUsage = () => ({ tokens: 1_000, percent: 1 });
-  ctx.model = { provider: "fixture", id: "fixture", contextWindow: 200_000 };
+  ctx.getContextUsage = () => ({
+    tokens: over.contextTokens ?? 1_000,
+    contextWindow: over.contextWindow ?? 200_000,
+    percent: 1,
+  });
+  ctx.model = {
+    provider: "fixture",
+    id: "fixture",
+    contextWindow: over.contextWindow ?? 200_000,
+    maxTokens: 16_384,
+  };
   return {
     cwd,
     pi,
@@ -252,6 +275,210 @@ test("Direct Build: abort, length and pending input never continue", async () =>
       }),
     );
     assert.equal(length.continue, false);
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+function syntheticLengthMessage(responseId: string, timestamp: number) {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "synthetic progress" }],
+    usage: {
+      input: 0,
+      output: 16_384,
+      cacheRead: 502_964,
+      cacheWrite: 0,
+      reasoning: 5_119,
+      totalTokens: 519_348,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason: "length",
+    rawStopReason: "length",
+    responseId,
+    timestamp,
+  };
+}
+
+async function emitTerminal(booted: any, message: any) {
+  await booted.pi.emit("agent_start", {}, booted.ctx);
+  await booted.pi.emit("message_end", { message }, booted.ctx);
+}
+
+test("Direct Build: one guarded length recovery, then an actionable exhausted pause", async () => {
+  const booted = await boot({
+    hasUI: true,
+    contextTokens: 519_348,
+    contextWindow: 1_048_576,
+  });
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    await booted.seedTodos([{ text: "row one" }, { text: "row two" }]);
+    await booted.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      booted.ctx,
+    );
+
+    const firstMessage = syntheticLengthMessage("synthetic-length-1", 1);
+    await emitTerminal(booted, firstMessage);
+    const first = await runBoundary(booted.pi, booted.ctx, {
+      contextMessages: [firstMessage],
+    });
+    assert.equal(first.continue, true);
+    const drafts = first.entries.filter(
+      (entry: any) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
+    ) as any[];
+    assert.equal(drafts.length, 1);
+    assert.match(drafts[0].content, /previous response reached its output limit/);
+    assert.equal(booted.entriesOf("workflow-length-recovery").length, 1);
+    const boundary = booted.entriesOf("workflow-build-boundary").at(-1) as any;
+    assert.equal(boundary?.data?.terminal?.outputTokens, 16_384);
+    assert.equal(boundary?.data?.terminal?.toolCallCount, 0);
+    assert.equal(boundary?.data?.decision, "continue");
+    assert.equal(boundary?.data?.reason, "length-recovery");
+
+    const secondMessage = syntheticLengthMessage("synthetic-length-2", 2);
+    await emitTerminal(booted, secondMessage);
+    const second = await runBoundary(booted.pi, booted.ctx, {
+      contextMessages: [secondMessage],
+    });
+    assert.equal(second.continue, false);
+    assert.equal(
+      second.entries.filter(
+        (entry: any) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
+      ).length,
+      0,
+    );
+    assert.ok(
+      booted.notifies.some((note) =>
+        /automatic length recovery is exhausted/i.test(note.message),
+      ),
+    );
+    assert.equal(
+      booted.entriesOf("workflow-build-boundary").some(
+        (entry: any) => entry.data?.phase === "recovery-attempt" && entry.data?.charged,
+      ),
+      false,
+      "length recovery is not charged as shell recovery",
+    );
+
+    await booted.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      booted.ctx,
+    );
+    const resumed = (await booted.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "continue the current TODO list" },
+      booted.ctx,
+    )) as any[];
+    const mission = resumed.find(
+      (result) => result?.message?.customType === BUILD_MISSION_CUSTOM_TYPE,
+    )?.message;
+    assert.match(mission?.content ?? "", /previous response reached its output limit/);
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: recovery projection survives reads and retires on normal stop", async () => {
+  const booted = await boot({ contextTokens: 519_348, contextWindow: 1_048_576 });
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    await booted.seedTodos([{ text: "row one" }, { text: "row two" }]);
+    await booted.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      booted.ctx,
+    );
+    const lengthMessage = syntheticLengthMessage("synthetic-projection-length", 8);
+    await emitTerminal(booted, lengthMessage);
+    const recovered = await runBoundary(booted.pi, booted.ctx, {
+      contextMessages: [lengthMessage],
+    });
+    const draft = recovered.entries.find(
+      (entry: any) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
+    ) as any;
+    assert.ok(draft);
+    const recoveryEntry = {
+      role: "custom",
+      customType: BUILD_CONTINUE_CUSTOM_TYPE,
+      content: draft.content,
+      details: draft.details,
+    };
+    const duringRead = (await booted.pi.emit(
+      "context",
+      { messages: [recoveryEntry] },
+      booted.ctx,
+    )) as any[];
+    const duringMessages = duringRead.find((result) => Array.isArray(result?.messages))?.messages ?? [];
+    assert.equal(
+      JSON.stringify(duringMessages).match(/previous response reached its output limit/g)?.length ?? 0,
+      1,
+    );
+
+    const normalMessage = {
+      role: "assistant",
+      content: [{ type: "text", text: "small edit complete" }],
+      usage: { output: 10, totalTokens: 10 },
+      stopReason: "stop",
+      responseId: "synthetic-normal-after-recovery",
+      timestamp: 9,
+    };
+    await emitTerminal(booted, normalMessage);
+    const normal = await runBoundary(booted.pi, booted.ctx, {
+      contextMessages: [normalMessage],
+    });
+    assert.equal(normal.continue, true);
+    const afterStop = (await booted.pi.emit(
+      "context",
+      { messages: [recoveryEntry] },
+      booted.ctx,
+    )) as any[];
+    const afterMessages = afterStop.find((result) => Array.isArray(result?.messages))?.messages ?? [];
+    assert.doesNotMatch(
+      JSON.stringify(afterMessages),
+      /previous response reached its output limit/,
+    );
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: truncated tool calls never receive an automatic recovery proposal", async () => {
+  const booted = await boot({ contextTokens: 519_348, contextWindow: 1_048_576 });
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    await booted.seedTodos([{ text: "row one" }]);
+    await booted.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      booted.ctx,
+    );
+    const message = {
+      ...syntheticLengthMessage("synthetic-truncated-call", 3),
+      content: [
+        {
+          type: "toolCall",
+          id: "synthetic-call",
+          name: "write",
+          arguments: { path: "synthetic.txt", content: "must not execute" },
+        },
+      ],
+    };
+    await emitTerminal(booted, message);
+    const boundary = await runBoundary(booted.pi, booted.ctx, {
+      contextMessages: [message],
+    });
+    assert.equal(boundary.continue, false);
+    assert.equal(booted.entriesOf("workflow-length-recovery").length, 0);
+    assert.equal(
+      boundary.entries.some(
+        (entry: any) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
+      ),
+      false,
+    );
   } finally {
     await booted.cleanup();
   }
@@ -545,6 +772,202 @@ test("Direct Build: the bound plan is immutable during Build; other plan files s
       !otherResults.some((result) => result?.block === true),
       "other plan files are not blocked by the bound-plan guard",
     );
+  } finally {
+    await booted.cleanup();
+  }
+});
+
+test("Direct Build: uncertain marker delivery withholds the recovery proposal", async () => {
+  for (const fault of ["before", "after", "silent"] as const) {
+    const booted = await boot({
+      contextTokens: 519_348,
+      contextWindow: 1_048_576,
+      appendEntryFault: (type) =>
+        type === "workflow-length-recovery" ? fault : undefined,
+    });
+    try {
+      await booted.pi.commands.build!.handler("", booted.ctx);
+      await booted.seedTodos([{ text: "row one" }]);
+      await booted.pi.emit(
+        "input",
+        { text: "continue the current TODO list", source: "interactive" },
+        booted.ctx,
+      );
+      const message = syntheticLengthMessage(`synthetic-uncertain-${fault}`, 10);
+      await emitTerminal(booted, message);
+      const result = await runBoundary(booted.pi, booted.ctx, {
+        contextMessages: [message],
+      });
+      assert.equal(result.continue, false, fault);
+      assert.equal(
+        result.entries.some(
+          (entry: any) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE,
+        ),
+        false,
+        fault,
+      );
+      const diagnostic = booted.entriesOf("workflow-build-boundary").at(-1) as any;
+      assert.equal(
+        diagnostic?.data?.denial,
+        "length-recovery-marker-unconfirmed",
+        fault,
+      );
+    } finally {
+      await booted.cleanup();
+    }
+  }
+});
+
+test("Direct Build: reload restores the latch and rewind blocks stale replay", async () => {
+  const root = {
+    id: "root-entry",
+    type: "message",
+    message: { role: "user", content: "synthetic branch" },
+  };
+  const first = await boot({
+    branch: [root],
+    contextTokens: 519_348,
+    contextWindow: 1_048_576,
+  });
+  let markerData: any;
+  let boundaryData: any;
+  try {
+    await first.pi.commands.build!.handler("", first.ctx);
+    await first.seedTodos([{ text: "row one" }]);
+    await first.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      first.ctx,
+    );
+    const message = syntheticLengthMessage("synthetic-reload-1", 5);
+    await emitTerminal(first, message);
+    const result = await runBoundary(first.pi, first.ctx, {
+      contextMessages: [message],
+    });
+    assert.equal(result.continue, true);
+    markerData = (first.entriesOf("workflow-length-recovery").at(-1) as any)?.data;
+    boundaryData = (first.entriesOf("workflow-build-boundary").at(-1) as any)?.data;
+    assert.ok(markerData?.key);
+    assert.equal(boundaryData?.terminalKey, "response:synthetic-reload-1");
+  } finally {
+    await first.cleanup();
+  }
+
+  const markerEntry = {
+    id: "marker-entry",
+    type: "custom",
+    customType: "workflow-length-recovery",
+    data: markerData,
+  };
+  const boundaryEntry = {
+    id: "boundary-entry",
+    type: "custom",
+    customType: "workflow-build-boundary",
+    data: boundaryData,
+  };
+  const reloaded = await boot({
+    branch: [root, markerEntry, boundaryEntry],
+    contextTokens: 519_348,
+    contextWindow: 1_048_576,
+  });
+  try {
+    await reloaded.pi.commands.build!.handler("", reloaded.ctx);
+    await reloaded.seedTodos([{ text: "row one" }]);
+    await reloaded.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      reloaded.ctx,
+    );
+    const message = syntheticLengthMessage("synthetic-reload-2", 6);
+    await emitTerminal(reloaded, message);
+    const result = await runBoundary(reloaded.pi, reloaded.ctx, {
+      contextMessages: [message],
+    });
+    assert.equal(result.continue, false, "active-branch marker survives reload");
+    assert.equal(reloaded.entriesOf("workflow-length-recovery").length, 0);
+  } finally {
+    await reloaded.cleanup();
+  }
+
+  const rewound = await boot({
+    branch: [root],
+    tree: [{
+      entry: root,
+      children: [{
+        entry: markerEntry,
+        children: [{ entry: boundaryEntry, children: [] }],
+      }],
+    }],
+    contextTokens: 519_348,
+    contextWindow: 1_048_576,
+  });
+  try {
+    await rewound.pi.commands.build!.handler("", rewound.ctx);
+    await rewound.seedTodos([{ text: "row one" }]);
+    await rewound.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      rewound.ctx,
+    );
+    const message = syntheticLengthMessage("synthetic-reload-3", 7);
+    await emitTerminal(rewound, message);
+    const result = await runBoundary(rewound.pi, rewound.ctx, {
+      contextMessages: [message],
+    });
+    const diagnostic = rewound.entriesOf("workflow-build-boundary").at(-1) as any;
+    assert.equal(
+      result.continue,
+      false,
+      `inactive marker is only a tombstone: ${JSON.stringify({ markerData, diagnostic: diagnostic?.data })}`,
+    );
+    assert.equal(rewound.entriesOf("workflow-length-recovery").length, 0);
+    assert.equal(diagnostic?.data?.lengthRecovery?.branchInvalidated, true);
+  } finally {
+    await rewound.cleanup();
+  }
+});
+
+test("Direct Build: policy disable retains diagnostics and manual length guidance", async () => {
+  const booted = await boot({
+    contextTokens: 519_348,
+    contextWindow: 1_048_576,
+    settings: { workflow: { lengthRecovery: { automatic: false } } },
+  });
+  try {
+    await booted.pi.commands.build!.handler("", booted.ctx);
+    await booted.seedTodos([{ text: "row one" }]);
+    await booted.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      booted.ctx,
+    );
+    const message = syntheticLengthMessage("synthetic-disabled-length", 4);
+    await emitTerminal(booted, message);
+    const boundary = await runBoundary(booted.pi, booted.ctx, {
+      contextMessages: [message],
+    });
+    assert.equal(boundary.continue, false);
+    assert.equal(booted.entriesOf("workflow-length-recovery").length, 0);
+    const diagnostic = booted.entriesOf("workflow-build-boundary").at(-1) as any;
+    assert.equal(diagnostic?.data?.lengthRecovery?.disabled, true);
+    assert.ok(
+      booted.notifies.some((note) => /disabled by policy/i.test(note.message)),
+    );
+
+    await booted.pi.emit(
+      "input",
+      { text: "continue the current TODO list", source: "interactive" },
+      booted.ctx,
+    );
+    const resumed = (await booted.pi.emit(
+      "before_agent_start",
+      { messageType: "user", prompt: "continue the current TODO list" },
+      booted.ctx,
+    )) as any[];
+    const mission = resumed.find(
+      (result) => result?.message?.customType === BUILD_MISSION_CUSTOM_TYPE,
+    )?.message;
+    assert.match(mission?.content ?? "", /previous response reached its output limit/);
   } finally {
     await booted.cleanup();
   }

@@ -105,11 +105,13 @@ import {
   BUILD_CONTINUE_CUSTOM_TYPE,
   BUILD_CONTINUATION_COMPAT_NOTICE,
   BUILD_CONTINUATION_UNSUPPORTED_NOTICE,
+  BUILD_LENGTH_RECOVERY_DIRECTIVE,
   BUILD_MISSION_CUSTOM_TYPE,
   BUILD_SETUP_BLOCKED_CUSTOM_TYPE,
   BUILD_SETUP_CUSTOM_TYPE,
   BUILD_START_CUSTOM_TYPE,
   BUILD_STATUS_CUSTOM_TYPE,
+  LENGTH_RECOVERY_DRAFT_OVERHEAD_TOKENS,
   buildBuildStatusBlock,
   buildContinuationDraft,
   buildMissionBlock,
@@ -117,11 +119,15 @@ import {
   buildPauseNotice,
   createBuildContinuationController,
   detectBuildContinuationIntent,
+  readTerminalAssistantFacts,
+  terminalAssistantIdentity,
   guidanceDetails,
   isWorkflowGuidance,
   readGuidance,
   type BuildScopeSnapshot,
   type BuildStopReason,
+  type LengthRecoveryPause,
+  type TerminalAssistantFacts,
   type WorkflowGuidanceKind,
 } from "./direct-build-continuation.ts";
 import {
@@ -17313,6 +17319,12 @@ export default function workflowExtension(
   });
   let buildArmedPlanPath: string | null = null;
   let buildPauseNoticeShown = false;
+  let buildPlanHashCache: {
+    path: string;
+    mtimeMs: number;
+    size: number;
+    hash: string | null;
+  } | null = null;
   /**
    * Row-local evidence for the armed scope (host facts only, bounded). The
    * ledger remembers recent identities so no-ops, repeated unchanged checks
@@ -17339,6 +17351,16 @@ export default function workflowExtension(
   let lastBoundaryStopReason: BuildStopReason | null = null;
   let lastBoundaryStop: string | null = null;
   let lastBoundaryOutcome: "completed" | "aborted" | "error" = "completed";
+  /** Current-run terminal identity and bounded length-recovery history. */
+  let buildTerminalMessage: any = null;
+  let buildTerminalSequence = 0;
+  let buildRunTerminalActive = false;
+  let buildHandledLengthTerminals = new Set<string>();
+  let buildLengthRecoveryInvalidatedKeys = new Set<string>();
+  let buildLastLengthBoundary: any = null;
+  let lastBoundaryTerminal: TerminalAssistantFacts | null = null;
+  let lastBoundaryTerminalKey: string | null = null;
+  let lastBoundaryLengthPause: LengthRecoveryPause | null = null;
   /**
    * Explicit verification bound to the approved plan and the current
    * workspace revision. Null means no unambiguous gates (ordinary TODO
@@ -17356,6 +17378,7 @@ export default function workflowExtension(
   let buildWorkspaceRevision = "r0";
   /** True after a draft was proposed; the next agent_start confirms a request. */
   let pendingContinuationObservation = false;
+  let pendingContinuationLengthRecovery = false;
   /**
    * True while the NEXT user run is the human resume request that armed the
    * scope. That run must keep the arm; any other user prompt supersedes it.
@@ -17470,6 +17493,69 @@ export default function workflowExtension(
     return "native";
   }
 
+  function approvedPlanHash(planPath: string | null): string | null {
+    if (!planPath) return null;
+    try {
+      const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+      const absolute = path.resolve(cwd, planPath);
+      const stat = fs.statSync(absolute);
+      const cached = buildPlanHashCache;
+      if (
+        cached?.path === absolute &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.size === stat.size
+      ) {
+        return cached.hash;
+      }
+      const read = safeEvidenceRead(planPath, cwd, currentSessionCtx);
+      const hash = read ? planHash(read.bytes.toString("utf8")) : null;
+      buildPlanHashCache = {
+        path: absolute,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        hash,
+      };
+      return hash;
+    } catch {
+      buildPlanHashCache = null;
+      return null;
+    }
+  }
+
+  function buildBranchRoot(ctx: unknown = currentSessionCtx): string {
+    try {
+      const branch = (ctx as any)?.sessionManager?.getBranch?.() ?? [];
+      const first = Array.isArray(branch) ? branch[0] : null;
+      const id = first?.id ?? first?.entryId;
+      return typeof id === "string" && id ? id : "root";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  function lengthGuidanceMatches(scope: BuildScopeSnapshot): boolean {
+    const prior = buildLastLengthBoundary;
+    if (!prior) return false;
+    const cwd = (currentSessionCtx as any)?.cwd ?? process.cwd();
+    const samePlan =
+      (prior.plan ?? null) === (scope.planPath ?? null) ||
+      (typeof prior.plan === "string" &&
+        typeof scope.planPath === "string" &&
+        samePlanPath(prior.plan, scope.planPath, cwd));
+    return Boolean(
+      prior.session === scope.sessionRef &&
+        prior.activeRef === scope.firstOpenRef &&
+        samePlan &&
+        (prior.planHash === undefined || prior.planHash === scope.planHash),
+    );
+  }
+
+  function buildLengthGuidanceFor(scope: BuildScopeSnapshot): boolean {
+    const matches = lengthGuidanceMatches(scope);
+    if (!matches && buildLastLengthBoundary) buildLastLengthBoundary = null;
+    return matches;
+  }
+
   function buildScopeSnapshot(): BuildScopeSnapshot {
     const verification = verificationSummary();
     const firstOpen = todos.items.find(
@@ -17479,16 +17565,24 @@ export default function workflowExtension(
     const cancelledItems = todos.items.filter(
       (item) => !isDone(item) && itemStatus(item) === "cancelled",
     );
+    const planPath = buildArmedPlanPath ?? todos.planPath ?? currentPlanFile ?? null;
     return {
       mode: workflowMode,
       owner: todos.owner,
-      planPath: buildArmedPlanPath ?? todos.planPath ?? currentPlanFile ?? null,
+      branchId: buildBranchRoot(),
+      planHash: approvedPlanHash(planPath),
+      interactive:
+        workflowMode === "build" &&
+        !inProcessChildContext &&
+        todos.owner === "ordinary",
+      planPath,
       totalRows: todos.items.length,
       remainingRows: todos.items.filter(
         (item) => !isDone(item) && itemStatus(item) !== "cancelled",
       ).length,
       cancelledRows: cancelledItems.length,
       firstOpenRef: firstOpen ? todoRef(firstOpen) : null,
+      firstOpenId: firstOpen?.id ?? null,
       doneSignature: doneItems
         .map((item) => `${todoRef(item)}:${itemStatus(item)}:${item.text}`)
         .join("|"),
@@ -17589,32 +17683,96 @@ export default function workflowExtension(
   function readContextUsage(ctx: unknown): {
     tokens: number | null;
     limit: number | null;
+    configuredMaxTokens: number | null;
+    effectiveMaxTokens: number | null;
+    includesOutput: boolean;
   } {
     let tokens: number | null = null;
     let limit: number | null = null;
+    let configuredMaxTokens: number | null = null;
+    let effectiveMaxTokens: number | null = null;
+    let includesOutput = false;
+    let hostUsage: any = null;
     try {
-      const usage = (ctx as any)?.getContextUsage?.();
-      if (usage && typeof usage.tokens === "number") tokens = usage.tokens;
+      hostUsage = (ctx as any)?.getContextUsage?.();
+      if (hostUsage && typeof hostUsage.tokens === "number") {
+        tokens = hostUsage.tokens;
+        // Pi's projected-context estimator includes the terminal assistant
+        // usage. A bare custom `{tokens}` value does not prove that contract.
+        includesOutput =
+          hostUsage.includesOutput === true ||
+          hostUsage.contextWindow !== undefined ||
+          hostUsage.percent !== undefined;
+        if (typeof hostUsage.contextWindow === "number") {
+          limit = hostUsage.contextWindow;
+        }
+        if (typeof hostUsage.effectiveMaxTokens === "number") {
+          effectiveMaxTokens = hostUsage.effectiveMaxTokens;
+        }
+      }
     } catch (_e) {
       void _e;
     }
     try {
       const model = (ctx as any)?.model;
-      if (typeof model?.contextWindow === "number") limit = model.contextWindow;
+      if (typeof model?.contextWindow === "number" && limit === null) {
+        limit = model.contextWindow;
+      }
+      if (typeof model?.maxTokens === "number") {
+        configuredMaxTokens = model.maxTokens;
+      }
     } catch (_e) {
       void _e;
     }
-    if (limit === null) {
+    if (limit === null || configuredMaxTokens === null) {
       try {
         const fromCtx = registryLimitsFor(
           (ctx as any)?.model ?? ({} as any),
         );
-        if (typeof fromCtx?.contextWindow === "number") limit = fromCtx.contextWindow;
+        if (limit === null && typeof fromCtx?.contextWindow === "number") {
+          limit = fromCtx.contextWindow;
+        }
+        if (configuredMaxTokens === null) {
+          const registryModel = (ctx as any)?.modelRegistry?.find?.(
+            (ctx as any)?.model?.provider,
+            (ctx as any)?.model?.id,
+          );
+          const candidate = registryModel?.maxTokens ?? fromCtx?.maxOutputTokens;
+          if (typeof candidate === "number") configuredMaxTokens = candidate;
+        }
       } catch (_e) {
         void _e;
       }
     }
-    return { tokens, limit };
+    return {
+      tokens,
+      limit,
+      configuredMaxTokens,
+      effectiveMaxTokens,
+      includesOutput,
+    };
+  }
+
+  /** One user-owned switch; diagnostics and manual guidance remain enabled. */
+  function lengthRecoveryDeniedReason(
+    scope?: BuildScopeSnapshot,
+  ): "policy" | "branch" | null {
+    try {
+      if (scope) {
+        const key = buildContinuation.lengthRecoveryKey(scope);
+        if (key && buildLengthRecoveryInvalidatedKeys.has(key)) return "branch";
+      }
+      const settings = (pi as any).getSettings?.();
+      return settings?.workflow?.lengthRecovery?.automatic === false
+        ? "policy"
+        : null;
+    } catch {
+      return "policy";
+    }
+  }
+
+  function automaticLengthRecoveryEnabled(scope?: BuildScopeSnapshot): boolean {
+    return lengthRecoveryDeniedReason(scope) === null;
   }
 
   function hasPendingHostMessages(ctx: unknown): boolean {
@@ -18232,6 +18390,133 @@ export default function workflowExtension(
     }
   }
 
+  function lengthMarkerOnBranch(ctx: unknown, key: string): boolean {
+    try {
+      const branch = (ctx as any)?.sessionManager?.getBranch?.() ?? [];
+      if (Array.isArray(branch) && branch.some((entry: any) => entry?.data?.key === key)) {
+        return true;
+      }
+    } catch {
+      // Fall through to the host's append ledger for an uncertain write.
+    }
+    return ((pi as any).entries ?? []).some(
+      (entry: any) => entry?.data?.key === key,
+    );
+  }
+
+  function persistLengthRecoveryMarker(
+    ctx: unknown,
+    scope: BuildScopeSnapshot,
+    sourceTurn: string | null,
+  ): boolean {
+    const key = buildContinuation.lengthRecoveryKey(scope);
+    if (!key || key.length > 4_096 || !sourceTurn) return false;
+    const marker = {
+      version: 1,
+      key,
+      sourceTurn,
+      session: scope.sessionRef,
+      branch: scope.branchId ?? null,
+      plan: scope.planPath,
+      planHash: scope.planHash ?? null,
+      row: scope.firstOpenRef,
+      rowId: scope.firstOpenId ?? null,
+      status: "reserved",
+      at: Date.now(),
+    };
+    try {
+      pi.appendEntry("workflow-length-recovery", marker);
+      // Success is not proof of delivery. Require an observable marker;
+      // silent, torn and thrown appends all withhold the proposal.
+      return lengthMarkerOnBranch(ctx, key);
+    } catch {
+      // An append can fail after the bytes reached disk. The reservation is
+      // already latched, so uncertain delivery must not cause a resend.
+      return false;
+    }
+  }
+
+  /** Passive restore only: no arm, proposal, TODO mutation or provider call. */
+  function restoreBuildLengthHistory(ctx: unknown): void {
+    buildHandledLengthTerminals = new Set<string>();
+    buildLastLengthBoundary = null;
+    let branch: any[] = [];
+    try {
+      branch = (ctx as any)?.sessionManager?.getBranch?.() ?? [];
+    } catch {
+      return;
+    }
+    if (!Array.isArray(branch)) return;
+    const activeMarkerKeys = new Set<string>();
+    for (const entry of branch.slice(-256)) {
+      const data = entry?.data;
+      if (entry?.customType === "workflow-length-recovery") {
+        if (
+          data?.version === 1 &&
+          typeof data.key === "string" &&
+          data.key.length <= 4_096 &&
+          data.status === "reserved"
+        ) {
+          activeMarkerKeys.add(data.key);
+          buildContinuation.restoreLengthRecovery({
+            key: data.key,
+            sourceTurnKey:
+              typeof data.sourceTurn === "string" ? data.sourceTurn : null,
+          });
+        }
+      } else if (entry?.customType === "workflow-build-boundary") {
+        if (typeof data?.terminalKey === "string") {
+          buildHandledLengthTerminals.add(data.terminalKey.slice(0, 240));
+        }
+        if (
+          data?.lastStop === "length" &&
+          typeof data.activeRef === "string" &&
+          typeof data.session === "string"
+        ) {
+          buildLastLengthBoundary = {
+            session: data.session,
+            plan: typeof data.plan === "string" ? data.plan : null,
+            activeRef: data.activeRef,
+            terminalKey:
+              typeof data.terminalKey === "string" ? data.terminalKey : null,
+            terminal: data.terminal ?? null,
+            planHash: typeof data.planHash === "string" ? data.planHash : undefined,
+          };
+        }
+      }
+    }
+    // Inactive markers are tombstones, not authority. They prevent a rewind
+    // from replaying the same row/scope while a new row or approved scope gets
+    // a fresh key. Active markers always win over a tombstone.
+    const allEntries: any[] = [...branch];
+    try {
+      const tree = (ctx as any)?.sessionManager?.getTree?.();
+      const visit = (node: any): void => {
+        if (!node || typeof node !== "object") return;
+        if (node.entry) allEntries.push(node.entry);
+        if (Array.isArray(node.children)) node.children.forEach(visit);
+      };
+      if (Array.isArray(tree)) tree.forEach(visit);
+    } catch {
+      // Branch-only hosts can still restore active markers safely.
+    }
+    const invalidated = new Set<string>(buildLengthRecoveryInvalidatedKeys);
+    for (const entry of allEntries) {
+      const data = entry?.data;
+      if (
+        entry?.customType === "workflow-length-recovery" &&
+        data?.version === 1 &&
+        typeof data.key === "string" &&
+        data.key.length <= 4_096 &&
+        !activeMarkerKeys.has(data.key)
+      ) {
+        invalidated.add(data.key);
+      }
+    }
+    for (const key of activeMarkerKeys) invalidated.delete(key);
+    buildLengthRecoveryInvalidatedKeys = new Set([...invalidated].slice(-64));
+  }
+
   function appendBuildBoundaryDiagnostic(
     phase: string,
     extra: Record<string, unknown> = {},
@@ -18259,6 +18544,24 @@ export default function workflowExtension(
         open: scope.remainingRows,
         cancelled: scope.cancelledRows ?? 0,
         activeRef: scope.firstOpenRef,
+        row: scope.firstOpenRef,
+        terminalKey: lastBoundaryTerminalKey,
+        terminal: lastBoundaryTerminal
+          ? {
+              identity: lastBoundaryTerminal.identity,
+              rawStopReason: lastBoundaryTerminal.rawStopReason,
+              stopReason: lastBoundaryTerminal.stopReason,
+              outputTokens: lastBoundaryTerminal.outputTokens,
+              reasoningTokens: lastBoundaryTerminal.reasoningTokens,
+              configuredMaxTokens: lastBoundaryTerminal.configuredMaxTokens,
+              effectiveMaxTokens: lastBoundaryTerminal.effectiveMaxTokens,
+              contextUsageTokens: lastBoundaryTerminal.contextUsageTokens,
+              contextLimitTokens: lastBoundaryTerminal.contextLimitTokens,
+              toolCallCount: lastBoundaryTerminal.toolCallCount,
+              unresolvedToolWork: lastBoundaryTerminal.hasUnresolvedToolWork,
+              fresh: lastBoundaryTerminal.fresh,
+            }
+          : null,
         lastStop: lastBoundaryStopReason ?? lastBoundaryStop,
         evidence: lastBuildProgress
           ? {
@@ -18321,6 +18624,7 @@ export default function workflowExtension(
           firstOpenRef: scope.firstOpenRef,
           detail,
           verification,
+          length: lastBoundaryLengthPause,
         }),
         "warning",
       );
@@ -36924,6 +37228,7 @@ export default function workflowExtension(
     // The host context is available to restore-time helpers (for example the
     // worktree restore projection's root id) before the later bind block.
     currentSessionCtx = ctx as any;
+    restoreBuildLengthHistory(ctx);
     // A rebind starts a new lifetime for queued mode transitions: anything
     // still waiting from the previous session must not publish into this one.
     modeSessionGeneration += 1;
@@ -38136,6 +38441,7 @@ export default function workflowExtension(
   });
 
   pi.on("session_tree", async (_event, ctx) => {
+    restoreBuildLengthHistory(ctx);
     // A rewind is a presentation boundary even when the controller survives:
     // its TODO panel detaches until the next fresh launch. Custody, the report
     // and routing are untouched.
@@ -41284,6 +41590,9 @@ export default function workflowExtension(
     try {
       const message = (event as any)?.message;
       if (!message || message.role !== "assistant") return;
+      buildTerminalMessage = message;
+      buildTerminalSequence += 1;
+      buildRunTerminalActive = true;
       const content = Array.isArray(message.content) ? message.content : [];
       const calls: { name: string; args: unknown }[] = [];
       const callIds = new Set<string>();
@@ -41496,6 +41805,7 @@ export default function workflowExtension(
           : "none",
       });
       pendingContinuationObservation = false;
+      pendingContinuationLengthRecovery = false;
       if (aborted) {
         disarmBuildContinuation("aborted");
       } else if (completion.settled) {
@@ -41720,6 +42030,9 @@ export default function workflowExtension(
     }
   });
   pi.on("agent_start", async (_event, ctx) => {
+    buildTerminalMessage = null;
+    buildTerminalSequence = 0;
+    buildRunTerminalActive = true;
     noteRootStarted(rootActivityTracker);
     refreshParentComposer(ctx as ExtensionContext);
   });
@@ -42141,7 +42454,10 @@ export default function workflowExtension(
           return {
             message: {
               customType: BUILD_MISSION_CUSTOM_TYPE,
-              content: `${buildMissionBlock(scope)}${btwInline}`,
+              content: `${buildMissionBlock({
+                ...scope,
+                lengthRecovery: buildLengthGuidanceFor(scope),
+              })}${btwInline}`,
               display: false,
               details: guidanceFor("mission", {
                 scopeId,
@@ -42319,9 +42635,60 @@ export default function workflowExtension(
       | "aborted"
       | "error";
     lastBoundaryOutcome = outcome;
+    const terminalKey = terminalAssistantIdentity(lastAssistant);
+    const capturedKey = terminalAssistantIdentity(buildTerminalMessage);
+    const freshTerminal = Boolean(
+      buildRunTerminalActive &&
+        buildTerminalMessage &&
+        lastAssistant &&
+        (buildTerminalMessage === lastAssistant ||
+          (capturedKey !== null && capturedKey === terminalKey) ||
+          (typeof buildTerminalMessage.timestamp === "number" &&
+            buildTerminalMessage.timestamp === lastAssistant.timestamp)),
+    );
+    lastBoundaryTerminal = readTerminalAssistantFacts(lastAssistant, {
+      identity: terminalKey,
+      fresh: freshTerminal,
+      configuredMaxTokens: usage.configuredMaxTokens,
+      effectiveMaxTokens: usage.effectiveMaxTokens,
+      contextUsageTokens: usage.tokens,
+      contextLimitTokens: usage.limit,
+      usageIncludesOutput: usage.includesOutput,
+      messages: contextMessages,
+    });
+    lastBoundaryTerminalKey = terminalKey;
+    lastBoundaryLengthPause = null;
+    if (lastAssistant?.stopReason === "length" && terminalKey) {
+      if (buildHandledLengthTerminals.has(terminalKey)) return undefined;
+      buildHandledLengthTerminals.add(terminalKey);
+    }
+    if (lastAssistant?.stopReason === "length") {
+      buildLastLengthBoundary = {
+        session: scope.sessionRef,
+        plan: scope.planPath,
+        activeRef: scope.firstOpenRef,
+        terminalKey,
+        terminal: lastBoundaryTerminal,
+        planHash: scope.planHash ?? null,
+      };
+    } else if (
+      lastAssistant &&
+      ((lastAssistant.stopReason === "stop" &&
+        lastBoundaryTerminal?.toolCallCount === 0) ||
+        lastAssistant.stopReason === "error" ||
+        lastAssistant.stopReason === "aborted")
+    ) {
+      // A normal final answer or failed run retires the old cutoff guidance.
+      // Tool-use/read turns deliberately retain it during recovery.
+      buildLastLengthBoundary = null;
+    }
     // Settle the previous proposed continuation against this boundary's
     // observed outcome before deciding anything new.
     try {
+      if (pendingContinuationLengthRecovery) {
+        // Length recovery has an independent one-row latch; it is never a
+        // shell-recovery attempt and cannot charge that budget.
+      } else {
       const settlement = shellRecovery.settleContinuation({ outcome });
       if (settlement.charged) {
         appendBuildBoundaryDiagnostic("recovery-attempt", { ...settlement });
@@ -42339,6 +42706,7 @@ export default function workflowExtension(
                   : "ok",
           ...(settlement.charged ? { reason: "unchanged-state" as const } : {}),
         });
+      }
       }
     } catch (_e) {
       void _e;
@@ -42361,13 +42729,27 @@ export default function workflowExtension(
       pausedReason: buildContinuation.pausedReason(),
       evidence: progress,
       recovery: shellRecovery.recoveryDirective(),
+      terminalAssistant: lastBoundaryTerminal,
+      lengthRecovery: {
+        automaticEnabled: automaticLengthRecoveryEnabled(scope),
+        automaticDeniedReason: lengthRecoveryDeniedReason(scope),
+        draftOverheadTokens: LENGTH_RECOVERY_DRAFT_OVERHEAD_TOKENS,
+      },
     });
     if (decision.action !== "continue") {
+      pendingContinuationLengthRecovery = false;
       if (decision.action === "stop") {
         lastBoundaryStopReason = decision.reason;
+        lastBoundaryLengthPause = decision.lengthRecovery ?? null;
         appendBuildBoundaryDiagnostic("boundary", {
           decision: "stop",
           reason: decision.reason,
+          eligibility: "denied",
+          denial: decision.reason,
+          proposed: false,
+          observed: false,
+          attempt: (event as any)?.attemptId ?? null,
+          lengthRecovery: decision.lengthRecovery ?? null,
         });
         pauseBuildContinuation(ctx, decision.reason);
       } else {
@@ -42379,16 +42761,59 @@ export default function workflowExtension(
       }
       return undefined;
     }
+    if (decision.lengthRecovery === true) {
+      const confirmed = persistLengthRecoveryMarker(
+        ctx,
+        scope,
+        lastBoundaryTerminalKey,
+      );
+      if (confirmed) {
+        const key = buildContinuation.lengthRecoveryKey(scope);
+        if (key) buildLengthRecoveryInvalidatedKeys.delete(key);
+      }
+      if (!confirmed) {
+        lastBoundaryStopReason = "length";
+        lastBoundaryLengthPause = {
+          outputTokens: lastBoundaryTerminal?.outputTokens ?? null,
+          configuredMaxTokens: lastBoundaryTerminal?.configuredMaxTokens ?? null,
+          toolCallCount: lastBoundaryTerminal?.toolCallCount ?? null,
+          recoveryExhausted: true,
+          contextPressure: false,
+          disabled: false,
+        };
+        appendBuildBoundaryDiagnostic("boundary", {
+          decision: "stop",
+          reason: "length",
+          eligibility: "denied",
+          denial: "length-recovery-marker-unconfirmed",
+          proposed: false,
+          observed: false,
+          lengthRecovery: lastBoundaryLengthPause,
+        });
+        pauseBuildContinuation(ctx, "length");
+        pendingContinuationLengthRecovery = false;
+        return undefined;
+      }
+    }
+    pendingContinuationLengthRecovery = decision.lengthRecovery === true;
     appendBuildBoundaryDiagnostic("boundary", {
       decision: "continue",
       reason: decision.reason,
       progressed: decision.progressed,
       nextRef: decision.firstOpenRef,
+      eligibility: "eligible",
+      denial: null,
       proposed: true,
       observed: false,
+      attempt: (event as any)?.attemptId ?? null,
+      lengthRecovery: decision.lengthRecovery === true
+        ? { automatic: true, sourceTurn: lastBoundaryTerminalKey }
+        : null,
     });
     pendingContinuationObservation = true;
-    shellRecovery.noteProposedContinuation();
+    if (decision.lengthRecovery !== true) {
+      shellRecovery.noteProposedContinuation();
+    }
     lastBoundaryStopReason = null;
     lastBoundaryStop = null;
     const draft = buildContinuationDraft({
@@ -42399,6 +42824,7 @@ export default function workflowExtension(
       lastReason: buildContinuation.pausedReason(),
       reliability: shellReliabilityDraft(),
       recoveryContext: decision.recoveryContext ?? null,
+      lengthRecovery: decision.lengthRecovery === true,
       verification:
         withVerificationRunHint(
           describeOpenVerification([
@@ -42421,6 +42847,7 @@ export default function workflowExtension(
             scopeId: activeBuildScopeId,
             planPath: scope.planPath,
             snapshot: true,
+            ...(decision.lengthRecovery === true ? { lengthRecovery: true } : {}),
           }),
         },
       ],
@@ -42454,6 +42881,7 @@ export default function workflowExtension(
     const messages = event.messages as any[];
     const setupPhase = buildSetupPhase();
     const armed = workflowMode === "build" && buildContinuation.isArmed();
+    const recoveryScope = armed ? buildScopeSnapshot() : null;
     const liveScopeId = armed ? activeBuildScopeId : null;
     const executionScope = liveExecutionScopeId();
     const planScopeKey = `${crossRunScopeKey("plan")}|${currentAuthoring ? "director" : "plan"}|${reviewEnabled() ? "review" : "plain"}`;
@@ -42534,7 +42962,14 @@ export default function workflowExtension(
         // Same-scope drafts survive in order; another scope's draft is revoked
         // and can never regain authority on a re-arm.
         if (!armed || !liveScopeId) return false;
-        return Boolean(g && g.kind === "continue" && g.scopeId === liveScopeId);
+        if (!g || g.kind !== "continue" || g.scopeId !== liveScopeId) return false;
+        if (
+          g.lengthRecovery === true &&
+          (!recoveryScope || !lengthGuidanceMatches(recoveryScope))
+        ) {
+          return false;
+        }
+        return true;
       }
       if (m?.customType === "workflow-todo-context") {
         if (!executionScope) return false;
@@ -42900,7 +43335,10 @@ export default function workflowExtension(
         lastStatusEmittedScopeId = scopeId;
         pushGuidanceDraft(
           BUILD_MISSION_CUSTOM_TYPE,
-          buildMissionBlock(scope),
+          buildMissionBlock({
+            ...scope,
+            lengthRecovery: buildLengthGuidanceFor(scope),
+          }),
           guidanceFor("mission", {
             scopeId,
             planPath: scope.planPath,

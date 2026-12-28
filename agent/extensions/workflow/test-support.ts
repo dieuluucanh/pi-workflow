@@ -1189,6 +1189,8 @@ export interface FakeCtxOptions {
   /** Host mode; one-shot print/JSON cannot receive an async report. */
   mode?: "tui" | "rpc" | "print" | "json";
   branch?: unknown[];
+  /** Optional full session tree for branch/rewind restoration tests. */
+  tree?: unknown;
   selectAnswer?: string | undefined;
   /** Per-dialog answers, consumed in order before falling back to selectAnswer. */
   selectAnswers?: Array<string | undefined>;
@@ -1290,6 +1292,7 @@ export function makeFakeCtx(over: FakeCtxOptions) {
       getBranch: () => over.branch ?? [],
       buildContextEntries: () => over.branch ?? [],
       getLeafEntry: () => (over.branch ?? []).at(-1),
+      getTree: () => over.tree ?? [],
     },
     async navigateTree(id: string, options?: unknown) {
       navigations.push({ id, options });

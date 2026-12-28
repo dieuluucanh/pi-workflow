@@ -34,6 +34,13 @@ export const BUILD_MISSION_CUSTOM_TYPE = "workflow-build-mission";
 /** Message type of a short superseding Build status update. */
 export const BUILD_STATUS_CUSTOM_TYPE = "workflow-build-status";
 
+/** The single bounded instruction used after an output-limit cutoff. */
+export const BUILD_LENGTH_RECOVERY_DIRECTIVE =
+  "Your previous response reached its output limit. Check the last successful tool result and current file state. Continue the active row with one small, independently checkable edit. Use an anchored edit of one function or section, aiming for under 100 changed lines and under 2,000 generated argument tokens. Read only the necessary range if uncertain. Finish the tool call before planning the next chunk. Inspect the result and run a focused check when appropriate. Avoid whole-file replacements, repeated broad reads and long narration. If the change cannot be split safely, report the precise blocker.";
+
+/** Conservative room for the recovery draft and its input metadata. */
+export const LENGTH_RECOVERY_DRAFT_OVERHEAD_TOKENS = 4_096;
+
 /**
  * Provenance metadata for workflow-injected guidance.
  *
@@ -71,6 +78,8 @@ export interface WorkflowGuidanceDetails {
     purpose?: string;
     /** True when the block is explicitly a point-in-time snapshot. */
     snapshot?: boolean;
+    /** True for the bounded output-limit recovery instruction. */
+    lengthRecovery?: boolean;
     /** Plan authoring kind for a plan-context message. */
     authoringKind?: "plan" | "director";
     /** Stable scope key for non-Build guidance (plan/orchestrator/director). */
@@ -195,6 +204,14 @@ export function isExplicitTodoListRequest(text: string): boolean {
 
 /** Live TODO state the controller is bound to. */
 export interface BuildScopeSnapshot {
+  /** Stable session branch root; never the changing leaf id. */
+  branchId?: string;
+  /** Stable identity of the active implementation row. */
+  firstOpenId?: string | null;
+  /** Content identity of the approved plan, when one is attached. */
+  planHash?: string | null;
+  /** True only for a directly authorized, non-child Build scope. */
+  interactive?: boolean;
   /** Workflow mode at observation time (`"build"` for a live scope). */
   mode: string | null;
   /** Todo store owner (`ordinary` for a top-level session). */
@@ -222,6 +239,36 @@ export interface BuildScopeSnapshot {
   generation: number;
   /** Fresh identity allocated on every legitimate arm (never reused). */
   scopeId?: string | null;
+}
+
+export interface TerminalAssistantFacts {
+  /** Host/provided terminal identity; null when it cannot be established. */
+  identity: string | null;
+  stopReason: string | null;
+  rawStopReason: string | null;
+  outputTokens: number | null;
+  reasoningTokens: number | null;
+  /** Catalog/request configuration, never a claim about the wire. */
+  configuredMaxTokens: number | null;
+  /** Explicit host-reported effective cap, or null when unknown. */
+  effectiveMaxTokens: number | null;
+  contextUsageTokens: number | null;
+  contextLimitTokens: number | null;
+  /** Whether context usage already includes the terminal output tokens. */
+  usageIncludesOutput: boolean;
+  toolCallCount: number | null;
+  hasUnresolvedToolWork: boolean;
+  fresh: boolean;
+}
+
+export interface LengthRecoveryPause {
+  outputTokens: number | null;
+  configuredMaxTokens: number | null;
+  toolCallCount: number | null;
+  recoveryExhausted: boolean;
+  contextPressure: boolean;
+  disabled: boolean;
+  branchInvalidated?: boolean;
 }
 
 export interface BoundaryFacts {
@@ -254,6 +301,141 @@ export interface BoundaryFacts {
     incidentId?: string | null;
     nonDiscriminatingAttempts?: number;
   } | null;
+  /** Fresh terminal assistant evidence for the current run, when available. */
+  terminalAssistant?: TerminalAssistantFacts | null;
+  /** Recovery policy and overhead; unknown policy fails closed. */
+  lengthRecovery?: {
+    automaticEnabled: boolean;
+    automaticDeniedReason?: "policy" | "branch" | null;
+    draftOverheadTokens?: number;
+  } | null;
+}
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
+function positiveFinite(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : null;
+}
+
+/** A bounded identity derived only from host/provider metadata. */
+export function terminalAssistantIdentity(message: unknown): string | null {
+  const record = message as any;
+  if (typeof record?.responseId === "string" && record.responseId.trim()) {
+    return `response:${record.responseId.trim().slice(0, 200)}`;
+  }
+  if (typeof record?.timestamp === "number" && Number.isFinite(record.timestamp)) {
+    return `timestamp:${record.timestamp}`;
+  }
+  return null;
+}
+
+function unresolvedToolWork(
+  messages: unknown[] | undefined,
+  terminal: any,
+  identity: string | null,
+): boolean {
+  if (!Array.isArray(messages)) return true;
+  let terminalIndex = messages.findIndex((message) => message === terminal);
+  if (terminalIndex < 0 && identity) {
+    terminalIndex = messages.findIndex(
+      (message) => terminalAssistantIdentity(message) === identity,
+    );
+  }
+  if (terminalIndex < 0) terminalIndex = messages.length - 1;
+  const pending = new Set<string>();
+  let unknownCall = false;
+  for (let index = 0; index <= terminalIndex; index += 1) {
+    const message: any = messages[index];
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block?.type !== "toolCall") continue;
+        if (typeof block.id === "string" && block.id) pending.add(block.id);
+        else unknownCall = true;
+      }
+    } else if (message?.role === "toolResult") {
+      if (typeof message.toolCallId === "string" && message.toolCallId) {
+        pending.delete(message.toolCallId);
+      } else {
+        unknownCall = true;
+      }
+    }
+  }
+  return unknownCall || pending.size > 0;
+}
+
+/**
+ * Extract bounded facts without retaining prompt, reasoning, tool bodies or
+ * other message content. Missing metadata remains null and never becomes an
+ * automatic-recovery eligibility claim.
+ */
+export function readTerminalAssistantFacts(
+  message: unknown,
+  options: {
+    identity?: string | null;
+    fresh?: boolean;
+    configuredMaxTokens?: number | null;
+    effectiveMaxTokens?: number | null;
+    contextUsageTokens?: number | null;
+    contextLimitTokens?: number | null;
+    usageIncludesOutput?: boolean;
+    hasUnresolvedToolWork?: boolean;
+    messages?: unknown[];
+    outputTokens?: number | null;
+    reasoningTokens?: number | null;
+    toolCallCount?: number | null;
+  } = {},
+): TerminalAssistantFacts | null {
+  const record = message as any;
+  if (!record || record.role !== "assistant") return null;
+  const content = Array.isArray(record.content) ? record.content : null;
+  const calls = content
+    ? content.filter((block: any) => block?.type === "toolCall")
+    : null;
+  const usage = record.usage && typeof record.usage === "object" ? record.usage : {};
+  const identity = options.identity !== undefined
+    ? options.identity
+    : terminalAssistantIdentity(record);
+  const outputTokens = finiteNonNegative(
+    options.outputTokens !== undefined ? options.outputTokens : usage.output,
+  );
+  const reasoningTokens = finiteNonNegative(
+    options.reasoningTokens !== undefined
+      ? options.reasoningTokens
+      : usage.reasoning,
+  );
+  const toolCallCount = options.toolCallCount !== undefined
+    ? finiteNonNegative(options.toolCallCount)
+    : calls
+      ? calls.length
+      : null;
+  const unresolved = options.hasUnresolvedToolWork !== undefined
+    ? options.hasUnresolvedToolWork
+    : unresolvedToolWork(options.messages, record, identity);
+  return {
+    identity: typeof identity === "string" && identity ? identity.slice(0, 240) : null,
+    stopReason: typeof record.stopReason === "string" ? record.stopReason : null,
+    rawStopReason:
+      typeof record.rawStopReason === "string" ? record.rawStopReason : null,
+    outputTokens,
+    reasoningTokens,
+    configuredMaxTokens: positiveFinite(options.configuredMaxTokens),
+    effectiveMaxTokens: positiveFinite(options.effectiveMaxTokens),
+    contextUsageTokens: finiteNonNegative(options.contextUsageTokens),
+    contextLimitTokens: positiveFinite(options.contextLimitTokens),
+    usageIncludesOutput: options.usageIncludesOutput === true,
+    toolCallCount,
+    hasUnresolvedToolWork:
+      (toolCallCount ?? 0) > 0 && record.stopReason === "length"
+        ? true
+        : unresolved,
+    fresh: options.fresh === true,
+  };
 }
 
 export type BuildStopReason =
@@ -277,15 +459,22 @@ export type BuildStopReason =
 export type BoundaryDecision =
   | {
       action: "continue";
-      reason: "work-remains" | "recover";
+      reason: "work-remains" | "recover" | "length-recovery";
       /** Whether the previous boundary produced progress. */
       progressed: boolean;
       remaining: number;
       firstOpenRef: string | null;
       /** One targeted recovery objective, only when an incident needs it. */
       recoveryContext?: string | null;
+      /** True only for the guarded output-limit recovery proposal. */
+      lengthRecovery?: boolean;
     }
-  | { action: "stop"; reason: BuildStopReason; remaining: number }
+  | {
+      action: "stop";
+      reason: BuildStopReason;
+      remaining: number;
+      lengthRecovery?: LengthRecoveryPause;
+    }
   | { action: "yield"; reason: BuildStopReason };
 
 export interface CompletionDecision {
@@ -334,6 +523,11 @@ interface ControllerState {
   >;
   /** Genuine implementation epoch (incremented on non-doc work/row close). */
   workEpoch: number;
+  /** Durable recovery reservations, independent of arm/reset lifetimes. */
+  lengthRecovery: Map<
+    string,
+    { used: boolean; sourceTurnKey: string | null }
+  >;
 }
 
 /**
@@ -343,6 +537,60 @@ interface ControllerState {
  * human resume request), never from mode entry, restore or a reload. The state
  * is intentionally in-memory: a restart cannot replay autonomous turns.
  */
+function lengthRecoveryKey(scope: BuildScopeSnapshot): string | null {
+  if (
+    !scope.sessionRef ||
+    !scope.branchId ||
+    scope.branchId === "unknown" ||
+    !scope.firstOpenId ||
+    !scope.firstOpenRef ||
+    (scope.planPath !== null && !scope.planHash)
+  ) {
+    return null;
+  }
+  return JSON.stringify([
+    scope.sessionRef,
+    scope.branchId,
+    scope.planPath ?? null,
+    scope.planHash ?? null,
+    scope.firstOpenId,
+  ]);
+}
+
+function lengthPause(
+  terminal: TerminalAssistantFacts | null | undefined,
+  over: Partial<LengthRecoveryPause> = {},
+): LengthRecoveryPause {
+  return {
+    outputTokens: terminal?.outputTokens ?? null,
+    configuredMaxTokens: terminal?.configuredMaxTokens ?? null,
+    toolCallCount: terminal?.toolCallCount ?? null,
+    recoveryExhausted: false,
+    contextPressure: false,
+    disabled: false,
+    ...over,
+  };
+}
+
+function knownOutputCapHit(terminal: TerminalAssistantFacts): boolean {
+  return Boolean(
+    terminal.fresh &&
+      terminal.identity &&
+      terminal.stopReason === "length" &&
+      (terminal.rawStopReason === null || terminal.rawStopReason === "length") &&
+      terminal.outputTokens !== null &&
+      terminal.configuredMaxTokens !== null &&
+      terminal.outputTokens === terminal.configuredMaxTokens &&
+      (terminal.effectiveMaxTokens === null ||
+        terminal.effectiveMaxTokens === terminal.outputTokens) &&
+      terminal.toolCallCount === 0 &&
+      !terminal.hasUnresolvedToolWork &&
+      terminal.contextUsageTokens !== null &&
+      terminal.contextLimitTokens !== null &&
+      terminal.usageIncludesOutput,
+  );
+}
+
 export function createBuildContinuationController(
   limits: {
     maxContinuations: number;
@@ -368,6 +616,7 @@ export function createBuildContinuationController(
     lastProgressed: false,
     verificationRecovery: new Map(),
     workEpoch: 0,
+    lengthRecovery: new Map(),
   };
 
   function reset(): void {
@@ -389,6 +638,25 @@ export function createBuildContinuationController(
 
   return {
     limits,
+
+    /** Restore only markers found on the active branch by the host. */
+    restoreLengthRecovery(record: {
+      key: string;
+      sourceTurnKey?: string | null;
+    }): void {
+      if (!record.key) return;
+      const existing = state.lengthRecovery.get(record.key);
+      if (existing?.used) return;
+      state.lengthRecovery.set(record.key, {
+        used: true,
+        sourceTurnKey: record.sourceTurnKey ?? null,
+      });
+    },
+
+    /** Stable key used for the branch-local durable marker. */
+    lengthRecoveryKey(scope: BuildScopeSnapshot): string | null {
+      return lengthRecoveryKey(scope);
+    },
 
     arm(scope: BuildScopeSnapshot, nowMs: number): void {
       reset();
@@ -461,6 +729,12 @@ export function createBuildContinuationController(
           armed.sessionRef === scope.sessionRef &&
           armed.generation === scope.generation &&
           (armed.planPath ?? null) === (scope.planPath ?? null) &&
+          (armed.branchId === undefined ||
+            scope.branchId === undefined ||
+            armed.branchId === scope.branchId) &&
+          (armed.planHash === undefined ||
+            scope.planHash === undefined ||
+            armed.planHash === scope.planHash) &&
           (armed.scopeId ?? null) === (scope.scopeId ?? null);
         if (!sameScope) {
           state.lastStopReason = "scope-changed";
@@ -474,10 +748,6 @@ export function createBuildContinuationController(
       if (facts.outcome === "error" || facts.stopReason === "error") {
         state.lastStopReason = "error";
         return { action: "stop", reason: "error", remaining };
-      }
-      if (facts.stopReason === "length") {
-        state.lastStopReason = "length";
-        return { action: "stop", reason: "length", remaining };
       }
       if (facts.pausedReason !== null || state.pausedReason !== null) {
         state.lastStopReason = "paused-by-model";
@@ -596,6 +866,94 @@ export function createBuildContinuationController(
       if (facts.nowMs - state.startedAt >= limits.maxElapsedMs) {
         state.lastStopReason = "budget-exhausted";
         return { action: "stop", reason: "budget-exhausted", remaining };
+      }
+      if (facts.stopReason === "length") {
+        state.lastStopReason = "length";
+        const terminal = facts.terminalAssistant;
+        const key = lengthRecoveryKey(scope);
+        const reservation = key ? state.lengthRecovery.get(key) : undefined;
+        const deniedReason = facts.lengthRecovery?.automaticDeniedReason;
+        const automaticOff = facts.lengthRecovery?.automaticEnabled !== true;
+        const branchInvalidated = deniedReason === "branch";
+        const disabled = automaticOff && !branchInvalidated;
+        const basePause = lengthPause(terminal, { disabled, branchInvalidated });
+        if (reservation?.used) {
+          return {
+            action: "stop",
+            reason: "length",
+            remaining,
+            lengthRecovery: lengthPause(terminal, {
+              ...basePause,
+              recoveryExhausted: true,
+            }),
+          };
+        }
+        if (
+          !key ||
+          scope.mode !== "build" ||
+          scope.interactive !== true ||
+          scope.remainingRows <= 0 ||
+          automaticOff ||
+          !terminal ||
+          !knownOutputCapHit(terminal)
+        ) {
+          return {
+            action: "stop",
+            reason: "length",
+            remaining,
+            lengthRecovery: basePause,
+          };
+        }
+        const expectedOutput =
+          terminal.effectiveMaxTokens ?? terminal.configuredMaxTokens;
+        const overhead = facts.lengthRecovery?.draftOverheadTokens;
+        const draftOverhead =
+          typeof overhead === "number" && Number.isFinite(overhead) && overhead >= 0
+            ? overhead
+            : LENGTH_RECOVERY_DRAFT_OVERHEAD_TOKENS;
+        const reserve =
+          Number.isFinite(limits.reserveTokens) && limits.reserveTokens > 0
+            ? limits.reserveTokens
+            : BUILD_CONTINUATION_LIMITS.reserveTokens;
+        const priorOutput = terminal.usageIncludesOutput
+          ? 0
+          : terminal.outputTokens ?? 0;
+        const projectedUsage =
+          (terminal.contextUsageTokens ?? 0) +
+          priorOutput +
+          draftOverhead +
+          Math.max(reserve, expectedOutput ?? 0);
+        if (
+          terminal.contextUsageTokens === null ||
+          terminal.contextLimitTokens === null ||
+          projectedUsage >= terminal.contextLimitTokens
+        ) {
+          return {
+            action: "stop",
+            reason: "context-budget",
+            remaining,
+            lengthRecovery: lengthPause(terminal, {
+              ...basePause,
+              contextPressure: true,
+            }),
+          };
+        }
+        // Reserve before returning the proposal. If the host cannot confirm
+        // the durable marker, the caller withholds the proposal and this latch
+        // prevents an automatic resend.
+        state.lengthRecovery.set(key, {
+          used: true,
+          sourceTurnKey: terminal.identity,
+        });
+        state.continuations += 1;
+        return {
+          action: "continue",
+          reason: "length-recovery",
+          progressed,
+          remaining,
+          firstOpenRef: scope.firstOpenRef,
+          lengthRecovery: true,
+        };
       }
       if (
         facts.usageTokens === null ||
@@ -740,6 +1098,7 @@ export function buildMissionBlock(scope: {
   planPath: string | null;
   remainingRows: number;
   firstOpenRef: string | null;
+  lengthRecovery?: boolean;
 }): string {
   const plan = scope.planPath ? `Plan: ${scope.planPath}` : "Plan: (none attached)";
   const first = scope.firstOpenRef
@@ -754,6 +1113,7 @@ export function buildMissionBlock(scope: {
     "Work the next open row, then the next one, without a routine summary between rows; do not write progress reports.",
     "If a required action is refused or a real external blocker exists, record it with `workflow_todo pause` instead of repeating it.",
     "Run the plan's `## Verification` with ordinary tools before closing the last substantive row, or say why it cannot run.",
+    ...(scope.lengthRecovery ? [BUILD_LENGTH_RECOVERY_DIRECTIVE] : []),
   ].join("\n");
 }
 
@@ -794,6 +1154,8 @@ export function buildContinuationDraft(input: {
   reliability?: string | null;
   /** One targeted recovery objective/context (already redacted). */
   recoveryContext?: string | null;
+  /** Previous response hit the output limit; use the bounded recovery directive. */
+  lengthRecovery?: boolean;
 }): string {
   return [
     "[DIRECT BUILD CONTINUATION — SAME RUN]",
@@ -815,6 +1177,7 @@ export function buildContinuationDraft(input: {
       : []),
     ...(input.reliability ? [`Shell reliability: ${input.reliability}`] : []),
     ...(input.recoveryContext ? [input.recoveryContext] : []),
+    ...(input.lengthRecovery ? [BUILD_LENGTH_RECOVERY_DIRECTIVE] : []),
     ...(input.lastReason ? [`Reason: ${input.lastReason}`] : []),
   ].join("\n");
 }
@@ -838,7 +1201,41 @@ export function buildPauseNotice(input: {
   detail: string | null;
   /** Bounded open-plan-check text; used for verification-stalled. */
   verification?: string | null;
+  /** Confirmed output-limit facts; unknown values are rendered as unknown. */
+  length?: LengthRecoveryPause | null;
 }): string {
+  if (
+    (input.reason === "length" || input.reason === "context-budget") &&
+    input.length
+  ) {
+    const count = (value: number | null) =>
+      value === null ? "an unknown number of" : value.toLocaleString("en-US");
+    const output = input.length.outputTokens === null
+      ? "an unknown number of output tokens"
+      : `${count(input.length.outputTokens)} output tokens`;
+    const calls = input.length.toolCallCount === null
+      ? "an unknown number of tool calls"
+      : input.length.toolCallCount === 0
+        ? "no tool call"
+        : `${count(input.length.toolCallCount)} tool call(s)`;
+    const exhausted = input.length.recoveryExhausted
+      ? " Automatic length recovery is exhausted for this row and approved scope."
+      : "";
+    const disabled = input.length.branchInvalidated
+      ? " Automatic length recovery is blocked on this branch; choose a new row or approved scope."
+      : input.length.disabled
+        ? " Automatic length recovery is disabled by policy; manual resume remains available."
+        : "";
+    const context = input.length.contextPressure
+      ? " Insufficient context headroom remains; use /compact before another Build prompt."
+      : "";
+    return [
+      `Build paused on row ${input.firstOpenRef ?? "unknown"} with ${input.remaining} tasks open.`,
+      `The last response reached ${output} and returned ${calls}. Earlier edits may be present.`,
+      "Resume with one small, anchored edit at a time. Check the diff first.",
+      `${exhausted}${disabled}${context}`.trim(),
+    ].filter(Boolean).join("\n");
+  }
   if (input.reason === "paused-by-model") {
     return [
       `Direct Build paused — ${input.done} done, ${input.remaining} open.`,

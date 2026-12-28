@@ -578,3 +578,220 @@ test(
     }
   },
 );
+
+function sdkLengthMessage(responseId: string) {
+  return {
+    ...fauxAssistantMessage("x".repeat(256), {
+      stopReason: "length",
+      responseId,
+    }),
+    rawStopReason: "length",
+  };
+}
+
+async function bootSdkLengthFixture(responses: any[], withWrite = false) {
+  const { cwd, agentDir, root } = tmpProject();
+  const sessionDir = path.join(root, "sessions");
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const planPath = path.join(cwd, ".pi", "plans", "length-fixture.md");
+  fs.mkdirSync(path.dirname(planPath), { recursive: true });
+  fs.writeFileSync(planPath, "# Plan: synthetic length fixture\n\n## Steps\n\n1. recover\n");
+  const target = path.join(cwd, "value.txt");
+  fs.writeFileSync(target, "before\n");
+  const previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const previousSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.PI_CODING_AGENT_SESSION_DIR = sessionDir;
+  const workflowExtension = (await import("./index.ts")).default;
+  const faux = fauxProvider({
+    models: [{ id: "length-fixture", contextWindow: 524_288, maxTokens: 64 }],
+  });
+  const modelRuntime = await ModelRuntime.create();
+  modelRuntime.registerNativeProvider(faux.provider);
+  faux.setResponses(responses);
+  const sessionManager = SessionManager.inMemory(cwd);
+  sessionManager.appendCustomEntry("workflow", {
+    mode: "build",
+    enabled: false,
+    executing: true,
+    todos: [{
+      step: 1,
+      text: "recover row",
+      completed: false,
+      status: "pending",
+      ref: "1",
+      label: "1",
+      source: "agent",
+    }],
+    todoRevision: 1,
+    planFile: planPath,
+  });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd,
+    agentDir,
+    extensionFactories: [(pi) => workflowExtension(pi as never, { isTerminalHost: () => false })],
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({
+    cwd,
+    agentDir,
+    modelRuntime,
+    model: faux.getModel(),
+    resourceLoader,
+    sessionManager,
+    settingsManager: SettingsManager.inMemory(
+      { compaction: { enabled: false }, retry: { enabled: false } },
+      { projectTrusted: true },
+    ),
+    tools: withWrite ? ["write"] : ["read"],
+  });
+  return {
+    session,
+    faux,
+    target,
+    cleanup() {
+      session.dispose();
+      if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgent;
+      if (previousSessions === undefined)
+        delete process.env.PI_CODING_AGENT_SESSION_DIR;
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previousSessions;
+    },
+  };
+}
+
+test(
+  "real SDK: one cap-hit recovery executes one fresh complete edit",
+  { timeout: 90_000 },
+  async () => {
+    let recoveryContext: any[] = [];
+    const fixture = await bootSdkLengthFixture([
+      sdkLengthMessage("synthetic-sdk-length-1"),
+      (context: any) => {
+        recoveryContext = context.messages;
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "value.txt", content: "recovered\n" } as any),
+        ]);
+      },
+      fauxAssistantMessage("Row one done. [DONE:1]"),
+      fauxAssistantMessage("must not be requested"),
+    ], true);
+    try {
+      await fixture.session.bindExtensions({ mode: "print" });
+      const before = fixture.faux.state.callCount;
+      await fixture.session.prompt("continue the current TODO list");
+      assert.equal(fixture.faux.state.callCount - before, 3);
+      assert.equal(fs.readFileSync(fixture.target, "utf8"), "recovered\n");
+      const serialized = JSON.stringify(recoveryContext);
+      assert.equal(
+        serialized.match(/\[DIRECT BUILD CONTINUATION — SAME RUN\]/g)?.length ?? 0,
+        1,
+        "the recovery directive appears exactly once in the next model context",
+      );
+      assert.match(serialized, /previous response reached its output limit/);
+      const branch = fixture.session.sessionManager.getBranch() as any[];
+      assert.equal(
+        branch.filter((entry) => entry.customType === "workflow-length-recovery").length,
+        1,
+      );
+      const boundaries = branch.filter((entry) => entry.customType === "workflow-build-boundary");
+      assert.ok(boundaries.some((entry) =>
+        entry.data?.reason === "length-recovery" &&
+        entry.data?.terminal?.outputTokens === 64 &&
+        entry.data?.terminal?.configuredMaxTokens === 64 &&
+        entry.data?.terminal?.toolCallCount === 0
+      ));
+    } finally {
+      fixture.cleanup();
+    }
+  },
+);
+
+test(
+  "real SDK: truncated calls get only the host failure follow-up, never a duplicate recovery",
+  { timeout: 90_000 },
+  async () => {
+    const call = fauxToolCall("write", { path: "value.txt", content: "bad" } as any);
+    const toolText = `write:${JSON.stringify(call.arguments)}`;
+    const message = {
+      ...fauxAssistantMessage(
+        [
+          { type: "text", text: "x".repeat(256 - toolText.length - 1) },
+          call,
+        ] as any,
+        { stopReason: "length", responseId: "synthetic-sdk-truncated" },
+      ),
+      rawStopReason: "length",
+    };
+    const fixture = await bootSdkLengthFixture([
+      message,
+      fauxAssistantMessage("Row one done. [DONE:1]"),
+      fauxAssistantMessage("must not be requested"),
+    ], true);
+    try {
+      await fixture.session.bindExtensions({ mode: "print" });
+      const before = fixture.faux.state.callCount;
+      await fixture.session.prompt("continue the current TODO list");
+      assert.equal(
+        fixture.faux.state.callCount - before,
+        2,
+        "one host follow-up is allowed; Workflow adds no duplicate",
+      );
+      assert.equal(fs.readFileSync(fixture.target, "utf8"), "before\n");
+      const branch = fixture.session.sessionManager.getBranch() as any[];
+      assert.equal(
+        branch.filter((entry) => entry.customType === "workflow-length-recovery").length,
+        0,
+      );
+      assert.equal(
+        branch.filter((entry) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE).length,
+        0,
+      );
+      const diagnostics = branch.filter((entry) =>
+        entry.customType === "workflow-build-boundary" ||
+        entry.customType === "workflow-length-recovery"
+      );
+      assert.doesNotMatch(
+        JSON.stringify(diagnostics),
+        /bad|value\.txt|must not be requested/,
+        "diagnostics do not persist tool arguments or response prose",
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  },
+);
+
+test(
+  "real SDK: a second cutoff pauses without a request storm or duplicate draft",
+  { timeout: 90_000 },
+  async () => {
+    const fixture = await bootSdkLengthFixture([
+      sdkLengthMessage("synthetic-sdk-length-1"),
+      sdkLengthMessage("synthetic-sdk-length-2"),
+      fauxAssistantMessage("must not be requested"),
+    ]);
+    try {
+      await fixture.session.bindExtensions({ mode: "print" });
+      const before = fixture.faux.state.callCount;
+      await fixture.session.prompt("continue the current TODO list");
+      assert.equal(fixture.faux.state.callCount - before, 2);
+      const branch = fixture.session.sessionManager.getBranch() as any[];
+      assert.equal(
+        branch.filter((entry) => entry.customType === "workflow-length-recovery").length,
+        1,
+      );
+      assert.equal(
+        branch.filter((entry) => entry.customType === BUILD_CONTINUE_CUSTOM_TYPE).length,
+        1,
+      );
+      assert.ok(branch.some((entry) =>
+        entry.customType === "workflow-build-boundary" &&
+        entry.data?.reason === "length" &&
+        entry.data?.lengthRecovery?.recoveryExhausted === true
+      ));
+    } finally {
+      fixture.cleanup();
+    }
+  },
+);

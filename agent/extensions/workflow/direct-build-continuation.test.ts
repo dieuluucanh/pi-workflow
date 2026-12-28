@@ -10,11 +10,13 @@ import assert from "node:assert/strict";
 
 import {
   BUILD_CONTINUATION_LIMITS,
+  BUILD_LENGTH_RECOVERY_DIRECTIVE,
   buildContinuationDraft,
   buildMissionBlock,
   buildPauseNotice,
   createBuildContinuationController,
   detectBuildContinuationIntent,
+  readTerminalAssistantFacts,
   isExplicitTodoListRequest,
   type BoundaryFacts,
   type BuildScopeSnapshot,
@@ -31,6 +33,10 @@ function scope(over: Partial<BuildScopeSnapshot> = {}): BuildScopeSnapshot {
     doneSignature: "1|2|3|4|5|6|7|8|9|10",
     sessionRef: "session-a",
     generation: 3,
+    branchId: "branch-a",
+    firstOpenId: "row-11",
+    planHash: "plan-hash",
+    interactive: true,
     ...over,
   };
 }
@@ -532,6 +538,264 @@ test("completion: distinguishes implementation completion from verified completi
   assert.equal(verified.settled, true);
   assert.equal(verified.implementationComplete, true);
   assert.equal(verified.verified, true);
+});
+
+// ── output-limit recovery ────────────────────────────────────────
+
+function incidentTerminal(over: Record<string, unknown> = {}) {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "synthetic progress" }],
+    usage: { output: 16_384, reasoning: 3_801, totalTokens: 519_348 },
+    stopReason: "length",
+    rawStopReason: "length",
+    responseId: "synthetic-response-1",
+    timestamp: 1,
+    ...over,
+  };
+}
+
+function terminalFacts(over: Record<string, unknown> = {}) {
+  return readTerminalAssistantFacts(incidentTerminal(), {
+    fresh: true,
+    configuredMaxTokens: 16_384,
+    contextUsageTokens: 519_348,
+    contextLimitTokens: 1_048_576,
+    usageIncludesOutput: true,
+    hasUnresolvedToolWork: false,
+    ...over,
+  })!;
+}
+
+function lengthFacts(over: Partial<BoundaryFacts> = {}): BoundaryFacts {
+  return facts({
+    stopReason: "length",
+    usageTokens: 519_348,
+    contextLimitTokens: 1_048_576,
+    terminalAssistant: terminalFacts(),
+    lengthRecovery: { automaticEnabled: true },
+    ...over,
+  });
+}
+
+function lengthScope(over: Partial<BuildScopeSnapshot> = {}): BuildScopeSnapshot {
+  return scope({
+    totalRows: 11,
+    remainingRows: 7,
+    firstOpenRef: "5",
+    firstOpenId: "row-5",
+    ...over,
+  });
+}
+
+test("length facts: sanitized terminal usage and zero-call evidence stay distinct", () => {
+  const terminal = terminalFacts();
+  assert.equal(terminal.identity, "response:synthetic-response-1");
+  assert.equal(terminal.outputTokens, 16_384);
+  assert.equal(terminal.reasoningTokens, 3_801);
+  assert.equal(terminal.configuredMaxTokens, 16_384);
+  assert.equal(terminal.toolCallCount, 0);
+  assert.equal(terminal.hasUnresolvedToolWork, false);
+  assert.equal(terminal.usageIncludesOutput, true);
+});
+
+test("controller: one eligible cap hit recovers once per stable row and scope", () => {
+  const c = createBuildContinuationController();
+  const s = lengthScope();
+  c.arm(s, 0);
+  const first = c.decide(s, lengthFacts());
+  assert.equal(first.action, "continue");
+  assert.equal((first as any).reason, "length-recovery");
+  assert.equal((first as any).lengthRecovery, true);
+
+  // A human resume creates a new arm, not a new recovery budget.
+  c.arm(s, 10);
+  const second = c.decide(s, lengthFacts({
+    terminalAssistant: terminalFacts({ identity: "synthetic-response-2" }),
+  }));
+  assert.equal(second.action, "stop");
+  assert.equal((second as any).reason, "length");
+  assert.equal((second as any).lengthRecovery.recoveryExhausted, true);
+
+  // Genuine row advancement has a fresh independent latch.
+  c.arm(lengthScope({ firstOpenRef: "6", firstOpenId: "row-6" }), 20);
+  assert.equal(c.decide(lengthScope({ firstOpenRef: "6", firstOpenId: "row-6" }), lengthFacts()).action, "continue");
+});
+
+test("controller: length recovery fails closed for ambiguous or unresolved evidence", () => {
+  const cases: Array<[Partial<BoundaryFacts>, string]> = [
+    [{ terminalAssistant: terminalFacts({ configuredMaxTokens: null }) }, "length"],
+    [{ terminalAssistant: terminalFacts({ outputTokens: 16_000 }) }, "length"],
+    [{ terminalAssistant: terminalFacts({ fresh: false }) }, "length"],
+    [{ terminalAssistant: terminalFacts({ identity: null }) }, "length"],
+    [{ terminalAssistant: terminalFacts({ toolCallCount: 1, hasUnresolvedToolWork: true }) }, "length"],
+    [{ hasPendingMessages: true }, "user-work-pending"],
+    [{ lengthRecovery: { automaticEnabled: false } }, "length"],
+  ];
+  for (const [over, reason] of cases) {
+    const c = createBuildContinuationController();
+    const s = lengthScope();
+    c.arm(s, 0);
+    const decision = c.decide(s, lengthFacts(over));
+    assert.equal(decision.action, "stop", JSON.stringify(over));
+    assert.equal((decision as any).reason, reason);
+  }
+  const yielded = createBuildContinuationController();
+  yielded.arm(lengthScope(), 0);
+  const existing = yielded.decide(
+    lengthScope(),
+    lengthFacts({ continueAlreadyRequested: true }),
+  );
+  assert.equal(existing.action, "yield");
+  assert.equal((existing as any).reason, "already-continuing");
+});
+
+test("controller: incident usage needs compaction in a 512K window but fits 1M", () => {
+  const small = createBuildContinuationController();
+  const ss = lengthScope();
+  small.arm(ss, 0);
+  const paused = small.decide(ss, lengthFacts({
+    contextLimitTokens: 524_288,
+    terminalAssistant: terminalFacts({ contextLimitTokens: 524_288 }),
+  }));
+  assert.equal(paused.action, "stop");
+  assert.equal((paused as any).reason, "context-budget");
+  assert.equal((paused as any).lengthRecovery.contextPressure, true);
+
+  const large = createBuildContinuationController();
+  large.arm(ss, 0);
+  assert.equal(large.decide(ss, lengthFacts()).action, "continue");
+});
+
+test("text: length directive and pause notice are actionable without inventing counts", () => {
+  const draft = buildContinuationDraft({
+    planPath: "C:/tmp/plan.md",
+    remainingRows: 7,
+    firstOpenRef: "5",
+    recover: false,
+    lastReason: null,
+    lengthRecovery: true,
+  });
+  assert.ok(draft.includes(BUILD_LENGTH_RECOVERY_DIRECTIVE));
+  const notice = buildPauseNotice({
+    reason: "length",
+    done: 4,
+    remaining: 7,
+    firstOpenRef: "5",
+    detail: null,
+    length: {
+      outputTokens: 16_384,
+      configuredMaxTokens: 16_384,
+      toolCallCount: 0,
+      recoveryExhausted: false,
+      contextPressure: false,
+      disabled: false,
+    },
+  });
+  assert.match(notice, /16,384 output tokens/);
+  assert.match(notice, /no tool call/);
+  assert.match(notice, /small, anchored edit/);
+  const exhausted = buildPauseNotice({
+    reason: "length",
+    done: 4,
+    remaining: 7,
+    firstOpenRef: "5",
+    detail: null,
+    length: { outputTokens: null, configuredMaxTokens: null, toolCallCount: null, recoveryExhausted: true, contextPressure: false, disabled: false },
+  });
+  assert.match(exhausted, /automatic length recovery is exhausted/i);
+});
+
+test("controller: incident replay allows one automatic retry across two human resumes", () => {
+  const c = createBuildContinuationController();
+  const s = lengthScope();
+  const decisions: any[] = [];
+  c.arm(s, 0);
+  for (const [index, accepted] of [27, 3, 0].entries()) {
+    if (index > 0) c.arm(s, index * 10);
+    decisions.push(c.decide(s, lengthFacts({
+      evidence: {
+        rowRef: "5",
+        meaningful: true,
+        reasons: ["implementation"],
+        accepted: Array.from({ length: accepted }, () => "synthetic-edit"),
+        repeated: [],
+        blocked: [],
+        unknown: [],
+      },
+      terminalAssistant: terminalFacts({ identity: `response:replay-${index}` }),
+    })));
+  }
+  assert.deepEqual(decisions.map((decision) => decision.action), ["continue", "stop", "stop"]);
+  assert.equal(decisions[0].reason, "length-recovery");
+  assert.equal(decisions[1].lengthRecovery.recoveryExhausted, true);
+  assert.equal(decisions[2].lengthRecovery.recoveryExhausted, true);
+  assert.equal(c.completion(s, { aborted: false, outcome: "completed" }).verified, false);
+});
+
+test("controller: restored reservation survives reload and fails closed on invalid evidence", () => {
+  const first = createBuildContinuationController();
+  const s = lengthScope();
+  first.arm(s, 0);
+  assert.equal(first.decide(s, lengthFacts()).action, "continue");
+  const key = first.lengthRecoveryKey(s);
+  assert.ok(key);
+
+  const reloaded = createBuildContinuationController();
+  reloaded.restoreLengthRecovery({ key: key!, sourceTurnKey: "response:old" });
+  reloaded.arm(s, 0);
+  const duplicate = reloaded.decide(s, lengthFacts({
+    terminalAssistant: terminalFacts({ identity: "response:new" }),
+  }));
+  assert.equal(duplicate.action, "stop");
+  assert.equal((duplicate as any).lengthRecovery.recoveryExhausted, true);
+
+  for (const over of [
+    { outputTokens: Number.NaN },
+    { contextUsageTokens: Number.NaN },
+    { usageIncludesOutput: false },
+    { effectiveMaxTokens: 8_192 },
+  ]) {
+    const c = createBuildContinuationController();
+    c.arm(s, 0);
+    assert.equal(c.decide(s, lengthFacts({ terminalAssistant: terminalFacts(over) })).action, "stop");
+  }
+});
+
+test("controller: verification-only, non-interactive and changed scopes never auto-recover", () => {
+  const verification = lengthScope({
+    remainingRows: 0,
+    firstOpenRef: null,
+    firstOpenId: null,
+    outstandingVerification: 1,
+    openObligationIds: ["v1"],
+  });
+  const c = createBuildContinuationController();
+  c.arm(verification, 0);
+  assert.equal(c.decide(verification, lengthFacts()).action, "stop");
+
+  const nonInteractive = createBuildContinuationController();
+  const ns = lengthScope({ interactive: false });
+  nonInteractive.arm(ns, 0);
+  assert.equal(nonInteractive.decide(ns, lengthFacts()).action, "stop");
+
+  const changed = createBuildContinuationController();
+  changed.arm(lengthScope(), 0);
+  assert.equal(
+    (changed.decide(lengthScope({ branchId: "branch-b" }), lengthFacts()) as any).reason,
+    "scope-changed",
+  );
+  assert.equal(
+    (changed.decide(lengthScope({ planHash: "new-plan" }), lengthFacts()) as any).reason,
+    "scope-changed",
+  );
+
+  const budget = createBuildContinuationController({
+    ...BUILD_CONTINUATION_LIMITS,
+    maxContinuations: 0,
+  });
+  budget.arm(lengthScope(), 0);
+  assert.equal((budget.decide(lengthScope(), lengthFacts()) as any).reason, "budget-exhausted");
 });
 
 test("intent: whole-utterance go-ahead consent arms; proposals never authorize", () => {
