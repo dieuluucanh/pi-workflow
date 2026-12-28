@@ -565,8 +565,9 @@ export function padToDisplayCells(text: string, cells: number): string {
 
 /**
  * Paint one overlay line to an exact display width with the panel background.
- * `theme.style` is used because there is no overlay backdrop option; a
- * distinct `userMessageBg` keeps the panel visible on light and dark themes.
+ * Use terminal blue directly: `userMessageBg` can resolve to the terminal's
+ * default black background, which makes the overlay indistinguishable from
+ * the surrounding terminal.
  */
 export function paintOverlayLine(
   theme: {
@@ -591,12 +592,16 @@ export function paintOverlayLine(
     if (typeof theme.style === "function") {
       return theme.style(final, {
         fg: opts.selected ? "warning" : opts.muted ? "muted" : "text",
-        bg: "userMessageBg",
+        // ANSI color index 4 is terminal blue. Unlike a theme token, this
+        // cannot fall back to the terminal's default (often black) background.
+        bg: { kind: "indexed", index: 4 },
         ...(opts.selected ? { bold: true } : {}),
       });
     }
     if (typeof theme.bg === "function") {
-      return theme.bg("userMessageBg", final);
+      // Theme.bg accepts tokens only; use the equivalent standard ANSI blue
+      // directly when a host exposes no theme.style method.
+      return `\u001b[44m${final}\u001b[49m`;
     }
   } catch {
     /* a theme refusal must never break the panel */

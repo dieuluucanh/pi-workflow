@@ -100,3 +100,25 @@ test("review recovery: aborts and deterministic request errors never advance", (
     assert.equal(isModelSwitchWorthyFailure(text), false, text);
   }
 });
+
+
+test("missing registration is bootstrap and sanitize removes secrets/multiline", async () => {
+  const { sanitizeReviewErrorText } = await import("./review-recovery.ts");
+  assert.equal(
+    classifyReviewFailureKind(
+      "reviewer model command-code/deepseek is not in the model registry — run /role set reviewer",
+      false,
+    ),
+    "bootstrap",
+  );
+  assert.equal(
+    classifyReviewFailureKind("the reviewer session has no usable auth for provider x", false),
+    "bootstrap",
+  );
+  assert.equal(classifyReviewFailureKind("shell guard stopped the review: x", false), "shell_guard");
+  const safe = sanitizeReviewErrorText(
+    "Authorization: Bearer sk-secret-123456\nX-Api-Key: abc123\nline two",
+  );
+  assert.equal(/sk-secret|abc123|\n/.test(safe), false);
+  assert.match(safe, /\[redacted\]/);
+});

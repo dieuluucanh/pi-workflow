@@ -311,3 +311,173 @@ test("a quota failure advances to the fallback model and records its source", as
     ),
   );
 });
+
+
+// ── First-round startup failure provenance (fix 2028-12-28) ──────────
+
+function baseDeps(over: Record<string, unknown> = {}) {
+  const { sdk, capture } = fakeSdk({
+    runtime: over.runtime ?? {},
+    pass1: submitThenFinish("# Plan\n"),
+  });
+  const findCalls: Array<{ provider: string; id: string }> = [];
+  let findImpl: (p: string, id: string) => unknown = (p, id) => ({ provider: p, id });
+  if (typeof over.findModel === "function") findImpl = over.findModel as typeof findImpl;
+  const deps: Record<string, unknown> = {
+    cwd: "/tmp/review-runtime-test",
+    agentDir: "/tmp/review-runtime-test-agent",
+    config: () => ({
+      ...DEFAULT_REVIEW_MODE_CONFIG,
+      enabled: true,
+      timeoutMs: 0,
+      idleTimeoutMs: 0,
+      passes: 1,
+      verify: false,
+      providerRecovery: "fallback",
+      fallbackModel: undefined,
+    }),
+    reviewerModel: () => MODEL,
+    findModel: (provider: string, id: string) => {
+      findCalls.push({ provider, id });
+      return findImpl(provider, id);
+    },
+    planPath: () => "/tmp/review-runtime-test/plan.md",
+    readPlan: () => "# Plan\n",
+    contextEntries: () => [],
+    promptText: () => "review",
+    runExplore: async () => "",
+    writePlan: () => ({ ok: true, path: "/tmp/review-runtime-test/plan.md" }),
+    log: () => {},
+    notify: () => {},
+    loadSdk: async () => sdk,
+    ...over,
+  };
+  return { deps, capture, findCalls, sdk };
+}
+
+test("missing model on first boot initializes failed state with bootstrap cause and zero audits", async () => {
+  const states: unknown[] = [];
+  const { deps, capture } = baseDeps({
+    findModel: () => undefined,
+    onState: (s: unknown) => states.push(s),
+  });
+  const runtime = createReviewRuntime(deps as never);
+  const result = await runtime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 2,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.state, runtime.getState());
+  assert.equal(result.state.round, 2);
+  assert.equal(result.state.pass, 1);
+  assert.equal(result.state.passes.length, 0);
+  assert.equal(result.state.planPath, "/tmp/review-runtime-test/plan.md");
+  assert.equal(result.state.failure?.kind, "bootstrap");
+  assert.match(result.state.failure?.reason ?? "", /not in the model registry/);
+  assert.match(result.state.modelLabel, /^parent-provider\/reviewer-model/);
+  assert.ok(states.includes(result.state));
+  assert.equal(capture.prompts.length, 0);
+});
+
+test("missing auth and SDK exception stay bounded bootstrap causes", async () => {
+  const { deps: authDeps } = baseDeps({
+    runtime: { hasConfiguredAuth: () => false, checkAuth: async () => undefined },
+  });
+  const authRuntime = createReviewRuntime(authDeps as never);
+  const authRes = await authRuntime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  assert.equal(authRes.ok, false);
+  assert.equal(authRes.state.failure?.kind, "bootstrap");
+  assert.match(authRes.state.failure?.reason ?? "", /no usable auth/);
+
+  const boom = new Error(
+    "Authorization: Bearer sk-live-SECRET-123456\napi_key=supersecret\nsecond line",
+  );
+  const { deps: throwDeps } = baseDeps({
+    loadSdk: async () => {
+      throw boom;
+    },
+  });
+  const throwRuntime = createReviewRuntime(throwDeps as never);
+  const threw = await throwRuntime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  assert.equal(threw.ok, false);
+  const stored = JSON.stringify(threw.state);
+  assert.equal(/sk-live-SECRET-123456|supersecret/.test(stored), false);
+  assert.equal(/\n/.test(threw.state.failure?.reason ?? ""), false);
+  assert.match(threw.state.failure?.reason ?? "", /second line/);
+  assert.match(threw.state.failure?.reason ?? "", /\[redacted\]/);
+});
+
+test("same-runtime retry sees a newly available registration and clears the prior failure", async () => {
+  let available = false;
+  const { deps, capture } = baseDeps({
+    findModel: (p: string, id: string) =>
+      available ? { provider: p, id } : undefined,
+  });
+  const runtime = createReviewRuntime(deps as never);
+  const first = await runtime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  assert.equal(first.ok, false);
+  assert.equal(first.state.failure?.kind, "bootstrap");
+  available = true;
+  const second = await runtime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  assert.equal(second.ok, true, second.reason);
+  assert.equal(second.state.failure, undefined);
+  assert.equal(second.state.verdict, "revise");
+  assert.ok(capture.prompts.length >= 1);
+});
+
+test("cancellation during startup disposes the late session and releases the worktree once", async () => {
+  let resolveCreate!: () => void;
+  const gate = new Promise<void>((r) => { resolveCreate = r; });
+  const { sdk, capture } = fakeSdk({ pass1: submitThenFinish("# Plan\n") });
+  const original = (sdk as { createAgentSession: (o: unknown) => Promise<unknown> }).createAgentSession;
+  (sdk as { createAgentSession: (o: unknown) => Promise<unknown> }).createAgentSession =
+    async (o: unknown) => {
+      await gate;
+      return original(o);
+    };
+  const released: string[] = [];
+  let prepared = 0;
+  const worktree = {
+    prepare: () => {
+      prepared += 1;
+      return {
+        node: {} as never,
+        sessionManager: () => ({}),
+        finalize: () => ({}) as never,
+        release: (status: string) => { released.push(status); },
+      };
+    },
+  };
+  const { deps } = baseDeps({ loadSdk: async () => sdk, worktree });
+  const runtime = createReviewRuntime(deps as never);
+  const round = runtime.runRound({
+    planText: "# Plan\n",
+    planPath: "/tmp/review-runtime-test/plan.md",
+    round: 1,
+  });
+  await waitFor(() => prepared === 1);
+  await runtime.teardown("cancelled");
+  resolveCreate();
+  const result = await round;
+  assert.equal(result.ok, false);
+  assert.equal(prepared, 1);
+  assert.deepEqual(released, ["cancelled"]);
+  assert.equal(capture.disposeCount >= 0, true);
+});

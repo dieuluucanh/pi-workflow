@@ -951,6 +951,15 @@ export function planDelivered(
       reason: `milestone ${ref} is ${row.status}, not planner`,
     };
   }
+  if (
+    (input.reviewVerdict === "approved" || input.reviewVerdict === "off") &&
+    input.report?.reviewFailure !== undefined
+  ) {
+    return {
+      ok: false,
+      reason: `report verdict ${input.reviewVerdict} contradicts its reviewFailure`,
+    };
+  }
   return {
     ok: true,
     value: update(run, ref, (current) => {
@@ -970,6 +979,12 @@ export function planDelivered(
       const keepReReviewBudget = current.reviewVerdict === "failed";
       const artifact = input.report?.reviewedPlanArtifact ??
         (identityChanged ? undefined : current.reviewedPlanArtifact);
+      const completedContentAudit =
+        input.reviewVerdict === "approved" || input.reviewVerdict === "rejected";
+      const priorReviewAttempts =
+        identityChanged && !keepReReviewBudget
+          ? 0
+          : (current.reviewAttempts ?? 0);
       const review: DirectorReviewRecord = {
         verdict: input.reviewVerdict,
         source: "handoff",
@@ -978,10 +993,9 @@ export function planDelivered(
         ...(input.report?.reviewModel?.source === undefined
           ? {}
           : { modelSource: input.report.reviewModel.source }),
-        attempt:
-          identityChanged && !keepReReviewBudget
-            ? 0
-            : (current.reviewAttempts ?? 0),
+        attempt: completedContentAudit
+          ? priorReviewAttempts + 1
+          : priorReviewAttempts,
         retry:
           identityChanged && !keepReReviewBudget
             ? 0
@@ -1011,6 +1025,11 @@ export function planDelivered(
         planHash: input.planHash,
         ...(planHashBodyField ?? {}),
         reviewVerdict: input.reviewVerdict,
+        reviewAttempts: completedContentAudit
+          ? priorReviewAttempts + 1
+          : identityChanged && !keepReReviewBudget
+            ? 0
+            : (current.reviewAttempts ?? 0),
         ...(identityChanged
           ? {
               reviewedPlanArtifact: undefined,

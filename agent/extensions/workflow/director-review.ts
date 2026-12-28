@@ -9,6 +9,8 @@
  */
 
 import type { DirectorMilestone } from "./director-run.ts";
+import type { ReviewExecutionResult, ReviewFailure } from "./review.ts";
+import { sanitizeReviewErrorText } from "./review-recovery.ts";
 import { exactArtifactHash, planHash } from "./utils.ts";
 
 export type DirectorReviewVerdict = "approved" | "rejected" | "failed" | "off";
@@ -285,21 +287,57 @@ export function directorReviewNextAction(
 export function directorPlanReadyWake(
   verdict: "approved" | "rejected" | "off" | "failed",
   failure?: DirectorReviewFailure,
+  options?: {
+    /** Effective admitted tools, already filtered by the engine fence. */
+    actions?: readonly string[];
+    failureRoute?: string;
+    selectedRoute?: string;
+  },
 ): string {
+  const actions = options?.actions ?? [];
+  const routeNote =
+    options?.failureRoute !== undefined &&
+    options?.selectedRoute !== undefined &&
+    options.selectedRoute !== options.failureRoute
+      ? ` Failing route: ${options.failureRoute}; currently selected replacement: ${options.selectedRoute}.`
+      : "";
   if (verdict === "approved" || verdict === "off") {
+    if (actions.length > 0) {
+      return actions.includes("director_approve")
+        ? "Plan ready. Call director_approve."
+        : `Plan ready. Legal actions: ${actions.join(", ")}.`;
+    }
     return "Plan ready. Call director_approve.";
   }
   if (verdict === "failed") {
+    const fallback =
+      "Run director_delegate_review for the exact plan, director_retry for a fresh Planner (it discards the reviewed plan identity, kept as previousPlan), or director_skip to close it UNDONE.";
     return `Plan ready but the review failed${
       failure ? ` (${failure.kind}: ${failure.reason})` : ""
-    }. Run director_delegate_review for the exact plan, director_retry for a fresh Planner (it discards the reviewed plan identity, kept as previousPlan), or director_skip to close it UNDONE.`;
+    }. ${routeNote}${
+      actions.length > 0
+        ? `Legal actions: ${actions.join(", ")}.`
+        : fallback
+    }`.trim();
   }
-  return "Plan ready with review changes. Call director_feedback (retained Planner) or director_retry.";
+  return `Plan ready with review changes. ${
+    actions.length > 0
+      ? actions.includes("director_feedback")
+        ? "Call director_feedback (retained Planner) or " +
+          actions.filter((action) => action !== "director_feedback").join(", ") +
+          "."
+        : `Legal actions: ${actions.join(", ")}.`
+      : "Call director_feedback (retained Planner) or director_retry."
+  }`.trim();
 }
 
 /** Bounded status line: at most 3 findings / ~400 chars plus the counts. */
 export function directorReviewStatusLine(
   row: DirectorMilestone,
+  options?: {
+    actions?: readonly string[];
+    reviewRoute?: string;
+  },
 ): string {
   const findings = row.review?.findings ?? [];
   const preview = findings
@@ -307,6 +345,11 @@ export function directorReviewStatusLine(
     .map((finding) => `${finding.id} ${finding.severity}: ${finding.summary}`)
     .join("; ")
     .slice(0, 400);
+  const actions = options?.actions ?? [];
+  const next =
+    actions.length > 0
+      ? actions.join(", ")
+      : directorReviewNextAction(row);
   return [
     `review ${row.reviewVerdict ?? "missing"}`,
     ...(row.review?.failure === undefined
@@ -316,16 +359,20 @@ export function directorReviewStatusLine(
     `retries ${row.reviewRetries ?? 0}`,
     ...(row.review?.modelLabel
       ? [
-          `model ${row.review.modelLabel}${
+          `failing model ${row.review.modelLabel}${
             row.review.modelSource ? ` (${row.review.modelSource})` : ""
           }`,
         ]
+      : []),
+    ...(options?.reviewRoute !== undefined &&
+    options.reviewRoute !== row.review?.modelLabel
+      ? [`selected reviewer ${options.reviewRoute}`]
       : []),
     ...(row.review?.findingCount === undefined
       ? []
       : [`findings ${row.review.findingCount}`]),
     ...(preview ? [preview] : []),
-    `next ${directorReviewNextAction(row)}`,
+    `next ${next}`,
   ]
     .join(" · ")
     .slice(0, 600);
@@ -355,4 +402,135 @@ export function boundDirectorReviewFindings(
     out.push({ id, severity, summary });
   }
   return out;
+}
+
+/**
+ * ONE shared decision for automatic and manual Planner handoffs. It derives
+ * the report verdict from the CURRENT cycle's review result/state only; a
+ * stale shared reviewState or an earlier plan's verdict can never decide a
+ * new handoff. A required review that did not produce a usable verdict is a
+ * bounded infrastructure failure, never a content rejection.
+ */
+export function decidePlannerReviewHandoff(input: {
+  reviewRequired: boolean;
+  result?: Pick<ReviewExecutionResult, "outcome" | "reason" | "state">;
+  now?: number;
+}): {
+  verdict: DirectorReviewVerdict;
+  failure?: ReviewFailure;
+  model?: { label: string; source?: string };
+  reason?: string;
+} {
+  if (input.reviewRequired !== true) {
+    return { verdict: "off" };
+  }
+  const now = input.now ?? Date.now();
+  const result = input.result;
+  const state = result?.state;
+  const failure = state?.failure;
+  const model =
+    state?.modelLabel && state.modelLabel.trim()
+      ? {
+          label: state.modelLabel.trim(),
+          ...(state.modelSource === undefined
+            ? {}
+            : { source: state.modelSource }),
+        }
+      : undefined;
+  const synth = (
+    kind: ReviewFailure["kind"],
+    reason: string,
+  ): {
+    verdict: "failed";
+    failure: ReviewFailure;
+    model?: typeof model;
+    reason: string;
+  } => {
+    const safe = sanitizeReviewErrorText(reason, 1_000) || "review failed";
+    return {
+      verdict: "failed",
+      failure: {
+        kind,
+        reason: safe,
+        at: now,
+        elapsedMs:
+          state?.startedAt === undefined
+            ? 0
+            : Math.max(0, now - state.startedAt),
+      },
+      ...(model === undefined ? {} : { model }),
+      reason: safe,
+    };
+  };
+  const outcome = result?.outcome;
+  const verdict = state?.verdict;
+  if (outcome === "rewritten" || outcome === "unchanged") {
+    if (failure !== undefined) {
+      return { ...synth(failure.kind, failure.reason), failure };
+    }
+    if (verdict === "approve") {
+      return { verdict: "approved", ...(model === undefined ? {} : { model }) };
+    }
+    if (verdict === "revise" || verdict === "block") {
+      return { verdict: "rejected", ...(model === undefined ? {} : { model }) };
+    }
+    return synth(
+      "unknown",
+      "review completed without a usable verdict or submission",
+    );
+  }
+  if (outcome === "skipped" && result?.reason === "already reviewed") {
+    // Same-revision dedup may reuse a VALID current verdict only.
+    if (state && state.phase === "done" && verdict !== undefined) {
+      if (failure !== undefined) {
+        return { ...synth(failure.kind, failure.reason), failure };
+      }
+      return {
+        verdict: verdict === "approve" ? "approved" : "rejected",
+        ...(model === undefined ? {} : { model }),
+      };
+    }
+    return synth(
+      "bootstrap",
+      "the required review was skipped without a usable verdict",
+    );
+  }
+  if (outcome === "aborted") {
+    return synth(
+      failure?.kind ?? "aborted",
+      failure?.reason ?? result?.reason ?? "review aborted",
+    );
+  }
+  if (outcome === "paused") {
+    return synth(
+      failure?.kind ?? "aborted",
+      failure?.reason ?? result?.reason ?? "review paused before a verdict",
+    );
+  }
+  if (outcome === "fallback") {
+    if (failure !== undefined) {
+      return { ...synth(failure.kind, failure.reason), failure };
+    }
+    return synth(
+      "provider",
+      result?.reason ?? "review failed without a usable verdict",
+    );
+  }
+  if (outcome === "skipped") {
+    if (failure !== undefined) {
+      return { ...synth(failure.kind, failure.reason), failure };
+    }
+    return synth(
+      "bootstrap",
+      result?.reason ??
+        "the required review was skipped without a usable verdict",
+    );
+  }
+  if (failure !== undefined) {
+    return { ...synth(failure.kind, failure.reason), failure };
+  }
+  return synth(
+    "bootstrap",
+    "required review did not run or produced no usable verdict",
+  );
 }

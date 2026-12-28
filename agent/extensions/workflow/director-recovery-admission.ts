@@ -51,6 +51,8 @@ export interface DirectorRecoveryAdmissionInput {
   custodyUnconfirmed?: boolean;
   /** Who is asking. The model never gains operator-only authority. */
   actor?: "model" | "operator" | "host";
+  /** Bound coordination engine; Supervisor keeps delegate-review fenced. */
+  engine?: "legacy" | "supervisor";
 }
 
 /** Every verb the table must classify; missing is never admission. */
@@ -210,13 +212,27 @@ function decideDirectorRecoveryAdmission(
     }
     chargeable("retry");
     if (childReady) {
-      chargeable("delegate-review");
+      if (reReviews >= cap) {
+        refused.push({
+          verb: "delegate-review",
+          code: "review_budget_spent",
+          reason: `Milestone ${ref} already used ${reReviews}/${cap} re-review rounds; use director_retry for a fresh Planner, director_skip or director_abort.`,
+        });
+      } else if (input.engine === "supervisor") {
+        refused.push({
+          verb: "delegate-review",
+          code: "supervisor_lifecycle_unavailable",
+          reason: `The Supervisor engine does not expose delegate-review; use director_resume to re-review the exact plan through the Supervisor-owned transition, or director_retry for a fresh Planner.`,
+        });
+      } else {
+        chargeable("delegate-review");
+      }
       if (row.feedbackRounds < cap) chargeable("feedback");
       else {
         refused.push({
           verb: "feedback",
           code: "feedback_budget_spent",
-          reason: `Milestone ${ref} used ${row.feedbackRounds}/${cap} feedback rounds.`,
+          reason: `Milestone ${ref} used ${row.feedbackRounds}/${cap} feedback rounds; use director_resume for the exact plan, director_retry or director_skip.`,
         });
       }
     } else {
@@ -235,12 +251,65 @@ function decideDirectorRecoveryAdmission(
     refused.push({
       verb: "approve",
       code: "review_failed",
-      reason: `Milestone ${ref} has a failed review; nothing is dispatched until a review approves the exact plan.`,
+      reason: `Milestone ${ref} has a failed review; nothing is dispatched until a review approves the exact plan. Use director_resume (exact-plan re-review), director_retry (fresh Planner), or director_skip.`,
     });
     refused.push({
       verb: "dispatch",
       code: "not_pending",
       reason: `Milestone ${ref} is plan_ready; use resume (re-review) or approve when the verdict allows it.`,
+    });
+    return { ref, admitted, refused };
+  }
+
+  if (row.status === "plan_ready" && row.reviewVerdict === "rejected") {
+    // A genuine content rejection needs bounded content feedback to the
+    // correct retained Planner, or a fresh Planner retry. It is never an
+    // infrastructure re-review and never an executable approval.
+    chargeable("retry");
+    if (childReady) {
+      if (row.feedbackRounds < cap) chargeable("feedback");
+      else {
+        refused.push({
+          verb: "feedback",
+          code: "feedback_budget_spent",
+          reason: `Milestone ${ref} used ${row.feedbackRounds}/${cap} feedback rounds; use director_retry for a fresh Planner, director_skip or director_abort.`,
+        });
+      }
+      refused.push({
+        verb: "delegate-review",
+        code: "review_rejected",
+        reason: `Milestone ${ref} was rejected for content changes; use director_feedback for the retained Planner or director_retry for a fresh Planner.`,
+      });
+    } else {
+      refused.push({
+        verb: "feedback",
+        code: "no_retained_child",
+        reason: `No retained Planner is bound for ${ref}; use director_retry for a fresh Planner or director_skip.`,
+      });
+      refused.push({
+        verb: "delegate-review",
+        code: "review_rejected",
+        reason: `Milestone ${ref} was rejected for content changes; use director_feedback for the retained Planner or director_retry for a fresh Planner.`,
+      });
+    }
+    if (reReviews < cap) chargeable("resume");
+    else {
+      refused.push({
+        verb: "resume",
+        code: "review_budget_spent",
+        reason: `Milestone ${ref} already used ${reReviews}/${cap} re-review rounds; skip, abort or a fresh Planner remain.`,
+      });
+    }
+    admitted.push("skip", "abort");
+    refused.push({
+      verb: "approve",
+      code: "review_rejected",
+      reason: `Milestone ${ref} has review changes; nothing is dispatched. Use director_feedback (retained Planner) or director_retry.`,
+    });
+    refused.push({
+      verb: "dispatch",
+      code: "not_pending",
+      reason: `Milestone ${ref} is plan_ready; use feedback, retry or skip.`,
     });
     return { ref, admitted, refused };
   }

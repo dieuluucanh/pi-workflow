@@ -547,7 +547,7 @@ function writeDirectorRootFixture(input: {
   const hosted = makeHostedSdk({
     agentDir,
     cwd,
-    selfPath: path.join(process.cwd(), "index.ts"),
+    selfPath: path.join(import.meta.dirname, "index.ts"),
     parentToolSurface: supportedParentToolSurface(),
     script: input.script,
     ...(input.createOrchestratorChild === undefined
@@ -3733,8 +3733,12 @@ test("a reloaded failed plan re-admits the Planner for an in-place re-review", a
       "one Planner child was re-admitted",
     );
     assert.ok(
-      prompts.some((text) => text.includes("Re-review the exact persisted plan")),
-      "the child received the review-only kickoff",
+      prompts.some(
+        (text) =>
+          /^\/review\s+/.test(text) &&
+          (typeof planPath !== "string" || text.includes(planPath)),
+      ),
+      "the child received the bound-file /review command",
     );
 
     const row = (

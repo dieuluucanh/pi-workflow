@@ -355,6 +355,8 @@ export interface DirectorChildSnapshot {
   attempts: number;
   questionsAsked: number;
   feedbackRounds: number;
+  /** Exact-plan infrastructure re-review rounds (independent of feedback). */
+  reviewRetries?: number;
   failure?: string;
 }
 
@@ -392,6 +394,8 @@ export interface DirectorChildController {
   markTimeout(): DirectorTransition;
   answer(): DirectorTransition;
   feedback(): DirectorTransition;
+  /** plan_ready -> running for an exact-plan re-review (no content feedback). */
+  reviewRetry(): DirectorTransition;
   /**
    * Roll back a warm turn that was never admitted: restore the exact phase
    * without minting a token or incrementing a counter.
@@ -665,6 +669,23 @@ export function createDirectorChildController(
         retainedUntil: undefined,
         startedAt: now(),
         feedbackRounds: state.feedbackRounds + 1,
+        turnToken: nextTurnToken(state.attemptId, state.turnToken),
+      });
+    },
+
+    reviewRetry() {
+      if (state.phase !== "plan_ready") {
+        return refuse(`the child is ${state.phase}, not plan_ready`);
+      }
+      return accept({
+        ...state,
+        phase: "running",
+        planHash: undefined,
+        settlement: "none",
+        settledAt: undefined,
+        retainedUntil: undefined,
+        startedAt: now(),
+        reviewRetries: (state.reviewRetries ?? 0) + 1,
         turnToken: nextTurnToken(state.attemptId, state.turnToken),
       });
     },

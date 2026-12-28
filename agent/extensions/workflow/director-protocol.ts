@@ -1264,17 +1264,65 @@ export function readSelectedSessionBranch(
     }
     entries.push(parsed);
   }
-  const withIds = entries.filter(
+  // The Pi session header (`type: "session"`) is metadata, not a branch
+  // entry. The SDK excludes it from its own entry index; include it only as
+  // header metadata and refuse duplicate/conflicting or misplaced headers.
+  let headerId: string | undefined;
+  let sawHeader = false;
+  const branchEntries: unknown[] = [];
+  for (const entry of entries) {
+    if (isRecord(entry) && entry.type === "session") {
+      if (sawHeader || branchEntries.length > 0) {
+        return {
+          kind: "corrupt",
+          reason: "session branch has conflicting or misplaced session headers",
+        };
+      }
+      sawHeader = true;
+      if (entry.id !== undefined) {
+        if (typeof entry.id !== "string" || entry.id.length === 0) {
+          return { kind: "corrupt", reason: "session header has an invalid id" };
+        }
+        headerId = entry.id;
+      }
+      continue;
+    }
+    branchEntries.push(entry);
+  }
+  const selectedEntries = branchEntries;
+  const firstRecord = isRecord(selectedEntries[0])
+    ? (selectedEntries[0] as Record<string, unknown>)
+    : undefined;
+  const firstId =
+    firstRecord && typeof firstRecord.id === "string" && firstRecord.id.length > 0
+      ? firstRecord.id
+      : undefined;
+  const withIds = selectedEntries.filter(
     (entry): entry is Record<string, unknown> =>
       isRecord(entry) && typeof entry.id === "string" && entry.id.length > 0,
   );
   if (withIds.length === 0) {
-    return { kind: "ok", entries };
+    return { kind: "ok", entries: selectedEntries };
   }
   const byId = new Map<string, Record<string, unknown>>();
-  for (const entry of withIds) byId.set(entry.id as string, entry);
+  for (const entry of withIds) {
+    const entryId = entry.id as string;
+    if (headerId !== undefined && entryId === headerId) {
+      return {
+        kind: "corrupt",
+        reason: `session branch entry ${entryId} conflicts with the session header id`,
+      };
+    }
+    if (byId.has(entryId)) {
+      return {
+        kind: "corrupt",
+        reason: `session branch has duplicate entry id ${entryId}`,
+      };
+    }
+    byId.set(entryId, entry);
+  }
   const hasParents = withIds.some((entry) => "parentId" in entry);
-  if (!hasParents) return { kind: "ok", entries };
+  if (!hasParents) return { kind: "ok", entries: selectedEntries };
   const parentIds = new Set<string>();
   for (const entry of withIds) {
     const parentId = entry.parentId;
@@ -1312,6 +1360,17 @@ export function readSelectedSessionBranch(
     if (typeof parentId !== "string" || !parentId) {
       return { kind: "corrupt", reason: "session branch has an invalid parent" };
     }
+    // Narrow compatibility exception: the historical header-linked variant
+    // links only the FIRST branch entry to this file's unique header id.
+    if (headerId !== undefined && parentId === headerId) {
+      if (cursor === firstRecord && firstId !== undefined && id === firstId) {
+        break;
+      }
+      return {
+        kind: "corrupt",
+        reason: `session branch links the session header from a non-first entry`,
+      };
+    }
     const parent = byId.get(parentId);
     if (!parent) {
       return {
@@ -1322,6 +1381,12 @@ export function readSelectedSessionBranch(
     cursor = parent;
   }
   path.reverse();
+  if (path.length !== withIds.length) {
+    return {
+      kind: "corrupt",
+      reason: "session branch has disconnected ancestry",
+    };
+  }
   return { kind: "ok", entries: path, leafId: leaf.id as string };
 }
 

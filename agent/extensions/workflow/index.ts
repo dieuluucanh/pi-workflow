@@ -641,6 +641,7 @@ import {
   type DirectorSelectionSnapshot,
 } from "./director-selection.ts";
 import {
+  decidePlannerReviewHandoff,
   directorPlanReadyWake,
   directorReviewStatusLine,
   roadmapReviewChanged,
@@ -1073,6 +1074,7 @@ import {
   reviewFallbackModels as buildReviewFallbackList,
   classifyReviewExecution,
   createReviewHandoffGate,
+  createReviewState,
   DEFAULT_REVIEW_MODE_CONFIG,
   formatReviewStatusLines,
   formatReviewTimeoutLabel,
@@ -1170,6 +1172,7 @@ import {
   worktreeCompletionItems,
 } from "./worktree-command.ts";
 import { findParentProviderSurface } from "./review-providers.ts";
+import { sanitizeReviewErrorText } from "./review-recovery.ts";
 import {
   createReviewBandGate,
   createReviewLineBuffer,
@@ -2202,10 +2205,30 @@ export default function workflowExtension(
         const row = record.run.rows.find(
           (candidate) => candidate.ref === progression.ref,
         );
+        const verdict = row?.reviewVerdict ?? "missing";
+        const actions = directorAdmittedTools(progression.ref);
+        const wake = directorPlanReadyWake(
+          verdict === "approved" ||
+            verdict === "rejected" ||
+            verdict === "off" ||
+            verdict === "failed"
+            ? verdict
+            : "failed",
+          row?.review?.failure,
+          {
+            ...(actions.length === 0 ? {} : { actions }),
+            ...(row?.review?.modelLabel === undefined
+              ? {}
+              : { failureRoute: row.review.modelLabel }),
+            ...(reviewModelLabel() === undefined
+              ? {}
+              : { selectedRoute: reviewModelLabel() }),
+          },
+        );
         recordSupervisorDecision({
           ref: progression.ref,
           kind: "plan_assessment",
-          text: `The plan for milestone ${progression.ref} is ready with review verdict ${row?.reviewVerdict ?? "missing"}. Assess it against the milestone; approve the exact reviewed plan, ask for a targeted revision, or close the milestone UNDONE.`,
+          text: `The plan for milestone ${progression.ref} is ready with review verdict ${verdict}. ${wake}`,
           ...(row?.reviewedPlanArtifact?.sha256 === undefined
             ? {}
             : { evidenceRevision: row.reviewedPlanArtifact.sha256 }),
@@ -3828,14 +3851,17 @@ export default function workflowExtension(
                   ? {}
                   : { autoStop: directorAutoStop }),
               });
+              const legalTools = directorAdmittedTools(input.ref);
               wakeDirectorWithDecision(
                 input.ref,
                 brief === undefined
                   ? "the handoff review failed for this exact plan"
                   : renderSituationBrief(brief),
-                retained
-                  ? "director_delegate_review, director_retry, director_feedback, director_skip"
-                  : "director_retry, director_skip, director_abort",
+                legalTools.length > 0
+                  ? legalTools.join(", ")
+                  : retained
+                    ? "director_resume, director_retry, director_skip"
+                    : "director_retry, director_skip, director_abort",
                 { allowAfterStop: true, allowPaused: true },
               );
               return;
@@ -10476,7 +10502,13 @@ export default function workflowExtension(
           ? "the host turn was already aborted"
           : "aborted";
         emitReviewBand({ mode: "review-done", reason });
-        return { planText, outcome: "aborted", reason, paused: false };
+        return {
+          planText,
+          outcome: "aborted",
+          reason,
+          paused: false,
+          state: res.state,
+        };
       }
 
       // Failure / unavailable: the author's plan is handed over unreviewed.
@@ -10486,15 +10518,56 @@ export default function workflowExtension(
         "warning",
       );
       emitReviewBand({ mode: "review-done", reason });
-      return { planText, outcome: "fallback", reason, paused: false };
+      return {
+        planText,
+        outcome: "fallback",
+        reason,
+        paused: false,
+        state: res.state,
+      };
     } catch (e: any) {
-      const reason = `failed: ${String(e?.message ?? e)}`;
+      const safeCause = sanitizeReviewErrorText(
+        e?.message ?? e,
+        1_000,
+      );
+      const reason = `failed: ${safeCause}`;
       notifyReview(
-        `review failed (${String(e?.message ?? e)}) — handing over the plan unreviewed`,
+        `review failed (${safeCause}) — handing over the plan unreviewed`,
         "warning",
       );
       emitReviewBand({ mode: "review-done", reason });
-      return { planText, outcome: "fallback", reason, paused: false };
+      const model = reviewModelSnapshot ?? resolveReviewerModel();
+      const now = Date.now();
+      const failedState: ReviewState = {
+        ...createReviewState({
+          planHash: hash,
+          ...((opts.planPathOverride ?? currentPlanFile) === undefined
+            ? {}
+            : { planPath: opts.planPathOverride ?? currentPlanFile }),
+          modelLabel: model
+            ? `${model.provider}/${model.id}`
+            : "unavailable",
+          round,
+          now,
+        }),
+        phase: "failed",
+        error: `${safeCause} (after 0s)`,
+        finishedAt: now,
+        failure: {
+          kind: "unknown",
+          reason: safeCause,
+          at: now,
+          elapsedMs: 0,
+        },
+      };
+      reviewState = failedState;
+      return {
+        planText,
+        outcome: "fallback",
+        reason,
+        paused: false,
+        state: failedState,
+      };
     } finally {
       activeReview = undefined;
       reviewModelSnapshot = undefined;
@@ -10633,11 +10706,19 @@ export default function workflowExtension(
 
     // Already reviewed this exact revision — do not re-review on re-emit.
     if (hash === lastReviewedPlanHash) {
+      const reusable =
+        reviewState &&
+        reviewState.planHash === hash &&
+        reviewState.phase === "done" &&
+        reviewState.verdict !== undefined
+          ? reviewState
+          : undefined;
       return {
         planText,
         outcome: "skipped",
         reason: "already reviewed",
         paused: false,
+        ...(reusable === undefined ? {} : { state: reusable }),
       };
     }
     // Explicitly aborted revisions stay unreviewed until the plan changes.
@@ -16558,6 +16639,8 @@ export default function workflowExtension(
       reviewOwned: boolean;
       verdict?: string;
       findingCount?: number;
+      /** The exact current-cycle review result (never a stale closure). */
+      reviewResult?: ReviewExecutionResult;
     },
   ): Promise<"browser" | "native" | "none"> {
     // A Planner child never opens a human handoff: it reports plan_ready to
@@ -16568,14 +16651,13 @@ export default function workflowExtension(
       const bodyHash = planHash(splitReviewerAppendix(input.planText).body);
       const reviewRequired =
         sessionLineage?.reviewRequired ?? reviewEnabled();
-      const verdict: "approved" | "rejected" | "off" | "failed" =
-        !reviewRequired
-          ? "off"
-          : reviewState?.failure
-            ? "failed"
-            : input.verdict?.startsWith("approve")
-              ? "approved"
-              : "rejected";
+      const decision = decidePlannerReviewHandoff({
+        reviewRequired,
+        ...(input.reviewResult === undefined
+          ? {}
+          : { result: input.reviewResult }),
+      });
+      const verdict = decision.verdict;
       const childKey =
         sessionLineage.nodeId ??
         String((ctx.sessionManager as any)?.getSessionId?.() ?? "planner-child");
@@ -16593,20 +16675,28 @@ export default function workflowExtension(
         planHash: wholeHash,
         planHashBody: bodyHash,
         reviewVerdict: verdict,
-        ...(reviewState?.failure === undefined
+        ...(decision.failure === undefined
           ? {}
-          : { reviewFailure: reviewState.failure }),
-        ...(reviewState?.modelLabel
+          : { reviewFailure: decision.failure }),
+        ...(decision.model === undefined
+          ? {}
+          : { reviewModel: decision.model }),
+        ...(planPath
           ? {
-              reviewModel: {
-                label: reviewState.modelLabel,
-                ...(reviewState.modelSource === undefined
-                  ? {}
-                  : { source: reviewState.modelSource }),
+              reviewedPlanArtifact: {
+                path: planPath,
+                sha256: exactArtifactHash(input.planText),
+                bodySha256: exactArtifactHash(
+                  splitReviewerAppendix(input.planText).body,
+                ),
               },
             }
           : {}),
-        summary: `Plan ready (${verdict}).`,
+        summary: `Plan ready (${verdict}${
+          decision.failure === undefined
+            ? ""
+            : `: ${decision.failure.kind} — ${decision.failure.reason}`
+        }).`,
         createdAt: Date.now(),
         ...(turnBinding.attemptId === undefined
           ? {}
@@ -16952,6 +17042,7 @@ export default function workflowExtension(
     suffix = "",
   ): Promise<"browser" | "native" | "none"> {
     if (!shouldHandoffManualResult(result)) return "none";
+    const resultState = result.state;
     const presented = await presentPlanHandoff(ctx, {
       planText: result.planText,
       planPath,
@@ -16959,8 +17050,11 @@ export default function workflowExtension(
       presentation: "plannotator-then-native",
       reason: "reviewed",
       reviewOwned: true,
-      ...(reviewState?.verdict ? { verdict: reviewState.verdict } : {}),
-      ...(reviewState ? { findingCount: reviewState.findings.length } : {}),
+      ...(resultState?.verdict ? { verdict: resultState.verdict } : {}),
+      ...(resultState
+        ? { findingCount: resultState.findings.length }
+        : {}),
+      reviewResult: result,
     });
     if (presented === "browser") {
       ctx.ui.notify(
@@ -27890,13 +27984,14 @@ export default function workflowExtension(
     ) {
       return undefined;
     }
+    const roleLabel = target.role === "planner" ? "Planner" : "Orchestrator";
     const branch = readSelectedSessionBranch(target.sessionFile);
     if (branch.kind !== "ok") {
       if (branch.kind === "missing") return undefined;
       return {
         ok: false,
         code: "predecessor_branch_unverifiable",
-        text: `The saved Orchestrator session for milestone ${target.ref} is not a single selected branch (${branch.kind}${branch.kind === "unreadable" || branch.kind === "corrupt" || branch.kind === "ambiguous" ? `: ${branch.reason}` : ""}). Nothing was reconciled or re-admitted.`,
+        text: `The saved ${roleLabel} session for milestone ${target.ref} is not a single selected branch (${branch.kind}${branch.kind === "unreadable" || branch.kind === "corrupt" || branch.kind === "ambiguous" ? `: ${branch.reason}` : ""}). Nothing was reconciled or re-admitted.`,
       };
     }
     let saved: OrchestratorRun | undefined;
@@ -27933,7 +28028,7 @@ export default function workflowExtension(
       return {
         ok: false,
         code: "predecessor_record_unreadable",
-        text: `The saved Orchestrator session for milestone ${target.ref} has an unreadable native run (${savedUnreadable}); nothing was reconciled or re-admitted.`,
+        text: `The saved ${roleLabel} session for milestone ${target.ref} has an unreadable native run (${savedUnreadable}); nothing was reconciled or re-admitted.`,
       };
     }
     const record = readDirectorChildSettlementFrom(branch.entries);
@@ -28372,6 +28467,33 @@ export default function workflowExtension(
         ? ` The nested session ${input.target} is continued by its owning ${target.role}.`
         : "";
     if (target.mode === "warm") {
+      const retainedRow = run.rows.find(
+        (candidate) => candidate.ref === target.ref,
+      );
+      if (
+        target.role === "planner" &&
+        retainedRow?.status === "plan_ready" &&
+        retainedRow.reviewVerdict === "failed" &&
+        directorChild?.state().phase === "plan_ready" &&
+        directorChild.state().milestoneRef === target.ref
+      ) {
+        const started = await startRetainedPlannerReview(target.ref, {
+          fromResume: true,
+        });
+        return started.ok
+          ? {
+              ok: true,
+              text: `Resumed milestone ${target.ref} by re-reviewing the exact bound plan in the retained Planner. ${started.text}${nestedNote}`,
+            }
+          : {
+              ok: false,
+              code: started.code ?? "admit_refused",
+              text: started.text,
+              ...(started.details === undefined
+                ? {}
+                : { details: started.details }),
+            };
+      }
       const reconciled = await reconcileDirectorChildModel();
       if (!reconciled.ok) {
         return {
@@ -28431,24 +28553,54 @@ export default function workflowExtension(
       if (quota !== undefined) {
         return { ok: false, code: "operator_recovery_required", text: quota };
       }
-      const readmitted = readmitForReview(run, target.ref);
-      if (!readmitted.ok) {
-        return { ok: false, code: "state", text: readmitted.reason };
+      const targetRow = run.rows.find(
+        (candidate) => candidate.ref === target.ref,
+      );
+      if (!targetRow) {
+        return { ok: false, code: "state", text: `Milestone ${target.ref} does not exist.` };
       }
-      commitDirectorRun(readmitted.value);
+      const validPlan = validateBoundPlanForReview(
+        run,
+        targetRow,
+        lastDirectorToolCtx ?? currentSessionCtx,
+        target.planPath,
+      );
+      if (!validPlan.ok) return validPlan;
+      if (directorEngineBound === "supervisor") {
+        const pending = directorSupervisorRecord?.pendingDecision;
+        const applied = supervisorApply({
+          type: "plan_re_review_readmitted",
+          ref: target.ref,
+          ...(pending === undefined
+            ? {}
+            : {
+                decisionId: pending.id,
+                response:
+                  pending.kind === "review_failure" ? "re-review" : "revise",
+                decisionActor: "model" as const,
+              }),
+          at: Date.now(),
+        });
+        if (applied === undefined || !applied.ok) {
+          return {
+            ok: false,
+            code: applied?.code ?? "no_record",
+            text: applied?.reason ?? "The exact-plan re-review readmission was refused.",
+          };
+        }
+      } else {
+        const readmitted = readmitForReview(run, target.ref);
+        if (!readmitted.ok) {
+          return { ok: false, code: "state", text: readmitted.reason };
+        }
+        commitDirectorRun(readmitted.value);
+      }
       persistState();
       updateStatusIfBound();
       const admitted = await admitPlannerTurn({
         ref: target.ref,
         kind: "re-review",
-        kickoff: `Re-review the exact persisted plan ${
-          target.planPath ?? "recorded"
-        } (whole hash ${target.planHash ?? "recorded"}, body hash ${
-          target.planHashBody ?? target.planHash ?? "recorded"
-        }). Do not rewrite the plan body. Run /review, then report plan_ready with the same plan identity; the failed verdict stays as history.`,
-        ...(target.planPath === undefined
-          ? {}
-          : { planPathHint: target.planPath }),
+        planPathHint: validPlan.path,
       });
       if (!admitted.ok) {
         return {
@@ -30540,6 +30692,15 @@ export default function workflowExtension(
               ? "rejected"
               : "off"),
           record.report.reviewFailure,
+          {
+            actions: directorAdmittedTools(ref),
+            ...(record.report.reviewModel?.label === undefined
+              ? {}
+              : { failureRoute: record.report.reviewModel.label }),
+            ...(reviewModelLabel() === undefined
+              ? {}
+              : { selectedRoute: reviewModelLabel() }),
+          },
         )}`,
       };
     }
@@ -31270,25 +31431,270 @@ export default function workflowExtension(
     }
   }
 
+  /** Validate the exact bound plan artifact before an exact-plan re-review. */
+  function validateBoundPlanForReview(
+    run: DirectorRun,
+    row: DirectorMilestone,
+    ownerForPath: { cwd?: string } | undefined,
+    hintPath?: string,
+  ):
+    | { ok: true; path: string; text: string; body: string }
+    | { ok: false; code: string; text: string } {
+    const ownerCwd = ownerForPath?.cwd ?? process.cwd();
+    const planPath = hintPath ?? row.planPath;
+    if (!planPath) {
+      return {
+        ok: false,
+        code: "plan_missing",
+        text: `Milestone ${row.ref} has no bound plan artifact to review.`,
+      };
+    }
+    const roadmap = approvedRoadmapStillValid(run);
+    if (!roadmap.ok) {
+      return { ok: false, code: "roadmap_changed", text: roadmap.text };
+    }
+    const canonical = canonicalArtifactWithin(
+      path.resolve(ownerCwd, ".pi", "plans"),
+      planPath,
+      ownerCwd,
+    );
+    if (!canonical.ok) {
+      return {
+        ok: false,
+        code: "plan_outside",
+        text: `The bound plan ${planPath} is not a readable artifact inside .pi/plans (${canonical.reason}); nothing was launched.`,
+      };
+    }
+    let text = "";
+    try {
+      text = fs.readFileSync(canonical.path, "utf8");
+    } catch {
+      /* reported below */
+    }
+    if (!text.trim()) {
+      return {
+        ok: false,
+        code: "plan_missing",
+        text: `The bound plan ${canonical.path} is missing or empty; nothing was launched.`,
+      };
+    }
+    const body = splitReviewerAppendix(text).body;
+    if (row.planHash !== undefined && planHash(text) !== row.planHash) {
+      return {
+        ok: false,
+        code: "plan_changed",
+        text: `The bound plan ${canonical.path} no longer matches its recorded whole identity; nothing was launched.`,
+      };
+    }
+    if (
+      row.planHashBody !== undefined &&
+      planHash(body) !== row.planHashBody
+    ) {
+      return {
+        ok: false,
+        code: "plan_changed",
+        text: `The body of ${canonical.path} changed after the Planner reported it; nothing was launched.`,
+      };
+    }
+    if (row.reviewedPlanArtifact !== undefined) {
+      const exact = exactArtifactHash(text);
+      const bodyExact = exactArtifactHash(body);
+      if (
+        row.reviewedPlanArtifact.sha256 !== exact ||
+        (row.reviewedPlanArtifact.bodySha256 !== undefined &&
+          row.reviewedPlanArtifact.bodySha256 !== bodyExact)
+      ) {
+        return {
+          ok: false,
+          code: "plan_changed",
+          text: `The exact bytes of ${canonical.path} changed after the reviewed handoff; nothing was launched.`,
+        };
+      }
+    }
+    return { ok: true, path: canonical.path, text, body };
+  }
+
+  function reviewCommandForPlan(planPath: string): string {
+    const arg = /\s/.test(planPath) ? `"${planPath}"` : planPath;
+    return `/review ${arg}`;
+  }
+
   /**
-   * Delegate a manual `/review` to the retained Planner child for one
-   * milestone. This is the child's own Planner -> Reviewer flow: the child's
-   * `/review` command runs handleReviewRound -> runReviewStep("manual") and its
-   * Reviewer appends revisions to the child plan. The root never runs a
-   * reviewer on a child plan.
-   *
-   * The transition copies `director_feedback`: capture the consumed turn token,
-   * drain a current settlement, mint the plan_ready -> running turn, put the
-   * row back into `planner` with the stale plan authority cleared, then launch
-   * `"/review"` through the existing turn launcher (which validates the binding
-   * and arms the stall watch). The SDK dispatches the child's registered
-   * command from prompt(); steer/followUp reject extension commands.
-   *
-   * The child's handleReviewRound resets `lastReviewedPlanHash` before the round
-   * and the successful round sets it to the reviewed plan hash. The child's own
-   * `agent_end` handoff then calls runReviewStep("auto") with the same hash and
-   * short-circuits as "already reviewed", so one delegated round yields exactly
-   * one reviewer round.
+   * Start ONE exact-plan re-review on the retained Planner child. Preserves
+   * the bound plan bytes, charges reviewRetries only after launch, and leaves
+   * the prior failed verdict/row recoverable when admission is refused.
+   */
+  async function startRetainedPlannerReview(
+    ref: string,
+    options: { fromResume?: boolean } = {},
+  ): Promise<DirectorToolResult> {
+    const run = directorRun;
+    if (!run) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const row = run.rows.find((candidate) => candidate.ref === ref);
+    if (!row) {
+      return {
+        ok: false,
+        code: "not_plan_ready",
+        text: `Milestone ${ref} does not exist. Use /director status to list milestones.`,
+      };
+    }
+    if (row.status !== "plan_ready") {
+      return {
+        ok: false,
+        code: "not_plan_ready",
+        text: `Milestone ${ref} is ${row.status}, not plan_ready; only the current plan_ready Planner can be reviewed in place.`,
+      };
+    }
+    const quota = sameExhaustedModelRefusal(ref);
+    if (quota !== undefined) {
+      return { ok: false, code: "operator_recovery_required", text: quota };
+    }
+    const maxRevisions = readReviewModeConfig(
+      reviewCwd(),
+      reviewAgentDir(),
+    ).config.maxRevisions;
+    if ((row.reviewRetries ?? 0) >= maxRevisions) {
+      return {
+        ok: false,
+        code: "review_budget_spent",
+        text: `Milestone ${ref} already used ${row.reviewRetries ?? 0}/${maxRevisions} re-review rounds; use director_retry for a fresh Planner, director_skip or director_abort.`,
+      };
+    }
+    const controller = directorChild;
+    const child = directorChildSession;
+    if (!controller || !child) {
+      return {
+        ok: false,
+        code: "state",
+        text: `No retained Planner child is bound for milestone ${ref}; use director_resume to re-admit the Planner for the exact plan or director_retry for a fresh Planner.`,
+      };
+    }
+    const state = controller.state();
+    if (state.milestoneRef !== ref || state.phase !== "plan_ready") {
+      return {
+        ok: false,
+        code: "state",
+        text: `The retained Planner is ${state.phase} for milestone ${state.milestoneRef ?? "-"}; only the current plan_ready Planner can be reviewed in place.`,
+      };
+    }
+    if (
+      !options.fromResume &&
+      directorStopApplies({ ref }) &&
+      directorAutoStop?.action !== "delegate-review"
+    ) {
+      return {
+        ok: false,
+        code: "operator_recovery_required",
+        text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; use director_resume, director_retry, director_delegate_review or director_skip.`,
+      };
+    }
+    const owner = lastDirectorToolCtx ?? currentSessionCtx;
+    const valid = validateBoundPlanForReview(run, row, owner);
+    if (!valid.ok) return valid;
+
+    const consumedToken = state.turnToken;
+    const beforePlanHash = state.planHash;
+    const drained = drainDirectorSettlementBeforeTurn(ref);
+    if (!drained.ok) return drained;
+    const current = directorRun;
+    if (!current) {
+      return { ok: false, code: "no_run", text: "No Director run is bound." };
+    }
+    const beforeRow = current.rows.find((candidate) => candidate.ref === ref);
+    if (!beforeRow) {
+      return { ok: false, code: "state", text: `Milestone ${ref} disappeared.` };
+    }
+    const transition = controller.reviewRetry();
+    if (!transition.ok) {
+      return { ok: false, code: "state", text: transition.error };
+    }
+    consumeDirectorDecision();
+    clearDirectorAutoStop(ref);
+    if (directorEngineBound === "supervisor") {
+      const pending = directorSupervisorRecord?.pendingDecision;
+      const applied = supervisorApply({
+        type: "plan_re_review_readmitted",
+        ref,
+        ...(pending === undefined
+          ? {}
+          : {
+              decisionId: pending.id,
+              response: pending.kind === "review_failure" ? "re-review" : "revise",
+              decisionActor: "model" as const,
+            }),
+        at: Date.now(),
+      });
+      if (applied === undefined || !applied.ok) {
+        if (beforePlanHash !== undefined) controller.reopenPlan(beforePlanHash);
+        return {
+          ok: false,
+          code: applied?.code ?? "no_record",
+          text: applied?.reason ?? "The Supervisor refused the re-review transition.",
+        };
+      }
+    } else {
+      commitDirectorRun({
+        ...current,
+        rows: current.rows.map((candidate) =>
+          candidate.ref === ref
+            ? {
+                ...candidate,
+                status: "planner" as const,
+                waitingFor: undefined,
+                ...(consumedToken === undefined
+                  ? {}
+                  : { consumedTurnToken: consumedToken }),
+              }
+            : candidate,
+        ),
+        updatedAt: Date.now(),
+      });
+    }
+    persistState();
+    updateStatusIfBound();
+
+    const launched = launchDirectorChildTurn({
+      ref,
+      text: reviewCommandForPlan(valid.path),
+      warm: true,
+    });
+    if (!launched.ok) {
+      // Failed admission spends no review round; restore the exact row and
+      // controller so the plan/failure remains recoverable.
+      if (beforePlanHash !== undefined) controller.reopenPlan(beforePlanHash);
+      if (directorEngineBound !== "supervisor") {
+        commitDirectorRun({
+          ...(directorRun as DirectorRun),
+          rows: (directorRun as DirectorRun).rows.map((candidate) =>
+            candidate.ref === ref ? beforeRow : candidate,
+          ),
+          updatedAt: Date.now(),
+        });
+      }
+      persistState();
+      updateStatusIfBound();
+      return launched;
+    }
+    if (directorEngineBound === "supervisor") {
+      supervisorApply({
+        type: "re_review_round_charged",
+        ref,
+        at: Date.now(),
+      });
+    } else {
+      commitDirectorRun(chargeReReviewRound(directorRun as DirectorRun, ref));
+    }
+    persistState();
+    updateStatusIfBound();
+    return launched;
+  }
+
+  /**
+   * Delegate the exact-plan review to the retained Planner child through its
+   * native Planner-owned `/review <path>` command. Legacy runs keep this tool;
+   * the Supervisor fence remains in place and routes recovery via resume.
    */
   async function runDirectorDelegateReview(
     refArg: string,
@@ -31317,102 +31723,7 @@ export default function workflowExtension(
     if (admissionRefusal) {
       return { ok: false, ...admissionRefusal };
     }
-    if (row.status !== "plan_ready") {
-      return {
-        ok: false,
-        code: "not_plan_ready",
-        text: `Milestone ${ref} is ${row.status}, not plan_ready; only the current plan_ready Planner can be delegated to.`,
-      };
-    }
-    const quota = sameExhaustedModelRefusal(ref);
-    if (quota !== undefined) {
-      return { ok: false, code: "operator_recovery_required", text: quota };
-    }
-    const controller = directorChild;
-    const child = directorChildSession;
-    if (!controller || !child) {
-      return {
-        ok: false,
-        code: "state",
-        text: `No retained Planner child is bound for milestone ${ref}; use /director retry to start one, then delegate the review.`,
-      };
-    }
-    const state = controller.state();
-    if (state.milestoneRef !== ref || state.phase !== "plan_ready") {
-      return {
-        ok: false,
-        code: "state",
-        text: `The retained Planner is ${state.phase} for milestone ${state.milestoneRef ?? "-"}; only the current plan_ready Planner can be delegated to. Use /director retry for ${ref}.`,
-      };
-    }
-    if (directorStopApplies({ ref }) && directorAutoStop?.action !== "delegate-review") {
-      return {
-        ok: false,
-        code: "operator_recovery_required",
-        text: `Milestone ${ref} stopped automatic repetition after ${directorAutoStop?.reason ?? "a failure"}; use director_resume, director_retry, director_delegate_review or director_skip.`,
-      };
-    }
-
-    const consumedToken = state.turnToken;
-    const beforePlanHash = state.planHash;
-    const drained = drainDirectorSettlementBeforeTurn(ref);
-    if (!drained.ok) return drained;
-
-    const current = directorRun;
-    if (!current) {
-      return { ok: false, code: "no_run", text: "No Director run is bound." };
-    }
-    const beforeFeedback = current.rows.find((candidate) => candidate.ref === ref);
-    controller.feedback(); // plan_ready -> running; mints the new turn token
-    consumeDirectorDecision();
-    clearDirectorAutoStop(ref);
-    commitDirectorRun({
-      ...current,
-      rows: current.rows.map((candidate) =>
-        candidate.ref === ref
-          ? {
-              ...candidate,
-              status: "planner" as const,
-              feedbackRounds: candidate.feedbackRounds + 1,
-              planPath: undefined,
-              planHash: undefined,
-              planHashBody: undefined,
-              reviewVerdict: undefined,
-              reviewedPlanArtifact: undefined,
-              review: undefined,
-              lastReport: undefined,
-              waitingFor: undefined,
-              ...(consumedToken === undefined
-                ? {}
-                : { consumedTurnToken: consumedToken }),
-            }
-          : candidate,
-      ),
-      updatedAt: Date.now(),
-    });
-    persistState();
-    updateStatusIfBound();
-
-    const launched = launchDirectorChildTurn({
-      ref,
-      text: "/review",
-      warm: true,
-    });
-    if (!launched.ok && beforeFeedback) {
-      // The review turn was never admitted: restore the exact pre-call row and
-      // the controller, so a later feedback/approve is not wedged.
-      if (beforePlanHash !== undefined) controller.reopenPlan(beforePlanHash);
-      commitDirectorRun({
-        ...(directorRun as DirectorRun),
-        rows: (directorRun as DirectorRun).rows.map((candidate) =>
-          candidate.ref === ref ? beforeFeedback : candidate,
-        ),
-        updatedAt: Date.now(),
-      });
-      persistState();
-      updateStatusIfBound();
-    }
-    return launched;
+    return startRetainedPlannerReview(ref);
   }
 
   async function performDirectorRetry(
@@ -31828,10 +32139,20 @@ export default function workflowExtension(
       newest.find((attempt) => attempt.nodeId !== undefined)?.nodeId;
     const cwd = (lastDirectorToolCtx ?? currentSessionCtx)?.cwd ?? process.cwd();
     const custody = directorCustodyBlockerFor();
+    const childState = directorChild?.state();
+    const retainedMatching =
+      childState !== undefined &&
+      childState.milestoneRef === ref &&
+      (newestAttempt === undefined ||
+        childState.attemptId === undefined ||
+        childState.attemptId === newestAttempt.attemptId);
     return directorRecoveryAdmission(run, ref, {
-      ...(directorChild === undefined
-        ? {}
-        : { childPhase: directorChild.state().phase }),
+      ...(retainedMatching
+        ? { childPhase: childState.phase }
+        : directorChild === undefined
+          ? {}
+          : { childPhase: "not_retained" }),
+      engine: directorEngineBound ?? "legacy",
       maxRevisions: readReviewModeConfig(cwd, reviewAgentDir()).config
         .maxRevisions,
       quotaExhausted: sameExhaustedModelRefusal(ref) !== undefined,
@@ -31843,6 +32164,26 @@ export default function workflowExtension(
         custody !== undefined && custody.blocker.phase !== "released",
       actor: "model",
     });
+  }
+
+  /** Effective tool names admitted for a row, including the Supervisor fence. */
+  function directorAdmittedTools(ref: string): string[] {
+    const admission = directorAdmissionFor(ref);
+    if (!admission) return [];
+    return admission.admitted
+      .filter(
+        (verb) =>
+          !(
+            directorEngineBound === "supervisor" &&
+            verb !== "abort" &&
+            verb !== "dispatch" &&
+            verb !== "approve" &&
+            verb !== "resume" &&
+            verb !== "retry" &&
+            verb !== "feedback"
+          ),
+      )
+      .map((verb) => `director_${verb.replace(/-/g, "_")}`);
   }
 
   /** The table's refusal for one verb, or undefined when the verb may run. */
@@ -31870,9 +32211,15 @@ export default function workflowExtension(
       // its typed transition, and the admission table still gates the state.
       verb !== "feedback"
     ) {
+      const specific = directorAdmissionFor(ref)?.refused.find(
+        (entry) => entry.verb === verb,
+      );
       return {
-        code: "supervisor_lifecycle_unavailable",
-        text: "The Supervisor engine is bound to this run; this lifecycle verb is not available in this build. Use director_status, or abort to stop safely.",
+        code: specific?.code ?? "supervisor_lifecycle_unavailable",
+        text:
+          specific !== undefined
+            ? `${specific.code}: ${specific.reason}`
+            : "The Supervisor engine is bound to this run; this lifecycle verb is not available in this build. Use director_status, or abort to stop safely.",
       };
     }
     const refusal = directorAdmissionFor(ref)?.refused.find(
@@ -31922,6 +32269,19 @@ export default function workflowExtension(
         code: "model",
         text: "No Planner model is configured for this Director tree.",
       };
+    }
+    let launchText = input.kickoff;
+    let planPathHintForTurn = input.planPathHint;
+    if (input.kind === "re-review") {
+      const validPlan = validateBoundPlanForReview(
+        run,
+        row,
+        owner,
+        input.planPathHint,
+      );
+      if (!validPlan.ok) return validPlan;
+      planPathHintForTurn = validPlan.path;
+      launchText = reviewCommandForPlan(validPlan.path);
     }
     const rootSessionId =
       sessionLineage?.rootSessionId ??
@@ -32073,6 +32433,9 @@ export default function workflowExtension(
       },
       findModel: (provider: string, id: string) =>
         owner.modelRegistry?.find?.(provider, id),
+      // Carry the same live owner's provider registrations in memory so an
+      // extension-only model resolves in the isolated nested runtime.
+      parentProviders: findParentProviderSurface(owner),
       selfExtensionPath: fileURLToPath(import.meta.url),
       ...(parentToolSurface ? { parentToolSurface } : {}),
       ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
@@ -32095,9 +32458,9 @@ export default function workflowExtension(
       ...(input.roadmapExcerpt === undefined
         ? {}
         : { roadmapExcerpt: input.roadmapExcerpt }),
-      ...(input.planPathHint === undefined
+      ...(planPathHintForTurn === undefined
         ? {}
-        : { planPathHint: input.planPathHint }),
+        : { planPathHint: planPathHintForTurn }),
       reviewRequired: run.reviewRequired ?? reviewEnabled(),
       profile:
         directorSelectionActive()?.profile ?? activeProfileName ?? undefined,
@@ -32219,7 +32582,7 @@ export default function workflowExtension(
     directorChild.markStarted();
     const admitted = launchDirectorChildTurn({
       ref: row.ref,
-      text: input.kickoff ?? dispatched.kickoff,
+      text: launchText ?? dispatched.kickoff,
       warm: false,
     });
     if (!admitted.ok) {
@@ -32601,7 +32964,14 @@ export default function workflowExtension(
             ? `\nAUTO-STOP for milestone ${directorAutoStop.ref} (${directorAutoStop.action}): ${directorAutoStop.reason} — the operator must run /director ${directorAutoStop.action === "review" ? "review" : "retry"}; nothing is retried automatically.`
             : ""
         }${diagnostic === undefined ? "" : `\n${diagnostic.text.slice(0, 600)}`}${budgetLine}\n${rows}${nextLine}${
-          next ? `\n${directorReviewStatusLine(next)}` : ""
+          next
+            ? `\n${directorReviewStatusLine(next, {
+                actions: directorAdmittedTools(next.ref),
+                ...(reviewModelLabel() === undefined
+                  ? {}
+                  : { reviewRoute: reviewModelLabel() }),
+              })}`
+            : ""
         }`,
       };
     },
@@ -32994,6 +33364,16 @@ export default function workflowExtension(
           ok: false,
           code: "review_missing",
           text: `Milestone ${row.ref} has no review verdict; nothing was dispatched. Call director_retry.`,
+        };
+      }
+      if (
+        (row.reviewVerdict === "approved" || row.reviewVerdict === "off") &&
+        row.review?.failure !== undefined
+      ) {
+        return {
+          ok: false,
+          code: "review_contradiction",
+          text: `Milestone ${row.ref} carries a ${row.reviewVerdict} verdict beside a recorded failure (${row.review.failure.kind}: ${row.review.failure.reason}); contradictory review evidence blocks approval.`,
         };
       }
       if (
@@ -33415,6 +33795,9 @@ export default function workflowExtension(
         },
         findModel: (provider: string, id: string) =>
           owner.modelRegistry?.find?.(provider, id),
+        // Carry the same live owner's provider registrations in memory so an
+        // extension-only model resolves in the isolated nested runtime.
+        parentProviders: findParentProviderSurface(owner),
         selfExtensionPath: fileURLToPath(import.meta.url),
         ...(parentToolSurface ? { parentToolSurface } : {}),
         ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
@@ -48006,6 +48389,7 @@ export default function workflowExtension(
       // the handoff record/presenter must show it as unreviewed, not "reviewed".
       let reviewVerdictUsable = false;
       let reviewTimedOut = false;
+      let reviewedRoundForHandoff: ReviewExecutionResult | undefined;
       if (planTextForRender && reviewThisCycle) {
         // Admission BEFORE the review turn/UI is taken. A mode change or a run
         // that started while this handoff was computing must not acquire a
@@ -48036,9 +48420,15 @@ export default function workflowExtension(
             manualReviewCycle ? "manual" : "auto",
           );
           reviewedRound = reviewed;
+          reviewedRoundForHandoff = reviewed;
+          const reusedVerdict =
+            reviewed.outcome === "skipped" &&
+            reviewed.reason === "already reviewed" &&
+            reviewed.state?.verdict !== undefined;
           reviewVerdictUsable =
             reviewed.outcome === "rewritten" ||
-            reviewed.outcome === "unchanged";
+            reviewed.outcome === "unchanged" ||
+            reusedVerdict;
           if (!reviewVerdictUsable) {
             reviewTimedOut = /timed?\s*out|timeout/i.test(
               reviewed.reason ?? "",
@@ -48267,12 +48657,15 @@ export default function workflowExtension(
               ? "reviewed"
               : "aborted",
           reviewOwned: reviewedThisHandoff,
-          ...(reviewVerdictUsable && reviewState?.verdict
-            ? { verdict: reviewState.verdict }
+          ...(reviewVerdictUsable && reviewedRoundForHandoff?.state?.verdict
+            ? { verdict: reviewedRoundForHandoff.state.verdict }
             : {}),
-          ...(reviewVerdictUsable && reviewState
-            ? { findingCount: reviewState.findings.length }
+          ...(reviewVerdictUsable && reviewedRoundForHandoff?.state
+            ? { findingCount: reviewedRoundForHandoff.state.findings.length }
             : {}),
+          ...(reviewedRoundForHandoff === undefined
+            ? {}
+            : { reviewResult: reviewedRoundForHandoff }),
         });
         await closeReviewTurn({
           reason: "headless-handoff",
@@ -48296,12 +48689,15 @@ export default function workflowExtension(
               ? "reviewed"
               : "aborted",
           reviewOwned: reviewedThisHandoff,
-          ...(reviewVerdictUsable && reviewState?.verdict
-            ? { verdict: reviewState.verdict }
+          ...(reviewVerdictUsable && reviewedRoundForHandoff?.state?.verdict
+            ? { verdict: reviewedRoundForHandoff.state.verdict }
             : {}),
-          ...(reviewVerdictUsable && reviewState
-            ? { findingCount: reviewState.findings.length }
+          ...(reviewVerdictUsable && reviewedRoundForHandoff?.state
+            ? { findingCount: reviewedRoundForHandoff.state.findings.length }
             : {}),
+          ...(reviewedRoundForHandoff === undefined
+            ? {}
+            : { reviewResult: reviewedRoundForHandoff }),
         });
         if (presented === "browser") return;
       } else if (!planTextForRender) {

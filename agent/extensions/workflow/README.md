@@ -2072,6 +2072,20 @@ Plannotator's loopback URL is valid — the same URL loads when you use the tab'
 
 `timeoutMs` only bounds the bus request (`plannotator:request`), not how long the browser decision may take. If the embedded tab stays blank, use the globe or `/handoff fallback`. This is a host-side rendering issue; a separate Pi Desktop investigation should capture the web tab's console/URL.
 
+### Director nested Reviewer: `not in the model registry` or `no usable auth`
+
+A Planner child and its nested Reviewer run in isolated in-process sessions. The Director now forwards the root provider registrations in memory at both Planner and Orchestrator dispatch, so an extension-only provider is seeded into each isolated child runtime before the Reviewer or Builder starts. The static `models.json` does not need a model table for that provider; a temporary projection limited to provider name, base URL and API type still resolves through the carried registration.
+
+If a startup still fails, the failure is recorded on the `plan_ready` handoff as `reviewVerdict: failed` with a bounded, sanitized `reviewFailure` (usually `kind: bootstrap`, naming the route and the missing registration/auth/SDK cause). No Builder is dispatched and the plan is preserved. Check the failing route printed separately from the currently selected replacement, then recover the exact plan with `director_resume` (or `director_delegate_review` on the legacy engine); use `director_retry` only when a fresh Planner is intended. A repeated unchanged failure is bounded by the existing review-retry budget and stops with an actionable explanation.
+
+### Director review failed or was skipped while required
+
+A missing Reviewer session, failed preflight, missing submission, or required review skipped by local settings records `failed`, never `rejected`. Only a Reviewer's actual content verdict (`revise`/`block`) records `rejected` and enables bounded content feedback to the retained Planner. `off` is recorded only when the authorized run snapshot disabled review; toggling project Review Mode later cannot waive required review, and contradictory evidence (an approved verdict beside a failure record) blocks approval.
+
+### `predecessor_branch_unverifiable`: ambiguous or unreadable saved session
+
+Pi session files start with a `type: "session"` header. Workflow treats that header as metadata, excludes it from branch entries and leaf selection, accepts the standard null-parent first entry and the narrow historical first-entry link to that file's unique header id, and rejects conflicting headers, duplicate ids, missing parents, cycles, disconnected ancestry, malformed lines and real forks. A real fork still blocks reconciliation; do not edit the JSONL by hand. Reconcile only the selected branch or start a separately authorized new run.
+
 ## Development
 
 ```bash

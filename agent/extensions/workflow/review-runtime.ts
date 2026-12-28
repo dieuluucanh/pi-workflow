@@ -59,6 +59,7 @@ import { appendProviderAuthHint } from "./review-providers.ts";
 import {
   classifyReviewFailureKind,
   isModelSwitchWorthyFailure,
+  sanitizeReviewErrorText,
 } from "./review-recovery.ts";
 import {
   createReviewIdleWatch,
@@ -679,27 +680,29 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * created with the parent's model object; switching back to that same target
    * reuses it rather than resolving the same reference twice.
    */
-  const resolvedParentModels = new Map<string, object | null>();
+  const resolvedParentModels = new Map<string, object>();
   const findParentModel = (
     provider: string,
     id: string,
   ): object | undefined => {
     const key = `${provider}\u0000${id}`;
-    if (resolvedParentModels.has(key)) {
-      return resolvedParentModels.get(key) ?? undefined;
-    }
-    let found: object | null = null;
+    const cached = resolvedParentModels.get(key);
+    if (cached !== undefined) return cached;
     try {
       // The parent registry hands back an opaque provider model object. A
       // non-object answer is treated as "not pre-resolved" so the child
       // resolves the model in its own runtime (the supported fallback path).
+      // Negative lookups are deliberately NOT memoized: a later round on the
+      // same runtime must see a newly registered model.
       const value: unknown = deps.findModel(provider, id);
-      found = value !== null && typeof value === "object" ? value : null;
+      if (value !== null && typeof value === "object") {
+        resolvedParentModels.set(key, value);
+        return value;
+      }
     } catch {
-      found = null;
+      /* fall through to the child runtime lookup */
     }
-    resolvedParentModels.set(key, found);
-    return found ?? undefined;
+    return undefined;
   };
   /** True while `runRound` is in flight (gates prompt routing). */
   let roundActive = false;
@@ -1053,6 +1056,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     // cancellation. A later dispose cannot overwrite an already-terminal node.
     worktreePrepared?.release(options.reason ?? "cancelled");
     worktreePrepared = undefined;
+    resolvedParentModels.clear();
     try {
       if (options.keepRoundController !== true) abortController?.abort();
       noteExpectedAbort();
@@ -1086,6 +1090,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   interface EnsureSessionResult {
     ok: boolean;
     created: boolean;
+    /** Bounded, sanitized startup cause when `ok` is false. */
+    error?: string;
   }
 
   /**
@@ -1137,13 +1143,12 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     void ((async (): Promise<EnsureSessionResult> => {
       const cfg = config();
       if (!modelRef) {
+        const message =
+          "no reviewer model configured — run /role set reviewer <provider/model>";
         if (!stale()) {
-          deps.log(
-            "no reviewer model configured — run /role set reviewer <provider/model>",
-            "warning",
-          );
+          deps.log(message, "warning");
         }
-        return { ok: false, created: false };
+        return { ok: false, created: false, error: sanitizeReviewErrorText(message) };
       }
       try {
         // The SDK must be loaded BEFORE building the tools: review_bash is
@@ -1153,7 +1158,13 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           deps.loadSdk ?? (() => import("@earendil-works/pi-coding-agent"))
         )();
         // Teardown/reload while the SDK was loading: no tool build, no child.
-        if (stale()) return { ok: false, created: false };
+        if (stale()) {
+          return {
+            ok: false,
+            created: false,
+            error: "reviewer startup cancelled — the runtime was disposed",
+          };
+        }
 
         const built = createReviewTools(sdk, {
           cwd: deps.cwd,
@@ -1316,17 +1327,25 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           }
           worktreePrepared?.release("cancelled");
           worktreePrepared = undefined;
-          return { ok: false, created: false };
+          return {
+            ok: false,
+            created: false,
+            error: "reviewer startup cancelled — the runtime was disposed",
+          };
         }
 
         if (!created.ok || !created.session) {
+          const safeError = sanitizeReviewErrorText(
+            created.error ?? "unknown error",
+            1_200,
+          );
           deps.log(
-            `reviewer unavailable: ${created.error ?? "unknown error"} — the plan will be handed over unreviewed.`,
+            `reviewer unavailable: ${safeError} — the plan will be handed over unreviewed.`,
             cfg.fallbackOnError === "block" ? "error" : "warning",
           );
           worktreePrepared?.release("failed");
           worktreePrepared = undefined;
-          return { ok: false, created: false };
+          return { ok: false, created: false, error: safeError };
         }
 
         // One line per session, so "the reviewer has no tools" is visible
@@ -1447,15 +1466,16 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         });
         return { ok: true, created: true };
       } catch (e: unknown) {
+        const safeError = sanitizeReviewErrorText(
+          e instanceof Error ? e.message : String(e),
+          1_200,
+        );
         if (!stale()) {
-          deps.log(
-            `failed to start: ${e instanceof Error ? e.message : String(e)}`,
-            "warning",
-          );
+          deps.log(`failed to start: ${safeError}`, "warning");
         }
         worktreePrepared?.release("failed");
         worktreePrepared = undefined;
-        return { ok: false, created: false };
+        return { ok: false, created: false, error: safeError };
       }
     })()).then(
       (result) => {
@@ -1466,7 +1486,11 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       },
       () => {
         if (starting === thisStart) starting = undefined;
-        settleStart({ ok: false, created: false });
+        settleStart({
+          ok: false,
+          created: false,
+          error: "reviewer startup failed",
+        });
       },
     );
     return thisStart;
@@ -1481,12 +1505,55 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     const cfg = config();
     const hash = planHash(input.planText);
     const started = Date.now();
+    // A new round re-resolves parent models: a registration that appeared
+    // after an earlier miss must be visible on the same warm runtime.
+    resolvedParentModels.clear();
     const originalPlan = input.planText;
     // Declared outside the try: a `let` inside the try block would not be
     // visible in `finally` (block scoping), and the external listener must
     // always be detached when the round ends.
     let detachExternal: (() => void) | undefined;
     const recoveryAttempts: string[] = [];
+    // The route of the terminal attempt, kept separately so a first startup
+    // failure still initializes state with the actual model and source.
+    let terminalModelLabel =
+      deps.reviewerModel()
+        ? `${deps.reviewerModel()!.provider}/${deps.reviewerModel()!.id}`
+        : "unavailable";
+    let terminalModelSource: string | undefined = deps.reviewerModelSource?.();
+
+    const ensureRoundState = (
+      modelLabel: string,
+      modelSource?: string,
+    ): ReviewState => {
+      if (
+        !state ||
+        state.planHash !== hash ||
+        state.round !== input.round ||
+        state.phase === "done" ||
+        state.phase === "failed" ||
+        state.phase === "aborted"
+      ) {
+        state = createReviewState({
+          planHash: hash,
+          ...(input.planPath === undefined
+            ? {}
+            : { planPath: input.planPath }),
+          modelLabel,
+          round: input.round,
+          now: started,
+        });
+      }
+      state.round = input.round;
+      if (input.planPath !== undefined) state.planPath = input.planPath;
+      if (state.modelLabel === "reviewer" || state.modelLabel === "unavailable") {
+        state.modelLabel = modelLabel;
+      }
+      if (modelSource !== undefined && state.modelSource === undefined) {
+        state.modelSource = modelSource;
+      }
+      return state;
+    };
 
     const fail = (
       reason: string,
@@ -1496,38 +1563,40 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         1,
         Math.round((Date.now() - started) / 1000),
       );
-      const detail = `${reason} (after ${elapsedSeconds}s)`;
+      const safeReason = sanitizeReviewErrorText(reason, 1_000);
+      const displayReason = safeReason || "review failed";
+      const detail = `${displayReason} (after ${elapsedSeconds}s)`;
       const now = Date.now();
-      if (state) {
-        if (state.modelSource === undefined) {
-          state.modelSource = deps.reviewerModelSource?.();
-        }
-        state.phase = "failed";
-        state.error = detail;
-        state.finishedAt = now;
-        state.recoveryAttempts = [...recoveryAttempts];
-        if (lastProviderError) state.providerError = lastProviderError.message;
-        const failure: ReviewFailure = {
-          kind: classifyReviewFailureKind(
-            reason,
-            lastProviderError !== undefined,
-          ),
-          reason: truncateErrorText(reason),
-          at: now,
-          elapsedMs: Math.max(0, now - started),
-          ...(lastChildEventType === ""
-            ? {}
-            : { lastEvent: lastChildEventType }),
-          ...(lastProviderError === undefined
-            ? {}
-            : {
-                providerError: truncateErrorText(lastProviderError.message),
-              }),
-        };
-        state.failure = failure;
-      }
+      const current = ensureRoundState(
+        terminalModelLabel,
+        terminalModelSource ?? deps.reviewerModelSource?.(),
+      );
+      current.phase = "failed";
+      current.error = detail;
+      current.finishedAt = now;
+      current.recoveryAttempts = [...recoveryAttempts];
+      const providerErrorText = lastProviderError
+        ? sanitizeReviewErrorText(lastProviderError.message, 1_000)
+        : undefined;
+      if (providerErrorText) current.providerError = providerErrorText;
+      const failure: ReviewFailure = {
+        kind: classifyReviewFailureKind(
+          displayReason,
+          lastProviderError !== undefined,
+        ),
+        reason: sanitizeReviewErrorText(reason, 1_000),
+        at: now,
+        elapsedMs: Math.max(0, now - started),
+        ...(lastChildEventType === ""
+          ? {}
+          : { lastEvent: lastChildEventType }),
+        ...(providerErrorText === undefined
+          ? {}
+          : { providerError: providerErrorText }),
+      };
+      current.failure = failure;
       try {
-        deps.onState?.(state);
+        deps.onState?.(current);
       } catch {
         /* ignore */
       }
@@ -1536,14 +1605,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         fallback: true,
         planText,
         planHash: hash,
-        ...(state
-          ? { state }
-          : {
-              state: createReviewState({
-                planHash: hash,
-                modelLabel: "unavailable",
-              }),
-            }),
+        state: current,
         reason: detail,
       };
     };
@@ -1570,23 +1632,17 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       // re-created `pausedReview` on every resume and parked the handoff
       // forever (2026-10-25 stall).
       if (input.signal?.aborted === true) {
-        if (!state || state.planHash !== hash) {
-          state = createReviewState({
-            planHash: hash,
-            planPath: input.planPath,
-            modelLabel: session?.modelLabel ?? "reviewer",
-            round: input.round,
-            now: started,
-          });
-        }
-        state.round = input.round;
-        state.planPath = input.planPath;
-        state.phase = "aborted";
-        state.error =
+        const abortedState = ensureRoundState(
+          deps.reviewerModel()
+            ? `${deps.reviewerModel()!.provider}/${deps.reviewerModel()!.id}`
+            : (session?.modelLabel ?? "reviewer"),
+        );
+        abortedState.phase = "aborted";
+        abortedState.error =
           "aborted before start — the host turn was already aborted";
-        state.finishedAt = Date.now();
+        abortedState.finishedAt = Date.now();
         try {
-          deps.onState?.(state);
+          deps.onState?.(abortedState);
         } catch {
           /* status updates are best-effort */
         }
@@ -1595,7 +1651,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           fallback: true,
           planText: originalPlan,
           planHash: hash,
-          state,
+          state: abortedState,
           reason: "aborted-before-start",
           abortedBeforeStart: true,
         };
@@ -1698,6 +1754,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           lastFailure = `provider recovery budget expired before ${attemptLabel(attempt)}`;
           break;
         }
+        terminalModelLabel = attemptLabel(attempt);
+        terminalModelSource = attempt.source;
         recoveryAttempts.push(
           attempt.source
             ? `${attemptLabel(attempt)} (${attempt.source})`
@@ -1714,52 +1772,54 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }
         const start = await ensureSession(attempt);
         if (!start.ok || !session) {
-          lastFailure = `reviewer session unavailable for ${attemptLabel(attempt)}`;
-          continue;
+          const cause = start.error
+            ? sanitizeReviewErrorText(start.error, 800)
+            : undefined;
+          lastFailure = cause
+            ? `reviewer startup failed on ${attemptLabel(attempt)}: ${cause}`
+            : `reviewer session unavailable for ${attemptLabel(attempt)}`;
+          if (rc.signal.aborted) break;
+          if (cause === undefined || !/startup cancelled/i.test(cause)) {
+            continue;
+          }
+          break;
         }
         // Cancellation/teardown that landed while the session was booting must
         // stop the round HERE, before any prompt, pass or state publication.
         if (rc.signal.aborted) {
           await abortChild();
-          if (!state) {
-            state = createReviewState({
-              planHash: hash,
-              planPath: input.planPath,
-              modelLabel: attemptLabel(attempt),
-              round: input.round,
-              now: started,
-            });
+          const abortedState = ensureRoundState(
+            attemptLabel(attempt),
+            attempt.source,
+          );
+          abortedState.phase = "aborted";
+          try {
+            deps.onState?.(abortedState);
+          } catch {
+            /* status updates are best-effort */
           }
-          state.phase = "aborted";
           return {
             ok: false,
             fallback: true,
-            planText: state.rewrittenPlan ?? originalPlan,
+            planText: abortedState.rewrittenPlan ?? originalPlan,
             planHash: hash,
-            state,
+            state: abortedState,
             reason: "aborted",
           };
         }
         const created = start.created;
         const child = session;
 
-        if (!state || state.planHash !== hash || state.phase === "done") {
-          state = createReviewState({
-            planHash: hash,
-            planPath: input.planPath,
-            modelLabel: child.modelLabel,
-            round: input.round,
-            now: started,
-          });
-        }
-        state.round = input.round;
-        state.planPath = input.planPath;
+        const activeState = ensureRoundState(child.modelLabel, attempt.source);
+        delete activeState.failure;
+        delete activeState.error;
+        delete activeState.providerError;
         // Per-attempt provenance: the label is the model that is actually
         // auditing now (`provider/id`, the footer/status contract) and the
         // source names the layer that supplied it, not the primary's layer.
-        state.modelLabel = `${attempt.provider}/${attempt.id}`;
-        if (attempt.source !== undefined) state.modelSource = attempt.source;
-        state.recoveryAttempts = [...recoveryAttempts];
+        activeState.modelLabel = `${attempt.provider}/${attempt.id}`;
+        if (attempt.source !== undefined) activeState.modelSource = attempt.source;
+        activeState.recoveryAttempts = [...recoveryAttempts];
         setPhase("reviewing");
 
       // ── Pass 1 ──────────────────────────────────────────────────────
@@ -2004,6 +2064,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         state.rewrittenPlan = finalPlan;
         state.finishedAt = Date.now();
         state.recoveryAttempts = [...recoveryAttempts];
+        delete state.failure;
+        delete state.error;
+        delete state.providerError;
       }
       try {
         deps.onState?.(state);

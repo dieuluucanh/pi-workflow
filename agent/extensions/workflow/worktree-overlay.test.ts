@@ -549,17 +549,24 @@ test("selection survives a refresh by node id", async () => {
   assert.equal(controller.selected()?.id, "build-1");
 });
 
-test("the panel is padded to the full width with a background", () => {
-  const styled: string[] = [];
+test("the panel is padded to the full width with a terminal blue background", () => {
+  const styles: Array<Record<string, unknown>> = [];
   const theme = {
     style: (text: string, opts: Record<string, unknown>) => {
-      styled.push(JSON.stringify(opts));
+      styles.push(opts);
       return text;
     },
   };
   const line = paintOverlayLine(theme, "orch-1 running", 20, { selected: true });
   assert.equal(line.length, 20);
-  assert.ok(styled[0]?.includes("userMessageBg"));
+  assert.deepEqual(styles[0]?.bg, { kind: "indexed", index: 4 });
+
+  const fallback = paintOverlayLine(
+    { bg: (_token, text) => text },
+    "orch-1 running",
+    20,
+  );
+  assert.equal(fallback, "\u001b[44m  orch-1 running    \u001b[49m");
 });
 
 test("the viewport keeps the selected row visible", () => {

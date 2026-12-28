@@ -140,7 +140,7 @@ test("an approved plan admits approve; a rejected one does not", () => {
   assert.ok(approved.admitted.includes("approve"));
   const rejected = admission([{ status: "plan_ready", reviewVerdict: "rejected" }]);
   assert.equal(rejected.admitted.includes("approve"), false);
-  assert.match(refusedText(rejected, "approve"), /review_missing/);
+  assert.match(refusedText(rejected, "approve"), /review_rejected/);
   assert.ok(rejected.admitted.includes("retry"));
 });
 
@@ -315,4 +315,57 @@ test("A08 an unknown milestone refuses rather than admits", () => {
   });
   assert.deepEqual(table.admitted, []);
   assert.match(refusedText(table, "retry"), /milestone_unknown/);
+});
+
+
+test("a genuine rejected plan admits bounded content feedback only with retained Planner and budget", () => {
+  const retained = admission(
+    [{ status: "plan_ready", reviewVerdict: "rejected", feedbackRounds: 0 }],
+    { maxRevisions: 3, childPhase: "plan_ready", actor: "model" },
+  );
+  assert.ok(retained.admitted.includes("feedback"));
+  assert.ok(retained.admitted.includes("retry"));
+  assert.equal(retained.admitted.includes("delegate-review"), false);
+  assert.match(refusedText(retained, "delegate-review"), /review_rejected/);
+  assert.match(refusedText(retained, "approve"), /review_rejected/);
+
+  const cold = admission(
+    [{ status: "plan_ready", reviewVerdict: "rejected" }],
+    { maxRevisions: 3, actor: "model" },
+  );
+  assert.equal(cold.admitted.includes("feedback"), false);
+  assert.match(refusedText(cold, "feedback"), /no_retained_child/);
+  assert.ok(cold.admitted.includes("retry"));
+
+  const spent = admission(
+    [{ status: "plan_ready", reviewVerdict: "rejected", feedbackRounds: 3 }],
+    { maxRevisions: 3, childPhase: "plan_ready", actor: "model" },
+  );
+  assert.equal(spent.admitted.includes("feedback"), false);
+  assert.match(refusedText(spent, "feedback"), /feedback_budget_spent/);
+});
+
+test("Supervisor keeps delegate-review fenced and names the exact-plan resume route", () => {
+  const retained = admission(
+    [{ status: "plan_ready", reviewVerdict: "failed", reviewRetries: 0 }],
+    { maxRevisions: 3, childPhase: "plan_ready", actor: "model", engine: "supervisor" },
+  );
+  assert.equal(retained.admitted.includes("delegate-review"), false);
+  assert.match(refusedText(retained, "delegate-review"), /supervisor_lifecycle_unavailable/);
+  assert.match(refusedText(retained, "delegate-review"), /director_resume/);
+  assert.ok(retained.admitted.includes("resume"));
+  const legacy = admission(
+    [{ status: "plan_ready", reviewVerdict: "failed", reviewRetries: 0 }],
+    { maxRevisions: 3, childPhase: "plan_ready", actor: "model", engine: "legacy" },
+  );
+  assert.ok(legacy.admitted.includes("delegate-review"));
+});
+
+test("retained re-review respects the review budget cap", () => {
+  const table = admission(
+    [{ status: "plan_ready", reviewVerdict: "failed", reviewRetries: 3 }],
+    { maxRevisions: 3, childPhase: "plan_ready", actor: "model" },
+  );
+  assert.equal(table.admitted.includes("delegate-review"), false);
+  assert.match(refusedText(table, "delegate-review"), /review_budget_spent/);
 });

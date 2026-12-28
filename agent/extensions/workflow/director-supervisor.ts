@@ -35,6 +35,7 @@ import {
   interruptRun,
   pauseMilestone,
   planDelivered,
+  readmitForReview,
   recordAttemptIdentity,
   recordAttemptOutcome,
   releaseProvisionalAttempt,
@@ -328,6 +329,15 @@ export type DirectorSupervisorEvent =
   | {
       type: "re_review_round_charged";
       ref: string;
+      at: number;
+    }
+  | {
+      /** Supervisor-owned exact-plan re-review readmission (no field clearing). */
+      type: "plan_re_review_readmitted";
+      ref: string;
+      decisionId?: string;
+      response?: string;
+      decisionActor?: "model" | "operator";
       at: number;
     }
   | {
@@ -1111,6 +1121,83 @@ export function reduceDirectorSupervisor(
         ...record,
         run: chargeReReviewRound(record.run, event.ref),
       });
+    }
+    case "plan_re_review_readmitted": {
+      const row = record.run.rows.find(
+        (candidate) => candidate.ref === event.ref,
+      );
+      if (!row) {
+        return refusal(
+          "unknown_milestone",
+          `milestone ${event.ref} does not exist`,
+        );
+      }
+      if (row.status === "accepted" || row.status === "skipped") {
+        return refusal(
+          "milestone_closed",
+          `milestone ${row.ref} is already ${row.status}`,
+        );
+      }
+      const pending = record.pendingDecision;
+      if (pending !== undefined) {
+        if (event.decisionId !== pending.id) {
+          return refusal(
+            "decision_mismatch",
+            `decision ${pending.id} is pending; ${String(event.decisionId)} cannot authorize re-review`,
+          );
+        }
+        if (pending.ref !== event.ref) {
+          return refusal(
+            "decision_mismatch",
+            `decision ${pending.id} belongs to milestone ${pending.ref}, not ${event.ref}`,
+          );
+        }
+        if (
+          pending.kind !== "plan_assessment" &&
+          pending.kind !== "review_failure"
+        ) {
+          return refusal(
+            "decision_mismatch",
+            `re-review requires a plan or review-failure assessment, not ${pending.kind}`,
+          );
+        }
+        const responses = pending.responses ?? [];
+        if (
+          responses.length > 0 &&
+          (event.response === undefined || !responses.includes(event.response))
+        ) {
+          return refusal(
+            "invalid_response",
+            `response ${String(event.response)} is not one of: ${responses.join(", ")}`,
+          );
+        }
+        if (
+          event.decisionActor !== "model" &&
+          event.decisionActor !== "operator"
+        ) {
+          return refusal(
+            "actor_not_authorized",
+            "a re-review response requires the model or operator actor",
+          );
+        }
+      }
+      const readmitted = readmitForReview(record.run, event.ref);
+      if (!readmitted.ok) return refusal("state", readmitted.reason);
+      const { pendingDecision: _pending, ...withoutDecision } = record;
+      void _pending;
+      const holdOwned =
+        pending !== undefined &&
+        (record.hold?.kind === "model_decision" ||
+          record.hold?.kind === "human_gate") &&
+        record.hold.decisionId === pending.id;
+      const base = holdOwned
+        ? (() => {
+            const { hold: _hold, ...rest } = withoutDecision;
+            void _hold;
+            return rest;
+          })()
+        : withoutDecision;
+      return changed({ ...base, run: readmitted.value });
     }
     case "attempt_reset": {
       // The pending semantic decision is consumed ATOMICALLY with the reset:

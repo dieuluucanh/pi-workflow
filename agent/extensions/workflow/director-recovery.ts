@@ -223,10 +223,17 @@ export function directorRecoveryState(
     };
   }
   if (stop) {
+    const specific =
+      next.review?.failure?.reason ??
+      next.lastFailure?.reason ??
+      next.notes?.trim();
     return {
       blocked: true,
       ref: next.ref,
-      reason: stop.reason,
+      reason:
+        specific && specific !== stop.reason
+          ? `${specific.slice(0, 300)} (auto-stop: ${stop.reason.slice(0, 180)})`
+          : stop.reason,
       nextAction: operatorVerb(stop.action, next.ref),
     };
   }
@@ -391,10 +398,17 @@ export function situationBrief(
       : undefined;
   const failure = row.review?.failure;
   const kind = failure?.kind ?? row.lastFailure?.kind ?? row.pause?.kind;
-  const reason = clip(
-    stop?.reason ?? failure?.reason ?? row.lastFailure?.reason ?? row.pause?.reason,
+  const specificReason = clip(
+    failure?.reason ?? row.lastFailure?.reason ?? row.pause?.reason,
     400,
   );
+  const stopReason = clip(stop?.reason, 400);
+  const reason =
+    specificReason !== undefined &&
+    stopReason !== undefined &&
+    stopReason !== specificReason
+      ? clip(`${specificReason} (auto-stop: ${stopReason})`, 400)
+      : (specificReason ?? stopReason);
   const classification = classifyDirectorFailure({
     ...(reason === undefined ? {} : { message: reason }),
     ...(kind === undefined ? {} : { code: kind }),

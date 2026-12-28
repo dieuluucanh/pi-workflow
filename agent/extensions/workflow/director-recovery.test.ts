@@ -168,3 +168,33 @@ test("a paused run lists only runnable verbs", () => {
     ["director_resume", "director_skip", "director_abort"],
   );
 });
+
+
+test("specific failure reason survives an automatic-stop summary", () => {
+  const base = run([{ status: "plan_ready" }]);
+  const row = {
+    ...base.rows[0]!,
+    reviewVerdict: "failed" as const,
+    review: {
+      verdict: "failed" as const,
+      source: "handoff" as const,
+      at: 1,
+      modelLabel: "m",
+      failure: { kind: "bootstrap" as const, reason: "specific provider cause", at: 1 },
+    },
+  };
+  const brief = situationBrief(
+    { ...base, rows: [row] },
+    {
+      childPhase: "plan_ready",
+      autoStop: {
+        ref: "1",
+        action: "delegate-review",
+        reason: "automatic stop summary",
+      },
+    },
+  );
+  assert.ok(brief);
+  assert.match(brief.reason ?? "", /specific provider cause/);
+  assert.match(brief.reason ?? "", /automatic stop summary/);
+});

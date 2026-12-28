@@ -3,7 +3,14 @@
   "version": "0.0.0",
   "type": "module",
   "private": true,
-  "keywords": ["pi", "dotfiles", "workflow", "autocompact", "server-logs", "browser-inspector"],
+  "keywords": [
+    "pi",
+    "dotfiles",
+    "workflow",
+    "autocompact",
+    "server-logs",
+    "browser-inspector"
+  ],
   "description": "Portable Pi dotfiles — four independently published extensions, sane defaults, and the local release tooling for them.",
   "license": "MIT",
   "scripts": {
@@ -15,8 +22,11 @@
     "gallery": "node scripts/check-gallery.mjs",
     "test:terminal-director": "node --experimental-transform-types scripts/terminal-director-acceptance.mjs",
     "test:terminal-orchestrator": "node scripts/terminal-orchestrator-acceptance.mjs",
-  "eval:refinement": "node scripts/eval-prompt-refinement.mjs",
-    "test": "node --test scripts/check-gallery.test.mjs scripts/status.test.mjs scripts/release.test.mjs scripts/release-gate.test.mjs scripts/verify-packages.test.mjs scripts/audit-orchestrator-loops.test.mjs"
+    "eval:refinement": "node scripts/eval-prompt-refinement.mjs",
+    "test": "node --test scripts/check-gallery.test.mjs scripts/status.test.mjs scripts/release.test.mjs scripts/release-gate.test.mjs scripts/verify-packages.test.mjs scripts/audit-orchestrator-loops.test.mjs",
+    "typecheck": "npm --prefix agent/extensions/workflow run typecheck",
+    "check:policy": "npm --prefix agent/extensions/workflow run check:policy",
+    "check:read-policy": "npm --prefix agent/extensions/workflow run check:read-policy"
   },
   "repository": {
     "type": "git",

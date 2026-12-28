@@ -533,3 +533,98 @@ test("selected session branch follows ancestry and fails closed on fork/corrupti
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+test("selected branch treats Pi session headers as metadata (standard + historical link)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dp-header-"));
+  const make = (name: string, lines: unknown[], eol = "\n") => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, lines.map((l) => JSON.stringify(l)).join(eol) + eol, "utf8");
+    return file;
+  };
+  try {
+    const standard = make("standard.jsonl", [
+      { type: "session", version: 3, id: "H1", cwd: "/work" },
+      { type: "session_info", name: "n", id: "e1", parentId: null },
+      { type: "custom", customType: "workflow-child-report", data: { version: 2 }, id: "e2", parentId: "e1" },
+    ]);
+    const read = readSelectedSessionBranch(standard);
+    assert.equal(read.kind, "ok");
+    if (read.kind === "ok") {
+      assert.deepEqual(read.entries.map((e: any) => e.id), ["e1", "e2"]);
+      assert.equal(read.leafId, "e2");
+    }
+    const linked = make("linked.jsonl", [
+      { type: "session", version: 3, id: "H2" },
+      { type: "session_info", id: "e1", parentId: "H2" },
+      { type: "custom", id: "e2", parentId: "e1" },
+    ], "\r\n");
+    const linkedRead = readSelectedSessionBranch(linked);
+    assert.equal(linkedRead.kind, "ok");
+    if (linkedRead.kind === "ok") assert.deepEqual(linkedRead.entries.map((e: any) => e.id), ["e1", "e2"]);
+    const headerOnly = make("header-only.jsonl", [{ type: "session", id: "H3" }]);
+    const empty = readSelectedSessionBranch(headerOnly);
+    assert.equal(empty.kind, "ok");
+    if (empty.kind === "ok") assert.deepEqual(empty.entries, []);
+    assert.equal(readSelectedSessionBranch(path.join(dir, "missing.jsonl")).kind, "missing");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("selected branch rejects forks, cycles, duplicate ids, missing parents, conflicting headers", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dp-bad-"));
+  const write = (name: string, lines: unknown[]) => {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, lines.map((l) => typeof l === "string" ? l : JSON.stringify(l)).join("\n"));
+    return file;
+  };
+  try {
+    const fork = write("fork.jsonl", [
+      { type: "session", id: "H" },
+      { type: "a", id: "e1", parentId: null },
+      { type: "a", id: "e2", parentId: "e1" },
+      { type: "a", id: "e3", parentId: "e1" },
+    ]);
+    assert.equal(readSelectedSessionBranch(fork).kind, "ambiguous");
+    const dup = write("dup.jsonl", [
+      { type: "a", id: "e1", parentId: null },
+      { type: "a", id: "e1", parentId: "e1" },
+    ]);
+    assert.equal(readSelectedSessionBranch(dup).kind, "corrupt");
+    const cycle = write("cycle.jsonl", [
+      { type: "a", id: "e1", parentId: "e2" },
+      { type: "a", id: "e2", parentId: "e1" },
+    ]);
+    assert.equal(readSelectedSessionBranch(cycle).kind, "corrupt");
+    const missing = write("missing-parent.jsonl", [
+      { type: "a", id: "e1", parentId: "nope" },
+    ]);
+    assert.equal(readSelectedSessionBranch(missing).kind, "corrupt");
+    const headers = write("headers.jsonl", [
+      { type: "session", id: "H1" },
+      { type: "session", id: "H2" },
+      { type: "a", id: "e1", parentId: null },
+    ]);
+    assert.equal(readSelectedSessionBranch(headers).kind, "corrupt");
+    const disconnected = write("disconnected.jsonl", [
+      { type: "a", id: "e1", parentId: null },
+      { type: "a", id: "e2", parentId: "e1" },
+      { type: "a", id: "x1", parentId: "x2" },
+      { type: "a", id: "x2", parentId: "x1" },
+    ]);
+    assert.equal(readSelectedSessionBranch(disconnected).kind, "corrupt");
+    const malformed = write("malformed.jsonl", [
+      { type: "a", id: "e1", parentId: null },
+      "{not json",
+    ]);
+    assert.equal(readSelectedSessionBranch(malformed).kind, "corrupt");
+    assert.equal(readSelectedSessionBranch(malformed, { skipMalformedLines: true }).kind, "ok");
+    const linear = write("linear.jsonl", [{ type: "a" }, { type: "b" }]);
+    const lr = readSelectedSessionBranch(linear);
+    assert.equal(lr.kind, "ok");
+    if (lr.kind === "ok") assert.equal(lr.entries.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

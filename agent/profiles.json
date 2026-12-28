@@ -413,44 +413,85 @@
       }
     },
     {
-      "name": "ai-z8/auto",
+      "name": "ai-z8/hy-mistral",
       "description": "",
       "roles": {
         "planner": {
           "provider": "ai-z8",
-          "id": "auto",
-          "thinking": "high"
+          "id": "hy41-flash",
+          "thinking": "xhigh"
         },
         "explorer": {
           "provider": "ai-z8",
           "id": "auto",
-          "thinking": "low"
+          "thinking": "medium"
         },
         "builder": {
           "provider": "ai-z8",
-          "id": "auto",
-          "thinking": "medium"
+          "id": "mistral-5-nano",
+          "thinking": "high"
         },
         "reviewer": {
           "provider": "ai-z8",
-          "id": "auto",
-          "thinking": "high"
+          "id": "hy41-flash",
+          "thinking": "xhigh"
         },
         "orchestrator": {
           "provider": "ai-z8",
-          "id": "auto",
-          "thinking": "high"
+          "id": "mistral-5-nano",
+          "thinking": "xhigh"
         },
         "director": {
           "provider": "ai-z8",
-          "id": "auto",
-          "thinking": "xhigh"
+          "id": "hy41-flash",
+          "thinking": "max"
         }
       },
       "defaultModel": {
         "provider": "ai-z8",
-        "id": "auto",
-        "thinking": "medium"
+        "id": "hy41-flash",
+        "thinking": "high"
+      }
+    },
+    {
+      "name": "commandcode/free",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "explorer": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "builder": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "reviewer": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "orchestrator": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "director": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        }
+      },
+      "defaultModel": {
+        "provider": "command-code",
+        "id": "stealth/crux-alpha:free",
+        "thinking": "off"
       }
     }
   ]

@@ -170,3 +170,47 @@ test("restore: a malformed review record is dropped, not reinterpreted", () => {
     "approved",
   );
 });
+
+
+test("wake and status suggestions follow the effective admitted actions and separate routes", () => {
+  assert.match(
+    directorPlanReadyWake("rejected", undefined, {
+      actions: ["director_retry", "director_skip"],
+    }),
+    /Legal actions: director_retry, director_skip/,
+  );
+  assert.doesNotMatch(
+    directorPlanReadyWake("rejected", undefined, {
+      actions: ["director_retry", "director_skip"],
+    }),
+    /director_feedback/,
+  );
+  const wake = directorPlanReadyWake(
+    "failed",
+    { kind: "bootstrap", reason: "not in model registry", at: 1 },
+    {
+      actions: ["director_resume", "director_retry"],
+      failureRoute: "command-code/deepseek",
+      selectedRoute: "opencode-go/subq",
+    },
+  );
+  assert.match(wake, /director_resume/);
+  assert.match(wake, /Failing route: command-code\/deepseek/);
+  assert.match(wake, /currently selected replacement: opencode-go\/subq/);
+  const line = directorReviewStatusLine(
+    runWith({
+      reviewVerdict: "failed",
+      review: {
+        verdict: "failed",
+        source: "handoff",
+        at: 1,
+        modelLabel: "command-code/deepseek",
+        failure: { kind: "bootstrap", reason: "not in registry", at: 1 },
+      },
+    }).rows[0]!,
+    { actions: ["director_resume", "director_retry"], reviewRoute: "opencode-go/subq" },
+  );
+  assert.match(line, /failing model command-code\/deepseek/);
+  assert.match(line, /selected reviewer opencode-go\/subq/);
+  assert.match(line, /next director_resume, director_retry/);
+});

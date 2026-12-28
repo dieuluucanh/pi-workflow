@@ -126,18 +126,67 @@ export function classifyReviewFailureKind(
   reason: string,
   hasProviderError: boolean,
 ): ReviewFailureKind {
-  if (/^the reviewer did not finish within/i.test(reason)) return "timeout";
-  if (/^the reviewer produced no event/i.test(reason)) return "stalled";
-  if (/^aborted/i.test(reason)) return "aborted";
+  const text = String(reason ?? "");
+  if (/did not finish within/i.test(text)) return "timeout";
+  if (/produced no event/i.test(text)) return "stalled";
+  if (/^aborted|aborted before start|startup cancelled/i.test(text)) {
+    return "aborted";
+  }
+  if (/shell guard/i.test(text)) return "shell_guard";
   if (
-    /^(no reviewer model|reviewer session unavailable|no plan path|failed to start|no usable auth)/i.test(
-      reason,
+    /no reviewer model|reviewer session unavailable|no plan path|failed to start|no usable auth|not in the model registry|reviewer tools are not active|could not load the pi sdk|cannot host the|required review|review was skipped|did not produce a verdict/i.test(
+      text,
     )
   ) {
     return "bootstrap";
   }
-  if (hasProviderError || /provider failed|could not prompt/i.test(reason)) {
+  if (hasProviderError || /provider failed|could not prompt/i.test(text)) {
     return "provider";
   }
   return "unknown";
+}
+
+const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/\bAuthorization\s*:\s*Bearer\s+[^\s,;]+/gi, "Authorization: Bearer [redacted]"],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]"],
+  [
+    /\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|secret|password|credential|x-auth-token|x-api-key)\b\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    "$1=[redacted]",
+  ],
+  [/\bsk-[A-Za-z0-9_-]{6,}\b/g, "[redacted]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{8,}\b/g, "[redacted]"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b/g, "[redacted]"],
+];
+
+/**
+ * Sanitize and bound a runtime/provider error before it is stored or shown.
+ * Collapses multiline payloads and removes common credential shapes (headers,
+ * bearer tokens, key assignments and known token prefixes). Never throws.
+ */
+export function sanitizeReviewErrorText(
+  input: unknown,
+  max: number = 1_000,
+): string {
+  const raw =
+    input instanceof Error
+      ? input.message
+      : typeof input === "string"
+        ? input
+        : input === undefined || input === null
+          ? ""
+          : String(input);
+  let text = raw.replace(/\r\n?/g, "\n");
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    try {
+      text = text.replace(pattern, replacement);
+    } catch {
+      /* a malformed diagnostic must never break its own sanitizer */
+    }
+  }
+  text = text
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const cap = Math.max(1, Math.trunc(max));
+  return text.length <= cap ? text : `${text.slice(0, cap - 1).trimEnd()}…`;
 }
