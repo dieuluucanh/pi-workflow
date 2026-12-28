@@ -9,7 +9,7 @@ Ask Pi to enter a token into Notepad. Keep writing in another application while 
 
 That is the smallest useful AppPilot demonstration. It tests whether a human and an agent can share a computer while working in different applications. A demonstration that requires the operator to stop touching the keyboard or mouse fails this requirement.
 
-AppPilot gives an AI agent the ability to use software through its visible interface. The long-term target is any application a user could operate. Coverage starts with Pi Terminal on Windows x64 and expands by demonstrated capability. Today even the Notepad journey is unqualified. The [audit](repair-plan.md) identifies several independent reasons.
+AppPilot gives an AI agent the ability to use software through its visible interface. The long-term target is any application a user could operate. Coverage starts with Pi Terminal on Windows x64 and expands by demonstrated capability. Today the full Notepad journey remains unqualified. The single scoped live background write with independent read-back does not qualify the full Notepad journey, a complete M2 journey, or the concurrent-use release gate; the required P4 native concurrent-use proof failed. The [claim ledger](claim-ledger-2026-12-28.md) records the current claim boundaries, and the [audit](repair-plan.md) identifies several independent reasons.
 
 ## Two modes, one execution engine
 
@@ -69,7 +69,7 @@ For the blank-editor case, check the whole small document locally for exact equa
 
 ## Director's User role
 
-The proposed integration follows [DIRECTOR.md, future User extension](../../../session-worktree/DIRECTOR.md) and the [feedback contract](../../../session-worktree/agent/extensions/workflow/project-evaluation.ts) in the sibling checkout. Director currently operates without this role.
+The proposed integration remains subject to the [roadmap M6 Director boundary](roadmap.md#m6--director-integration) and [claim ledger C28](claim-ledger-2026-12-28.md). The historical sibling-checkout references `../../../session-worktree/DIRECTOR.md` and `../../../session-worktree/agent/extensions/workflow/project-evaluation.ts` are not present in this checkout and are retained only as plain-text provenance. Director currently operates without this role.
 
 Consider a first-time customer trying to find and change a display preference. Director supplies a persona, the intended outcome, permitted test data, a candidate identity and an approved disposable environment. The User sees the product as that customer would. The assignment should not reveal which control the developer expected the customer to click. Source, tests, application internals, database state, hidden DOM and developer tools are outside this role.
 

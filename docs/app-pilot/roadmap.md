@@ -5,7 +5,7 @@
 
 ## Product decision
 
-**Hold release.** The first milestone is a Pi Terminal user completing a real task while continuing to use other apps normally. The present implementation can observe a window in some runs. It has no accepted model-driven Notepad result or demonstrated independent input path.
+**Unpublished. Local build only. Release remains on HOLD:** one limited live background `setText` write with independent full-value read-back exists on the tested packaged Notepad, but no complete M2 journey or concurrent-use qualification exists and the [P4 native attempt](p4-concurrent-use-evidence-2026-12-23.md) failed. See the [claim ledger](claim-ledger-2026-12-28.md) for authoritative claim scope, the [release decision](release-decision-2026-12-28.md) for the release disposition, and the [P5 operator checklist](m2-operator-trial-checklist-2026-12-28.md) for the mechanism that will collect future human evidence. The first milestone is a Pi Terminal user completing a real task while continuing to use other apps normally. The present implementation can observe a window in some runs, but it has no demonstrated independent input path.
 
 Keep the Pi extension, journal, native boundary, consent and evidence machinery where they meet the contract. Change the execution architecture where it assumes control of the shared foreground. A successful foreground-only run in a test environment diagnoses the driver. It earns no concurrent-use acceptance.
 
@@ -79,10 +79,10 @@ Before testing, agree which journeys are indispensable and what differences in r
 
 ### M6 · Director integration
 
-Follow the sibling [Director design](../../../session-worktree/DIRECTOR.md). Reconcile the two Workflow trees and pin a tested AppPilot package before enabling a role. The future User is a sibling of the other managed roles, scheduled by Director through its Supervisor. It has no descendants. Direct Build remains a standalone option.
+Follow the [Director User boundary and separate-design requirement](claim-ledger-2026-12-28.md). Reconcile the two Workflow trees and pin a tested AppPilot package before enabling a role. The future User is a sibling of the other managed roles, scheduled by Director through its Supervisor. It has no descendants. Direct Build remains a standalone option. The historical sibling-checkout references `../../../session-worktree/DIRECTOR.md` and `../../../session-worktree/agent/extensions/workflow/project-evaluation.ts` are not present in this checkout and are retained only as plain-text provenance.
 
 1. Bind the persona, journey, disposable environment, candidate revision, approved test data, budgets, allowed disclosure and expected visible outcomes. Keep implementation hints out of the User context.
-2. Test the [future feedback schema](../../../session-worktree/agent/extensions/workflow/project-evaluation.ts) offline. Separate observed facts, persona judgments, product defects, automation failures and unknowns.
+2. Test the future feedback schema offline after a separate Director design defines it. Separate observed facts, persona judgments, product defects, automation failures and unknowns.
 3. Prove one real journey, a seeded visible defect, an automation-only failure, root stop and an expired evidence reference. The parent receives evidence it can resolve after child teardown without inheriting live access.
 4. Show Director commissioning a correction through the normal reviewed implementation path, then retesting the same journey on the new candidate. Bound attempts and spend. A passing simulation cannot replace deterministic checks or human research.
 
@@ -96,9 +96,11 @@ Publish a local dated record of source and artifact identities, exact tests and 
 
 ---
 
-## Zero-setup local Windows product status — 19 December 2026 (current)
+## Historical: zero-setup local Windows product status — 19 December 2026 (superseded snapshot)
 
-**Current product path:** zero-setup local Windows x64. Ask Pi in a normal profile;
+**Current status:** the [claim ledger](claim-ledger-2026-12-28.md) supersedes this snapshot for capability claims and release disposition. This section preserves the 19 December implementation and automation record; its live/external column, including “No live desktop trial run” and “no live desktop trials,” describes only that dated snapshot. Later limited live activity is recorded in ledger C08; it does not qualify a complete M2 journey or concurrent use.
+
+**Product path at this snapshot:** zero-setup local Windows x64. Ask Pi in a normal profile;
 config schema 5 defaults to `enabled: true`, `mode: "local"`; background UIA is the
 default; foreground takeover requires explicit approval; Stop and privacy/evidence
 are always available. No manifest, worker, environment file, env flag or setup
@@ -120,11 +122,11 @@ command is required for normal use, and stale `route-qualification.json` /
 | M7 · Packaging, UX, docs, release gate | **Implemented** — model guidance/status/errors/README zero-setup; schema-5 docs; package files[] updated; native rebuilt with pinned SDK 10.0.405 + JournalHost; generated closures checked; pack/unpack/overlay/restore and helper status smoke verified; docs/evidence/roadmap updated. | Typecheck, full unit suite (except documented sandbox ACL failures), offline concurrent-use, closure/package/native tests passed; see dated evidence for exact counts. | **Release/claim still held:** no live desktop trials, no real provider vision, no live Computer Use comparison; pre-existing sandbox icacls ACL tests fail (1337). |
 | Director User role | **Not implemented** (separate approved design required). | — | — |
 
-**Honest readiness:** implemented and automated-verified with injected native ports/fake
+**Snapshot readiness:** implemented and automated-verified with injected native ports/fake
 transports/fixture PNGs; **not live-qualified** and **no unverified ChatGPT Computer
-Use parity claim**. Live verification is the remaining gate. Only the zero-setup
-local product path is primary; the isolated worker and qualification manifest flows
-are optional/legacy advanced tooling.
+Use parity claim** at that dated snapshot. Live verification was the remaining gate. At that snapshot, only the zero-setup
+local product path was primary; the isolated worker and qualification manifest flows
+were optional/legacy advanced tooling. Current claim scope is maintained in the [claim ledger](claim-ledger-2026-12-28.md).
 
 ---
 
@@ -137,8 +139,11 @@ Status record for the revised architecture implementation
 [evidence](implementation-evidence-2026-12-19.md),
 [provisioning](worker-provisioning.md),
 [real-session testing](real-session-testing-2026-12-19.md)).
-The review supersedes the earlier delivery order where they conflict; the
-isolated interactive worker is the primary general-purpose backend.
+At that snapshot, the review superseded the earlier delivery order where they
+conflicted and described the isolated interactive worker as the primary
+general-purpose backend. That wording is historical, not current policy: worker
+provisioning is optional/legacy advanced tooling and is not required for normal
+use. See the [current claim ledger](claim-ledger-2026-12-28.md).
 
 | Milestone | Implementation status | Automated verification | Live / external status |
 | --- | --- | --- | --- |

@@ -524,6 +524,274 @@ internal static class Program
         Console.WriteLine("PASS: semantic v2 policy, bounds, password redaction and closed action patterns");
     }
 
+    // ---- P2 NodeRef document-identity fixture test -------------------------------
+
+    private static readonly byte[] SemanticKey = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+    private const string SemanticOwner = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private const string SemanticSession = "node-identity";
+
+    [System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.StdCall)]
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr parameter);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder text, int maximum);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hwnd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint attach, uint attachTo, bool value);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr SetFocus(IntPtr hwnd);
+
+    /// <summary>Switches the WinForms tab through the native tab control and its TCN_SELCHANGE notification.</summary>
+    private static void SelectTabIndex(IntPtr tabControl, int index)
+    {
+        SendMessage(tabControl, 0x130C /* TCM_SETCURSEL */, new IntPtr(index - 1), IntPtr.Zero);
+        SetFocus(tabControl);
+        SendMessage(tabControl, 0x0100 /* WM_KEYDOWN */, new IntPtr(0x27 /* VK_RIGHT */), IntPtr.Zero);
+        SendMessage(tabControl, 0x0101 /* WM_KEYUP */, new IntPtr(0x27 /* VK_RIGHT */), IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// An unattended fixture run owns the foreground; otherwise every visible desktop window
+    /// counts as an occluder and the native capture-surface guard refuses the fixture.
+    /// </summary>
+    private static void BringToForeground(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || GetForegroundWindow() == hwnd) return;
+        uint foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), out _);
+        uint currentThread = GetCurrentThreadId();
+        bool attached = foregroundThread != 0 && foregroundThread != currentThread && AttachThreadInput(foregroundThread, currentThread, true);
+        try
+        {
+            ShowWindow(hwnd, 9);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attached) AttachThreadInput(foregroundThread, currentThread, false);
+        }
+    }
+
+    private static IntPtr FindTopLevelWindow(int processId, string title)
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, _) =>
+        {
+            GetWindowThreadProcessId(hwnd, out uint owner);
+            if (owner != processId || !IsWindowVisible(hwnd)) return true;
+            var text = new System.Text.StringBuilder(256);
+            GetWindowText(hwnd, text, text.Capacity);
+            if (!string.Equals(text.ToString(), title, StringComparison.Ordinal)) return true;
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    private static Process StartFixture(string fixtureExe, params string[] arguments)
+    {
+        var info = new ProcessStartInfo(fixtureExe) { UseShellExecute = false };
+        foreach (var argument in arguments) info.ArgumentList.Add(argument);
+        return Process.Start(info) ?? throw new Exception("fixture failed to start");
+    }
+
+    private static async Task<(IntPtr Handle, long Started)> WaitForFixtureWindow(Process process, string title, TimeSpan timeout)
+    {
+        var wait = Stopwatch.StartNew();
+        do
+        {
+            process.Refresh();
+            if (process.HasExited) throw new Exception($"fixture exited before window '{title}' appeared (exit {process.ExitCode})");
+            var handle = FindTopLevelWindow(process.Id, title);
+            if (handle != IntPtr.Zero) return (handle, process.StartTime.ToUniversalTime().Ticks);
+            await Task.Delay(100);
+        } while (wait.Elapsed < timeout);
+        throw new Exception($"fixture window '{title}' did not appear within {timeout.TotalSeconds:0} seconds");
+    }
+
+    private static string HandleText(IntPtr handle) => unchecked((ulong)handle.ToInt64()).ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private static SemanticTreeSnapshot ObserveSemanticTarget(LocalSemanticTargetDto target, string documentRef = "discover", string controlRef = "discover")
+    {
+        var request = new LocalSemanticRequest(2, SemanticSession, SemanticOwner, 1, "inspect", "local-uia", "fixture", "inspect", target,
+            documentRef, controlRef, null, null, null, null, null, null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000, null);
+        return SemanticWorkerHost.ObserveSemanticTree(request, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    }
+
+    /// <summary>Signed local-uia peer for the document-identity fixture case.</summary>
+    private sealed class SemanticDriver(LocalSemanticTargetDto target)
+    {
+        private int _sequence;
+        internal LocalSemanticTargetDto Target { get; } = target;
+        internal SemanticWorkerHost.SessionState State { get; } = new() { Key = SemanticKey, Owner = SemanticOwner, SessionId = SemanticSession, LastSequence = 0 };
+        internal string DocumentRef { get; set; } = "";
+        internal string ControlRef { get; set; } = "";
+        internal string LeaseId { get; set; } = "";
+        internal long LeaseGeneration { get; set; }
+        internal string ActionDigest { get; set; } = "";
+
+        internal LocalSemanticResponse Send(string command, string? sceneRevision = null, string? nodeRef = null,
+            string? documentRef = null, string? controlRef = null, string? targetIdentity = null, LocalSemanticPayloadDto? payload = null)
+        {
+            int sequence = ++_sequence;
+            var request = new LocalSemanticRequest(2, SemanticSession, SemanticOwner, sequence, command, "local-uia", "fixture", command,
+                Target, documentRef ?? DocumentRef, controlRef ?? ControlRef, sceneRevision, nodeRef, targetIdentity,
+                LeaseId.Length == 0 ? null : LeaseId, LeaseGeneration == 0 ? null : LeaseGeneration, ActionDigest.Length == 0 ? null : ActionDigest,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 10_000, payload);
+            using var stream = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(stream))
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName("request");
+                JsonSerializer.Serialize(writer, request);
+                writer.WriteString("signature", LocalSemanticProtocol.Sign(request, State.Key!));
+                writer.WriteEndObject();
+            }
+            var response = SemanticWorkerHost.Dispatch(stream.ToArray(), State);
+            // A refusal before Execute does not advance the worker's LastSequence; keep the
+            // test peer monotonic so each case is independent of the previous verdict.
+            State.LastSequence = sequence;
+            return response;
+        }
+
+        internal void AdoptLease(LocalSemanticResponse reserved)
+        {
+            var payload = reserved.Payload ?? throw new Exception("reservation returned no acknowledgment payload");
+            using var document = JsonDocument.Parse(JsonSerializer.Serialize(payload, payload.GetType()));
+            var ack = document.RootElement.GetProperty("ack");
+            LeaseId = ack.GetProperty("leaseId").GetString()!;
+            LeaseGeneration = ack.GetProperty("leaseGeneration").GetInt64();
+            // The acknowledgment does not echo the action digest; the request's digest stays bound.
+            if (ack.GetProperty("documentRef").GetString() != DocumentRef || ack.GetProperty("controlRef").GetString() != ControlRef)
+                throw new Exception("reservation acknowledged a different document/control identity than the editor-A request");
+        }
+    }
+
+    private static void Expect(LocalSemanticResponse response, string status, string code, string description)
+    {
+        if (response.Status != status || response.Code != code)
+            throw new Exception($"{description}: expected {status}/{code}, got {response.Status}/{response.Code}");
+        Console.WriteLine($"PASS: {description} ({response.Status}/{response.Code})");
+    }
+
+    private static async Task TestSemanticNodeIdentity(string fixtureExe)
+    {
+        string app = Path.GetFullPath(fixtureExe).ToUpperInvariant();
+        string processStart(long ticks) => ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        Process? main = null, modal = null;
+        try
+        {
+            main = StartFixture(fixtureExe, "--documents", "--no-sensitive", "--sibling");
+            var (mainHandle, mainStarted) = await WaitForFixtureWindow(main, "AppPilot Cooperative Fixture", TimeSpan.FromSeconds(10));
+            var mainTarget = new LocalSemanticTargetDto(app, main.Id, processStart(mainStarted), HandleText(mainHandle));
+
+            SemanticTreeSnapshot tree = null!;
+            var ready = Stopwatch.StartNew();
+            while (ready.Elapsed < TimeSpan.FromSeconds(10))
+            {
+                try { tree = ObserveSemanticTarget(mainTarget); if (tree.Nodes.Count > 0) break; } catch { }
+                await Task.Delay(100);
+            }
+            if (tree.Nodes.Count == 0) throw new Exception("fixture semantic tree was not observable");
+
+            var editorA = tree.Nodes.FirstOrDefault(n => n.Dto.Name == "Document A editor") ?? throw new Exception("Document A editor node missing");
+            var chrome = tree.Nodes.FirstOrDefault(n => n.Dto.Name == "File menu") ?? throw new Exception("File menu chrome node missing");
+            bool chromeDistinct = editorA.Dto.DocumentRef != chrome.Dto.DocumentRef;
+            Console.WriteLine($"editor-A documentRef={editorA.Dto.DocumentRef} chrome documentRef={chrome.Dto.DocumentRef} distinct={chromeDistinct}");
+            if (!chromeDistinct) Console.WriteLine("FALLBACK: chrome and editor-A share a DocumentRef; running only the tab-B case and recording the fallback");
+
+            var driver = new SemanticDriver(mainTarget) { DocumentRef = editorA.Dto.DocumentRef, ControlRef = editorA.Dto.NodeRef, LeaseId = new string('a', 64), LeaseGeneration = 1, ActionDigest = new string('b', 64) };
+            var reserved = driver.Send("reserve", payload: new LocalSemanticPayloadDto(Action: "semantic"));
+            Expect(reserved, "ok", "LOCAL_SEMANTIC_RESERVED", "editor-A semantic reservation");
+            driver.AdoptLease(reserved);
+            string targetIdentity = LocalSemanticProtocol.TargetIdentity(mainTarget);
+            string sceneBefore = tree.SceneRevision;
+
+            if (chromeDistinct)
+            {
+                var chromeScene = ObserveSemanticTarget(mainTarget).SceneRevision;
+                var chromeRead = driver.Send("read", chromeScene, chrome.Dto.NodeRef, targetIdentity: targetIdentity);
+                Expect(chromeRead, "ok", "LOCAL_SEMANTIC_READ", "chrome menu NodeRef accepted under the editor-A lease");
+                var chromeOwnDocument = driver.Send("read", chromeScene, chrome.Dto.NodeRef, documentRef: chrome.Dto.DocumentRef, targetIdentity: targetIdentity);
+                Expect(chromeOwnDocument, "denied", "LEASE_SCOPE_MISMATCH", "chrome node with the chrome DocumentRef refused by the lease scope");
+            }
+
+            // Change the scene for the tab-B acceptance and the stale-scene control.
+            var root = AutomationElement.FromHandle(mainHandle);
+            var tabControl = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab)) ?? throw new Exception("fixture tab control missing");
+            SelectTabIndex(new IntPtr(tabControl.Current.NativeWindowHandle), 1);
+            await Task.Delay(300);
+            var editorB = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, "Document B editor"));
+            if (editorB is not null && editorB.TryGetCurrentPattern(ValuePattern.Pattern, out var editorBValue)) ((ValuePattern)editorBValue).SetValue("scene-change");
+            await Task.Delay(300);
+
+            var after = ObserveSemanticTarget(mainTarget);
+            var tabBNode = after.Nodes.FirstOrDefault(n => n.Dto.ControlType == "ControlType.Document" && n.Dto.DocumentRef != driver.DocumentRef)
+                ?? after.Nodes.FirstOrDefault(n => n.Dto.Name == "Document B editor")
+                ?? throw new Exception("Document B editor node missing after tab switch");
+            Console.WriteLine($"tab-B node '{tabBNode.Dto.Name}' ({tabBNode.Dto.ControlType}) documentRef={tabBNode.Dto.DocumentRef} lease documentRef={driver.DocumentRef} distinct={tabBNode.Dto.DocumentRef != driver.DocumentRef}");
+            var tabBRead = driver.Send("read", after.SceneRevision, tabBNode.Dto.NodeRef, targetIdentity: targetIdentity);
+            Expect(tabBRead, "ok", "LOCAL_SEMANTIC_READ", "tab-B editor NodeRef accepted under the same lease after re-observing (no second reservation)");
+
+            string staleScene = after.SceneRevision != sceneBefore ? sceneBefore : new string('0', 64);
+            var stale = driver.Send("read", staleScene, tabBNode.Dto.NodeRef, targetIdentity: targetIdentity);
+            Expect(stale, "denied", "LOCAL_SCENE_STALE", "stale sceneRevision refused");
+
+            var siblingHandle = FindTopLevelWindow(main.Id, "AppPilot Sibling Surface");
+            if (siblingHandle == IntPtr.Zero) throw new Exception("AppPilot Sibling Surface window missing for --sibling fixture");
+            var siblingTarget = mainTarget with { WindowHandle = HandleText(siblingHandle) };
+            var siblingTree = ObserveSemanticTarget(siblingTarget);
+            var siblingInput = siblingTree.Nodes.FirstOrDefault(n => n.Dto.Name == "Sibling input") ?? throw new Exception("fixture-sibling-input node missing from the sibling window tree");
+            var siblingRead = driver.Send("read", ObserveSemanticTarget(mainTarget).SceneRevision, siblingInput.Dto.NodeRef, targetIdentity: targetIdentity);
+            Expect(siblingRead, "denied", "LOCAL_NODE_STALE", "sibling-window NodeRef refused against the main target lease");
+
+            var fabricated = driver.Send("read", ObserveSemanticTarget(mainTarget).SceneRevision, new string('f', 64), targetIdentity: targetIdentity);
+            Expect(fabricated, "denied", "LOCAL_NODE_STALE", "fabricated NodeRef refused as stale with response status denied");
+
+            // A second, independent fixture instance: its own HWND/PID/ticks, session and lease.
+            modal = StartFixture(fixtureExe, "--modal", "--documents", "--no-sensitive");
+            var (modalHandle, modalStarted) = await WaitForFixtureWindow(modal, "AppPilot Cooperative Fixture", TimeSpan.FromSeconds(10));
+            var modalTarget = new LocalSemanticTargetDto(app, modal.Id, processStart(modalStarted), HandleText(modalHandle));
+            SemanticTreeSnapshot modalTree = null!;
+            var modalWait = Stopwatch.StartNew();
+            while (modalWait.Elapsed < TimeSpan.FromSeconds(15))
+            {
+                try { modalTree = ObserveSemanticTarget(modalTarget); if (modalTree.ModalPresent) break; } catch { }
+                await Task.Delay(150);
+            }
+            if (!modalTree.ModalPresent) throw new Exception("fixture modal was not observed on the second instance");
+            var modalEditorA = modalTree.Nodes.FirstOrDefault(n => n.Dto.Name == "Document A editor") ?? throw new Exception("modal instance Document A editor node missing");
+            var modalChrome = modalTree.Nodes.FirstOrDefault(n => n.Dto.Name == "File menu") ?? throw new Exception("modal instance File menu chrome node missing");
+            var modalDriver = new SemanticDriver(modalTarget) { DocumentRef = modalEditorA.Dto.DocumentRef, ControlRef = modalEditorA.Dto.NodeRef, LeaseId = new string('c', 64), LeaseGeneration = 1, ActionDigest = new string('d', 64) };
+            var modalReserved = modalDriver.Send("reserve", payload: new LocalSemanticPayloadDto(Action: "semantic"));
+            Expect(modalReserved, "ok", "LOCAL_SEMANTIC_RESERVED", "--modal instance has its own editor-A reservation");
+            modalDriver.AdoptLease(modalReserved);
+            var modalRead = modalDriver.Send("read", modalTree.SceneRevision, modalChrome.Dto.NodeRef, targetIdentity: LocalSemanticProtocol.TargetIdentity(modalTarget));
+            Expect(modalRead, "denied", "LOCAL_MODAL_PRESENT", "--modal outside-node NodeRef refused");
+        }
+        finally
+        {
+            foreach (var process in new[] { modal, main })
+            {
+                if (process is { HasExited: false }) { process.Kill(entireProcessTree: true); process.WaitForExit(); }
+            }
+        }
+    }
+
     private static async Task<int> Main(string[] args)
     {
         // Child modes speak only their own bounded protocol/markers. Dispatching them before
@@ -548,7 +816,7 @@ internal static class Program
         {
             InputPolicyTests.Run();
             M6ReliabilityPolicyTests.Run();
-            if (inputPolicyOnly) return 0;
+            if (inputPolicyOnly) { Console.WriteLine("SKIP: TestSemanticNodeIdentity requires a Fixture.App.exe path argument"); return 0; }
             if (!observeOnly) DesktopOwnershipTests.Run();
         }
         catch (Exception ex)
@@ -567,7 +835,7 @@ internal static class Program
             if (frame.PrivacyMapVersion != 1 || frame.PrivacyCoverage != "uia-only; non-hwnd-overlay-and-custom-canvas-coverage-unknown" || frame.FrameId.Length != 64 || frame.CapturedAtUtcTicks <= 0 || frame.Bounds.Width != frame.Width || frame.Bounds.Height != frame.Height || frame.Monitor is null || frame.ProtectedRegions.Count != 1 || frame.ProtectedRegions.Any(r => r.Width <= 0 || r.Height <= 0 || r.X < frame.Bounds.X || r.Y < frame.Bounds.Y || r.X + r.Width > frame.Bounds.X + frame.Bounds.Width || r.Y + r.Height > frame.Bounds.Y + frame.Bounds.Height)) throw new Exception("required password mask metadata is incomplete or not bound to the captured geometry/frame");
             Console.WriteLine("PASS: native capture returns exact-frame password mask rectangles and DPI/bounds");
             Console.WriteLine($"PASS: fixture UIA nodes={snapshot.Nodes.Count}, capture={frame.Width}x{frame.Height}, bytes={frame.Bytes.Length}");
-            if (observeOnly) return 0;
+            if (observeOnly) { Console.WriteLine("SKIP: TestSemanticNodeIdentity is not run in --observe-only mode"); return 0; }
             await TestActualInputEffects(service, window, frame);
             using (var current = Process.GetCurrentProcess())
             {
@@ -605,6 +873,7 @@ internal static class Program
             if (protectedFrame.ProtectedRegions.Count == 0 || protectedFrame.ProtectedRegions.Any(r => r.Width <= 0 || r.Height <= 0)) throw new Exception("password control did not produce required capture mask regions");
             Console.WriteLine("PASS: password fixture is captured only with explicit bounded mask metadata");
             protectedFixture.Kill(entireProcessTree: true);
+            await TestSemanticNodeIdentity(fixtureExe!);
         }
         catch (Exception ex)
         {
@@ -636,6 +905,7 @@ internal static class Program
             if (handle != 0)
             {
                 sawMainHandle = true;
+                BringToForeground(new IntPtr(handle));
                 // Production lookup accepts paths up to 256 characters and only inspects this process.
                 var window = service.EnumerateProcess(app, fixture.Id, started).SingleOrDefault(w => w.Identity.Handle == handle && w.Visible);
                 if (window is not null)

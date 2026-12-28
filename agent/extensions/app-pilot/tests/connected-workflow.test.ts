@@ -301,6 +301,8 @@ function setupQualifiedExtension() {
     targetProbe: async () => [target],
     launchProcess,
     launchPackaged,
+    // Hermetic auto-resolution: the production discovery shape for an empty inventory.
+    packagedDiscovery: async () => ({ candidates: [], truncated: false, rejected: 0, timedOut: false, status: "complete" as const }),
     journalDirectory: path.join(root, "journal"),
     journalNativePort: win32JournalPort(),
   });

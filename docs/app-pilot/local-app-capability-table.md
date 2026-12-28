@@ -1,42 +1,28 @@
-# AppPilot capability table and known limitations
+# AppPilot capability summary and known limitations
 
-The [22 December Notepad audit](notepad-session-audit-2026-12-22.md) adds read-only evidence from packaged Notepad and live Windows editor fixture results. The tables below describe the earlier verification baseline.
+> **Canonical current claims (2026-12-28):** The [authoritative AppPilot claim ledger](claim-ledger-2026-12-28.md) is the sole canonical current claim table. This page provides navigation, artifact identity and limitations; it does not maintain a second current claim table. The [release decision](release-decision-2026-12-28.md) is forward-looking until that record is created by the release row.
 
-Updated: **2026-12-19 (zero-setup local Windows, M1–M7)**. The sections below the historical marker record earlier offline/qualification-manifest evidence and are retained for provenance. The default zero-setup local path does **not** read `route-qualification.json` or `worker-environments.json` and does not require a qualification manifest.
+Updated: **2026-12-28**. This reconciliation did not run a live trial or helper, rebuild native artifacts, or change settings.
 
-## Current zero-setup local capabilities (2026-12-19)
+## Current summary
 
-Status vocabulary is explicit: **implemented + automated-verified** means production code exists and offline/unit/integration/native-policy tests pass, **not** a live desktop pass. **Implemented, awaiting live verification** means real Windows desktop capture/input/provider interaction has not been run in this workspace. **Simulated-only** means tests use fake native transports/ports/fixture PNGs and can never qualify real desktop evidence. **Blocked** requires external/OS capability. **Unsupported** is deliberately refused. **Not implemented** has no production path.
+- Use the ledger for every current claim disposition. Its fixed status vocabulary is the only current status vocabulary; the dated matrices below are historical/optional provenance, not current status.
+- **Current measured artifact identity:** the inert [P6 verification](p6-verification-2026-12-28.md) dry run recorded `preparedIdentity` with manifest schema `3`, SDK `10.0.405`, journal host `AppPilot.JournalHost.exe`, and `252` manifest files. These are freshly measured values, not pre-rebuild or pinned baseline values. The roadmap comparison baselines matched at the stated precision; see the ledger's [Actual build/native identity](claim-ledger-2026-12-28.md#actual-buildnative-identity) table for the full measured/baseline distinction. P6 performed no desktop access, spawned no helper, and used no injection; this is identity evidence only.
+- **Release disposition:** see the [release decision](release-decision-2026-12-28.md). Until that record is created, the roadmap hold and ledger limitations remain the current boundary; artifact identity does not establish release qualification.
 
-| Capability | Status | Notes / limits |
-| --- | --- | --- |
-| Zero-setup local config (schema 5) | Implemented + automated-verified | Defaults `enabled: true`, `mode: "local"`; versions 1–4 migrate; `off`/`enabled:false` is the disable; mode/approval/beta/vision/catalog global-only; missing settings file is valid; stale route-qualification/worker-environment files ignored. |
-| Target selection by app name (`app_pilot_select_target`) | Implemented + automated-verified; awaiting live desktop verification | Model supplies only app name; host binds exact window; ambiguous/unknown/tampered assets refuse. |
-| Launch by app name (`app_pilot_launch`) | Implemented + automated-verified; awaiting live desktop verification | Auto-resolves installed packaged/Win32 identity against verified trust anchors, refuses ambiguity/untrusted signer, binds unique created window; no manual catalog required. Windows launch identity/COM availability is environment-dependent. |
-| Background UIA observe (`app_pilot_observe`) | Implemented + automated-verified; awaiting live app verification | Default mode; bounded semantic nodes with password/secret redaction; no focus/SendInput/capture; UIA-provider-dependent. |
-| Background literal `setText` (confirmed-empty unique editor) | Implemented + automated-verified; awaiting live app verification | Exact literal value, full read-back; never physical typing; refuses non-empty/ambiguous/password/changed editor. |
-| Background node semantic actions (`invoke`/`toggle`/`select`/`expand`/`collapse`/`setValue`/`scroll`) | Implemented + automated-verified; awaiting live app verification | UIA patterns only, fresh node/view/scene binding, full read-back; unsupported patterns/modal/read-only/password/hung provider refuse. |
-| Provider-preserving background reservation/exclusion (`ReservationExclusion`) | Implemented + automated-verified (policy/harness); awaiting live desktop verification | Target-scoped exclusion serialized with lease/generation fencing; failed cleanup reports uncertain and blocks automation until reconciled. |
-| Foreground takeover (`type`, `chord`, `click`, `doubleClick`, `rightClick`, `move`, `drag`, `scroll`, `focus`, `wait`, `close`, `detach`) | Implemented + automated-verified (fake transport); awaiting live desktop verification | Explicit Pi approval discloses target/window, real foreground keyboard/mouse, budget/duration, busy indicator and Stop channels; decline refuses with zero effects; operator physical input stops/fences; no replay on uncertainty. |
-| Visual-only/canvas path (capture + active-model vision + grounded foreground click/drag) | Implemented + automated-verified (fake transport/PNG/provider); awaiting live canvas verification | Uses foreground takeover because canvas has no UIA semantic surface; requires active image-capable model and verified privacy mask; text-only models refuse visual-only requests. |
-| Capture, masking, provenance and evidence | Implemented + automated-verified (fixture PNGs/native policy); awaiting live verification | Target window only; masks UIA-protected/password + approved regions before storage; opaque viewId stamped frame/scene/mask/DPI; pixels never in tool output/history; metadata-only evidence lookup, retention/caps, best-effort owned-file cleanup (not secure erasure). |
-| Active-model vision disclosure (`app_pilot_describe`) | Implemented + automated-verified; awaiting real provider/target verification | Derives destination from active image-capable model automatically; optional configured vision broker advanced-only; pinned out-of-band HTTPS Chat Completions request; bounded untrusted text answer only. |
-| Plan / direct / planned / Orchestrator routes | Implemented + automated-verified for tool/plan/lease/settlement behavior; live orchestration trials not run | Plan approval is optional for direct tasks; target/scope grant, foreground lease and exact one-use sensitive approvals remain authority gates; observation/proposal never grants authority. |
-| Stop, cancel, timeout, crash, model switch, `/reload` recovery | Implemented + automated-verified offline; awaiting live crash/recovery verification | `app_pilot_stop` / `/app-pilot stop` / `Ctrl+Alt+Pause`; independent of model; revokes and drains; uncertain delivery never replayed; cleanup uncertainty visible. |
-| Native packaging/closures | Automated-verified | Pinned .NET SDK 10.0.405 self-contained win-x64 helper + JournalHost, schema 3/protocol 2, hashed manifest; hosted/protected closures checked; pack/unpack/overlay/restore and helper zero-grant status smoke verified offline. No code signing/publisher attestation. |
+## Known limitations and non-goals
 
-### Known limitations and non-goals
+- **One scoped live write, not broad qualification.** On 22 December, one 20-character background UIA `setText` write was delivered to the tested live packaged Notepad confirmed-empty, unique editor. AppPilot verified the complete value and an independent Windows UIA query matched the entire value and SHA-256 `2b050be48ccebbd785a138650b50434a5bb81f966fa45420ae9704dd6ee8a966`; the first stale-view request refused without delivery. This single write does not establish repeatability, a complete M2 journey, physical keystrokes, save/close, independent unsaved-state evidence, operator activity during the write, other apps/providers, or general stock Notepad support. See ledger C08 and C24–C27 and the [Notepad audit](notepad-session-audit-2026-12-22.md).
+- **Failed P4 native concurrent-use attempt.** The [P4 record](p4-concurrent-use-evidence-2026-12-23.md) shows run 1 of 3 failed with exit 1 and `OPERATOR_NOT_FOREGROUND`; there were 208/369 foreground mismatches. Runs 2 and 3 never started and negative controls were not reached. The offline 21/21 harness and successful write receipts do not qualify concurrent use. This failed product proof is distinct from the sandbox ACL failures below. See ledger C10–C14 and C24–C27.
+- **Claims still lacking qualification.** Stock packaged and classic Win32 Notepad general use and complete existing-window, fresh-launch and handoff journeys are not qualified by the current evidence. Real concurrent operator use and keyboard/pointer/foreground/clipboard independence, real foreground takeover and guardian/Stop, real canvas/capture/masking/vision-provider behavior, live Stop/retry/crash/uncertain-cleanup recovery, isolated-guest qualification, and third-party app/provider behavior remain unqualified as specified by the exact ledger rows. Keystroke-specific target-addressed typing remains `unsupported` (C16); semantic literal `setText` is a different operation.
+- **Environment-only sandbox ACL failures.** Two `provision-app-pilot-test` tests fail in this restricted sandbox with `icacls ... 1337 The security ID structure is invalid`. These are environment-only test failures, not product qualification evidence; they neither qualify nor disqualify a product claim, and the real DACL provisioning code was not weakened.
+- **Other boundaries.** Elevated/UAC/secure-desktop/DRM/protected surfaces are refused; visual-only canvas requires foreground takeover plus an image-capable active model; background UIA depends on the app's provider; the generic unsaved indicator remains unavailable (`UNSAVED_INDICATOR_UNAVAILABLE`). No live Computer Use parity comparison has been run.
 
-- **Windows single input desktop.** Background UIA is the concurrent path. Foreground takeover uses the real foreground keyboard/mouse for the approved interval, so the operator cannot use keyboard/mouse normally during that interval; there is no simultaneous physical operator + agent input and no separate computer unless an operator opts into the optional advanced worker path.
-- **Elevated/UAC/secure-desktop/DRM/protected surfaces are unsupported and refused honestly.** AppPilot does not elevate, bypass UAC, capture protected content or operate secure desktops.
-- **Visual-only canvas requires foreground takeover plus an image-capable active model.** Text-only active models work in semantic UIA-only mode (`observe`/literal `setText`/node actions) and refuse visual-only capture/describe/foreground-visual actions with an explicit capability code.
-- **UIA dependence for background actions.** Apps exposing no usable UIA patterns/controls use explicit foreground takeover or refuse honestly; AppPilot never fakes success with hidden internals, raw window messages, clipboard delivery, file/database shortcuts or hardcoded coordinates.
-- **Unsaved indicator** remains unavailable generically (`UNSAVED_INDICATOR_UNAVAILABLE`); absence of a save call is never proof of unsaved state.
-- **Live desktop verification is not run in this workspace.** All zero-setup behavior is automated-verified with injected native ports/fake transports/fixture PNGs; actual stock Notepad, third-party apps, browser/Electron, canvas, multi-DPI/occluded/minimized windows, real provider vision and real crash/recovery remain awaiting live human/operator trials. No live Computer Use parity comparison has been run.
-- **Pre-existing environment-only ACL test failures:** two `provision-app-pilot-test` tests fail in this restricted sandbox with `icacls ... 1337 The security ID structure is invalid`; the real DACL provisioning code was not weakened.
-- **Not implemented / out of scope:** cross-platform support (Windows x64 only), app-specific adapters, Director User role/live Storybook loop, code signing/remote attestation, and an unqualified chat-product parity claim.
+## Historical/optional material — not current status
 
-## Historical/optional: Local existing-window capability table (offline build)
+Everything below this marker is dated provenance for earlier offline, live-not-run, legacy, pre-rebuild or qualification-manifest snapshots. Its old/compound vocabulary and blanket rows are historical only and must not be used as current claim dispositions. In particular, “not rebuilt in this pass” and pre-rebuild artifact values are historical; current measured identity is above and in the ledger. Use the ledger for current claims and the release decision for release disposition.
+
+### Historical/optional: Local existing-window capability table (offline build)
 
 Updated: 2026-12-18. This is an **offline capability table**, not a live qualification.
 A row may claim existing-window support only when every required column is `qualified`.
@@ -48,7 +34,7 @@ See `docs/app-pilot/route-incident-evidence-2026-12-18.md` for the dated offline
 | Notepad / Windows 11 26300 packaged | unqualified — live-not-run | unqualified — live-not-run | unqualified — live-not-run | unqualified — live-not-run | unavailable (`TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING`) | unqualified — live-not-run | unqualified — live-not-run | unqualified — live-not-run |
 | Notepad / classic Win32 | unqualified | unqualified | unqualified | unqualified | unavailable (`TARGET_ADDRESSED_KEYBOARD_FACILITY_MISSING`) | unqualified | unqualified | unqualified |
 
-## Implemented / offline-passed / live-not-run / blocked status
+### Historical/optional: Implemented / offline-passed / live-not-run / blocked status
 
 Separate status rows; `offline passed` never substitutes for `live passed`, and the cooperative fixture never qualifies stock Notepad.
 
@@ -65,7 +51,7 @@ Separate status rows; `offline passed` never substitutes for `live passed`, and 
 | Distributed native artifacts (`native/artifacts/win-x64`) | not rebuilt in this pass | closure/package checks only (not a live qualification) | live not run | fresh authorized native build/verify and installed-candidate matrix |
 | Stock Notepad claim (both packaged and classic Win32) | **unqualified** | none (fixture evidence cannot qualify it) | **live not run** | remains unqualified until actual installed window demonstrated live while operator remains active in another app and the human installs the exact five-pair manifest |
 
-## Interpretation
+### Historical/optional: Interpretation
 
 - The cooperative fixture demonstrates the adapter contract only and **never enables a third-party app**.
 - Stock local Notepad remains **unqualified** until an authorized live trial on the actual installed build proves exclusion, continued UI Automation provider access, one target-addressed literal set on a confirmed-empty editor, complete-value verification, open/unsaved state, operator input rejection and recovery.

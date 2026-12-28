@@ -270,7 +270,13 @@ test("canonicalEffectAction is the one persisted action for capture and input", 
   assert.equal(canonicalEffectAction(plan, "capture", "observe", "step-open"), undefined, "non-pixel observe is approval-only");
   assert.equal(canonicalEffectAction(plan, "capture", "capture", "step-open"), "capture:provider-a/vision-a");
   assert.equal(canonicalEffectAction(plan, "native-action", "click", "step-open"), undefined, "no generic operation-only input approval");
-  assert.match(canonicalEffectAction(plan, "native-action", "click", "step-open", { action: "click", point: { x: 1, y: 2 } })!, /^native-input plan-fixture@r1#sha256:[a-f0-9]{64} step-open sha256:[a-f0-9]{64}$/);
+  assert.equal(canonicalEffectAction(plan, "native-action", "click", "step-open", { action: "click", nodeId: "node-a" }), undefined, "a node-addressed click is resolved by the host and has no click canonical");
+  const coordinateClick = canonicalEffectAction(plan, "native-action", "click", "step-open", { action: "click", point: { x: 1, y: 2 } })!;
+  assert.match(coordinateClick, /^native-input plan-fixture@r1#sha256:[a-f0-9]{64} step-open sha256:[a-f0-9]{64}$/, "a coordinate click keeps the native-input canonical");
+  const invoke = canonicalEffectAction(plan, "native-action", "invoke", "step-open", { action: "invoke", nodeId: "node-a" })!;
+  const expand = canonicalEffectAction(plan, "native-action", "expand", "step-open", { action: "expand", nodeId: "node-a" })!;
+  assert.notEqual(invoke, expand, "an invoke approval cannot authorize an expand resolution");
+  assert.notEqual(coordinateClick, invoke, "a coordinate-click approval cannot authorize a node click");
 });
 
 function attachFixture(name = "fixture.exe") {
@@ -875,7 +881,21 @@ test("refusals are self-describing: bounded code, no delivery, one next action",
     executable: "C:\\Apps\\other.exe", elevated: false,
     windows: [{ windowHandle: "5001", x: 10, y: 10, width: 300, height: 200, dpiX: 96, dpiY: 96 }],
   };
-  const host = setupExtension({ attachProbe: async () => [record] });
+  const packagedCalls: Record<string, number> = { running: 0, activate: 0, inspect: 0, windows: 0, stop: 0, proveStopped: 0 };
+  const packaging = (method: keyof typeof packagedCalls) => async () => { packagedCalls[method]! += 1; assert.fail(`packaged port ${method} must not be called`); };
+  const host = setupExtension({
+    attachProbe: async () => [record],
+    // Hermetic auto-resolution: the production discovery shape for an empty inventory.
+    packagedDiscovery: async () => ({ candidates: [], truncated: false, rejected: 0, timedOut: false, status: "complete" as const }),
+    launchPackaged: {
+      running: packaging("running"),
+      activate: packaging("activate"),
+      inspect: packaging("inspect"),
+      windows: packaging("windows"),
+      stop: packaging("stop"),
+      proveStopped: packaging("proveStopped"),
+    },
+  });
   try {
     const select = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
     assert.equal(select.details.status, "blocked");
@@ -886,6 +906,12 @@ test("refusals are self-describing: bounded code, no delivery, one next action",
     assert.equal(launch.details.status, "blocked");
     assert.equal(launch.details.delivery, "none");
     assert.equal(typeof launch.details.nextAction, "string");
+    assert.equal(packagedCalls.running, 0, "no packaged running probe");
+    assert.equal(packagedCalls.activate, 0, "no packaged activation");
+    assert.equal(packagedCalls.inspect, 0, "no packaged inspection");
+    assert.equal(packagedCalls.windows, 0, "no packaged window probe");
+    assert.equal(packagedCalls.stop, 0, "no packaged stop");
+    assert.equal(packagedCalls.proveStopped, 0, "no packaged stop proof");
   } finally { host.dispose(); }
 });
 

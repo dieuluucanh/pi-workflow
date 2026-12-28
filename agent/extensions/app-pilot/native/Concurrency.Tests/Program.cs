@@ -86,12 +86,35 @@ internal static class Program
         Check(extra.Code == "EXTRA_FIELD", "unknown/extra field refused");
         var ungranted = SemanticWorkerHost.Dispatch(RequestBytes("inspect"), new SemanticWorkerHost.SessionState());
         Check(ungranted.Status == "denied" && ungranted.Code == "NOT_GREETED", "semantic action requires zero-grant-separate handshake/authentication");
+        RunFailureClassificationTests();
         RunGuestWorkerProtocolTests();
         try { ReservationExclusionTests.Run(); }
         catch (Exception ex) { _failures++; Console.WriteLine("FAIL native reservation exclusion policy: " + ex.Message); }
         Console.WriteLine(_failures == 0 ? "ALL CONCURRENCY CONTRACT TESTS PASSED" : $"{_failures} CONCURRENCY CONTRACT TEST(S) FAILED");
         return _failures == 0 ? 0 : 1;
     }
+    private static void RunFailureClassificationTests()
+    {
+        // The exact classification matrix: a pre-dispatch non-timeout failure is a
+        // refusal; a timed-out write is uncertain regardless of the dispatch flag; a
+        // timed-out read is an error; missing error text is a local UIA failure.
+        (bool Dispatched, string Command, string? Error, string Status, string Code)[] matrix =
+        [
+            (false, "invoke", "LOCAL_NODE_STALE", "denied", "LOCAL_NODE_STALE"),
+            (false, "invoke", "LOCAL_UI_TIMEOUT", "error", "LOCAL_SEMANTIC_ACTION_UNCERTAIN"),
+            (true, "invoke", "LOCAL_UI_TIMEOUT", "error", "LOCAL_SEMANTIC_ACTION_UNCERTAIN"),
+            (true, "set-value", "LOCAL_VALUE_BINDING_MISMATCH", "error", "LOCAL_VALUE_BINDING_MISMATCH"),
+            (false, "invoke", null, "error", "LOCAL_UI_UNAVAILABLE"),
+            (false, "read", "LOCAL_UI_TIMEOUT", "error", "LOCAL_UI_TIMEOUT"),
+        ];
+        foreach (var expected in matrix)
+        {
+            var actual = SemanticWorkerHost.ClassifyRunFailure(expected.Dispatched, expected.Command, expected.Error);
+            Check(actual.Status == expected.Status && actual.Code == expected.Code,
+                $"run failure classification ({expected.Dispatched}, {expected.Command}, {expected.Error ?? "null"}) -> {expected.Status}/{expected.Code}");
+        }
+    }
+
     private static byte[] GuestFrame(string command, long sequence, string payloadJson, byte[] key, string session = "sess-guest", string operationId = "op-12345678")
     {
         long deadline = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5000;

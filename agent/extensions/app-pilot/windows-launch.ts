@@ -380,6 +380,26 @@ export function createWindowsPackagedLaunchPort(): PackagedLaunchPort {
       try { text = await runPowerShell(script); } catch { throw Object.assign(new Error("LAUNCH_PACKAGE_QUERY_FAILED"), { code: "LAUNCH_PACKAGE_QUERY_FAILED" }); }
       return parseRunningQuery(text);
     },
+    async windowCount(entry: AppPilotLaunchCatalogEntry, identity: Readonly<{ processId: number; processStartUtcTicks: string }>) {
+      const aumid = entry.descriptor.applicationUserModelId;
+      const family = entry.descriptor.packageFamily;
+      if (!aumid || !family) return undefined;
+      if (!Number.isSafeInteger(identity?.processId) || identity.processId < 1 || typeof identity.processStartUtcTicks !== "string" || !/^[1-9][0-9]{0,19}$/u.test(identity.processStartUtcTicks)) return undefined;
+      // One exact lifetime probe; never the bounded window wait used for a created child.
+      const probed = await probeWindowsForProcess(identity.processId).catch(() => undefined);
+      if (!probed || !probed.ok) return undefined;
+      // No record for the pid or different start ticks: identity is not proved, so never zero.
+      if (probed.value.processStartTime !== identity.processStartUtcTicks) return undefined;
+      if (probed.value.windows.length > 0) return probed.value.windows.length;
+      // One aggregate inventory call. Each candidate is one window (the shape has no windows field).
+      const inventory = await probeLocalTargets().catch(() => undefined);
+      if (!inventory) return undefined;
+      if (!inventory.ok) return inventory.code === "NO_ELIGIBLE_TARGETS" ? 0 : undefined;
+      // A row for the exact pid with different start ticks means the identity changed.
+      if (inventory.value.some((row) => row.processId === identity.processId && row.processStartUtcTicks !== identity.processStartUtcTicks)) return undefined;
+      // The exact pid owns no window here, so every matching row is another instance window.
+      return inventory.value.filter((row) => row.processId !== identity.processId && row.packageFamily === family && row.applicationUserModelId === aumid).length;
+    },
     async activate(entry: AppPilotLaunchCatalogEntry) {
       const aumid = entry.descriptor.applicationUserModelId;
       const family = entry.descriptor.packageFamily;

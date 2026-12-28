@@ -42,7 +42,7 @@ import { windowsNativeHelperPath, canonicalWindowsInputPayload } from "./windows
 import { APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS, APP_PILOT_WINDOWS_INPUT_POLICY, type AppPilotTargetView } from "./input-binding.ts";
 import { HUMAN_INPUT_ACTIONS, type InputIntent } from "./input.ts";
 import { FOREGROUND_INPUT_OPERATIONS } from "./foreground-lease.ts";
-import { attachSelectionDigest, launchForConfirmation, selectAttachedTarget, stopOwnedLaunch, verifyAttachedTarget, type AttachSelection, type HumanTargetSelectionUI, type LaunchIdentityGuard, type LaunchProcessPort, type LocalTargetInventoryPort, type PackagedLaunchPort } from "./launch-flow.ts";
+import { attachSelectionDigest, launchForConfirmation, launchRefusalFacts, selectAttachedTarget, stopOwnedLaunch, verifyAttachedTarget, type AttachSelection, type HumanTargetSelectionUI, type LaunchIdentityGuard, type LaunchProcessPort, type LaunchRefusalDelivery, type LocalTargetInventoryPort, type PackagedLaunchPort } from "./launch-flow.ts";
 import { buildAuthorizeScope, complementRegions, probeAttachCandidates, probeClientRectOnWindows, probeLocalTargets, resolveClientRect, resolveTargetIdentity, type ClientRectProbe, type TargetIdentityProbe } from "./target-identity.ts";
 import {
   consumeHostChildGrant,
@@ -154,6 +154,20 @@ const nativeInputIntent = (params: any): InputIntent => ({
 });
 
 type UiaNode = Readonly<{ depth: number; controlType: string; bounds: Readonly<{ x: number; y: number; width: number; height: number }> | null; password: boolean; offscreen: boolean; ancestry: ObservationAncestry | undefined }>;
+/**
+ * One adapter from a local semantic view to the model-seen UiaNode shape.
+ *
+ * The foreground input path and app_pilot_propose must resolve a node click against
+ * exactly the same map, or one path could accept a node the other refuses. Ancestry is
+ * deliberately dropped: it is observation metadata, not click-point geometry.
+ */
+const uiaNodeMap = (nodes: ReadonlyMap<string, LocalSemanticNode>): Map<string, UiaNode> => {
+  const mapped = new Map<string, UiaNode>();
+  for (const [id, node] of nodes) {
+    mapped.set(id, Object.freeze({ depth: node.depth, controlType: node.controlType, bounds: node.bounds ? Object.freeze({ ...node.bounds }) : null, password: node.password, offscreen: node.offscreen, ancestry: undefined }));
+  }
+  return mapped;
+};
 const resolveNodePoint = (nodes: ReadonlyMap<string, UiaNode> | undefined, nodeId: unknown): { x: number; y: number } | undefined => {
   if (typeof nodeId !== "string" || !nodes) return undefined;
   const node = nodes.get(nodeId);
@@ -177,6 +191,77 @@ export function resolveClickPoint(view: Readonly<{ contentRect: Readonly<{ x: nu
     return { ok: true, point };
   }
   return { ok: false, code: "NODE_REQUIRED", message: "provide nodeId, or x/y inside the approved content area" };
+}
+
+/** One closed background action a node-addressed click resolves to. */
+export type ClickSemanticAction = "invoke" | "expand" | "collapse" | "select" | "toggle";
+export type ClickSemanticResolution =
+  | Readonly<{ ok: true; action: ClickSemanticAction }>
+  | Readonly<{ ok: false; code: "BACKGROUND_CLICK_PATTERN_UNSUPPORTED"; message: string }>;
+
+/**
+ * Probe whether one observed node can be acted on in the background.
+ *
+ * A click is a human-facing intent, not a native primitive: when the control exposes
+ * an action pattern, the semantic worker can perform it without focus, pointer or
+ * keyboard input. Menu/tree/combo items prefer expand/collapse (opening and closing
+ * their surface); everything else prefers invoke, then selection, then toggle, then
+ * expand/collapse.
+ *
+ * A control with no usable pattern returns BACKGROUND_CLICK_PATTERN_UNSUPPORTED.
+ * That is a *background capability* answer, not a policy refusal: this function
+ * sends nothing, and the caller may still offer the explicit foreground pointer
+ * click (at the node center, under the normal foreground lease) when the human
+ * approves that route.
+ */
+export function resolveClickSemantics(node: Readonly<{ controlType: string; patterns: readonly string[]; expandState?: string }>): ClickSemanticResolution {
+  const controlType = node.controlType.toLowerCase();
+  const has = (pattern: string): boolean => node.patterns.includes(pattern);
+  const expandable = has("expand-collapse");
+  const preferExpand = expandable && (controlType.endsWith("menuitem") || controlType.endsWith("treeitem") || controlType.endsWith("combobox"));
+  if (preferExpand) return { ok: true, action: node.expandState === "expanded" ? "collapse" : "expand" };
+  if (has("invoke")) return { ok: true, action: "invoke" };
+  if (has("selection-item")) return { ok: true, action: "select" };
+  if (has("toggle")) return { ok: true, action: "toggle" };
+  if (expandable) return { ok: true, action: node.expandState === "expanded" ? "collapse" : "expand" };
+  return {
+    ok: false,
+    code: "BACKGROUND_CLICK_PATTERN_UNSUPPORTED",
+    message: "this control exposes no background UIA action pattern (invoke/toggle/select/expand-collapse); nothing was sent. Target a control with an action pattern, or request an explicit foreground takeover click if the pointer route is required.",
+  };
+}
+
+/**
+ * Route one click intent to its delivery mode.
+ *
+ * Returns undefined when the action is not a node-addressed click. A view that
+ * resolves in localSemanticViews keeps the node on the background UIA path when it
+ * exposes an action pattern and offers the explicit foreground pointer path when it
+ * does not; a node missing from that fresh view stays background so the semantic
+ * block owns LOCAL_NODE_STALE. An approved non-semantic view bridges to the
+ * foreground path. Any other view stays background so the semantic block owns
+ * REFRESH_REQUIRED.
+ *
+ * This is a mode hint only: each branch still performs its own freshness, runtime,
+ * grant and step binding checks, and neither branch may deliver the other's input.
+ */
+export function classifyClickRoute(
+  params: Readonly<{ action?: unknown; nodeId?: unknown; viewId?: unknown }>,
+  views: Readonly<{
+    localSemanticViews: ReadonlyMap<string, Readonly<{ nodes: ReadonlyMap<string, Readonly<{ controlType: string; patterns: readonly string[]; expandState?: string }>> }>>;
+    approvedViews: ReadonlyMap<string, unknown>;
+  }>,
+): "background" | "foreground" | undefined {
+  if (params.action !== "click" || typeof params.nodeId !== "string") return undefined;
+  const viewId = typeof params.viewId === "string" ? params.viewId : undefined;
+  const localView = viewId === undefined ? undefined : views.localSemanticViews.get(viewId);
+  if (localView) {
+    const node = localView.nodes.get(params.nodeId);
+    if (!node) return "background";
+    return resolveClickSemantics(node).ok ? "background" : "foreground";
+  }
+  if (viewId !== undefined && views.approvedViews.has(viewId)) return "foreground";
+  return "background";
 }
 
 /** Plain-language refusal text for the human; the exact code is kept in details. */
@@ -952,15 +1037,20 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     if (!scope) return undefined;
     return scope.packageFamily || scope.applicationUserModelId || scope.identityKind === "packaged" ? "packaged" : "win32";
   };
+  /** The launch delivery vocabulary carried by refusal details; anything else is no evidence. */
+  const launchDeliveryOf = (extra: Record<string, unknown>): LaunchRefusalDelivery | undefined => {
+    const raw = extra.launchDelivery ?? extra.delivery;
+    if (raw === "not-created" || raw === "created-and-stopped" || raw === "created-cleanup-uncertain") return raw;
+    if (raw === "none") return "not-created";
+    if (raw === "uncertain") return "created-cleanup-uncertain";
+    return undefined;
+  };
   /** One plain remedy per bounded refusal code; never a path, payload or authority. */
-  const boundedNextAction = (code: string, operation?: string): string => {
+  const boundedNextAction = (code: string, operation?: string, delivery?: LaunchRefusalDelivery): string => {
+    const launch = launchRefusalFacts(code, delivery);
+    if (launch) return launch.nextAction;
     if (isHeldInputConflictCode(code)) return "the shared input guardian route is unavailable; no input was sent and a qualified target-addressed route is required";
     switch (code) {
-      case "LAUNCH_CREATE_UNCERTAIN": return "do not retry the launch; call app_pilot_select_target for the app or inspect app_pilot_report";
-      case "LAUNCH_HANDOFF_REQUIRES_ATTACH": return "call app_pilot_select_target for the same app; never launch it again";
-      case "LAUNCH_APP_RUNNING_NO_WINDOW": return "open a window in the running app, then call app_pilot_select_target";
-      case "LAUNCH_ENTRY_NEEDS_REPAIR": return "open the app and call app_pilot_select_target, or call app_pilot_launch again with the exact app name";
-      case "LAUNCH_WINDOW_PROBE_FAILED": return "retry once; if it persists open the app and call app_pilot_select_target";
       case "TARGET_NOT_RUNNING": return "open the app, then call app_pilot_select_target again";
       case "APP_IDENTITY_MISMATCH": return "open the exact app and call app_pilot_select_target again";
       case "APP_NOT_ENABLED": return "call app_pilot_launch for the installed app, or app_pilot_select_target if it is already open";
@@ -992,7 +1082,11 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     }
   };
   /** Common refusal shape: a bounded code, no delivery, target kind when known, one remedy. */
-  const refusalDetails = (code: string, scope?: any, extra: Record<string, unknown> = {}, operation?: string): Record<string, unknown> => ({ status: "blocked", code, delivery: "none", ...(targetKindOf(scope) ? { targetKind: targetKindOf(scope) } : {}), nextAction: boundedNextAction(code, operation), ...extra });
+  const refusalDetails = (code: string, scope?: any, extra: Record<string, unknown> = {}, operation?: string): Record<string, unknown> => {
+    const delivery = launchDeliveryOf(extra);
+    const launch = launchRefusalFacts(code, delivery);
+    return { status: "blocked", code, delivery: "none", ...(targetKindOf(scope) ? { targetKind: targetKindOf(scope) } : {}), nextAction: boundedNextAction(code, operation, delivery), ...(launch ? { stage: launch.stage } : {}), ...extra };
+  };
   const normalizeCustodyConfirmation = (value: unknown): string | undefined => {
     if (typeof value !== "string") return undefined;
     let text = value.replace(/\s+/gu, " ").trim();
@@ -1275,12 +1369,12 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const delivery = launchDelivery === "not-created" ? "none" : launchDelivery;
       const extra = { delivery, launchDelivery, cleanupProved: launchDelivery === "created-and-stopped", launched: launchDelivery !== "not-created" };
       if (launchDelivery === "created-cleanup-uncertain") {
-        return blocked("Launch may have taken effect. Binding failed and cleanup is unverified. Do not retry launch. Inspect app_pilot_report and check for an open window before continuing.", launched.code, { ...extra, nextAction: "check app_pilot_report and the window before continuing. Do not relaunch" });
+        return blocked("Launch may have taken effect. Binding failed and cleanup is unverified. Do not retry launch. Inspect app_pilot_report and check for an open window before continuing.", launched.code, extra);
       }
       if (launchDelivery === "created-and-stopped") {
         const handoff = launched.code === "LAUNCH_HANDOFF_REQUIRES_ATTACH";
         const state = handoff ? "A matching app instance is running after launch." : "The app may still be open in another process.";
-        return blocked(`A process was created and has exited. ${state} No window was bound. Do not relaunch. Call app_pilot_select_target with ${requested} to check and bind the window.`, launched.code, { ...extra, nextAction: "call app_pilot_select_target for the same app. Do not relaunch" });
+        return blocked(`A process was created and has exited. ${state} No window was bound. Do not relaunch. Call app_pilot_select_target with ${requested} to check and bind the window.`, launched.code, extra);
       }
       const repairable = ["LAUNCH_ALIAS_FORWARDER", "LAUNCH_DIGEST_MISMATCH", "LAUNCH_SIGNER_MISMATCH", "LAUNCH_TARGET_SUBSTITUTED", "LAUNCH_PACKAGED_IDENTITY", "LAUNCH_PACKAGE_QUERY_FAILED"].includes(launched.code);
       if (repairable) return blocked(`${launched.error}; open the app and call app_pilot_select_target.`, "LAUNCH_ENTRY_NEEDS_REPAIR", extra);
@@ -1425,11 +1519,59 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const obtained = await getTask(ctx); if ("error" in obtained) return taskText(obtained.message, obtained.error);
     if (!obtained.task.plan) return taskText("AppPilot effect: a sealed plan is not required for the planless flow; call app_pilot_observe then app_pilot_input directly.", "PLAN_NOT_REQUIRED");
     let pendingInput = params.effect === "native-action" || params.effect === "safe-control" ? nativeInputIntent(params) : undefined;
-    if (pendingInput && params.action !== "type" && params.operation === "click") {
+    // The operation the sealed plan must authorize. A node-addressed click is an intent:
+    // when the observed control exposes a UIA action pattern this becomes that concrete
+    // operation, so canonicalAction/proposeEffect never see `click` for a node.
+    let effectiveOperation = params.operation;
+    if (pendingInput && params.action !== "type" && params.operation === "click" && typeof params.nodeId === "string") {
+      const activeStepId = obtained.task.report().plan?.activeStepId ?? "";
+      const localView = typeof params.viewId === "string" ? localSemanticViews.get(params.viewId) : undefined;
+      if (localView) {
+        // Same binding as the input path: a semantic view is a generation-scoped capability,
+        // not a reusable coordinate cache.
+        if (localView.runtime !== runtime || localView.grant !== grant || Date.now() - localView.createdAt > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS || localView.stepId !== activeStepId) {
+          return taskText("AppPilot effect refused [REFRESH_REQUIRED]: the semantic view is stale or not from this target/step; observe again.", "REFRESH_REQUIRED");
+        }
+        const scope = grant?.scope;
+        const localTarget = localView.target;
+        if (!scope || localTarget.app !== String(scope.appId) || localTarget.processId !== Number(scope.processId) || localTarget.processStartUtcTicks !== String(scope.processStartTime)) {
+          return taskText("AppPilot effect refused [REFRESH_REQUIRED]: the semantic view target identity does not match the approved grant; observe again.", "REFRESH_REQUIRED");
+        }
+        const node = localView.nodes.get(params.nodeId);
+        if (!node) return taskText("AppPilot effect refused [LOCAL_NODE_STALE]: the node is no longer present in the fresh view; observe again.", "LOCAL_NODE_STALE");
+        if (node.password) return taskText("AppPilot effect refused [LOCAL_EDITOR_PASSWORD_PROTECTED]: password controls are not actionable through the semantic path.", "LOCAL_EDITOR_PASSWORD_PROTECTED");
+        if (node.offscreen) return taskText("AppPilot effect refused [NODE_UNUSABLE]: an offscreen node cannot be clicked.", "NODE_UNUSABLE");
+        const resolved = resolveClickSemantics(node);
+        if (resolved.ok) {
+          effectiveOperation = resolved.action;
+          pendingInput = { action: effectiveOperation as InputIntent["action"], nodeId: params.nodeId };
+        } else {
+          // Patternless control: the click can only be delivered as an explicit foreground
+          // pointer click at the node center, resolved against the approved content rect
+          // with the same UiaNode adapter the foreground input path uses.
+          const bounds = scope.capturePolicy?.bounds;
+          if (!bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every((value: unknown) => typeof value === "number" && Number.isFinite(value)) || bounds.width <= 0 || bounds.height <= 0) {
+            return taskText("AppPilot effect refused [REFRESH_REQUIRED]: the approved content rect is unavailable; select the target again.", "REFRESH_REQUIRED");
+          }
+          const resolvedClick = resolveClickPoint({ contentRect: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height } }, uiaNodeMap(localView.nodes), params);
+          if (!resolvedClick.ok) return taskText(`AppPilot effect refused [${resolvedClick.code}]: ${resolvedClick.message}`, resolvedClick.code);
+          pendingInput = { action: "click", point: resolvedClick.point };
+        }
+      } else if (params.viewId !== undefined) {
+        const view = approvedViews.get(params.viewId);
+        if (!view || view.runtime !== runtime || view.grant !== grant || Date.now() - view.createdAt > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS || view.view.stepId !== activeStepId) {
+          return taskText("AppPilot effect refused [REFRESH_REQUIRED]: the view is stale or not from this target; observe again.", "REFRESH_REQUIRED");
+        }
+        if (view.view.surface === "win32-window" && view.view.grounding === "uia") {
+          const resolvedClick = resolveClickPoint(view.view, view.nodes, params);
+          if (!resolvedClick.ok) return taskText(`AppPilot effect refused [${resolvedClick.code}]: ${resolvedClick.message}`, resolvedClick.code);
+          pendingInput = { action: "click", point: resolvedClick.point };
+        }
+      }
+    } else if (pendingInput && params.action !== "type" && params.operation === "click") {
+      // Coordinate click: keep today's approved-view validation and point resolution.
       const view = typeof params.viewId === "string" ? approvedViews.get(params.viewId) : undefined;
       if (params.viewId !== undefined) {
-        // A view is a generation-scoped capability, not a reusable coordinate cache: it must
-        // still belong to this runtime/grant and the active step, and it must be fresh.
         const activeStepId = obtained.task.report().plan?.activeStepId ?? "";
         if (!view || view.runtime !== runtime || view.grant !== grant || Date.now() - view.createdAt > APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS || view.view.stepId !== activeStepId) {
           return taskText("AppPilot effect refused [REFRESH_REQUIRED]: the view is stale or not from this target; observe again.", "REFRESH_REQUIRED");
@@ -1446,7 +1588,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     // yields "capture:provider/model" (standalone-task.ts). A model-supplied value is
     // still strictly checked against the host value and can never change the destination.
     const stepId = params.stepId ?? obtained.task.progress?.activeStepId;
-    const hostExactAction = stepId ? obtained.task.canonicalAction({ effect: params.effect, operation: params.operation, stepId, ...(pendingInput ? { input: pendingInput } : {}) }) : undefined;
+    const hostExactAction = stepId ? obtained.task.canonicalAction({ effect: params.effect, operation: effectiveOperation, stepId, ...(pendingInput ? { input: pendingInput } : {}) }) : undefined;
     if (params.exactAction !== undefined && params.exactAction !== hostExactAction) {
       const canonical = hostExactAction ? `; the canonical action is "${hostExactAction}"` : "";
       return taskText(`AppPilot effect refused [APPROVAL_ACTION_MISMATCH]: the supplied action must equal the host-derived action${canonical}`, "APPROVAL_ACTION_MISMATCH");
@@ -1454,7 +1596,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     const exactAction = params.exactAction ?? hostExactAction;
     if ((pendingInput || (params.effect === "capture" && params.operation === "capture")) && !exactAction) return taskText("AppPilot effect refused [APPROVAL_ACTION_REQUIRED]: the concrete effect arguments do not match an approved step", "APPROVAL_ACTION_REQUIRED");
     const approvalOwner = runtime, approvalGrant = grant, approvalTask = task;
-    const proposed = await obtained.task.proposeEffect({ effect: params.effect, operation: params.operation, ...(params.stepId ? { stepId: params.stepId } : {}), ...(exactAction ? { exactAction } : {}), ...(pendingInput ? { input: pendingInput } : {}) });
+    const proposed = await obtained.task.proposeEffect({ effect: params.effect, operation: effectiveOperation, ...(params.stepId ? { stepId: params.stepId } : {}), ...(exactAction ? { exactAction } : {}), ...(pendingInput ? { input: pendingInput } : {}) });
     if (!proposed.ok) return taskText(`AppPilot effect refused [${proposed.code}]: ${proposed.message}`, proposed.code);
     // A human confirmation may outlive the runtime, grant or task it was requested under.
     // Never present a live proposal after losing that binding; report the first bounded cause.
@@ -1873,7 +2015,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       }
     } });
   captureTool("app_pilot_capture");
-  pi.registerTool({ name: "app_pilot_input", label: "AppPilot native input", description: "Perform one bounded action on the currently authorized exact target with zero setup. Background UIA is the default: setText is the exact literal-text action for a confirmed-empty editor; node-addressed background semantic actions invoke/toggle/select/expand/collapse/setValue and node scroll accept { nodeId, viewId, value/option/amount } bound to a fresh observe view + scene revision + target identity and execute through UIA patterns only (raw coordinates/typing are refused on this background path). Physical type/chord, pointer move/click/drag/scroll, focus and visual canvas actions use foreground-takeover and require an explicit approved foreground lease disclosing target, real keyboard/mouse use, budget, visible busy state and Stop; the operator cannot use keyboard/mouse normally during that interval. Stop with app_pilot_stop, /app-pilot stop or Ctrl+Alt+Pause; never retry uncertain delivery. Elevated/UAC/protected/unsupported surfaces refuse honestly. With an active plan, the concrete arguments must match the approved canonical one-use action and a fresh model-seen viewId.", parameters: Type.Object({ action: Type.Union(APP_PILOT_INPUT_ACTIONS.map((action) => Type.Literal(action))), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, signal, _update, ctx) {
+  pi.registerTool({ name: "app_pilot_input", label: "AppPilot native input", description: "Perform one bounded action on the currently authorized exact target with zero setup. Background UIA is the default: setText is the exact literal-text action for a confirmed-empty editor; node-addressed background semantic actions invoke/toggle/select/expand/collapse/setValue and node scroll accept { nodeId, viewId, value/option/amount } bound to a fresh observe view + scene revision + target identity and execute through UIA patterns only (raw coordinates/typing are refused on this background path). A node-addressed click has two legitimate deliveries chosen by the observed control: with a closed UIA action pattern it runs in the background as exactly one of invoke/expand/collapse/select/toggle; with no action pattern, or in an approved non-semantic view, it is an explicit foreground pointer click at the node center under the normal foreground lease, reported as mode foreground-takeover with needsForegroundApproval: true. A click whose view is stale, unbound or unknown refuses REFRESH_REQUIRED, and a node absent from a fresh semantic view refuses LOCAL_NODE_STALE; neither dispatches. Physical type/chord, pointer move/click/drag/scroll, focus and visual canvas actions use foreground-takeover and require an explicit approved foreground lease disclosing target, real keyboard/mouse use, budget, visible busy state and Stop; the operator cannot use keyboard/mouse normally during that interval. Stop with app_pilot_stop, /app-pilot stop or Ctrl+Alt+Pause; never retry uncertain delivery. Elevated/UAC/protected/unsupported surfaces refuse honestly. With an active plan, the concrete arguments must match the approved canonical one-use action and a fresh model-seen viewId; a node click inside a sealed plan is authorized as its resolved action, and click survives only as requestedAction intent metadata.", parameters: Type.Object({ action: Type.Union(APP_PILOT_INPUT_ACTIONS.map((action) => Type.Literal(action))), viewId: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })), ...NATIVE_INPUT_ARGUMENTS }, { additionalProperties: false }), executionMode: "sequential", annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }, async execute(_id, params: any, signal, _update, ctx) {
     const current = runtime, approved = grant, scope: any = approved?.scope;
     if (!enabled(ctx)) return textResult("AppPilot input blocked: AppPilot is disabled or configuration is invalid.", { status: "blocked" });
     if (workerSession) {
@@ -1957,12 +2099,23 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
     // coordinate/typing actions are rejected on this background path; physical typing and
     // coordinate input never silently become semantic actions.
     const requestedAction = String(params.action ?? "");
+    // A node-addressed click is a semantic intent: it can be delivered through the
+    // control's UIA action pattern without focus, pointer or keyboard input. A click
+    // with coordinates only stays on the foreground pointer path. classifyClickRoute
+    // is the single routing decision; the branches below keep their own checks.
+    const clickRoute = classifyClickRoute(params, { localSemanticViews, approvedViews });
     const semanticNodeAction = (APP_PILOT_SEMANTIC_NODE_ACTIONS as readonly string[]).includes(requestedAction)
-      || (requestedAction === "scroll" && typeof params.nodeId === "string");
+      || (requestedAction === "scroll" && typeof params.nodeId === "string")
+      || clickRoute === "background";
     if (semanticNodeAction) {
+      // The operation that is actually dispatched. It starts as the requested action and
+      // a node-addressed click later resolves it to one closed UIA pattern. It is declared
+      // before blockSemantic so every early refusal can report the operation without a
+      // temporal-dead-zone ReferenceError.
+      let effectiveAction: string = requestedAction;
       const blockSemantic = (reason: string, code: string, extra: Record<string, unknown> = {}) => {
         current.logRefusal(code);
-        return textResult(`AppPilot input ${requestedAction} blocked [${code}]: ${reason}`, { ...refusalDetails(code, scope, { operation: requestedAction, method: "local-uia", ...extra }, requestedAction) });
+        return textResult(`AppPilot input ${requestedAction} blocked [${code}]: ${reason}`, { ...refusalDetails(code, scope, { operation: effectiveAction, method: "local-uia", ...extra }, effectiveAction) });
       };
       if (signal?.aborted) return blockSemantic("request was cancelled; nothing was sent.", "SEMANTIC_ACTION_CANCELLED", { delivery: "none" });
       if (params.x !== undefined || params.y !== undefined || params.endX !== undefined || params.endY !== undefined) {
@@ -1986,6 +2139,19 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       const node = view.nodes.get(params.nodeId);
       if (!node) return blockSemantic("the node is no longer present in the fresh view; observe again.", "LOCAL_NODE_STALE", { delivery: "none" });
       if (node.password) return blockSemantic("password controls are not actionable through the semantic path.", "LOCAL_EDITOR_PASSWORD_PROTECTED", { delivery: "none" });
+      if (requestedAction === "click" && node.offscreen) return blockSemantic("an offscreen node cannot be clicked; nothing was sent.", "NODE_UNUSABLE", { delivery: "none" });
+      // Resolve the click intent to exactly one closed UIA pattern on this node. The
+      // native worker re-resolves the node and re-checks the pattern before dispatch;
+      // an unsupported control refuses instead of silently taking the foreground.
+      if (requestedAction === "click") {
+        const resolved = resolveClickSemantics(node);
+        if (!resolved.ok) return blockSemantic(resolved.message, resolved.code, { delivery: "none" });
+        effectiveAction = resolved.action;
+      }
+      // The resolved operation, not the click intent, is what the grant must authorize.
+      if (!scope.operations?.includes(effectiveAction as never)) {
+        return blockSemantic(`the resolved operation ${effectiveAction} is not in the approved grant; nothing was sent.`, "ACTION_NOT_APPROVED", { delivery: "none" });
+      }
       let value: string | undefined; let option: string | undefined; let amount: number | undefined;
       if (requestedAction === "setValue") {
         if (typeof params.value !== "string" || params.value.length > 4096 || params.value.includes("\u0000")) return blockSemantic("setValue requires a bounded value string.", "INPUT_PROPOSAL_INVALID", { delivery: "none" });
@@ -2010,29 +2176,29 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           return blockSemantic("this semantic action requires the action and observe in the same approved step.", "PLAN_STEP_VIEW_SOURCE_MISSING", { delivery: "none" });
         }
       }
-      const toolRouteKey = SEMANTIC_TOOL_ROUTE[requestedAction];
+      const toolRouteKey = SEMANTIC_TOOL_ROUTE[effectiveAction];
       const semanticNeed = toolRouteKey ? localRouteForToolOperation(toolRouteKey) : undefined;
       const semanticRoute = semanticNeed ? current.executionRouteDecision({ ...semanticNeed, target: actionTarget }) : undefined;
       if (!semanticNeed || !semanticRoute || !semanticRoute.allowed) {
         const code = semanticRoute && !semanticRoute.allowed ? semanticRoute.code : "EXECUTION_ROUTE_NEED_INVALID";
-        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: requestedAction, delivery: "not-delivered", postcondition: "not-applicable", code });
+        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: effectiveAction, delivery: "not-delivered", postcondition: "not-applicable", code });
         return blockSemantic(`no qualified target-addressed background route can deliver ${requestedAction} (${code}); no input was sent and delivery is none.`, code, { delivery: "none" });
       }
       const localIntent: InputIntent = {
-        action: requestedAction as InputIntent["action"], nodeId: params.nodeId,
+        action: effectiveAction as InputIntent["action"], nodeId: params.nodeId,
         ...(value === undefined ? {} : { value }), ...(option === undefined ? {} : { option }), ...(amount === undefined ? {} : { amount }),
       };
-      const gate = activeTask.gateEffect({ effect: "native-action", operation: requestedAction, mode: semanticRoute.mode, input: localIntent });
+      const gate = activeTask.gateEffect({ effect: "native-action", operation: effectiveAction, mode: semanticRoute.mode, input: localIntent });
       if (!gate.ok) return blockSemantic(gate.message, gate.code, { delivery: "none" });
       const actionReceiptId = gate.value.receipt?.receiptId ?? null;
       if (connectedCapBlocked(ctx)) return blockSemantic("the connected session reached its hard action cap; disconnect and reconnect.", "SESSION_ACTION_CAP", { delivery: "none" });
       const reserved = await current.localSemanticReserveSemantic({ target: localTarget, documentRef: view.documentRef, controlRef: view.controlRef, sceneRevision: view.sceneRevision, nodeRef: params.nodeId });
       if (!reserved.ok) {
         activeTask.noteOutcome(actionReceiptId, "blocked", reserved.code);
-        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: requestedAction, delivery: "not-delivered", postcondition: "not-applicable", code: reserved.code });
+        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: effectiveAction, delivery: "not-delivered", postcondition: "not-applicable", code: reserved.code });
         return blockSemantic(`local semantic reservation was refused [${reserved.code}]; no action was sent.`, reserved.code, { delivery: "none" });
       }
-      const runtimeOperation = SEMANTIC_RUNTIME_OPERATION[requestedAction]!;
+      const runtimeOperation = SEMANTIC_RUNTIME_OPERATION[effectiveAction]!;
       let result: { ok: true; value: any } | { ok: false; code: string; stage: string; delivery?: "uncertain" } | undefined;
       let cleanupFailed: string | undefined;
       try {
@@ -2041,8 +2207,8 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
           nodeRef: params.nodeId, sceneRevision: reserved.value.sceneRevision ?? view.sceneRevision,
           operation: runtimeOperation,
           ...(value === undefined ? {} : { value }), ...(option === undefined ? {} : { option }), ...(amount === undefined ? {} : { amount }),
-          ...(requestedAction === "expand" ? { expandAction: "expand" as const } : {}),
-          ...(requestedAction === "collapse" ? { expandAction: "collapse" as const } : {}),
+          ...(effectiveAction === "expand" ? { expandAction: "expand" as const } : {}),
+          ...(effectiveAction === "collapse" ? { expandAction: "collapse" as const } : {}),
         });
         result = acted;
       } finally {
@@ -2062,29 +2228,29 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
       if (result?.ok && cleanupFailed) {
         current.logRefusal(cleanupFailed);
         activeTask.noteOutcome(actionReceiptId, "uncertain", cleanupFailed);
-        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: requestedAction, delivery: "uncertain", postcondition: "verified", code: cleanupFailed });
+        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: effectiveAction, delivery: "uncertain", postcondition: "verified", code: cleanupFailed });
         return textResult(`AppPilot input ${requestedAction} was applied and verified, but cleanup release is uncertain [${cleanupFailed}]; no replay was attempted.`, {
-          ...refusalDetails(cleanupFailed, scope, { status: "uncertain", delivery: "uncertain", operation: requestedAction, method: "local-uia", semantics: semanticNeed.semantics, verified: true, nodeId: params.nodeId, sceneRevision: result.value.sceneRevision, released: false, targetUsable: false }, requestedAction),
+          ...refusalDetails(cleanupFailed, scope, { status: "uncertain", delivery: "uncertain", operation: effectiveAction, method: "local-uia", semantics: semanticNeed.semantics, verified: true, nodeId: params.nodeId, sceneRevision: result.value.sceneRevision, released: false, targetUsable: false }, requestedAction),
         });
       }
       if (!result?.ok) {
         const code = result?.code ?? (cleanupFailed ?? "LOCAL_SEMANTIC_ACTION_FAILED");
         if (result?.delivery === "uncertain") {
           activeTask.noteOutcome(actionReceiptId, "uncertain", code);
-          if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: requestedAction, delivery: "uncertain", postcondition: "unverified", code });
+          if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: effectiveAction, delivery: "uncertain", postcondition: "unverified", code });
           return blockSemantic("The action may have taken effect. Do not repeat it. Inspect the target and check the report." + (cleanupFailed ? " Cleanup is also uncertain." : ""), code,
             { status: "uncertain", delivery: "uncertain", verified: false, stage: result.stage, nextAction: "observe and check app_pilot_report. Do not replay", ...(cleanupFailed ? { cleanupUncertain: cleanupFailed } : {}) });
         }
         activeTask.noteOutcome(actionReceiptId, "blocked", code);
-        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: requestedAction, delivery: "not-delivered", postcondition: "not-applicable", code });
+        if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: effectiveAction, delivery: "not-delivered", postcondition: "not-applicable", code });
         return blockSemantic(`the qualified local semantic ${requestedAction} was refused [${code}]; no replay was attempted.${cleanupFailed ? ` Cleanup release is also uncertain [${cleanupFailed}].` : ""}`, code, { delivery: "none", ...(cleanupFailed ? { cleanupUncertain: cleanupFailed } : {}) });
       }
       if (connectedValid(ctx)) bumpConnectedActions();
       activeTask.noteOutcome(actionReceiptId, "delivered", "SEMANTIC_ACTION_VERIFIED");
       if (actionReceiptId && activeStepId) activeTask.notePostcondition(actionReceiptId, activeStepId, "verified");
-      if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: requestedAction, mode: semanticRoute.mode, delivery: "delivered", postcondition: "verified", code: "SEMANTIC_ACTION_VERIFIED" });
+      if (!hasPlan) activeTask.noteDirectAttempt({ action: requestedAction, operation: effectiveAction, mode: semanticRoute.mode, delivery: "delivered", postcondition: "verified", code: "SEMANTIC_ACTION_VERIFIED" });
       return textResult(`AppPilot input ${requestedAction} verified on node ${params.nodeId}: UIA pattern action executed in the background with fresh read-back; no foreground focus, keyboard, pointer or capture was used.${requestedAction === "invoke" ? " The visible UIA state changed. Check the intended outcome separately." : ""}`, {
-        status: "ok", action: requestedAction, operation: requestedAction, mode: semanticRoute.mode, needsForegroundApproval: false,
+        status: "ok", action: requestedAction, requestedAction, operation: effectiveAction, mode: semanticRoute.mode, needsForegroundApproval: false,
         semantics: semanticNeed.semantics, method: "local-uia", delivery: "local-semantic", verified: true, nodeId: params.nodeId,
         sceneRevision: result.value.sceneRevision, ...(result.value.valueDigest ? { valueDigest: result.value.valueDigest } : {}), ...(result.value.length !== undefined ? { length: result.value.length } : {}),
         released: true, releaseVerified: true, targetUsable: true, reservationState: current.reservationStatus().state,
@@ -2267,10 +2433,7 @@ function appPilotExtensionImpl(pi: ExtensionAPI, testDependencies?: AppPilotTest
         if (localEntry && localEntry.runtime === current && localEntry.grant === approved && now - localEntry.createdAt <= APP_PILOT_INPUT_VIEW_AUTHORIZATION_MAX_AGE_MS && localEntry.stepId === activeStepId) {
           const bounds = scope.capturePolicy?.bounds;
           if (bounds && [bounds.x, bounds.y, bounds.width, bounds.height, bounds.dpiX, bounds.dpiY].every((value: unknown) => typeof value === "number" && Number.isFinite(value)) && bounds.width > 0 && bounds.height > 0) {
-            const nodes = new Map<string, UiaNode>();
-            for (const [id, node] of localEntry.nodes) {
-              nodes.set(id, Object.freeze({ depth: node.depth, controlType: node.controlType, bounds: node.bounds ? Object.freeze({ ...node.bounds }) : null, password: node.password, offscreen: node.offscreen, ancestry: undefined }));
-            }
+            const nodes = uiaNodeMap(localEntry.nodes);
             const view: AppPilotTargetView = Object.freeze({
               viewId: params.viewId, surface: "win32-window" as const, surfaceId: String(scope.processId), surfaceGeneration: String(scope.processStartTime),
               stepId: activeStepId, frameId: createHash("sha256").update(JSON.stringify({ viewId: params.viewId, target: localEntry.target, sceneRevision: localEntry.sceneRevision })).digest("hex"),

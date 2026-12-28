@@ -22,6 +22,7 @@ import { APP_PILOT_CONTRACT_VERSION, APP_PILOT_ADVERTISED_PLAN_ACTIONS } from ".
 import { createAppPilotExtensionForTest } from "../index.ts";
 import { createNodeJournalNativePort, type JournalNativePort } from "../execution-journal.ts";
 import { buildLaunchCatalogEntry } from "../launch-candidates.ts";
+import { LAUNCH_NEXT_ACTIONS, launchRefusalFacts } from "../launch-flow.ts";
 import { FakeNativeCaptureProcess } from "./sdk-native-fixture.ts";
 import { projectUiObservation } from "../observation.ts";
 
@@ -78,7 +79,7 @@ function ambiguousChild() {
   return proc;
 }
 
-function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: string; spawn?: (calls: SpawnCalls) => never; spawnChild?: () => any; launchCatalog?: any; launchProcess?: any; model?: { provider: string; id: string; input: string[] }; vision?: any | false; attachProbe?: any; targetProbe?: any; uiInput?: (prompt: string) => string | Promise<string>; mode?: "off" | "beta"; enabled?: boolean }> = {}) {
+function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: string; spawn?: (calls: SpawnCalls) => never; spawnChild?: () => any; launchCatalog?: any; launchProcess?: any; packagedDiscovery?: () => Promise<any>; launchPackaged?: any; model?: { provider: string; id: string; input: string[] }; vision?: any | false; attachProbe?: any; targetProbe?: any; uiInput?: (prompt: string) => string | Promise<string>; mode?: "off" | "beta"; enabled?: boolean }> = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-demo-"));
   const settingsPaths = { global: path.join(root, "agent", "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
   mkdirSync(path.dirname(settingsPaths.global), { recursive: true });
@@ -123,6 +124,8 @@ function setupExtension(options: Readonly<{ journal?: boolean; journalDir?: stri
     ...(journalDirectory ? { journalDirectory, journalNativePort: win32JournalPort() } : {}),
     ...(options.launchCatalog ? { launchCatalog: options.launchCatalog } : {}),
     ...(options.launchProcess ? { launchProcess: options.launchProcess } : {}),
+    ...(options.packagedDiscovery ? { packagedDiscovery: options.packagedDiscovery } : {}),
+    ...(options.launchPackaged ? { launchPackaged: options.launchPackaged } : {}),
     ...(options.attachProbe ? { attachProbe: options.attachProbe } : {}),
     ...(options.targetProbe ? { targetProbe: options.targetProbe } : {}),
   });
@@ -172,7 +175,19 @@ test("connect asks once, creates no helper, stop keeps the connection, disconnec
 
 test("a launch refusal is bounded and creates no process", async () => {
   let created = 0;
+  const packagedCalls: Record<string, number> = { running: 0, activate: 0, inspect: 0, windows: 0, stop: 0, proveStopped: 0 };
+  const packaging = (method: keyof typeof packagedCalls) => async () => { packagedCalls[method]! += 1; assert.fail(`packaged port ${method} must not be called`); };
   const host = setupExtension({
+    // Hermetic auto-resolution: the production discovery shape for an empty inventory.
+    packagedDiscovery: async () => ({ candidates: [], truncated: false, rejected: 0, timedOut: false, status: "complete" as const }),
+    launchPackaged: {
+      running: packaging("running"),
+      activate: packaging("activate"),
+      inspect: packaging("inspect"),
+      windows: packaging("windows"),
+      stop: packaging("stop"),
+      proveStopped: packaging("proveStopped"),
+    },
     launchProcess: {
       async create() { created += 1; throw new Error("must not create"); },
       async inspect() { return undefined; },
@@ -186,9 +201,70 @@ test("a launch refusal is bounded and creates no process", async () => {
     assert.equal(result.details.status, "blocked");
     assert.equal(result.details.code, "LAUNCH_ENTRY_UNKNOWN");
     assert.match(result.content[0].text, /no installed app matches|select_target/u);
-    assert.equal(result.details.stage, undefined, "a configuration refusal precedes any startup stage");
+    const facts = launchRefusalFacts("LAUNCH_ENTRY_UNKNOWN", "not-created");
+    assert.ok(facts);
+    assert.equal(result.details.stage, facts.stage, "a configuration refusal is preflight; no helper stage ran");
+    assert.equal(result.details.stage, "preflight");
+    assert.ok(Object.values(LAUNCH_NEXT_ACTIONS).includes(result.details.nextAction), "the tool next action is a value of the closed table");
+    assert.equal(result.details.nextAction, facts.nextAction);
+    assert.doesNotMatch(result.content[0].text, /pid\s*\d+/iu, "the refusal text names no process id");
+    assert.doesNotMatch(JSON.stringify(result.details), /\d{17,20}/u, "the refusal details carry no start ticks");
     assert.equal(created, 0, "no process port call is made");
+    assert.equal(packagedCalls.running, 0, "no packaged running probe");
+    assert.equal(packagedCalls.activate, 0, "no packaged activation");
+    assert.equal(packagedCalls.inspect, 0, "no packaged inspection");
+    assert.equal(packagedCalls.windows, 0, "no packaged window probe");
+    assert.equal(packagedCalls.stop, 0, "no packaged stop");
+    assert.equal(packagedCalls.proveStopped, 0, "no packaged stop proof");
   } finally { host.dispose(); }
+});
+
+test("a created launch with no window names the target after a proved stop and the no-retry inspection when cleanup is uncertain", async () => {
+  const family = "Microsoft.WindowsNotepad_8wekyb3d8bbwe";
+  const aumid = `${family}!App`;
+  const fullName = "Microsoft.WindowsNotepad_11.0.0.0_x64__8wekyb3d8bbwe";
+  const catalogEntry = buildLaunchCatalogEntry(
+    { id: "notepad", entryId: "notepad", appId: "notepad", displayName: "Notepad", identityKind: "packaged", packageFamily: family, applicationUserModelId: aumid },
+    { packageFullName: fullName, packageFamily: family, applicationUserModelId: aumid, packagePublisher: "CN=Microsoft", packageIdentityDigest: "a".repeat(64), publisher: "CN=Microsoft", signer: "ABCDEF" },
+    1,
+  );
+  const catalog = { version: 2, revision: 1, entries: [catalogEntry], digest: "c".repeat(64) };
+  const ticks = "638000000000000000";
+  for (const proved of [true, false]) {
+    let stops = 0;
+    const launchPackaged = {
+      async running() { return undefined; },
+      async activate() { return { processId: 4242, processStartUtcTicks: ticks }; },
+      async inspect() { return { processId: 4242, processStartUtcTicks: ticks, packageFullName: fullName, packageFamily: family, packagePublisher: "CN=Microsoft", authenticode: { valid: true, publisher: "CN=Microsoft", signer: "ABCDEF" }, sessionId: "console", contained: true, elevated: false }; },
+      async windows() { return []; },
+      async stop() { stops += 1; },
+      async proveStopped() { return proved; },
+    };
+    const host = setupExtension({ launchCatalog: catalog, launchPackaged });
+    try {
+      const result = await host.tools.app_pilot_launch.execute("launch", { app: "notepad" }, undefined, undefined, host.ctx);
+      assert.equal(result.details.status, "blocked");
+      assert.equal(result.details.code, "LAUNCH_WINDOW_NOT_FOUND");
+      const delivery = proved ? "created-and-stopped" : "created-cleanup-uncertain";
+      assert.equal(result.details.launchDelivery, delivery);
+      const facts = launchRefusalFacts("LAUNCH_WINDOW_NOT_FOUND", delivery);
+      assert.ok(facts);
+      assert.equal(result.details.stage, facts.stage);
+      assert.ok(Object.values(LAUNCH_NEXT_ACTIONS).includes(result.details.nextAction));
+      assert.equal(result.details.nextAction, facts.nextAction);
+      const text = result.content[0].text;
+      if (proved) {
+        assert.match(text, /app_pilot_select_target/u);
+        assert.match(text, /Do not relaunch/u);
+      } else {
+        assert.match(text, /Do not retry launch/u);
+        assert.match(text, /Inspect app_pilot_report/u);
+      }
+      assert.doesNotMatch(text, /pid\s*\d+/iu, "the refusal text names no process id");
+      assert.doesNotMatch(text, /\d{17,20}/u, "the refusal text carries no start ticks");
+      assert.equal(stops, 1);
+    } finally { host.dispose(); }
+  }
 });
 
 test("a failed native capture reports the bounded stage and preserves the sealed plan for app_pilot_report", async () => {

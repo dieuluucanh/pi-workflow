@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "recordKind": "synthetic-sample",
+  "synthetic": true,
+  "redacted": true,
+  "trialId": "synthetic-sample-not-run-2026-12-28",
+  "trialKind": "existing-window",
+  "date": "2026-12-28",
+  "exactPrompt": "Synthetic sample only: use the synthetic token AP-SAMPLE-NOT-A-PASS once; no live trial occurred.",
+  "build": {
+    "head": "c52d46c9498caf9ad6ea994139fe6223ea76b452",
+    "packageVersion": "0.3.0-beta.1",
+    "sourceClosureSha256": "d548f1ef20c31bbf1bb4b42b4abfaf8d80bd8a207c3fcfac8adb4c818929d172"
+  },
+  "nativeArtifact": {
+    "helperExePath": "native/artifacts/win-x64/AppPilot.Helper.exe",
+    "helperExeSha256": "d0cf64ebf74f763249257511121afe78a13d8d6361f00313626f63b609b6328c",
+    "helperDllSha256": "b1ce6b03b90af134bfb3de47cdd1c8142bafed87ea1a6a3d9ad47298438f2765",
+    "nativeAssetsSha256": "00cf73d88c58ade6710b166d62b48b0bcfac4673aea2c23ceec463d78ad2799b",
+    "buildMetadataSha256": "03d0a96672f13203163ea6aa6a950e6ee778e919876e00131a075cd2c9a7fc62",
+    "manifestDigest": "32b07bbaf836b994484ee08617ac65185281c9e22bb95a3c93e378fa2f451ba6",
+    "manifestSchema": 3,
+    "sdk": "10.0.405",
+    "journalHost": "AppPilot.JournalHost.exe",
+    "manifestFileCount": 252
+  },
+  "target": {
+    "app": "notepad-fixture",
+    "edition": "packaged",
+    "disposable": true,
+    "processId": 0,
+    "processStartUtcTicks": "0",
+    "windowHandle": "0"
+  },
+  "document": {
+    "stateBefore": "empty",
+    "stateAfter": "unrecorded",
+    "emptyOrDirtyApproved": true,
+    "unsavedAfter": "unrecorded"
+  },
+  "receipts": [],
+  "claims": [],
+  "independentReadback": null,
+  "operatorActivity": {
+    "otherApp": "other-app-fixture",
+    "activeDuringAction": false,
+    "focusPreserved": null,
+    "evidence": "Synthetic inactive operator activity only; no live trial occurred."
+  },
+  "stopRetryEvents": [],
+  "cleanup": {
+    "helperProcessesLingering": 0,
+    "reservationReleased": false,
+    "clean": false
+  },
+  "verdict": "not-run",
+  "verdictReason": "No live trial occurred; this redacted synthetic sample is not run. Its build and nativeArtifact identity is preparation-time identity only, not a current bundle measurement or live-trial result. build.sourceClosureSha256 is a deterministic files[] source-closure digest, not a git diff HEAD --binary hash."
+}

@@ -595,17 +595,37 @@ internal static class SemanticWorkerHost
             if (waited is null) return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", waitError ?? "LOCAL_UI_UNAVAILABLE", Receipt(request));
             return Ok(request, "LOCAL_SEMANTIC_WAIT_VERIFIED", waited);
         }
-        var result = RunUia(() => ExecuteResolvedNodeAction(request, now), out var error);
+        bool[] dispatched = { false };
+        var result = RunUia(() => ExecuteResolvedNodeAction(request, now, dispatched), out var error);
         if (result is null)
         {
-            // A timed-out write may have reached UIA: never report success and never replay.
-            string code = error == "LOCAL_UI_TIMEOUT" && request.Command is "set-value" or "invoke" or "toggle" or "select" or "expand-collapse" or "scroll"
-                ? "LOCAL_SEMANTIC_ACTION_UNCERTAIN" : (error ?? "LOCAL_UI_UNAVAILABLE");
-            return new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, "error", code, Receipt(request));
+            var (status, code) = ClassifyRunFailure(dispatched[0], request.Command, error);
+            return status == "denied"
+                ? Refuse(request.Session, request.Owner, request.Sequence, request.Command, code)
+                : new(LocalSemanticProtocol.Version, request.Session, request.Owner, request.Sequence, request.Command, request.Method, status, code, Receipt(request));
         }
         if (!result.Dispatched && result.Refusal is not null)
             return Refuse(request.Session, request.Owner, request.Sequence, request.Command, result.Refusal);
         return Ok(request, result.Code, result.Payload);
+    }
+
+    /// <summary>
+    /// Classifies a null <see cref="RunUia{T}"/> result. A failure before any pattern call
+    /// is a refusal with no effect, not an uncertain delivery; only an exception after
+    /// dispatch may be uncertain. A timed-out write is always uncertain, even before the
+    /// dispatch flag is set: <see cref="RunUia{T}"/> abandons a still-running thread on
+    /// timeout and that thread can still reach a pattern call afterwards. A timeout of a
+    /// read is not a refusal either (nothing was written, but the thread may still be
+    /// running), so it stays an error. Unbounded or empty error text cannot be reported
+    /// verbatim and is not evidence that anything reached UIA.
+    /// </summary>
+    internal static (string Status, string Code) ClassifyRunFailure(bool dispatched, string command, string? error)
+    {
+        if (!LocalSemanticProtocol.Text(error, 64)) return ("error", "LOCAL_UI_UNAVAILABLE");
+        if (error == "LOCAL_UI_TIMEOUT" && command is "invoke" or "toggle" or "select" or "expand-collapse" or "set-value" or "scroll")
+            return ("error", "LOCAL_SEMANTIC_ACTION_UNCERTAIN");
+        if (!dispatched && error != "LOCAL_UI_TIMEOUT") return ("denied", error!);
+        return ("error", error!);
     }
 
     internal sealed record ActionOutcome(bool Dispatched, string? Refusal, string Code, object? Payload);
@@ -642,8 +662,11 @@ internal static class SemanticWorkerHost
             if (matches.Count == 0) throw new InvalidOperationException("LOCAL_NODE_STALE");
             if (matches.Count > 1) throw new InvalidOperationException("LOCAL_NODE_AMBIGUOUS");
             var node = matches[0];
-            string zero = new('0', 64);
-            if (!IsDiscover(request.DocumentRef) && request.DocumentRef != zero && node.Dto.DocumentRef != request.DocumentRef) throw new InvalidOperationException("LOCAL_DOCUMENT_IDENTITY_CHANGED");
+            // NodeRef is a digest over the exact window, document, tab, ancestry, runtime,
+            // control type and depth, and it matched exactly once above. Window chrome
+            // (menu bar, toolbar, tab strip) legitimately has a different document identity
+            // than the primary editor the lease was opened on, so the editor-level request
+            // document must not reject an otherwise exact node match.
             if (tree.ModalPresent && !node.InsideModal && node.Dto.NodeRef != tree.ModalRef) throw new InvalidOperationException("LOCAL_MODAL_PRESENT");
             return (tree, node);
         }
@@ -652,7 +675,7 @@ internal static class SemanticWorkerHost
         return (tree, tree.Nodes[0]);
     }
 
-    private static ActionOutcome ExecuteResolvedNodeAction(LocalSemanticRequest request, long now)
+    private static ActionOutcome ExecuteResolvedNodeAction(LocalSemanticRequest request, long now, bool[] dispatched)
     {
         if (request.Command == "read")
         {
@@ -672,6 +695,9 @@ internal static class SemanticWorkerHost
         var element = node.Element;
         var info = element.Current;
         if (!info.IsEnabled && request.Command is not "read") return RefuseAction("LOCAL_CONTROL_DISABLED");
+        // From here a pattern call may have reached the provider: an exception is
+        // uncertain delivery. Refusals returned before this point stay non-effects.
+        if (request.Command is "invoke" or "toggle" or "select" or "expand-collapse" or "set-value" or "scroll") dispatched[0] = true;
         switch (request.Command)
         {
             case "invoke":

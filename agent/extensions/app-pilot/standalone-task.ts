@@ -325,6 +325,9 @@ function canonicalSetTextPayload(input: InputIntent): string {
   return JSON.stringify({ operation: "setText", text: input.text });
 }
 
+// A node-addressed click is a semantic intent, not a canonical operation: the host
+// resolves it to one closed UIA pattern before canonicalization. A coordinate click is
+// ordinary native input, so `click` is deliberately absent from this set.
 const SEMANTIC_NODE_ACTIONS = new Set(["invoke", "toggle", "select", "expand", "collapse", "setValue"]);
 function canonicalSemanticPayload(input: InputIntent): string {
   if (!SEMANTIC_NODE_ACTIONS.has(input.action) && input.action !== "scroll") throw new TypeError("invalid semantic action");
@@ -340,6 +343,9 @@ function canonicalSemanticPayload(input: InputIntent): string {
 export function canonicalEffectAction(plan: AppPilotSealedPlan, effect: AppPilotEffect, operation: string, stepId: string, input?: InputIntent): string | undefined {
   if (effect === "capture" && operation === "capture") return `capture:${plan.destination.provider}/${plan.destination.model}`;
   if (!input || input.action !== operation) return undefined;
+  // The host resolves the click intent; the canonicalizer only ever sees the concrete
+  // operation. A node-addressed click has no canonical action of its own.
+  if (operation === "click" && input.nodeId !== undefined) return undefined;
   try {
     const semantic = SEMANTIC_NODE_ACTIONS.has(operation) || (operation === "scroll" && typeof input.nodeId === "string");
     const payloadDigest = sha256(semantic ? canonicalSemanticPayload(input) : operation === "setText" ? canonicalSetTextPayload(input) : canonicalWindowsInputPayload(input));

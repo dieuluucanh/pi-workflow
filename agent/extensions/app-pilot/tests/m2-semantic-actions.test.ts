@@ -12,7 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { createExperimentalTestRouteAuthority } from "../execution-route.ts";
 import { sealAppPilotPlan, APP_PILOT_CONTRACT_VERSION } from "../contracts.ts";
-import { createAppPilotExtensionForTest } from "../index.ts";
+import { classifyClickRoute, createAppPilotExtensionForTest, resolveClickSemantics } from "../index.ts";
+import { canonicalEffectAction } from "../standalone-task.ts";
 import { LocalUiaBackend, type LocalSemanticNode, type LocalSemanticObservation, type LocalUiaExecutionPort, type LocalUiaPortRequest } from "../local-uia-backend.ts";
 import { targetIdentityOf, type LocalSemanticTarget } from "../local-protocol.ts";
 import type { ReservationDriver, ReservationGrant, ReservationTarget } from "../target-reservation.ts";
@@ -49,7 +50,7 @@ function makeNode(name: string, overrides: Partial<MutableNode> = {}): MutableNo
 
 function semanticPort() {
   const state = {
-    sceneRevision: SCENE_A, nodes: [] as MutableNode[], calls: [] as string[], dispatched: 0,
+    sceneRevision: SCENE_A, nodes: [] as MutableNode[], calls: [] as string[], expandActions: [] as string[], dispatched: 0,
     modalPresent: false, truncated: false, failTimeout: false, revertSetValue: false, duplicateSelect: false, noEffect: false,
     documentRef: DOC_REF, controlRef: CONTROL_REF, observedAt: Date.now(), expiresAt: Date.now() + 60_000,
     leaseId: "", leaseGeneration: 1, actionDigest: "",
@@ -115,7 +116,7 @@ function semanticPort() {
       return { dispatched: true, verified: true, postcondition: "verified" as const, nodeRef: input.nodeRef, sceneRevision: state.sceneRevision };
     },
     async expandCollapse(input) {
-      state.calls.push("expand-collapse"); state.dispatched += 1;
+      state.calls.push("expand-collapse"); if (input.expandAction) state.expandActions.push(input.expandAction); state.dispatched += 1;
       const item = state.nodes.find((candidate) => candidate.nodeRef === input.nodeRef);
       if (!item) return { dispatched: false, verified: false, postcondition: "failed" as const, code: "LOCAL_NODE_STALE" };
       item.expandState = input.expandAction === "collapse" ? "collapsed" : "expanded";
@@ -162,6 +163,7 @@ function seedFixture(state: ReturnType<typeof semanticPort>["state"]) {
     makeNode("Duplicate action", { nodeRef: ref("duplicate-a") }),
     makeNode("Duplicate action", { nodeRef: ref("duplicate-b") }),
     makeNode("Scrollable list", { controlType: "ControlType.List", role: "list", patterns: ["scroll", "selection"] }),
+    makeNode("Fixture text", { controlType: "ControlType.Text", role: "text", patterns: ["text"] }),
   );
   return state;
 }
@@ -175,7 +177,7 @@ test("backend performs closed semantic actions by node ref with fresh read-back 
   assert.equal(observed.ok, true, observed.ok ? "" : observed.code);
   if (!observed.ok) return;
   assert.equal(observed.value.sceneRevision, SCENE_A);
-  assert.equal(observed.value.nodes?.length, 11);
+  assert.equal(observed.value.nodes?.length, 12);
   const password = observed.value.nodes?.find((node) => node.password);
   assert.ok(password);
   assert.equal(password?.value, undefined, "password value text is redacted/omitted");
@@ -407,7 +409,7 @@ function mockDriver(events: string[] = []): ReservationDriver {
   };
 }
 
-function setupHost() {
+function setupHost(options: { declineForeground?: boolean; now?: () => number } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "app-pilot-m2-"));
   const agentDir = path.join(root, "agent");
   const settingsPaths = { global: path.join(agentDir, "settings.json"), project: path.join(root, "project", ".pi", "settings.json") };
@@ -425,7 +427,7 @@ function setupHost() {
     hasUI: true, cwd: "C:/project", model: { provider: "provider-a", id: "vision-a", input: ["text", "image"] },
     modelRegistry: { getApiKeyForProvider: async () => "test-auth" }, signal: undefined,
     sessionManager: { getSessionId: () => "session-m2", getCwd: () => "C:/project", getBranchId: () => "branch-a", getRuntimeEpoch: () => "1", getEntries: () => [] },
-    ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return true; }, async select(_q: string, labels: string[]) { return labels[0]; }, notify(message: string) { this.notices.push(message); } },
+    ui: { prompts: [] as any[], notices: [] as string[], async confirm(title: string, message: string) { this.prompts.push({ title, message }); return options.declineForeground && /foreground takeover approval/u.test(title) ? false : true; }, async select(_q: string, labels: string[]) { return labels[0]; }, notify(message: string) { this.notices.push(message); } },
   };
   const extension = createAppPilotExtensionForTest({
     settingsPaths, helperPath, executableDigest: "a".repeat(64), nativeAssetManifestDigest: "a".repeat(64),
@@ -434,6 +436,7 @@ function setupHost() {
     spawnProcess: (() => { counters.spawns += 1; throw new Error("foreground helper must not spawn for background semantic actions"); }) as never,
     humanUI: { hasUI: true, async confirm(prompt: any) { return ctx.ui.confirm(prompt.title, prompt.message); } },
     attachProbe: async () => [target], targetProbe: async () => [target],
+    ...(options.now ? { now: options.now } : {}),
   });
   extension({ registerTool(tool: any) { tools[tool.name] = tool; }, registerCommand(name: string, value: any) { commands[name] = value; }, on() {}, appendEntry() {} } as never);
   return { root, tools, ctx, counters, fake, dispose() { rmSync(root, { recursive: true, force: true }); } };
@@ -503,6 +506,119 @@ test("model-facing observe returns node ids with bounded labels/states/patterns/
   } finally { host.dispose(); }
 });
 
+test("a node-addressed click resolves one closed UIA pattern and patternless controls refuse", () => {
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.MenuItem", patterns: ["invoke", "expand-collapse"], expandState: "collapsed" }), { ok: true, action: "expand" });
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.MenuItem", patterns: ["invoke", "expand-collapse"], expandState: "expanded" }), { ok: true, action: "collapse" });
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.TreeItem", patterns: ["selection-item", "expand-collapse"], expandState: "collapsed" }), { ok: true, action: "expand" });
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.Button", patterns: ["invoke", "expand-collapse"], expandState: "collapsed" }), { ok: true, action: "invoke" });
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.TabItem", patterns: ["selection-item"] }), { ok: true, action: "select" });
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.CheckBox", patterns: ["toggle"] }), { ok: true, action: "toggle" });
+  assert.deepEqual(resolveClickSemantics({ controlType: "ControlType.Pane", patterns: ["expand-collapse"], expandState: "collapsed" }), { ok: true, action: "expand" });
+  const refused = resolveClickSemantics({ controlType: "ControlType.Text", patterns: ["text"] });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) assert.equal(refused.code, "BACKGROUND_CLICK_PATTERN_UNSUPPORTED");
+});
+
+test("click routing matrix: one documented decision from the observed control and the view kind", () => {
+  const localSemanticViews = new Map([
+    ["patterned-view", { nodes: new Map([["patterned-node", { controlType: "ControlType.Button", patterns: ["invoke"] }]]) }],
+    ["patternless-view", { nodes: new Map([["patternless-node", { controlType: "ControlType.Text", patterns: ["text"] }]]) }],
+    ["removed-view", { nodes: new Map<string, { controlType: string; patterns: string[] }>() }],
+  ]);
+  const approvedViews = new Map([["approved-view", {}]]);
+  const route = (params: Record<string, unknown>) => classifyClickRoute(params, { localSemanticViews, approvedViews });
+
+  assert.equal(route({ action: "click", viewId: "patterned-view", nodeId: "patterned-node" }), "background", "patterned semantic node stays background");
+  assert.equal(route({ action: "click", viewId: "patternless-view", nodeId: "patternless-node" }), "foreground", "patternless semantic node offers the explicit foreground pointer path");
+  assert.equal(route({ action: "click", viewId: "removed-view", nodeId: "gone-node" }), "background", "a removed node stays background so the semantic block owns LOCAL_NODE_STALE");
+  assert.equal(route({ action: "click", viewId: "approved-view", nodeId: "some-node" }), "foreground", "an approved non-semantic view bridges to the foreground path");
+  assert.equal(route({ action: "click", viewId: "unknown-view", nodeId: "some-node" }), "background", "an unknown view stays background so the semantic block owns REFRESH_REQUIRED");
+  assert.equal(route({ action: "click", nodeId: "patterned-node" }), "background", "no viewId is not a foreground decision");
+  assert.equal(route({ action: "click", viewId: "patterned-view" }), undefined, "no nodeId is not a node-addressed click");
+});
+
+test("model-facing click on a node runs the control's UIA pattern in the background, never the foreground pointer", async () => {
+  const host = setupHost();
+  try {
+    assert.equal((await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx)).details.status, "ok");
+    const saveView = await host.tools.app_pilot_observe.execute("observe", { query: "save" }, undefined, undefined, host.ctx);
+    assert.equal(saveView.details.status, "ok", saveView.content[0].text);
+    const invoked = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: saveView.details.viewId, nodeId: ref("Save") }, undefined, undefined, host.ctx);
+    assert.equal(invoked.details.status, "ok", invoked.content[0].text);
+    assert.equal(invoked.details.mode, "background-uia");
+    assert.equal(invoked.details.needsForegroundApproval, false);
+    assert.equal(invoked.details.verified, true);
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 1);
+    assert.equal(host.counters.spawns, 0, "a node click never starts the foreground helper");
+
+    // A menu-like expandable node resolves to expand/collapse, not invoke.
+    const expanderView = await host.tools.app_pilot_observe.execute("observe", { query: "details" }, undefined, undefined, host.ctx);
+    assert.equal(expanderView.details.status, "ok", expanderView.content[0].text);
+    const expanded = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: expanderView.details.viewId, nodeId: ref("Details expander") }, undefined, undefined, host.ctx);
+    assert.equal(expanded.details.status, "ok", expanded.content[0].text);
+    assert.equal(host.fake.node("Details expander").expandState, "expanded");
+    assert.equal(host.fake.state.calls.filter((call) => call === "expand-collapse").length, 1);
+    assert.equal(host.counters.spawns, 0);
+  } finally { host.dispose(); }
+});
+
+test("patterned node click stays on the background UIA route and reports the resolved operation", async () => {
+  const host = setupHost();
+  try {
+    assert.equal((await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx)).details.status, "ok");
+    const observed = await host.tools.app_pilot_observe.execute("observe", { query: "save" }, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    const clicked = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: observed.details.viewId, nodeId: ref("Save") }, undefined, undefined, host.ctx);
+    assert.equal(clicked.details.status, "ok", clicked.content[0].text);
+    assert.equal(clicked.details.operation, "invoke");
+    assert.equal(clicked.details.requestedAction, "click");
+    assert.equal(clicked.details.mode, "background-uia");
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 1);
+    assert.equal(host.counters.spawns, 0);
+  } finally { host.dispose(); }
+});
+
+test("patternless node click reaches the foreground path and a declined takeover refuses before any semantic dispatch", async () => {
+  let hostNow = Date.now();
+  const host = setupHost({ declineForeground: true, now: () => hostNow });
+  try {
+    assert.equal((await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx)).details.status, "ok");
+    const observed = await host.tools.app_pilot_observe.execute("observe", { query: "fixture text" }, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    // Expire the derived 5-minute foreground lease while the 15-minute grant stays live, so the
+    // patternless click must ask for a fresh takeover lease and the human declines it.
+    hostNow += 6 * 60_000;
+    const clicked = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: observed.details.viewId, nodeId: ref("Fixture text") }, undefined, undefined, host.ctx);
+    assert.equal(clicked.details.status, "blocked", clicked.content[0].text);
+    assert.equal(clicked.details.code, "FOREGROUND_APPROVAL_DENIED");
+    assert.equal(clicked.details.mode, "foreground-takeover");
+    assert.equal(clicked.details.needsForegroundApproval, true);
+    assert.notEqual(clicked.details.code, "FOREGROUND_APPROVAL_REQUIRED");
+    assert.equal(host.fake.state.calls.filter((call) => call === "reserve").length, 0, "no semantic reservation");
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 0, "no semantic invoke");
+    assert.equal(host.counters.spawns, 0, "the lease is withheld, so the foreground spawn fake is never reached");
+  } finally { host.dispose(); }
+});
+
+test("a node removed from the semantic view refuses LOCAL_NODE_STALE with zero reservations", async () => {
+  const host = setupHost();
+  try {
+    assert.equal((await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx)).details.status, "ok");
+    const first = await host.tools.app_pilot_observe.execute("observe", { query: "save" }, undefined, undefined, host.ctx);
+    assert.equal(first.details.status, "ok", first.content[0].text);
+    const removedRef = ref("Save");
+    host.fake.state.nodes.splice(host.fake.state.nodes.findIndex((node) => node.name === "Save"), 1);
+    const fresh = await host.tools.app_pilot_observe.execute("observe", {}, undefined, undefined, host.ctx);
+    assert.equal(fresh.details.status, "ok", fresh.content[0].text);
+    assert.equal(fresh.details.observation.nodes.some((node: LocalSemanticNode) => node.nodeRef === removedRef), false);
+    const reservesBefore = host.fake.state.calls.filter((call) => call === "reserve").length;
+    const clicked = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: fresh.details.viewId, nodeId: removedRef }, undefined, undefined, host.ctx);
+    assert.equal(clicked.details.status, "blocked", clicked.content[0].text);
+    assert.equal(clicked.details.code, "LOCAL_NODE_STALE");
+    assert.equal(host.fake.state.calls.filter((call) => call === "reserve").length, reservesBefore, "no reservation for a removed node");
+  } finally { host.dispose(); }
+});
+
 test("model-facing setValue verifies the full value and refuses password nodes without disclosure", async () => {
   const host = setupHost();
   try {
@@ -522,5 +638,128 @@ test("model-facing setValue verifies the full value and refuses password nodes w
     assert.equal(passwordSet.details.code, "LOCAL_EDITOR_PASSWORD_PROTECTED");
     assert.equal(host.fake.state.calls.filter((call) => call === "set-value").length, 1, "refused password setValue never dispatches or replays");
     assert.equal(host.counters.spawns, 0);
+  } finally { host.dispose(); }
+});
+
+/* ------------------------------------------------------------------ */
+/* Sealed-plan consistency: approve operation A, dispatch operation A  */
+/* ------------------------------------------------------------------ */
+
+async function sealAndStart(host: ReturnType<typeof setupHost>, actions: string[]) {
+  const selected = await host.tools.app_pilot_select_target.execute("select", { app: "notepad" }, undefined, undefined, host.ctx);
+  assert.equal(selected.details.status, "ok", selected.content[0].text);
+  const sealed = await host.tools.app_pilot_plan.execute("plan", {
+    plan: { goal: `Exercise ${actions.join(" ")}`, steps: [{ description: `Observe then ${actions.join(" ")}`, actions, postcondition: "the effect is visible" }] },
+    approve: false,
+  }, undefined, undefined, host.ctx);
+  assert.equal(sealed.details.code, "APPROVAL_REQUIRED", sealed.content[0].text);
+  const sealedPayload = JSON.parse(sealed.content[0].text);
+  assert.equal(sealedPayload.requiresApproval, true);
+  const plan = sealedPayload.plan;
+  const stepId = plan.steps[0].stepId;
+  assert.equal(stepId, "step-1");
+  const approved = await host.tools.app_pilot_plan.execute("plan", { approve: true }, undefined, undefined, host.ctx);
+  assert.equal(approved.details.code, "running", approved.content[0].text);
+  return { plan, stepId: stepId as string };
+}
+
+async function lastReceipt(host: ReturnType<typeof setupHost>, code?: string) {
+  const report = await host.tools.app_pilot_report.execute("report", {}, undefined, undefined, host.ctx);
+  const receipts = JSON.parse(report.content[0].text).report.receipts;
+  return code ? [...receipts].reverse().find((receipt: any) => receipt.code === code) : receipts.at(-1);
+}
+
+test("sealed plan: a node click is persisted and dispatched as the resolved invoke operation", async () => {
+  const host = setupHost();
+  try {
+    const { plan, stepId } = await sealAndStart(host, ["observe", "click", "invoke"]);
+    const observed = await host.tools.app_pilot_observe.execute("observe", { query: "save" }, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    const nodeId = ref("Save");
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "native-action", operation: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(proposed.details.code, "EFFECT_PROPOSED", proposed.content[0].text);
+    const expected = canonicalEffectAction(plan, "native-action", "invoke", stepId, { action: "invoke", nodeId });
+    assert.ok(expected);
+    const proposalReceipt = await lastReceipt(host);
+    assert.equal(proposalReceipt.operation, "invoke", "the proposal is persisted for the resolved operation, not the click intent");
+    assert.equal(proposalReceipt.exactAction, expected, "the persisted exact action is the invoke canonical");
+
+    const input = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(input.details.status, "ok", input.content[0].text);
+    assert.equal(input.details.operation, "invoke", "the response names the resolved operation");
+    assert.equal(input.details.requestedAction, "click", "the click survives only as intent metadata");
+    const dispatchedReceipt = await lastReceipt(host, "SEMANTIC_ACTION_VERIFIED");
+    assert.equal(dispatchedReceipt.operation, "invoke", "the dispatched receipt names the resolved operation");
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 1);
+    assert.equal(host.fake.state.calls.filter((call) => /click|pointer|move|drag/u.test(call)).length, 0, "no pointer/click call was made");
+  } finally { host.dispose(); }
+});
+
+test("sealed plan: an expander node click persists expand and dispatches an expand-collapse request", async () => {
+  const host = setupHost();
+  try {
+    const { plan, stepId } = await sealAndStart(host, ["observe", "click", "expand"]);
+    const observed = await host.tools.app_pilot_observe.execute("observe", { query: "details" }, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    const nodeId = ref("Details expander");
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "native-action", operation: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(proposed.details.code, "EFFECT_PROPOSED", proposed.content[0].text);
+    const expected = canonicalEffectAction(plan, "native-action", "expand", stepId, { action: "expand", nodeId });
+    assert.ok(expected);
+    const proposalReceipt = await lastReceipt(host);
+    assert.equal(proposalReceipt.operation, "expand");
+    assert.equal(proposalReceipt.exactAction, expected);
+
+    const input = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(input.details.status, "ok", input.content[0].text);
+    assert.equal(input.details.operation, "expand");
+    assert.equal(input.details.requestedAction, "click");
+    assert.deepEqual(host.fake.state.expandActions, ["expand"], "the dispatched expand-collapse request agrees with the persisted action");
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 0);
+  } finally { host.dispose(); }
+});
+
+test("sealed plan: a step that only authorizes observe and click refuses a resolved invoke with OPERATION_OUTSIDE_STEP before reserve or dispatch", async () => {
+  const host = setupHost();
+  try {
+    const { stepId } = await sealAndStart(host, ["observe", "click"]);
+    const observed = await host.tools.app_pilot_observe.execute("observe", { query: "save" }, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    const nodeId = ref("Save");
+    const reservesBefore = host.fake.state.calls.filter((call) => call === "reserve").length;
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "native-action", operation: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(proposed.details.code, "OPERATION_OUTSIDE_STEP", proposed.content[0].text);
+    const input = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(input.details.status, "blocked", input.content[0].text);
+    assert.equal(input.details.code, "OPERATION_OUTSIDE_STEP", `step ${stepId} authorizes click but not the resolved invoke`);
+    assert.equal(host.fake.state.calls.filter((call) => call === "reserve").length, reservesBefore, "no reservation was attempted");
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 0, "no dispatch was attempted");
+  } finally { host.dispose(); }
+});
+
+test("sealed plan: the literal observe+invoke step refuses a click intent at the view-source pre-check before reserve or dispatch", async () => {
+  // Fallback evidence note for plan step 6: the literal positive seals a step with
+  // ["observe","invoke"] and then clicks. That cannot reach gateEffect: the input path's
+  // existing view-source pre-check is keyed on the requested action, so it refuses the
+  // click intent first with PLAN_STEP_VIEW_SOURCE_MISSING (not OPERATION_OUTSIDE_STEP).
+  // The resolved-operation ceiling is covered by the ["observe","click"] test above.
+  // No check was weakened and no production code was changed.
+  const host = setupHost();
+  try {
+    const { stepId } = await sealAndStart(host, ["observe", "invoke"]);
+    const observed = await host.tools.app_pilot_observe.execute("observe", { query: "save" }, undefined, undefined, host.ctx);
+    assert.equal(observed.details.status, "ok", observed.content[0].text);
+    const nodeId = ref("Save");
+    const proposed = await host.tools.app_pilot_propose.execute("propose", { effect: "native-action", operation: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(proposed.details.code, "EFFECT_PROPOSED", proposed.content[0].text);
+    const proposalReceipt = await lastReceipt(host);
+    assert.equal(proposalReceipt.operation, "invoke", `step ${stepId} authorizes the resolved invoke`);
+    const reservesBefore = host.fake.state.calls.filter((call) => call === "reserve").length;
+    const input = await host.tools.app_pilot_input.execute("input", { action: "click", viewId: observed.details.viewId, nodeId }, undefined, undefined, host.ctx);
+    assert.equal(input.details.status, "blocked", input.content[0].text);
+    assert.equal(input.details.code, "PLAN_STEP_VIEW_SOURCE_MISSING");
+    assert.equal(input.content[0].text, "AppPilot input click blocked [PLAN_STEP_VIEW_SOURCE_MISSING]: this semantic action requires the action and observe in the same approved step.");
+    assert.equal(host.fake.state.calls.filter((call) => call === "reserve").length, reservesBefore, "no reservation was attempted");
+    assert.equal(host.fake.state.calls.filter((call) => call === "invoke").length, 0, "no dispatch was attempted");
   } finally { host.dispose(); }
 });
