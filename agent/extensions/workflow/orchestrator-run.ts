@@ -554,6 +554,14 @@ export interface OrchestratorRunLineage {
 }
 
 /** Set on a successor run created to recover work from a sealed run. */
+export interface OrchestratorObligationRosterEntry {
+  sourceRunId: string;
+  sourceRef: string;
+  text: string;
+  outcome: "accepted" | "undone" | "verification_only";
+  requiredItemIds: string[];
+}
+
 export interface OrchestratorRunRecoveredFrom {
   runId: string;
   ref: string;
@@ -719,6 +727,8 @@ export interface OrchestratorRun {
   phaseUnsupported?: string;
   /** Set on a successor run created by linked recovery. */
   recoveredFrom?: OrchestratorRunRecoveredFrom;
+  /** Full original obligation roster preserved across linked recovery. */
+  obligationRoster?: OrchestratorObligationRosterEntry[];
   /** A durable USER pause of parent work, separate from holds/stop/cap. */
   userPause?: OrchestratorRunUserPause;
   createdAt: number;
@@ -3126,6 +3136,8 @@ export type RecoveryResult =
 
 const RECOVERY_TEXT_MAX = 4_000;
 
+export const ORCHESTRATOR_OBLIGATION_ROSTER_LIMIT = 200;
+
 function recoveryRow(
   run: OrchestratorRun,
   source: OrchestratorRunRow,
@@ -3294,38 +3306,105 @@ export function createSuccessorRunForRecovery(
     };
   }
   const at = input.now ?? Date.now();
+  const steps = sourceRun.rows.map((sourceRow) => {
+    const selected = sourceRow.ref === checked.row.ref;
+    const criteria = sourceRow.acceptance.items.map((item) => ({
+      id: item.id,
+      text: item.text,
+      ...(item.check ? { check: item.check } : {}),
+    }));
+    return {
+      text: selected
+        ? `[recovery ${sourceRun.runId}/${sourceRow.ref}] ${checked.remainingWork}`
+        : `[verification-only ${sourceRun.runId}/${sourceRow.ref}] Revalidate ${sourceRow.text}`,
+      ...(sourceRow.workspaceId ? { workspace: sourceRow.workspaceId } : {}),
+      ...(sourceRow.contract.hardConstraints.length > 0
+        ? { hardConstraints: sourceRow.contract.hardConstraints }
+        : {}),
+      ...(sourceRow.contract.forbiddenTools.length > 0
+        ? { forbiddenTools: sourceRow.contract.forbiddenTools }
+        : {}),
+      ...(sourceRow.contract.shellQuarantine ? { shellQuarantine: true } : {}),
+      ...(sourceRow.contract.commitPolicy
+        ? { commitPolicy: sourceRow.contract.commitPolicy }
+        : {}),
+      ...(criteria.length > 0 ? { acceptance: criteria } : {}),
+      ...(sourceRow.dependsOn && sourceRow.dependsOn.length > 0
+        ? { dependsOn: sourceRow.dependsOn }
+        : {}),
+    };
+  });
   const successor = createOrchestratorRun({
     title: `${sourceRun.title} (recovery)`,
     ...(sourceRun.planPath ? { planPath: sourceRun.planPath } : {}),
-    steps: [
-      { text: `[recovery ${sourceRun.runId}/${checked.row.ref}] ${checked.remainingWork}` },
-    ],
+    steps,
     ...(sourceRun.workspaces ? { workspaces: sourceRun.workspaces } : {}),
     now: at,
   });
-  const row = recoveryRow(
-    successor,
-    checked.row,
-    checked.remainingWork,
-    at,
-    sourceRun.runId,
-  );
-  row.ref = "1";
+  let selectedRow: OrchestratorRunRow | undefined;
+  const rows = successor.rows.map((createdRow, index) => {
+    const sourceRow = sourceRun.rows[index];
+    if (!sourceRow) return createdRow;
+    const selected = sourceRow.ref === checked.row.ref;
+    const sourceAuthority = rowAuthority(sourceRow);
+    const logicalId =
+      sourceRow.lineage?.logicalId ?? `logical-${sourceRun.runId}-${sourceRow.ref}`;
+    const lineage = {
+      logicalId,
+      source: {
+        runId: sourceRun.runId,
+        ref: sourceRow.ref,
+        attemptId: latestAttempt(sourceRow)?.attemptId ?? null,
+        revision: sourceRow.revision,
+        kind: (sourceAuthority === "accepted" ? "accepted" : "undone") as "accepted" | "undone",
+      },
+      observedRounds: (sourceRow.lineage?.observedRounds ?? 0) + sourceRow.attempts.length,
+      unknownHistory:
+        sourceRow.attemptsUnknown === true || sourceRow.lineage?.unknownHistory === true,
+      recoveredAt: at,
+    };
+    const row: OrchestratorRunRow = { ...createdRow, lineage };
+    if (selected) selectedRow = row;
+    return row;
+  });
+  if (!selectedRow) {
+    return {
+      ok: false,
+      code: "unknown_source",
+      reason: "The source row could not be preserved in the recovery roster.",
+    };
+  }
+  const obligationRoster: OrchestratorObligationRosterEntry[] = sourceRun.rows.map((sourceRow) => {
+    const authority = rowAuthority(sourceRow);
+    return {
+      sourceRunId: sourceRun.runId,
+      sourceRef: sourceRow.ref,
+      text: sourceRow.text,
+      outcome:
+        sourceRow.ref === checked.row.ref
+          ? "undone"
+          : authority === "accepted"
+            ? "accepted"
+            : "verification_only",
+      requiredItemIds: sourceRow.acceptance.items.map((item) => item.id),
+    };
+  });
   const run = touch(
     successor,
     {
-      rows: [row],
+      rows,
+      obligationRoster,
       recoveredFrom: {
         runId: sourceRun.runId,
         ref: checked.row.ref,
         attemptId: latestAttempt(checked.row)?.attemptId ?? null,
         revision: checked.row.revision,
-        logicalId: row.lineage?.logicalId ?? `logical-${sourceRun.runId}-${checked.row.ref}`,
+        logicalId: selectedRow.lineage?.logicalId ?? `logical-${sourceRun.runId}-${checked.row.ref}`,
       },
     },
     at,
   );
-  return { ok: true, run, row };
+  return { ok: true, run, row: selectedRow };
 }
 
 /**
@@ -3357,6 +3436,35 @@ export function workspaceForRow(
   }
   if (!row?.cwd) return undefined;
   return run.workspaces?.find((workspace) => workspace.root === row.cwd);
+}
+
+export function validateObligationRosterCoverage(run: OrchestratorRun):
+  | { ok: true }
+  | { ok: false; reason: string } {
+  if (!run.obligationRoster) return { ok: true };
+  for (const entry of run.obligationRoster) {
+    const matches = run.rows.filter(
+      (row) =>
+        row.lineage?.source?.runId === entry.sourceRunId &&
+        row.lineage?.source?.ref === entry.sourceRef,
+    );
+    if (matches.length !== 1) {
+      return {
+        ok: false,
+        reason: `original obligation ${entry.sourceRunId}/${entry.sourceRef} is not represented exactly once in the current roster`,
+      };
+    }
+    const ids = new Set(matches[0]!.acceptance.items.map((item) => item.id));
+    for (const id of entry.requiredItemIds) {
+      if (!ids.has(id)) {
+        return {
+          ok: false,
+          reason: `original obligation ${entry.sourceRunId}/${entry.sourceRef} is missing required check ${id}`,
+        };
+      }
+    }
+  }
+  return { ok: true };
 }
 
 export function runRow(run: OrchestratorRun, ref: string): OrchestratorRunRow | undefined {
@@ -5069,6 +5177,30 @@ function restoreOrchestratorRunValue(
   const stopReceipt =
     phase === "cancelled" ? restoreStopReceipt(record.stopReceipt, runId) : undefined;
   const recoveredFrom = restoreRecoveredFrom(record.recoveredFrom);
+  let obligationRoster: OrchestratorObligationRosterEntry[] | undefined;
+  if (record.obligationRoster !== undefined) {
+    if (!Array.isArray(record.obligationRoster) || record.obligationRoster.length > 200) return undefined;
+    obligationRoster = [];
+    for (const entry of record.obligationRoster) {
+      if (!entry || typeof entry !== "object") return undefined;
+      const value = entry as Partial<OrchestratorObligationRosterEntry>;
+      if (
+        typeof value.sourceRunId !== "string" ||
+        typeof value.sourceRef !== "string" ||
+        typeof value.text !== "string" ||
+        (value.outcome !== "accepted" && value.outcome !== "undone" && value.outcome !== "verification_only") ||
+        !Array.isArray(value.requiredItemIds) ||
+        !value.requiredItemIds.every((id) => typeof id === "string")
+      ) return undefined;
+      obligationRoster.push({
+        sourceRunId: value.sourceRunId,
+        sourceRef: value.sourceRef,
+        text: value.text,
+        outcome: value.outcome,
+        requiredItemIds: [...value.requiredItemIds],
+      });
+    }
+  }
   const userPause =
     phase === "paused" ? restoreUserPause(record.userPause) : undefined;
   return migrateRunToV9({
@@ -5091,6 +5223,7 @@ function restoreOrchestratorRunValue(
       ? { phaseUnsupported: restoredPhase.unsupportedPhase }
       : {}),
     ...(recoveredFrom ? { recoveredFrom } : {}),
+    ...(obligationRoster ? { obligationRoster } : {}),
     ...(userPause ? { userPause } : {}),
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : Date.now(),

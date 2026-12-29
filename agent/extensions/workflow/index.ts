@@ -405,6 +405,7 @@ import {
   createSuccessorRunForRecovery,
   recordStopRecheck,
   restoreOrchestratorRunOutcome,
+  validateObligationRosterCoverage,
   rowActionRefusal,
   rowAuthority,
   runAcceptsNewStart,
@@ -26395,21 +26396,24 @@ export default function workflowExtension(
       const result = createSuccessorRunForRecovery(run, request);
       if (!result.ok) return { ok: false, code: result.code, text: result.reason };
       const previous = [...runTodos.items];
-      runTodos.replace([
-        {
-          step: 1,
-          text: result.row.text,
+      runTodos.replace(
+        result.run.rows.map((item) => ({
+          step: Number(item.ref),
+          text: item.text,
           group: "Recovery",
-          source: "agent",
+          source: "agent" as const,
           completed: false,
-        },
-      ]);
-      if (runTodos.items.length !== 1 || runTodos.items[0]?.ref !== result.row.ref) {
+        })),
+      );
+      if (
+        runTodos.items.length !== result.run.rows.length ||
+        !result.run.rows.every((item, index) => runTodos.items[index]?.ref === item.ref)
+      ) {
         runTodos.replace(previous);
         return {
           ok: false,
           code: "binding_mismatch",
-          text: "The successor run's recovery row could not be bound to exactly one delegated TODO item; nothing was registered.",
+          text: "The successor run's full obligation roster could not be bound to its delegated TODO items; nothing was registered.",
         };
       }
       orchestratorRun = result.run;
@@ -26417,7 +26421,7 @@ export default function workflowExtension(
       updateStatusIfBound();
       return {
         ok: true,
-        text: `Registered linked recovery row 1 in successor run ${result.run.runId} from ${run.runId}/${input.sourceRef}. The old sealed record is retained as history; nothing was launched and no round was charged. Dispatch the new row normally when you are ready.`,
+        text: `Registered linked recovery row ${result.row.ref} in successor run ${result.run.runId} with the full ${result.run.rows.length}-row obligation roster from ${run.runId}/${input.sourceRef}. The old sealed record is retained as history; nothing was launched and no round was charged. Dispatch the new row normally when you are ready.`,
         details: {
           runId: result.run.runId,
           recoveredFrom: run.runId,
@@ -26992,6 +26996,12 @@ export default function workflowExtension(
       const advanceRefusal = orchestratorAdvanceRefusal("acceptance");
       if (advanceRefusal) {
         return { ok: false as const, code: advanceRefusal.code, text: advanceRefusal.text };
+      }
+      if (orchestratorRun) {
+        const rosterCoverage = validateObligationRosterCoverage(orchestratorRun);
+        if (!rosterCoverage.ok) {
+          return { ok: false as const, code: "obligation_roster_mismatch", text: rosterCoverage.reason };
+        }
       }
       if (orchestratorRun?.acceptanceManifest) {
         const coverage = validateAcceptanceManifestCoverage(
