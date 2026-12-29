@@ -31673,7 +31673,8 @@ export default function workflowExtension(
             nested.nativeRunId !== undefined &&
             currentRow?.nativeOrchestratorRunId !== undefined &&
             nested.nativeRunId !== currentRow.nativeOrchestratorRunId;
-          if (!sameWait && !staleAttempt && !staleNativeRun) {
+          const changed = !sameWait && !staleAttempt && !staleNativeRun;
+          if (changed) {
             commitDirectorRun({
               ...current,
               rows: current.rows.map((candidate) =>
@@ -31697,6 +31698,19 @@ export default function workflowExtension(
               }),
             );
           }
+          // An unchanged wait sample is a display heartbeat, not durable
+          // authority. The first wait and every real transition persist once.
+          if (changed) {
+            persistState();
+            updateStatusIfBound();
+          } else {
+            updateStatusIfBound();
+          }
+          return {
+            ok: true,
+            waiting: true,
+            text: `The Orchestrator is waiting on its own Build work for milestone ${ref}. Do not re-dispatch; the terminal report will wake the Director.`,
+          };
         }
         persistState();
         updateStatusIfBound();
