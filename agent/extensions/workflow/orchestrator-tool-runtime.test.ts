@@ -24,6 +24,7 @@ import {
   recordDispatch,
   type OrchestratorRun,
 } from "./orchestrator-run.ts";
+import { createAcceptanceManifest } from "./acceptance-manifest.ts";
 
 function boundRun(): OrchestratorRun {
   const created = createOrchestratorRun({
@@ -77,6 +78,46 @@ test("start forwards the step union and workspace declarations", async () => {
     steps: ["Root step", { text: "Other step", workspace: "B" }],
     workspaces: [{ id: "B", path: "C:/repo/other" }, { path: "./" }],
   });
+});
+
+test("start binds a reviewed manifest once and refuses missing or tampered requirements before launch", async () => {
+  const value = createAcceptanceManifest({
+    planPath: ".pi/plans/x.md",
+    planText: "plan",
+    requirements: [
+      { id: "R1", stepRef: "1", stepText: "one", outcome: "first", verification: { kind: "review", reviewId: "r1" } },
+      { id: "R2", stepRef: "2", stepText: "two", outcome: "second", dependsOn: ["1"], verification: { kind: "review", reviewId: "r2" } },
+    ],
+  });
+  const valid = harness();
+  const started = await valid.runtime.call("orchestrator_start", {
+    planPath: ".pi/plans/x.md",
+    steps: ["one", "two"],
+    acceptanceManifest: value,
+  });
+  assert.equal(started.ok, true, started.ok ? "" : started.text);
+  assert.equal(
+    (valid.calls.start as { acceptanceManifest: { digest: string } }).acceptanceManifest.digest,
+    value.digest,
+  );
+
+  const missing = harness();
+  const refused = await missing.runtime.call("orchestrator_start", {
+    planPath: ".pi/plans/x.md",
+    steps: ["one", "two"],
+    acceptanceManifest: { ...value, requirements: [value.requirements[0]] },
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(missing.calls.start, undefined);
+
+  const tampered = harness();
+  const tamperRefused = await tampered.runtime.call("orchestrator_start", {
+    planPath: ".pi/plans/x.md",
+    steps: ["one", "two"],
+    acceptanceManifest: { ...value, digest: "0".repeat(64) },
+  });
+  assert.equal(tamperRefused.ok, false);
+  assert.equal(tampered.calls.start, undefined);
 });
 
 test("start is refused when starting is unavailable", async () => {

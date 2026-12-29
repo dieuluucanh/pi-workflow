@@ -32,6 +32,10 @@ import {
   type ChildTokenTotals,
 } from "./child-stats.ts";
 import {
+  WORKFLOW_QUESTION_ENTRY,
+  type WorkflowQuestion,
+} from "./director-protocol.ts";
+import {
   claimNestedRunCleanup,
   readNestedRunState as readNestedRunPortState,
   stampNestedRunLease,
@@ -101,6 +105,8 @@ export interface InProcessChildSession {
    * admission refusal. Never throws.
    */
   appendTurnBinding?(binding: DirectorTurnBinding): boolean;
+  /** Host-owned durable answer receipt/tombstone for a Planner question. */
+  appendQuestionReceipt?(receipt: WorkflowQuestion): boolean;
   /** Subscribe to the session's event stream. Returns an unsubscribe function. */
   subscribe(listener: (event: unknown) => void): () => void;
   /**
@@ -1018,6 +1024,19 @@ export function wrapAgentSession(
       }
       try {
         manager.appendCustomEntry(WORKFLOW_TURN_BINDING_ENTRY, binding);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    appendQuestionReceipt(receipt: WorkflowQuestion) {
+      if (disposed) return false;
+      const manager = sessionManager as
+        | { appendCustomEntry?: (customType: string, data?: unknown) => unknown }
+        | undefined;
+      if (!manager || typeof manager.appendCustomEntry !== "function") return false;
+      try {
+        manager.appendCustomEntry(WORKFLOW_QUESTION_ENTRY, receipt);
         return true;
       } catch {
         return false;

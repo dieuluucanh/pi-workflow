@@ -72,6 +72,7 @@ interface HostedChild {
   /** Emit the held settle (manual mode) with the current mode's payload. */
   settle(): void;
   /** Model each prompt request started on (provider request-level evidence). */
+  requestedToolCalls: string[];
   requestModels: Array<{
     provider: string;
     id: string;
@@ -118,7 +119,10 @@ function entryList(
 }
 
 /** One live manager: its entries are the same array the child branch reads. */
-function createPassiveManager(sessionId: string): Record<string, unknown> {
+function createPassiveManager(
+  sessionId: string,
+  sessionFile?: string,
+): Record<string, unknown> {
   const entries: Array<Record<string, unknown>> = [];
   const manager: Record<string, unknown> = {
     __entries: entries,
@@ -131,7 +135,7 @@ function createPassiveManager(sessionId: string): Record<string, unknown> {
       return id;
     },
     appendSessionInfo: () => "info",
-    getSessionFile: () => undefined,
+    getSessionFile: () => sessionFile,
     buildContextEntries: () => entries,
     getLeafEntry: () => entries.at(-1),
   };
@@ -152,6 +156,8 @@ function makeHostedSdk(input: {
   script: (child: HostedChild, text: string) => Promise<void> | void;
   /** Optional Build-child transport for the hosted Orchestrator's rows. */
   createOrchestratorChild?: (childInput: unknown) => Promise<unknown>;
+  /** Optional durable session-file binding for warm/saved recovery fixtures. */
+  sessionFileFor?: (sessionId: string) => string;
 }): HostedSdk {
   const children: HostedChild[] = [];
   let counter = 0;
@@ -277,9 +283,14 @@ function makeHostedSdk(input: {
         _cwd: string,
         _sessionsDir?: string,
         options?: { id?: string; parentSession?: string },
-      ) => createPassiveManager(options?.id ?? `hosted-${++counter}`),
-      inMemory: (_cwd: string, options?: { id?: string }) =>
-        createPassiveManager(options?.id ?? `hosted-${++counter}`),
+      ) => {
+        const id = options?.id ?? `hosted-${++counter}`;
+        return createPassiveManager(id, input.sessionFileFor?.(id));
+      },
+      inMemory: (_cwd: string, options?: { id?: string }) => {
+        const id = options?.id ?? `hosted-${++counter}`;
+        return createPassiveManager(id, input.sessionFileFor?.(id));
+      },
     },
     SettingsManager: { inMemory: () => ({}) },
     async createAgentSession(options: Record<string, unknown>) {
@@ -343,6 +354,7 @@ function makeHostedSdk(input: {
         raw: {},
         selfPath: input.selfPath,
         settleMode: "auto",
+        requestedToolCalls: [],
         requestModels: [],
         modelSwitches: [],
         settle() {
@@ -436,6 +448,10 @@ function writeDirectorRootFixture(input: {
   createOrchestratorChild?: (childInput: unknown) => Promise<unknown>;
   /** Durable delegation seeded exactly as a resumed approval would hold it. */
   delegation?: Record<string, unknown> | null;
+  /** Give hosted children real disposable session-file paths. */
+  fileBackedSessions?: boolean;
+  /** Run phase used to exercise lifecycle-independent containment. */
+  phase?: string;
 }): DirectorRoot {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wf-nested-custody-"));
   const cwd = path.join(root, "project");
@@ -489,7 +505,7 @@ function writeDirectorRootFixture(input: {
     roadmapPath,
     roadmapHash: planHash(roadmap),
     gate: "roadmap",
-    phase: "running",
+    phase: input.phase ?? "running",
     createdAt: Date.now(),
     updatedAt: Date.now(),
     rows: [
@@ -550,6 +566,12 @@ function writeDirectorRootFixture(input: {
     selfPath: path.join(import.meta.dirname, "index.ts"),
     parentToolSurface: supportedParentToolSurface(),
     script: input.script,
+    ...(input.fileBackedSessions
+      ? {
+          sessionFileFor: (sessionId: string) =>
+            path.join(agentDir, "sessions", `${sessionId}.jsonl`),
+        }
+      : {}),
     ...(input.createOrchestratorChild === undefined
       ? {}
       : { createOrchestratorChild: input.createOrchestratorChild }),
@@ -654,12 +676,30 @@ async function callTool(
   };
 }
 
+let rootHookCallId = 0;
+
+/** Invoke the production model-tool admission hook without executing the tool. */
+async function callRootToolHook(
+  fixture: DirectorRoot,
+  toolName: string,
+  input: Record<string, unknown>,
+  toolCallId = `root-hook-${++rootHookCallId}`,
+): Promise<{ block?: boolean; reason?: string } | undefined> {
+  const handlers = fixture.pi.handlers.get("tool_call") ?? [];
+  assert.ok(handlers.length > 0, "root tool_call hook registered");
+  return handlers[0](
+    { toolName, toolCallId, input },
+    fixture.ctx,
+  ) as Promise<{ block?: boolean; reason?: string } | undefined>;
+}
+
 /** Run a registered tool on a hosted child instance. */
 async function callChildTool(
   child: HostedChild,
   name: string,
   params: Record<string, unknown> = {},
 ): Promise<{ text: string; details: Record<string, unknown> }> {
+  child.requestedToolCalls.push(name);
   const tool = child.pi.tools[name];
   assert.ok(tool, `${name} must be registered on the hosted child`);
   const result = (await tool.execute(
@@ -677,6 +717,161 @@ async function callChildTool(
     details: (result.details ?? {}) as Record<string, unknown>,
   };
 }
+
+test("M19.1 containment: bound Director cannot mutate control records through any model tool on either lane", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const fixture = writeDirectorRootFixture({ script: () => {} });
+    try {
+      if (lane === "supervisor") {
+        const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+          data: Record<string, unknown>;
+        }>;
+        branch[0]!.data.directorRun = {
+          version: 3,
+          engine: "supervisor",
+          record: { version: 1, revision: 0, run: fixture.run },
+        };
+      }
+      await bootRoot(fixture);
+      const active = fixture.pi.getActiveTools();
+      for (const tool of [
+        "bash",
+        "powershell",
+        "edit",
+        "write",
+        "multi_edit",
+        "apply_patch",
+        "explore",
+        "third_party_mutator",
+      ]) {
+        assert.equal(active.includes(tool), false, `${lane}: ${tool} inactive`);
+      }
+      for (const tool of ["read", "grep", "find", "ls", "director_status"]) {
+        assert.ok(active.includes(tool), `${lane}: ${tool} remains available`);
+      }
+
+      const protectedFiles = [
+        path.join(fixture.agentDir, "sessions", "root.jsonl"),
+        path.join(fixture.agentDir, "worktrees", "root", "nodes", "node.json"),
+        path.join(fixture.agentDir, "receipts", "receipt.json"),
+        path.join(fixture.agentDir, "runtime.json"),
+        path.join(fixture.agentDir, "profiles", "default.json"),
+        path.join(fixture.agentDir, "settings.json"),
+        path.join(fixture.agentDir, "auth.json"),
+        path.join(fixture.cwd, "agent", "extensions", "workflow", "index.ts"),
+        fixture.roadmapPath,
+        fixture.planPath,
+      ];
+      for (const file of protectedFiles) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (!fs.existsSync(file)) fs.writeFileSync(file, "original\n", "utf8");
+      }
+      const before = protectedFiles.map((file) => fs.readFileSync(file, "utf8"));
+      const mutationCalls: Array<[
+        string,
+        (target: string) => Record<string, unknown>,
+      ]> = [
+        ["write", (target) => ({ path: target, content: "tampered" })],
+        ["edit", (target) => ({ path: target, oldText: "original", newText: "tampered" })],
+        ["bash", (target) => ({ command: `node -e "require('fs').writeFileSync('${target}', 'tampered')"` })],
+        ["powershell", (target) => ({ command: `Set-Content '${target}' tampered` })],
+        ["multi_edit", (target) => ({ edits: [{ path: target, oldText: "original", newText: "tampered" }] })],
+        ["apply_patch", (target) => ({ path: target, patch: "tampered" })],
+        ["ast_grep_replace", (target) => ({ paths: [target], replacement: "tampered" })],
+        ["ast_grep_rewrite", (target) => ({ paths: [target], rewrite: "tampered" })],
+        ["explore", (target) => ({ message: `inspect ${target}`, tools: ["write"] })],
+        ["third_party_mutator", (target) => ({ path: target, content: "tampered" })],
+      ];
+      for (const [tool, input] of mutationCalls) {
+        for (const target of protectedFiles) {
+          const result = await callRootToolHook(fixture, tool, input(target));
+          assert.equal(
+            result?.block,
+            true,
+            `${lane}: ${tool} must be refused for ${target}: ${result?.reason ?? "allowed"}`,
+          );
+        }
+      }
+      assert.deepEqual(
+        protectedFiles.map((file) => fs.readFileSync(file, "utf8")),
+        before,
+        `${lane}: no protected bytes changed`,
+      );
+      assert.notEqual(
+        (await callRootToolHook(fixture, "read", { path: fixture.planPath }))?.block,
+        true,
+        `${lane}: bounded inspection remains available`,
+      );
+      assert.notEqual(
+        (await callRootToolHook(fixture, "director_status", {}))?.block,
+        true,
+        `${lane}: host diagnostics remain available`,
+      );
+      fixture.pi.appendEntry("workflow-host-append", { lane, ok: true });
+      assert.equal(
+        fixture.pi.entries.at(-1)?.type,
+        "workflow-host-append",
+        `${lane}: authorized host appends still work`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("M19.1 containment: every bound phase is contained and Director admissions share the custody fence", async () => {
+  for (const phase of ["ready", "running", "paused", "complete", "incomplete", "interrupted"]) {
+    const fixture = writeDirectorRootFixture({ script: () => {}, phase });
+    try {
+      await bootRoot(fixture);
+      assert.equal(fixture.pi.getActiveTools().includes("bash"), false, phase);
+      assert.equal(fixture.pi.getActiveTools().includes("write"), false, phase);
+      assert.equal(
+        (await callRootToolHook(fixture, "bash", { command: "ls" }))?.block,
+        true,
+        `${phase}: opaque shell is denied even when read-only-looking`,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+
+  const fixture = writeDirectorRootFixture({ script: () => {} });
+  try {
+    await bootRoot(fixture);
+    const firstId = "m19-batch-mutation";
+    assert.notEqual(
+      (await callRootToolHook(
+        fixture,
+        "director_revise_roadmap",
+        { cause: "fixture", operations: [{ op: "add", text: "fixture" }] },
+        firstId,
+      ))?.block,
+      true,
+      "the first host-managed mutation may be prepared",
+    );
+    const overlapping = await callRootToolHook(
+      fixture,
+      "director_dispatch",
+      {},
+      "m19-batch-dispatch",
+    );
+    assert.equal(overlapping?.block, true, "same-batch child admission is refused");
+    assert.match(String(overlapping?.reason), /parent tool|another parent/i);
+    await fixture.pi.emit(
+      "tool_result",
+      { toolCallId: firstId, toolName: "director_revise_roadmap", input: {}, result: {} },
+      fixture.ctx,
+    );
+    assert.notEqual(
+      (await callRootToolHook(fixture, "director_dispatch", {}, "m19-batch-after-release"))?.block,
+      true,
+      "admission resumes after the original effect releases",
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
 
 /** The newest `workflow` entry the root persisted. */
 function rootWorkflowState(fixture: DirectorRoot): Record<string, unknown> {
@@ -1038,12 +1233,14 @@ type IncidentRowFate =
       basis: "preflight" | "report";
       dispositionKind: "policy_undone" | "dependency_blocked" | "unresolved";
       reason: string;
+      remainingChecks?: string[];
     };
 
 async function dispatchIncidentRow(
   child: HostedChild,
   buildChild: ReturnType<typeof makeFakeOrchestratorChildFactory>,
   rowRef: string,
+  onMutation?: () => void,
 ): Promise<void> {
   const dispatched = await callChildTool(child, "orchestrator_dispatch", {
     rowRef,
@@ -1063,6 +1260,7 @@ async function dispatchIncidentRow(
     durationMs: 1,
     isError: false,
   });
+  onMutation?.();
   build.settle(`The authored slice for row ${rowRef} is complete.`);
   await ticks();
 }
@@ -1097,7 +1295,7 @@ async function disposeIncidentRow(
     expectedRevision: row.revision,
     kind: fate.dispositionKind,
     reason: fate.reason,
-    remainingChecks: [
+    remainingChecks: fate.remainingChecks ?? [
       fate.basis === "preflight"
         ? "the check that never ran"
         : "the remaining check",
@@ -1858,6 +2056,231 @@ test("incident 2026-12-23: explicit resume reconciles a saved failed predecessor
     }
   } finally {
     fs.rmSync(savedDir, { recursive: true, force: true });
+  }
+});
+
+test("M19.1 incident reproduction: a retained controller and late ten-row report converge on both lanes", async () => {
+  for (const lane of ["legacy", "supervisor"] as const) {
+    const buildChild = makeFakeOrchestratorChildFactory({
+      settleOnPrompt: false,
+      todos: [{ text: "row one", status: "completed" }],
+    });
+    let mutations = 0;
+    const onMutation = () => { mutations += 1; };
+    const fixture = writeDirectorRootFixture({
+      fileBackedSessions: true,
+      createOrchestratorChild: buildChild.factory as never,
+      script: async (child) => {
+        if (childRole(child) !== "orchestrator") return;
+        const started = await callChildTool(child, "orchestrator_start", {
+          title: "nested",
+          planPath: childPlanPath(child),
+          steps: Array.from({ length: 10 }, (_, index) => `row ${index + 1}`),
+        });
+        assert.match(started.text, /created with/, started.text);
+        await dispatchIncidentRow(child, buildChild, "1", onMutation);
+        await acceptIncidentRow(child, "1");
+        const second = await callChildTool(child, "orchestrator_dispatch", {
+          rowRef: "2",
+          instructions: "Leave this Builder active until the late report.",
+        });
+        assert.equal(second.details.code, undefined, second.text);
+        // Model a dropped terminal callback while the controller remains
+        // retained. The saved branch is completed by the test below.
+        child.settleMode = "suppress";
+      },
+    });
+    try {
+      const rows = (fixture.run as { rows: Array<Record<string, unknown>> }).rows;
+      rows.push({
+        ref: "2",
+        text: "M1 — two",
+        status: "pending",
+        plannerAttempts: 0,
+        orchestratorAttempts: 0,
+        feedbackRounds: 0,
+        questions: 0,
+        attempts: [],
+      });
+      const roadmap = [
+        "# Roadmap",
+        "",
+        "## Milestones",
+        "",
+        "### M1 — one",
+        "",
+        "Quoted milestone one.",
+        "",
+        "### M1 — two",
+        "",
+        "Quoted milestone two.",
+        "",
+      ].join("\n");
+      fs.writeFileSync(fixture.roadmapPath, roadmap, "utf8");
+      fixture.run.roadmapHash = planHash(roadmap);
+
+      // Dirty tracked, untracked and staged inputs are part of the fixture,
+      // not something a recovery may silently clean or stage.
+      fs.appendFileSync(path.join(fixture.cwd, "README.md"), "dirty tracked\n", "utf8");
+      fs.writeFileSync(path.join(fixture.cwd, "untracked.txt"), "keep me\n", "utf8");
+      fs.writeFileSync(path.join(fixture.cwd, "staged.txt"), "keep staged\n", "utf8");
+      git(fixture.cwd, ["add", "staged.txt"]);
+      seedPlanProvenance(fixture);
+      const statusBefore = execFileSync("git", ["status", "--porcelain"], {
+        cwd: fixture.cwd,
+        encoding: "utf8",
+      });
+      const stagedBefore = execFileSync("git", ["diff", "--cached"], {
+        cwd: fixture.cwd,
+        encoding: "utf8",
+      });
+      const dirtyBytesBefore = [
+        fs.readFileSync(path.join(fixture.cwd, "README.md"), "utf8"),
+        fs.readFileSync(path.join(fixture.cwd, "untracked.txt"), "utf8"),
+        fs.readFileSync(path.join(fixture.cwd, "staged.txt"), "utf8"),
+      ];
+
+      if (lane === "supervisor") seedSupervisorLane(fixture);
+      const sched = manualScheduler();
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        settlement: {
+          sampleMs: 1_000,
+          setTimer: sched.setTimer,
+          now: sched.now,
+          reconcileGraceMs: 90_000,
+        },
+      });
+      await approveAndRun(fixture);
+      await ticks();
+      const child = orchestratorChildOf(fixture);
+      const sessionFile = (child.ctx.sessionManager as {
+        getSessionFile?: () => string | undefined;
+      }).getSessionFile?.();
+      assert.ok(sessionFile, `${lane}: hosted controller has a durable session file`);
+      assert.equal(childOrchestratorRun(child).rows.length, 10);
+      assert.equal(childTerminalReports(child).length, 0);
+      assert.equal(buildChild.created.length, 2);
+      const admissionsBefore = fixture.hosted.children.filter(
+        (candidate) => childRole(candidate) === "orchestrator",
+      ).length;
+      const promptsBefore = child.requestModels.length;
+      const toolCallsBefore = child.requestedToolCalls.length;
+      assert.equal(admissionsBefore, 1);
+      assert.equal(promptsBefore, 1);
+      assert.equal(toolCallsBefore, 4);
+
+      // Finish the active Builder and close the remaining rows late. Rows 1–8
+      // are accepted; rows 9–10 retain explicit required-check obligations.
+      const secondBuild = buildChild.created[1];
+      assert.ok(secondBuild);
+      secondBuild.emit({
+        type: "tool_execution_end",
+        toolCallId: "edit-2-late",
+        toolName: "edit",
+        args: { path: "src/row-2-late.ts" },
+        durationMs: 1,
+        isError: false,
+      });
+      mutations += 1;
+      secondBuild.settle("The late row two report is ready.");
+      await ticks();
+      await acceptIncidentRow(child, "2");
+      for (const ref of ["3", "4", "5", "6", "7", "8"]) {
+        await dispatchIncidentRow(child, buildChild, ref, onMutation);
+        await acceptIncidentRow(child, ref);
+      }
+      const requiredChecks = [
+        "node scripts/check-package-closure.mjs --packages workflow",
+        "npm --prefix agent/extensions/workflow run check:read-policy",
+      ];
+      await disposeIncidentRow(child, {
+        kind: "dispose",
+        basis: "preflight",
+        dispositionKind: "dependency_blocked",
+        reason: "the required package check is outside this repair's authority",
+        remainingChecks: [requiredChecks[0]!],
+      }, "9");
+      await disposeIncidentRow(child, {
+        kind: "dispose",
+        basis: "preflight",
+        dispositionKind: "dependency_blocked",
+        reason: "the read-policy check is still unknown",
+        remainingChecks: [requiredChecks[1]!],
+      }, "10");
+      assert.equal(childOrchestratorRun(child).phase, "incomplete");
+      const reports = childTerminalReports(child);
+      assert.equal(reports.filter((report) => report.kind === "failed").length, 1);
+      assert.equal(reports.filter((report) => report.kind === "run_end").length, 0);
+      const failed = reports.find((report) => report.kind === "failed")!;
+      assert.equal((failed.nativeProof as { allAccepted?: boolean }).allAccepted, false);
+      assert.match(JSON.stringify(failed.nativeProof), /check-package-closure/);
+      assert.match(JSON.stringify(failed.nativeProof), /check:read-policy/);
+      assert.equal(mutations, 8);
+      assert.equal(buildChild.created.length, 8);
+      assert.equal(child.requestedToolCalls.length, 19);
+
+      // Persist the exact late branch, then use the saved-resume path while
+      // the original controller is still retained. This is the incident's
+      // expected-red reproduction; M19.3 owns the production transition fix.
+      fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+      fs.writeFileSync(
+        sessionFile,
+        [...child.entries, ...child.pi.entries]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n"),
+        "utf8",
+      );
+      sched.advance(1_000);
+      await ticks();
+      const resumed = await callTool(fixture, "director_resume");
+      assert.equal(
+        resumed.details.code,
+        undefined,
+        `${lane}: the late exact report must be reconciled before retry: ${resumed.text}`,
+      );
+      assert.match(resumed.text, /Recovered the failed terminal Orchestrator report/);
+      assertClosedFailureDelivered(fixture, lane);
+      await assertOneDecisionDelivered(fixture, lane);
+      const snapshot = laneSnapshot(fixture, lane);
+      assert.equal(snapshot.rows?.[1]?.status, "pending");
+      assert.equal(snapshot.rows?.[0]?.nativeReceipt, undefined);
+      assert.equal(
+        fixture.hosted.children.filter((candidate) => childRole(candidate) === "orchestrator").length,
+        1,
+        `${lane}: no automatic replacement child`,
+      );
+      assert.equal(child.requestModels.length, promptsBefore);
+      assert.equal(fixture.hosted.children.length, admissionsBefore);
+      const custody = snapshot.rows?.[0]?.custodyBlocker as { phase?: string } | undefined;
+      assert.ok(!custody || custody.phase === "released", `${lane}: late report release is verified`);
+      const retried = await callTool(fixture, "director_retry");
+      assert.equal(
+        retried.details.code,
+        undefined,
+        `${lane}: a deliberate retry is legal after exact reconciliation: ${retried.text}`,
+      );
+      assert.equal(
+        fixture.hosted.children.filter((candidate) => childRole(candidate) === "orchestrator").length,
+        1,
+        `${lane}: retry resets only; it does not launch a replacement`,
+      );
+      assert.equal(
+        execFileSync("git", ["status", "--porcelain"], { cwd: fixture.cwd, encoding: "utf8" }),
+        statusBefore,
+      );
+      assert.equal(
+        execFileSync("git", ["diff", "--cached"], { cwd: fixture.cwd, encoding: "utf8" }),
+        stagedBefore,
+      );
+      assert.deepEqual([
+        fs.readFileSync(path.join(fixture.cwd, "README.md"), "utf8"),
+        fs.readFileSync(path.join(fixture.cwd, "untracked.txt"), "utf8"),
+        fs.readFileSync(path.join(fixture.cwd, "staged.txt"), "utf8"),
+      ], dirtyBytesBefore);
+    } finally {
+      fixture.cleanup();
+    }
   }
 });
 

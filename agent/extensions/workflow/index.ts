@@ -430,6 +430,12 @@ import {
 } from "./orchestrator-obligations.ts";
 import { runBoundedGitSync } from "./git-bounded.ts";
 import {
+  parseAcceptanceManifest,
+  validateAcceptanceManifestCoverage,
+  validateAcceptanceManifestRoster,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
+import {
   createParentCustodyFence,
   custodyScope,
   PARENT_CUSTODY_REFUSAL,
@@ -542,6 +548,7 @@ import {
   readSelectedSessionBranch,
   settlementCursor,
   validateNativeRunProof,
+  type WorkflowQuestion,
   validateNativeFailureProof,
   isDuplicateTerminalReport,
   type TerminalReportIdentity,
@@ -862,6 +869,7 @@ import {
 import {
   buildModeTools,
   directorAuthoringModeTools,
+  directorExecutionToolRefusal,
   directorModeTools,
   orchestratorModeTools,
   cycleMode,
@@ -878,6 +886,7 @@ import {
   type WorkflowMode,
 } from "./workflow-mode.ts";
 import {
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
   PLAN_REVISION_CORRECTIVE_PREAMBLE,
   buildPlanRevisionPrompt,
   createPlanRevisionDoneTool,
@@ -4019,6 +4028,7 @@ export default function workflowExtension(
         isStreaming?(): boolean;
         subscribe?(listener: (event: unknown) => void): () => void;
         appendTurnBinding?(binding: DirectorTurnBinding): boolean;
+        appendQuestionReceipt?(receipt: WorkflowQuestion): boolean;
         readNestedRunState?(): DirectorNestedRunState | undefined;
         readonly nestedRunLease?: NestedRunPortLease;
         sessionFile?: string;
@@ -8274,6 +8284,8 @@ export default function workflowExtension(
   let planRevisionBodyHash = "";
   /** Plan path the pending/settled revision belongs to. */
   let planRevisionPlanPath: string | undefined;
+  /** Structured companion supplied by the Planner, validated again at handoff. */
+  let plannerAcceptanceManifest: AcceptanceManifest | undefined;
   /**
    * The Planner follow-up that carries the current turn: the exact message,
    * the stable marker (its first line) and which path sent it. The host
@@ -8334,6 +8346,7 @@ export default function workflowExtension(
       planRevisionAppendix !== "" ||
       planRevisionBodyHash !== "" ||
       planRevisionPlanPath !== undefined ||
+      plannerAcceptanceManifest !== undefined ||
       pendingPlannerFollowUp !== undefined ||
       planRevisionRunStarted;
     planRevisionRound = 0;
@@ -8344,6 +8357,7 @@ export default function workflowExtension(
     planRevisionAppendix = "";
     planRevisionBodyHash = "";
     planRevisionPlanPath = undefined;
+    plannerAcceptanceManifest = undefined;
     pendingPlannerFollowUp = undefined;
     planRevisionRunStarted = false;
     pendingHandoffRevisionNote = undefined;
@@ -15541,8 +15555,26 @@ export default function workflowExtension(
     );
   }
   function hasCoordinatorRun(): boolean {
-    return orchestratorRun !== undefined;
+    return orchestratorRun !== undefined || directorRun !== undefined;
   }
+
+  // Director host effects and child admissions share the same batch fence.
+  // Operator stop/abort and read-only diagnostics deliberately bypass it.
+  const DIRECTOR_BATCH_ADMISSION_TOOLS: ReadonlySet<string> = new Set([
+    "director_start",
+    "director_dispatch",
+    "director_answer",
+    "director_feedback",
+    "director_approve",
+    "director_accept",
+    "director_review",
+    "director_delegate_review",
+    "director_resume",
+    "director_retry",
+    "director_steer",
+    "director_research",
+    "director_revise_roadmap",
+  ]);
   /** The one projected phase the exclusion/fence and /commit read. */
   function coordinatorChildPhase(): OrchestratorChildPhase | undefined {
     const orchestratorPhase = orchestratorChild?.state().phase;
@@ -16668,6 +16700,22 @@ export default function workflowExtension(
         sessionLineage.nodeId ??
         String((ctx.sessionManager as any)?.getSessionId?.() ?? "planner-child");
       const turnBinding = directorTurnBindingFrom(ctx.sessionManager);
+      if (plannerAcceptanceManifest) {
+        const bodyText = splitReviewerAppendix(input.planText).body;
+        if (
+          !planPath ||
+          path.resolve(plannerAcceptanceManifest.planPath) !== path.resolve(planPath) ||
+          plannerAcceptanceManifest.planSha256 !== exactArtifactHash(input.planText) ||
+          (plannerAcceptanceManifest.planBodySha256 !== undefined &&
+            plannerAcceptanceManifest.planBodySha256 !== exactArtifactHash(bodyText))
+        ) {
+          ctx.ui.notify(
+            "The acceptance manifest does not match the current plan bytes. Re-supply it after saving the plan; no plan_ready handoff was emitted.",
+            "error",
+          );
+          return "none";
+        }
+      }
       const report = buildWorkflowReport({
         id: `plan-${wholeHash.slice(0, 12)}-${Date.now().toString(36)}`,
         rootSessionId: sessionLineage.rootSessionId,
@@ -16687,6 +16735,9 @@ export default function workflowExtension(
         ...(decision.model === undefined
           ? {}
           : { reviewModel: decision.model }),
+        ...(plannerAcceptanceManifest
+          ? { acceptanceManifest: plannerAcceptanceManifest }
+          : {}),
         ...(planPath
           ? {
               reviewedPlanArtifact: {
@@ -19926,6 +19977,13 @@ export default function workflowExtension(
     if (isChildSession()) {
       ctx.ui.notify(
         "The Orchestrator parent owns the index and git history. The child leaves changes in the worktree; the parent commits accepted rows. `/commit` is not available in this child.",
+        "warning",
+      );
+      return;
+    }
+    if (workflowMode === "director" && directorRun !== undefined) {
+      ctx.ui.notify(
+        "Commit is not available during a bound Director run. The owning host or Builder keeps Git authority; the operator can commit after the run is drained.",
         "warning",
       );
       return;
@@ -23959,6 +24017,7 @@ export default function workflowExtension(
     title?: string;
     steps?: readonly OrchestratorRunStep[];
     workspaces?: readonly { id?: string; path: string }[];
+    acceptanceManifest?: AcceptanceManifest;
   }): Promise<
     { ok: true; text: string; details: Record<string, unknown> } |
     { ok: false; code: string; text: string }
@@ -23976,6 +24035,14 @@ export default function workflowExtension(
         code: "build_tools_unavailable",
         text: "The parent callable tool surface is not captured in this session, so an Orchestrator child cannot be built with the same tools. Call orchestrator_start from the model and try again; nothing was dispatched.",
       };
+    }
+    let acceptanceManifest: AcceptanceManifest | undefined;
+    if (input.acceptanceManifest !== undefined) {
+      const parsedManifest = parseAcceptanceManifest(input.acceptanceManifest);
+      if (!parsedManifest.ok) {
+        return { ok: false, code: "invalid_manifest", text: parsedManifest.reason };
+      }
+      acceptanceManifest = parsedManifest.value;
     }
     // A nested Orchestrator child may only adopt the plan its Director
     // approved. The check is fail-closed: a missing lineage hash, an omitted
@@ -24024,6 +24091,19 @@ export default function workflowExtension(
           code: "plan_mismatch",
           text: "The plan changed after the Director approved it; re-read the approved plan or ask the Director for a fresh handoff. Nothing was bound.",
         };
+      }
+      if (sessionLineage.acceptanceManifest || acceptanceManifest) {
+        if (!sessionLineage.acceptanceManifest || !acceptanceManifest ||
+            sessionLineage.acceptanceManifest.digest !== acceptanceManifest.digest) {
+          return {
+            ok: false,
+            code: "manifest_mismatch",
+            text: "The reviewed acceptance manifest changed or is missing; a fresh Director handoff is required. Nothing was bound.",
+          };
+        }
+        if (acceptanceManifest.planSha256 !== exactArtifactHash(text)) {
+          return { ok: false, code: "manifest_mismatch", text: "The exact plan bytes do not match the reviewed acceptance manifest. Nothing was bound." };
+        }
       }
     }
     // A nested orchestrator cannot produce a root-only Git artifact.
@@ -24085,6 +24165,10 @@ export default function workflowExtension(
           "Read the approved plan and pass one step per row as `steps`. The plan is a normal markdown document; the model extracts the rows, the extension does not compile it.",
       };
     }
+    if (acceptanceManifest) {
+      const roster = validateAcceptanceManifestRoster(acceptanceManifest, steps);
+      if (!roster.ok) return { ok: false, code: "manifest_roster_mismatch", text: roster.reason };
+    }
     // A supplied row contract is validated here, before any run exists. The
     // mandatory-tool rule lives in the same child tool policy the dispatch and
     // child creation use, so no path can persist an unrunnable restriction.
@@ -24141,9 +24225,16 @@ export default function workflowExtension(
         displayPath: root.displayPath,
         primary: root.primary,
       }));
+      if (acceptanceManifest && planPath) {
+        const currentPlan = await fs.promises.readFile(planPath, "utf8");
+        if (acceptanceManifest.planSha256 !== exactArtifactHash(currentPlan)) {
+          return { ok: false, code: "manifest_stale", text: "The plan changed after review; the acceptance manifest is stale. Nothing was started." };
+        }
+      }
       orchestratorRun = createOrchestratorRun({
         ...(input.title !== undefined ? { title: input.title } : {}),
         ...(planPath !== undefined ? { planPath } : {}),
+        ...(acceptanceManifest ? { acceptanceManifest } : {}),
         steps,
         workspaces,
       });
@@ -26902,6 +26993,15 @@ export default function workflowExtension(
       if (advanceRefusal) {
         return { ok: false as const, code: advanceRefusal.code, text: advanceRefusal.text };
       }
+      if (orchestratorRun?.acceptanceManifest) {
+        const coverage = validateAcceptanceManifestCoverage(
+          orchestratorRun.acceptanceManifest,
+          orchestratorRun.rows,
+        );
+        if (!coverage.ok) {
+          return { ok: false as const, code: "manifest_coverage_mismatch", text: coverage.reason };
+        }
+      }
       const perfAccept = perfRecorder.begin("parent.accept");
       const outcome = await orchestratorAcceptance.accept(input);
       if (!outcome.ok) {
@@ -27995,9 +28095,16 @@ export default function workflowExtension(
         text: "The pause is still settling; retry the resume.",
       };
     }
-    // A question_pending pause owns no turn: restore the question instead of
-    // prompting. Only director_answer may advance it.
-    if (controller.state().phase === "question_pending") {
+    // A paused child with an owned open question still owns no executable
+    // turn: restore question_pending instead of minting a warm continuation.
+    // Only director_answer may advance it.
+    const pausedQuestionId =
+      controller.state().phase === "question_pending"
+        ? controller.state().questionId
+        : controller.state().phase === "paused"
+          ? controller.state().questionId
+          : undefined;
+    if (pausedQuestionId !== undefined) {
       const refusal = await ownerResumeRefusal();
       if (refusal) return ownerRefusalResult(refusal);
       const selectionReconciled = await reconcileDirectorChildModel();
@@ -28010,7 +28117,7 @@ export default function workflowExtension(
             "The Director child model could not be switched before resume.",
         };
       }
-      const restored = controller.markResumed();
+      const restored = controller.restorePausedQuestion(pausedQuestionId);
       if (!restored.ok) return { ok: false, code: "state", text: restored.error };
       releaseTreeScopes(directorTreeControl, plan.scopes);
       directorPauseSettled = true;
@@ -28278,7 +28385,7 @@ export default function workflowExtension(
   function reconcilePredecessorReport(
     target: DirectorResumeTargetResolved,
   ):
-    | { ok: true; text: string }
+    | { ok: true; text: string; alreadyReconciled?: boolean }
     | { ok: false; code: string; text: string }
     | undefined {
     if (
@@ -28384,7 +28491,10 @@ export default function workflowExtension(
     const rowAtRead = directorRun?.rows.find(
       (candidate) => candidate.ref === target.ref,
     );
-    if (rowAtRead?.consumedTurnToken === reportTurn) return undefined;
+    const alreadyReconciled =
+      rowAtRead?.lastReport?.id === record.report.id &&
+      rowAtRead.lastReport.attemptId === record.report.attemptId &&
+      rowAtRead.lastReport.turnToken === reportTurn;
     if (target.role === "planner") {
       if (record.report.kind !== "plan_ready") return undefined;
       const planPath = record.report.planPath;
@@ -28408,6 +28518,13 @@ export default function workflowExtension(
         reviewVerdict,
         report: record.report,
       };
+      if (alreadyReconciled) {
+        return {
+          ok: true,
+          alreadyReconciled: true,
+          text: `Recovered the Planner plan_ready handoff for milestone ${target.ref} from its saved session (plan ${planPath}). The row is ready for assessment; no new child was admitted.`,
+        };
+      }
       if (directorEngineBound === "supervisor") {
         const applied = supervisorApply({
           type: "predecessor_plan_reconciled",
@@ -28517,12 +28634,24 @@ export default function workflowExtension(
         };
       }
       const reason = `The predecessor Orchestrator reported failed: ${record.report.summary}`.slice(0, 500);
+      if (alreadyReconciled) {
+        directorChild?.markFailed(reason);
+        void releaseDirectorCustody(target.ref, { reason, outcome: "failed" });
+        persistState();
+        updateStatusIfBound();
+        return {
+          ok: true,
+          alreadyReconciled: true,
+          text: `Recovered the failed terminal Orchestrator report for milestone ${target.ref} from its saved session (native run ${saved.runId}, ${roster.length} rows, all accepted ${allAccepted}). The row is failed and needs a Director assessment; no new child was admitted.`,
+        };
+      }
       if (directorEngineBound === "supervisor") {
         const applied = supervisorApply({
           type: "predecessor_failure_reconciled",
           ref: target.ref,
           attemptId: attempt.attemptId,
           turnToken: reportTurn,
+          cursor: reportTurn,
           reason,
           report: record.report,
           at: Date.now(),
@@ -31265,6 +31394,8 @@ export default function workflowExtension(
           ...(state.attemptId === undefined
             ? {}
             : { attemptId: state.attemptId }),
+          ...(state.turnToken === undefined ? {} : { turnToken: state.turnToken }),
+          ...(state.turnToken === undefined ? {} : { cursor: state.turnToken }),
           at: Date.now(),
         });
       } else {
@@ -31280,7 +31411,7 @@ export default function workflowExtension(
               : { attemptId: state.attemptId }),
             ...(state.turnToken === undefined
               ? {}
-              : { turnToken: state.turnToken }),
+              : { turnToken: state.turnToken, cursor: state.turnToken }),
           },
         );
         if (failed.ok) commitDirectorRun(failed.value);
@@ -31336,6 +31467,110 @@ export default function workflowExtension(
             ? {}
             : { stopReason: childError.stopReason }),
         });
+        if (classification.kind === "output_limit") {
+          const liveNestedForLimit =
+            state.kind === "orchestrator" &&
+            typeof directorChildSession?.readNestedRunState === "function"
+              ? directorChildSession.readNestedRunState()
+              : undefined;
+          const eligible =
+            state.phase === "running" &&
+            childError.stopReason === "length" &&
+            childError.toolCallCount === 0 &&
+            childError.hasUnresolvedToolWork === false &&
+            childError.usageKnown === true &&
+            childError.outputTokens !== undefined &&
+            !directorChildSession?.isStreaming?.() &&
+            !reviewRoundInFlight() &&
+            directorSupervisorRecord?.pendingDecision === undefined &&
+            directorSupervisorRecord?.hold === undefined &&
+            directorCustodyBlockerFor() === undefined &&
+            directorRun?.phase !== "paused" &&
+            !hasLiveTreeScopes() &&
+            (liveNestedForLimit === undefined ||
+              (liveNestedForLimit.activeWork !== true &&
+                liveNestedForLimit.selfTurnActive !== true &&
+                liveNestedForLimit.ownedContinuity !== true)) &&
+            row.outputLimitRecovery?.attemptId !== state.attemptId &&
+            row.outputLimitRecovery?.turnToken !== state.turnToken;
+          if (eligible) {
+            const oldTurn = state.turnToken;
+            const attemptForRecovery = state.attemptId ?? row.currentAttemptId ?? "";
+            const reservation = {
+              attemptId: attemptForRecovery,
+              turnToken: oldTurn ?? "",
+              at: Date.now(),
+            };
+            if (directorEngineBound === "supervisor") {
+              const reserved = supervisorApply({
+                type: "output_limit_recovery_reserved",
+                ref,
+                ...reservation,
+                at: reservation.at,
+              });
+              if (reserved === undefined || !reserved.ok) {
+                return refuseSettlement(
+                  "output_limit_recovery_exhausted",
+                  "a bounded output-limit recovery was already used for this attempt",
+                );
+              }
+            } else if (directorRun) {
+              patchDirectorRow(ref, { outputLimitRecovery: reservation });
+            }
+            persistState();
+            const continued = controller.continueAfterOutputLimit();
+            if (!continued.ok) {
+              return refuseSettlement(
+                "output_limit_recovery_refused",
+                continued.error,
+              );
+            }
+            if (directorEngineBound === "supervisor") {
+              if (oldTurn !== undefined) {
+                supervisorApply({
+                  type: "settlement_cursor_recorded",
+                  ref,
+                  consumedTurnToken: oldTurn,
+                  at: Date.now(),
+                });
+              }
+              const active = directorSupervisorRecord?.activeOperation;
+              if (active && active.key.milestoneRef === ref) {
+                supervisorApply({
+                  type: "operation_settled",
+                  operationId: active.key.operationId,
+                  at: Date.now(),
+                });
+              }
+            } else if (oldTurn !== undefined) {
+              patchDirectorRow(ref, {
+                consumedTurnToken: oldTurn,
+                currentTurnToken: controller.state().turnToken,
+              });
+            }
+            persistState();
+            const next = launchDirectorChildTurn({
+              ref,
+              warm: true,
+              text:
+                "Your previous turn hit the output limit with zero tool calls and no effects. Give a small, bounded next task: inspect completed work first, then take only the next concrete step.",
+            });
+            if (next.ok) {
+              return {
+                ok: true,
+                text: `The ${state.kind} hit its output limit without tool calls; one bounded same-owner continuation was admitted for milestone ${ref}.`,
+              };
+            }
+            return refuseSettlement(
+              "output_limit_continuation_failed",
+              next.text,
+            );
+          }
+          return refuseSettlement(
+            "output_limit_recovery_unavailable",
+            "the output-limit stop is not eligible for automatic recovery (tool calls, usage, continuation, pause, review, custody, context or budget remain unresolved)",
+          );
+        }
         return refuseSettlement(
           classification.kind === "unknown"
             ? "provider_error"
@@ -32038,27 +32273,12 @@ export default function workflowExtension(
       if (!run) {
         return { ok: false, code: "no_run", text: "No Director run is bound." };
       }
-      const live = directorChild?.state();
-      if (live !== undefined && directorChildIsLive(live.phase)) {
-        return {
-          ok: false,
-          code: "child_live",
-          text: `The ${live.kind} is ${live.phase} for milestone ${live.milestoneRef}; settle, pause/abort or resume it before a retry. Nothing was reset.`,
-        };
-      }
+      let live = directorChild?.state();
       if (reviewRoundInFlight()) {
         return {
           ok: false,
           code: "review_active",
           text: "A review round owns the session; finish or abort it before a retry. Nothing was reset.",
-        };
-      }
-      const retryCustody = directorCustodyBlockerFor();
-      if (retryCustody) {
-        return {
-          ok: false,
-          code: "custody_release_pending",
-          text: `Director custody for milestone ${retryCustody.ref} is ${retryCustody.blocker.phase}; retry stays refused until release is verified. Run /director abort to recheck.`,
         };
       }
       const retryTarget = firstUnresolvedRow(run);
@@ -32120,14 +32340,46 @@ export default function workflowExtension(
               text: reconciled.text,
             };
           }
-          persistState();
-          updateStatusIfBound();
-          return {
-            ok: false,
-            code: "predecessor_reconciled",
-            text: `${reconciled.text} The row was not reset; act on the recorded report or failure decision.`,
-          };
+          if (reconciled.alreadyReconciled && retryResolved.role === "orchestrator") {
+            const released = await releaseDirectorCustody(retryTarget.ref, {
+              reason: "reconcile late terminal report",
+              outcome: "failed",
+            });
+            if (!released.drained) {
+              return {
+                ok: false,
+                code: "custody_release_unconfirmed",
+                text: `${released.text} The late report was validated, but retry remains blocked.`,
+              };
+            }
+          } else {
+            persistState();
+            updateStatusIfBound();
+            return {
+              ok: false,
+              code: "predecessor_reconciled",
+              text: `${reconciled.text} The row was not reset; act on the recorded report or failure decision.`,
+            };
+          }
         }
+      }
+      // Re-read live authority after reconciliation and any awaited drain.
+      // A late exact report must not be hidden by a stale child_live guard.
+      live = directorChild?.state();
+      if (live !== undefined && directorChildIsLive(live.phase)) {
+        return {
+          ok: false,
+          code: "child_live",
+          text: `The ${live.kind} is ${live.phase} for milestone ${live.milestoneRef}; settle, pause/abort or resume it before a retry. Nothing was reset.`,
+        };
+      }
+      const retryCustody = directorCustodyBlockerFor();
+      if (retryCustody) {
+        return {
+          ok: false,
+          code: "custody_release_pending",
+          text: `Director custody for milestone ${retryCustody.ref} is ${retryCustody.blocker.phase}; retry stays refused until release is verified. Run /director abort to recheck.`,
+        };
       }
       const quota = sameExhaustedModelRefusal(retryTarget.ref);
       if (quota !== undefined) {
@@ -32283,11 +32535,20 @@ export default function workflowExtension(
       if (!retried.ok) {
         return { ok: false, code: "state", text: retried.reason };
       }
+      const recoveryBriefAttemptId = retryRole === "planner"
+        ? `${retryTarget.ref}-planner-${retryTarget.plannerAttempts + 1}`
+        : `${retryTarget.ref}-orchestrator-${retryTarget.orchestratorAttempts + 1}`;
       const retriedRun: DirectorRun = {
         ...retried.value,
         rows: retried.value.rows.map((candidate) =>
           candidate.ref === retryTarget.ref
-            ? { ...candidate, recoveryBrief }
+            ? {
+                ...candidate,
+                recoveryBrief,
+                recoveryBriefTarget: retryRole,
+                recoveryBriefAttemptId,
+                ...(retryTarget.planHash ? { recoveryBriefPlanHash: retryTarget.planHash } : {}),
+              }
             : candidate,
         ),
       };
@@ -32318,6 +32579,9 @@ export default function workflowExtension(
           ...(previousPlan === undefined ? {} : { previousPlan }),
           ...(notes === undefined ? {} : { notes }),
           recoveryBrief,
+          recoveryBriefTarget: retryRole,
+          recoveryBriefAttemptId,
+          ...(retryTarget.planHash ? { recoveryBriefPlanHash: retryTarget.planHash } : {}),
           ...(pendingRetryDecision === undefined
             ? {}
             : {
@@ -32785,6 +33049,12 @@ export default function workflowExtension(
           }
         : {}),
       questionsAsked: row.questions,
+      ...(row.recoveryBrief !== undefined &&
+        row.recoveryBriefTarget === "planner" &&
+        row.recoveryBriefAttemptId === dispatchAttemptId &&
+        (row.recoveryBriefPlanHash === undefined || row.recoveryBriefPlanHash === row.planHash)
+        ? { recoveryBrief: row.recoveryBrief }
+        : {}),
     });
     if (!dispatched.ok) {
       commitDirectorDelegation(plannerDelegation, "failed");
@@ -33356,6 +33626,16 @@ export default function workflowExtension(
           text: "No open question is recorded for this milestone.",
         };
       }
+      if (
+        (input.questionId !== undefined && input.questionId !== open.id) ||
+        (controller.state().questionId !== undefined && controller.state().questionId !== open.id)
+      ) {
+        return {
+          ok: false,
+          code: "stale_question",
+          text: "The answer does not match the currently open question. Re-read director_status; nothing was answered.",
+        };
+      }
       const answers = validateQuestionAnswers(open, input.answers);
       if (!answers.ok) {
         return { ok: false, code: "invalid", text: answers.reason };
@@ -33371,6 +33651,30 @@ export default function workflowExtension(
       // The token minted by `answer()` belongs to the NEW turn; the token that
       // was just consumed is the one the open question was produced under.
       const consumedToken = controller.state().turnToken;
+      const pendingQuestionDecision = directorSupervisorRecord?.pendingDecision;
+      if (
+        pendingQuestionDecision &&
+        (pendingQuestionDecision.kind !== "question" || pendingQuestionDecision.ref !== ref)
+      ) {
+        return {
+          ok: false,
+          code: "decision_mismatch",
+          text: "A different semantic decision is pending; answer that exact decision first.",
+        };
+      }
+      const receipt: WorkflowQuestion = {
+        ...open,
+        status: "answered",
+        answeredAt: Date.now(),
+        answeredBy: "director",
+      };
+      if (!directorChildSession.appendQuestionReceipt?.(receipt)) {
+        return {
+          ok: false,
+          code: "question_receipt_failed",
+          text: "The Planner could not durably record the answer receipt. No answer was delivered and the question remains open.",
+        };
+      }
       if (
         directorEngineBound === "supervisor" &&
         directorSupervisorRecord?.pendingDecision !== undefined &&
@@ -33731,6 +34035,19 @@ export default function workflowExtension(
       }
       const exactSha256 = exactArtifactHash(planText);
       const bodySha256 = exactArtifactHash(splitReviewerAppendix(planText).body);
+      if (row.acceptanceManifest &&
+          (row.acceptanceManifest.planPath !== resolvedPlan ||
+            row.acceptanceManifest.planSha256 !== exactSha256 ||
+            (row.acceptanceManifest.planBodySha256 !== undefined &&
+              row.acceptanceManifest.planBodySha256 !== bodySha256) ||
+            (row.acceptanceManifest.planHash !== undefined &&
+              row.acceptanceManifest.planHash !== expectedHash))) {
+        return {
+          ok: false,
+          code: "manifest_changed",
+          text: "The reviewed acceptance manifest no longer matches the exact plan bytes; request a fresh reviewed handoff. Nothing was dispatched.",
+        };
+      }
       if (
         row.reviewedPlanArtifact !== undefined &&
         (row.reviewedPlanArtifact.sha256 !== exactSha256 ||
@@ -34122,7 +34439,11 @@ export default function workflowExtension(
         milestoneText: row.text,
         planPath,
         planHash: expectedHash,
-        ...(row.recoveryBrief === undefined
+        ...(row.acceptanceManifest === undefined ? {} : { acceptanceManifest: row.acceptanceManifest }),
+        ...(row.recoveryBrief === undefined ||
+          row.recoveryBriefTarget !== "orchestrator" ||
+          row.recoveryBriefAttemptId !== dispatchAttemptId ||
+          (row.recoveryBriefPlanHash !== undefined && row.recoveryBriefPlanHash !== expectedHash)
           ? {}
           : { recoveryBrief: row.recoveryBrief }),
         profile:
@@ -35499,6 +35820,32 @@ export default function workflowExtension(
         content: result.content,
         details: result.details ?? {},
         ...(result.isError ? { isError: true } : {}),
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
+    label: "Planner acceptance manifest",
+    description: "Supply the bounded versioned requirements companion for the current plan. The host verifies exact plan bytes before plan_ready.",
+    parameters: {
+      type: "object",
+      properties: { manifest: { type: "object" } },
+      required: ["manifest"],
+      additionalProperties: false,
+    },
+    async execute(_id, params): Promise<any> {
+      if (!isPlannerChild()) {
+        return { content: [{ type: "text" as const, text: "plan_acceptance_manifest is Planner-only." }], details: {}, isError: true };
+      }
+      const parsed = parseAcceptanceManifest(params.manifest);
+      if (!parsed.ok) {
+        return { content: [{ type: "text" as const, text: parsed.reason }], details: {}, isError: true };
+      }
+      plannerAcceptanceManifest = parsed.value;
+      return {
+        content: [{ type: "text" as const, text: `Acceptance manifest ${parsed.value.digest.slice(0, 12)} recorded; exact plan bytes will be verified at handoff.` }],
+        details: { digest: parsed.value.digest, requirements: parsed.value.requirements.length },
       };
     },
   });
@@ -40321,8 +40668,35 @@ export default function workflowExtension(
       }
     }
     recordEvidenceToolCall(event, ctx);
+    const directorRoot =
+      workflowMode === "director" && !isChildSession();
+    if (directorRoot && directorRun !== undefined) {
+      const containment = directorExecutionToolRefusal(event.toolName);
+      if (containment) return { block: true, reason: containment.reason } as any;
+    }
+    if (
+      directorRoot &&
+      DIRECTOR_BATCH_ADMISSION_TOOLS.has(event.toolName)
+    ) {
+      const scope = custodyScope(ctx.cwd);
+      if (custodyFence.held(scope)) {
+        return { block: true, reason: PARENT_CUSTODY_REFUSAL } as any;
+      }
+      const callId = String((event as any)?.toolCallId ?? "");
+      if (callId) {
+        const reserved = custodyFence.reserve({
+          toolCallId: callId,
+          toolName: event.toolName,
+          scope,
+          generation: custodyFence.generation(),
+        });
+        if (!reserved.ok) {
+          return { block: true, reason: PARENT_CUSTODY_REFUSAL } as any;
+        }
+      }
+    }
     // A Director-era child may not cross its role boundary even if a tool was
-    // reactivated: the coordinator surface never reaches a child.
+    // reactivated: the coordinator surface never reaches a child. 
     if (sessionLineage) {
       const refusal = childRoleToolRefusal(
         sessionLineage.role,

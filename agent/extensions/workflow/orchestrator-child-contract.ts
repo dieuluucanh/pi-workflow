@@ -28,6 +28,10 @@ import {
   isSessionRole,
   type WorkflowChildContext,
 } from "./session-lineage.ts";
+import {
+  parseAcceptanceManifest,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
 
 /** Custom-entry type written into the child's in-memory session. */
 export const ORCHESTRATOR_CHILD_ENTRY = "workflow-orchestrator-child";
@@ -1059,6 +1063,13 @@ function parseWorkflowChildContext(raw: unknown): WorkflowChildParse {
   if (raw.planHash !== undefined && !planHash) {
     return { ok: false, reason: "invalid planHash" };
   }
+  let acceptanceManifest: AcceptanceManifest | undefined;
+  if (raw.acceptanceManifest !== undefined) {
+    if (raw.role !== "orchestrator") return { ok: false, reason: "acceptanceManifest is orchestrator-only" };
+    const parsedManifest = parseAcceptanceManifest(raw.acceptanceManifest);
+    if (!parsedManifest.ok) return { ok: false, reason: parsedManifest.reason };
+    acceptanceManifest = parsedManifest.value;
+  }
   const reviewRequired = raw.reviewRequired;
   if (reviewRequired !== undefined && typeof reviewRequired !== "boolean") {
     return { ok: false, reason: "invalid reviewRequired" };
@@ -1096,6 +1107,7 @@ function parseWorkflowChildContext(raw: unknown): WorkflowChildParse {
       ...(milestoneRef === undefined ? {} : { milestoneRef }),
       ...(planPath === undefined ? {} : { planPath }),
       ...(planHash === undefined ? {} : { planHash }),
+      ...(acceptanceManifest === undefined ? {} : { acceptanceManifest }),
       createdAt: raw.createdAt,
     },
   };
@@ -1179,6 +1191,8 @@ export interface PlannerChildKickoffInput {
   planPathHint?: string;
   /** Bounded project-memory brief: current applicable facts only. */
   memoryBrief?: string;
+  /** Planner-only advisory recovery context. */
+  recoveryBrief?: string;
 }
 
 /** The Planner child's bounded kickoff. Never truncates; overflow throws. */
@@ -1209,6 +1223,9 @@ export function buildPlannerChildKickoff(
     ...(input.memoryBrief
       ? ["", clean(input.memoryBrief)]
       : []),
+    ...(input.recoveryBrief
+      ? ["", "## Planner recovery context (advisory only)", clean(input.recoveryBrief)]
+      : []),
     "",
     "## Protocol",
     "1. Write one plan for this milestone under `.pi/plans/` using the UTC filename convention.",
@@ -1216,7 +1233,7 @@ export function buildPlannerChildKickoff(
     input.reviewRequired
       ? "3. Review Mode is on. Use `plan_revision_done` for each reviewer note; never claim `applied` without changing the plan body."
       : "3. Review Mode is off; do not wait for a reviewer.",
-    "4. Do not execute the plan and do not commit. Stop with `plan_ready`.",
+    "4. Call `plan_acceptance_manifest` with a versioned companion mapping every reviewed requirement to its exact step, outcome and verification. Do not execute the plan and do not commit. Stop with `plan_ready`.",
     ...(input.planPathHint
       ? ["", `Suggested plan path: ${clean(input.planPathHint)}`]
       : []),

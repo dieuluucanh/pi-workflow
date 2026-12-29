@@ -72,6 +72,12 @@ export interface SkipRequest {
   remainingChecks?: string[];
 }
 
+import {
+  parseAcceptanceManifest,
+  validateAcceptanceManifestRoster,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
+
 export interface ParentToolPorts {
   /** The model-driven run record, when one is bound. */
   run: () => OrchestratorRun | undefined;
@@ -107,6 +113,7 @@ export interface ParentToolPorts {
     title?: string;
     steps?: readonly OrchestratorRunStep[];
     workspaces?: readonly WorkspaceDeclarationInput[];
+    acceptanceManifest?: AcceptanceManifest;
   }) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
@@ -643,11 +650,26 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         }
         const workspaces = asWorkspaces(input.workspaces);
         const steps = normalizeToolSteps(input.steps);
+        let acceptanceManifest: AcceptanceManifest | undefined;
+        if (input.acceptanceManifest !== undefined) {
+          const parsedManifest = parseAcceptanceManifest(input.acceptanceManifest);
+          if (!parsedManifest.ok) {
+            return { ok: false, tool: name, code: "invalid_manifest", text: parsedManifest.reason };
+          }
+          acceptanceManifest = parsedManifest.value;
+          if (steps) {
+            const roster = validateAcceptanceManifestRoster(acceptanceManifest, steps);
+            if (!roster.ok) {
+              return { ok: false, tool: name, code: "manifest_roster_mismatch", text: roster.reason };
+            }
+          }
+        }
         const started = await ports.start({
           ...(planPath !== undefined ? { planPath } : {}),
           ...(title !== undefined ? { title } : {}),
           ...(workspaces ? { workspaces } : {}),
           ...(steps ? { steps } : {}),
+          ...(acceptanceManifest ? { acceptanceManifest } : {}),
         });
         if (started.ok) {
           savePending(undefined);

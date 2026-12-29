@@ -356,6 +356,9 @@ export type DirectorSupervisorEvent =
       previousPlan?: { path: string; hash: string };
       notes?: string;
       recoveryBrief?: string;
+      recoveryBriefTarget?: "planner" | "orchestrator";
+      recoveryBriefAttemptId?: string;
+      recoveryBriefPlanHash?: string;
       /** Exact pending decision consumed atomically with the reset. */
       decisionId?: string;
       response?: string;
@@ -498,6 +501,15 @@ export type DirectorSupervisorEvent =
       reason: string;
       report?: WorkflowReport;
       attemptId?: string;
+      turnToken?: string;
+      cursor?: string;
+      at: number;
+    }
+  | {
+      type: "output_limit_recovery_reserved";
+      ref: string;
+      attemptId: string;
+      turnToken: string;
       at: number;
     }
   | {
@@ -1298,7 +1310,12 @@ export function reduceDirectorSupervisor(
                   : { notes: event.notes }),
                 ...(event.recoveryBrief === undefined
                   ? {}
-                  : { recoveryBrief: event.recoveryBrief }),
+                  : {
+                      recoveryBrief: event.recoveryBrief,
+                      ...(event.recoveryBriefTarget ? { recoveryBriefTarget: event.recoveryBriefTarget } : {}),
+                      ...(event.recoveryBriefAttemptId ? { recoveryBriefAttemptId: event.recoveryBriefAttemptId } : {}),
+                      ...(event.recoveryBriefPlanHash ? { recoveryBriefPlanHash: event.recoveryBriefPlanHash } : {}),
+                    }),
               }
             : candidate,
         ),
@@ -1723,6 +1740,8 @@ export function reduceDirectorSupervisor(
           ...(event.attemptId === undefined
             ? {}
             : { attemptId: event.attemptId }),
+          ...(event.turnToken === undefined ? {} : { turnToken: event.turnToken }),
+          ...(event.cursor === undefined ? {} : { cursor: event.cursor }),
         },
       );
       if (!failed.ok) return refusal("state", failed.reason);
@@ -1734,6 +1753,36 @@ export function reduceDirectorSupervisor(
               outcome: "failed",
             });
       return changed({ ...base, run });
+    }
+    case "output_limit_recovery_reserved": {
+      const row = record.run.rows.find((candidate) => candidate.ref === event.ref);
+      if (!row) return refusal("unknown_milestone", `milestone ${event.ref} does not exist`);
+      if (
+        (row.currentAttemptId !== undefined && row.currentAttemptId !== event.attemptId) ||
+        (row.outputLimitRecovery?.attemptId === event.attemptId)
+      ) {
+        return refusal(
+          "output_limit_recovery_exhausted",
+          `milestone ${event.ref} already used its one bounded output-limit recovery for this attempt`,
+        );
+      }
+      const run: DirectorRun = {
+        ...record.run,
+        rows: record.run.rows.map((candidate) =>
+          candidate.ref === event.ref
+            ? {
+                ...candidate,
+                outputLimitRecovery: {
+                  attemptId: event.attemptId,
+                  turnToken: event.turnToken,
+                  at: event.at,
+                },
+              }
+            : candidate,
+        ),
+        updatedAt: event.at,
+      };
+      return changed({ ...record, run });
     }
     case "predecessor_plan_reconciled": {
       const row = record.run.rows.find(

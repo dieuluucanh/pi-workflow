@@ -1567,3 +1567,26 @@ test("a predecessor report reconciliation re-binds the exact attempt and lifts t
   assert.equal(stale.ok, false);
   if (!stale.ok) assert.equal(stale.code, "stale_attempt");
 });
+
+test("output-limit recovery reserves once per attempt and refuses a second cutoff", () => {
+  const base = createDirectorSupervisorRecord(run());
+  const first = reduceDirectorSupervisor(base, {
+    type: "output_limit_recovery_reserved",
+    ref: "1",
+    attemptId: "1-orchestrator-1",
+    turnToken: "1-orchestrator-1.1",
+    at: 20,
+  });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  assert.equal(first.record.run.rows[0]?.outputLimitRecovery?.turnToken, "1-orchestrator-1.1");
+  const second = reduceDirectorSupervisor(first.record, {
+    type: "output_limit_recovery_reserved",
+    ref: "1",
+    attemptId: "1-orchestrator-1",
+    turnToken: "1-orchestrator-1.2",
+    at: 21,
+  });
+  assert.equal(second.ok, false);
+  if (!second.ok) assert.equal(second.code, "output_limit_recovery_exhausted");
+});

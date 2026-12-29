@@ -22,7 +22,10 @@
 
 import type { TodoItem } from "./utils.ts";
 import { ORCHESTRATOR_TOOL_NAMES } from "./orchestrator-tools.ts";
-import { PLAN_REVISION_TOOL_NAME } from "./plan-revision.ts";
+import {
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
+  PLAN_REVISION_TOOL_NAME,
+} from "./plan-revision.ts";
 import { DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
 /** `null` is Default (workflow off). Orchestrator is in the ordinary cycle. */
@@ -64,6 +67,7 @@ export const PLAN_MODE_TOOLS = [
   "questionnaire",
   "workflow_todo",
   PLAN_REVISION_TOOL_NAME,
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
 ] as const;
 
 /**
@@ -71,24 +75,55 @@ export const PLAN_MODE_TOOLS = [
  * edit/write/bash are available because delegation is a prompt convention, not
  * a permission cage — PLUS the parent orchestration tools.
  */
+const PLANNER_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  PLAN_REVISION_TOOL_NAME,
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
+]);
+
 export const ORCHESTRATOR_MODE_TOOLS = [
-  ...PLAN_MODE_TOOLS.filter((name) => name !== PLAN_REVISION_TOOL_NAME),
+  ...PLAN_MODE_TOOLS.filter((name) => !PLANNER_ONLY_TOOLS.has(name)),
   ...ORCHESTRATOR_TOOL_NAMES,
 ] as const;
 
 /**
- * Tools Director keeps active: the full Build-equivalent parent set plus the
- * Director tools. Delegation is a prompt convention, not a permission cage.
- * Deliberately no `plan_revision_done` (authoring is Plan mode) and no
- * `orchestrator_*` (the Director dispatches an Orchestrator child instead).
+ * Bound Director execution keeps only bounded inspection, questions and the
+ * host-managed Director controls. Model shell, file writes, Explorer and
+ * unmanaged third-party tools are deliberately absent; the execution gate
+ * also denies them when a host reactivates a deferred tool.
  */
 /** The one Director tool that is safe during authoring (a proposal only). */
 export const DIRECTOR_ROSTER_TOOL_NAME = "director_propose_roster" as const;
 
+export const DIRECTOR_INSPECTION_MODE_TOOLS = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "questionnaire",
+] as const;
+
 export const DIRECTOR_MODE_TOOLS = [
-  ...PLAN_MODE_TOOLS.filter((name) => name !== PLAN_REVISION_TOOL_NAME),
+  ...DIRECTOR_INSPECTION_MODE_TOOLS,
   ...DIRECTOR_TOOL_NAMES,
 ] as const;
+
+const DIRECTOR_EXECUTION_TOOL_SET: ReadonlySet<string> = new Set(
+  DIRECTOR_MODE_TOOLS,
+);
+
+/** Fail closed for any tool outside the bound Director coordination surface. */
+export function directorExecutionToolRefusal(
+  toolName: string,
+): { reason: string } | undefined {
+  if (DIRECTOR_EXECUTION_TOOL_SET.has(toolName)) return undefined;
+  return {
+    reason:
+      `Director execution containment: \`${toolName}\` is not available during a bound run. ` +
+      "Use the registered Director controls or bounded read-only inspection; " +
+      "shell, file mutation, Explorer and unclassified third-party tools are denied. " +
+      "Use native re-review or ask the operator to change profile/model.",
+  };
+}
 
 /** Director authoring: Plan's tool surface plus exactly the roster proposal. */
 export const DIRECTOR_AUTHORING_MODE_TOOLS = [
@@ -102,7 +137,7 @@ export const DIRECTOR_AUTHORING_MODE_TOOLS = [
  * exists inside the Plan↔Review loop.
  */
 export const NORMAL_MODE_TOOLS: readonly string[] = PLAN_MODE_TOOLS.filter(
-  (name) => name !== PLAN_REVISION_TOOL_NAME,
+  (name) => !PLANNER_ONLY_TOOLS.has(name),
 );
 
 /** Tools Plan removes from an inherited set before re-adding its own. */
@@ -165,15 +200,12 @@ export function orchestratorModeTools(active: readonly string[]): string[] {
 }
 
 /**
- * Active tools for Director EXECUTION: the full instrument set plus any tool
- * the host activated that the workflow does not manage (never silently drop a
- * third-party capability).
+ * Active tools for Director EXECUTION. Unmanaged capabilities are not
+ * inherited: an unclassified third-party tool could mutate the very records
+ * that govern recovery. The active list and execution gate share one set.
  */
-export function directorModeTools(active: readonly string[]): string[] {
-  return unique([
-    ...DIRECTOR_MODE_TOOLS,
-    ...active.filter((name) => !MANAGED_TOOLS.has(name)),
-  ]);
+export function directorModeTools(_active: readonly string[]): string[] {
+  return unique(DIRECTOR_MODE_TOOLS);
 }
 
 /**
@@ -258,7 +290,7 @@ export type ModeRole = "planner" | "builder" | "orchestrator" | "director" | nul
  *     reviewing a roadmap. It must carry Plan's tool/shell/write authority, so
  *     every policy consumer receives `"plan"`.
  *   - EXECUTION (any validated bound run, including `complete`/`interrupted`):
- *     the mode keeps its real identity and the Director's full envelope.
+ *     the mode keeps its real identity and the Director's contained envelope.
  *
  * The ACTUAL mode stays authoritative for persistence, the badge, the model
  * binding (`roleForMode`) and commands. Only authority decisions project.

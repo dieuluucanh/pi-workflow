@@ -61,7 +61,8 @@ test("the execution prompt names the loop and the capability split", () => {
   assert.match(DIRECTOR_EXECUTION_PROMPT, /director_answer/);
   assert.match(DIRECTOR_EXECUTION_PROMPT, /director_approve/);
   assert.match(DIRECTOR_EXECUTION_PROMPT, /director_accept/);
-  assert.match(DIRECTOR_EXECUTION_PROMPT, /full Build-equivalent/);
+  assert.match(DIRECTOR_EXECUTION_PROMPT, /bounded read-only inspection/);
+  assert.doesNotMatch(DIRECTOR_EXECUTION_PROMPT, /full Build-equivalent/);
   assert.match(DIRECTOR_EXECUTION_PROMPT, /run_end/);
   assert.match(DIRECTOR_EXECUTION_PROMPT, /assumption/);
 });

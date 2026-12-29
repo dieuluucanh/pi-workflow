@@ -330,7 +330,7 @@ export const DIRECTOR_EXECUTION_PROMPT = [
   "Rules:",
   "- Do NOT poll director_status after an admission. The durable decision wake names the exact next action; polling burns turns and cannot make the child finish.",
   "- A wake that says the child is waiting on its own Build work is not a failure: do not re-dispatch it.",
-  "- Delegate implementation by default. You keep the full Build-equivalent capability to inspect, verify and unblock, plus the root's own commit path; while a child is live the custody gate blocks mutations.",
+  "- Delegate implementation by default. During a bound run you have bounded read-only inspection and host-managed Director controls only; shell, file mutation, Explorer and unclassified third-party tools are denied. Native children and the operator retain implementation and Git authority.",
   "- Accept only from recorded run_end evidence where every nested row is accepted. A disposed or open row is not completion; review, retry, or close the milestone UNDONE with director_skip.",
   "- A forbidden command, a shell quarantine, a role restriction and a provider billing error are NOT runtime bugs: fix the command/policy/account, do not retry the same call.",
   "- One child at a time. A reload interrupts the run; /director retry starts a fresh child (or retries the Orchestrator on the same approved plan).",

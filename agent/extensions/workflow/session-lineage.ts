@@ -230,6 +230,8 @@ export function childRoleToolRefusal(
  * The immutable child identity carried before the session starts. The contract
  * module validates it; this interface is the single shape both modules share.
  */
+import type { AcceptanceManifest } from "./acceptance-manifest.ts";
+
 export interface WorkflowChildContext {
   version: typeof WORKFLOW_CHILD_VERSION;
   role: SessionRole;
@@ -259,6 +261,8 @@ export interface WorkflowChildContext {
   milestoneRef?: string;
   planPath?: string;
   planHash?: string;
+  /** Exact reviewed requirements carried to a nested Orchestrator. */
+  acceptanceManifest?: AcceptanceManifest;
   createdAt: number;
 }
 

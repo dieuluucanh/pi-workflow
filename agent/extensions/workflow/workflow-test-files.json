@@ -1,4 +1,5 @@
 [
+  "acceptance-manifest.test.ts",
   "director-nested-review.integration.test.ts",
   "director-nested-review.sdk.test.ts",
   "workflow-prefix-invariance.integration.test.ts",

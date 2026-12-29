@@ -15,6 +15,10 @@ import {
   type WorkflowReport,
 } from "./director-protocol.ts";
 import {
+  parseAcceptanceManifest,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
+import {
   restoreDirectorReviewRecord,
   type DirectorReviewRecord,
 } from "./director-review.ts";
@@ -150,6 +154,8 @@ export interface DirectorMilestone {
     sha256: string;
     bodySha256?: string;
   };
+  /** Exact reviewed requirements companion; absent on legacy rows. */
+  acceptanceManifest?: AcceptanceManifest;
   /**
    * P1 optional frozen Git baselines for the admitted repositories. A later
    * HEAD/index identity change refuses replacement/acceptance; absence means
@@ -257,8 +263,13 @@ export interface DirectorMilestone {
     at: number;
   };
   lastFailure?: { kind: string; reason: string; at: number };
-  /** Bounded repair-scope brief carried into the next fresh child. */
+  /** Bounded advisory repair brief; target metadata prevents role leakage. */
   recoveryBrief?: string;
+  recoveryBriefTarget?: "planner" | "orchestrator";
+  recoveryBriefAttemptId?: string;
+  recoveryBriefPlanHash?: string;
+  /** Once-only reservation for same-owner recovery after a clean output limit. */
+  outputLimitRecovery?: { attemptId: string; turnToken: string; at: number };
   notes?: string;
   startedAt?: number;
   endedAt?: number;
@@ -951,6 +962,18 @@ export function planDelivered(
       reason: `milestone ${ref} is ${row.status}, not planner`,
     };
   }
+  const deliveredManifest = input.report?.acceptanceManifest;
+  if (deliveredManifest) {
+    const artifact = input.report?.reviewedPlanArtifact;
+    if (
+      deliveredManifest.planPath !== input.planPath ||
+      (artifact && deliveredManifest.planSha256 !== artifact.sha256) ||
+      (input.planHash && deliveredManifest.planHash !== undefined && deliveredManifest.planHash !== input.planHash) ||
+      (input.planHashBody && deliveredManifest.planHashBody !== undefined && deliveredManifest.planHashBody !== input.planHashBody)
+    ) {
+      return { ok: false, reason: "acceptance manifest does not match the reviewed plan identity" };
+    }
+  }
   if (
     (input.reviewVerdict === "approved" || input.reviewVerdict === "off") &&
     input.report?.reviewFailure !== undefined
@@ -979,6 +1002,8 @@ export function planDelivered(
       const keepReReviewBudget = current.reviewVerdict === "failed";
       const artifact = input.report?.reviewedPlanArtifact ??
         (identityChanged ? undefined : current.reviewedPlanArtifact);
+      const acceptanceManifest = input.report?.acceptanceManifest ??
+        (identityChanged ? undefined : current.acceptanceManifest);
       const completedContentAudit =
         input.reviewVerdict === "approved" || input.reviewVerdict === "rejected";
       const priorReviewAttempts =
@@ -1033,12 +1058,20 @@ export function planDelivered(
         ...(identityChanged
           ? {
               reviewedPlanArtifact: undefined,
+              acceptanceManifest: undefined,
               ...(keepReReviewBudget
                 ? {}
                 : { reviewAttempts: 0, reviewRetries: 0 }),
             }
           : {}),
         ...(artifact === undefined ? {} : { reviewedPlanArtifact: artifact }),
+        ...(acceptanceManifest === undefined ? {} : { acceptanceManifest }),
+        // A delivered plan consumes the Planner's recovery context. It must
+        // never become an Orchestrator instruction on a later admission.
+        recoveryBrief: undefined,
+        recoveryBriefTarget: undefined,
+        recoveryBriefAttemptId: undefined,
+        recoveryBriefPlanHash: undefined,
         review,
         ...(input.report === undefined ? {} : { lastReport: input.report }),
       };
@@ -1684,6 +1717,14 @@ function restoreReviewedPlanArtifact(
   };
 }
 
+function restoreAcceptanceManifest(
+  raw: unknown,
+): Pick<DirectorMilestone, "acceptanceManifest"> | Record<string, never> {
+  if (raw === undefined) return {};
+  const parsed = parseAcceptanceManifest(raw);
+  return parsed.ok ? { acceptanceManifest: parsed.value } : {};
+}
+
 function restoreNativeReceipt(
   raw: unknown,
 ): Pick<DirectorMilestone, "nativeReceipt"> | Record<string, never> {
@@ -1923,6 +1964,7 @@ function restoreRow(
         ? { planHashBody: row.planHashBody }
         : {}),
       ...(legacy ? {} : restoreReviewedPlanArtifact(row.reviewedPlanArtifact)),
+      ...(legacy ? {} : restoreAcceptanceManifest(row.acceptanceManifest)),
       ...(typeof row.plannerNodeId === "string"
         ? { plannerNodeId: row.plannerNodeId }
         : {}),
@@ -1974,7 +2016,32 @@ function restoreRow(
         ? {}
         : { lastFailure: restoredLastFailure }),
       ...(!legacy && typeof row.recoveryBrief === "string" && row.recoveryBrief.trim()
-        ? { recoveryBrief: row.recoveryBrief.trim().slice(0, 4_000) }
+        ? {
+            recoveryBrief: row.recoveryBrief.trim().slice(0, 4_000),
+            ...(row.recoveryBriefTarget === "planner" || row.recoveryBriefTarget === "orchestrator"
+              ? { recoveryBriefTarget: row.recoveryBriefTarget }
+              : {}),
+            ...(typeof row.recoveryBriefAttemptId === "string"
+              ? { recoveryBriefAttemptId: row.recoveryBriefAttemptId }
+              : {}),
+            ...(typeof row.recoveryBriefPlanHash === "string"
+              ? { recoveryBriefPlanHash: row.recoveryBriefPlanHash }
+              : {}),
+          }
+        : {}),
+      ...(!legacy &&
+      row.outputLimitRecovery &&
+      typeof row.outputLimitRecovery === "object" &&
+      typeof (row.outputLimitRecovery as Record<string, unknown>).attemptId === "string" &&
+      typeof (row.outputLimitRecovery as Record<string, unknown>).turnToken === "string" &&
+      typeof (row.outputLimitRecovery as Record<string, unknown>).at === "number"
+        ? {
+            outputLimitRecovery: {
+              attemptId: String((row.outputLimitRecovery as Record<string, unknown>).attemptId),
+              turnToken: String((row.outputLimitRecovery as Record<string, unknown>).turnToken),
+              at: Number((row.outputLimitRecovery as Record<string, unknown>).at),
+            },
+          }
         : {}),
       ...(legacy ? {} : restoreRepoBaselines(row.repoBaselines)),
       ...(!legacy && restoredReport !== undefined

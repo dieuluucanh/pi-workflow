@@ -18,6 +18,7 @@ export type DirectorFailureKind =
   | "model_missing"
   | "host_bundle_stale"
   | "context_overflow"
+  | "output_limit"
   | "transient"
   | "protocol"
   | "unknown";
@@ -216,6 +217,16 @@ export function classifyDirectorFailure(
       requiresRestart: false,
       resumeHint: "Compact or narrow the task, then run /director retry.",
       operatorHint: "The child context exceeds the model window.",
+    };
+  }
+  if (input.stopReason === "length") {
+    return {
+      kind: "output_limit",
+      retryable: true,
+      requiresRestart: false,
+      resumeHint:
+        "Continue the same child with a smaller next task; a second cutoff pauses for /director resume.",
+      operatorHint: "The model hit its per-turn output token limit.",
     };
   }
   if (firstMatch(TRANSIENT_PATTERNS, text)) {

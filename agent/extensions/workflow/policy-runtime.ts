@@ -57,9 +57,9 @@ const ROLE_AUTHORITY: Record<WorkflowRole, number> = {
   // convention, so it must not be narrowed like the read-only roles.
   orchestrator: 2,
   builder: 2,
-  // The Director replaces the human inside an approved roadmap: it keeps the
-  // full parent envelope and can narrow down to any child role.
-  director: 3,
+  // Bound Director execution is read-only coordination. It cannot widen to
+  // Orchestrator/Builder authority through a narrowing request.
+  director: 1,
 };
 
 export function roleAuthority(role: WorkflowRole): number {
@@ -68,6 +68,9 @@ export function roleAuthority(role: WorkflowRole): number {
 
 /** True when `requested` is no stronger than `current`. */
 export function canNarrowRole(current: WorkflowRole, requested: WorkflowRole): boolean {
+  // Director identity is reserved for the root coordination surface; another
+  // role cannot acquire it as a narrowing side effect.
+  if (requested === "director") return current === "director";
   return roleAuthority(requested) <= roleAuthority(current);
 }
 

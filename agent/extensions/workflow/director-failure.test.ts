@@ -180,6 +180,10 @@ test("a typed settlement code classifies as protocol", () => {
 });
 
 test("a generic message is unknown but still bounded", () => {
+  assert.equal(
+    classifyDirectorFailure({ message: "output limit", stopReason: "length" }).kind,
+    "output_limit",
+  );
   const result = classifyDirectorFailure({ message: "something odd" });
   assert.equal(result.kind, "unknown");
   assert.equal(result.resumeHint.length > 0, true);

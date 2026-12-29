@@ -27,7 +27,7 @@ The tree shows possible relationships. One managed child owns the active Directo
 | Owner | Decisions, state and limits |
 |---|---|
 | Human | Product objective, material updates, budget and permissions. Can intervene, revoke or stop at any time. |
-| Director | Synthesizes goals, chooses research, answers questions, assesses fit, requests revisions, evaluates results and changes the strategy within scope. Wakes for judgment. |
+| Director | Synthesizes goals, chooses research, answers questions, assesses fit, requests revisions, evaluates results and changes the strategy within scope. Wakes for judgment. During a bound run it has bounded inspection and host-managed coordination only: model-driven shell, file mutation, Explorer and unclassified third-party mutation tools are denied in every run phase. Authorized effects remain in the owning host tools or child roles; operator model/profile changes and human approvals remain explicit operator actions. |
 | Supervisor | One serialized writer for operation admission, child lifecycle, leases, decision identity, settlement, holds, wake delivery and reconciliation. Does not invent semantic approval. |
 | Researcher | Isolated evidence gathering and alternatives. May recommend and cite. No implementation, approval, new sessions or privilege grants. |
 | Planner and Reviewer | Planner writes a detailed plan against current code just before execution. Reviewer independently audits it via native negotiation. Planner questions normally go to Director. Roadmap review remains a separate native interaction. |
@@ -43,6 +43,12 @@ The tree shows possible relationships. One managed child owns the active Directo
 - **Evaluate and correct.** Compare integrated behavior with every current acceptance criterion. Record failures, unknowns and unsupported checks distinctly. Add bounded repairs and rechecks. Repeated equivalent failure with no useful next action produces a specific blocked outcome. A skip remains undone. A product report identifies evidence, residual limitations and any user action.
 - **Remember.** Maintain scoped facts and brief references to goals, decisions, accepted plans, evidence, unresolved assumptions and steering. Every item carries provenance, applicable revision and freshness. Inject only relevant material. A stale SDK version, changed dependency or invalidated receipt requires reassessment. Rebuild from active lineage after compaction.
 - **Reconcile.** Bind effects to root, generation, roadmap revision or authoring draft, milestone, role, attempt, turn and operation as applicable. Persist intent before effects and validate exact readback. One current result and at most one consumed wake. Reject stale callbacks. Missing handles and pauses do not prove custody release. Reconcile unknown effects before retry. Never relaunch from a display record.
+
+## Director execution containment
+
+A bound Director run is a coordination surface, not an alternate implementation identity. Its active execution surface contains read-only inspection, questions and the registered Director controls; it does not contain `bash`, `powershell`, `edit`, `write`, `explore` or unmanaged third-party tools. The execution gate rechecks this boundary for every tool call, including deferred or reactivated tools, paused and interrupted runs, abort drainage and restored state. Unknown third-party capabilities fail closed. Host appends, node/session persistence, approved roadmap/plan authoring and native Planner/Reviewer or Orchestrator/Builder writes remain with their owning host or child role. A Director cannot rewrite session JSONL, node records, receipts, runtime metadata, profiles, settings, authentication, extension source or approval artifacts as a recovery tactic, and cannot impersonate a human approval, mutate Git or control a descendant through a display record. Review re-audit remains available through the native Reviewer path; provider/model changes remain operator actions.
+
+Rationale: the December 28 incident showed that full Build-equivalent authority let a Director bypass recovery controls by editing transcripts and configuration. Restricting the model surface while preserving host-managed effects closes that path without weakening native review, acceptance or ordinary Build/Planner behavior.
 
 ## Operator experience and approval
 

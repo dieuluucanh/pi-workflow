@@ -101,6 +101,39 @@ test("planner dispatch builds a Plan lineage and the bounded kickoff", async () 
   assert.equal(result.child.ok, true);
 });
 
+test("planner kickoff receives a planner-scoped recovery brief without becoming a plan_ready instruction for Orchestrator", async () => {
+  const plannerResult = await dispatchPlannerChild(
+    planner({ recoveryBrief: "Resume the planning task with the exact recovery direction." }),
+  );
+  assert.equal(plannerResult.ok, true);
+  if (plannerResult.ok) {
+    assert.match(plannerResult.kickoff, /Planner recovery context/);
+    assert.match(plannerResult.kickoff, /exact recovery direction/);
+  }
+  const orchestratorResult = await dispatchOrchestratorChild(orchestrator());
+  assert.equal(orchestratorResult.ok, true);
+  if (orchestratorResult.ok) {
+    assert.doesNotMatch(orchestratorResult.kickoff, /Planner recovery context/);
+    assert.doesNotMatch(orchestratorResult.kickoff, /plan_ready/);
+  }
+});
+
+test("paused question restores without minting a turn and output-limit continuation mints exactly one", () => {
+  const c = createDirectorChildController({ now: () => 10 });
+  c.begin("planner", "m1", { attemptId: "m1-planner-1", turnToken: "m1-planner-1.1" });
+  c.markStarted();
+  c.markQuestion("q1");
+  c.markPaused();
+  assert.equal(c.restorePausedQuestion("q1").ok, true);
+  assert.equal(c.state().phase, "question_pending");
+  assert.equal(c.state().turnToken, "m1-planner-1.1");
+  const running = createDirectorChildController({ now: () => 20 });
+  running.begin("planner", "m1", { attemptId: "m1-planner-1", turnToken: "m1-planner-1.1" });
+  running.markStarted();
+  assert.equal(running.continueAfterOutputLimit().ok, true);
+  assert.equal(running.state().turnToken, "m1-planner-1.2");
+});
+
 test("a large question count never refuses a dispatch", async () => {
   let calls = 0;
   const result = await dispatchPlannerChild(

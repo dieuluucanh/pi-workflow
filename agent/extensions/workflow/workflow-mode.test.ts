@@ -63,6 +63,7 @@ test("tools: Plan keeps the gated tools active and owns the workflow set", () =>
     "questionnaire",
     "workflow_todo",
     "plan_revision_done",
+    "plan_acceptance_manifest",
   ]);
   // edit/write stay active so the tool_call gate can explain the refusal.
   assert.ok(plan.includes("edit"));
@@ -80,6 +81,14 @@ test("tools: plan_revision_done is Plan-only, never Build/Default", () => {
   );
   assert.equal(
     (NORMAL_MODE_TOOLS as readonly string[]).includes("plan_revision_done"),
+    false,
+  );
+  assert.equal(
+    (PLAN_MODE_TOOLS as readonly string[]).includes("plan_acceptance_manifest"),
+    true,
+  );
+  assert.equal(
+    (NORMAL_MODE_TOOLS as readonly string[]).includes("plan_acceptance_manifest"),
     false,
   );
   const build = buildModeTools(["read", "bash"]);
@@ -366,21 +375,34 @@ test("projection: an unbound Director authors as Plan, a bound one executes", ()
   assert.equal(policyModeForMode("director", false), "plan");
   assert.equal(isDirectorAuthoring("director", false), true);
   // ANY validated bound run (ready/running/paused/complete/incomplete/
-  // interrupted) keeps the real mode and its full envelope.
+  // interrupted) keeps the real mode and its contained execution envelope.
   assert.equal(policyModeForMode("director", true), "director");
   assert.equal(isDirectorAuthoring("director", true), false);
 });
 
-test("tools: Director execution keeps the instrument set and unmanaged tools", () => {
+test("tools: Director execution is inspection and host coordination only", () => {
   const active = ["read", "bash", "write", "edit", "third_party_tool"];
   const tools = directorModeTools(active);
   for (const tool of DIRECTOR_TOOL_NAMES) {
     assert.ok(tools.includes(tool), `${tool} must stay active`);
   }
-  assert.ok(tools.includes("edit"));
-  assert.ok(tools.includes("write"));
+  for (const tool of ["read", "grep", "find", "ls", "questionnaire"]) {
+    assert.ok(tools.includes(tool), `${tool} inspection must stay active`);
+  }
+  for (const tool of [
+    "bash",
+    "powershell",
+    "edit",
+    "write",
+    "multi_edit",
+    "apply_patch",
+    "explore",
+    "workflow_todo",
+    "third_party_tool",
+  ]) {
+    assert.equal(tools.includes(tool), false, `${tool} must not be active`);
+  }
   assert.equal(tools.includes("plan_revision_done"), false);
-  assert.ok(tools.includes("third_party_tool"), "unmanaged tools never dropped");
   assert.equal(new Set(tools).size, tools.length, "no duplicates");
 });
 

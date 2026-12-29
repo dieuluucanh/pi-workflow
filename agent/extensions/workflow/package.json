@@ -16,7 +16,7 @@
   "description": "Plan↔Build mode with an independent Review Mode reviewer, questionnaire, subagent explore, todos and shadow-checkpoint rewind, plus a model-driven Orchestrator that binds the parent's TODO rows and dispatches one in-process Build child per row (no new window/tab).",
   "license": "MIT",
   "scripts": {
-    "test": "node --test director-nested-review.integration.test.ts director-nested-review.sdk.test.ts execution-recovery-row19.test.ts execution-recovery-row22.test.ts execution-perf.test.ts execution-events.test.ts task-projection.test.ts recovery-state.test.ts recovery-policy.test.ts decision-runtime.test.ts execution-recovery-direct-build.test.ts execution-context.test.ts execution-recovery-phase3.test.ts orchestrator-recovery-bridge.test.ts evidence-scan.test.ts context-overhead.test.ts execution-recovery-eval.test.ts execution-recovery-package.test.ts run-workflow-test-suite.mjs",
+    "test": "node --test acceptance-manifest.test.ts director-nested-review.integration.test.ts director-nested-review.sdk.test.ts execution-recovery-row19.test.ts execution-recovery-row22.test.ts execution-perf.test.ts execution-events.test.ts task-projection.test.ts recovery-state.test.ts recovery-policy.test.ts decision-runtime.test.ts execution-recovery-direct-build.test.ts execution-context.test.ts execution-recovery-phase3.test.ts orchestrator-recovery-bridge.test.ts evidence-scan.test.ts context-overhead.test.ts execution-recovery-eval.test.ts execution-recovery-package.test.ts run-workflow-test-suite.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check:policy": "node --experimental-transform-types scripts/verify-write-policy.mjs",
     "check:read-policy": "node --experimental-transform-types scripts/verify-read-policy.mjs",
@@ -63,6 +63,7 @@
     "project-evaluation.ts",
     "director-session-templates.ts",
     "approval-templates.ts",
+    "acceptance-manifest.ts",
     "director-child-controller.ts",
     "director-command.ts",
     "director-commit.ts",

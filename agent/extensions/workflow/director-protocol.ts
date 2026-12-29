@@ -10,6 +10,10 @@
  */
 
 import fs from "node:fs";
+import {
+  parseAcceptanceManifest,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
 
 /**
  * v2 adds attempt/turn binding so a settlement is authoritative only for the
@@ -132,6 +136,8 @@ export interface WorkflowReport {
     sha256: string;
     bodySha256?: string;
   };
+  /** Versioned reviewed requirements companion; absent means legacy/unverified. */
+  acceptanceManifest?: AcceptanceManifest;
   /**
    * Optional terminal projection bound to the native Orchestrator run. Absent
    * on older bound v2 reports (readable history, not acceptance proof under
@@ -648,6 +654,12 @@ export function parseWorkflowReport(
       ...(bodySha256 === undefined ? {} : { bodySha256 }),
     };
   }
+  let acceptanceManifest: AcceptanceManifest | undefined;
+  if (raw.acceptanceManifest !== undefined) {
+    const parsedManifest = parseAcceptanceManifest(raw.acceptanceManifest);
+    if (!parsedManifest.ok) return { ok: false, reason: parsedManifest.reason };
+    acceptanceManifest = parsedManifest.value;
+  }
   let nativeProof: NativeRunProof | undefined;
   if (raw.nativeProof !== undefined) {
     if (!isRecord(raw.nativeProof)) {
@@ -745,6 +757,7 @@ export function parseWorkflowReport(
       ...(turnToken === undefined ? {} : { turnToken }),
       ...(revision === undefined ? {} : { revision }),
       ...(reviewedPlanArtifact === undefined ? {} : { reviewedPlanArtifact }),
+      ...(acceptanceManifest === undefined ? {} : { acceptanceManifest }),
       ...(nativeProof === undefined ? {} : { nativeProof }),
     },
   };
@@ -981,6 +994,15 @@ export function findOpenQuestion(
   entries: readonly unknown[],
   childKey: string,
 ): WorkflowQuestion | undefined {
+  const closedIds = new Set<string>();
+  for (const entry of entries) {
+    if (!isRecord(entry)) continue;
+    if (entry.type !== "custom" || entry.customType !== WORKFLOW_QUESTION_ENTRY) continue;
+    const parsed = parseWorkflowQuestion(entry.data);
+    if (parsed.ok && parsed.value.childKey === childKey && parsed.value.status !== "open") {
+      closedIds.add(parsed.value.id);
+    }
+  }
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     if (!isRecord(entry)) continue;
@@ -991,7 +1013,8 @@ export function findOpenQuestion(
     if (
       parsed.ok &&
       parsed.value.childKey === childKey &&
-      parsed.value.status === "open"
+      parsed.value.status === "open" &&
+      !closedIds.has(parsed.value.id)
     ) {
       return parsed.value;
     }
@@ -1029,6 +1052,7 @@ export function buildWorkflowReport(input: {
   turnToken?: string;
   revision?: number;
   reviewedPlanArtifact?: WorkflowReport["reviewedPlanArtifact"];
+  acceptanceManifest?: WorkflowReport["acceptanceManifest"];
   nativeProof?: NativeRunProof;
 }): WorkflowReport {
   const parsed = parseWorkflowReport({
@@ -1117,11 +1141,29 @@ export function readDirectorChildSettlementFrom(
     );
     if (index >= 0) start = index + 1;
   }
+  // Answered/cancelled/expired tombstones close the matching open question
+  // even when the original open entry is older than the tombstone. The newest
+  // disposition for one question id wins.
+  const closedQuestionIds = new Set<string>();
+  for (const entry of entries) {
+    if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== WORKFLOW_QUESTION_ENTRY) {
+      continue;
+    }
+    const parsed = parseWorkflowQuestion(entry.data);
+    if (parsed.ok && parsed.value.status !== "open") {
+      closedQuestionIds.add(parsed.value.id);
+    }
+  }
   for (let index = entries.length - 1; index >= start; index -= 1) {
     const entry = entries[index];
     if (!isRecord(entry)) continue;
     const settlement = settlementFromEntry(entry);
-    if (settlement) return settlement;
+    if (!settlement) continue;
+    if (settlement.kind === "question") {
+      if (settlement.question.status !== "open") continue;
+      if (closedQuestionIds.has(settlement.question.id)) continue;
+    }
+    return settlement;
   }
   return undefined;
 }
@@ -1568,24 +1610,60 @@ export function readChildLastAssistant(
  */
 export function readChildLastAssistantError(
   sessionFile: string | undefined,
-): { message: string; stopReason?: string; at?: number } | undefined {
+): {
+  message: string;
+  stopReason?: string;
+  at?: number;
+  /** Bounded terminal facts for a clean output-limit stop. */
+  toolCallCount?: number;
+  hasUnresolvedToolWork?: boolean;
+  outputTokens?: number;
+  usageKnown?: boolean;
+} | undefined {
   const message = readChildLastAssistantMessage(sessionFile);
   if (!message) return undefined;
   const stopReason =
     typeof message.stopReason === "string" ? message.stopReason : undefined;
   const errorMessage =
     typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
-  if (stopReason !== "error" && !errorMessage) return undefined;
-  const text =
-    errorMessage || assistantMessageText(message, 2_000) || "the provider returned an error";
+  const isLength = stopReason === "length" && !errorMessage;
+  if (stopReason !== "error" && !errorMessage && !isLength) return undefined;
+  const content = Array.isArray(message.content) ? message.content : [];
+  const toolCallCount = content.filter(
+    (part) =>
+      isRecord(part) &&
+      (part.type === "toolCall" ||
+        part.type === "tool_use" ||
+        part.type === "tool-call"),
+  ).length;
+  const text = isLength
+    ? assistantMessageText(message, 2_000) || "output limit (length) with no assistant text"
+    : errorMessage || assistantMessageText(message, 2_000) || "the provider returned an error";
   const at =
     typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
       ? message.timestamp
       : undefined;
+  const usage = isRecord((message as Record<string, unknown>).usage)
+    ? ((message as Record<string, unknown>).usage as Record<string, unknown>)
+    : undefined;
+  const outputTokens =
+    usage && typeof usage.output === "number" && Number.isFinite(usage.output)
+      ? usage.output
+      : usage && typeof usage.outputTokens === "number" && Number.isFinite(usage.outputTokens)
+        ? usage.outputTokens
+        : undefined;
   return {
     message: text,
     ...(stopReason === undefined ? {} : { stopReason }),
     ...(at === undefined ? {} : { at }),
+    ...(isLength
+      ? {
+          toolCallCount,
+          hasUnresolvedToolWork: toolCallCount > 0,
+          ...(outputTokens === undefined ? {} : { outputTokens }),
+          usageKnown: outputTokens !== undefined,
+        }
+      : {}),
   };
 }
 

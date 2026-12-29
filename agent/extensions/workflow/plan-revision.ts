@@ -26,6 +26,7 @@ import { splitReviewerAppendix, type ReviewNote } from "./utils.ts";
 
 /** The tool name Plan mode activates for the revision turn. */
 export const PLAN_REVISION_TOOL_NAME = "plan_revision_done";
+export const PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME = "plan_acceptance_manifest";
 
 /** Whole-prompt bound, mirroring the Orchestrator child kickoff bound. */
 export const MAX_REVISION_PROMPT_CHARS = 12_000;

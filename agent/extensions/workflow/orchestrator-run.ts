@@ -32,6 +32,13 @@ import type {
 } from "./orchestrator-evidence.ts";
 import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
 import { scanShell } from "./shell-text.ts";
+import {
+  acceptanceCriteriaFromManifest,
+  parseAcceptanceManifest,
+  validateAcceptanceManifestCoverage,
+  validateAcceptanceManifestRoster,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
 
 const SKIPPED_SOURCES: ReadonlySet<string> = new Set([
   "declared_contract",
@@ -693,6 +700,8 @@ export interface OrchestratorRun {
   schemaVersion: typeof ORCHESTRATOR_RUN_SCHEMA_VERSION;
   runId: string;
   planPath?: string;
+  /** Reviewed requirements and canonical digest bound to this exact roster. */
+  acceptanceManifest?: AcceptanceManifest;
   title: string;
   rows: OrchestratorRunRow[];
   /** Resolved roots the model declared at start time. */
@@ -719,6 +728,7 @@ export interface OrchestratorRun {
 export interface CreateOrchestratorRunInput {
   title?: string;
   planPath?: string;
+  acceptanceManifest?: AcceptanceManifest;
   steps: readonly OrchestratorRunStep[];
   workspaces?: readonly OrchestratorRunWorkspace[];
   now?: number;
@@ -1267,6 +1277,35 @@ export function createOrchestratorRun(
   }
   const primary = workspaces?.find((workspace) => workspace.primary);
   const rows = buildRows(input.steps, byId, primary);
+  if (input.acceptanceManifest) {
+    const roster = validateAcceptanceManifestRoster(
+      input.acceptanceManifest,
+      rows.map((row) => row.text),
+    );
+    if (!roster.ok) throw new Error(roster.reason);
+    const criteria = acceptanceCriteriaFromManifest(input.acceptanceManifest);
+    for (const row of rows) {
+      const additions = criteria.filter((criterion) => {
+        const requirement = input.acceptanceManifest!.requirements.find((item) => item.id === criterion.id)!;
+        return requirement.stepRef === row.ref;
+      });
+      const ids = new Set(row.acceptance.items.map((item) => item.id));
+      for (const addition of additions) {
+        if (ids.has(addition.id)) throw new Error(`duplicate acceptance requirement id ${addition.id}`);
+        ids.add(addition.id);
+      }
+      row.acceptance = {
+        ...row.acceptance,
+        status: "pending",
+        items: [
+          ...row.acceptance.items,
+          ...additions.map((criterion) => ({ ...criterion, state: "pending" as const })),
+        ],
+      };
+    }
+    const coverage = validateAcceptanceManifestCoverage(input.acceptanceManifest, rows);
+    if (!coverage.ok) throw new Error(coverage.reason);
+  }
   const title = (input.title ?? "").trim() || "Orchestrator work";
   const slug = title
     .toLowerCase()
@@ -1277,6 +1316,7 @@ export function createOrchestratorRun(
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
     runId: `run-${now.toString(36)}-${slug}`,
     ...(input.planPath ? { planPath: input.planPath } : {}),
+    ...(input.acceptanceManifest ? { acceptanceManifest: input.acceptanceManifest } : {}),
     title,
     rows,
     ...(workspaces ? { workspaces } : {}),
@@ -4984,6 +5024,19 @@ function restoreOrchestratorRunValue(
     return undefined;
   }
   if (rows.length === 0 || rows.length !== record.rows.length) return undefined;
+  let acceptanceManifest: AcceptanceManifest | undefined;
+  if (record.acceptanceManifest !== undefined) {
+    const parsedManifest = parseAcceptanceManifest(record.acceptanceManifest);
+    if (!parsedManifest.ok) return undefined;
+    acceptanceManifest = parsedManifest.value;
+    const roster = validateAcceptanceManifestRoster(
+      acceptanceManifest,
+      rows.map((row) => row.text),
+    );
+    if (!roster.ok) return undefined;
+    const coverage = validateAcceptanceManifestCoverage(acceptanceManifest, rows);
+    if (!coverage.ok) return undefined;
+  }
   const restoredPhase = restorePhase(record.phase);
   const phase = restoredPhase.phase;
   let stopIntent = restoreStopIntent(record.stopIntent, runId);
@@ -5022,6 +5075,7 @@ function restoreOrchestratorRunValue(
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
     runId,
     ...(typeof record.planPath === "string" ? { planPath: record.planPath } : {}),
+    ...(acceptanceManifest ? { acceptanceManifest } : {}),
     title: typeof record.title === "string" && record.title.trim() ? record.title : "Orchestrator work",
     rows,
     ...(workspaces ? { workspaces } : {}),

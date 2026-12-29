@@ -128,6 +128,8 @@ export interface PlannerDispatchInput
   planPathHint?: string;
   /** Bounded project-memory brief for this Planner turn. */
   memoryBrief?: string;
+  /** Planner-scoped advisory recovery context, never Orchestrator guidance. */
+  recoveryBrief?: string;
   /** Told to the Planner as context; not an admission limit. */
   questionsAsked: number;
   /** Test seam; the real factory is used when omitted. */
@@ -180,6 +182,9 @@ export function plannerKickoffFor(input: PlannerDispatchInput): string {
     ...(input.memoryBrief === undefined
       ? {}
       : { memoryBrief: input.memoryBrief }),
+    ...(input.recoveryBrief === undefined
+      ? {}
+      : { recoveryBrief: input.recoveryBrief }),
   });
 }
 
@@ -241,6 +246,8 @@ export interface OrchestratorDispatchInput
   milestoneText: string;
   planPath: string;
   planHash: string;
+  /** Exact reviewed requirements bound to this Orchestrator lineage. */
+  acceptanceManifest?: import("./acceptance-manifest.ts").AcceptanceManifest;
   /** Bounded repair-scope brief from the Director's retry decision. */
   recoveryBrief?: string;
   /** Parent workflow profile to seed the child when it has no explicit choice. */
@@ -270,6 +277,7 @@ export function orchestratorLineageFor(
     milestoneRef: input.milestoneRef,
     planPath: input.planPath,
     planHash: input.planHash,
+    ...(input.acceptanceManifest === undefined ? {} : { acceptanceManifest: input.acceptanceManifest }),
     ...(input.profile === undefined ? {} : { profile: input.profile }),
     createdAt: Date.now(),
   };
@@ -394,6 +402,10 @@ export interface DirectorChildController {
   markTimeout(): DirectorTransition;
   answer(): DirectorTransition;
   feedback(): DirectorTransition;
+  /** paused-with-open-question -> question_pending without minting a turn. */
+  restorePausedQuestion(questionId: string): DirectorTransition;
+  /** One bounded same-owner continuation after a confirmed output limit. */
+  continueAfterOutputLimit(): DirectorTransition;
   /** plan_ready -> running for an exact-plan re-review (no content feedback). */
   reviewRetry(): DirectorTransition;
   /**
@@ -572,6 +584,32 @@ export function createDirectorChildController(
       return accept({
         ...state,
         phase: "running",
+        startedAt: now(),
+      });
+    },
+
+    continueAfterOutputLimit() {
+      if (state.phase !== "running") {
+        return refuse(`the child is ${state.phase}, not running`);
+      }
+      return accept({
+        ...state,
+        phase: "running",
+        startedAt: now(),
+        turnToken: nextTurnToken(state.attemptId, state.turnToken),
+      });
+    },
+
+    restorePausedQuestion(questionId) {
+      if (state.phase !== "paused") {
+        return refuse(`the child is ${state.phase}, not paused`);
+      }
+      if (!questionId.trim() || state.questionId !== questionId) {
+        return refuse("the paused child does not own that open question");
+      }
+      return accept({
+        ...state,
+        phase: "question_pending",
         startedAt: now(),
       });
     },

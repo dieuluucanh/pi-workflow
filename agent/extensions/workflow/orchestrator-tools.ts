@@ -67,6 +67,11 @@ export const ORCHESTRATOR_TOOLS: readonly ToolSpec[] = [
           description: "Absolute approved plan path. Omit when using explicit standalone steps.",
         },
         title: { type: "string", description: "Short title for a standalone run." },
+        acceptanceManifest: {
+          type: "object",
+          description: "Optional versioned reviewed requirements companion. Its exact plan digest, requirement IDs and roster are validated before start; it never grants execution authority by itself.",
+          additionalProperties: true,
+        },
         steps: {
           type: "array",
           maxItems: MAX_STEPS,

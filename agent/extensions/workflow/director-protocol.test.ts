@@ -22,6 +22,8 @@ import {
   readChildLastAssistantError,
   readSelectedSessionBranch,
   recentActivityLines,
+  findOpenQuestion,
+  readDirectorChildSettlementFrom,
   validateNativeRunProof,
   isDuplicateTerminalReport,
   validateQuestionAnswers,
@@ -265,6 +267,61 @@ test("readChildLastAssistant returns the newest assistant text", () => {
     assert.equal(readChildLastAssistant(undefined), undefined);
     assert.equal(readChildLastAssistant(path.join(dir, "missing.jsonl")), undefined);
     assert.equal(readChildLastAssistant(file, 3), "sec");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("answered question tombstones close the older open record and are not settlements", () => {
+  const open: WorkflowQuestion = {
+    ...question(),
+    status: "open",
+    attemptId: "attempt-1",
+    turnToken: "attempt-1.1",
+  };
+  const answered: WorkflowQuestion = {
+    ...open,
+    status: "answered",
+    answeredAt: 2,
+    answeredBy: "director",
+  };
+  const entries = [
+    { type: "custom", customType: WORKFLOW_QUESTION_ENTRY, id: "e1", data: open },
+    { type: "custom", customType: WORKFLOW_QUESTION_ENTRY, id: "e2", data: answered },
+  ];
+  assert.equal(findOpenQuestion(entries, open.childKey), undefined);
+  assert.equal(readDirectorChildSettlementFrom(entries), undefined);
+  const second: WorkflowQuestion = {
+    ...open,
+    id: "q-2",
+    createdAt: 3,
+  };
+  assert.equal(
+    findOpenQuestion([...entries, { type: "custom", customType: WORKFLOW_QUESTION_ENTRY, id: "e3", data: second }], open.childKey)?.id,
+    "q-2",
+  );
+});
+
+test("a clean length stop exposes zero-call terminal facts and classifies as output_limit", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-dp-length-"));
+  const file = path.join(dir, "child.jsonl");
+  try {
+    fs.writeFileSync(file, JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "" }],
+        stopReason: "length",
+        usage: { output: 16384 },
+        timestamp: 2222,
+      },
+    }));
+    const facts = readChildLastAssistantError(file);
+    assert.equal(facts?.stopReason, "length");
+    assert.equal(facts?.toolCallCount, 0);
+    assert.equal(facts?.hasUnresolvedToolWork, false);
+    assert.equal(facts?.outputTokens, 16384);
+    assert.equal(facts?.usageKnown, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

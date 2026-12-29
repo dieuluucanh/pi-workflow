@@ -98,9 +98,9 @@ export const ROLE_POLICIES: Record<WorkflowRole, RolePolicy> = {
   },
   director: {
     role: "director",
-    commandClass: "full",
-    canWrite: true,
-    description: "Build-equivalent; delegation is a convention",
+    commandClass: "read-only",
+    canWrite: false,
+    description: "bounded inspection and host-managed coordination only",
   },
   builder: {
     role: "builder",
