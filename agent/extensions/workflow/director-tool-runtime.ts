@@ -276,6 +276,11 @@ export interface DirectorToolRuntime {
 export function createDirectorToolRuntime(
   ports: DirectorToolPorts,
 ): DirectorToolRuntime {
+  const inFlight = new Map<
+    string,
+    { key: string; admissionId: string; promise: Promise<DirectorToolResult> }
+  >();
+  let admissionSeq = 0;
   return {
     names: DIRECTOR_TOOL_NAMES,
     async call(name, params) {
@@ -283,8 +288,32 @@ export function createDirectorToolRuntime(
       if (!validated.ok) {
         return { ok: false, code: "invalid_input", text: validated.error };
       }
+      const requestKey = JSON.stringify(validated.value ?? {});
+      const active = inFlight.get(name);
+      if (active) {
+        if (active.key !== requestKey) {
+          return {
+            ok: false,
+            code: "duplicate_conflict",
+            text: `A different ${name} request is already in flight (${active.admissionId}); wait for its receipt before sending another instruction.`,
+          };
+        }
+        const result = await active.promise;
+        const receipt = {
+          ...(result.details && typeof result.details === "object" ? result.details : {}),
+          coalesced: true,
+          admissionId: active.admissionId,
+        };
+        return {
+          ...result,
+          text: `${result.text} [coalesced into ${active.admissionId}; no second prompt or budget charge]`,
+          details: receipt,
+        };
+      }
       const gate = ports.eligibility(name);
       if (gate) return { ok: false, code: "not_eligible", text: gate };
+      const admissionId = `${name}#${++admissionSeq}`;
+      const run = (async (): Promise<DirectorToolResult> => {
       switch (name) {
         case "director_start":
           return ports.start({
@@ -373,6 +402,14 @@ export function createDirectorToolRuntime(
         case "director_steer":
           return ports.steer({ text: validated.value.text as string });
       }
+      })();
+      const tracked = run.finally(() => {
+        if (inFlight.get(name)?.admissionId === admissionId) inFlight.delete(name);
+      });
+      if (name !== "director_status") {
+        inFlight.set(name, { key: requestKey, admissionId, promise: tracked });
+      }
+      return tracked;
     },
   };
 }
