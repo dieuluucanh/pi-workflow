@@ -594,6 +594,77 @@ export function applyTodoUpdate(
     const k = todoKey({ text: p.text });
     if (k && !byTextKey.has(k)) byTextKey.set(k, p);
   }
+  // Validate the WHOLE transaction before mutating anything. Unknown,
+  // duplicate or conflicting explicit identities and malformed entries must
+  // never remove the list or increment the revision.
+  if (!Array.isArray(incoming)) {
+    return {
+      items: prev.map((item) => ({ ...item })),
+      added: 0,
+      removed: 0,
+      kept: 0,
+      normalized: 0,
+      warnings: [],
+      refused: "todos must be an explicit array; the current list is unchanged.",
+    };
+  }
+  const seenIds = new Set<string>();
+  const seenRefs = new Set<string>();
+  const seenMatches = new Set<TodoItem>();
+  const planned: Array<{ raw: TodoUpdateEntry; match?: TodoItem; matchedBy?: "id" | "ref" | "text"; text?: string }> = [];
+  for (const raw of incoming) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {
+        items: prev.map((item) => ({ ...item })),
+        added: 0,
+        removed: 0,
+        kept: 0,
+        normalized: 0,
+        warnings: [],
+        refused: "Every todo update entry must be an object; the current list is unchanged.",
+      };
+    }
+    const rawId = raw.id !== undefined && String(raw.id).trim() ? String(raw.id).trim() : undefined;
+    const rawRef = raw.ref !== undefined && String(raw.ref).trim() ? String(raw.ref).trim() : undefined;
+    const text = normalizeStepText(raw.text ?? "");
+    if (rawId) {
+      if (seenIds.has(rawId)) {
+        return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Duplicate explicit id "${rawId}"; nothing was changed.` };
+      }
+      seenIds.add(rawId);
+      if (!byId.has(rawId)) {
+        return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Unknown explicit id "${rawId}"; read the list and use an existing id or omit id to create a new item. Nothing was changed.` };
+      }
+    }
+    let refMatch: TodoItem | undefined;
+    if (rawRef) {
+      if (seenRefs.has(rawRef)) {
+        return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Duplicate explicit ref "${rawRef}"; nothing was changed.` };
+      }
+      seenRefs.add(rawRef);
+      refMatch = byRef.get(rawRef.toLowerCase());
+      if (!refMatch) {
+        const resolved = resolveTodoRef(prev, rawRef);
+        if (!resolved.item || resolved.ambiguous) {
+          return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Unknown or ambiguous explicit ref "${rawRef}"; read the list and use its numeric ref. Nothing was changed.` };
+        }
+        refMatch = resolved.item;
+      }
+    }
+    const idMatch = rawId ? byId.get(rawId) : undefined;
+    if (idMatch && refMatch && idMatch !== refMatch) {
+      return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Conflicting explicit id "${rawId}" and ref "${rawRef}" name different items; nothing was changed.` };
+    }
+    const match = idMatch ?? refMatch ?? (text ? byTextKey.get(todoKey({ text })) : undefined);
+    if (match && seenMatches.has(match)) {
+      return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Duplicate entry for "${match.text}"; each item may appear once. Nothing was changed.` };
+    }
+    if (match) seenMatches.add(match);
+    if (!match && !text) {
+      return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: "An update entry has no id, ref or text; nothing was changed." };
+    }
+    planned.push({ raw, ...(match ? { match } : {}), ...(rawId ? { matchedBy: "id" as const } : rawRef ? { matchedBy: "ref" as const } : {}), ...(text ? { text } : {}) });
+  }
   const used = new Set<TodoItem>();
   const items: TodoItem[] = [];
   const warnings: string[] = [];

@@ -514,6 +514,37 @@ test("controller: the settle event carries the final todos and policy refusals",
   assert.match(input.policyRefusals[0] ?? "", /Commit policy is 'never'/);
 });
 
+test("controller: validated empty TODO snapshot clears the parent view, malformed snapshot keeps it", async () => {
+  const fake = makeChild();
+  const { controller, states } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "open/m" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_end",
+    toolName: "workflow_todo",
+    isError: false,
+    result: { details: { todos: [{ step: 1, text: "keep me", status: "pending" }] } },
+  });
+  assert.equal(controller.state().todos.length, 1);
+  fake.emit({
+    type: "tool_execution_end",
+    toolName: "workflow_todo",
+    isError: false,
+    result: { details: { todos: [] } },
+  });
+  assert.deepEqual(controller.state().todos, []);
+  assert.equal(states.at(-1)?.todos.length, 0);
+  // Omitted details are not an explicit clear.
+  fake.emit({
+    type: "tool_execution_end",
+    toolName: "workflow_todo",
+    isError: false,
+    result: { details: {} },
+  });
+  assert.deepEqual(controller.state().todos, []);
+});
+
 test("controller: a hung settle report fails, releases and never wedges settling", async () => {
   const fake = makeChild();
   const { controller, errors } = makeController({

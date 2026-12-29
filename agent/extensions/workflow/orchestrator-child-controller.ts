@@ -1449,8 +1449,23 @@ export function createOrchestratorChildController(
       ]);
       if (name === "workflow_todo") {
         const result = event.result as { details?: { todos?: unknown } } | undefined;
-        const todos = asTodoItems(result?.details?.todos);
-        if (todos.length > 0) publish({ todos });
+        const rawTodos = result?.details?.todos;
+        // Omitted or malformed snapshots must not clear the list; an explicit
+        // validated array (including []) is authoritative.
+        const validSnapshot =
+          Array.isArray(rawTodos) &&
+          rawTodos.length <= 100 &&
+          rawTodos.every(
+            (item) =>
+              item &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              typeof (item as { text?: unknown }).text === "string" &&
+              String((item as { text?: unknown }).text).trim().length > 0,
+          );
+        if (validSnapshot) {
+          publish({ todos: asTodoItems(rawTodos) });
+        }
       } else if (failed) {
         const text = toolErrorText(event.result);
         if (text && isPolicyRefusal(text)) notePolicyRefusal(text);

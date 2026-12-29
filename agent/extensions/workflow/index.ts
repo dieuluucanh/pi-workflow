@@ -20272,17 +20272,20 @@ export default function workflowExtension(
       const live = todoExecutionLive(policyModeNow());
       const renderList = (items: TodoItem[]) => {
         const base = items.length
-          ? `Steps are numbered GLOBALLY 1..${items.length}:
+          ? `Steps are numbered GLOBALLY 1..${items.length} (stable ids are separate from numeric refs; revision ${todos.revision}):
 ` +
             items
               .map((t) => {
                 const g = t.group ? `[${t.group}] ` : "";
-                return `${g}${formatTodoLine(t)}`;
+                const id = t.id ? ` (id ${t.id})` : "";
+                return `${g}${formatTodoLine(t)}${id}`;
               })
               .join("\n")
-          : "(empty)";
+          : `(empty; revision ${todos.revision})`;
         return base;
       };
+      const syntaxHint =
+        "Use update with expectedRevision to replace/edit items. Omit id to create a new item; never invent an id for an existing item.";
       const refError = (ref: string, resolved: any) =>
         resolved.ambiguous
           ? formatAmbiguity(resolved.ambiguous, ref)
@@ -20764,12 +20767,25 @@ export default function workflowExtension(
               action: "list",
               todos: [...todos.items],
               nextStep: todos.items.length + 1,
+              revision: todos.revision,
             } as TodoDetails,
           };
         case "update": {
           const initial = publishInitialBatch();
           if (initial !== null) return initial;
-          const incoming: TodoUpdateEntry[] = (params.todos ?? []).map((t) => ({
+          if (!Array.isArray(params.todos)) {
+            return {
+              content: [{ type: "text", text: `Update refused: todos must be an explicit array. The current list is unchanged. Revision ${todos.revision}. ${syntaxHint}` }],
+              details: {
+                action: "update",
+                todos: [...todos.items],
+                nextStep: todos.items.length + 1,
+                revision: todos.revision,
+                error: "refused",
+              } as TodoDetails,
+            };
+          }
+          const incoming: TodoUpdateEntry[] = params.todos.map((t) => ({
             id: t.id,
             ref: t.ref,
             text: t.text,
@@ -20838,7 +20854,7 @@ export default function workflowExtension(
           }
           if (res.refused) {
             return {
-              content: [{ type: "text", text: `Update refused: ${res.refused}` }],
+              content: [{ type: "text", text: `Update refused: ${res.refused} Revision ${res.revision}. ${syntaxHint}` }],
               details: {
                 action: "update",
                 todos: [...todos.items],
@@ -20898,7 +20914,7 @@ export default function workflowExtension(
               pendingAuthPromptDigest = null;
             }
           }
-          const summary = `Updated todos: ${res.kept} kept, ${res.added} added, ${res.removed} removed${res.normalized ? `, ${res.normalized} extra in_progress demoted` : ""}${res.excludedAdded ? `, ${res.excludedAdded} plan step(s) recorded as removed` : ""}. Revision ${res.revision}.`;
+          const summary = `Updated todos: ${res.kept} kept, ${res.added} added, ${res.removed} removed${res.normalized ? `, ${res.normalized} extra in_progress demoted` : ""}${res.excludedAdded ? `, ${res.excludedAdded} plan step(s) recorded as removed` : ""}. Revision ${res.revision}. ${syntaxHint}`;
           const warningText = res.warnings.length
             ? `\nWarnings:\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
             : "";
@@ -21061,8 +21077,10 @@ export default function workflowExtension(
             label: params.label ? String(params.label) : String(step),
             group: params.group,
             source: "agent",
+            id: `todo-${Date.now().toString(36)}-${step}`,
           };
           todos.items.push(item);
+          todos.revision += 1;
           try {
             if (currentSessionCtx) {
               updateStatus(currentSessionCtx);
@@ -21076,13 +21094,14 @@ export default function workflowExtension(
             content: [
               {
                 type: "text",
-                text: `Added ${todoRef(item)}. ${item.text}`,
+                text: `Added ${todoRef(item)} (id ${item.id}; revision ${todos.revision}). ${item.text}. ${syntaxHint}`,
               },
             ],
             details: {
               action: "add",
               todos: [...todos.items],
               nextStep: todos.items.length + 1,
+              revision: todos.revision,
             } as TodoDetails,
           };
         }
@@ -24442,7 +24461,7 @@ export default function workflowExtension(
             ...(state.lastTool ? { tool: state.lastTool } : {}),
             ...(state.ref ? { step: `row ${state.ref}` } : {}),
             ...(state.modelLabel ? { model: state.modelLabel } : {}),
-            ...(todos && todos.length > 0
+            ...(Array.isArray(todos)
               ? {
                   todos: {
                     done: todos.filter((todo) => todo.status === "completed")

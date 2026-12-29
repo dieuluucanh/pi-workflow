@@ -385,14 +385,42 @@ test("unknown ref resolves leniently with warnings", () => {
   const ghost = applyTodoUpdate(items, [
     { ref: "99", text: "Ghost step", status: "pending" },
   ]);
-  assert.equal(ghost.added, 1);
-  assert.equal(ghost.items.length, 1);
+  assert.match(ghost.refused ?? "", /Unknown or ambiguous explicit ref/);
+  assert.equal(ghost.added, 0);
+  assert.equal(ghost.items.length, 2, "the original list stays intact");
   assert.deepEqual(
     ghost.items.map((t) => t.ref),
-    ["1"],
+    ["1", "2"],
   );
-  assert.equal(ghost.warnings.length, 1);
-  assert.match(ghost.warnings[0], /99/);
+});
+
+test("atomic todo update: malformed, duplicate, conflicting and stale proposals never mutate or clear work", () => {
+  const items = ensureTodoLabels([
+    { step: 1, text: "Create API", completed: false, id: "id-a", source: "agent" },
+    { step: 2, text: "Wire API", completed: false, id: "id-b", source: "agent" },
+  ]);
+  const duplicateId = applyTodoUpdate(items, [
+    { id: "id-a", text: "Create API", status: "pending" },
+    { id: "id-a", text: "Wire API", status: "completed" },
+  ]);
+  assert.match(duplicateId.refused ?? "", /Duplicate explicit id/);
+  assert.equal(duplicateId.items.length, 2);
+  assert.equal(duplicateId.removed, 0);
+  const conflict = applyTodoUpdate(items, [
+    { id: "id-a", ref: "2", text: "Create API", status: "completed" },
+  ]);
+  assert.match(conflict.refused ?? "", /Conflicting explicit id/);
+  assert.equal(conflict.items.length, 2);
+  const malformed = applyTodoUpdate(items, [
+    { id: "unknown", text: "ghost", status: "pending" },
+  ]);
+  assert.match(malformed.refused ?? "", /Unknown explicit id/);
+  assert.equal(malformed.items.length, 2);
+  // Explicit validated empty array remains a deliberate clear.
+  const cleared = applyTodoUpdate(items, []);
+  assert.equal(cleared.refused, undefined);
+  assert.equal(cleared.items.length, 0);
+  assert.equal(cleared.removed, 2);
 });
 
 test("ensureTodoLabels compacts inflated refs back to 1..N", () => {
