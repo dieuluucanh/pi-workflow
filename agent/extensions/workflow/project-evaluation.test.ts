@@ -10,6 +10,7 @@ import {
   evaluateJourney,
   evaluateProject,
   planCorrectiveWork,
+  restoreProjectEvaluation,
   type CorrectiveHistoryEntry,
   type EvaluationCandidate,
   type EvaluationCriterion,
@@ -169,5 +170,74 @@ test("AppPilot: the future feedback contract grants no authority", () => {
   assert.equal(contract.future, true);
   assert.match(contract.authority, /never an approval/);
   assert.ok(contract.fields.includes("evidenceRefs"));
+});
+
+test("legacy evaluation and no-evidence history remain compatible after strict nested restore", () => {
+  const legacy = evaluateProject({
+    candidate: CANDIDATE,
+    criteria: CRITERIA,
+    evidence: [
+      evidence(),
+      evidence({ criterionId: "c2", origin: "director-judgment", outcome: "verified" }),
+    ],
+    at: 50,
+  });
+  assert.deepEqual(restoreProjectEvaluation(JSON.parse(JSON.stringify(legacy))), legacy);
+
+  const historical = evaluateProject({ candidate: CANDIDATE, criteria: CRITERIA, evidence: [], at: 51 });
+  assert.deepEqual(restoreProjectEvaluation(JSON.parse(JSON.stringify(historical))), historical);
+});
+
+test("restore rejects malformed nested values and altered summaries instead of trusting complete", () => {
+  const complete = evaluateProject({
+    candidate: CANDIDATE,
+    criteria: CRITERIA,
+    evidence: [
+      evidence(),
+      evidence({ criterionId: "c2", origin: "director-judgment", outcome: "verified" }),
+    ],
+    at: 52,
+  });
+  assert.equal(complete.state, "complete");
+  const alteredSummary = JSON.parse(JSON.stringify(complete));
+  alteredSummary.summary.verified = 99;
+  assert.equal(restoreProjectEvaluation(alteredSummary), undefined);
+  const alteredEnum = JSON.parse(JSON.stringify(complete));
+  alteredEnum.evidence[0].outcome = "not-an-outcome";
+  assert.equal(restoreProjectEvaluation(alteredEnum), undefined);
+  const alteredCheck = JSON.parse(JSON.stringify(complete));
+  alteredCheck.criteria[0].check.kind = "not-a-check";
+  assert.equal(restoreProjectEvaluation(alteredCheck), undefined);
+});
+
+test("strict product check sets require every check and a versioned companion", () => {
+  const candidate: EvaluationCandidate = { ...CANDIDATE, candidateDigest: "product-candidate" };
+  const criteria: EvaluationCriterion[] = [{
+    id: "outcome",
+    text: "outcome",
+    source: "plan",
+    check: { kind: "journey" },
+    checkIds: ["check-a", "check-b"],
+    aggregation: "all-required",
+  }];
+  const base = evidence({ criterionId: "outcome", checkId: "check-a", batchId: "batch" });
+  const partial = evaluateProject({
+    candidate,
+    criteria,
+    evidence: [base],
+    strict: true,
+    batchId: "batch",
+  });
+  assert.equal(partial.outcomes.outcome, "unknown");
+  assert.equal(partial.state, "incomplete");
+  const withoutCompanion = evaluateProject({
+    candidate,
+    criteria,
+    evidence: [base, evidence({ criterionId: "outcome", checkId: "check-b", batchId: "batch" })],
+    strict: true,
+    batchId: "batch",
+  });
+  assert.equal(withoutCompanion.state, "incomplete");
+  assert.ok(withoutCompanion.gaps.some((gap) => gap.criterionId === "product-companion"));
 });
 

@@ -45,6 +45,7 @@ import {
   type DirectorMilestone,
   type DirectorRun,
 } from "./director-run.ts";
+import { validateProductEvaluationForRun } from "./product-evidence.ts";
 
 export const DIRECTOR_SUPERVISOR_VERSION = 1 as const;
 
@@ -2629,6 +2630,13 @@ export function reduceDirectorSupervisor(
       const needsEvaluation =
         record.run.projectEvaluation !== undefined ||
         (record.run.project?.goal.successCriteria?.length ?? 0) > 0;
+      if (record.run.projectEvaluation &&
+          !validateProductEvaluationForRun(record.run, record.run.projectEvaluation).ok) {
+        return refusal(
+          "evaluation_stale",
+          "the recorded product evaluation no longer matches the reviewed manifests or goal",
+        );
+      }
       if (allAccepted && needsEvaluation) {
         if (record.run.projectEvaluation === undefined) {
           return refusal(
@@ -2664,6 +2672,9 @@ export function reduceDirectorSupervisor(
     case "evaluation_recorded": {
       const evaluation = restoreProjectEvaluation(event.evaluation);
       if (!evaluation) return refusal("invalid", "the evaluation record is malformed");
+      if (!validateProductEvaluationForRun(record.run, evaluation).ok) {
+        return refusal("evaluation_stale", "the product evaluation does not match the current reviewed run");
+      }
       const history = [...(record.run.evaluationHistory ?? []), evaluation].slice(-20);
       return changed({
         ...record,

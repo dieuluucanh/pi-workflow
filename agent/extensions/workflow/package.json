@@ -61,6 +61,7 @@
     "research-quality.ts",
     "research-return.ts",
     "project-evaluation.ts",
+    "product-evidence.ts",
     "director-session-templates.ts",
     "approval-templates.ts",
     "acceptance-manifest.ts",

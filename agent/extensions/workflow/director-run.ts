@@ -36,6 +36,7 @@ import {
   type CorrectiveHistoryEntry,
   type ProjectEvaluation,
 } from "./project-evaluation.ts";
+import { validateProductEvaluationForRun } from "./product-evidence.ts";
 
 /**
  * v2 adds per-attempt durable identity and turn tokens, and restores the
@@ -1436,8 +1437,11 @@ export function closeDirectorMilestone(
   const needsIntegratedEvaluation =
     run.projectEvaluation !== undefined ||
     (run.project?.goal.successCriteria?.length ?? 0) > 0;
+  const productEvaluationMatches = !run.projectEvaluation?.product ||
+    validateProductEvaluationForRun(run, run.projectEvaluation).ok;
   const assessedComplete =
-    !needsIntegratedEvaluation || run.projectEvaluation?.state === "complete";
+    (!needsIntegratedEvaluation || run.projectEvaluation?.state === "complete") &&
+    productEvaluationMatches;
   let phase: DirectorRun["phase"] = "running";
   if (settled) {
     if (!delivered) phase = "incomplete";
@@ -2184,30 +2188,34 @@ export function restoreDirectorRunOutcome(
     record.evaluationAttempts >= 0
       ? record.evaluationAttempts
       : undefined;
-  return {
-    kind: "restored",
-    legacy,
-    run: {
-      version: DIRECTOR_RUN_VERSION,
-      runId,
-      roadmapPath,
-      roadmapHash,
-      ...(roadmapArtifact === undefined ? {} : { roadmapArtifact }),
-      ...(reviewRequired === undefined ? {} : { reviewRequired }),
-      ...(project === undefined ? {} : { project }),
-      ...(roadmapLog === undefined ? {} : { roadmapLog }),
-      ...(projectEvaluation === undefined ? {} : { projectEvaluation }),
-      ...(evaluationHistory === undefined ? {} : { evaluationHistory }),
-      ...(correctiveHistory === undefined ? {} : { correctiveHistory }),
-      ...(evaluationAttempts === undefined ? {} : { evaluationAttempts }),
-      gate: record.gate,
-      phase,
-      rows,
-      ...(currentRef === undefined ? {} : { currentRef }),
-      createdAt,
-      updatedAt,
-    },
+  const restoredRun: DirectorRun = {
+    version: DIRECTOR_RUN_VERSION,
+    runId,
+    roadmapPath,
+    roadmapHash,
+    ...(roadmapArtifact === undefined ? {} : { roadmapArtifact }),
+    ...(reviewRequired === undefined ? {} : { reviewRequired }),
+    ...(project === undefined ? {} : { project }),
+    ...(roadmapLog === undefined ? {} : { roadmapLog }),
+    ...(projectEvaluation === undefined ? {} : { projectEvaluation }),
+    ...(evaluationHistory === undefined ? {} : { evaluationHistory }),
+    ...(correctiveHistory === undefined ? {} : { correctiveHistory }),
+    ...(evaluationAttempts === undefined ? {} : { evaluationAttempts }),
+    gate: record.gate,
+    phase,
+    rows,
+    ...(currentRef === undefined ? {} : { currentRef }),
+    createdAt,
+    updatedAt,
   };
+  if (restoredRun.projectEvaluation?.product &&
+      !validateProductEvaluationForRun(restoredRun, restoredRun.projectEvaluation).ok) {
+    // Keep malformed/substituted product proof as history only. It cannot
+    // remain the current complete evaluation after a manifest substitution.
+    restoredRun.projectEvaluation = undefined;
+    if (restoredRun.phase === "complete") restoredRun.phase = "running";
+  }
+  return { kind: "restored", legacy, run: restoredRun };
 }
 
 /** Compatibility wrapper: the outcome, narrowed to the validation shape. */

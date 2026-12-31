@@ -985,8 +985,17 @@ import {
   evaluateProject,
   planCorrectiveWork,
   type EvaluationEvidence,
+  type ProductCandidateCompanion,
   type ProjectEvaluation,
 } from "./project-evaluation.ts";
+import {
+  evaluateProductBatch,
+  fingerprintProductFiles,
+  productOutcomeIndexForRun,
+  readProductRunnerRegistry,
+  validateProductEvaluationForRun,
+  type ProductHostObservation,
+} from "./product-evidence.ts";
 import {
   createResearcherIdentity,
   createResearcherLeaf,
@@ -2218,6 +2227,28 @@ export default function workflowExtension(
     if (progression.kind === "none") return;
     directorProgressing = true;
     try {
+      if ((progression.kind === "admit_planner" || progression.kind === "admit_orchestrator") &&
+          record.run.project?.productBrief && record.run.projectEvaluation?.product) {
+        const candidate = projectCandidateForRun(record.run);
+        const recorded = record.run.projectEvaluation;
+        const sameCandidate =
+          recorded.candidate.projectRevision === candidate.projectRevision &&
+          recorded.candidate.workspace === candidate.workspace &&
+          recorded.candidate.candidateDigest === candidate.candidateDigest;
+        if (!sameCandidate || !validateProductEvaluationForRun(record.run, recorded).ok) {
+          // Recheck identity before admitting more product work. A changed
+          // build invalidates the old pass and returns to evaluation.
+          const fresh = projectEvaluationForRun(record.run, { fresh: true });
+          supervisorApply({
+            type: "evaluation_recorded",
+            evaluation: fresh,
+            correctiveHistory: record.run.correctiveHistory ?? [],
+            at: Date.now(),
+          });
+          updateStatusIfBound();
+          return;
+        }
+      }
       if (progression.kind === "blocked") {
         // A state with no owned work, decision or scheduled recovery is never
         // idle-and-fine: surface one exact blocker the operator can act on.
@@ -2437,6 +2468,28 @@ export default function workflowExtension(
         return;
       }
       if (progression.kind === "finalize") {
+        const current = directorSupervisorRecord?.run;
+        const recorded = current?.projectEvaluation;
+        if (progression.outcome === "complete" && current && recorded?.product) {
+          const candidate = projectCandidateForRun(current);
+          const sameCandidate =
+            recorded.candidate.projectRevision === candidate.projectRevision &&
+            recorded.candidate.workspace === candidate.workspace &&
+            recorded.candidate.candidateDigest === candidate.candidateDigest;
+          if (!sameCandidate || !validateProductEvaluationForRun(current, recorded).ok) {
+            // Recheck before final installation/finalization. A changed build
+            // or manifest invalidates the old pass instead of closing the run.
+            const fresh = projectEvaluationForRun(current, { fresh: true });
+            supervisorApply({
+              type: "evaluation_recorded",
+              evaluation: fresh,
+              correctiveHistory: current.correctiveHistory ?? [],
+              at: Date.now(),
+            });
+            updateStatusIfBound();
+            return;
+          }
+        }
         supervisorApply({
           type: "run_finalized",
           outcome: progression.outcome,
@@ -37473,49 +37526,43 @@ export default function workflowExtension(
   } {
     const workspace =
       lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd();
-    let candidateDigest = `workspace:${workspace}`;
+    const product = run.project?.productBrief !== undefined;
+    // A product candidate never falls back to a path identity. Legacy runs
+    // retain their old non-git fallback for compatibility.
+    let candidateDigest = product ? "unknown" : `workspace:${workspace}`;
     try {
       const head = spawnSync("git", ["-C", workspace, "rev-parse", "HEAD"], {
         encoding: "utf8",
         timeout: 5_000,
         windowsHide: true,
       });
-      const status = spawnSync(
+      // Null-delimited ls-files avoids porcelain rename/quoting ambiguity and
+      // includes tracked, staged, dirty and untracked authorized inputs.
+      const listed = spawnSync(
         "git",
-        ["-C", workspace, "status", "--porcelain=v1", "--untracked-files=all"],
-        { encoding: "utf8", timeout: 5_000, windowsHide: true },
+        ["-C", workspace, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        {
+          encoding: "utf8",
+          timeout: 10_000,
+          maxBuffer: 16 * 1024 * 1024,
+          windowsHide: true,
+        },
       );
-      if (head.status === 0 && status.status === 0) {
-        // Candidate identity includes the CONTENT of dirty/untracked files:
-        // HEAD + porcelain status alone cannot distinguish two different
-        // dirty contents of the same paths.
-        const hash = createHash("sha256");
-        hash.update(`head:${head.stdout.trim()}\n`);
-        hash.update(`status:${status.stdout}\n`);
-        const lines = status.stdout.split(/\r?\n/).filter(Boolean);
-        for (const line of lines.slice(0, 500)) {
-          const rel = line.slice(3).trim();
-          const pathOnly = rel.includes(" -> ") ? rel.split(" -> ").pop()! : rel;
-          hash.update(`path:${pathOnly}\n`);
-          try {
-            const abs = path.resolve(workspace, pathOnly);
-            const stat = fs.statSync(abs);
-            if (stat.isFile() && stat.size <= 2_000_000) {
-              hash.update(fs.readFileSync(abs));
-            } else if (stat.isFile()) {
-              hash.update(`large:${stat.size}`);
-            } else {
-              hash.update("non-file");
-            }
-          } catch {
-            hash.update("missing-or-deleted");
-          }
-          hash.update("\n");
+      if (head.status === 0 && listed.status === 0) {
+        const files = listed.stdout.split("\0").filter(Boolean);
+        const fingerprint = fingerprintProductFiles({ root: workspace, files });
+        if (fingerprint.ok) {
+          // HEAD identifies the source revision; the manifest identifies every
+          // full file content, including files larger than 2 MB and beyond the
+          // old 500-entry limit. Missing/deleted inputs make it unknown.
+          candidateDigest = createHash("sha256")
+            .update(`head:${head.stdout.trim()}\n`)
+            .update(fingerprint.value.digest)
+            .digest("hex");
         }
-        candidateDigest = hash.digest("hex");
       }
     } catch {
-      /* non-git workspace keeps its explicit workspace identity */
+      // Product identity remains unknown; legacy keeps its explicit fallback.
     }
     return {
       projectRevision: run.project?.goal.revision ?? 0,
@@ -37582,42 +37629,98 @@ export default function workflowExtension(
     });
   }
 
+  function readDirectorProductRunnerRegistry(workspace: string) {
+    return readProductRunnerRegistry({
+      filePath: path.join(getAgentDir(), "runtime", "director-product-runner-registry.json"),
+      workspace,
+    });
+  }
+
   function projectEvaluationForRun(
     run: DirectorRun,
-    options: { fresh?: boolean } = {},
+    options: {
+      fresh?: boolean;
+      /** Trusted host-supplied product observations; never project settings. */
+      productBatch?: {
+        companion: ProductCandidateCompanion;
+        observations: readonly ProductHostObservation[];
+      };
+    } = {},
   ): ProjectEvaluation {
-    if (
-      options.fresh !== true &&
-      run.projectEvaluation !== undefined &&
-      run.projectEvaluation.state !== "evaluating"
-    ) {
-      return run.projectEvaluation;
-    }
     const candidate = projectCandidateForRun(run);
+    const product = run.project?.productBrief !== undefined;
+    const persisted = run.projectEvaluation;
+    if (options.fresh !== true && persisted !== undefined && persisted.state !== "evaluating") {
+      const sameCandidate =
+        persisted.candidate.projectRevision === candidate.projectRevision &&
+        persisted.candidate.workspace === candidate.workspace &&
+        persisted.candidate.candidateDigest === candidate.candidateDigest;
+      if (sameCandidate && (!product || validateProductEvaluationForRun(run, persisted).ok)) {
+        return persisted;
+      }
+      // A changed build or substituted manifest invalidates the old pass.
+    }
     const successCriteria = run.project?.goal.successCriteria ?? [];
-    const configuredChecks = readDirectorIntegrationChecks();
-    const criteria =
-      configuredChecks.length > 0
-        ? configuredChecks.map((check) => ({
-            id: `check-${check.id}`,
-            text: check.text,
-            source: "host" as const,
-            check: { kind: "journey" as const },
-          }))
-        : successCriteria.length > 0
-          ? successCriteria.map((text, index) => ({
-              id: `goal-${index + 1}`,
-              text,
-              source: "user" as const,
-              check: { kind: "journey" as const },
-            }))
-          : run.rows.map((row) => ({
-              id: row.ref,
-              text: row.text,
-              source: "plan" as const,
-              check: { kind: "journey" as const },
-            }));
+    // Product checks come only from the reviewed outcome index and a trusted
+    // host batch. Project settings are never product execution authority.
+    const configuredChecks = product ? [] : readDirectorIntegrationChecks();
     const at = run.updatedAt;
+    const goalCriteria = successCriteria.map((text, index) => ({
+      id: `goal-${index + 1}`,
+      text,
+      source: "user" as const,
+      check: { kind: "journey" as const },
+    }));
+    const fallbackCriteria = goalCriteria.length > 0
+      ? goalCriteria
+      : run.rows.map((row) => ({
+          id: row.ref,
+          text: row.text,
+          source: "plan" as const,
+          check: { kind: "journey" as const },
+        }));
+    if (product) {
+      if (options.productBatch) {
+        const indexed = productOutcomeIndexForRun(run);
+        const registry = readDirectorProductRunnerRegistry(candidate.workspace);
+        const evaluated = evaluateProductBatch({
+          candidate,
+          companion: options.productBatch.companion,
+          observations: options.productBatch.observations,
+        });
+        if (registry.ok &&
+            registry.value.digest === options.productBatch.companion.metadata.runnerRegistryDigest &&
+            indexed.ok && evaluated.ok &&
+            indexed.value.digest === options.productBatch.companion.outcomeIndex.digest &&
+            validateProductEvaluationForRun(run, evaluated.value).ok) {
+          return evaluated.value;
+        }
+      }
+      const indexed = productOutcomeIndexForRun(run);
+      const criteria = indexed.ok
+        ? indexed.value.outcomes.filter((outcome) => outcome.required).map((outcome) => ({
+            id: outcome.outcomeId,
+            text: outcome.text,
+            source: "plan" as const,
+            check: { kind: "journey" as const },
+            checkIds: outcome.checks.map((check) => check.checkId),
+            aggregation: "all-required" as const,
+          }))
+        : fallbackCriteria;
+      // No fresh host batch means no current proof. In particular, an old
+      // complete flag or a prior failed attempt cannot certify this candidate.
+      return evaluateProject({ candidate, criteria, evidence: [], at, strict: product });
+    }
+    const checkCriteria = configuredChecks.map((check) => ({
+      id: `check-${check.id}`,
+      text: check.text,
+      source: "host" as const,
+      check: { kind: "journey" as const },
+    }));
+    // Preserve the established non-product semantics: older runs with
+    // configured integration checks keep their existing check selection.
+    // New product runs use the strict reviewed outcome matrix above instead.
+    const criteria = configuredChecks.length > 0 ? checkCriteria : fallbackCriteria;
     const evidence: EvaluationEvidence[] = [];
     // Fresh host-observed integrated checks execute only in an explicit
     // evaluation stage (never during read-only status rendering).
@@ -37625,9 +37728,10 @@ export default function workflowExtension(
       const workspace = candidate.workspace;
       const checkAt = Date.now();
       for (const check of configuredChecks) {
+        const criterionId = `check-${check.id}`;
         if (!check.argv || check.argv.length === 0) {
           evidence.push({
-            criterionId: `check-${check.id}`,
+            criterionId,
             outcome: "unsupported",
             detail: "no explicit argv configured for this integrated check",
             evidence: [],
@@ -37643,14 +37747,29 @@ export default function workflowExtension(
           timeout: 30_000,
           windowsHide: true,
           maxBuffer: 4 * 1024 * 1024,
+          shell: false,
+          // Do not inherit credentials or other session environment values.
+          env: { PATH: process.env.PATH ?? "" },
         });
         const expected = check.exitCode ?? 0;
         if (result.error) {
           const code = (result.error as NodeJS.ErrnoException).code;
           evidence.push({
-            criterionId: `check-${check.id}`,
-            outcome: code === "ENOENT" ? "unsupported" : "failed",
-            detail: `integrated check could not run: ${result.error.message}`.slice(0, 300),
+            criterionId,
+            outcome: code === "ENOENT" ? "unsupported" : "unknown",
+            detail: `integrated runner ${code === "ENOENT" ? "driver unsupported" : "failure"}: ${result.error.message}`.slice(0, 300),
+            evidence: [],
+            at: checkAt,
+            origin: "integrated-check",
+            candidate,
+          });
+          continue;
+        }
+        if (result.status === null) {
+          evidence.push({
+            criterionId,
+            outcome: "unknown",
+            detail: "integrated runner ended without an exit status",
             evidence: [],
             at: checkAt,
             origin: "integrated-check",
@@ -37660,15 +37779,16 @@ export default function workflowExtension(
         }
         const passed = result.status === expected;
         evidence.push({
-          criterionId: `check-${check.id}`,
+          criterionId,
           outcome: passed ? "verified" : "failed",
           ...(passed
             ? {}
             : {
-                detail: `integrated check exited ${String(result.status)} (expected ${expected})${String(result.stderr ?? "").trim() ? `: ${String(result.stderr).trim().slice(0, 200)}` : ""}`,
+                detail: `integrated assertion exited ${String(result.status)} (expected ${expected})${String(result.stderr ?? "").trim() ? `: ${String(result.stderr).trim().slice(0, 200)}` : ""}`,
               }),
+          // Evidence refs are bounded IDs, never raw argv or output secrets.
           evidence: [
-            `host-observed:${check.argv.join(" ")}`,
+            `host-observed:${check.id}`,
             `candidate:${candidate.candidateDigest.slice(0, 16)}`,
           ],
           at: checkAt,
@@ -37676,56 +37796,59 @@ export default function workflowExtension(
           candidate,
         });
       }
-      return evaluateProject({ candidate, criteria, evidence, at: checkAt });
-    }
-    for (const row of run.rows) {
-      if (successCriteria.length > 0) break;
-      if (row.status === "accepted") {
-        evidence.push({
-          criterionId: row.ref,
-          outcome: "verified",
-          evidence: [
-            row.nativeReceipt?.nativeRunId
-              ? `native:${row.nativeReceipt.nativeRunId}`
-              : `row:${row.ref}`,
-          ],
-          at,
-          origin: "row-check",
-          candidate,
-        });
-      } else if (row.status === "skipped") {
-        evidence.push({
-          criterionId: row.ref,
-          outcome: "unknown",
-          detail: "the milestone was skipped UNDONE",
-          evidence: [],
-          at,
-          origin: "milestone-skip",
-          candidate,
-        });
-      } else if (row.status === "failed" || row.status === "interrupted") {
-        evidence.push({
-          criterionId: row.ref,
-          outcome: "failed",
-          ...(row.lastFailure?.reason === undefined
-            ? {}
-            : { detail: row.lastFailure.reason }),
-          evidence: [],
-          at,
-          origin: "integrated-check",
-          candidate,
-        });
+    } else {
+      if (successCriteria.length === 0 && configuredChecks.length === 0) {
+        for (const row of run.rows) {
+          if (row.status === "accepted") {
+            evidence.push({
+              criterionId: row.ref,
+              outcome: "verified",
+              evidence: [
+                row.nativeReceipt?.nativeRunId
+                  ? `native:${row.nativeReceipt.nativeRunId}`
+                  : `row:${row.ref}`,
+              ],
+              at,
+              origin: "row-check",
+              candidate,
+            });
+          } else if (row.status === "skipped") {
+            evidence.push({
+              criterionId: row.ref,
+              outcome: "unknown",
+              detail: "the milestone was skipped UNDONE",
+              evidence: [],
+              at,
+              origin: "milestone-skip",
+              candidate,
+            });
+          } else if (row.status === "failed" || row.status === "interrupted") {
+            evidence.push({
+              criterionId: row.ref,
+              outcome: "failed",
+              ...(row.lastFailure?.reason === undefined
+                ? {}
+                : { detail: row.lastFailure.reason }),
+              evidence: [],
+              at,
+              origin: "integrated-check",
+              candidate,
+            });
+          }
+        }
       }
-    }
-    // Preserve explicit integrated evidence against the SAME current candidate.
-    if (successCriteria.length > 0) {
-      const recorded = run.evaluationHistory?.flatMap((entry) => entry.evidence) ?? [];
-      for (const entry of recorded) {
-        if (
-          entry.candidate.candidateDigest === candidate.candidateDigest &&
-          entry.candidate.workspace === candidate.workspace
-        ) {
-          evidence.push(entry);
+      // Preserve explicit integrated evidence only against the SAME complete
+      // legacy candidate identity (including project revision).
+      if (successCriteria.length > 0) {
+        const recorded = run.evaluationHistory?.flatMap((entry) => entry.evidence) ?? [];
+        for (const entry of recorded) {
+          if (
+            entry.candidate.projectRevision === candidate.projectRevision &&
+            entry.candidate.candidateDigest === candidate.candidateDigest &&
+            entry.candidate.workspace === candidate.workspace
+          ) {
+            evidence.push(entry);
+          }
         }
       }
     }

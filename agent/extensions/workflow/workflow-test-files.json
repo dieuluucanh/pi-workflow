@@ -227,6 +227,7 @@
   "research-quality.test.ts",
   "research-return.test.ts",
   "project-evaluation.test.ts",
+  "product-evidence.test.ts",
   "director-session-templates.test.ts",
   "director-supervisor-finalization.repro.test.ts",
   "director-supervisor-store.test.ts",

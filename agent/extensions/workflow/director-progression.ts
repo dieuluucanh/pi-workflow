@@ -10,6 +10,7 @@
 
 import type { DirectorSupervisorRecord } from "./director-supervisor.ts";
 import type { DirectorMilestone } from "./director-run.ts";
+import { validateProductEvaluationForRun } from "./product-evidence.ts";
 
 export type DirectorProgression =
   | { kind: "none"; reason: string }
@@ -85,6 +86,11 @@ export function nextDirectorProgression(
     if (needsEvaluation) {
       const evaluation = record.run.projectEvaluation;
       if (evaluation?.state === "complete") {
+        // A complete flag is not enough after restore: product bindings must
+        // still match the current reviewed manifests and goal identity.
+        if (!validateProductEvaluationForRun(record.run, evaluation).ok) {
+          return { kind: "evaluate_project" };
+        }
         return { kind: "finalize", outcome: "complete" };
       }
       return { kind: "evaluate_project" };
