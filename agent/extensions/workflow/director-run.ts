@@ -1436,6 +1436,7 @@ export function closeDirectorMilestone(
   const delivered = rows.every((row) => row.status === "accepted");
   const needsIntegratedEvaluation =
     run.projectEvaluation !== undefined ||
+    run.project?.productBrief !== undefined ||
     (run.project?.goal.successCriteria?.length ?? 0) > 0;
   const productEvaluationMatches = !run.projectEvaluation?.product ||
     validateProductEvaluationForRun(run, run.projectEvaluation).ok;
@@ -2073,6 +2074,32 @@ function restoreRow(
  * `unreadable` with the version, so the caller can surface a diagnostic and
  * refuse to start a fresh run over it.
  */
+/**
+ * Restore an evaluation without weakening product evidence. A batch id on an
+ * ordinary (non-product) Supervisor evaluation is compatibility metadata, not
+ * a request for the strict product companion schema. Product runs always use
+ * the strict decoder, and a missing product companion can never become a pass.
+ */
+export function restoreDirectorRunProjectEvaluation(
+  raw: unknown,
+  productMode: boolean,
+): ProjectEvaluation | undefined {
+  if (!productMode && raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const value = raw as Record<string, unknown>;
+    if (typeof value.batchId === "string" && value.product === undefined) {
+      const evidence = value.evidence;
+      if (Array.isArray(evidence) && evidence.some((entry) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+        const batchId = (entry as Record<string, unknown>).batchId;
+        return batchId !== undefined && batchId !== value.batchId;
+      })) return undefined;
+      const legacy = restoreProjectEvaluation({ ...value, batchId: undefined });
+      if (legacy) return { ...legacy, batchId: value.batchId };
+    }
+  }
+  return restoreProjectEvaluation(raw);
+}
+
 export function restoreDirectorRunOutcome(
   raw: unknown,
 ): DirectorRunRestoreOutcome {
@@ -2172,10 +2199,16 @@ export function restoreDirectorRunOutcome(
   }
   const roadmapLog =
     roadmapOutcome.kind === "restored" ? roadmapOutcome.log : undefined;
-  const projectEvaluation = restoreProjectEvaluation(record.projectEvaluation);
+  const projectEvaluation = restoreDirectorRunProjectEvaluation(
+    record.projectEvaluation,
+    project?.productBrief !== undefined,
+  );
   const evaluationHistory = Array.isArray(record.evaluationHistory)
     ? record.evaluationHistory
-        .map((entry) => restoreProjectEvaluation(entry))
+        .map((entry) => restoreDirectorRunProjectEvaluation(
+          entry,
+          project?.productBrief !== undefined,
+        ))
         .filter((entry): entry is ProjectEvaluation => entry !== undefined)
         .slice(-20)
     : undefined;
@@ -2214,6 +2247,15 @@ export function restoreDirectorRunOutcome(
     // remain the current complete evaluation after a manifest substitution.
     restoredRun.projectEvaluation = undefined;
     if (restoredRun.phase === "complete") restoredRun.phase = "running";
+  }
+  if (
+    restoredRun.project?.productBrief &&
+    restoredRun.phase === "complete" &&
+    restoredRun.projectEvaluation?.state !== "complete"
+  ) {
+    // Product opt-in never downgrades to a legacy no-evaluation success,
+    // including when an older record predates the evaluation requirement.
+    restoredRun.phase = "running";
   }
   return { kind: "restored", legacy, run: restoredRun };
 }

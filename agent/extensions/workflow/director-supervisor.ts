@@ -39,13 +39,17 @@ import {
   recordAttemptIdentity,
   recordAttemptOutcome,
   releaseProvisionalAttempt,
+  restoreDirectorRunProjectEvaluation,
   retryDirectorRow,
   runEnded,
   restoreDirectorRunOutcome,
   type DirectorMilestone,
   type DirectorRun,
 } from "./director-run.ts";
-import { validateProductEvaluationForRun } from "./product-evidence.ts";
+import {
+  productScenarioDigest,
+  validateProductEvaluationForRun,
+} from "./product-evidence.ts";
 
 export const DIRECTOR_SUPERVISOR_VERSION = 1 as const;
 
@@ -80,6 +84,112 @@ export interface DirectorActiveOperation {
   stage: "admitted" | "prompted" | "observed";
   admittedAt: number;
   updatedAt: number;
+}
+
+export const DIRECTOR_EVALUATION_VERSION = 2 as const;
+
+/**
+ * Immutable identity of one evaluation batch. Every field is required on a
+ * worker callback: an omitted field is never a wildcard. These are durable
+ * IDs/digests only; live handles, callbacks and credentials never enter the
+ * Supervisor record.
+ */
+export interface DirectorEvaluationIdentity {
+  batchId: string;
+  runId: string;
+  ownerSession: string;
+  branchIdentity: string;
+  generation: number;
+  goalDigest: string;
+  roadmapDigest: string;
+  candidateDigest: string;
+  manifestDigest: string;
+}
+
+export interface DirectorEvaluationAdmission extends DirectorEvaluationIdentity {
+  deadline?: number;
+  remainingBudget: number;
+}
+
+export type DirectorEvaluationState =
+  | "admitted"
+  | "running"
+  | "recovering"
+  | "paused"
+  | "cancelled"
+  | "failed"
+  | "closed";
+
+/** A sibling of the Planner/Orchestrator operation ownership record. */
+export interface DirectorEvaluationRecord extends DirectorEvaluationIdentity {
+  version: typeof DIRECTOR_EVALUATION_VERSION;
+  state: DirectorEvaluationState;
+  /** Exact worker cursor settled by the last claim/result. */
+  cursor: string;
+  /** Last claimed job; retained after settlement for stale-callback fencing. */
+  inFlightJobId?: string;
+  attempt: number;
+  deadline?: number;
+  remainingBudget: number;
+  evidenceRefs: string[];
+  /** Prior durable claim retained only to make reconciliation idempotent. */
+  previousClaim?: DirectorEvaluationClaim;
+}
+
+export interface DirectorEvaluationClaim extends DirectorEvaluationIdentity {
+  jobId: string;
+  attempt: number;
+  cursor: string;
+}
+
+export interface DirectorEvaluationResult extends DirectorEvaluationClaim {
+  evaluation: ProjectEvaluation;
+  evidenceRefs: string[];
+  correctiveHistory?: CorrectiveHistoryEntry[];
+}
+
+export function directorEvaluationClaim(
+  evaluation: DirectorEvaluationRecord,
+): DirectorEvaluationClaim | undefined {
+  if (!evaluation.inFlightJobId) return undefined;
+  return {
+    batchId: evaluation.batchId,
+    runId: evaluation.runId,
+    ownerSession: evaluation.ownerSession,
+    branchIdentity: evaluation.branchIdentity,
+    generation: evaluation.generation,
+    goalDigest: evaluation.goalDigest,
+    roadmapDigest: evaluation.roadmapDigest,
+    candidateDigest: evaluation.candidateDigest,
+    manifestDigest: evaluation.manifestDigest,
+    jobId: evaluation.inFlightJobId,
+    attempt: evaluation.attempt,
+    cursor: evaluation.cursor,
+  };
+}
+
+export function sameDirectorEvaluationIdentity(
+  left: DirectorEvaluationIdentity,
+  right: DirectorEvaluationIdentity,
+): boolean {
+  return (
+    left.batchId === right.batchId &&
+    left.runId === right.runId &&
+    left.ownerSession === right.ownerSession &&
+    left.branchIdentity === right.branchIdentity &&
+    left.generation === right.generation &&
+    left.goalDigest === right.goalDigest &&
+    left.roadmapDigest === right.roadmapDigest &&
+    left.candidateDigest === right.candidateDigest &&
+    left.manifestDigest === right.manifestDigest
+  );
+}
+
+export function directorEvaluationOwnsRun(
+  record: DirectorSupervisorRecord,
+): boolean {
+  const state = record.evaluation?.state;
+  return state === "admitted" || state === "running" || state === "recovering";
 }
 
 export type DirectorDecisionKind =
@@ -134,6 +244,8 @@ export interface DirectorSupervisorRecord {
   revision: number;
   run: DirectorRun;
   activeOperation?: DirectorActiveOperation;
+  /** Optional, versioned evaluation ownership; absent on legacy runs. */
+  evaluation?: DirectorEvaluationRecord;
   pendingDecision?: DirectorPendingDecision;
   hold?: DirectorHold;
 }
@@ -168,10 +280,15 @@ export interface DirectorSupervisorEffect {
   kind:
     | "persist"
     | "start_operation"
+    | "prepare_evaluation"
+    | "start_evaluation"
+    | "cancel_evaluation"
     | "deliver_decision"
     | "wake_operator";
   operationId?: string;
   decisionId?: string;
+  /** Immutable durable identity for an evaluation effect, never a handle. */
+  evaluation?: DirectorEvaluationRecord;
   reason?: string;
 }
 
@@ -584,6 +701,32 @@ export type DirectorSupervisorEvent =
       correctiveHistory?: CorrectiveHistoryEntry[];
       at: number;
     }
+  | { type: "evaluation_admitted"; batch: DirectorEvaluationAdmission; at: number }
+  | {
+      type: "evaluation_preparation_failed";
+      identity: DirectorEvaluationIdentity;
+      kind: "silent" | "timeout" | "quota";
+      reason: string;
+      at: number;
+    }
+  | { type: "evaluation_job_claimed"; claim: DirectorEvaluationClaim; at: number }
+  | { type: "evaluation_result_recorded"; result: DirectorEvaluationResult; at: number }
+  | { type: "evaluation_recovered"; claim: DirectorEvaluationClaim; at: number }
+  | {
+      type: "evaluation_reconciled";
+      claim: DirectorEvaluationClaim;
+      /** False records an expired/abandoned job instead of preparing a retry. */
+      retry: boolean;
+      reason: string;
+      at: number;
+    }
+  | {
+      type: "evaluation_failed";
+      claim: DirectorEvaluationClaim;
+      kind: "silent" | "timeout" | "quota" | "cancelled";
+      reason: string;
+      at: number;
+    }
   | {
       type: "milestone_closed";
       ref: string;
@@ -649,6 +792,128 @@ function refusal(
   return { ok: false, code, reason };
 }
 
+/** Pure run/identity binding shared by admission, settlement and finalization. */
+export function directorEvaluationIdentityMatchesRun(
+  run: DirectorRun,
+  identity: DirectorEvaluationIdentity,
+): boolean {
+  const goalDigest = run.project?.goal.digest ?? run.roadmapHash;
+  const manifestDigest = run.project?.productBrief
+    ? productScenarioDigest(run)
+    : run.roadmapHash;
+  return (
+    identity.runId === run.runId &&
+    identity.goalDigest === goalDigest &&
+    identity.roadmapDigest === run.roadmapHash &&
+    identity.manifestDigest === manifestDigest
+  );
+}
+
+export function directorEvaluationResultMatchesRun(
+  run: DirectorRun,
+  evaluation: DirectorEvaluationRecord,
+  projectEvaluation: ProjectEvaluation,
+): boolean {
+  if (
+    !directorEvaluationIdentityMatchesRun(run, evaluation) ||
+    projectEvaluation.candidate.candidateDigest !== evaluation.candidateDigest
+  ) {
+    return false;
+  }
+  // A batch-owned result never inherits a wildcard identity from the legacy
+  // evaluation_recorded path. Product proof additionally has to carry the
+  // versioned candidate companion and the exact reviewed scenario binding.
+  if (projectEvaluation.batchId !== evaluation.batchId) return false;
+  if (run.project?.productBrief) {
+    const companion = projectEvaluation.product;
+    return (
+      companion !== undefined &&
+      companion.candidateDigest === evaluation.candidateDigest &&
+      companion.metadata.goalDigest === evaluation.goalDigest &&
+      companion.metadata.scenarioDigest === evaluation.manifestDigest &&
+      validateProductEvaluationForRun(run, projectEvaluation).ok
+    );
+  }
+  return true;
+}
+
+/** Validate the durable batch binding without requiring a candidate result yet. */
+export function directorEvaluationRecordMatchesRun(
+  run: DirectorRun,
+  evaluation: DirectorEvaluationRecord,
+): boolean {
+  if (!directorEvaluationIdentityMatchesRun(run, evaluation)) return false;
+  if (evaluation.state !== "closed") return true;
+  const recorded = run.projectEvaluation;
+  return recorded !== undefined &&
+    directorEvaluationResultMatchesRun(run, evaluation, recorded);
+}
+
+function validEvaluationEvidenceRefs(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= 1_000 &&
+    value.every(
+      (entry) =>
+        typeof entry === "string" &&
+        entry.trim().length > 0 &&
+        entry.length <= 500,
+    ) &&
+    new Set(value).size === value.length
+  );
+}
+
+function sameEvaluationAdmission(
+  evaluation: DirectorEvaluationRecord,
+  batch: DirectorEvaluationAdmission,
+): boolean {
+  return (
+    sameDirectorEvaluationIdentity(evaluation, batch) &&
+    evaluation.deadline === batch.deadline &&
+    // Claims debit remainingBudget, while attempt records how many were
+    // debited. Their sum is the immutable original reservation, so a duplicate
+    // admission after a claim remains idempotent instead of conflicting.
+    evaluation.remainingBudget + evaluation.attempt === batch.remainingBudget
+  );
+}
+
+function claimMatches(
+  evaluation: DirectorEvaluationRecord,
+  claim: DirectorEvaluationClaim,
+): boolean {
+  return (
+    sameDirectorEvaluationIdentity(evaluation, claim) &&
+    evaluation.inFlightJobId === claim.jobId &&
+    evaluation.attempt === claim.attempt &&
+    evaluation.cursor === claim.cursor
+  );
+}
+
+function reconciliationClaimMatches(
+  evaluation: DirectorEvaluationRecord,
+  claim: DirectorEvaluationClaim,
+): boolean {
+  if (evaluation.state === "failed" || evaluation.state === "paused" || evaluation.state === "cancelled") {
+    // Invalidation has already advanced the generation. Reconciliation names
+    // the claim from the immediately preceding, invalidated generation.
+    return evaluation.generation > 1 && claimMatches(
+      { ...evaluation, generation: evaluation.generation - 1 },
+      claim,
+    );
+  }
+  return claimMatches(evaluation, claim);
+}
+
+function invalidateEvaluation(
+  evaluation: DirectorEvaluationRecord,
+  state: "paused" | "cancelled" | "failed",
+): { evaluation: DirectorEvaluationRecord; effect: DirectorSupervisorEffect } {
+  return {
+    evaluation: { ...evaluation, state, generation: evaluation.generation + 1 },
+    effect: { kind: "cancel_evaluation", evaluation },
+  };
+}
+
 export function createDirectorSupervisorRecord(
   run: DirectorRun,
 ): DirectorSupervisorRecord {
@@ -660,10 +925,38 @@ export function createDirectorSupervisorRecord(
  * event either produces a validated record plus effects or a typed refusal;
  * there is no implicit "absence of refusal means admitted".
  */
+const EVALUATION_COEXISTING_EVENTS: ReadonlySet<string> = new Set([
+  "evaluation_admitted",
+  "evaluation_preparation_failed",
+  "evaluation_job_claimed",
+  "evaluation_result_recorded",
+  "evaluation_recovered",
+  "evaluation_reconciled",
+  "evaluation_failed",
+  "run_paused",
+  "run_phase_resumed",
+  "run_resumed",
+  "run_aborted",
+  "run_finalized",
+  "hold_set",
+  "hold_cleared",
+]);
+
 export function reduceDirectorSupervisor(
   record: DirectorSupervisorRecord,
   event: DirectorSupervisorEvent,
 ): DirectorSupervisorTransition {
+  // An evaluation is a sibling owner, not a Builder operation. While it owns
+  // the run, no Planner/Orchestrator/decision/ledger mutation can slip in.
+  if (
+    directorEvaluationOwnsRun(record) &&
+    !EVALUATION_COEXISTING_EVENTS.has(event.type)
+  ) {
+    return refusal(
+      "evaluation_active",
+      `evaluation ${record.evaluation?.batchId ?? "unknown"} still owns the run`,
+    );
+  }
   // Terminal success, incomplete and abort are absorbing for EVERY mutating
   // event. History is never rewritten in place; a new run is a new record.
   // A recoverable interruption is the one exception: an explicit operator
@@ -2163,8 +2456,19 @@ export function reduceDirectorSupervisor(
     case "run_paused": {
       const transition = directorCommandTransition(record.run, "pause", event.at);
       if (!transition.ok) return refusal("state", transition.reason);
-      if (transition.value === record.run) return unchanged(record);
-      return changed({ ...record, run: transition.value });
+      const invalidated =
+        directorEvaluationOwnsRun(record) && record.evaluation
+          ? invalidateEvaluation(record.evaluation, "paused")
+          : undefined;
+      if (transition.value === record.run && !invalidated) return unchanged(record);
+      return changed(
+        {
+          ...record,
+          ...(invalidated ? { evaluation: invalidated.evaluation } : {}),
+          run: transition.value,
+        },
+        invalidated ? [invalidated.effect] : [],
+      );
     }
     case "run_phase_resumed": {
       const transition = directorCommandTransition(
@@ -2210,7 +2514,9 @@ export function reduceDirectorSupervisor(
           "the bound run has attempts or closed rows; start a fresh authorized run instead",
         );
       }
-      return changed({ ...record, run: event.run });
+      const { evaluation: _evaluation, ...withoutEvaluation } = record;
+      void _evaluation;
+      return changed({ ...withoutEvaluation, run: event.run });
     }
     case "operation_admitted": {
       if (record.hold) {
@@ -2560,7 +2866,26 @@ export function reduceDirectorSupervisor(
           `progression is already held by ${record.hold.kind}`,
         );
       }
-      return changed({ ...record, hold: event.hold });
+      if (directorEvaluationOwnsRun(record) && event.hold.kind !== "operator_pause") {
+        return refusal(
+          "evaluation_active",
+          "only an operator pause may interrupt an active evaluation",
+        );
+      }
+      const invalidated =
+        directorEvaluationOwnsRun(record) &&
+        record.evaluation &&
+        event.hold.kind === "operator_pause"
+          ? invalidateEvaluation(record.evaluation, "paused")
+          : undefined;
+      return changed(
+        {
+          ...record,
+          ...(invalidated ? { evaluation: invalidated.evaluation } : {}),
+          hold: event.hold,
+        },
+        invalidated ? [invalidated.effect] : [],
+      );
     }
     case "hold_cleared": {
       if (!record.hold) return unchanged(record);
@@ -2588,19 +2913,389 @@ export function reduceDirectorSupervisor(
       if (!transition.ok && record.run.phase !== "interrupted") {
         return refusal("state", transition.reason);
       }
+      const invalidated =
+        directorEvaluationOwnsRun(record) && record.evaluation
+          ? invalidateEvaluation(record.evaluation, "cancelled")
+          : undefined;
       const { activeOperation: _operation, pendingDecision: _decision, ...rest } =
         record;
       void _operation;
       void _decision;
-      return changed({
-        ...rest,
-        run: transition.ok ? transition.value : record.run,
-        hold: {
-          kind: "interrupted",
-          reason: event.reason.trim() || "aborted by the operator",
-          aborted: true,
+      return changed(
+        {
+          ...rest,
+          ...(invalidated ? { evaluation: invalidated.evaluation } : {}),
+          run: transition.ok ? transition.value : record.run,
+          hold: {
+            kind: "interrupted",
+            reason: event.reason.trim() || "aborted by the operator",
+            aborted: true,
+          },
         },
-      });
+        invalidated ? [invalidated.effect] : [],
+      );
+    }
+    case "evaluation_admitted": {
+      const batch = event.batch;
+      const requiredText = [
+        batch.batchId,
+        batch.runId,
+        batch.ownerSession,
+        batch.branchIdentity,
+        batch.goalDigest,
+        batch.roadmapDigest,
+        batch.candidateDigest,
+        batch.manifestDigest,
+      ];
+      if (
+        requiredText.some(
+          (entry) => typeof entry !== "string" || entry.trim().length === 0,
+        ) ||
+        !Number.isSafeInteger(batch.generation) ||
+        batch.generation < 1 ||
+        !Number.isSafeInteger(batch.remainingBudget) ||
+        batch.remainingBudget < 0 ||
+        (batch.deadline !== undefined &&
+          (typeof batch.deadline !== "number" ||
+            !Number.isFinite(batch.deadline) ||
+            batch.deadline < 0))
+      ) {
+        return refusal("invalid_evaluation", "the evaluation admission identity is malformed");
+      }
+      if (!directorEvaluationIdentityMatchesRun(record.run, batch)) {
+        return refusal(
+          "evaluation_stale",
+          "the evaluation admission does not match the current run, goal or reviewed manifests",
+        );
+      }
+      if (record.activeOperation || record.pendingDecision || record.hold) {
+        return refusal(
+          "run_owned",
+          "an operation, decision or hold must settle before evaluation admission",
+        );
+      }
+      if (record.run.phase === "paused" || record.run.phase === "interrupted") {
+        return refusal(
+          "evaluation_state",
+          "a paused or interrupted run cannot admit a new evaluation",
+        );
+      }
+      const current = record.evaluation;
+      if (current) {
+        if (sameEvaluationAdmission(current, batch)) {
+          if (
+            current.state === "admitted" ||
+            current.state === "running" ||
+            current.state === "recovering" ||
+            current.state === "closed"
+          ) {
+            return unchanged(record);
+          }
+          return refusal(
+            "stale_evaluation",
+            "a paused, cancelled or failed batch requires a fresh generation",
+          );
+        }
+        if (directorEvaluationOwnsRun(record)) {
+          return refusal(
+            "evaluation_active",
+            `evaluation ${current.batchId} is still active`,
+          );
+        }
+        if (batch.generation <= current.generation) {
+          return refusal(
+            "stale_evaluation",
+            "a replacement evaluation must advance the persisted generation",
+          );
+        }
+      }
+      if (batch.deadline !== undefined && event.at >= batch.deadline) {
+        return refusal("evaluation_deadline", "the evaluation deadline has already passed");
+      }
+      const evaluation: DirectorEvaluationRecord = {
+        version: DIRECTOR_EVALUATION_VERSION,
+        ...batch,
+        state: "admitted",
+        cursor: "",
+        attempt: 0,
+        evidenceRefs: [],
+      };
+      return changed(
+        { ...record, evaluation },
+        [{ kind: "prepare_evaluation", evaluation }],
+      );
+    }
+    case "evaluation_preparation_failed": {
+      const current = record.evaluation;
+      if (
+        !current ||
+        current.state !== "admitted" ||
+        !sameDirectorEvaluationIdentity(current, event.identity) ||
+        !directorEvaluationIdentityMatchesRun(record.run, current)
+      ) {
+        return refusal("stale_evaluation", "preparation failure does not match the admitted generation");
+      }
+      const invalidated = invalidateEvaluation(current, "failed");
+      return changed(
+        { ...record, evaluation: invalidated.evaluation },
+        [
+          invalidated.effect,
+          { kind: "wake_operator", reason: `${event.kind}: ${event.reason}` },
+        ],
+      );
+    }
+    case "evaluation_job_claimed": {
+      const current = record.evaluation;
+      const claim = event.claim;
+      if (
+        !current ||
+        typeof claim.jobId !== "string" ||
+        claim.jobId.length === 0 ||
+        typeof claim.cursor !== "string" ||
+        claim.cursor.length === 0 ||
+        !Number.isSafeInteger(claim.attempt) ||
+        claim.attempt < 1 ||
+        !sameDirectorEvaluationIdentity(current, claim) ||
+        !directorEvaluationIdentityMatchesRun(record.run, current)
+      ) {
+        return refusal("stale_evaluation", "the claim does not match the durable evaluation identity");
+      }
+      if (
+        claimMatches(current, claim) &&
+        (current.state === "running" ||
+          current.state === "recovering" ||
+          current.state === "closed")
+      ) {
+        return unchanged(record);
+      }
+      if (current.state !== "admitted") {
+        return refusal(
+          "evaluation_state",
+          `evaluation ${current.batchId} is ${current.state}, not admitted`,
+        );
+      }
+      if (claim.attempt !== current.attempt + 1) {
+        return refusal(
+          "evaluation_attempt",
+          "the job claim must debit exactly the next attempt",
+        );
+      }
+      if (current.remainingBudget <= 0) {
+        return refusal("evaluation_budget", "the evaluation reservation budget is exhausted");
+      }
+      if (current.deadline !== undefined && event.at >= current.deadline) {
+        return refusal("evaluation_deadline", "the evaluation deadline has passed");
+      }
+      const claimed: DirectorEvaluationRecord = {
+        ...current,
+        state: "running",
+        inFlightJobId: claim.jobId,
+        attempt: claim.attempt,
+        cursor: claim.cursor,
+        remainingBudget: current.remainingBudget - 1,
+        previousClaim: undefined,
+      };
+      return changed(
+        { ...record, evaluation: claimed },
+        [{ kind: "start_evaluation", evaluation: claimed }],
+      );
+    }
+    case "evaluation_result_recorded": {
+      const current = record.evaluation;
+      const result = event.result;
+      const evaluation = restoreDirectorRunProjectEvaluation(
+        result.evaluation,
+        record.run.project?.productBrief !== undefined,
+      );
+      if (
+        !current ||
+        !evaluation ||
+        !validEvaluationEvidenceRefs(result.evidenceRefs) ||
+        !claimMatches(current, result) ||
+        !directorEvaluationIdentityMatchesRun(record.run, current)
+      ) {
+        return refusal(
+          "stale_evaluation",
+          "the result does not match the exact run/session/branch/generation/job/attempt/cursor",
+        );
+      }
+      if (current.state === "closed") {
+        const prior = record.run.projectEvaluation;
+        const sameResult =
+          prior !== undefined &&
+          canonicalProjectJson(prior) === canonicalProjectJson(evaluation) &&
+          canonicalProjectJson(current.evidenceRefs) ===
+            canonicalProjectJson(result.evidenceRefs) &&
+          (result.correctiveHistory === undefined ||
+            canonicalProjectJson(record.run.correctiveHistory ?? []) ===
+              canonicalProjectJson(result.correctiveHistory));
+        return sameResult
+          ? unchanged(record)
+          : refusal("evaluation_conflict", "a closed evaluation result cannot be rewritten");
+      }
+      if (current.state !== "running" && current.state !== "recovering") {
+        return refusal(
+          "stale_evaluation",
+          `evaluation ${current.batchId} is ${current.state}; its callback is stale`,
+        );
+      }
+      if (evaluation.state === "evaluating") {
+        return refusal("evaluation_state", "an evaluating result is not terminal and cannot close the batch");
+      }
+      if (
+        (current.deadline !== undefined && event.at >= current.deadline) ||
+        !directorEvaluationResultMatchesRun(record.run, current, evaluation)
+      ) {
+        return refusal(
+          "evaluation_stale",
+          "the worker result is late or is not bound to the current candidate and reviewed run",
+        );
+      }
+      const alreadyRecorded =
+        record.run.projectEvaluation !== undefined &&
+        canonicalProjectJson(record.run.projectEvaluation) ===
+          canonicalProjectJson(evaluation);
+      const history = alreadyRecorded
+        ? record.run.evaluationHistory
+        : [...(record.run.evaluationHistory ?? []), evaluation].slice(-20);
+      const closed: DirectorEvaluationRecord = {
+        ...current,
+        state: "closed",
+        cursor: result.cursor,
+        evidenceRefs: [...result.evidenceRefs],
+      };
+      return changed(
+        {
+          ...record,
+          evaluation: closed,
+          run: {
+            ...record.run,
+            projectEvaluation: evaluation,
+            ...(history === undefined ? {} : { evaluationHistory: history }),
+            ...(event.result.correctiveHistory === undefined
+              ? {}
+              : { correctiveHistory: event.result.correctiveHistory.slice(-100) }),
+            evaluationAttempts: alreadyRecorded
+              ? record.run.evaluationAttempts
+              : (record.run.evaluationAttempts ?? 0) + 1,
+            updatedAt: event.at,
+          },
+        },
+        [
+          {
+            kind: "wake_operator",
+            reason: `evaluation ${current.batchId} settled`,
+          },
+        ],
+      );
+    }
+    case "evaluation_recovered": {
+      const current = record.evaluation;
+      if (
+        !current ||
+        !claimMatches(current, event.claim) ||
+        !directorEvaluationIdentityMatchesRun(record.run, current)
+      ) {
+        return refusal("stale_evaluation", "recovery does not match the recorded job");
+      }
+      if (current.state === "recovering") return unchanged(record);
+      if (current.state === "closed") {
+        const recorded = record.run.projectEvaluation;
+        return recorded && directorEvaluationResultMatchesRun(record.run, current, recorded)
+          ? unchanged(record)
+          : refusal("evaluation_conflict", "a closed evaluation cannot be recovered to a different result");
+      }
+      if (current.state !== "running") {
+        return refusal("stale_evaluation", "recovery does not match the recorded job");
+      }
+      const recorded = record.run.projectEvaluation;
+      if (recorded && directorEvaluationResultMatchesRun(record.run, current, recorded)) {
+        const refs = current.evidenceRefs.length > 0
+          ? current.evidenceRefs
+          : [...new Set(recorded.evidence.flatMap((entry) => entry.evidence))].slice(0, 1_000);
+        return changed(
+          {
+            ...record,
+            evaluation: { ...current, state: "closed", evidenceRefs: refs },
+          },
+          [{ kind: "wake_operator", reason: `evaluation ${current.batchId} evidence recovered` }],
+        );
+      }
+      return changed(
+        { ...record, evaluation: { ...current, state: "recovering" } },
+        [{ kind: "wake_operator", reason: `evaluation ${current.batchId} needs reconciliation` }],
+      );
+    }
+    case "evaluation_reconciled": {
+      const current = record.evaluation;
+      if (
+        current?.state === "admitted" &&
+        event.retry &&
+        current.previousClaim &&
+        current.generation === event.claim.generation + 1 &&
+        canonicalProjectJson(current.previousClaim) === canonicalProjectJson(event.claim)
+      ) {
+        return unchanged(record);
+      }
+      if (
+        !current ||
+        !reconciliationClaimMatches(current, event.claim) ||
+        (current.state !== "recovering" &&
+          current.state !== "failed" &&
+          current.state !== "paused") ||
+        (event.retry && (record.run.phase === "paused" || record.hold !== undefined))
+      ) {
+        return refusal(
+          "stale_evaluation",
+          "reconciliation does not match the recoverable evaluation job",
+        );
+      }
+      if (!event.retry) {
+        const invalidated = invalidateEvaluation(current, "failed");
+        return changed(
+          { ...record, evaluation: invalidated.evaluation },
+          [invalidated.effect, { kind: "wake_operator", reason: event.reason }],
+        );
+      }
+      const invalidated = current.state === "failed" || current.state === "paused";
+      const admitted: DirectorEvaluationRecord = {
+        ...current,
+        state: "admitted",
+        // Invalidation already advanced the generation. A retry uses that
+        // fresh generation, but starts a new attempt/cursor/evidence sequence.
+        generation: invalidated ? current.generation : current.generation + 1,
+        inFlightJobId: undefined,
+        attempt: 0,
+        cursor: "",
+        evidenceRefs: [],
+        previousClaim: event.claim,
+      };
+      return changed(
+        { ...record, evaluation: admitted },
+        [{ kind: "prepare_evaluation", evaluation: admitted }],
+      );
+    }
+    case "evaluation_failed": {
+      const current = record.evaluation;
+      if (
+        !current ||
+        (current.state !== "running" && current.state !== "recovering") ||
+        !claimMatches(current, event.claim) ||
+        !directorEvaluationIdentityMatchesRun(record.run, current)
+      ) {
+        return refusal("stale_evaluation", "failure does not match the active evaluation job");
+      }
+      const invalidated = invalidateEvaluation(
+        current,
+        event.kind === "cancelled" ? "cancelled" : "failed",
+      );
+      return changed(
+        { ...record, evaluation: invalidated.evaluation },
+        [
+          invalidated.effect,
+          { kind: "wake_operator", reason: `${event.kind}: ${event.reason}` },
+        ],
+      );
     }
     case "run_finalized": {
       if (record.activeOperation) {
@@ -2614,6 +3309,35 @@ export function reduceDirectorSupervisor(
           "decision_pending",
           "the pending decision must be consumed before the run can be finalized",
         );
+      }
+      const evaluation = record.evaluation;
+      if (evaluation && evaluation.state !== "closed") {
+        return refusal(
+          "evaluation_incomplete",
+          `evaluation ${evaluation.batchId} is ${evaluation.state}; finalization is fenced`,
+        );
+      }
+      const productMode = record.run.project?.productBrief !== undefined;
+      if (productMode && !evaluation) {
+        return refusal(
+          "evaluation_required",
+          "product mode requires a durable evaluation batch before finalization",
+        );
+      }
+      if (evaluation) {
+        const recorded = record.run.projectEvaluation;
+        if (!recorded) {
+          return refusal(
+            "evaluation_required",
+            "the closed evaluation batch has no persisted project evaluation",
+          );
+        }
+        if (!directorEvaluationResultMatchesRun(record.run, evaluation, recorded)) {
+          return refusal(
+            "evaluation_stale",
+            "the closed evaluation batch no longer matches the current candidate or reviewed run",
+          );
+        }
       }
       const open = record.run.rows.filter(
         (row) => row.status !== "accepted" && row.status !== "skipped",
@@ -2629,6 +3353,7 @@ export function reduceDirectorSupervisor(
       );
       const needsEvaluation =
         record.run.projectEvaluation !== undefined ||
+        record.run.project?.productBrief !== undefined ||
         (record.run.project?.goal.successCriteria?.length ?? 0) > 0;
       if (record.run.projectEvaluation &&
           !validateProductEvaluationForRun(record.run, record.run.projectEvaluation).ok) {
@@ -2670,6 +3395,12 @@ export function reduceDirectorSupervisor(
       });
     }
     case "evaluation_recorded": {
+      if (record.evaluation) {
+        return refusal(
+          "evaluation_fence_required",
+          "use evaluation_result_recorded with the exact durable job fence",
+        );
+      }
       const evaluation = restoreProjectEvaluation(event.evaluation);
       if (!evaluation) return refusal("invalid", "the evaluation record is malformed");
       if (!validateProductEvaluationForRun(record.run, evaluation).ok) {
@@ -2879,6 +3610,166 @@ export type DirectorSupervisorRestoreOutcome =
   | { kind: "restored"; record: DirectorSupervisorRecord; legacy: boolean }
   | { kind: "unreadable"; reason: string; version?: number };
 
+/** Strict, bounded decoder for the optional evaluation sibling. */
+function restoreEvaluationClaim(raw: unknown): DirectorEvaluationClaim | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const allowed = new Set([
+    "batchId", "runId", "ownerSession", "branchIdentity", "generation",
+    "goalDigest", "roadmapDigest", "candidateDigest", "manifestDigest",
+    "jobId", "attempt", "cursor",
+  ]);
+  if (Object.keys(value).some((key) => !allowed.has(key))) return undefined;
+  const text = (entry: unknown, max = 500): entry is string =>
+    typeof entry === "string" && entry.trim().length > 0 && entry.length <= max;
+  if (
+    !text(value.batchId, 200) || !text(value.runId, 200) ||
+    !text(value.ownerSession) || !text(value.branchIdentity) ||
+    !Number.isSafeInteger(value.generation) || (value.generation as number) < 1 ||
+    !text(value.goalDigest) || !text(value.roadmapDigest) ||
+    !text(value.candidateDigest) || !text(value.manifestDigest) ||
+    !text(value.jobId, 200) ||
+    !Number.isSafeInteger(value.attempt) || (value.attempt as number) < 1 ||
+    !text(value.cursor)
+  ) return undefined;
+  return {
+    batchId: value.batchId as string,
+    runId: value.runId as string,
+    ownerSession: value.ownerSession as string,
+    branchIdentity: value.branchIdentity as string,
+    generation: value.generation as number,
+    goalDigest: value.goalDigest as string,
+    roadmapDigest: value.roadmapDigest as string,
+    candidateDigest: value.candidateDigest as string,
+    manifestDigest: value.manifestDigest as string,
+    jobId: value.jobId as string,
+    attempt: value.attempt as number,
+    cursor: value.cursor as string,
+  };
+}
+
+export function restoreDirectorEvaluation(
+  raw: unknown,
+): DirectorEvaluationRecord | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const allowed = new Set([
+    "version",
+    "batchId",
+    "runId",
+    "ownerSession",
+    "branchIdentity",
+    "generation",
+    "goalDigest",
+    "roadmapDigest",
+    "candidateDigest",
+    "manifestDigest",
+    "state",
+    "cursor",
+    "inFlightJobId",
+    "attempt",
+    "deadline",
+    "remainingBudget",
+    "evidenceRefs",
+    "previousClaim",
+  ]);
+  if (
+    (value.version !== 1 && value.version !== DIRECTOR_EVALUATION_VERSION) ||
+    (value.version === 1 && value.previousClaim !== undefined) ||
+    Object.keys(value).some((key) => !allowed.has(key))
+  ) {
+    return undefined;
+  }
+  const text = (entry: unknown, max = 500): entry is string =>
+    typeof entry === "string" &&
+    entry.trim().length > 0 &&
+    entry.length <= max;
+  const count = (entry: unknown, minimum = 0): entry is number =>
+    typeof entry === "number" &&
+    Number.isSafeInteger(entry) &&
+    entry >= minimum;
+  const states = new Set<DirectorEvaluationState>([
+    "admitted",
+    "running",
+    "recovering",
+    "paused",
+    "cancelled",
+    "failed",
+    "closed",
+  ]);
+  if (
+    !text(value.batchId, 200) ||
+    !text(value.runId, 200) ||
+    !text(value.ownerSession) ||
+    !text(value.branchIdentity) ||
+    !count(value.generation, 1) ||
+    !text(value.goalDigest) ||
+    !text(value.roadmapDigest) ||
+    !text(value.candidateDigest) ||
+    !text(value.manifestDigest) ||
+    typeof value.state !== "string" ||
+    !states.has(value.state as DirectorEvaluationState) ||
+    typeof value.cursor !== "string" ||
+    value.cursor.length > 500 ||
+    !count(value.attempt) ||
+    !count(value.remainingBudget) ||
+    (value.deadline !== undefined &&
+      (typeof value.deadline !== "number" ||
+        !Number.isFinite(value.deadline) ||
+        value.deadline < 0)) ||
+    (value.inFlightJobId !== undefined && !text(value.inFlightJobId, 200)) ||
+    !validEvaluationEvidenceRefs(value.evidenceRefs)
+  ) {
+    return undefined;
+  }
+  const previousClaim = value.version === 2 && value.previousClaim !== undefined
+    ? restoreEvaluationClaim(value.previousClaim)
+    : undefined;
+  if (value.previousClaim !== undefined && !previousClaim) return undefined;
+  if (previousClaim) {
+    if (
+      value.state !== "admitted" ||
+      previousClaim.generation + 1 !== value.generation ||
+      !sameDirectorEvaluationIdentity(
+        { ...value, generation: previousClaim.generation } as DirectorEvaluationRecord,
+        previousClaim,
+      )
+    ) return undefined;
+  }
+  const state = value.state as DirectorEvaluationState;
+  if (
+    (state === "admitted" &&
+      (value.attempt !== 0 || value.inFlightJobId !== undefined)) ||
+    ((state === "running" || state === "recovering" || state === "closed") &&
+      (typeof value.inFlightJobId !== "string" || value.attempt < 1 ||
+        value.cursor.length === 0))
+  ) {
+    return undefined;
+  }
+  return {
+    version: DIRECTOR_EVALUATION_VERSION,
+    batchId: value.batchId,
+    runId: value.runId,
+    ownerSession: value.ownerSession,
+    branchIdentity: value.branchIdentity,
+    generation: value.generation,
+    goalDigest: value.goalDigest,
+    roadmapDigest: value.roadmapDigest,
+    candidateDigest: value.candidateDigest,
+    manifestDigest: value.manifestDigest,
+    state,
+    cursor: value.cursor,
+    ...(value.inFlightJobId === undefined
+      ? {}
+      : { inFlightJobId: value.inFlightJobId }),
+    attempt: value.attempt,
+    ...(value.deadline === undefined ? {} : { deadline: value.deadline }),
+    remainingBudget: value.remainingBudget,
+    evidenceRefs: [...value.evidenceRefs],
+    ...(previousClaim ? { previousClaim } : {}),
+  };
+}
+
 /**
  * Fail-closed decoder for the persisted supervisor record. A malformed
  * optional sub-record is dropped; a malformed run is unreadable (the caller
@@ -2936,6 +3827,19 @@ export function restoreDirectorSupervisor(
     typeof candidate === "number" &&
     Number.isInteger(candidate) &&
     candidate >= 0;
+
+  const evaluation = value.evaluation;
+  if (evaluation !== undefined) {
+    const decoded = restoreDirectorEvaluation(evaluation);
+    if (!decoded) return unreadable("evaluation is malformed or unsupported");
+    if (
+      decoded.runId !== restoredRun.run.runId ||
+      !directorEvaluationIdentityMatchesRun(restoredRun.run, decoded)
+    ) {
+      return unreadable("evaluation belongs to another run, goal or reviewed manifest");
+    }
+    record.evaluation = decoded;
+  }
 
   const operation = value.activeOperation;
   if (operation !== undefined) {
@@ -3167,6 +4071,36 @@ export function restoreDirectorSupervisor(
     (record.hold !== undefined || record.pendingDecision !== undefined)
   ) {
     return unreadable("an active operation coexists with a hold or decision");
+  }
+  if (
+    directorEvaluationOwnsRun(record) &&
+    (record.activeOperation || record.pendingDecision || record.hold)
+  ) {
+    return unreadable("an active evaluation coexists with another run owner");
+  }
+  if (record.evaluation?.state === "closed" && !record.run.projectEvaluation) {
+    return unreadable("a closed evaluation has no persisted project evaluation");
+  }
+  if (record.evaluation && !directorEvaluationRecordMatchesRun(record.run, record.evaluation)) {
+    return unreadable("the evaluation record is stale for the restored run");
+  }
+  // An incomplete evaluation can never leave a derived success behind. Product
+  // opt-in additionally requires a closed exact batch/result; older records
+  // are downgraded for explicit reconciliation, never silently certified.
+  if (record.run.phase === "complete" && record.evaluation && record.evaluation.state !== "closed") {
+    record.run.phase = "running";
+  }
+  if (record.run.project?.productBrief && record.run.phase === "complete") {
+    const batch = record.evaluation;
+    const recorded = record.run.projectEvaluation;
+    if (
+      !batch ||
+      batch.state !== "closed" ||
+      !recorded ||
+      !directorEvaluationResultMatchesRun(record.run, batch, recorded)
+    ) {
+      record.run.phase = "running";
+    }
   }
   return { kind: "restored", record, legacy: restoredRun.legacy };
 }

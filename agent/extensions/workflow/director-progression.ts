@@ -8,7 +8,11 @@
  * operation, a terminal phase or a non-pending row all stop progression.
  */
 
-import type { DirectorSupervisorRecord } from "./director-supervisor.ts";
+import {
+  directorEvaluationOwnsRun,
+  directorEvaluationResultMatchesRun,
+  type DirectorSupervisorRecord,
+} from "./director-supervisor.ts";
 import type { DirectorMilestone } from "./director-run.ts";
 import { validateProductEvaluationForRun } from "./product-evidence.ts";
 
@@ -45,6 +49,24 @@ export function nextDirectorProgression(
   ) {
     return { kind: "none", reason: `the run is ${phase}` };
   }
+  if (directorEvaluationOwnsRun(record)) {
+    return {
+      kind: "none",
+      reason: `evaluation ${record.evaluation?.batchId ?? "unknown"} is ${record.evaluation?.state}`,
+    };
+  }
+  if (
+    record.evaluation &&
+    (record.evaluation.state === "failed" || record.evaluation.state === "cancelled")
+  ) {
+    // Failed and aborted batches are durable recovery states, not permission
+    // to silently launch a replacement. Paused batches may resume only at an
+    // idle settled checkpoint after the run phase is explicitly lifted.
+    return {
+      kind: "none",
+      reason: `evaluation ${record.evaluation.batchId} is ${record.evaluation.state}; reconciliation is required`,
+    };
+  }
   if (record.activeOperation) {
     return {
       kind: "none",
@@ -68,6 +90,11 @@ export function nextDirectorProgression(
     if (record.run.rows.length === 0) {
       return { kind: "blocked", reason: "no milestone roster is bound" };
     }
+    if (record.evaluation?.state === "paused") {
+      // The pause was lifted explicitly; a new generation is required because
+      // the old generation was invalidated before worker cancellation.
+      return { kind: "evaluate_project" };
+    }
     // Every milestone is settled but the run was never finalized (for example
     // a restored record whose last closure was not persisted as terminal).
     // Finalization is explicit, and its outcome is derived from the ledger:
@@ -82,13 +109,24 @@ export function nextDirectorProgression(
     // complete a fresh integrated evaluation first.
     const needsEvaluation =
       record.run.projectEvaluation !== undefined ||
+      record.run.project?.productBrief !== undefined ||
       (record.run.project?.goal.successCriteria?.length ?? 0) > 0;
     if (needsEvaluation) {
       const evaluation = record.run.projectEvaluation;
+      const batch = record.evaluation;
       if (evaluation?.state === "complete") {
-        // A complete flag is not enough after restore: product bindings must
-        // still match the current reviewed manifests and goal identity.
+        // A complete flag is not enough after restore: product bindings and,
+        // when a batch owns this evaluation, its exact identity must match.
         if (!validateProductEvaluationForRun(record.run, evaluation).ok) {
+          return { kind: "evaluate_project" };
+        }
+        if (
+          batch &&
+          !directorEvaluationResultMatchesRun(record.run, batch, evaluation)
+        ) {
+          return { kind: "evaluate_project" };
+        }
+        if (record.run.project?.productBrief && !batch) {
           return { kind: "evaluate_project" };
         }
         return { kind: "finalize", outcome: "complete" };
