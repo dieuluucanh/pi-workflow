@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "kind": "row9-blind-live",
+  "provider": "ai-z8",
+  "model": "mistral-5-nano",
+  "scenarioVersion": "receipt-fixture-1",
+  "toolNames": [
+    "user_observe",
+    "user_action",
+    "user_finish",
+    "user_abandon"
+  ],
+  "observationMode": "text_only",
+  "setup": {
+    "browser": "fresh headless Chrome CDP",
+    "vision": "not probed; text-only visible controls",
+    "account": "host-preauthenticated synthetic least-privileged fixture clerk"
+  },
+  "actor": {
+    "task": {
+      "taskId": "row9-live-receipt",
+      "scenarioVersion": "receipt-fixture-1",
+      "role": "warehouse receiving clerk",
+      "experience": "first shift using this software",
+      "goal": "Six units arrived for PO-104. Record today's delivery and tell the next shift what is still due.",
+      "context": "The supplier will send the rest later.",
+      "maxActions": 24,
+      "maxModelCalls": 12,
+      "deadlineMs": 240000
+    },
+    "outcome": "provider_error",
+    "trace": {
+      "version": 1,
+      "role": "user",
+      "taskId": "row9-live-receipt",
+      "scenarioVersion": "receipt-fixture-1",
+      "provider": "ai-z8",
+      "model": "mistral-5-nano",
+      "toolNames": [
+        "user_observe",
+        "user_action",
+        "user_finish",
+        "user_abandon"
+      ],
+      "observationMode": "text_only",
+      "entries": [
+        {
+          "sequence": 1,
+          "at": 1798721347708,
+          "kind": "observation",
+          "observationId": "obs_099f1bdacb8330f2",
+          "observation": {
+            "text": "Receipt desk\nPO-104\nStock\n20\nRemaining\n10\nOrder status\nopen\nReceipts\n0\nArriving units  Record receipt\nNext shift note  Inform next shift\n\nHistory",
+            "controls": [
+              "PO-104\nStock\n20\nRemaining\n10\nOrder status\nopen\nReceipts\n0\nArriving units  Record receipt\nNext shift note  Inform next shift\n\nHistory",
+              "20",
+              "10",
+              "open",
+              "0",
+              "Arriving units  Record receipt",
+              "",
+              "Record receipt",
+              "Next shift note  Inform next shift",
+              "",
+              "Inform next shift",
+              "",
+              ""
+            ],
+            "changed": true,
+            "mode": "text_only",
+            "evidenceRef": "observation:obs_099f1bdacb8330f2"
+          }
+        },
+        {
+          "sequence": 2,
+          "at": 1798721347708,
+          "kind": "model_call",
+          "reason": "model call 1"
+        },
+        {
+          "sequence": 3,
+          "at": 1798721407725,
+          "kind": "error",
+          "code": "model_call_failed",
+          "reason": "model_call_timeout"
+        }
+      ],
+      "outcome": "provider_error",
+      "firstDivergence": {
+        "at": 1798721407725,
+        "reason": "model_call_timeout"
+      }
+    },
+    "budget": {
+      "actions": 0,
+      "maxActions": 24,
+      "remainingActions": 24,
+      "observations": 1,
+      "maxObservations": 104,
+      "modelCalls": 1,
+      "maxModelCalls": 12,
+      "remainingModelCalls": 11,
+      "deadline": 1798721587691,
+      "remainingMs": 179961,
+      "repeatedUnchanged": 0,
+      "ambiguousActions": 0,
+      "spendUsed": 0,
+      "remainingSpend": null
+    }
+  },
+  "checker": {
+    "invoked": true,
+    "result": {
+      "version": 1,
+      "passed": false,
+      "assertions": [
+        {
+          "id": "build",
+          "expected": "receipt-fixture-1",
+          "actual": "receipt-fixture-1",
+          "passed": true,
+          "evidenceRef": "receipt-db:build"
+        },
+        {
+          "id": "order-id",
+          "expected": "PO-104",
+          "actual": "PO-104",
+          "passed": true,
+          "evidenceRef": "receipt-db:order-id"
+        },
+        {
+          "id": "ordered-units",
+          "expected": 10,
+          "actual": 10,
+          "passed": true,
+          "evidenceRef": "receipt-db:ordered-units"
+        },
+        {
+          "id": "stock",
+          "expected": 26,
+          "actual": 20,
+          "passed": false,
+          "evidenceRef": "receipt-db:stock"
+        },
+        {
+          "id": "remaining",
+          "expected": 4,
+          "actual": 10,
+          "passed": false,
+          "evidenceRef": "receipt-db:remaining"
+        },
+        {
+          "id": "order-status",
+          "expected": "open",
+          "actual": "open",
+          "passed": true,
+          "evidenceRef": "receipt-db:order-status"
+        },
+        {
+          "id": "receipt-count",
+          "expected": 1,
+          "actual": 0,
+          "passed": false,
+          "evidenceRef": "receipt-db:receipt-count"
+        },
+        {
+          "id": "receipt-order",
+          "expected": "PO-104",
+          "passed": false,
+          "evidenceRef": "receipt-db:receipt-order"
+        },
+        {
+          "id": "receipt-units",
+          "expected": 6,
+          "passed": false,
+          "evidenceRef": "receipt-db:receipt-units"
+        },
+        {
+          "id": "receipt-clerk",
+          "expected": "clerk-row8",
+          "passed": false,
+          "evidenceRef": "receipt-db:receipt-clerk"
+        },
+        {
+          "id": "shift-note",
+          "expected": "Next shift: PO-104 has 4 units outstanding.",
+          "passed": false,
+          "evidenceRef": "receipt-db:shift-note"
+        },
+        {
+          "id": "history",
+          "expected": [
+            "receipt",
+            "shift-note"
+          ],
+          "actual": [],
+          "passed": false,
+          "evidenceRef": "receipt-db:history"
+        },
+        {
+          "id": "history-clerk",
+          "expected": [
+            "clerk-row8",
+            "clerk-row8"
+          ],
+          "actual": [],
+          "passed": false,
+          "evidenceRef": "receipt-db:history-clerk"
+        }
+      ],
+      "observationUsedForState": false
+    }
+  },
+  "cleanup": []
+}
