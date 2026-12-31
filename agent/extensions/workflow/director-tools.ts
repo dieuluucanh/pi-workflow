@@ -1,9 +1,14 @@
+import {
+  PRODUCT_ENVIRONMENT_INTAKE_PARAMETER_SCHEMA,
+  PRODUCT_ENVIRONMENT_PARAMETER_SCHEMA,
+} from "./product-environment.ts";
+
 /**
  * Workflow Extension — Director parent tools.
  *
  * The names are the single source the mode's active tool list and the tool
  * registry use. The specs are JSON-Schema-shaped (the host consumes them via
- * `Type.Unsafe`), so this module stays free of runtime imports.
+ * `Type.Unsafe`); the environment schema is shared with the pure contract decoder.
  */
 
 export interface DirectorToolParameterSchema {
@@ -49,6 +54,10 @@ export const DIRECTOR_PRODUCT_BRIEF_PARAMETER_SCHEMA = {
     assumptions: { type: "array", items: { type: "string" } },
     unresolvedDecisions: { type: "array", items: { type: "string" } },
     budget: { type: "string" },
+    /** Optional immutable environment contract bound into the brief digest. */
+    environment: PRODUCT_ENVIRONMENT_PARAMETER_SCHEMA,
+    /** Founder answers are expanded and digest-bound before the handoff. */
+    environmentIntake: PRODUCT_ENVIRONMENT_INTAKE_PARAMETER_SCHEMA,
     outcomes: {
       type: "array",
       items: {

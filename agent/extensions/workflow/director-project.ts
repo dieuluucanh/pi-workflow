@@ -18,6 +18,13 @@
 
 import { createHash } from "node:crypto";
 
+import {
+  createProductEnvironmentContract,
+  decodeProductEnvironmentContract,
+  renderProductEnvironmentPreview,
+  type ProductEnvironmentContract,
+} from "./product-environment.ts";
+
 export const DIRECTOR_PROJECT_VERSION = 1 as const;
 
 /** Bounds: a project record is a brief, not a transcript. */
@@ -175,6 +182,8 @@ export interface DirectorProductBrief {
   unresolvedDecisions: string[];
   deliveryTarget: string;
   budget?: string;
+  /** Optional public environment contract, digest-bound with this brief. */
+  environment?: ProductEnvironmentContract;
   /** sha256 over the normalized brief without this field. */
   digest: string;
 }
@@ -388,6 +397,35 @@ export function decodeDirectorProductBrief(
       state.set(id, "done");
     };
     for (const outcome of outcomes) visit(outcome.id);
+    let environment: ProductEnvironmentContract | undefined;
+    if (raw.environment !== undefined && raw.environmentIntake !== undefined) {
+      return {
+        ok: false,
+        code: "invalid_product_brief",
+        reason: "use environment or environmentIntake, not both",
+      };
+    }
+    if (raw.environmentIntake !== undefined) {
+      const createdEnvironment = createProductEnvironmentContract(raw.environmentIntake);
+      if (!createdEnvironment.ok) {
+        return {
+          ok: false,
+          code: "invalid_product_brief",
+          reason: `environment intake: ${createdEnvironment.reason}`,
+        };
+      }
+      environment = createdEnvironment.value;
+    } else if (raw.environment !== undefined) {
+      const decodedEnvironment = decodeProductEnvironmentContract(raw.environment);
+      if (!decodedEnvironment.ok) {
+        return {
+          ok: false,
+          code: "invalid_product_brief",
+          reason: `environment contract: ${decodedEnvironment.reason}`,
+        };
+      }
+      environment = decodedEnvironment.value;
+    }
     const content: Omit<DirectorProductBrief, "digest"> = {
       version: DIRECTOR_PRODUCT_BRIEF_VERSION,
       mission,
@@ -407,6 +445,7 @@ export function decodeDirectorProductBrief(
         "unresolved decisions",
       ),
       deliveryTarget,
+      ...(environment === undefined ? {} : { environment }),
       ...(raw.budget === undefined && goal.budget === undefined
         ? {}
         : { budget: productText(raw.budget ?? goal.budget, "budget") }),
@@ -547,6 +586,7 @@ export function renderDirectorProductBrief(brief: DirectorProductBrief): string[
   return [
     `Product mission: ${brief.mission}`,
     `Delivery target: ${brief.deliveryTarget} (installation: ${brief.installationTarget})`,
+    ...(brief.environment === undefined ? [] : renderProductEnvironmentPreview(brief.environment)),
     `Brief digest: ${brief.digest}`,
     ...(brief.targetRoles.length === 0 ? [] : [`Target roles: ${brief.targetRoles.join("; ")}`]),
     ...(brief.topJobs.length === 0 ? [] : [`Top jobs: ${brief.topJobs.join("; ")}`]),
