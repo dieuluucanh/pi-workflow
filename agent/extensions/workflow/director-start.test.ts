@@ -5,11 +5,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { DIRECTOR_EXECUTION_PROMPT, startDirectorRun } from "./director-start.ts";
-import { createDirectorRun } from "./director-run.ts";
+import {
+  bindDirectorProductBrief,
+  DIRECTOR_EXECUTION_PROMPT,
+  startDirectorRun,
+} from "./director-start.ts";
+import { createDirectorRun, restoreDirectorRun } from "./director-run.ts";
 import {
   createDirectorProjectRecord,
   createGoalRevision,
+  decodeDirectorProductBrief,
+  directorProductBriefGoalContent,
   milestoneIdentity,
 } from "./director-project.ts";
 import { planHash } from "./utils.ts";
@@ -24,6 +30,68 @@ function readyRun() {
     gate: "roadmap",
     createdAt: 1,
   });
+}
+
+function productStartFixture() {
+  const roster = [{ text: "Storage" }, { text: "API" }];
+  const decoded = decodeDirectorProductBrief({
+    mission: "Ship storage and API",
+    deliveryTarget: "workspace",
+    outcomes: [
+      {
+        id: "storage",
+        statement: "Storage works",
+        criticality: "required",
+        milestoneIds: [milestoneIdentity("Storage")],
+      },
+      {
+        id: "api",
+        statement: "API works",
+        criticality: "required",
+        dependsOn: ["storage"],
+        milestoneIds: [milestoneIdentity("API")],
+      },
+    ],
+  });
+  assert.ok(decoded.ok, decoded.ok ? "" : decoded.reason);
+  const binding = bindDirectorProductBrief({
+    brief: decoded.value,
+    planText: roadmap,
+    roster,
+  });
+  assert.ok(binding.ok, binding.ok ? "" : binding.reason);
+  const goal = createGoalRevision({
+    revision: 1,
+    content: directorProductBriefGoalContent(binding.value.brief),
+    actor: "human",
+    source: "handoff/handoff-1",
+    at: 1,
+  });
+  assert.ok(goal.ok, goal.ok ? "" : goal.reason);
+  const project = createDirectorProjectRecord({
+    projectId: "project-product",
+    goal: goal.value,
+    roadmap: {
+      path: "/work/.pi/plans/roadmap-director.md",
+      digest: planHash(roadmap),
+      milestoneIds: roster.map((entry) => milestoneIdentity(entry.text)),
+      dependencies: {},
+    },
+    approval: {
+      decisionId: "handoff-1",
+      planHash: planHash(roadmap),
+      rosterSha256: binding.value.rosterSha256,
+      approvedAt: 1,
+      limits: { gate: "roadmap", engine: "supervisor", maxMilestones: 3 },
+    },
+    productBrief: binding.value,
+  });
+  assert.ok(project.ok, project.ok ? "" : project.reason);
+  return {
+    roster,
+    binding: binding.value,
+    run: { ...readyRun(), project: project.value },
+  };
 }
 
 test("start requires the exact approved roadmap and a ready run", () => {
@@ -227,6 +295,94 @@ test("a project-bound start refuses a stale draft, roster or milestone order", (
   assert.equal(reworded.ok, false);
 });
 
+
+test("product start requires the exact roster and brief, including after restart", () => {
+  const fixture = productStartFixture();
+  const exact = startDirectorRun({
+    run: fixture.run,
+    roadmapText: roadmap,
+    milestones: fixture.roster,
+    caps: { maxMilestones: 3 },
+    productBrief: fixture.binding,
+  });
+  assert.equal(exact.ok, true, exact.ok ? "" : exact.reason);
+  assert.equal(exact.ok && exact.value.project?.productBrief?.brief.mission, "Ship storage and API");
+
+  const restored = restoreDirectorRun(JSON.parse(JSON.stringify(fixture.run)));
+  assert.equal(restored.ok, true);
+  if (restored.ok) {
+    const restarted = startDirectorRun({
+      run: restored.value,
+      roadmapText: roadmap,
+      milestones: fixture.roster,
+      caps: { maxMilestones: 3 },
+      productBrief: fixture.binding,
+    });
+    assert.equal(restarted.ok, true, restarted.ok ? "" : restarted.reason);
+  }
+
+  const absent = bindDirectorProductBrief({
+    brief: fixture.binding.brief,
+    planText: roadmap,
+    roster: [],
+  });
+  assert.equal(absent.ok, false);
+  const noRoster = startDirectorRun({
+    run: fixture.run,
+    roadmapText: roadmap,
+    milestones: [],
+    caps: { maxMilestones: 3 },
+    productBrief: fixture.binding,
+  });
+  assert.equal(noRoster.ok, false);
+});
+
+test("product start refuses altered criteria and reordered IDs", () => {
+  const fixture = productStartFixture();
+  const altered = JSON.parse(JSON.stringify(fixture.binding));
+  altered.brief.requiredOutcomes[0].statement = "Changed after preview";
+  const changed = startDirectorRun({
+    run: fixture.run,
+    roadmapText: roadmap,
+    milestones: fixture.roster,
+    caps: { maxMilestones: 3 },
+    productBrief: altered,
+  });
+  assert.equal(changed.ok, false);
+
+  const reorderedRoster = startDirectorRun({
+    run: fixture.run,
+    roadmapText: roadmap,
+    milestones: [...fixture.roster].reverse(),
+    caps: { maxMilestones: 3 },
+    productBrief: fixture.binding,
+  });
+  assert.equal(reorderedRoster.ok, false);
+
+  const reorderedOutcomes = startDirectorRun({
+    run: fixture.run,
+    roadmapText: roadmap,
+    milestones: fixture.roster,
+    caps: { maxMilestones: 3 },
+    productBrief: { ...fixture.binding, outcomeIds: [...fixture.binding.outcomeIds].reverse() },
+  });
+  assert.equal(reorderedOutcomes.ok, false);
+
+  const unknown = decodeDirectorProductBrief({
+    mission: "Ship storage and API",
+    outcomes: [
+      { id: "storage", statement: "Storage works", milestoneIds: ["missing"] },
+    ],
+  });
+  assert.ok(unknown.ok, unknown.ok ? "" : unknown.reason);
+  const unknownBinding = bindDirectorProductBrief({
+    brief: unknown.value,
+    planText: roadmap,
+    roster: fixture.roster,
+  });
+  assert.equal(unknownBinding.ok, false);
+  if (!unknownBinding.ok) assert.match(unknownBinding.reason, /unknown milestone missing/);
+});
 
 test("F07: startDirectorRun persists revision-0 roadmap history for both startup paths", () => {
   const started = startDirectorRun({

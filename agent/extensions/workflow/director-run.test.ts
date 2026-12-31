@@ -33,8 +33,11 @@ import {
 } from "./director-run.ts";
 import { buildWorkflowReport } from "./director-protocol.ts";
 import {
+  createDirectorProductBriefBinding,
   createDirectorProjectRecord,
   createGoalRevision,
+  decodeDirectorProductBrief,
+  directorProductBriefGoalContent,
 } from "./director-project.ts";
 
 test("the root worktree status follows the run phase unless a descendant is active", () => {
@@ -916,6 +919,60 @@ test("a successor Orchestrator admission clears the predecessor's native identit
   assert.equal(row.waitingSince, undefined);
   assert.equal(row.nativeReceipt, undefined);
   assert.equal(row.lastFailure, undefined);
+});
+
+test("a product-bound run restores its validated brief and refuses edited restore bytes", () => {
+  const digest = "c".repeat(64);
+  const decoded = decodeDirectorProductBrief({
+    mission: "Ship a product",
+    deliveryTarget: "workspace",
+    outcomes: [{ id: "install", statement: "Install", criticality: "required" }],
+  });
+  assert.ok(decoded.ok, decoded.ok ? "" : decoded.reason);
+  const binding = createDirectorProductBriefBinding({
+    brief: decoded.value,
+    planHash: digest,
+    rosterSha256: "d".repeat(64),
+  });
+  assert.ok(binding.ok, binding.ok ? "" : binding.reason);
+  const goal = createGoalRevision({
+    revision: 1,
+    content: directorProductBriefGoalContent(binding.value.brief),
+    actor: "human",
+    source: "handoff/handoff-1",
+    at: 1,
+  });
+  assert.ok(goal.ok, goal.ok ? "" : goal.reason);
+  const project = createDirectorProjectRecord({
+    projectId: "project-product",
+    goal: goal.value,
+    roadmap: { path: "/p/roadmap.md", digest, milestoneIds: ["m-1"], dependencies: {} },
+    approval: {
+      decisionId: "handoff-1",
+      planHash: digest,
+      rosterSha256: binding.value.rosterSha256,
+      approvedAt: 2,
+      limits: { gate: "roadmap", engine: "supervisor" },
+    },
+    productBrief: binding.value,
+  });
+  assert.ok(project.ok, project.ok ? "" : project.reason);
+  const run = createDirectorRun({
+    runId: "run-product",
+    roadmapPath: "/p/roadmap.md",
+    roadmapHash: digest,
+    gate: "roadmap",
+    project: project.value,
+    createdAt: 1,
+  });
+  const restored = restoreDirectorRunOutcome(JSON.parse(JSON.stringify(run)));
+  assert.equal(restored.kind, "restored");
+  if (restored.kind === "restored") {
+    assert.deepEqual(restored.run.project?.productBrief, binding.value);
+  }
+  const tampered = JSON.parse(JSON.stringify(run));
+  tampered.project.productBrief.brief.requiredOutcomes[0].statement = "Edited";
+  assert.equal(restoreDirectorRunOutcome(tampered).kind, "unreadable");
 });
 
 test("a project round-trips restore and a tampered one is unreadable, never dropped", () => {

@@ -10,6 +10,11 @@ import {
   classifyDirectorSteering,
   supersedeSteeringUpdates,
 } from "./director-steering.ts";
+import {
+  decodeDirectorProductBrief,
+  directorProductBriefGoalContent,
+  directorProductMilestoneContext,
+} from "./director-project.ts";
 
 test("Linux support added mid-build is a goal edit with an impact assessment", () => {
   const classified = classifyDirectorSteering({
@@ -124,6 +129,47 @@ test("external text injection never becomes a requirement", () => {
     source: "quoted",
   });
   assert.equal(quoted.authentic, false);
+});
+
+test("product steering keeps revised criteria scoped and preferences non-binding", () => {
+  const decoded = decodeDirectorProductBrief({
+    mission: "Ship a product",
+    outcomes: [
+      { id: "one", statement: "First outcome", milestoneIds: ["m-1"] },
+      { id: "two", statement: "Second outcome", milestoneIds: ["m-2"] },
+    ],
+  });
+  assert.ok(decoded.ok, decoded.ok ? "" : decoded.reason);
+  if (!decoded.ok) return;
+  const currentGoal = {
+    ...directorProductBriefGoalContent(decoded.value),
+    successCriteria: [
+      ...directorProductBriefGoalContent(decoded.value).successCriteria,
+      "Add Linux support",
+    ],
+  };
+  const context = directorProductMilestoneContext({
+    brief: decoded.value,
+    milestoneId: "m-1",
+    currentGoal,
+  });
+  assert.match(context.text, /Add Linux support/);
+  assert.doesNotMatch(context.text, /Second outcome/);
+
+  const edit = classifyDirectorSteering({ text: "Add Linux support", source: "operator" });
+  const impact = assessSteeringImpact(edit, {
+    active: "1",
+    pending: ["2"],
+    authority: ["other-platform"],
+  });
+  assert.equal(impact.needsAuthorization, true);
+  assert.deepEqual(impact.affected.active, ["1"]);
+  assert.ok(impact.acceptanceChanges.length > 0);
+
+  const preference = classifyDirectorSteering({ text: "Prefer a compact UI", source: "operator" });
+  assert.equal(preference.kind, "preference");
+  assert.deepEqual(assessSteeringImpact(preference).acceptanceChanges, []);
+  assert.equal(decoded.value.requiredOutcomes.length, 2, "the approved brief is immutable");
 });
 
 test("controls stay controls", () => {

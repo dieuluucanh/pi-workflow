@@ -31,6 +31,51 @@ export type DirectorToolName =
   | "director_research"
   | "director_revise_roadmap";
 
+/** Structured product companion accepted by the authoring proposal surface. */
+export const DIRECTOR_PRODUCT_BRIEF_PARAMETER_SCHEMA = {
+  type: "object",
+  properties: {
+    mission: { type: "string" },
+    targetRoles: { type: "array", items: { type: "string" } },
+    topJobs: { type: "array", items: { type: "string" } },
+    exceptions: { type: "array", items: { type: "string" } },
+    constraints: { type: "array", items: { type: "string" } },
+    exclusions: { type: "array", items: { type: "string" } },
+    installationTarget: { type: "string" },
+    supportedInstallationTarget: { type: "string" },
+    deliveryTarget: { type: "string" },
+    authorizedResources: { type: "array", items: { type: "string" } },
+    priorities: { type: "array", items: { type: "string" } },
+    assumptions: { type: "array", items: { type: "string" } },
+    unresolvedDecisions: { type: "array", items: { type: "string" } },
+    budget: { type: "string" },
+    outcomes: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          statement: { type: "string" },
+          criticality: { type: "string", enum: ["required", "exploratory"] },
+          role: { type: "string" },
+          preconditions: { type: "array", items: { type: "string" } },
+          expectedChanges: { type: "array", items: { type: "string" } },
+          verification: {
+            type: "string",
+            enum: ["automated", "manual", "observed", "exploratory"],
+          },
+          dependsOn: { type: "array", items: { type: "string" } },
+          milestoneIds: { type: "array", items: { type: "string" } },
+        },
+        required: ["id", "statement"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["mission", "outcomes"],
+  additionalProperties: false,
+} as const;
+
 export interface DirectorToolSpec {
   name: DirectorToolName;
   description: string;

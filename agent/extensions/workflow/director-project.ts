@@ -81,6 +81,10 @@ export interface DirectorApprovalProvenance {
   planHash: string;
   /** Canonical roster identity, when the approval bound a roster. */
   rosterSha256?: string;
+  /** Structured brief identity approved beside the exact plan and roster. */
+  productBriefSha256?: string;
+  deliveryTarget?: string;
+  outcomeIds?: string[];
   approvedAt: number;
   approvedBy?: string;
   /**
@@ -105,6 +109,8 @@ export interface DirectorProjectRecord {
   goalHistory: DirectorGoalRevision[];
   roadmap: DirectorRoadmapIdentity;
   approval: DirectorApprovalProvenance;
+  /** Validated opt-in product companion; absent on legacy projects. */
+  productBrief?: DirectorProductBriefBinding;
 }
 
 export type DirectorProjectResult<T> =
@@ -114,6 +120,7 @@ export type DirectorProjectResult<T> =
 export type DirectorProjectRefusal =
   | "invalid_goal"
   | "invalid_roadmap"
+  | "invalid_product_brief"
   | "revision_conflict"
   | "revision_gap"
   | "approval_mismatch"
@@ -121,6 +128,65 @@ export type DirectorProjectRefusal =
 
 function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
+}
+
+export const DIRECTOR_PRODUCT_BRIEF_VERSION = 1 as const;
+export const DIRECTOR_PRODUCT_BRIEF_LIMITS = {
+  maxOutcomes: 64,
+  maxListItems: 64,
+  maxText: 2_000,
+  maxMission: 8_000,
+  maxId: 96,
+} as const;
+
+export type DirectorProductVerification =
+  | "automated"
+  | "manual"
+  | "observed"
+  | "exploratory";
+
+export interface DirectorProductOutcome {
+  id: string;
+  statement: string;
+  criticality: "required" | "exploratory";
+  role?: string;
+  preconditions: string[];
+  expectedChanges: string[];
+  verification: DirectorProductVerification;
+  dependsOn: string[];
+  /** Stable milestone ids when the outcome is assigned to the roster. */
+  milestoneIds: string[];
+}
+
+export interface DirectorProductBrief {
+  version: typeof DIRECTOR_PRODUCT_BRIEF_VERSION;
+  mission: string;
+  targetRoles: string[];
+  topJobs: string[];
+  exceptions: string[];
+  constraints: string[];
+  exclusions: string[];
+  installationTarget: string;
+  authorizedResources: string[];
+  priorities: string[];
+  requiredOutcomes: DirectorProductOutcome[];
+  exploratoryHypotheses: DirectorProductOutcome[];
+  assumptions: string[];
+  unresolvedDecisions: string[];
+  deliveryTarget: string;
+  budget?: string;
+  /** sha256 over the normalized brief without this field. */
+  digest: string;
+}
+
+export interface DirectorProductBriefBinding {
+  version: typeof DIRECTOR_PRODUCT_BRIEF_VERSION;
+  brief: DirectorProductBrief;
+  planHash: string;
+  rosterSha256: string;
+  deliveryTarget: string;
+  /** Required outcomes first, then hypotheses, in the presented order. */
+  outcomeIds: string[];
 }
 
 /** Stable JSON: object keys sorted, arrays keep their order. */
@@ -145,6 +211,408 @@ export function canonicalProjectJson(value: unknown): string {
  * Refs (`1`, `2`, …) are positions in the current roster; this id survives a
  * reorder, split or correction, so history can always name the same outcome.
  */
+function productText(
+  value: unknown,
+  field: string,
+  max: number = DIRECTOR_PRODUCT_BRIEF_LIMITS.maxText,
+): string {
+  if (typeof value !== "string") throw new Error(`${field} must be a string`);
+  const normalized = value.replace(/\r\n/g, "\n").trim();
+  if (!normalized) throw new Error(`${field} must not be blank`);
+  if (normalized.length > max) {
+    throw new Error(`${field} exceeds ${max} characters`);
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(normalized)) {
+    throw new Error(`${field} contains control characters`);
+  }
+  return normalized;
+}
+
+function productList(value: unknown, field: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
+  if (value.length > DIRECTOR_PRODUCT_BRIEF_LIMITS.maxListItems) {
+    throw new Error(`${field} exceeds ${DIRECTOR_PRODUCT_BRIEF_LIMITS.maxListItems} entries`);
+  }
+  return value.map((entry, index) => productText(entry, `${field}[${index}]`));
+}
+
+function productRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function productOutcome(
+  raw: unknown,
+  fallbackCriticality: "required" | "exploratory",
+  position: number,
+): DirectorProductOutcome {
+  if (!productRecord(raw)) throw new Error(`outcome ${position + 1} must be an object`);
+  const id = productText(raw.id, `outcome ${position + 1} id`, DIRECTOR_PRODUCT_BRIEF_LIMITS.maxId);
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(id)) {
+    throw new Error(`outcome ${position + 1} id is invalid`);
+  }
+  const criticality = raw.criticality ?? fallbackCriticality;
+  if (criticality !== "required" && criticality !== "exploratory") {
+    throw new Error(`outcome ${id} has invalid criticality`);
+  }
+  const verification = raw.verification ?? (criticality === "exploratory" ? "exploratory" : "observed");
+  if (!["automated", "manual", "observed", "exploratory"].includes(String(verification))) {
+    throw new Error(`outcome ${id} has invalid verification class`);
+  }
+  if (criticality === "required" && verification === "exploratory") {
+    throw new Error(`required outcome ${id} cannot be exploratory`);
+  }
+  const role = raw.role === undefined ? undefined : productText(raw.role, `outcome ${id} role`);
+  return {
+    id,
+    statement: productText(raw.statement ?? raw.outcome, `outcome ${id} statement`, DIRECTOR_PRODUCT_BRIEF_LIMITS.maxText),
+    criticality,
+    ...(role === undefined ? {} : { role }),
+    preconditions: productList(raw.preconditions, `outcome ${id} preconditions`),
+    expectedChanges: productList(raw.expectedChanges, `outcome ${id} expected changes`),
+    verification: verification as DirectorProductVerification,
+    dependsOn: productList(raw.dependsOn, `outcome ${id} dependencies`),
+    milestoneIds: productList(raw.milestoneIds, `outcome ${id} milestone ids`),
+  };
+}
+
+function productBriefContent(brief: DirectorProductBrief): Omit<DirectorProductBrief, "digest"> {
+  const { digest: _digest, ...content } = brief;
+  void _digest;
+  return content;
+}
+
+/** Hash the normalized structured content, never the approved Markdown bytes. */
+export function directorProductBriefDigest(
+  brief: DirectorProductBrief | Omit<DirectorProductBrief, "digest">,
+): string {
+  return sha256(canonicalProjectJson(productBriefContent(brief as DirectorProductBrief)));
+}
+
+/**
+ * Decode one bounded product brief. No array is sliced and no blank required
+ * outcome is discarded: malformed input is refused before it can be presented.
+ */
+export function decodeDirectorProductBrief(
+  raw: unknown,
+): DirectorProjectResult<DirectorProductBrief> {
+  try {
+    if (!productRecord(raw)) throw new Error("product brief must be an object");
+    const goal: Record<string, unknown> = productRecord(raw.goal) ? raw.goal : {};
+    const mission = productText(
+      raw.mission ?? goal.statement,
+      "product mission",
+      DIRECTOR_PRODUCT_BRIEF_LIMITS.maxMission,
+    );
+    const deliveryTarget = productText(
+      raw.deliveryTarget ?? raw.installationTarget ?? "workspace",
+      "delivery target",
+    );
+    const installationTarget = productText(
+      raw.installationTarget ?? raw.supportedInstallationTarget ?? deliveryTarget,
+      "installation target",
+    );
+    let requiredRaw: unknown[];
+    let exploratoryRaw: unknown[];
+    if (raw.outcomes !== undefined) {
+      if (!Array.isArray(raw.outcomes)) throw new Error("outcomes must be an array");
+      if (
+        raw.requiredOutcomes !== undefined ||
+        raw.exploratoryHypotheses !== undefined ||
+        raw.hypotheses !== undefined
+      ) {
+        throw new Error("use outcomes or separate outcome sets, not both");
+      }
+      requiredRaw = raw.outcomes.filter(
+        (entry) => !productRecord(entry) || (entry.criticality ?? "required") === "required",
+      );
+      exploratoryRaw = raw.outcomes.filter(
+        (entry) => productRecord(entry) && entry.criticality === "exploratory",
+      );
+      if (requiredRaw.length + exploratoryRaw.length !== raw.outcomes.length) {
+        throw new Error("outcome criticality is invalid");
+      }
+    } else {
+      const goalCriteria = goal.successCriteria;
+      requiredRaw = (raw.requiredOutcomes ??
+        (Array.isArray(goalCriteria)
+          ? goalCriteria.map((statement, index) => ({
+              id: `outcome-${index + 1}`,
+              statement,
+              criticality: "required",
+            }))
+          : [])) as unknown[];
+      exploratoryRaw = (raw.exploratoryHypotheses ?? raw.hypotheses ?? []) as unknown[];
+    }
+    if (!Array.isArray(requiredRaw) || !Array.isArray(exploratoryRaw)) {
+      throw new Error("outcome sets must be arrays");
+    }
+    if (requiredRaw.length === 0) throw new Error("at least one required outcome is mandatory");
+    if (requiredRaw.length + exploratoryRaw.length > DIRECTOR_PRODUCT_BRIEF_LIMITS.maxOutcomes) {
+      throw new Error(`at most ${DIRECTOR_PRODUCT_BRIEF_LIMITS.maxOutcomes} outcomes are allowed`);
+    }
+    const requiredOutcomes = requiredRaw.map((entry, index) =>
+      productOutcome(entry, "required", index),
+    );
+    const exploratoryHypotheses = exploratoryRaw.map((entry, index) =>
+      productOutcome(entry, "exploratory", requiredRaw.length + index),
+    );
+    if (requiredOutcomes.some((entry) => entry.criticality !== "required")) {
+      throw new Error("requiredOutcomes contains an exploratory outcome");
+    }
+    if (exploratoryHypotheses.some((entry) => entry.criticality !== "exploratory")) {
+      throw new Error("exploratoryHypotheses contains a required outcome");
+    }
+    const outcomes = [...requiredOutcomes, ...exploratoryHypotheses];
+    const ids = new Set<string>();
+    for (const outcome of outcomes) {
+      if (ids.has(outcome.id)) throw new Error(`duplicate outcome id ${outcome.id}`);
+      ids.add(outcome.id);
+    }
+    for (const outcome of outcomes) {
+      for (const dependency of outcome.dependsOn) {
+        if (!ids.has(dependency)) {
+          throw new Error(`outcome ${outcome.id} depends on unknown outcome ${dependency}`);
+        }
+        if (dependency === outcome.id) throw new Error(`outcome ${outcome.id} depends on itself`);
+      }
+    }
+    const state = new Map<string, "visiting" | "done">();
+    const visit = (id: string): void => {
+      const current = state.get(id);
+      if (current === "done") return;
+      if (current === "visiting") throw new Error(`outcome dependency cycle at ${id}`);
+      state.set(id, "visiting");
+      const outcome = outcomes.find((entry) => entry.id === id);
+      for (const dependency of outcome?.dependsOn ?? []) visit(dependency);
+      state.set(id, "done");
+    };
+    for (const outcome of outcomes) visit(outcome.id);
+    const content: Omit<DirectorProductBrief, "digest"> = {
+      version: DIRECTOR_PRODUCT_BRIEF_VERSION,
+      mission,
+      targetRoles: productList(raw.targetRoles, "target roles"),
+      topJobs: productList(raw.topJobs, "top jobs"),
+      exceptions: productList(raw.exceptions, "exceptions"),
+      constraints: productList(raw.constraints ?? goal.constraints, "constraints"),
+      exclusions: productList(raw.exclusions ?? goal.exclusions, "exclusions"),
+      installationTarget,
+      authorizedResources: productList(raw.authorizedResources, "authorized resources"),
+      priorities: productList(raw.priorities ?? goal.priorities, "priorities"),
+      requiredOutcomes,
+      exploratoryHypotheses,
+      assumptions: productList(raw.assumptions, "assumptions"),
+      unresolvedDecisions: productList(
+        raw.unresolvedDecisions ?? goal.unresolvedDecisions,
+        "unresolved decisions",
+      ),
+      deliveryTarget,
+      ...(raw.budget === undefined && goal.budget === undefined
+        ? {}
+        : { budget: productText(raw.budget ?? goal.budget, "budget") }),
+    };
+    const digest = directorProductBriefDigest(content);
+    if (raw.digest !== undefined && raw.digest !== digest) {
+      throw new Error("product brief digest does not match its content");
+    }
+    return { ok: true, value: { ...content, digest } };
+  } catch (error) {
+    return {
+      ok: false,
+      code: "invalid_product_brief",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/** Alias for callers that use parser terminology. */
+export const parseDirectorProductBrief = decodeDirectorProductBrief;
+
+/** Validate and normalize the exact plan+roster+brief approval companion. */
+export function validateDirectorProductBriefBinding(
+  raw: unknown,
+): DirectorProjectResult<DirectorProductBriefBinding> {
+  if (!productRecord(raw)) {
+    return { ok: false, code: "invalid_product_brief", reason: "product binding must be an object" };
+  }
+  const decoded = decodeDirectorProductBrief(raw.brief);
+  if (!decoded.ok) return decoded;
+  const planHash = productText(raw.planHash, "product binding plan hash", 128);
+  if (!/^[a-f0-9]{8,64}$/i.test(planHash)) {
+    return { ok: false, code: "invalid_product_brief", reason: "product binding plan hash is invalid" };
+  }
+  const rosterSha256 = productText(raw.rosterSha256, "product binding roster hash", 128);
+  if (!/^[a-f0-9]{64}$/i.test(rosterSha256)) {
+    return { ok: false, code: "invalid_product_brief", reason: "product binding roster hash is invalid" };
+  }
+  const deliveryTarget = productText(raw.deliveryTarget, "product binding delivery target");
+  if (deliveryTarget !== decoded.value.deliveryTarget) {
+    return { ok: false, code: "invalid_product_brief", reason: "delivery target changed after preview" };
+  }
+  const expectedIds = [
+    ...decoded.value.requiredOutcomes,
+    ...decoded.value.exploratoryHypotheses,
+  ].map((entry) => entry.id);
+  const outcomeIds = raw.outcomeIds === undefined
+    ? expectedIds
+    : productList(raw.outcomeIds, "outcome ids");
+  if (outcomeIds.length !== expectedIds.length || outcomeIds.some((id, index) => id !== expectedIds[index])) {
+    return { ok: false, code: "invalid_product_brief", reason: "ordered outcome ids changed after preview" };
+  }
+  return {
+    ok: true,
+    value: {
+      version: DIRECTOR_PRODUCT_BRIEF_VERSION,
+      brief: decoded.value,
+      planHash,
+      rosterSha256,
+      deliveryTarget,
+      outcomeIds,
+    },
+  };
+}
+
+export function validateDirectorProductBriefMilestoneIds(
+  binding: DirectorProductBriefBinding,
+  milestoneIds: readonly string[],
+): DirectorProjectResult<true> {
+  const known = new Set(milestoneIds);
+  for (const outcome of [
+    ...binding.brief.requiredOutcomes,
+    ...binding.brief.exploratoryHypotheses,
+  ]) {
+    for (const id of outcome.milestoneIds) {
+      if (!known.has(id)) {
+        return {
+          ok: false,
+          code: "invalid_product_brief",
+          reason: `outcome ${outcome.id} references unknown milestone ${id}`,
+        };
+      }
+    }
+  }
+  return { ok: true, value: true };
+}
+
+export function createDirectorProductBriefBinding(input: {
+  brief: unknown;
+  planHash: string;
+  rosterSha256: string;
+  deliveryTarget?: string;
+  outcomeIds?: string[];
+}): DirectorProjectResult<DirectorProductBriefBinding> {
+  return validateDirectorProductBriefBinding({
+    brief: input.brief,
+    planHash: input.planHash,
+    rosterSha256: input.rosterSha256,
+    deliveryTarget: input.deliveryTarget ?? (productRecord(input.brief) ? input.brief.deliveryTarget : undefined),
+    ...(input.outcomeIds === undefined ? {} : { outcomeIds: input.outcomeIds }),
+  });
+}
+
+/** Reuse the existing immutable goal content contract for the brief mission. */
+export function directorProductBriefGoalContent(
+  brief: DirectorProductBrief,
+): DirectorGoalContent {
+  return {
+    statement: brief.mission,
+    constraints: cleanList(brief.constraints, "constraints"),
+    successCriteria: cleanList(
+      brief.requiredOutcomes.map((entry) => entry.statement),
+      "success criteria",
+    ),
+    exclusions: cleanList(brief.exclusions, "exclusions"),
+    priorities: cleanList(brief.priorities, "priorities"),
+    ...(brief.budget === undefined ? {} : { budget: brief.budget }),
+    unresolvedDecisions: cleanList(brief.unresolvedDecisions, "unresolved decisions"),
+  };
+}
+
+/** Render the complete approved companion for the existing approval surface. */
+export function renderDirectorProductBrief(brief: DirectorProductBrief): string[] {
+  const outcomeLines = (outcome: DirectorProductOutcome): string => [
+    `${outcome.id} [${outcome.criticality}; ${outcome.verification}] ${outcome.statement}`,
+    ...(outcome.role === undefined ? [] : [`  role: ${outcome.role}`]),
+    ...(outcome.preconditions.length === 0
+      ? []
+      : [`  preconditions: ${outcome.preconditions.join("; ")}`]),
+    ...(outcome.expectedChanges.length === 0
+      ? []
+      : [`  expected changes: ${outcome.expectedChanges.join("; ")}`]),
+    ...(outcome.dependsOn.length === 0 ? [] : [`  depends on: ${outcome.dependsOn.join(", ")}`]),
+    ...(outcome.milestoneIds.length === 0
+      ? []
+      : [`  milestones: ${outcome.milestoneIds.join(", ")}`]),
+  ].join("\n");
+  return [
+    `Product mission: ${brief.mission}`,
+    `Delivery target: ${brief.deliveryTarget} (installation: ${brief.installationTarget})`,
+    `Brief digest: ${brief.digest}`,
+    ...(brief.targetRoles.length === 0 ? [] : [`Target roles: ${brief.targetRoles.join("; ")}`]),
+    ...(brief.topJobs.length === 0 ? [] : [`Top jobs: ${brief.topJobs.join("; ")}`]),
+    ...(brief.exceptions.length === 0 ? [] : [`Exceptions: ${brief.exceptions.join("; ")}`]),
+    ...(brief.constraints.length === 0 ? [] : [`Constraints: ${brief.constraints.join("; ")}`]),
+    ...(brief.exclusions.length === 0 ? [] : [`Exclusions: ${brief.exclusions.join("; ")}`]),
+    ...(brief.authorizedResources.length === 0
+      ? []
+      : [`Authorized resources: ${brief.authorizedResources.join("; ")}`]),
+    ...(brief.priorities.length === 0 ? [] : [`Priorities: ${brief.priorities.join("; ")}`]),
+    "Required outcomes:",
+    ...brief.requiredOutcomes.map(outcomeLines),
+    ...(brief.exploratoryHypotheses.length === 0
+      ? []
+      : ["Exploratory hypotheses (not required):", ...brief.exploratoryHypotheses.map(outcomeLines)]),
+    ...(brief.assumptions.length === 0 ? [] : [`Assumptions: ${brief.assumptions.join("; ")}`]),
+    ...(brief.unresolvedDecisions.length === 0
+      ? []
+      : [`Unresolved decisions: ${brief.unresolvedDecisions.join("; ")}`]),
+    "Authority: one approval covers the exact roadmap, ordered roster and structured brief above; no later owner message is required for in-scope implementation.",
+  ];
+}
+
+/** Select only outcomes relevant to one milestone for existing child context. */
+export function directorProductMilestoneContext(input: {
+  brief: DirectorProductBrief;
+  milestoneId?: string;
+  constraints?: readonly string[];
+  currentGoal?: DirectorGoalContent;
+}): { text: string; constraints: string[] } {
+  const relevant = (outcome: DirectorProductOutcome): boolean =>
+    input.milestoneId === undefined ||
+    outcome.milestoneIds.length === 0 ||
+    outcome.milestoneIds.includes(input.milestoneId);
+  const required = input.brief.requiredOutcomes.filter(relevant);
+  const hypotheses = input.brief.exploratoryHypotheses.filter(relevant);
+  const constraints = [...new Set([
+    ...input.brief.constraints,
+    ...(input.constraints ?? []),
+    ...(input.currentGoal?.constraints ?? []),
+  ])];
+  const originalCriteria = input.brief.requiredOutcomes.length;
+  const currentCriteria = (input.currentGoal?.successCriteria ?? []).filter(
+    (_criterion, index) =>
+      index >= originalCriteria || relevant(input.brief.requiredOutcomes[index]!),
+  );
+  const lines = [
+    `Product mission: ${input.brief.mission}`,
+    `Delivery/installation target: ${input.brief.deliveryTarget} / ${input.brief.installationTarget}`,
+    ...(constraints.length === 0 ? [] : [`Constraints: ${constraints.join("; ")}`]),
+    ...(required.length === 0 && currentCriteria.length === 0
+      ? []
+      : [
+          "Relevant required outcomes:",
+          ...required.map((entry) => `${entry.id}: ${entry.statement} [${entry.verification}]`),
+          ...currentCriteria.map((criterion) => `goal-criterion: ${criterion}`),
+        ]),
+    ...(hypotheses.length === 0
+      ? []
+      : ["Exploratory hypotheses (not required):", ...hypotheses.map((entry) => `${entry.id}: ${entry.statement}`)]),
+    ...(input.brief.assumptions.length === 0 ? [] : [`Assumptions: ${input.brief.assumptions.join("; ")}`]),
+    "Carry the relevant outcome IDs and verification classes into the milestone plan acceptance manifest for the existing Orchestrator → Builder chain.",
+  ];
+  return { text: lines.join("\n"), constraints };
+}
+
 export function milestoneIdentity(text: string): string {
   const normalized = String(text ?? "")
     .replace(/\r\n/g, "\n")
@@ -384,6 +852,7 @@ export function createDirectorProjectRecord(input: {
   goal: DirectorGoalRevision;
   roadmap: DirectorRoadmapIdentity;
   approval: DirectorApprovalProvenance;
+  productBrief?: DirectorProductBriefBinding;
 }): DirectorProjectResult<DirectorProjectRecord> {
   const revision = input.goal;
   if (revision.revision !== 1) {
@@ -415,6 +884,71 @@ export function createDirectorProjectRecord(input: {
       reason: "the approval does not bind the roadmap digest it is attached to",
     };
   }
+  const productBrief = input.productBrief === undefined
+    ? undefined
+    : validateDirectorProductBriefBinding(input.productBrief);
+  if (productBrief !== undefined && !productBrief.ok) return productBrief;
+  if (
+    productBrief?.ok === true &&
+    (productBrief.value.planHash !== planHash ||
+      productBrief.value.rosterSha256 !== input.approval.rosterSha256)
+  ) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "the product brief is not bound to the approved plan and roster",
+    };
+  }
+  if (
+    productBrief?.ok === true &&
+    ((input.approval.productBriefSha256 !== undefined &&
+      input.approval.productBriefSha256 !== productBrief.value.brief.digest) ||
+      (input.approval.deliveryTarget !== undefined &&
+        input.approval.deliveryTarget !== productBrief.value.deliveryTarget) ||
+      (input.approval.outcomeIds !== undefined &&
+        (input.approval.outcomeIds.length !== productBrief.value.outcomeIds.length ||
+          input.approval.outcomeIds.some((id, index) => id !== productBrief.value.outcomeIds[index]))))
+  ) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "the approval metadata does not match the product brief",
+    };
+  }
+  if (productBrief?.ok === true) {
+    const milestoneBinding = validateDirectorProductBriefMilestoneIds(
+      productBrief.value,
+      roadmap.value.milestoneIds,
+    );
+    if (!milestoneBinding.ok) return milestoneBinding;
+    const expected = directorProductBriefGoalContent(productBrief.value.brief);
+    if (
+      revision.statement !== expected.statement ||
+      canonicalProjectJson(revision.constraints) !== canonicalProjectJson(expected.constraints) ||
+      canonicalProjectJson(revision.successCriteria) !== canonicalProjectJson(expected.successCriteria) ||
+      canonicalProjectJson(revision.exclusions) !== canonicalProjectJson(expected.exclusions) ||
+      canonicalProjectJson(revision.priorities) !== canonicalProjectJson(expected.priorities) ||
+      canonicalProjectJson(revision.unresolvedDecisions) !== canonicalProjectJson(expected.unresolvedDecisions)
+    ) {
+      return {
+        ok: false,
+        code: "approval_mismatch",
+        reason: "the immutable goal does not match the approved product brief",
+      };
+    }
+  }
+  if (
+    productBrief === undefined &&
+    (input.approval.productBriefSha256 !== undefined ||
+      input.approval.deliveryTarget !== undefined ||
+      input.approval.outcomeIds !== undefined)
+  ) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "product approval metadata requires a validated product brief",
+    };
+  }
   return {
     ok: true,
     value: {
@@ -423,12 +957,20 @@ export function createDirectorProjectRecord(input: {
       goal: revision,
       goalHistory: [revision],
       roadmap: roadmap.value,
+      ...(productBrief?.ok === true ? { productBrief: productBrief.value } : {}),
       approval: {
         decisionId,
         planHash,
         ...(input.approval.rosterSha256 === undefined
           ? {}
           : { rosterSha256: input.approval.rosterSha256 }),
+        ...(productBrief?.ok === true
+          ? {
+              productBriefSha256: productBrief.value.brief.digest,
+              deliveryTarget: productBrief.value.deliveryTarget,
+              outcomeIds: [...productBrief.value.outcomeIds],
+            }
+          : {}),
         approvedAt: input.approval.approvedAt,
         ...(input.approval.approvedBy === undefined
           ? {}
@@ -556,6 +1098,10 @@ export function projectApprovalMatches(
     planHash: string;
     rosterSha256?: string;
     milestoneIds?: readonly string[];
+    productBriefSha256?: string;
+    deliveryTarget?: string;
+    outcomeIds?: readonly string[];
+    productBrief?: DirectorProductBriefBinding;
   },
 ): DirectorProjectResult<true> {
   if (observed.planHash !== record.approval.planHash) {
@@ -595,6 +1141,79 @@ export function projectApprovalMatches(
         reason: "the ordered milestone ids changed after they were approved",
       };
     }
+  }
+  const expectedBriefSha = record.productBrief?.brief.digest ??
+    record.approval.productBriefSha256;
+  if (
+    record.productBrief === undefined &&
+    (record.approval.productBriefSha256 !== undefined ||
+      record.approval.deliveryTarget !== undefined ||
+      record.approval.outcomeIds !== undefined)
+  ) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "product approval metadata requires a validated product brief",
+    };
+  }
+  if (record.productBrief !== undefined) {
+    if (expectedBriefSha === undefined || observed.productBriefSha256 !== expectedBriefSha) {
+      return {
+        ok: false,
+        code: "approval_mismatch",
+        reason: "the product brief changed after it was approved",
+      };
+    }
+    if (
+      observed.deliveryTarget !== undefined &&
+      observed.deliveryTarget !== record.productBrief.deliveryTarget
+    ) {
+      return {
+        ok: false,
+        code: "approval_mismatch",
+        reason: "the delivery target changed after it was approved",
+      };
+    }
+    if (
+      observed.outcomeIds !== undefined &&
+      (observed.outcomeIds.length !== record.productBrief.outcomeIds.length ||
+        observed.outcomeIds.some((id, index) => id !== record.productBrief!.outcomeIds[index]))
+    ) {
+      return {
+        ok: false,
+        code: "approval_mismatch",
+        reason: "the ordered outcome ids changed after they were approved",
+      };
+    }
+    if (observed.productBrief !== undefined) {
+      const observedBrief = validateDirectorProductBriefBinding(observed.productBrief);
+      if (
+        !observedBrief.ok ||
+        observedBrief.value.brief.digest !== expectedBriefSha ||
+        observedBrief.value.planHash !== record.productBrief.planHash ||
+        observedBrief.value.rosterSha256 !== record.productBrief.rosterSha256 ||
+        observedBrief.value.deliveryTarget !== record.productBrief.deliveryTarget ||
+        observedBrief.value.outcomeIds.length !== record.productBrief.outcomeIds.length ||
+        observedBrief.value.outcomeIds.some((id, index) => id !== record.productBrief!.outcomeIds[index])
+      ) {
+        return {
+          ok: false,
+          code: "approval_mismatch",
+          reason: "the structured product brief no longer matches its approved digest, plan, roster or outcome order",
+        };
+      }
+    }
+  } else if (
+    observed.productBrief !== undefined ||
+    observed.productBriefSha256 !== undefined ||
+    observed.deliveryTarget !== undefined ||
+    observed.outcomeIds !== undefined
+  ) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "a product brief was observed on a legacy project",
+    };
   }
   return { ok: true, value: true };
 }
@@ -785,18 +1404,55 @@ export function restoreDirectorProject(
   if (!decisionId || !planHash || approvedAt === undefined) {
     return { kind: "unreadable", reason: "invalid approval provenance" };
   }
+  const productBrief = value.productBrief === undefined
+    ? undefined
+    : validateDirectorProductBriefBinding(value.productBrief);
+  if (productBrief !== undefined && !productBrief.ok) {
+    return { kind: "unreadable", reason: productBrief.reason };
+  }
+  const productBriefSha256 = typeof approvalValue.productBriefSha256 === "string"
+    ? approvalValue.productBriefSha256
+    : undefined;
+  const deliveryTarget = typeof approvalValue.deliveryTarget === "string"
+    ? approvalValue.deliveryTarget
+    : undefined;
+  const outcomeIds = approvalValue.outcomeIds === undefined
+    ? undefined
+    : stringList(approvalValue.outcomeIds, "approval outcome ids");
+  if (typeof outcomeIds === "string") {
+    return { kind: "unreadable", reason: outcomeIds };
+  }
+  const hasProductApprovalMetadata =
+    approvalValue.productBriefSha256 !== undefined ||
+    approvalValue.deliveryTarget !== undefined ||
+    approvalValue.outcomeIds !== undefined;
+  if (
+    (productBrief?.ok === true) !== hasProductApprovalMetadata ||
+    (productBrief?.ok === true &&
+      (productBriefSha256 !== productBrief.value.brief.digest ||
+        deliveryTarget !== productBrief.value.deliveryTarget ||
+        outcomeIds === undefined ||
+        outcomeIds.length !== productBrief.value.outcomeIds.length ||
+        outcomeIds.some((id, index) => id !== productBrief.value.outcomeIds[index])))
+  ) {
+    return { kind: "unreadable", reason: "product brief approval metadata is inconsistent" };
+  }
   const project: DirectorProjectRecord = {
     version: DIRECTOR_PROJECT_VERSION,
     projectId,
     goal,
     goalHistory: history,
     roadmap: roadmap.value,
+    ...(productBrief?.ok === true ? { productBrief: productBrief.value } : {}),
     approval: {
       decisionId,
       planHash,
       ...(typeof approvalValue.rosterSha256 === "string"
         ? { rosterSha256: approvalValue.rosterSha256 }
         : {}),
+      ...(productBriefSha256 === undefined ? {} : { productBriefSha256 }),
+      ...(deliveryTarget === undefined ? {} : { deliveryTarget }),
+      ...(outcomeIds === undefined ? {} : { outcomeIds }),
       approvedAt,
       ...(typeof approvalValue.approvedBy === "string"
         ? { approvedBy: approvalValue.approvedBy }
@@ -829,6 +1485,14 @@ export function restoreDirectorProject(
       ? {}
       : { rosterSha256: project.approval.rosterSha256 }),
     milestoneIds: project.roadmap.milestoneIds,
+    ...(project.productBrief === undefined
+      ? {}
+      : {
+          productBriefSha256: project.productBrief.brief.digest,
+          deliveryTarget: project.productBrief.deliveryTarget,
+          outcomeIds: project.productBrief.outcomeIds,
+          productBrief: project.productBrief,
+        }),
   });
   if (!matches.ok) return { kind: "unreadable", reason: matches.reason };
   return { kind: "restored", project };

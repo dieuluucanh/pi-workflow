@@ -32,11 +32,18 @@ export type DirectorGate = "roadmap" | "milestone";
  */
 export type DirectorEngine = "legacy" | "supervisor";
 
+export interface DirectorProductConfig {
+  /** Opt-in product brief authoring and one-approval binding. */
+  enabled: boolean;
+}
+
 export interface DirectorConfig {
   /** `roadmap` = one human approval up front; `milestone` = per Plan N. */
   gate: DirectorGate;
   /** Fresh-run engine. An absent/invalid setting never selects Supervisor. */
   engine: DirectorEngine;
+  /** Product brief binding is opt-in and never changes an active engine. */
+  product: DirectorProductConfig;
   maxMilestones: number;
   /**
    * Silence window for a Director child turn. This is NOT a total attempt
@@ -51,6 +58,7 @@ export interface DirectorConfig {
 export const DEFAULT_DIRECTOR_CONFIG: DirectorConfig = {
   gate: "roadmap",
   engine: "legacy",
+  product: { enabled: false },
   maxMilestones: 12,
   stallTimeoutMs: DEFAULT_STALL_TIMEOUT_MS,
   providerRetries: 1,
@@ -94,6 +102,8 @@ export interface ResolvedDirectorConfig {
   diagnostics: string[];
   /** Selector validity, separate from the effective value. */
   engineSelector: DirectorEngineSelector;
+  /** Fresh product-run incompatibilities, empty for ordinary runs. */
+  productPreflight: string[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -190,6 +200,23 @@ export function readDirectorConfig(
       `${DIRECTOR_SETTINGS_KEY} settings could not be read; using the legacy Director engine.`,
     );
   }
+  let productEnabled = DEFAULT_DIRECTOR_CONFIG.product.enabled;
+  if (merged.product !== undefined) {
+    if (!isRecord(merged.product)) {
+      diagnostics.push(
+        `${DIRECTOR_SETTINGS_KEY}.product must be an object with a boolean enabled value; using { enabled: false }.`,
+      );
+    } else if (
+      merged.product.enabled !== undefined &&
+      typeof merged.product.enabled !== "boolean"
+    ) {
+      diagnostics.push(
+        `${DIRECTOR_SETTINGS_KEY}.product.enabled must be a boolean; using false.`,
+      );
+    } else {
+      productEnabled = merged.product.enabled === true;
+    }
+  }
   let gate: DirectorGate = DEFAULT_DIRECTOR_CONFIG.gate;
   if (merged.gate !== undefined) {
     if (merged.gate === "roadmap" || merged.gate === "milestone") {
@@ -200,40 +227,71 @@ export function readDirectorConfig(
       );
     }
   }
+  const config: DirectorConfig = {
+    gate,
+    engine,
+    product: { enabled: productEnabled },
+    maxMilestones: numberField(
+      merged,
+      "maxMilestones",
+      DEFAULT_DIRECTOR_CONFIG.maxMilestones,
+      1,
+      50,
+      diagnostics,
+    ),
+    stallTimeoutMs: numberField(
+      merged,
+      "stallTimeoutMs",
+      DEFAULT_DIRECTOR_CONFIG.stallTimeoutMs,
+      MIN_STALL_TIMEOUT_MS,
+      MAX_STALL_TIMEOUT_MS,
+      diagnostics,
+    ),
+    providerRetries: numberField(
+      merged,
+      "providerRetries",
+      DEFAULT_DIRECTOR_CONFIG.providerRetries,
+      0,
+      2,
+      diagnostics,
+    ),
+  };
+  const productPreflight = directorProductPreflight({ config, engineSelector });
+  diagnostics.push(...productPreflight);
   return {
-    config: {
-      gate,
-      engine,
-      maxMilestones: numberField(
-        merged,
-        "maxMilestones",
-        DEFAULT_DIRECTOR_CONFIG.maxMilestones,
-        1,
-        50,
-        diagnostics,
-      ),
-      stallTimeoutMs: numberField(
-        merged,
-        "stallTimeoutMs",
-        DEFAULT_DIRECTOR_CONFIG.stallTimeoutMs,
-        MIN_STALL_TIMEOUT_MS,
-        MAX_STALL_TIMEOUT_MS,
-        diagnostics,
-      ),
-      providerRetries: numberField(
-        merged,
-        "providerRetries",
-        DEFAULT_DIRECTOR_CONFIG.providerRetries,
-        0,
-        2,
-        diagnostics,
-      ),
-    },
+    config,
     sources: {
       global: global?.present === true,
       project: project?.present === true,
     },
     diagnostics,
     engineSelector,
+    productPreflight,
   };
+}
+
+/**
+ * Product runs are a fresh, explicitly authorized lane.  Keep this check
+ * separate from engine selection so an active run can never be silently
+ * retargeted when settings change.
+ */
+export function directorProductPreflight(
+  resolved: Pick<ResolvedDirectorConfig, "config" | "engineSelector">,
+): string[] {
+  if (!resolved.config.product.enabled) return [];
+  const problems: string[] = [];
+  if (
+    resolved.engineSelector.state !== "valid" ||
+    resolved.config.engine !== "supervisor"
+  ) {
+    problems.push(
+      `director.product requires a valid director.engine="supervisor" for fresh product runs; got ${resolved.config.engine} (${resolved.engineSelector.state}).`,
+    );
+  }
+  if (resolved.config.gate !== "roadmap") {
+    problems.push(
+      `director.product requires director.gate="roadmap"; got "${resolved.config.gate}".`,
+    );
+  }
+  return problems;
 }

@@ -178,6 +178,7 @@
   "director-tools.test.ts",
   "director-tool-runtime.test.ts",
   "director-start.test.ts",
+  "director-product.integration.test.ts",
   "director-loop.test.ts",
   "director-stall.test.ts",
   "director-commit.test.ts",

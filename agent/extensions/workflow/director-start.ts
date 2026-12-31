@@ -9,7 +9,14 @@
 import { createHash } from "node:crypto";
 
 import { planHash, stripReviewAppendix } from "./utils.ts";
-import { milestoneIdentity } from "./director-project.ts";
+import {
+  createDirectorProductBriefBinding,
+  milestoneIdentity,
+  validateDirectorProductBriefBinding,
+  validateDirectorProductBriefMilestoneIds,
+  type DirectorProductBriefBinding,
+  type DirectorProjectResult,
+} from "./director-project.ts";
 import { createRoadmapLog } from "./director-roadmap.ts";
 import {
   bindMilestones,
@@ -31,6 +38,8 @@ export interface DirectorStartInput {
    * proposal came from an approved handoff pair. A mismatch never binds.
    */
   rosterBodyHash?: string;
+  /** Exact structured companion approved beside the roadmap and roster. */
+  productBrief?: DirectorProductBriefBinding;
 }
 
 /** Whitespace/line-ending normalization only: words and punctuation survive. */
@@ -196,6 +205,80 @@ export function orderRosterAgainstBody(
   };
 }
 
+/** Bind a decoded brief to the exact roadmap bytes and ordered roster. */
+export function bindDirectorProductBrief(input: {
+  brief: unknown;
+  planText: string;
+  roster: readonly { text: string; notes?: string }[];
+  deliveryTarget?: string;
+  outcomeIds?: string[];
+}): ReturnType<typeof createDirectorProductBriefBinding> {
+  if (input.roster.length === 0) {
+    return {
+      ok: false,
+      code: "invalid_product_brief",
+      reason: "a product brief requires an approved milestone roster",
+    };
+  }
+  const binding = createDirectorProductBriefBinding({
+    brief: input.brief,
+    planHash: planHash(input.planText),
+    rosterSha256: canonicalRosterIdentity(input.roster).sha256,
+    ...(input.deliveryTarget === undefined ? {} : { deliveryTarget: input.deliveryTarget }),
+    ...(input.outcomeIds === undefined ? {} : { outcomeIds: input.outcomeIds }),
+  });
+  if (!binding.ok) return binding;
+  const milestoneBinding = validateDirectorProductBriefMilestoneIds(
+    binding.value,
+    input.roster.map((entry) => milestoneIdentity(entry.text)),
+  );
+  if (!milestoneBinding.ok) return milestoneBinding;
+  return binding;
+}
+
+/** Revalidate an observed companion before a route or start consumes it. */
+export function validateObservedDirectorProductBrief(
+  observed: DirectorProductBriefBinding | undefined,
+  expected: DirectorProductBriefBinding | undefined,
+  input: { planHash: string; rosterSha256: string },
+): DirectorProjectResult<DirectorProductBriefBinding | undefined> {
+  if (expected === undefined) {
+    return observed === undefined
+      ? { ok: true, value: undefined }
+      : {
+          ok: false,
+          code: "approval_mismatch",
+          reason: "a product brief was supplied for a legacy run",
+        };
+  }
+  if (observed === undefined) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "the approved product brief is missing",
+    };
+  }
+  const parsed = validateDirectorProductBriefBinding(observed);
+  if (!parsed.ok) return parsed;
+  if (
+    parsed.value.brief.digest !== expected.brief.digest ||
+    parsed.value.planHash !== expected.planHash ||
+    parsed.value.rosterSha256 !== expected.rosterSha256 ||
+    parsed.value.deliveryTarget !== expected.deliveryTarget ||
+    parsed.value.planHash !== input.planHash ||
+    parsed.value.rosterSha256 !== input.rosterSha256 ||
+    parsed.value.outcomeIds.some((id, index) => id !== expected.outcomeIds[index]) ||
+    parsed.value.outcomeIds.length !== expected.outcomeIds.length
+  ) {
+    return {
+      ok: false,
+      code: "approval_mismatch",
+      reason: "the product brief no longer matches the exact approved plan, roster and outcome order",
+    };
+  }
+  return parsed;
+}
+
 export function bindRoadmapMilestones(
   run: DirectorRun,
   roadmapText: string,
@@ -250,6 +333,38 @@ export function startDirectorRun(
           "the ordered milestone ids changed after they were approved; propose the exact pair again before starting",
       };
     }
+  }
+  if (input.run.project?.productBrief !== undefined) {
+    const projectBrief = input.run.project.productBrief;
+    const observed = input.productBrief ?? projectBrief;
+    const checked = validateObservedDirectorProductBrief(
+      observed,
+      projectBrief,
+      {
+        planHash: planHash(input.roadmapText),
+        rosterSha256: canonicalRosterIdentity(input.milestones).sha256,
+      },
+    );
+    if (!checked.ok) return checked;
+    if (
+      input.run.project.approval.limits?.engine !== "supervisor" ||
+      input.run.project.approval.limits?.gate !== "roadmap"
+    ) {
+      return {
+        ok: false,
+        reason: "a product run must retain its approved Supervisor and roadmap gate",
+      };
+    }
+    const milestoneBinding = validateDirectorProductBriefMilestoneIds(
+      projectBrief,
+      input.run.project.roadmap.milestoneIds,
+    );
+    if (!milestoneBinding.ok) return milestoneBinding;
+  } else if (input.productBrief !== undefined) {
+    return {
+      ok: false,
+      reason: "a product brief cannot be added to a legacy run",
+    };
   }
   if (planHash(input.roadmapText) !== input.run.roadmapHash) {
     return {

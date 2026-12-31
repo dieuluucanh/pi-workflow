@@ -483,6 +483,7 @@ function followUps(pi: ReturnType<typeof makeFakePi>) {
 async function approveRoadmap(
   b: Awaited<ReturnType<typeof boot>>,
   planPath: string,
+  product?: unknown,
 ) {
   await enterDirectorAuthoring(b.pi, b.ctx);
   fs.mkdirSync(path.dirname(planPath), { recursive: true });
@@ -492,6 +493,17 @@ async function approveRoadmap(
     { toolName: "write", isError: false, input: { path: planPath } },
     b.ctx,
   );
+  if (product !== undefined) {
+    const proposal = (b.pi.tools as any).director_propose_roster;
+    const proposed = await proposal.execute(
+      "t-product-proposal",
+      { milestones: [{ text: "milestone one" }], product },
+      undefined,
+      undefined,
+      b.ctx,
+    );
+    assert.notEqual(proposed.details?.ok, false, JSON.stringify(proposed.details));
+  }
   await b.pi.emit(
     "agent_end",
     {
@@ -1075,6 +1087,75 @@ test("profile editor: Director tab precedes Planner and Default stays last", asy
         "Default stays after the roles",
       );
     }
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("handoff: one product brief approval binds the Supervisor run", async () => {
+  const b = await boot({ hasUI: true, customAnswer: approveAnswer() });
+  try {
+    fs.mkdirSync(path.join(b.cwd, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(b.cwd, ".pi", "settings.json"),
+      JSON.stringify({
+        workflow: {
+          director: {
+            engine: "supervisor",
+            gate: "roadmap",
+            product: { enabled: true },
+          },
+        },
+      }),
+      "utf8",
+    );
+    const planPath = path.join(
+      b.cwd,
+      ".pi",
+      "plans",
+      `${getUtcDateTimePrefix()}-director-roadmap.md`,
+    );
+    await approveRoadmap(b, planPath, {
+      mission: "Ship the command line product",
+      targetRoles: ["operator"],
+      topJobs: ["install and restart"],
+      constraints: ["Keep the change local"],
+      exclusions: ["Cloud deployment"],
+      installationTarget: "workspace",
+      deliveryTarget: "workspace",
+      authorizedResources: ["workspace"],
+      priorities: ["observable installation and restart"],
+      assumptions: ["The workspace is the supported target"],
+      outcomes: [
+        {
+          id: "install",
+          statement: "Install the CLI",
+          criticality: "required",
+          verification: "automated",
+        },
+        {
+          id: "restart",
+          statement: "Restart the CLI successfully",
+          criticality: "required",
+          verification: "observed",
+          dependsOn: ["install"],
+        },
+      ],
+    });
+
+    assert.equal((b.fake as any).customs.length, 1, "one combined approval");
+    const director = persistedDirector(b.pi) as any;
+    const run = director?.directorRun?.record?.run ?? director?.directorRun;
+    assert.equal(run?.phase, "running", JSON.stringify({ notifies: b.notifies, director }));
+    assert.equal(run?.project?.productBrief?.brief?.mission, "Ship the command line product");
+    assert.deepEqual(run?.project?.goal?.successCriteria, [
+      "Install the CLI",
+      "Restart the CLI successfully",
+    ]);
+    assert.equal(run?.rows?.length, 1);
+    assert.equal(handoffRoutes(b.pi).length, 1);
+    assert.equal(run?.project?.approval?.limits?.engine, "supervisor");
+    assert.equal(run?.project?.approval?.limits?.gate, "roadmap");
   } finally {
     await b.cleanup();
   }

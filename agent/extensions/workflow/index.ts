@@ -637,7 +637,10 @@ import {
   type DirectorMilestone,
   type DirectorRun,
 } from "./director-run.ts";
-import { readDirectorConfig } from "./director-config.ts";
+import {
+  directorProductPreflight,
+  readDirectorConfig,
+} from "./director-config.ts";
 import { resolveDirectorResumeTarget } from "./director-resume.ts";
 import {
   asRoleModel,
@@ -701,15 +704,24 @@ import {
 import {
   canonicalRosterIdentity,
   DIRECTOR_EXECUTION_PROMPT,
+  bindDirectorProductBrief,
   orderRosterAgainstBody,
   startDirectorRun,
+  validateObservedDirectorProductBrief,
   validateRosterProposal,
 } from "./director-start.ts";
 import {
   createDirectorProjectRecord,
   createGoalRevision,
+  decodeDirectorProductBrief,
+  directorProductBriefGoalContent,
+  directorProductMilestoneContext,
   milestoneIdentity,
+  renderDirectorProductBrief,
   reviseDirectorGoal,
+  validateDirectorProductBriefBinding,
+  validateDirectorProductBriefMilestoneIds,
+  type DirectorProductBriefBinding,
 } from "./director-project.ts";
 import {
   assessDelegationOperation,
@@ -741,7 +753,10 @@ import {
   type GitPreflightResult,
 } from "./git-preflight.ts";
 import { admitOrchestratorHost } from "./orchestrator-host-admission.ts";
-import { DIRECTOR_TOOLS } from "./director-tools.ts";
+import {
+  DIRECTOR_PRODUCT_BRIEF_PARAMETER_SCHEMA,
+  DIRECTOR_TOOLS,
+} from "./director-tools.ts";
 import {
   createDirectorToolRuntime,
   type DirectorToolResult,
@@ -1869,6 +1884,30 @@ export default function workflowExtension(
         reviewedSha256?: string;
       }
     | undefined;
+  /** The structured companion proposed beside that exact roster and body. */
+  let directorProductProposal:
+    | {
+        binding: DirectorProductBriefBinding;
+        bodyHash: string;
+        rosterSha256: string;
+        count: number;
+        reviewedSha256?: string;
+      }
+    | undefined;
+  type DirectorProductHandoffDecision = HandoffDecision & {
+    productBrief?: DirectorProductBriefBinding;
+  };
+  function productBriefOf(
+    decision: HandoffDecision | undefined,
+  ): DirectorProductBriefBinding | undefined {
+    return (decision as DirectorProductHandoffDecision | undefined)?.productBrief;
+  }
+  function withProductBrief(
+    decision: HandoffDecision,
+    binding: DirectorProductBriefBinding,
+  ): HandoffDecision {
+    return { ...decision, productBrief: binding } as DirectorProductHandoffDecision;
+  }
   /**
    * Delivery payloads for committed semantic decisions, keyed by decision id.
    * The record owns the decision; this registry owns only how to present it.
@@ -16942,11 +16981,18 @@ export default function workflowExtension(
         ...(directorAuthoringNow()
           ? {
               directorRoadmap: true,
-              directorScope: renderDirectorSessionTemplates(
-                composeDirectorSessionTemplates(
-                  directorSessionTemplateFacts((currentSessionCtx ?? undefined) as any),
+              directorScope: [
+                ...(productBriefOf(pendingHandoffDecision) === undefined
+                  ? []
+                  : [
+                      `Product brief and authority (one approval):\n${renderDirectorProductBrief(productBriefOf(pendingHandoffDecision)!.brief).join("\n")}`,
+                    ]),
+                ...renderDirectorSessionTemplates(
+                  composeDirectorSessionTemplates(
+                    directorSessionTemplateFacts((currentSessionCtx ?? undefined) as any),
+                  ),
                 ),
-              ),
+              ],
             }
           : {}),
         ...(pendingHandoffDecision?.roster === undefined
@@ -29229,8 +29275,30 @@ export default function workflowExtension(
       };
     }
     if (classified.kind === "preference") {
+      // A preference is backlog context, never an adopted requirement or a
+      // new approval. Keep it with the current goal revision when memory is
+      // available, then use the existing child-steering path if one is live.
+      try {
+        if (directorMemory) {
+          const recorded = recordMemoryFact(directorMemory, {
+            kind: "decision",
+            text: `Backlog preference (not adopted): ${value}`,
+            provenance: `steering-preference/${Date.now()}`,
+            applicability: {
+              ...(directorRun?.project === undefined
+                ? {}
+                : { goalRevision: directorRun.project.goal.revision }),
+            },
+            at: Date.now(),
+          });
+          if (recorded.ok) directorMemory = recorded.value.record;
+          persistState();
+        }
+      } catch {
+        // Steering remains available even if the optional memory write fails.
+      }
       if (directorChild !== undefined) return steerDirectorChild(value);
-      return { ok: true, text: "Recorded as a preference only; nothing changed." };
+      return { ok: true, text: "Preference kept as backlog context; no goal or execution change." };
     }
     // goal_edit | constraint | priority: a durable goal revision.
     const run = directorRun;
@@ -31879,6 +31947,7 @@ export default function workflowExtension(
     const beforeBytes = exactArtifactHash(planText);
     // The review entitles the exact (body, roster) pair observed at its start.
     const rosterBeforeReview = directorRosterProposal?.rosterSha256;
+    const productBeforeReview = directorProductProposal?.binding.brief.digest;
     const rosterContext =
       directorRosterProposal === undefined
         ? undefined
@@ -31941,6 +32010,16 @@ export default function workflowExtension(
           text: result.reason ?? "The roadmap review failed without a verdict.",
         };
       }
+      if (
+        directorProductProposal?.binding.brief.digest !== productBeforeReview ||
+        directorProductProposal?.rosterSha256 !== rosterBeforeReview
+      ) {
+        return {
+          ok: false,
+          code: "product_changed",
+          text: "The product brief or its roster changed while the roadmap was under review; review the exact pair again.",
+        };
+      }
       if (directorRosterProposal?.rosterSha256 !== rosterBeforeReview) {
         // A roster revision during the round is not covered by this review:
         // the entitlement belongs to the pair that was actually reviewed.
@@ -31956,6 +32035,12 @@ export default function workflowExtension(
         directorRosterProposal = {
           ...directorRosterProposal,
           reviewedSha256: directorRosterProposal.rosterSha256,
+        };
+      }
+      if (directorProductProposal !== undefined) {
+        directorProductProposal = {
+          ...directorProductProposal,
+          reviewedSha256: directorProductProposal.rosterSha256,
         };
       }
 
@@ -33034,6 +33119,14 @@ export default function workflowExtension(
         text: plannerDelegation.text,
       };
     }
+    const productContext = run.project?.productBrief === undefined
+      ? undefined
+      : directorProductMilestoneContext({
+          brief: run.project.productBrief.brief,
+          milestoneId: row.milestoneId ?? milestoneIdentity(row.text),
+          constraints: run.project.goal.constraints,
+          currentGoal: run.project.goal,
+        });
     const dispatched = await dispatchPlannerChild({
       cwd: owner.cwd ?? process.cwd(),
       agentDir: agentDirNow,
@@ -33064,7 +33157,10 @@ export default function workflowExtension(
       sessionId: prepared.sessionId,
       sessionManager: prepared.sessionManager,
       milestoneRef: row.ref,
-      milestoneText: row.text,
+      milestoneText: productContext === undefined
+        ? row.text
+        : `${row.text}\n\n${productContext.text}`,
+      ...(productContext === undefined ? {} : { hardConstraints: productContext.constraints }),
       roadmapPath: run.roadmapPath,
       ...(input.roadmapExcerpt === undefined
         ? {}
@@ -33312,10 +33408,24 @@ export default function workflowExtension(
           text: `The roadmap at ${run.roadmapPath} is unreadable.`,
         };
       }
-      const cfg = readDirectorConfig(
+      const resolvedConfig = readDirectorConfig(
         lastDirectorToolCtx?.cwd ?? currentSessionCtx?.cwd ?? process.cwd(),
         getAgentDir(),
-      ).config;
+      );
+      const cfg = resolvedConfig.config;
+      if (cfg.product.enabled) {
+        const incompatible = directorProductPreflight(resolvedConfig);
+        if (incompatible.length > 0) {
+          return { ok: false, code: "product_preflight", text: incompatible.join(" ") };
+        }
+        if (run.project?.productBrief === undefined) {
+          return {
+            ok: false,
+            code: "product_required",
+            text: "Product mode requires the validated brief from the approved handoff.",
+          };
+        }
+      }
       // Consume an authoring proposal only when it belongs to this exact
       // roadmap body; a material roster change must be re-proposed.
       const proposed =
@@ -33379,6 +33489,7 @@ export default function workflowExtension(
       }
       // The proposal was consumed by this exact start.
       directorRosterProposal = undefined;
+      directorProductProposal = undefined;
       // Bind the parent TODO list to the milestone rows. The milestone ref is
       // the stable binding the acceptance gate validates; omitted Plan rows are
       // replaced, and the Director TODO guard refuses later manual rebinding.
@@ -34449,6 +34560,14 @@ export default function workflowExtension(
           text: delegationReservation.text,
         };
       }
+      const productContext = run.project?.productBrief === undefined
+        ? undefined
+        : directorProductMilestoneContext({
+            brief: run.project.productBrief.brief,
+            milestoneId: row.milestoneId ?? milestoneIdentity(row.text),
+            constraints: run.project.goal.constraints,
+            currentGoal: run.project.goal,
+          });
       const dispatched = await dispatchOrchestratorChild({
         cwd: owner.cwd ?? process.cwd(),
         agentDir: agentDirNow,
@@ -34479,7 +34598,9 @@ export default function workflowExtension(
         sessionId: prepared.sessionId,
         sessionManager: prepared.sessionManager,
         milestoneRef: row.ref,
-        milestoneText: row.text,
+        milestoneText: productContext === undefined
+          ? row.text
+          : `${row.text}\n\n${productContext.text}`,
         planPath,
         planHash: expectedHash,
         ...(row.acceptanceManifest === undefined ? {} : { acceptanceManifest: row.acceptanceManifest }),
@@ -35487,7 +35608,7 @@ export default function workflowExtension(
     name: "director_propose_roster",
     label: "Director roster",
     description:
-      "Propose the ordered milestone roster beside the roadmap you are authoring (Director authoring only). It carries no execution authority; the human approves the exact Markdown+roster pair.",
+      "Propose the ordered milestone roster and, in opt-in product mode, the structured brief beside the roadmap. Gather mission, roles, jobs, exceptions, constraints, exclusions, installation target, resources, priorities and observable outcomes; ask only material unanswered questions, choose reversible defaults and display assumptions. No second questionnaire follows authorization. The proposal carries no execution authority; the human approves the exact Markdown+roster+brief pair.",
     parameters: Type.Object({
       milestones: Type.Array(
         Type.Object({
@@ -35497,6 +35618,9 @@ export default function workflowExtension(
           notes: Type.Optional(Type.String()),
         }),
         { minItems: 1 },
+      ),
+      product: Type.Optional(
+        Type.Unsafe(DIRECTOR_PRODUCT_BRIEF_PARAMETER_SCHEMA),
       ),
     }),
     async execute(
@@ -35513,8 +35637,12 @@ export default function workflowExtension(
         count?: number;
         rosterSha256?: string;
         bodyHash?: string;
+        productBriefSha256?: string;
+        deliveryTarget?: string;
       };
     }> {
+      const captured = captureParentToolSurface(ctx, pi);
+      if (captured) parentToolSurface = captured;
       lastDirectorToolCtx = ctx;
       if (workflowMode !== "director" || directorRun !== undefined) {
         return {
@@ -35573,12 +35701,60 @@ export default function workflowExtension(
         };
       }
       const bodyHash = planHash(body);
+      const productEnabled = readDirectorConfig(ctx.cwd, getAgentDir()).config.product.enabled;
+      if (params.product !== undefined && !productEnabled) {
+        return {
+          content: [
+            { type: "text" as const, text: "Product brief binding is opt-in; enable director.product.enabled before proposing it." },
+          ],
+          details: { ok: false, code: "product_disabled" },
+        };
+      }
+      if (productEnabled && params.product === undefined) {
+        directorProductProposal = undefined;
+        return {
+          content: [
+            { type: "text" as const, text: "Product mode requires the structured product companion with the roster; no approval was created." },
+          ],
+          details: { ok: false, code: "product_required" },
+        };
+      }
+      let productBinding: DirectorProductBriefBinding | undefined;
+      if (params.product !== undefined) {
+        const decoded = decodeDirectorProductBrief(params.product);
+        if (!decoded.ok) {
+          return {
+            content: [{ type: "text" as const, text: `Product brief refused: ${decoded.reason}.` }],
+            details: { ok: false, code: "invalid_product_brief" },
+          };
+        }
+        const bound = bindDirectorProductBrief({
+          brief: decoded.value,
+          planText: body,
+          roster: ordered.value,
+        });
+        if (!bound.ok) {
+          return {
+            content: [{ type: "text" as const, text: `Product binding refused: ${bound.reason}.` }],
+            details: { ok: false, code: "invalid_product_binding" },
+          };
+        }
+        productBinding = bound.value;
+      }
       directorRosterProposal = {
         milestones: ordered.value,
         bodyHash,
         rosterSha256: validated.identity.sha256,
         count: validated.identity.count,
       };
+      directorProductProposal = productBinding === undefined
+        ? undefined
+        : {
+            binding: productBinding,
+            bodyHash,
+            rosterSha256: validated.identity.sha256,
+            count: validated.identity.count,
+          };
       return {
         content: [
           {
@@ -35586,7 +35762,7 @@ export default function workflowExtension(
             text: `Roster proposed: ${validated.identity.count} milestone(s), identity ${validated.identity.sha256.slice(
               0,
               12,
-            )} beside body ${bodyHash}. It carries no execution authority until the human approves the pair.`,
+            )} beside body ${bodyHash}. It carries no execution authority until the human approves the pair.${productBinding === undefined ? "" : ` Product brief ${productBinding.brief.digest} is bound to the same approval.`}`,
           },
         ],
         details: {
@@ -35594,6 +35770,12 @@ export default function workflowExtension(
           count: validated.identity.count,
           rosterSha256: validated.identity.sha256,
           bodyHash,
+          ...(productBinding === undefined
+            ? {}
+            : {
+                productBriefSha256: productBinding.brief.digest,
+                deliveryTarget: productBinding.deliveryTarget,
+              }),
         },
       };
     },
@@ -38242,14 +38424,38 @@ export default function workflowExtension(
             // Parse the lifecycle record even when no browser review is
             // pending: `approved` is a real, restorable state. Terminal records
             // are history, not live authority.
-            const restoredDecision = parseHandoffDecision(
-              (d as any).pendingHandoffDecision,
-            );
+            const rawPendingDecision = (d as any).pendingHandoffDecision;
+            const restoredDecision = parseHandoffDecision(rawPendingDecision);
+            let restoredWithProduct = restoredDecision;
+            if (restoredDecision && rawPendingDecision?.productBrief !== undefined) {
+              const parsedProduct = validateDirectorProductBriefBinding(
+                rawPendingDecision.productBrief,
+              );
+              const rosterHash = restoredDecision.roster === undefined
+                ? undefined
+                : canonicalRosterIdentity(restoredDecision.roster.milestones).sha256;
+              if (
+                !parsedProduct.ok ||
+                parsedProduct.value.planHash !== restoredDecision.planHash ||
+                parsedProduct.value.rosterSha256 !== rosterHash
+              ) {
+                restoredWithProduct = undefined;
+                notifyWorkflow(
+                  `The restored Director product brief is stale or unreadable; the handoff cannot start: ${parsedProduct.ok ? "plan/roster mismatch" : parsedProduct.reason}`,
+                  "warning",
+                );
+              } else {
+                restoredWithProduct = withProductBrief(
+                  restoredDecision,
+                  parsedProduct.value,
+                );
+              }
+            }
             pendingHandoffDecision =
-              restoredDecision &&
-              (restoredDecision.state === "pending" ||
-                restoredDecision.state === "approved")
-                ? restoredDecision
+              restoredWithProduct &&
+              (restoredWithProduct.state === "pending" ||
+                restoredWithProduct.state === "approved")
+                ? restoredWithProduct
                 : undefined;
             if (pendingHandoffDecision && pendingHandoffDecision.state !== "pending") {
               // A restored approval has no browser transport to point at; the
@@ -43922,6 +44128,58 @@ export default function workflowExtension(
     return "session";
   }
 
+  /** Validate the structured companion without granting it any authority. */
+  function productDecisionBindingError(
+    decision: HandoffDecision,
+    planText?: string,
+  ): string | undefined {
+    const binding = productBriefOf(decision);
+    if (binding === undefined) return undefined;
+    if (decision.roster === undefined) {
+      return "the product brief requires the approved milestone roster";
+    }
+    const parsed = validateDirectorProductBriefBinding(binding);
+    if (!parsed.ok) return parsed.reason;
+    const milestoneBinding = validateDirectorProductBriefMilestoneIds(
+      parsed.value,
+      decision.roster.milestones.map((entry) => milestoneIdentity(entry.text)),
+    );
+    if (!milestoneBinding.ok) return milestoneBinding.reason;
+    const rosterSha256 = canonicalRosterIdentity(decision.roster.milestones).sha256;
+    const expectedPlanHash = planText === undefined ? decision.planHash : planHash(planText);
+    if (
+      parsed.value.planHash !== decision.planHash ||
+      parsed.value.planHash !== expectedPlanHash ||
+      parsed.value.rosterSha256 !== rosterSha256 ||
+      parsed.value.deliveryTarget !== parsed.value.brief.deliveryTarget
+    ) {
+      return "the product brief does not match the exact presented plan, roster and delivery target";
+    }
+    return undefined;
+  }
+
+  /** Fresh product runs fail before approval or routing intent is consumed. */
+  function directorProductHandoffPreflight(
+    ctx: ExtensionContext,
+    decision: HandoffDecision,
+    planText?: string,
+  ): string | undefined {
+    if (decision.origin !== "director" && !directorAuthoringNow()) return undefined;
+    const resolved = readDirectorConfig(ctx.cwd, getAgentDir());
+    if (!resolved.config.product.enabled) {
+      return productBriefOf(decision) === undefined
+        ? undefined
+        : "this handoff contains a product brief but director.product.enabled is false; present a fresh ordinary handoff";
+    }
+    const incompatible = directorProductPreflight(resolved);
+    if (incompatible.length > 0) return incompatible.join(" ");
+    const bindingError = productDecisionBindingError(decision, planText);
+    if (bindingError !== undefined) return bindingError;
+    return productBriefOf(decision) === undefined
+      ? "the product run requires a validated product brief and approved milestone roster; propose them before approval"
+      : undefined;
+  }
+
   /** The saved destination for a NEW handoff (presenter settings are separate). */
   function beginHandoffDecision(input: {
     planPath: string;
@@ -43974,9 +44232,25 @@ export default function workflowExtension(
         input.planText,
         { maxMilestones: 50 },
       );
-      pendingHandoffDecision = attached.ok
-        ? attached.decision
-        : created.decision;
+      let decision = attached.ok ? attached.decision : created.decision;
+      const product = directorProductProposal;
+      if (
+        attached.ok &&
+        product !== undefined &&
+        product.bodyHash === bodyHash &&
+        product.rosterSha256 === proposal.rosterSha256 &&
+        (!bodyReviewed || product.reviewedSha256 === product.rosterSha256)
+      ) {
+        const checked = validateObservedDirectorProductBrief(
+          product.binding,
+          product.binding,
+          { planHash: bodyHash, rosterSha256: proposal.rosterSha256 },
+        );
+        if (checked.ok && checked.value !== undefined) {
+          decision = withProductBrief(decision, checked.value);
+        }
+      }
+      pendingHandoffDecision = decision;
       return pendingHandoffDecision;
     }
     pendingHandoffDecision = created.decision;
@@ -44002,7 +44276,31 @@ export default function workflowExtension(
   // native answers, recovery and commands cannot disagree about authority.
 
   /** Persist + repaint after a decision transition (one call site per change). */
-  function commitHandoffDecision(decision: HandoffDecision | undefined): void {
+  function commitHandoffDecision(decision: HandoffDecision | undefined): boolean {
+    if (decision !== undefined) {
+      const previous = pendingHandoffDecision;
+      const binding = productBriefOf(decision);
+      const previousBinding = productBriefOf(previous);
+      const sameDecision = previous?.decisionId === decision.decisionId;
+      const bindingError = productDecisionBindingError(decision);
+      if (
+        bindingError !== undefined ||
+        (sameDecision && previousBinding !== undefined && binding === undefined) ||
+        (sameDecision &&
+          previousBinding !== undefined &&
+          binding !== undefined &&
+          (previousBinding.brief.digest !== binding.brief.digest ||
+            previousBinding.planHash !== binding.planHash ||
+            previousBinding.rosterSha256 !== binding.rosterSha256 ||
+            previousBinding.deliveryTarget !== binding.deliveryTarget))
+      ) {
+        notifyWorkflow(
+          `Handoff product binding refused: ${bindingError ?? "the approved product brief changed"}. The decision is unchanged.`,
+          "warning",
+        );
+        return false;
+      }
+    }
     pendingHandoffDecision = decision;
     try {
       persistState();
@@ -44014,6 +44312,7 @@ export default function workflowExtension(
     } catch (_e) {
       void _e;
     }
+    return true;
   }
 
   /**
@@ -44059,9 +44358,18 @@ export default function workflowExtension(
       autoSelect?: boolean;
     },
   ): Promise<boolean> {
-    // Approval is the user's decision, not a schema check. The plan is a
-    // normal markdown document; the executor reads it and creates the TODO
-    // rows. No compile, no gate count and no acknowledgement prompt here.
+    // Approval is the user's decision, not a schema check. Product binding
+    // is validated before the approval can be consumed; ordinary plans do
+    // not enter this branch.
+    const productPreflight = directorProductHandoffPreflight(
+      ctx,
+      input.decision,
+      input.planText,
+    );
+    if (productPreflight !== undefined) {
+      ctx.ui.notify(`Director product preflight refused: ${productPreflight}. Nothing was approved or started.`, "warning");
+      return false;
+    }
     const approved = approveHandoffPlan(input.decision, {
       now: Date.now(),
       via: input.via,
@@ -44083,7 +44391,7 @@ export default function workflowExtension(
     if (awaitingDecision) retireBrowserCorrelation("plan approved");
     endPlanHandoff();
     endReviewTurn();
-    commitHandoffDecision(approved.decision);
+    if (!commitHandoffDecision(approved.decision)) return false;
     try {
       pi.appendEntry("workflow-handoff-approved", {
         at: Date.now(),
@@ -44142,7 +44450,7 @@ export default function workflowExtension(
         );
         return false;
       }
-      commitHandoffDecision(picked.decision);
+      if (!commitHandoffDecision(picked.decision)) return false;
       if (input.autoSelect === false) {
         ctx.ui.notify(
           `Director roadmap approved (${id}). The Director run starts with /handoff continue ${id}.`,
@@ -44317,6 +44625,11 @@ export default function workflowExtension(
           reason: "the roadmap changed after approval",
         };
       }
+      const productPreflight = directorProductHandoffPreflight(ctx, live, planText);
+      if (productPreflight !== undefined) {
+        return { ok: false as const, reason: productPreflight };
+      }
+      const approvedProductBrief = productBriefOf(live);
       const admission = admitModeTransitionNow("director");
       if (!admission.ok) return { ok: false as const, reason: admission.reason };
       const resolvedConfig = readDirectorConfig(ctx.cwd, getAgentDir());
@@ -44337,7 +44650,9 @@ export default function workflowExtension(
         planHash: live.planHash,
       });
       if (!began.ok) return { ok: false as const, reason: began.error };
-      commitHandoffDecision(began.decision);
+      if (!commitHandoffDecision(began.decision)) {
+        return { ok: false as const, reason: "the Director routing intent could not be committed" };
+      }
       // Capture the versioned project record at the ONE approval that binds
       // this run: the immutable goal revision, the delegated authority and the
       // exact roadmap identity with stable milestone ids. A Supervisor run
@@ -44347,16 +44662,17 @@ export default function workflowExtension(
         if (live.roster === undefined) return undefined;
         const goal = createGoalRevision({
           revision: 1,
-          content: {
-            // The approved roadmap is the stated goal at this stage. It is
-            // bounded; structured goal edits arrive through steering (M04).
-            statement: planText,
-            constraints: [],
-            successCriteria: [],
-            exclusions: [],
-            priorities: [],
-            unresolvedDecisions: [],
-          },
+          content: approvedProductBrief === undefined
+            ? {
+                // Legacy Director keeps its original goal semantics.
+                statement: planText,
+                constraints: [],
+                successCriteria: [],
+                exclusions: [],
+                priorities: [],
+                unresolvedDecisions: [],
+              }
+            : directorProductBriefGoalContent(approvedProductBrief.brief),
           actor: "human",
           source: `handoff/${live.decisionId}`,
           at: Date.now(),
@@ -44373,6 +44689,9 @@ export default function workflowExtension(
             ),
             dependencies: {},
           },
+          ...(approvedProductBrief === undefined
+            ? {}
+            : { productBrief: approvedProductBrief }),
           approval: {
             decisionId: live.decisionId,
             planHash: planHash(planText),
@@ -44496,6 +44815,9 @@ export default function workflowExtension(
           caps: { maxMilestones: cfg.maxMilestones },
           reviewRequired: reviewEnabled(),
           rosterBodyHash: approvedRoster.bodyHash,
+          ...(approvedProductBrief === undefined
+            ? {}
+            : { productBrief: approvedProductBrief }),
         });
         if (!bound.ok) {
           return { ok: false as const, reason: bound.reason };
@@ -44594,6 +44916,15 @@ export default function workflowExtension(
       void _e;
     }
     if (!planText || planHash(planText) !== decision.planHash) {
+      // A product approval is not consumed or superseded by changed bytes;
+      // the exact plan+roster+brief pair must be presented again.
+      if (productBriefOf(decision) !== undefined) {
+        ctx.ui.notify(
+          "The Director product plan changed after approval. The decision is unchanged; present the exact plan+roster+brief pair again.",
+          "warning",
+        );
+        return;
+      }
       // Never execute content the user did not approve.
       commitHandoffDecision(
         supersedeHandoffDecision(decision, Date.now(), "the plan changed after approval"),

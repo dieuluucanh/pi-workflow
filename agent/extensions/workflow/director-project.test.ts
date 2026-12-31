@@ -11,12 +11,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  createDirectorProductBriefBinding,
   createDirectorProjectRecord,
   createGoalRevision,
+  decodeDirectorProductBrief,
+  directorProductBriefGoalContent,
+  directorProductMilestoneContext,
   milestoneIdentity,
   projectApprovalMatches,
   restoreDirectorProject,
+  renderDirectorProductBrief,
   reviseDirectorGoal,
+  validateDirectorProductBriefBinding,
   validateRoadmapIdentity,
   type DirectorGoalContent,
   type DirectorProjectRecord,
@@ -74,6 +80,83 @@ function project(overrides: { digest?: string; ids?: string[] } = {}): DirectorP
         reviewRequired: true,
       },
     },
+  });
+  assert.ok(created.ok, created.ok ? "" : created.reason);
+  return created.value;
+}
+
+function productRaw() {
+  return {
+    mission: "Ship the product",
+    deliveryTarget: "workspace",
+    installationTarget: "workspace",
+    constraints: ["Keep it local"],
+    assumptions: ["Workspace is supported"],
+    outcomes: [
+      {
+        id: "install",
+        statement: "Install the product",
+        criticality: "required",
+        verification: "automated",
+        milestoneIds: ["m-1"],
+      },
+      {
+        id: "restart",
+        statement: "Restart the product",
+        criticality: "required",
+        verification: "observed",
+        dependsOn: ["install"],
+        milestoneIds: ["m-2"],
+      },
+      {
+        id: "theme",
+        statement: "Explore a theme",
+        criticality: "exploratory",
+        verification: "exploratory",
+      },
+    ],
+  };
+}
+
+function productBinding() {
+  const decoded = decodeDirectorProductBrief(productRaw());
+  assert.ok(decoded.ok, decoded.ok ? "" : decoded.reason);
+  const binding = createDirectorProductBriefBinding({
+    brief: decoded.value,
+    planHash: DIGEST_A,
+    rosterSha256: DIGEST_B,
+  });
+  assert.ok(binding.ok, binding.ok ? "" : binding.reason);
+  return binding.value;
+}
+
+function productProject() {
+  const binding = productBinding();
+  const goal = createGoalRevision({
+    revision: 1,
+    content: directorProductBriefGoalContent(binding.brief),
+    actor: "human",
+    source: "handoff/handoff-1",
+    at: 1,
+  });
+  assert.ok(goal.ok, goal.ok ? "" : goal.reason);
+  const created = createDirectorProjectRecord({
+    projectId: "project-product",
+    goal: goal.value,
+    roadmap: {
+      path: "roadmap.md",
+      digest: DIGEST_A,
+      milestoneIds: ["m-1", "m-2"],
+      dependencies: {},
+    },
+    approval: {
+      decisionId: "handoff-1",
+      planHash: DIGEST_A,
+      rosterSha256: DIGEST_B,
+      approvedAt: 2,
+      limits: { gate: "roadmap", engine: "supervisor", maxMilestones: 5 },
+    },
+    productBrief: binding,
   });
   assert.ok(created.ok, created.ok ? "" : created.reason);
   return created.value;
@@ -261,6 +344,98 @@ test("restore is fail-closed for legacy, tampered and valid records", () => {
   // Unknown/future versions never fall back to the older goal.
   assert.equal(tampered((copy) => (copy.version = 99)).kind, "unreadable");
   assert.equal(restoreDirectorProject("garbage").kind, "unreadable");
+});
+
+test("product brief decoding separates required outcomes from hypotheses and renders authority", () => {
+  const decoded = decodeDirectorProductBrief(productRaw());
+  assert.ok(decoded.ok, decoded.ok ? "" : decoded.reason);
+  if (!decoded.ok) return;
+  assert.deepEqual(decoded.value.requiredOutcomes.map((entry) => entry.id), ["install", "restart"]);
+  assert.deepEqual(decoded.value.exploratoryHypotheses.map((entry) => entry.id), ["theme"]);
+  const rendered = renderDirectorProductBrief(decoded.value).join("\n");
+  assert.match(rendered, /Ship the product/);
+  assert.match(rendered, /Restart the product/);
+  assert.match(rendered, /Exploratory hypotheses \(not required\)/);
+  assert.match(rendered, /one approval/);
+  const context = directorProductMilestoneContext({
+    brief: decoded.value,
+    milestoneId: "m-1",
+    currentGoal: directorProductBriefGoalContent(decoded.value),
+  });
+  assert.match(context.text, /Install the product/);
+  assert.doesNotMatch(context.text, /Restart the product/);
+  assert.match(context.text, /Explore a theme/);
+});
+
+test("product brief decoding rejects blank, duplicate, unknown and excessive obligations", () => {
+  const blank = productRaw();
+  blank.outcomes[0].statement = "  ";
+  assert.equal(decodeDirectorProductBrief(blank).ok, false);
+
+  const duplicate = productRaw();
+  duplicate.outcomes[1].id = "install";
+  assert.equal(decodeDirectorProductBrief(duplicate).ok, false);
+
+  const unknown = productRaw();
+  unknown.outcomes[1].dependsOn = ["missing"];
+  assert.equal(decodeDirectorProductBrief(unknown).ok, false);
+
+  const empty = productRaw();
+  empty.outcomes = empty.outcomes.filter((entry) => entry.criticality !== "required");
+  assert.equal(decodeDirectorProductBrief(empty).ok, false);
+
+  const excessive = productRaw();
+  excessive.outcomes = Array.from({ length: 65 }, (_, index) => ({
+    id: `outcome-${index}`,
+    statement: `Outcome ${index}`,
+    criticality: "required",
+    verification: "observed",
+  }));
+  assert.equal(decodeDirectorProductBrief(excessive).ok, false);
+});
+
+test("product approval binding rejects altered criteria and reordered outcome IDs", () => {
+  const binding = productBinding();
+  const altered = JSON.parse(JSON.stringify(binding));
+  altered.brief.requiredOutcomes[0].statement = "Changed after preview";
+  assert.equal(validateDirectorProductBriefBinding(altered).ok, false);
+
+  const reordered = { ...binding, outcomeIds: [...binding.outcomeIds].reverse() };
+  assert.equal(validateDirectorProductBriefBinding(reordered).ok, false);
+
+  const record = productProject();
+  const matches = projectApprovalMatches(record, {
+    planHash: DIGEST_A,
+    rosterSha256: DIGEST_B,
+    milestoneIds: ["m-1", "m-2"],
+    productBriefSha256: binding.brief.digest,
+    productBrief: binding,
+  });
+  assert.equal(matches.ok, true);
+  const changedOrder = projectApprovalMatches(record, {
+    planHash: DIGEST_A,
+    rosterSha256: DIGEST_B,
+    milestoneIds: ["m-1", "m-2"],
+    productBriefSha256: binding.brief.digest,
+    outcomeIds: [...binding.outcomeIds].reverse(),
+  });
+  assert.equal(changedOrder.ok, false);
+});
+
+test("product project restore preserves the exact brief and rejects tampering", () => {
+  const record = productProject();
+  const restored = restoreDirectorProject(JSON.parse(JSON.stringify(record)));
+  assert.equal(restored.kind, "restored");
+  if (restored.kind === "restored") assert.deepEqual(restored.project, record);
+
+  const tampered = JSON.parse(JSON.stringify(record));
+  tampered.productBrief.brief.requiredOutcomes[0].statement = "Tampered";
+  assert.equal(restoreDirectorProject(tampered).kind, "unreadable");
+
+  const metadataOnly = JSON.parse(JSON.stringify(record));
+  delete metadataOnly.productBrief;
+  delete metadataOnly.approval.productBriefSha256;
+  assert.equal(restoreDirectorProject(metadataOnly).kind, "unreadable");
 });
 
 test("the Supervisor applies a goal revision once and fences open rows", () => {

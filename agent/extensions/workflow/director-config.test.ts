@@ -180,6 +180,53 @@ test("engine selector: invalid value falls back once and never selects superviso
   }
 });
 
+test("product binding is opt-in and requires Supervisor plus the roadmap gate", () => {
+  const tmp = layout();
+  try {
+    const paths = directorConfigPaths(tmp.cwd, tmp.agentDir);
+    const ordinary = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(ordinary.config.product.enabled, false);
+    assert.deepEqual(ordinary.productPreflight, []);
+
+    writeSettings(paths.global, {
+      engine: "supervisor",
+      gate: "roadmap",
+      product: { enabled: true },
+    });
+    const product = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(product.config.product.enabled, true);
+    assert.deepEqual(product.productPreflight, []);
+
+    writeSettings(paths.project, { gate: "milestone" });
+    const gated = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.ok(gated.productPreflight.some((line) => line.includes('gate="roadmap"')));
+
+    writeSettings(paths.project, { engine: "parallel" });
+    const invalid = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(invalid.config.engine, "legacy");
+    assert.equal(invalid.engineSelector.state, "invalid");
+    assert.ok(invalid.productPreflight.some((line) => line.includes("supervisor")));
+    assert.ok(invalid.diagnostics.some((line) => line.includes("product")));
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
+test("invalid product settings fail closed to the disabled default", () => {
+  const tmp = layout();
+  try {
+    writeSettings(directorConfigPaths(tmp.cwd, tmp.agentDir).global, {
+      product: { enabled: "yes" },
+    });
+    const resolved = readDirectorConfig(tmp.cwd, tmp.agentDir);
+    assert.equal(resolved.config.product.enabled, false);
+    assert.deepEqual(resolved.productPreflight, []);
+    assert.ok(resolved.diagnostics.some((line) => line.includes("product.enabled")));
+  } finally {
+    fs.rmSync(tmp.root, { recursive: true, force: true });
+  }
+});
+
 test("engine selector: an unreadable settings file is not 'absent'", () => {
   const tmp = layout();
   try {
