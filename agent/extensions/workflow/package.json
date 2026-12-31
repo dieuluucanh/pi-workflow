@@ -96,6 +96,7 @@
     "director-tools.ts",
     "browser-journey.ts",
     "browser-journey-subprocess.ts",
+    "user-simulation.ts",
     "fixtures/browser-runner/",
     "fixtures/receipt-app/",
     "director-tree-control.ts",
