@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" data-build="receipt-fixture-1">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Disposable receipt desk</title>
+</head>
+<body>
+  <main>
+    <h1>Receipt desk</h1>
+    <section id="login-panel" aria-label="Test clerk login">
+      <h2>Test clerk login</h2>
+      <form id="login-form">
+        <label for="login-clerk">Clerk</label>
+        <input id="login-clerk" name="clerk" autocomplete="username">
+        <label for="login-password">Password</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password">
+        <button id="login-submit" type="submit">Log in</button>
+      </form>
+      <p id="login-message" role="status"></p>
+    </section>
+    <section id="order-panel" aria-label="Purchase order" hidden>
+      <h2>PO-104</h2>
+      <dl>
+        <dt>Stock</dt><dd id="stock">20</dd>
+        <dt>Remaining</dt><dd id="remaining">10</dd>
+        <dt>Order status</dt><dd id="order-status">open</dd>
+        <dt>Receipts</dt><dd id="receipt-count">0</dd>
+      </dl>
+      <form id="receipt-form">
+        <label for="receipt-units">Arriving units</label>
+        <input id="receipt-units" name="units" type="number" min="1" value="6">
+        <button id="receipt-submit" type="submit">Record receipt</button>
+      </form>
+      <form id="shift-note-form">
+        <label for="shift-note">Next shift note</label>
+        <input id="shift-note" name="text" maxlength="500">
+        <button id="shift-note-submit" type="submit">Inform next shift</button>
+      </form>
+      <p id="action-message" role="status"></p>
+      <h3>History</h3>
+      <ol id="history"></ol>
+    </section>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>
