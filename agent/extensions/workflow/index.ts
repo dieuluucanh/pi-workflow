@@ -561,9 +561,12 @@ import {
   directorAcceptanceGate,
   directorCustodyReleaseGate,
   createDirectorSupervisorRecord,
+  directorEvaluationResultMatchesRun,
   restoreDirectorSupervisor,
   type DirectorDecisionKind,
+  type DirectorEvaluationAdmission,
   type DirectorSupervisorEvent,
+  type DirectorSupervisorRecord,
 } from "./director-supervisor.ts";
 import {
   directorDecisionAllows,
@@ -571,7 +574,10 @@ import {
   directorDecisionSurface,
 } from "./director-decide.ts";
 import {
+  createDirectorEvaluationAdapter,
   createDirectorSupervisorRuntime,
+  type DirectorEvaluationAdapter,
+  type DirectorEvaluationWorker,
   type DirectorSupervisorDispatchResult,
   type DirectorSupervisorRuntime,
 } from "./director-supervisor-runtime.ts";
@@ -992,6 +998,7 @@ import {
   evaluateProductBatch,
   fingerprintProductFiles,
   productOutcomeIndexForRun,
+  productScenarioDigest,
   readProductRunnerRegistry,
   validateProductEvaluationForRun,
   type ProductHostObservation,
@@ -1720,6 +1727,10 @@ function getFinalOutput(messages: any[]): string {
  * callable tool surface is captured from the first Orchestrator tool call.
  */
 export interface WorkflowExtensionDeps {
+  /** Offline/test worker for durable Director evaluation. No worker means explicit refusal. */
+  directorEvaluationWorker?: DirectorEvaluationWorker;
+  directorEvaluationDeadlineMs?: number;
+  directorEvaluationSilenceTimeoutMs?: number;
   loadSdk?: ReviewSdkLoader;
   /** Test seam: a captured parent tool surface (production captures it live). */
   parentToolSurface?: ParentToolSurface;
@@ -1871,6 +1882,7 @@ export default function workflowExtension(
   let directorEngineBound: "legacy" | "supervisor" | undefined;
   /** Serialized transition boundary for the Supervisor lane. */
   let directorSupervisorRuntime: DirectorSupervisorRuntime | undefined;
+  let directorEvaluationAdapter: DirectorEvaluationAdapter | undefined;
   /**
    * Live launch handles keyed by the exact operation the record admitted.
    * The registry owns the handle; the canonical record owns its identity.
@@ -1992,6 +2004,8 @@ export default function workflowExtension(
    * it lazily. Ordinary revisions never call this.
    */
   function disposeDirectorSupervisorRuntime(): void {
+    directorEvaluationAdapter?.dispose();
+    directorEvaluationAdapter = undefined;
     directorSupervisorRuntime?.dispose();
     directorSupervisorRuntime = undefined;
   }
@@ -2070,6 +2084,9 @@ export default function workflowExtension(
     ) {
       return false;
     }
+    if (live && !isManagerAncestor(live, scope.anchorId, readManagerLeaf(live) ?? null)) {
+      return false;
+    }
     return true;
   }
 
@@ -2083,7 +2100,8 @@ export default function workflowExtension(
     if (!record) return undefined;
     if (directorSupervisorRuntime) return directorSupervisorRuntime;
     const scope = captureDirectorRuntimeScope(directorRuntimeGeneration);
-    directorSupervisorRuntime = createDirectorSupervisorRuntime({
+    let evaluationAdapter: DirectorEvaluationAdapter | undefined;
+    const runtime = createDirectorSupervisorRuntime({
       initial: record,
       isCurrent: () => isDirectorRuntimeScopeCurrent(scope),
       store: {
@@ -2137,6 +2155,16 @@ export default function workflowExtension(
         }
       },
       execute: (effect, committed) => {
+        if (
+          evaluationAdapter &&
+          (effect.kind === "prepare_evaluation" ||
+            effect.kind === "start_evaluation" ||
+            effect.kind === "cancel_evaluation" ||
+            effect.kind === "wake_operator")
+        ) {
+          evaluationAdapter.execute(effect, committed);
+          return;
+        }
         // The IMMUTABLE committed snapshot drives the effect, never the
         // mutable current record: a later commit may change the authority
         // while an earlier effect is still waiting in the mailbox. A prepared
@@ -2179,7 +2207,35 @@ export default function workflowExtension(
         }
       },
     });
-    return directorSupervisorRuntime;
+    const adapter = createDirectorEvaluationAdapter({
+      worker: deps.directorEvaluationWorker ?? {
+        prepare: () => {
+          throw new Error("No Director evaluation worker is configured");
+        },
+        start: () => {
+          throw new Error("No Director evaluation worker is configured");
+        },
+      },
+      snapshot: () => runtime.snapshot(),
+      dispatch: (event) => runtime.dispatch(event),
+      silenceTimeoutMs: deps.directorEvaluationSilenceTimeoutMs,
+      onError: (error) => {
+        try {
+          (lastDirectorToolCtx as any)?.ui?.notify?.(
+            `Director evaluation callback failed (${error instanceof Error ? error.message : String(error)}). Reconcile from /director status.`,
+            "warning",
+          );
+        } catch (_e) {
+          void _e;
+        }
+      },
+      onWake: () => scheduleDirectorProgress(),
+    });
+    evaluationAdapter = adapter;
+    directorEvaluationAdapter = adapter;
+    directorSupervisorRuntime = runtime;
+    adapter.restore(runtime.snapshot()!);
+    return runtime;
   }
 
   /**
@@ -2192,7 +2248,126 @@ export default function workflowExtension(
   ): DirectorSupervisorDispatchResult | undefined {
     const runtime = supervisorRuntimeFor();
     if (!runtime) return undefined;
-    return runtime.commitSync(event);
+    const result = runtime.commitSync(event);
+    if (
+      result.ok &&
+      (event.type === "run_phase_resumed" || event.type === "run_resumed")
+    ) {
+      directorEvaluationAdapter?.restore(runtime.snapshot()!);
+    }
+    return result;
+  }
+
+  /** Stable owner/branch identity for one evaluation admission. The branch
+   * anchor excludes later Supervisor appends, so ordinary durable revisions
+   * do not invalidate the batch's own callbacks.
+   */
+  function directorEvaluationOwnerIdentity(): {
+    ownerSession: string;
+    branchIdentity: string;
+  } | undefined {
+    const scope = captureDirectorRuntimeScope(directorRuntimeGeneration);
+    const ownerSession = scope.sessionId ?? scope.sessionFile;
+    if (!ownerSession) return undefined;
+    let entries: any[] = [];
+    try {
+      const branch = scope.manager?.getBranch?.();
+      if (Array.isArray(branch)) entries = branch;
+    } catch {
+      return undefined;
+    }
+    if (scope.anchorId) {
+      const anchor = entries.findIndex((entry) => entry?.id === scope.anchorId);
+      if (anchor >= 0) entries = entries.slice(0, anchor + 1);
+    }
+    return { ownerSession, branchIdentity: branchIdentity(entries) };
+  }
+
+  /** Admit one immutable evaluation batch. Product and non-product Supervisor
+   * compatibility batches use the same durable fences; the worker starts only
+   * after this transition and its claim have both been durably committed.
+   */
+  function directorBeginProductEvaluation(
+    record: DirectorSupervisorRecord,
+  ): boolean {
+    if (!record.run.project?.productBrief && !record.evaluation) return false;
+    if (
+      record.evaluation &&
+      (record.evaluation.state === "admitted" ||
+        record.evaluation.state === "running" ||
+        record.evaluation.state === "recovering")
+    ) return true;
+    const researchPhase = researchRuntime.describe().phase;
+    const researchCustody = researchRuntime.snapshot().custody;
+    if (researchCustody || researchPhase === "queued" || researchPhase === "running") {
+      const reason = researchCustody
+        ? `evaluation admission waits for research custody held by ${researchCustody.heldBy}`
+        : `evaluation admission waits for the active ${researchPhase} research operation`;
+      supervisorApply({
+        type: "hold_set",
+        hold: { kind: "operator_blocked", reason },
+        at: Date.now(),
+      });
+      notifyWorkflow(reason, "warning");
+      return false;
+    }
+    const owner = directorEvaluationOwnerIdentity();
+    if (!owner) {
+      notifyWorkflow(
+        "Director evaluation cannot be admitted because the owner session or branch identity is unavailable.",
+        "warning",
+      );
+      return false;
+    }
+    const candidate = projectCandidateForRun(record.run);
+    if (!candidate.candidateDigest || candidate.candidateDigest === "unknown") {
+      const reason = "the product candidate identity is unknown; evaluation cannot certify this run";
+      supervisorApply({
+        type: "hold_set",
+        hold: { kind: "operator_blocked", reason },
+        at: Date.now(),
+      });
+      notifyWorkflow(reason, "warning");
+      return false;
+    }
+    const generation = (record.evaluation?.generation ?? 0) + 1;
+    const batchId = createHash("sha256")
+      .update(`${record.run.runId}\0${generation}\0${candidate.candidateDigest}\0${owner.branchIdentity}`)
+      .digest("hex")
+      .slice(0, 32);
+    const requestedDeadline = deps.directorEvaluationDeadlineMs ?? 120_000;
+    const deadlineMs = Number.isFinite(requestedDeadline) && requestedDeadline > 0
+      ? requestedDeadline
+      : 120_000;
+    const batch: DirectorEvaluationAdmission = {
+      batchId,
+      runId: record.run.runId,
+      ...owner,
+      generation,
+      goalDigest: record.run.project?.goal.digest ?? record.run.roadmapHash,
+      roadmapDigest: record.run.roadmapHash,
+      candidateDigest: candidate.candidateDigest,
+      manifestDigest: record.run.project?.productBrief
+        ? productScenarioDigest(record.run)
+        : record.run.roadmapHash,
+      deadline: Date.now() + deadlineMs,
+      remainingBudget: 3,
+    };
+    const applied = supervisorApply({
+      type: "evaluation_admitted",
+      batch,
+      at: Date.now(),
+    });
+    if (!applied?.ok) {
+      notifyWorkflow(
+        `Director evaluation admission was refused (${applied?.code ?? "no_record"}): ${applied?.reason ?? "no Supervisor record"}`,
+        "warning",
+      );
+      return false;
+    }
+    updateStatusIfBound();
+    scheduleDirectorProgress();
+    return true;
   }
 
   /** Stable identity of one admitted Planner/Orchestrator operation. */
@@ -2237,14 +2412,9 @@ export default function workflowExtension(
           recorded.candidate.candidateDigest === candidate.candidateDigest;
         if (!sameCandidate || !validateProductEvaluationForRun(record.run, recorded).ok) {
           // Recheck identity before admitting more product work. A changed
-          // build invalidates the old pass and returns to evaluation.
-          const fresh = projectEvaluationForRun(record.run, { fresh: true });
-          supervisorApply({
-            type: "evaluation_recorded",
-            evaluation: fresh,
-            correctiveHistory: record.run.correctiveHistory ?? [],
-            at: Date.now(),
-          });
+          // build invalidates the old pass and returns to a durable batch,
+          // never to the synchronous legacy fresh-evaluation path.
+          directorBeginProductEvaluation(directorSupervisorRecord ?? record);
           updateStatusIfBound();
           return;
         }
@@ -2324,6 +2494,11 @@ export default function workflowExtension(
       if (progression.kind === "evaluate_project") {
         const current = directorSupervisorRecord?.run;
         if (!current) return;
+        if (current.project?.productBrief || directorSupervisorRecord?.evaluation) {
+          directorBeginProductEvaluation(directorSupervisorRecord ?? record);
+          updateStatusIfBound();
+          return;
+        }
         const evaluation = projectEvaluationForRun(current, { fresh: true });
         const history = current.correctiveHistory ?? [];
         const at = Date.now();
@@ -2470,6 +2645,21 @@ export default function workflowExtension(
       if (progression.kind === "finalize") {
         const current = directorSupervisorRecord?.run;
         const recorded = current?.projectEvaluation;
+        if (current?.project?.productBrief) {
+          const batch = directorSupervisorRecord?.evaluation;
+          const validBatch = batch?.state === "closed" && recorded &&
+            directorEvaluationResultMatchesRun(current, batch, recorded);
+          if (
+            !validBatch ||
+            (progression.outcome === "complete" && recorded?.state !== "complete")
+          ) {
+            directorBeginProductEvaluation(directorSupervisorRecord ?? record);
+            updateStatusIfBound();
+            return;
+          }
+          // The reducer performs the final identity check again at commit;
+          // no synchronous fresh evaluation is hidden in final delivery.
+        }
         if (progression.outcome === "complete" && current && recorded?.product) {
           const candidate = projectCandidateForRun(current);
           const sameCandidate =
@@ -2478,14 +2668,9 @@ export default function workflowExtension(
             recorded.candidate.candidateDigest === candidate.candidateDigest;
           if (!sameCandidate || !validateProductEvaluationForRun(current, recorded).ok) {
             // Recheck before final installation/finalization. A changed build
-            // or manifest invalidates the old pass instead of closing the run.
-            const fresh = projectEvaluationForRun(current, { fresh: true });
-            supervisorApply({
-              type: "evaluation_recorded",
-              evaluation: fresh,
-              correctiveHistory: current.correctiveHistory ?? [],
-              at: Date.now(),
-            });
+            // or manifest invalidates the old pass and starts a new durable
+            // generation instead of writing through the legacy event.
+            directorBeginProductEvaluation(directorSupervisorRecord ?? record);
             updateStatusIfBound();
             return;
           }

@@ -214,6 +214,7 @@
   "director-tree-control.test.ts",
   "worktree-overlay.test.ts",
   "director-supervisor.test.ts",
+  "director-supervisor-evaluation.test.ts",
   "director-supervisor-generated.test.ts",
   "director-wake-fence.test.ts",
   "director-supervisor-runtime.test.ts",
