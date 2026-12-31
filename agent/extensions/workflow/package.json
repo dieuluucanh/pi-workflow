@@ -67,6 +67,7 @@
     "acceptance-manifest.ts",
     "director-child-controller.ts",
     "director-command.ts",
+    "director-correction.ts",
     "director-commit.ts",
     "director-config.ts",
     "director-decide.ts",

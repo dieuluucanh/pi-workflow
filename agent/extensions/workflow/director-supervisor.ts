@@ -20,6 +20,11 @@ import {
 import { canonicalProjectJson } from "./director-project.ts";
 import type { DirectorProjectRecord } from "./director-project.ts";
 import {
+  correctiveEventIdempotencyKey,
+  correctiveFingerprint,
+  correctiveProblemKey,
+  parseCorrectiveFinding,
+  resolveCorrectiveEpisodes,
   restoreProjectEvaluation,
   type CorrectiveHistoryEntry,
   type ProjectEvaluation,
@@ -1145,6 +1150,78 @@ export function reduceDirectorSupervisor(
           "invalid_revision",
           "the projected run dropped the roadmap log",
         );
+      }
+      const revisionAlreadyApplied = log.revisions.some(
+        (revision) => revision.id === event.revisionId,
+      );
+      if (event.run.correctiveFinding !== undefined && !revisionAlreadyApplied) {
+        const finding = parseCorrectiveFinding(event.run.correctiveFinding);
+        if (!finding || canonicalProjectJson(finding) !== canonicalProjectJson(event.run.correctiveFinding)) {
+          return refusal("invalid_finding", "the corrective finding is malformed");
+        }
+        if (record.evaluation && record.evaluation.state !== "closed") {
+          return refusal("evaluation_owns_run", "a corrective revision requires a settled evaluation batch");
+        }
+        const previousSpecIds = new Set(log.specs.map((spec) => spec.id));
+        const addedSpecs = nextLog.specs.filter((spec) => !previousSpecIds.has(spec.id));
+        if (
+          nextLog.specs.length !== log.specs.length + 1 || addedSpecs.length !== 1 ||
+          event.run.rows.length !== record.run.rows.length + 1
+        ) {
+          return refusal("invalid_revision", "a corrective revision must add exactly one spec and one row");
+        }
+        for (const [index, row] of record.run.rows.entries()) {
+          const nextRow = event.run.rows[index];
+          if (!nextRow || canonicalProjectJson(nextRow) !== canonicalProjectJson(row)) {
+            return refusal("invalid_revision", "a corrective revision rewrote a prior row");
+          }
+        }
+        const addedRow = event.run.rows[event.run.rows.length - 1];
+        if (
+          !addedRow || addedRow.status !== "pending" ||
+          addedRow.milestoneId !== addedSpecs[0]?.id ||
+          event.run.evaluationAttempts !== (record.run.evaluationAttempts ?? 0) + 1
+        ) {
+          return refusal("invalid_revision", "the corrective row or failed-repair attempt is invalid");
+        }
+        const projectedEvaluation = event.run.projectEvaluation;
+        const restoredEvaluation = projectedEvaluation
+          ? restoreDirectorRunProjectEvaluation(
+              projectedEvaluation,
+              record.run.project?.productBrief !== undefined,
+            )
+          : undefined;
+        if (!restoredEvaluation) {
+          return refusal("invalid_evaluation", "a corrective revision requires its validated evaluation");
+        }
+        const projectedHistory = event.run.evaluationHistory ?? [];
+        const previousEvaluation = record.run.projectEvaluation;
+        const hasEvaluation = (entry: ProjectEvaluation | undefined): boolean =>
+          entry !== undefined && projectedHistory.some((candidate) =>
+            canonicalProjectJson(candidate) === canonicalProjectJson(entry)
+          );
+        if (!hasEvaluation(restoredEvaluation) ||
+            (previousEvaluation !== undefined && !hasEvaluation(previousEvaluation))) {
+          return refusal("invalid_revision", "the corrective revision did not preserve evaluation history");
+        }
+        const problemKey = correctiveProblemKey(finding);
+        const attempt = event.run.correctiveHistory?.find((entry) =>
+          entry.milestoneRef === addedRow.ref && entry.outcome === "attempted"
+        );
+        if (
+          !attempt || attempt.problemKey !== problemKey ||
+          attempt.fingerprint !== correctiveFingerprint(problemKey) ||
+          attempt.eventIdempotencyKey !== correctiveEventIdempotencyKey(finding)
+        ) {
+          return refusal("invalid_revision", "the corrective finding attempt is not preserved exactly");
+        }
+        if (record.evaluation) {
+          if (!directorEvaluationResultMatchesRun(record.run, record.evaluation, restoredEvaluation)) {
+            return refusal("evaluation_stale", "the corrective revision does not match the settled evaluation fence");
+          }
+        } else if (!validateProductEvaluationForRun(record.run, restoredEvaluation).ok) {
+          return refusal("evaluation_stale", "the corrective revision does not match the current run");
+        }
       }
       // Replay: the revision is already applied. The same head is a no-op; a
       // different projection of an applied revision is a conflict.
@@ -3127,8 +3204,9 @@ export function reduceDirectorSupervisor(
           canonicalProjectJson(current.evidenceRefs) ===
             canonicalProjectJson(result.evidenceRefs) &&
           (result.correctiveHistory === undefined ||
-            canonicalProjectJson(record.run.correctiveHistory ?? []) ===
-              canonicalProjectJson(result.correctiveHistory));
+            canonicalProjectJson(
+              (record.run.correctiveHistory ?? []).slice(0, result.correctiveHistory.length),
+            ) === canonicalProjectJson(result.correctiveHistory));
         return sameResult
           ? unchanged(record)
           : refusal("evaluation_conflict", "a closed evaluation result cannot be rewritten");
@@ -3158,6 +3236,12 @@ export function reduceDirectorSupervisor(
       const history = alreadyRecorded
         ? record.run.evaluationHistory
         : [...(record.run.evaluationHistory ?? []), evaluation].slice(-20);
+      const correctiveHistory = resolveCorrectiveEpisodes({
+        history: record.run.correctiveHistory ?? result.correctiveHistory ?? [],
+        rows: record.run.rows,
+        evaluation,
+        at: event.at,
+      });
       const closed: DirectorEvaluationRecord = {
         ...current,
         state: "closed",
@@ -3172,10 +3256,11 @@ export function reduceDirectorSupervisor(
             ...record.run,
             projectEvaluation: evaluation,
             ...(history === undefined ? {} : { evaluationHistory: history }),
-            ...(event.result.correctiveHistory === undefined
-              ? {}
-              : { correctiveHistory: event.result.correctiveHistory.slice(-100) }),
-            evaluationAttempts: alreadyRecorded
+            ...((record.run.correctiveHistory !== undefined ||
+                event.result.correctiveHistory !== undefined || correctiveHistory.length > 0)
+              ? { correctiveHistory }
+              : {}),
+            evaluationAttempts: record.run.project?.productBrief !== undefined || alreadyRecorded
               ? record.run.evaluationAttempts
               : (record.run.evaluationAttempts ?? 0) + 1,
             updatedAt: event.at,
@@ -3407,16 +3492,25 @@ export function reduceDirectorSupervisor(
         return refusal("evaluation_stale", "the product evaluation does not match the current reviewed run");
       }
       const history = [...(record.run.evaluationHistory ?? []), evaluation].slice(-20);
+      const correctiveHistory = resolveCorrectiveEpisodes({
+        history: event.correctiveHistory ?? record.run.correctiveHistory ?? [],
+        rows: record.run.rows,
+        evaluation,
+        at: event.at,
+      });
       return changed({
         ...record,
         run: {
           ...record.run,
           projectEvaluation: evaluation,
           evaluationHistory: history,
-          ...(event.correctiveHistory === undefined
-            ? {}
-            : { correctiveHistory: event.correctiveHistory.slice(-100) }),
-          evaluationAttempts: (record.run.evaluationAttempts ?? 0) + 1,
+          ...((event.correctiveHistory !== undefined ||
+              record.run.correctiveHistory !== undefined || correctiveHistory.length > 0)
+            ? { correctiveHistory }
+            : {}),
+          evaluationAttempts: record.run.project?.productBrief !== undefined
+            ? record.run.evaluationAttempts
+            : (record.run.evaluationAttempts ?? 0) + 1,
           updatedAt: event.at,
         },
       });

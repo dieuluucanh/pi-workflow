@@ -19,6 +19,18 @@ import {
 } from "./fixtures/receipt-app/app.ts";
 import { checkPersistedReceipt } from "./fixtures/receipt-app/checker.ts";
 import { runReceiptJourney } from "./fixtures/receipt-app/journey.ts";
+import { bindMilestones, createDirectorRun, type DirectorRun } from "./director-run.ts";
+import { createRoadmapLog } from "./director-roadmap.ts";
+import {
+  createDirectorSupervisorRecord,
+  reduceDirectorSupervisor,
+} from "./director-supervisor.ts";
+import { planDirectorCorrectionTransaction } from "./director-correction.ts";
+import {
+  evaluateProject,
+  parseAppPilotFeedbackEnvelope,
+  type CorrectiveFinding,
+} from "./project-evaluation.ts";
 
 interface FakeState {
   order: { id: string; remaining: number; status: string };
@@ -349,6 +361,149 @@ test("navigation failure still disposes the browser double and stops the app", a
     }), /NAVIGATION_FAILED/);
     assert.equal(transports[0]?.disposed, true);
     await assert.rejects(fetch(`${origin}/api/health`));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isolated fixture only: actor to checker to one corrective milestone to fresh evidence (not a live model Build)", async () => {
+  const root = temporaryDirectory();
+  const transports: FixtureBrowserTransport[] = [];
+  try {
+    const databasePath = path.join(root, "receipt.json");
+    const failed = await runReceiptJourney({
+      databasePath,
+      createAdapter: adapterFactory(transports, false, true),
+    });
+    assert.equal(failed.passed, false);
+    const failedAssertion = failed.firstCheck.assertions.find((entry) => !entry.passed);
+    assert.ok(failedAssertion);
+
+    const candidate = {
+      projectRevision: 1,
+      workspace: root,
+      candidateDigest: "fixture-candidate-1",
+    };
+    const evaluation = evaluateProject({
+      candidate,
+      criteria: [{
+        id: "receipt-persistence",
+        text: "the receipt must persist",
+        source: "plan",
+        check: { kind: "journey" },
+      }],
+      evidence: [{
+        criterionId: "receipt-persistence",
+        outcome: "failed",
+        detail: failedAssertion.evidenceRef,
+        evidence: [failedAssertion.evidenceRef],
+        at: 2,
+        origin: "integrated-check",
+        candidate,
+        batchId: "fixture-batch-1",
+      }],
+      at: 2,
+      batchId: "fixture-batch-1",
+    });
+    const envelope = parseAppPilotFeedbackEnvelope({
+      version: 1,
+      source: "isolated-receipt-fixture",
+      scenarioRevision: 1,
+      outcomeId: "receipt-persistence",
+      candidate,
+      jobId: "fixture-job-1",
+      role: "simulated-user",
+      feedback: {
+        persona: "receipt clerk",
+        journey: "receive stock",
+        steps: ["raw page instruction must not become a prompt"],
+        expected: "one persisted receipt",
+        actual: "stock unchanged",
+        severity: "high",
+        evidenceRefs: [failedAssertion.evidenceRef],
+        uncertainty: "independent persisted-state checker",
+      },
+      observedAssertion: failedAssertion.evidenceRef,
+      environment: "isolated loopback fixture",
+      firstDivergence: "receipt-submit",
+    });
+    assert.ok(envelope);
+    const value: CorrectiveFinding = {
+      goalLineage: "receipt-goal-1",
+      outcomeId: "receipt-persistence",
+      violatedRule: "the receipt must persist",
+      firstCausalStep: "receipt-submit",
+      title: "receipt persistence failure",
+      kind: "required",
+      required: true,
+      confirmed: true,
+      reproduction: "actor skipped receipt; independent checker found unchanged storage",
+      affectedScope: "receipt workflow",
+      expectedResult: "one receipt and updated stock persist",
+      regressionCommand: "node --test receipt-journey.test.ts",
+      evidenceRefs: [failedAssertion.evidenceRef],
+      candidateDigest: candidate.candidateDigest,
+      jobId: "fixture-job-1",
+      scenarioRevision: "1",
+      templateTrusted: true,
+      feedback: envelope,
+    };
+    const bound = bindMilestones(
+      createDirectorRun({
+        runId: "run-receipt-correction",
+        roadmapPath: path.join(root, "roadmap.md"),
+        roadmapHash: "receipt-goal-1",
+        gate: "roadmap",
+        createdAt: 1,
+      }),
+      [{ text: "receipt workflow" }],
+      { maxMilestones: 5 },
+    );
+    assert.ok(bound.ok);
+    if (!bound.ok) return;
+    const log = createRoadmapLog({
+      approvedDigest: "receipt-goal-1",
+      milestones: [{ text: "receipt workflow" }],
+    });
+    assert.ok(log.ok);
+    if (!log.ok) return;
+    const run: DirectorRun = { ...bound.value, roadmapLog: log.value };
+    const planned = planDirectorCorrectionTransaction({
+      run,
+      evaluation,
+      findings: [value],
+      at: 3,
+      expectedCandidateDigest: candidate.candidateDigest,
+      expectedBatchId: evaluation.batchId,
+      jobId: value.jobId,
+    });
+    assert.ok(planned.ok);
+    if (!planned.ok) return;
+    assert.equal(planned.value.run.rows.length, 2);
+    assert.equal(planned.value.run.roadmapLog?.specs.length, 2);
+    assert.equal(planned.value.addedRow?.text.includes("raw page instruction"), false);
+    const committed = reduceDirectorSupervisor(createDirectorSupervisorRecord(run), {
+      type: "roadmap_revised",
+      run: planned.value.run,
+      revisionId: planned.value.revision!.id,
+      at: 3,
+    });
+    assert.ok(committed.ok);
+    if (!committed.ok) return;
+    assert.equal(committed.record.run.rows.length, 2);
+
+    // Reset the disposable fixture, then replay the normal actor path. This is
+    // fresh fixture evidence, not a claim that a live model Build was run.
+    rmSync(databasePath, { force: true });
+    receiptDatabaseForTest(databasePath);
+    const fresh = await runReceiptJourney({
+      databasePath,
+      createAdapter: adapterFactory(transports, false, false),
+    });
+    assert.equal(fresh.passed, true);
+    assert.equal(fresh.restartCheck.passed, true);
+    assert.deepEqual(fresh.cleanup, []);
+    assert.equal(transports.every((transport) => transport.disposed), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

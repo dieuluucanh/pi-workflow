@@ -32,7 +32,9 @@ import {
   type DirectorRoadmapLog,
 } from "./director-roadmap.ts";
 import {
+  parseCorrectiveFinding,
   restoreProjectEvaluation,
+  type CorrectiveFinding,
   type CorrectiveHistoryEntry,
   type ProjectEvaluation,
 } from "./project-evaluation.ts";
@@ -306,6 +308,8 @@ export interface DirectorRun {
   evaluationHistory?: ProjectEvaluation[];
   /** Bounded corrective-work history for gap dedupe/exhaustion. */
   correctiveHistory?: CorrectiveHistoryEntry[];
+  /** The last host-confirmed finding, kept separate from integrated evidence. */
+  correctiveFinding?: CorrectiveFinding;
   evaluationAttempts?: number;
   createdAt: number;
   updatedAt: number;
@@ -2215,6 +2219,13 @@ export function restoreDirectorRunOutcome(
   const correctiveHistory = Array.isArray(record.correctiveHistory)
     ? (record.correctiveHistory as CorrectiveHistoryEntry[]).slice(-100)
     : undefined;
+  let correctiveFinding: CorrectiveFinding | undefined;
+  if (record.correctiveFinding !== undefined) {
+    correctiveFinding = parseCorrectiveFinding(record.correctiveFinding);
+    if (!correctiveFinding) {
+      return { kind: "unreadable", reason: "invalid corrective finding" };
+    }
+  }
   const evaluationAttempts =
     typeof record.evaluationAttempts === "number" &&
     Number.isSafeInteger(record.evaluationAttempts) &&
@@ -2233,6 +2244,7 @@ export function restoreDirectorRunOutcome(
     ...(projectEvaluation === undefined ? {} : { projectEvaluation }),
     ...(evaluationHistory === undefined ? {} : { evaluationHistory }),
     ...(correctiveHistory === undefined ? {} : { correctiveHistory }),
+    ...(correctiveFinding === undefined ? {} : { correctiveFinding }),
     ...(evaluationAttempts === undefined ? {} : { evaluationAttempts }),
     gate: record.gate,
     phase,

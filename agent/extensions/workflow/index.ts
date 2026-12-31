@@ -745,6 +745,10 @@ import {
   projectRoadmapRevision,
 } from "./director-roadmap.ts";
 import {
+  correctiveRecheckRequired,
+  planDirectorCorrectionTransaction,
+} from "./director-correction.ts";
+import {
   assessSteeringImpact,
   classifyDirectorSteering,
 } from "./director-steering.ts";
@@ -989,7 +993,7 @@ import {
 import {
   deliveryReport,
   evaluateProject,
-  planCorrectiveWork,
+  type CorrectiveFinding,
   type EvaluationEvidence,
   type ProductCandidateCompanion,
   type ProjectEvaluation,
@@ -2370,6 +2374,42 @@ export default function workflowExtension(
     return true;
   }
 
+  /** Convert only explicit failed integrated assertions into host findings. */
+  function correctiveFindingsForEvaluation(
+    run: DirectorRun,
+    evaluation: ProjectEvaluation,
+    jobId: string,
+  ): CorrectiveFinding[] {
+    return evaluation.gaps.flatMap((gap) => {
+      if (gap.outcome !== "failed") return [];
+      const criterion = evaluation.criteria.find((entry) => entry.id === gap.criterionId);
+      const evidenceRefs = evaluation.evidence
+        .filter((entry) => entry.criterionId === gap.criterionId && entry.outcome === "failed")
+        .flatMap((entry) => entry.evidence)
+        .slice(0, 20);
+      return [{
+        goalLineage: run.project?.goal.digest ?? run.roadmapHash,
+        outcomeId: gap.criterionId,
+        violatedRule: gap.text,
+        firstCausalStep: gap.criterionId,
+        title: gap.text,
+        kind: "required" as const,
+        required: true,
+        confirmed: true,
+        reproduction: `Integrated assertion ${gap.criterionId} failed: ${gap.text}`,
+        affectedScope: gap.criterionId,
+        expectedResult: gap.text,
+        ...(criterion?.check?.kind === "command" && criterion.check.detail
+          ? { regressionCommand: criterion.check.detail }
+          : {}),
+        evidenceRefs,
+        candidateDigest: evaluation.candidate.candidateDigest,
+        jobId,
+        scenarioRevision: String(evaluation.candidate.projectRevision),
+      }];
+    });
+  }
+
   /** Stable identity of one admitted Planner/Orchestrator operation. */
   function directorOperationId(owner: {
     runId?: string;
@@ -2492,19 +2532,100 @@ export default function workflowExtension(
         return;
       }
       if (progression.kind === "evaluate_project") {
-        const current = directorSupervisorRecord?.run;
-        if (!current) return;
-        if (current.project?.productBrief || directorSupervisorRecord?.evaluation) {
-          directorBeginProductEvaluation(directorSupervisorRecord ?? record);
+        const currentRecord = directorSupervisorRecord ?? record;
+        const current = currentRecord.run;
+        const at = Date.now();
+        const commitCorrection = (
+          run: DirectorRun,
+          evaluation: ProjectEvaluation,
+          jobId: string,
+          expectedBatchId?: string,
+        ): { committed: boolean; reason: string } => {
+          const planned = planDirectorCorrectionTransaction({
+            run,
+            evaluation,
+            findings: correctiveFindingsForEvaluation(run, evaluation, jobId),
+            at,
+            expectedCandidateDigest: evaluation.candidate.candidateDigest,
+            ...(expectedBatchId === undefined ? {} : { expectedBatchId }),
+            jobId,
+          });
+          if (!planned.ok) return { committed: false, reason: planned.reason };
+          if (!planned.value.revision || !planned.value.addedRow) {
+            return { committed: false, reason: planned.value.decision.reason };
+          }
+          const applied = supervisorApply({
+            type: "roadmap_revised",
+            run: planned.value.run,
+            revisionId: planned.value.revision.id,
+            at,
+          });
+          if (applied?.ok) return { committed: true, reason: planned.value.decision.reason };
+          return {
+            committed: false,
+            reason: applied?.reason ?? "the corrective revision was refused",
+          };
+        };
+        const batch = currentRecord.evaluation;
+        const durable = current.projectEvaluation;
+        const candidate = projectCandidateForRun(current);
+        const sameCandidate = durable !== undefined &&
+          durable.candidate.projectRevision === candidate.projectRevision &&
+          durable.candidate.workspace === candidate.workspace &&
+          durable.candidate.candidateDigest === candidate.candidateDigest;
+        const validBatch = batch?.state === "closed" && durable !== undefined &&
+          directorEvaluationResultMatchesRun(current, batch, durable);
+        if (current.project?.productBrief || batch) {
+          if (!durable || !sameCandidate || !validBatch || durable.state === "complete") {
+            // Changed product bytes or an invalid old pass start a fresh durable
+            // generation; they never reuse an earlier integrated pass.
+            directorBeginProductEvaluation(currentRecord);
+            updateStatusIfBound();
+            return;
+          }
+          if (durable.state !== "incomplete") {
+            supervisorApply({
+              type: "hold_set",
+              hold: { kind: "operator_blocked", reason: "integrated evaluation is not complete" },
+              at,
+            });
+            updateStatusIfBound();
+            return;
+          }
+          const acceptedCorrectionForBatch = correctiveRecheckRequired(current, durable);
+          if (acceptedCorrectionForBatch) {
+            // The accepted corrective row owes a fresh integrated check even
+            // when its source bytes happened to remain identical. A later
+            // failed batch has a different ID and still consumes the budget.
+            directorBeginProductEvaluation(currentRecord);
+            updateStatusIfBound();
+            return;
+          }
+          const jobId = batch?.inFlightJobId ?? `evaluation:${batch?.batchId ?? "unknown"}`;
+          const correction = commitCorrection(current, durable, jobId, batch?.batchId);
+          if (correction.committed) {
+            scheduleDirectorProgress();
+            return;
+          }
+          supervisorApply({
+            type: "hold_set",
+            hold: {
+              kind: "operator_blocked",
+              reason: `integrated evaluation incomplete: ${durable.gaps
+                .slice(0, 3)
+                .map((gap) => `${gap.criterionId}:${gap.outcome}`)
+                .join(", ")}; ${correction.reason}`,
+            },
+            at,
+          });
           updateStatusIfBound();
           return;
         }
         const evaluation = projectEvaluationForRun(current, { fresh: true });
         const history = current.correctiveHistory ?? [];
-        const at = Date.now();
         if (evaluation.state === "complete") {
-          // Persist the fresh integrated proof first, then let progression
-          // finalize the run in a separate durable transition.
+          // Preserve the legacy counter and durable proof ordering outside
+          // product mode.
           supervisorApply({
             type: "evaluation_recorded",
             evaluation,
@@ -2514,90 +2635,11 @@ export default function workflowExtension(
           scheduleDirectorProgress();
           return;
         }
-        const firstGap = evaluation.gaps[0];
-        const plan = firstGap
-          ? planCorrectiveWork({
-              gapText: firstGap.text,
-              history,
-              recoveryBudget: 3,
-            })
-          : undefined;
-        if (
-          plan?.action === "add" &&
-          plan.milestoneText !== undefined &&
-          current.roadmapLog !== undefined &&
-          (current.evaluationAttempts ?? 0) < 6
-        ) {
-          const revised = applyRoadmapRevision(current.roadmapLog, {
-            operations: [{ op: "add", text: plan.milestoneText }],
-            actor: "director",
-            cause: `integrated evaluation gap ${firstGap?.criterionId ?? "criteria"} (${firstGap?.outcome ?? "unknown"}): ${plan.reason}`,
-            goalDigest: current.project?.goal.digest ?? "unversioned-goal",
-            lockedIds: [],
-            at,
-          });
-          if (revised.ok && revised.value.applied) {
-            const existingRefs = new Set(current.rows.map((row) => row.ref));
-            const newSpecs = revised.value.log.specs.filter((spec) => {
-              const ref = String(
-                current.rows.findIndex((row) => row.milestoneId === spec.id) + 1,
-              );
-              return !existingRefs.has(ref) && spec.retired === undefined;
-            });
-            const addedSpec = revised.value.revision.operations.length > 0
-              ? revised.value.log.specs.find((spec) =>
-                  revised.value.revision.operations.some(
-                    (op) => op.op === "add" && op.text === spec.text,
-                  ),
-                )
-              : undefined;
-            const newRow: DirectorMilestone | undefined = addedSpec
-              ? {
-                  ref: String(current.rows.length + 1),
-                  text: addedSpec.text,
-                  milestoneId: addedSpec.id,
-                  status: "pending",
-                  plannerAttempts: 0,
-                  orchestratorAttempts: 0,
-                  feedbackRounds: 0,
-                  questions: 0,
-                  attempts: [],
-                }
-              : undefined;
-            void newSpecs;
-            if (newRow) {
-              const nextHistory = [
-                ...history,
-                {
-                  fingerprint: plan.fingerprint,
-                  at,
-                  outcome: "attempted" as const,
-                  milestoneRef: newRow.ref,
-                },
-              ].slice(-100);
-              const applied = supervisorApply({
-                type: "roadmap_revised",
-                run: {
-                  ...current,
-                  roadmapLog: revised.value.log,
-                  rows: [...current.rows, newRow],
-                  projectEvaluation: evaluation,
-                  evaluationHistory: [
-                    ...(current.evaluationHistory ?? []),
-                    evaluation,
-                  ].slice(-20),
-                  correctiveHistory: nextHistory,
-                  evaluationAttempts: (current.evaluationAttempts ?? 0) + 1,
-                },
-                revisionId: revised.value.revision.id,
-                at,
-              });
-              if (applied?.ok) {
-                scheduleDirectorProgress();
-                return;
-              }
-            }
-          }
+        const jobId = `legacy:${current.runId}:${evaluation.batchId ?? evaluation.at}`;
+        const correction = commitCorrection(current, evaluation, jobId);
+        if (correction.committed) {
+          scheduleDirectorProgress();
+          return;
         }
         // Bounded correction could not be added: persist the honest incomplete
         // evaluation and hold the run instead of claiming terminal success.
@@ -2617,7 +2659,7 @@ export default function workflowExtension(
                 : `integrated evaluation incomplete: ${evaluation.gaps
                     .slice(0, 3)
                     .map((gap) => `${gap.criterionId}:${gap.outcome}`)
-                    .join(", ")}; ${plan?.reason ?? "no corrective action"}`,
+                    .join(", ")}; ${correction.reason}`,
           },
           at,
         });

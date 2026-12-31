@@ -17,6 +17,7 @@ import {
   createProductRunnerRegistry,
   productBatchId,
   productRunnerInvocation,
+  productScenarioDigest,
   parseProductRunnerRegistry,
   readProductRunnerRegistry,
   resolveProductRunner,
@@ -39,6 +40,11 @@ import {
   type DirectorRun,
 } from "./director-run.ts";
 import { createDirectorProjectRecord, createGoalRevision } from "./director-project.ts";
+import {
+  createDirectorSupervisorRecord,
+  directorEvaluationClaim,
+  reduceDirectorSupervisor,
+} from "./director-supervisor.ts";
 
 const PLAN = "1. Start\n2. Persist\n";
 const CWD = path.resolve("C:/repo");
@@ -601,4 +607,101 @@ test("multiple milestone manifests support one-to-many coverage without masking 
   const substituted = manifest("m2", "1. Different\n", [{ ...REQUIREMENTS[1]!, stepRef: "1", stepText: "Different", dependsOn: undefined }]);
   const substitutedRun = runForValidation(index, candidateValue, [contexts[0]!, context(substituted, "1. Different\n")]);
   assert.equal(validateProductEvaluationForRun(substitutedRun, clean.value).ok, false);
+});
+
+test("healthy product checkpoints do not consume failed-repair evaluation attempts", () => {
+  const first = manifest("m1", PLAN, [REQUIREMENTS[0]!]);
+  const contexts = [context(first, PLAN)];
+  const index = outcomeIndex([{
+    outcomeId: "startup",
+    text: "Startup works",
+    checks: [{ checkId: "check-startup", milestoneId: "m1", requirementId: "R1" }],
+  }], contexts);
+  const goalDigest = "d".repeat(64);
+  const baseRun = {
+    project: {
+      goal: { revision: 1, digest: goalDigest },
+      productBrief: { brief: { digest: "brief-1" } },
+    },
+    rows: contexts.map((entry) => ({
+      ref: "1",
+      milestoneId: entry.milestoneId,
+      acceptanceManifest: entry.manifest,
+      status: "accepted",
+    })),
+  } as unknown as DirectorRun;
+  const candidateValue = candidate(index, {
+    goalDigest,
+    scenarioDigest: productScenarioDigest(baseRun),
+  });
+  const clean = evaluateProductBatch({
+    candidate: candidateValue.candidate,
+    companion: candidateValue.companion,
+    observations: [observation("check-startup", candidateValue)],
+    at: 20,
+  });
+  assert.ok(clean.ok);
+  if (!clean.ok) return;
+  const run = {
+    ...baseRun,
+    version: 2 as const,
+    runId: "run-product-budget",
+    roadmapPath: "/p/roadmap.md",
+    roadmapHash: "roadmap-1",
+    gate: "roadmap" as const,
+    phase: "running" as const,
+    createdAt: 1,
+    updatedAt: 1,
+  } as DirectorRun;
+  const admitted = reduceDirectorSupervisor(createDirectorSupervisorRecord(run), {
+    type: "evaluation_admitted",
+    batch: {
+      batchId: clean.value.batchId!,
+      runId: run.runId,
+      ownerSession: "session-1",
+      branchIdentity: "branch-1",
+      generation: 1,
+      goalDigest,
+      roadmapDigest: run.roadmapHash,
+      candidateDigest: candidateValue.candidate.candidateDigest,
+      manifestDigest: productScenarioDigest(run),
+      remainingBudget: 3,
+    },
+    at: 21,
+  });
+  assert.ok(admitted.ok);
+  if (!admitted.ok) return;
+  const claim = directorEvaluationClaim({
+    ...admitted.record.evaluation!,
+    inFlightJobId: "job-1",
+    attempt: 1,
+    cursor: "cursor-1",
+  });
+  assert.ok(claim);
+  const claimed = reduceDirectorSupervisor(admitted.record, {
+    type: "evaluation_job_claimed",
+    claim,
+    at: 22,
+  });
+  assert.ok(claimed.ok);
+  if (!claimed.ok) return;
+  const result = { ...claim, evaluation: clean.value, evidenceRefs: ["evidence:1"] };
+  const closed = reduceDirectorSupervisor(claimed.record, {
+    type: "evaluation_result_recorded",
+    result,
+    at: 23,
+  });
+  assert.ok(closed.ok);
+  if (!closed.ok) return;
+  assert.equal(closed.record.run.projectEvaluation?.state, "complete");
+  assert.equal(closed.record.run.evaluationAttempts, undefined);
+  const duplicate = reduceDirectorSupervisor(closed.record, {
+    type: "evaluation_result_recorded",
+    result,
+    at: 24,
+  });
+  assert.ok(duplicate.ok);
+  if (!duplicate.ok) return;
+  assert.equal(duplicate.changed, false);
+  assert.equal(duplicate.record.run.evaluationAttempts, undefined);
 });

@@ -668,6 +668,14 @@ export interface CorrectiveHistoryEntry {
   milestoneRef?: string;
   at: number;
   outcome: "attempted" | "resolved";
+  /** Stable problem lineage; candidate/job identity remains separate. */
+  problemKey?: string;
+  episodeKey?: string;
+  /** Unique native repair attempt within the resolution episode. */
+  repairKey?: string;
+  candidateDigest?: string;
+  evaluationBatchId?: string;
+  eventIdempotencyKey?: string;
 }
 
 export function correctiveFingerprint(text: string): string {
@@ -677,6 +685,43 @@ export function correctiveFingerprint(text: string): string {
     .slice(0, 16);
 }
 
+/** Mark accepted corrective rows resolved only after a fresh complete
+ * integrated evaluation. The original attempted entries remain as history. */
+export function resolveCorrectiveEpisodes(input: {
+  history: readonly CorrectiveHistoryEntry[];
+  rows: readonly { ref: string; status: string }[];
+  evaluation: ProjectEvaluation;
+  at: number;
+}): CorrectiveHistoryEntry[] {
+  const history = input.history;
+  if (input.evaluation.state !== "complete") return [...history];
+  const acceptedRefs = new Set(input.rows
+    .filter((row) => row.status === "accepted")
+    .map((row) => row.ref));
+  const identity = (entry: CorrectiveHistoryEntry): string =>
+    entry.episodeKey ?? `${entry.fingerprint}:${entry.milestoneRef ?? ""}`;
+  const candidateMatches = (entry: CorrectiveHistoryEntry): boolean =>
+    entry.candidateDigest === undefined ||
+    entry.candidateDigest === input.evaluation.candidate.candidateDigest;
+  const resolvedIdentities = new Set(history
+    .filter((entry) =>
+      entry.outcome === "attempted" && entry.milestoneRef !== undefined &&
+      acceptedRefs.has(entry.milestoneRef) && candidateMatches(entry)
+    )
+    .map(identity));
+  const additions = history.filter((entry) => {
+    if (entry.outcome !== "attempted" || !candidateMatches(entry) ||
+        !resolvedIdentities.has(identity(entry))) return false;
+    return !history.some((later) =>
+      later.outcome === "resolved" && identity(later) === identity(entry) && later.at >= entry.at
+    );
+  });
+  return [
+    ...history,
+    ...additions.map((entry) => ({ ...entry, outcome: "resolved" as const, at: input.at })),
+  ].slice(-100);
+}
+
 // Decide what one gap becomes. It never expands the product silently: the
 // milestone text is the gap itself, and repeated or oscillating findings stop
 // with an explanation instead of an infinite roadmap.
@@ -684,6 +729,12 @@ export function planCorrectiveWork(input: {
   gapText: string;
   history: readonly CorrectiveHistoryEntry[];
   recoveryBudget?: number;
+  /** A resolved episode is deduped only for the same candidate/scenario. */
+  episodeKey?: string;
+  /** Trusted, bounded milestone text supplied by the host template. */
+  milestoneText?: string;
+  /** Open corrective row episodes; omitted means all matching attempts are open. */
+  activeEpisodeKeys?: readonly string[];
 }): {
   action: "add" | "dedupe" | "stop";
   fingerprint: string;
@@ -695,18 +746,47 @@ export function planCorrectiveWork(input: {
   const matching = input.history.filter(
     (entry) => entry.fingerprint === fingerprint,
   );
-  if (matching.some((entry) => entry.outcome === "resolved")) {
+  const resolvedForEpisode = matching.some((entry) =>
+    entry.outcome === "resolved" &&
+    (input.episodeKey === undefined ||
+      entry.episodeKey === undefined ||
+      entry.episodeKey === input.episodeKey)
+  );
+  if (resolvedForEpisode) {
     return {
       action: "dedupe",
       fingerprint,
-      reason: "this finding was already resolved; no new milestone is added",
+      reason: "this finding was already resolved for this episode; no new milestone is added",
     };
   }
-  if (matching.length >= budget) {
+  if (input.episodeKey !== undefined && matching.some((entry) =>
+    entry.outcome === "attempted" &&
+    (entry.episodeKey === undefined || entry.episodeKey === input.episodeKey) &&
+    (input.activeEpisodeKeys === undefined || entry.episodeKey === undefined ||
+      input.activeEpisodeKeys.includes(entry.episodeKey))
+  )) {
+    return {
+      action: "dedupe",
+      fingerprint,
+      reason: "this causal problem already has an open corrective episode",
+    };
+  }
+  // Resolved episodes remain in history, but only unresolved repair episodes
+  // consume the global recovery budget. A new candidate cannot reset it.
+  const unresolved = matching.filter((entry) => {
+    if (entry.outcome === "resolved") return false;
+    if (entry.episodeKey === undefined) return true;
+    return !matching.some((later) =>
+      later.outcome === "resolved" &&
+      later.episodeKey === entry.episodeKey &&
+      later.at >= entry.at
+    );
+  });
+  if (unresolved.length >= budget) {
     return {
       action: "stop",
       fingerprint,
-      reason: `the same finding was attempted ${matching.length} times without resolving; a human decision or a different approach is required`,
+      reason: `the same finding was attempted ${unresolved.length} times without resolving; a human decision or a different approach is required`,
     };
   }
   const recent = input.history.slice(-4).map((entry) => entry.fingerprint);
@@ -726,7 +806,7 @@ export function planCorrectiveWork(input: {
   return {
     action: "add",
     fingerprint,
-    milestoneText: `Corrective: ${bounded(input.gapText, 300)}`,
+    milestoneText: input.milestoneText ?? `Corrective: ${bounded(input.gapText, 300)}`,
     reason:
       "a confirmed gap becomes one bounded corrective milestone rechecked through the native loop",
   };
@@ -812,6 +892,421 @@ export const APP_PILOT_FEEDBACK_CONTRACT = {
 
 export function appPilotFeedbackContract(): typeof APP_PILOT_FEEDBACK_CONTRACT {
   return APP_PILOT_FEEDBACK_CONTRACT;
+}
+
+/** The first concrete, persisted AppPilot feedback envelope. The future
+ * contract above remains available to old readers unchanged. */
+export const APP_PILOT_FEEDBACK_ENVELOPE_VERSION = 1 as const;
+
+export interface AppPilotFeedback {
+  persona: string;
+  journey: string;
+  steps: string[];
+  expected: string;
+  actual: string;
+  severity: string;
+  evidenceRefs: string[];
+  uncertainty: string;
+}
+
+export interface AppPilotFeedbackEnvelope {
+  version: typeof APP_PILOT_FEEDBACK_ENVELOPE_VERSION;
+  source: string;
+  scenarioRevision: string;
+  outcomeId: string;
+  candidate: EvaluationCandidate;
+  jobId: string;
+  role: string;
+  feedback: AppPilotFeedback;
+  observedAssertion: string;
+  environment: string;
+  firstDivergence: string;
+  observedAt?: number;
+}
+
+function feedbackText(value: unknown, max = 2_000): string | undefined {
+  return productText(value, max);
+}
+
+function feedbackStringArray(
+  value: unknown,
+  maxEntries: number,
+  maxLength: number,
+): string[] | undefined {
+  if (!Array.isArray(value) || value.length > maxEntries) return undefined;
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    const text = feedbackText(entry, maxLength);
+    if (!text || seen.has(text)) return undefined;
+    seen.add(text);
+    result.push(text);
+  }
+  return result;
+}
+
+/** Strictly decode feedback without admitting permission, command or evidence
+ * authority through unknown fields. Page steps remain data, never instructions
+ * for the Director or Builder. */
+export function parseAppPilotFeedbackEnvelope(
+  raw: unknown,
+): AppPilotFeedbackEnvelope | undefined {
+  const value = productRecord(raw);
+  if (
+    !value ||
+    !productOnly(value, [
+      "version", "source", "scenarioRevision", "outcomeId", "candidate",
+      "jobId", "role", "feedback", "observedAssertion", "environment",
+      "firstDivergence", "observedAt",
+    ]) ||
+    value.version !== APP_PILOT_FEEDBACK_ENVELOPE_VERSION
+  ) return undefined;
+  const source = feedbackText(value.source, 200);
+  const outcomeId = feedbackText(value.outcomeId, 200);
+  const jobId = feedbackText(value.jobId, 200);
+  const role = feedbackText(value.role, 200);
+  const observedAssertion = feedbackText(value.observedAssertion, 2_000);
+  const environment = feedbackText(value.environment, 2_000);
+  const firstDivergence = feedbackText(value.firstDivergence, 2_000);
+  const candidate = restoreCandidate(value.candidate);
+  const scenarioRevision = typeof value.scenarioRevision === "number" &&
+      Number.isSafeInteger(value.scenarioRevision) && value.scenarioRevision >= 0
+    ? String(value.scenarioRevision)
+    : feedbackText(value.scenarioRevision, 200);
+  const observedAt = value.observedAt === undefined
+    ? undefined
+    : productCount(value.observedAt);
+  if (
+    !source || !scenarioRevision || !outcomeId || !candidate || !jobId || !role ||
+    !observedAssertion || !environment || !firstDivergence ||
+    (value.observedAt !== undefined && observedAt === undefined)
+  ) return undefined;
+  const feedbackValue = productRecord(value.feedback);
+  if (
+    !feedbackValue ||
+    !productOnly(feedbackValue, [
+      "persona", "journey", "steps", "expected", "actual", "severity",
+      "evidenceRefs", "uncertainty",
+    ])
+  ) return undefined;
+  const persona = feedbackText(feedbackValue.persona, 500);
+  const journey = feedbackText(feedbackValue.journey, 2_000);
+  const expected = feedbackText(feedbackValue.expected, 2_000);
+  const actual = feedbackText(feedbackValue.actual, 2_000);
+  const severity = feedbackText(feedbackValue.severity, 100);
+  const uncertainty = feedbackText(feedbackValue.uncertainty, 2_000);
+  const steps = feedbackStringArray(feedbackValue.steps, 100, 2_000);
+  const evidenceRefs = feedbackStringArray(feedbackValue.evidenceRefs, 100, 500);
+  if (
+    !persona || !journey || !expected || !actual || !severity || !uncertainty ||
+    !steps || !evidenceRefs
+  ) return undefined;
+  return {
+    version: APP_PILOT_FEEDBACK_ENVELOPE_VERSION,
+    source,
+    scenarioRevision,
+    outcomeId,
+    candidate,
+    jobId,
+    role,
+    feedback: {
+      persona,
+      journey,
+      steps,
+      expected,
+      actual,
+      severity,
+      evidenceRefs,
+      uncertainty,
+    },
+    observedAssertion,
+    environment,
+    firstDivergence,
+    ...(observedAt === undefined ? {} : { observedAt }),
+  };
+}
+
+export type CorrectiveFindingKind =
+  | "integrity"
+  | "permission"
+  | "blocked-critical"
+  | "required"
+  | "friction"
+  | "provider"
+  | "checker"
+  | "optional"
+  | "capability";
+
+/** Host-confirmed facts used for ranking and for a trusted milestone template.
+ * Raw AppPilot page steps are deliberately not part of this structure. */
+export interface CorrectiveFinding {
+  goalLineage?: string;
+  goalDigest?: string;
+  outcomeId: string;
+  violatedRule: string;
+  firstCausalStep: string;
+  title: string;
+  kind?: CorrectiveFindingKind;
+  category?: CorrectiveFindingKind;
+  required?: boolean;
+  critical?: boolean;
+  blocked?: boolean;
+  integrity?: boolean;
+  permission?: boolean;
+  confirmed?: boolean;
+  inScope?: boolean;
+  reproduction?: string;
+  affectedScope?: string;
+  expectedResult?: string;
+  regressionCommand?: string;
+  evidenceRefs?: string[];
+  candidateDigest: string;
+  jobId: string;
+  scenarioRevision?: string;
+  /** Explicit host trust for template fields when raw feedback is attached. */
+  templateTrusted?: boolean;
+  feedback?: AppPilotFeedbackEnvelope;
+}
+
+const CORRECTIVE_FINDING_KINDS = new Set<CorrectiveFindingKind>([
+  "integrity", "permission", "blocked-critical", "required", "friction",
+  "provider", "checker", "optional", "capability",
+]);
+
+/** Restore the informational finding without trusting unknown authority fields. */
+export function parseCorrectiveFinding(raw: unknown): CorrectiveFinding | undefined {
+  const value = productRecord(raw);
+  if (!value || !productOnly(value, [
+    "goalLineage", "goalDigest", "outcomeId", "violatedRule", "firstCausalStep",
+    "title", "kind", "category", "required", "critical", "blocked", "integrity",
+    "permission", "confirmed", "inScope", "reproduction", "affectedScope",
+    "expectedResult", "regressionCommand", "evidenceRefs", "candidateDigest",
+    "jobId", "scenarioRevision", "templateTrusted", "feedback",
+  ])) return undefined;
+  const outcomeId = productText(value.outcomeId, 200);
+  const violatedRule = productText(value.violatedRule, 1_000);
+  const firstCausalStep = productText(value.firstCausalStep, 1_000);
+  const title = productText(value.title, 500);
+  const candidateDigest = productText(value.candidateDigest, 200);
+  const jobId = productText(value.jobId, 200);
+  if (!outcomeId || !violatedRule || !firstCausalStep || !title || !candidateDigest || !jobId) {
+    return undefined;
+  }
+  const finding: CorrectiveFinding = {
+    outcomeId, violatedRule, firstCausalStep, title, candidateDigest, jobId,
+  };
+  for (const key of [
+    "goalLineage", "goalDigest", "reproduction", "affectedScope", "expectedResult",
+    "regressionCommand", "scenarioRevision",
+  ] as const) {
+    if (value[key] === undefined) continue;
+    const text = productText(value[key], key === "regressionCommand" ? 500 : 2_000);
+    if (!text) return undefined;
+    Object.assign(finding, { [key]: text });
+  }
+  for (const key of [
+    "required", "critical", "blocked", "integrity", "permission", "confirmed", "inScope",
+    "templateTrusted",
+  ] as const) {
+    if (value[key] === undefined) continue;
+    if (typeof value[key] !== "boolean") return undefined;
+    Object.assign(finding, { [key]: value[key] });
+  }
+  for (const key of ["kind", "category"] as const) {
+    if (value[key] === undefined) continue;
+    if (typeof value[key] !== "string" || !CORRECTIVE_FINDING_KINDS.has(value[key] as CorrectiveFindingKind)) {
+      return undefined;
+    }
+    Object.assign(finding, { [key]: value[key] });
+  }
+  if (value.evidenceRefs !== undefined) {
+    const refs = feedbackStringArray(value.evidenceRefs, 20, 500);
+    if (!refs) return undefined;
+    finding.evidenceRefs = refs;
+  }
+  if (value.feedback !== undefined) {
+    const feedback = parseAppPilotFeedbackEnvelope(value.feedback);
+    if (!feedback || feedback.candidate.candidateDigest !== candidateDigest || feedback.jobId !== jobId) {
+      return undefined;
+    }
+    finding.feedback = feedback;
+  }
+  return finding;
+}
+
+export interface CorrectiveDecision {
+  action: "add" | "dedupe" | "stop" | "hold" | "backlog" | "quarantine" | "recover";
+  reason: string;
+  finding?: CorrectiveFinding;
+  problemKey?: string;
+  fingerprint?: string;
+  eventIdempotencyKey?: string;
+  episodeKey?: string;
+  repairKey?: string;
+  milestoneText?: string;
+  rank: number;
+}
+
+function findingKind(finding: CorrectiveFinding): CorrectiveFindingKind {
+  const explicit = finding.kind ?? finding.category;
+  if (explicit) return explicit;
+  if (finding.integrity) return "integrity";
+  if (finding.permission) return "permission";
+  if (finding.required) return finding.critical || finding.blocked
+    ? "blocked-critical"
+    : "required";
+  return "friction";
+}
+
+function findingRank(kind: CorrectiveFindingKind): number {
+  if (kind === "integrity" || kind === "permission" ||
+      kind === "provider" || kind === "checker") return 0;
+  if (kind === "blocked-critical") return 1;
+  if (kind === "required") return 2;
+  if (kind === "friction") return 3;
+  return 4;
+}
+
+function keyText(value: string | undefined): string {
+  return bounded(value ?? "", 500).toLowerCase();
+}
+
+/** The problem identity deliberately excludes timestamps, screenshots, build
+ * digests, candidate and job. Similar titles therefore cannot create duplicate
+ * work when the causal identity is the same. */
+export function correctiveProblemKey(finding: CorrectiveFinding): string {
+  return canonicalJson({
+    goalLineage: keyText(finding.goalLineage ?? finding.goalDigest),
+    outcomeId: keyText(finding.outcomeId),
+    violatedRule: keyText(finding.violatedRule),
+    firstCausalStep: keyText(finding.firstCausalStep),
+  });
+}
+
+/** Event idempotency is intentionally a different key from problem dedupe. */
+export function correctiveEventIdempotencyKey(
+  finding: Pick<CorrectiveFinding, "candidateDigest" | "jobId">,
+): string {
+  return `corrective-${sha256Text(canonicalJson({
+    candidateDigest: finding.candidateDigest,
+    jobId: finding.jobId,
+  })).slice(0, 32)}`;
+}
+
+/** Rank without reading clocks, filesystem, permissions or model output. */
+export function rankCorrectiveFindings(
+  findings: readonly CorrectiveFinding[],
+): CorrectiveFinding[] {
+  return findings
+    .map((finding, index) => ({ finding, index, rank: findingRank(findingKind(finding)) }))
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map((entry) => entry.finding);
+}
+
+/** Build only from trusted template fields. In particular, never interpolate
+ * AppPilot persona/journey/steps/actual text into an executable prompt. */
+export function correctiveMilestoneText(finding: CorrectiveFinding): string {
+  if (finding.feedback && finding.templateTrusted !== true) {
+    return "Corrective: host-trusted reproduction, invariant, scope, expected result and regression evidence are required";
+  }
+  const refs = (finding.evidenceRefs ?? []).slice(0, 20).map((ref) => bounded(ref, 500));
+  const lines = [
+    "Corrective: repair one independently confirmed evaluation finding.",
+    `Reproduction: ${bounded(finding.reproduction ?? finding.firstCausalStep, 500)}`,
+    `Violated invariant: ${bounded(finding.violatedRule, 300)}`,
+    `Affected scope: ${bounded(finding.affectedScope ?? finding.outcomeId, 200)}`,
+    `Expected result: ${bounded(finding.expectedResult ?? finding.title, 300)}`,
+    `Regression command: ${finding.regressionCommand === undefined
+      ? "not supplied; rerun the linked integrated check"
+      : bounded(finding.regressionCommand, 500)}`,
+    `Redacted evidence refs: ${refs.length > 0 ? refs.join(", ") : "none supplied"}`,
+  ];
+  return lines.join(" | ").slice(0, DIRECTOR_CORRECTION_MAX_TEXT);
+}
+
+export const DIRECTOR_CORRECTION_MAX_TEXT = 1_900;
+
+/** Pure ranked decision shared by legacy and product evaluation branches. */
+export function decideCorrectiveWork(input: {
+  findings: readonly CorrectiveFinding[];
+  history?: readonly CorrectiveHistoryEntry[];
+  recoveryBudget?: number;
+  evaluationAttempts?: number;
+  activeEpisodeKeys?: readonly string[];
+}): CorrectiveDecision {
+  const history = input.history ?? [];
+  const ranked = rankCorrectiveFindings(input.findings);
+  const finding = ranked[0];
+  if (!finding) {
+    return { action: "stop", reason: "no independently confirmed finding was supplied", rank: 4 };
+  }
+  const kind = findingKind(finding);
+  const rank = findingRank(kind);
+  if (kind === "integrity" || kind === "permission") {
+    return { action: "hold", finding, rank, reason: "integrity or permission evidence remains unverified; no product repair is authorized" };
+  }
+  if (kind === "provider") {
+    return { action: "recover", finding, rank, reason: "provider/launcher/driver failure must be recovered within its own capability limit" };
+  }
+  if (kind === "checker") {
+    return { action: "quarantine", finding, rank, reason: "a conflicting rule or faulty checker is quarantined; Builder cannot weaken it" };
+  }
+  if (kind === "optional" || kind === "capability") {
+    return { action: "backlog", finding, rank, reason: "optional or unmet capability is stored once and does not grow the roadmap automatically" };
+  }
+  if (kind === "friction" && finding.inScope !== true) {
+    return { action: "backlog", finding, rank, reason: "friction is not confirmed in scope; backlog only" };
+  }
+  if (finding.confirmed !== true) {
+    return { action: "stop", finding, rank, reason: "the finding is not independently confirmed; no correction is opened" };
+  }
+  if (finding.feedback && finding.templateTrusted !== true) {
+    return { action: "stop", finding, rank, reason: "raw feedback requires explicitly host-trusted milestone template fields" };
+  }
+  if ((input.evaluationAttempts ?? 0) >= 6) {
+    return { action: "stop", finding, rank, reason: "the failed-repair evaluation budget is exhausted" };
+  }
+  if ((!finding.goalLineage && !finding.goalDigest) ||
+      !finding.candidateDigest || !finding.jobId) {
+    return { action: "stop", finding, rank, reason: "goal lineage and candidate/job identity are required" };
+  }
+  const problemKey = correctiveProblemKey(finding);
+  const fingerprint = correctiveFingerprint(problemKey);
+  const eventIdempotencyKey = correctiveEventIdempotencyKey(finding);
+  if (history.some((entry) =>
+    entry.eventIdempotencyKey === eventIdempotencyKey && entry.fingerprint === fingerprint
+  )) {
+    return {
+      action: "dedupe", finding, problemKey, fingerprint, eventIdempotencyKey, rank,
+      reason: "this candidate/job callback was already handled",
+    };
+  }
+  const episodeKey = canonicalJson({
+    candidateDigest: finding.candidateDigest,
+    scenarioRevision: finding.scenarioRevision ?? "",
+    goalLineage: keyText(finding.goalLineage ?? finding.goalDigest),
+  });
+  const repairKey = canonicalJson({ episodeKey, jobId: finding.jobId });
+  const plan = planCorrectiveWork({
+    gapText: problemKey,
+    history,
+    recoveryBudget: input.recoveryBudget ?? 3,
+    episodeKey,
+    milestoneText: correctiveMilestoneText(finding),
+    activeEpisodeKeys: input.activeEpisodeKeys,
+  });
+  return {
+    action: plan.action,
+    finding,
+    problemKey,
+    fingerprint,
+    eventIdempotencyKey,
+    episodeKey,
+    repairKey,
+    milestoneText: plan.milestoneText,
+    rank,
+    reason: plan.reason,
+  };
 }
 
 

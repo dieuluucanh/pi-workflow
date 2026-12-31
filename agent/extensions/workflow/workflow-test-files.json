@@ -228,6 +228,8 @@
   "research-quality.test.ts",
   "research-return.test.ts",
   "project-evaluation.test.ts",
+  "director-correction.test.ts",
+  "receipt-journey.test.ts",
   "product-evidence.test.ts",
   "director-session-templates.test.ts",
   "director-supervisor-finalization.repro.test.ts",

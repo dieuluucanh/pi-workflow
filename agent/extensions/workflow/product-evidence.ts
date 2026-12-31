@@ -38,7 +38,8 @@ import {
   type ProductRequirementBinding,
   type ProjectEvaluation,
 } from "./project-evaluation.ts";
-import type { DirectorRun } from "./director-run.ts";
+import type { DirectorMilestone, DirectorRun } from "./director-run.ts";
+import type { DirectorMilestoneSpec } from "./director-roadmap.ts";
 
 export const PRODUCT_RUNNER_REGISTRY_VERSION = 1 as const;
 export const PRODUCT_EVIDENCE_BATCH_VERSION = 1 as const;
@@ -336,12 +337,33 @@ export function validateProductOutcomeIndex(
   return ok(parsed);
 }
 
+/** Pure M17 corrective additions are execution work, not new reviewed product
+ * obligations. A split/combine/replacement successor (or any dependent
+ * successor) stays in the reviewed roster so recovery cannot narrow coverage. */
+function isEvaluationCorrectiveSpec(run: DirectorRun, spec: DirectorMilestoneSpec): boolean {
+  if (spec.origin !== "corrective" || spec.dependsOn.length > 0) return false;
+  const log = run.roadmapLog;
+  if (!log || log.specs.some((other) => other.replacedBy?.includes(spec.id))) return false;
+  return log.revisions.some((revision) => revision.operations.some((operation) =>
+    operation.op === "add" &&
+    (operation.id === spec.id || (operation.id === undefined && operation.text === spec.text))
+  ));
+}
+
+function reviewedProductRows(run: DirectorRun): DirectorMilestone[] {
+  const specs = new Map((run.roadmapLog?.specs ?? []).map((spec) => [spec.id, spec] as const));
+  return run.rows.filter((row) => {
+    const spec = row.milestoneId === undefined ? undefined : specs.get(row.milestoneId);
+    return spec === undefined || !isEvaluationCorrectiveSpec(run, spec);
+  });
+}
+
 /** Derive a product index from the approved brief and reviewed milestone rows. */
 export function productOutcomeIndexForRun(run: DirectorRun): ProductValidation<ProductOutcomeIndex> {
   const brief = run.project?.productBrief?.brief;
   if (!brief) return no("the run has no approved product brief");
   const contexts: ProductManifestContext[] = [];
-  for (const row of run.rows) {
+  for (const row of reviewedProductRows(run)) {
     if (!row.milestoneId || !row.acceptanceManifest) {
       return no(`milestone ${row.ref} has no stable reviewed manifest binding`);
     }
@@ -379,7 +401,7 @@ export function productScenarioDigest(run: DirectorRun): string {
   const brief = run.project?.productBrief?.brief;
   return hashText(canonicalJson({
     productBrief: brief?.digest ?? null,
-    manifests: run.rows.map((row) => ({
+    manifests: reviewedProductRows(run).map((row) => ({
       milestoneId: row.milestoneId ?? null,
       planSha256: row.acceptanceManifest?.planSha256 ?? null,
       manifestDigest: row.acceptanceManifest?.digest ?? null,
@@ -402,7 +424,7 @@ export function validateProductEvaluationForRun(
     return no("product candidate is stale or belongs to another goal");
   }
   const contexts: ProductManifestContext[] = [];
-  for (const row of run.rows) {
+  for (const row of reviewedProductRows(run)) {
     if (!row.milestoneId || !row.acceptanceManifest) {
       return no(`milestone ${row.ref} is missing its reviewed manifest; product proof is unknown`);
     }
