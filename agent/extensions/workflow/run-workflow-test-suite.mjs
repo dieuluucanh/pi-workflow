@@ -26,7 +26,7 @@ function runFile(file) {
   return new Promise((resolve) => {
     const child = spawn(
       process.execPath,
-      ["--experimental-transform-types", file],
+      ["--experimental-transform-types", "--test-reporter=spec", file],
       { cwd: here, stdio: ["ignore", "pipe", "pipe"] },
     );
     let out = "";
@@ -41,7 +41,7 @@ function runFile(file) {
 
 let next = 0;
 const failures = [];
-const workers = Array.from({ length: 4 }, async () => {
+const workers = Array.from({ length: 1 }, async () => {
   for (;;) {
     const index = next++;
     if (index >= files.length) return;
