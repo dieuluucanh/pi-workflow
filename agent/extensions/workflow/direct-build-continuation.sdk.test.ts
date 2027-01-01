@@ -711,7 +711,15 @@ test(
   "real SDK: truncated calls get only the host failure follow-up, never a duplicate recovery",
   { timeout: 90_000 },
   async () => {
-    const call = fauxToolCall("write", { path: "value.txt", content: "bad" } as any);
+    // Use unique sentinels: random session IDs can contain short strings such
+    // as "bad", which must not cause a false positive in this assertion.
+    const sensitivePath = "sensitive-value.txt";
+    const sensitiveContent = "SENSITIVE_TOOL_ARGUMENT_9f27";
+    const sensitiveProse = "SENSITIVE_RESPONSE_PROSE_9f27";
+    const call = fauxToolCall("write", {
+      path: sensitivePath,
+      content: sensitiveContent,
+    } as any);
     const toolText = `write:${JSON.stringify(call.arguments)}`;
     const message = {
       ...fauxAssistantMessage(
@@ -726,7 +734,7 @@ test(
     const fixture = await bootSdkLengthFixture([
       message,
       fauxAssistantMessage("Row one done. [DONE:1]"),
-      fauxAssistantMessage("must not be requested"),
+      fauxAssistantMessage(sensitiveProse),
     ], true);
     try {
       await fixture.session.bindExtensions({ mode: "print" });
@@ -751,11 +759,14 @@ test(
         entry.customType === "workflow-build-boundary" ||
         entry.customType === "workflow-length-recovery"
       );
-      assert.doesNotMatch(
-        JSON.stringify(diagnostics),
-        /bad|value\.txt|must not be requested/,
-        "diagnostics do not persist tool arguments or response prose",
-      );
+      const serializedDiagnostics = JSON.stringify(diagnostics);
+      for (const sensitive of [sensitivePath, sensitiveContent, sensitiveProse]) {
+        assert.equal(
+          serializedDiagnostics.includes(sensitive),
+          false,
+          `diagnostics must not persist ${sensitive}`,
+        );
+      }
     } finally {
       fixture.cleanup();
     }
