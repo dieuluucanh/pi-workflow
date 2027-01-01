@@ -408,7 +408,15 @@ function main() {
       return 2;
     }
   }
-  const names = filter ?? known;
+  const publishable = known.filter(
+    (name) =>
+      readJson(path.join(EXT_DIR, name, "package.json")).private !== true,
+  );
+  const names = filter ?? publishable;
+  if (!filter && publishable.length !== known.length) {
+    const skipped = known.filter((name) => !publishable.includes(name));
+    console.log(`Skipping private package(s): ${skipped.join(", ")}\n`);
+  }
 
   console.log(`Verifying ${names.length} package(s) under agent/extensions/\n`);
   const results = [];

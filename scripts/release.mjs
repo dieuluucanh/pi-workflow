@@ -240,7 +240,7 @@ function discoverPackages() {
 }
 
 function selectPackages(all, filter) {
-  if (!filter) return all;
+  if (!filter) return all.filter((pkg) => pkg.pkg.private !== true);
   const unknown = filter.filter((f) => !all.some((p) => p.short === f));
   if (unknown.length) {
     throw new ReleaseError(
@@ -665,11 +665,12 @@ function registryVersions(name, opts) {
     );
   }
 
-  const versions = Array.isArray(payload)
-    ? payload
-    : Array.isArray(payload.versions)
-      ? payload.versions
-      : [];
+  let versions = [];
+  if (Array.isArray(payload)) {
+    versions = payload;
+  } else if (Array.isArray(payload.versions)) {
+    versions = payload.versions;
+  }
   const times =
     payload && typeof payload === "object" && !Array.isArray(payload)
       ? (payload.time ?? {})

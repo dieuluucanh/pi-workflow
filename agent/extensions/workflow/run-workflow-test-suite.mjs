@@ -41,7 +41,7 @@ function runFile(file) {
 
 let next = 0;
 const failures = [];
-const workers = Array.from({ length: 12 }, async () => {
+const workers = Array.from({ length: 4 }, async () => {
   for (;;) {
     const index = next++;
     if (index >= files.length) return;
