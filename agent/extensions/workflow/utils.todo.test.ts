@@ -394,6 +394,16 @@ test("unknown ref resolves leniently with warnings", () => {
   );
 });
 
+test("atomic todo update: empty-list positional refs create initial rows", () => {
+  const res = applyTodoUpdate([], [
+    { ref: "1", text: "First row" },
+    { ref: "2", text: "Second row" },
+  ]);
+  assert.equal(res.refused, undefined);
+  assert.deepEqual(res.items.map((item) => item.text), ["First row", "Second row"]);
+  assert.deepEqual(res.items.map((item) => item.ref), ["1", "2"]);
+});
+
 test("atomic todo update: malformed, duplicate, conflicting and stale proposals never mutate or clear work", () => {
   const items = ensureTodoLabels([
     { step: 1, text: "Create API", completed: false, id: "id-a", source: "agent" },

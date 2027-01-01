@@ -643,7 +643,10 @@ export function applyTodoUpdate(
       }
       seenRefs.add(rawRef);
       refMatch = byRef.get(rawRef.toLowerCase());
-      if (!refMatch) {
+      // An empty list has no existing refs: positional refs are creation
+      // hints for the initial batch. Once rows exist, unknown refs remain
+      // atomic refusals rather than silently deleting or adding work.
+      if (!refMatch && prev.length > 0) {
         const resolved = resolveTodoRef(prev, rawRef);
         if (!resolved.item || resolved.ambiguous) {
           return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Unknown or ambiguous explicit ref "${rawRef}"; read the list and use its numeric ref. Nothing was changed.` };

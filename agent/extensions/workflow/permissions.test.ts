@@ -297,12 +297,12 @@ test("permissions: orchestrator has the same authority as builder", () => {
   }
 });
 
-test("permissions: director is Build-equivalent, not a read-only coordinator", () => {
-  assert.equal(policyForRole("director").commandClass, "full");
-  assert.equal(policyForRole("director").canWrite, true);
+test("permissions: bound director is read-only coordination", () => {
+  assert.equal(policyForRole("director").commandClass, "read-only");
+  assert.equal(policyForRole("director").canWrite, false);
   assert.equal(
     policyForRole("director").commandClass,
-    policyForRole("orchestrator").commandClass,
+    policyForRole("explorer").commandClass,
   );
   assert.equal(resolveSessionRole({ workflowMode: "director" }), "director");
   assert.equal(

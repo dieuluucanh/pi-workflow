@@ -89,7 +89,7 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/handoff continue <decision-id>` | Reopen the execution chooser for an approved plan (e.g. after cancelling it, or after a reload) |
 | `/handoff execute <decision-id> orchestrator\|build` | Stage 2 explicitly, for headless use or after cancelling the chooser. Refused before approval, or for a changed/consumed/uncertain decision |
 | `/handoff fallback` | Present a pending PLAN review in the native questionnaire now, without changing `workflow.handoff`. The escape when the in-app review tab is blank or unusable. An approved plan uses `/handoff continue` instead |
-| `/commit` | Commit staged changes with an AI-summarized message (`-a`: stage tracked changes first). Confirmation-gated; the confirmation arms the commit exemption for that run. Refused in an Orchestrator child: the parent owns git history |
+| `/commit` | Commit staged changes with an AI-summarized message (`-a`: stage tracked changes first). Confirmation-gated; the confirmation arms the commit exemption for that run. Refused in an Orchestrator child and during a bound Director run: the owning host/operator owns git history |
 | `/commit-policy [never\|ask\|allow] [global\|project]` | View or set the commit policy (default `never`: the agent cannot `git add`/`commit`/`push` — you commit, or use `/commit`) |
 | `/write-policy [allow\|ask\|never] [global\|project]` | View or set the write permission for Default mode (default `allow`: the agent writes freely; `ask` prompts per write; `never` blocks writes — see [Write permission](#write-permission)) |
 | `/folder-policy [repo\|cwd\|parent\|any] [global\|project]` | Shared folder scope for read, write **and** commit (default `repo`: nearest `.git` root, fallback cwd). `outside ask\|block`, `grant project\|global`, `templates allow\|block`, `sensitive`, `exclude [add\|revoke\|list] <glob> [--global\|--project]` |
@@ -192,13 +192,14 @@ read-only TODOs). The Plan↔Review loop is reused verbatim and the session stay
 in Director mode. **One roadmap approval starts the run in the same session —
 there is no Orchestrator/Direct Build execution chooser.** After approval the
 run dispatches a Planner (depth 1, Plan mode) and an Orchestrator (depth 1,
-Orchestrator mode) per milestone. A bound run keeps its execution tools in
-every phase; leaving Director is refused while the run is `running`/`paused` or
-a child owns custody. `/role` and `/profile` show Director before Planner. The
+Orchestrator mode) per milestone. Once a run is bound, it keeps only bounded
+read-only inspection and the registered `director_*` controls; model-driven
+shell, file writes, Explorer and unmanaged third-party tools are denied.
+Leaving Director is refused while the run is `running`/`paused` or a child
+owns custody. `/role` and `/profile` show Director before Planner. The
 Director is not a child session: the human's session is the root, and worktree
-depth is capped at 2. It keeps the full Build-equivalent surface and
-`/commit`, plus thirteen `director_*` tools; accepted-row auto-commit stays
-Orchestrator-only. A nested Orchestrator never touches Git. The deferred
+depth is capped at 2. `/commit` is unavailable during a bound run;
+accepted-row auto-commit stays Orchestrator-only. A nested Orchestrator never touches Git. The deferred
 `DirectorCommitRequest` bridge is **inactive**: `director_accept` records
 verified completion and does not stage or commit, and a legacy request payload
 is ignored with a bounded typed note.
@@ -616,7 +617,7 @@ rows it already understands.
 
 #### Contribution compatibility
 
-| Capability | 0.17.5 (previous npm release) | 0.14.0 milestone | 0.21.0 (this release; additions since 0.17.5) |
+| Capability | 0.21.0 (previous npm release) | 0.14.0 milestone | 0.22.0 (this release; additions since 0.21.0) |
 | --- | --- | --- | --- |
 | `action.group` / `placement` | absent; extra fields are ignored | absent | published (`inline` + `menu`) |
 | `kind: "mode-choice"` / slot | absent; older host drops the unknown kind | absent | published; four choices, same-owner `actionRef` |
@@ -624,7 +625,7 @@ rows it already understands.
 | Review controls | standalone action/status only | `/review pause\|resume\|abort` status hints | inline Pause/Resume + Abort group |
 | Child status | `orchestrator-child` status row | same | removed; `workflow-orchestrator` line only |
 
-This package is **0.21.0**; the previous npm release was **0.17.5**.
+This package is **0.22.0**; the previous npm release was **0.21.0**.
 The intervening changelog versions are development milestones, not separate
 published artifacts. Hosts supporting groups and mode choices consume these
 additions additively; older hosts keep supported rows. Publishing Workflow does
@@ -1139,7 +1140,7 @@ kickoff, no unbound-notes section in the mission, no note-to-row binding. The
 number of plan steps is the model's call (one step per row), never a heuristic
 over the file, so a long plan cannot produce a false step-count warning.
 
-**Which build runs the loop.** Workflow **0.21.0** includes the loop, whether
+**Which build runs the loop.** Workflow **0.22.0** includes the loop, whether
 loaded from npm or a checkout. A packaged Pi Desktop uses its own pinned bundle,
 so it gains the loop only after that artifact is updated. Re-pinning and Desktop
 acceptance are separate release steps, not established by publishing this package.
@@ -1523,7 +1524,7 @@ these paths.
 | Apply | `setEditorText` with an expected-buffer check | CAS apply on the exact draft revision + idempotent receipt |
 | Old host / old extension | — | Additive fallback: text/status only, `attachmentAware: false` |
 
-**Tested versions.** This release is Workflow **0.21.0** against Pi SDK
+**Tested versions.** This release is Workflow **0.22.0** against Pi SDK
 **1.5.0**. The composer-transform handshake is verified against unmodified SDK
 1.5, and automated suites are listed under [Development](#development) and in
 W `docs/`. Pi Desktop's bundled version is independent; this release does not
@@ -1635,7 +1636,7 @@ Exclusions and sensitive files apply to commits too: `git add <sensitive|exclude
 | --- | --- |
 | `never` (default) | `git add` / `git commit` / `git push` are blocked with a policy reason that tells the model to leave changes uncommitted for review |
 | `ask` | The agent may commit; every `git commit` / `git push` pops an Allow once / Deny dialog (headless sessions fail closed). `git add` stays free — staging alone pollutes nothing |
-| `allow` | **Automatic per-step commits.** While a plan has open (pending/in-progress) steps the extension itself makes exactly **one commit per completed step** (at the `workflow_todo` completion boundary, before the model starts the next step; subject `step N: <step text>`), and the model cannot run `git add`/`commit`/`push` at all. Once every row is completed or cancelled the list no longer owns commit timing and the model may commit as before. `/commit` always works |
+| `allow` | **Automatic per-step commits.** While a plan has open (pending/in-progress) steps the extension itself makes exactly **one commit per completed step** (at the `workflow_todo` completion boundary, before the model starts the next step; subject `step N: <step text>`), and the model cannot run `git add`/`commit`/`push` at all. Once every row is completed or cancelled the list no longer owns commit timing and the model may commit as before. `/commit` works outside a bound Director run |
 
 The status line always shows the active policy (`▶ build 2/5 · commits:never`), so you can see at a glance what the agent may do to history.
 
@@ -1643,7 +1644,7 @@ The status line always shows the active policy (`▶ build 2/5 · commits:never`
 
 ### `/commit` under any policy
 
-`/commit` works under `never` and `allow`-during-a-plan because it is the user's own request. The flow is multi-turn (read the staged diff → confirm the message in a questionnaire → commit), so the exemption is **armed at the user's confirmation**, not when the flow starts:
+`/commit` works under `never` and `allow`-during-a-plan because it is the user's own request, except during a bound Director run where it is refused. The flow is multi-turn (read the staged diff → confirm the message in a questionnaire → commit), so the exemption is **armed at the user's confirmation**, not when the flow starts:
 
 - `/commit` records a *pending flow* and injects its agent turn. Nothing is exempted yet.
 - When the confirmation questionnaire is answered **positively** (✅ Commit, or a custom message), the extension arms a scoped *commit authorization*. Choosing ❌ Cancel clears the flow and arms nothing.

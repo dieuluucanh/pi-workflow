@@ -2,11 +2,17 @@
 
 All notable changes to this package are documented in this file.
 
-## [Unreleased]
+## [0.22.0] - 2027-01-01
+
+Published **2027-01-01**: **0.22.0**, the first npm release after **0.21.0**.
+The `Unreleased` sections below are development milestones included in this
+release, not separately published versions. They cover Director mode and
+session worktrees, execution recovery, Shell Guarantee V2, provider health,
+and Direct Build/Orchestrator reliability.
 
 - Workflow execution/recovery: typed execution observations, side-effect-free task projection, bounded versioned recovery state, pure incident/decision policy with observe comparisons, structured host-owned decision runtime wired into Direct Build pause/replies, targeted deduplicated recovery context, Orchestrator child→parent recovery bridge (warm repair/fresh retry matrix), explicit-coverage evidence scanner and matched execution performance adapters. Default `advise` mode; see `EXECUTION-RECOVERY.md` and `EXECUTION-RECOVERY-REPORT.md`.
 
-- **Direct Build output-limit recovery (Unreleased).** Fresh zero-tool responses that hit a known output cap can receive one bounded, small-edit recovery per active row and approved scope. Reliable usage, context headroom, ownership, queued-input, verification, and host-outcome guards remain authoritative; truncated calls and uncertain marker writes never trigger a retry. A durable branch-local latch survives reloads without auto-starting, rewind/fork tombstones block stale replay, and length recovery has separate diagnostics and shell-recovery accounting. Pause notices and explicit resume guidance explain the cutoff and remaining work. Set `workflow.lengthRecovery.automatic` to `false` to retain diagnostics and manual guidance while disabling only the automatic path.
+- **Direct Build output-limit recovery.** Fresh zero-tool responses that hit a known output cap can receive one bounded, small-edit recovery per active row and approved scope. Reliable usage, context headroom, ownership, queued-input, verification, and host-outcome guards remain authoritative; truncated calls and uncertain marker writes never trigger a retry. A durable branch-local latch survives reloads without auto-starting, rewind/fork tombstones block stale replay, and length recovery has separate diagnostics and shell-recovery accounting. Pause notices and explicit resume guidance explain the cutoff and remaining work. Set `workflow.lengthRecovery.automatic` to `false` to retain diagnostics and manual guidance while disabling only the automatic path.
 
 ### Fixed
 
@@ -31,7 +37,13 @@ All notable changes to this package are documented in this file.
 - The per-step auto-commit checks the real repository (`git status` at the repo root) instead of the shadow checkpoint repo, whose HEAD is refreshed every turn and made pre-existing uncommitted work look clean; `git add -A`/`git commit` run at the same repo root the status was read from.
 - The `allow` refusal distinguishes the Orchestrator parent (accepted rows are committed by the parent) from Build, and no longer tells the model to mark an already-completed step done.
 
-## Unreleased — Supervisor hardening (2026-12-13)
+### M19 execution integrity and release repairs (2026-12-29)
+
+- **Bound Director execution is contained.** A bound run keeps bounded read-only inspection, questions and registered Director controls; model-driven shell, file writes, Explorer and unmanaged third-party tools are denied, and `/commit` is unavailable while the run is bound. Authoring retains Plan's authority.
+- **Planner acceptance manifests are Planner-only.** Exact reviewed plan bytes, roster text, checks and dependencies are validated before Builder launch and row acceptance; the compatibility baseline now records the additive tool without leaking it into Build.
+- **Atomic TODO updates preserve initial work.** Malformed, duplicate, conflicting and unknown-ref updates refuse without changing the list. Empty-list positional refs still create the initial rows, while a validated empty array remains an explicit clear. Director nested-review integration and SDK regression suites are included in the release test inventory.
+
+### Supervisor hardening (2026-12-13)
 
 - **Exact native proof.** A `run_end` now carries the host-generated native
   roster (`nativeProof`), and the parent cross-checks it against the roster it
@@ -57,7 +69,7 @@ All notable changes to this package are documented in this file.
   of one active operation, one pending decision and one hold, plus the single
   acceptance and custody-release gates used by the runtime.
 
-## Unreleased — Reload-safe Director recovery (2026-12-13)
+### Reload-safe Director recovery (2026-12-13)
 
 - **A persisted failed review is no longer a deadlock.** After a reload, a
   `plan_ready` row with a failed verdict had no legal verb: `delegate-review`
@@ -81,7 +93,7 @@ All notable changes to this package are documented in this file.
   against the cap, the active reviewer route/model and the row round cap; no
   new policy block was added.
 
-## Unreleased — Director situation channel and failure recovery (2026-12-12)
+### Director situation channel and failure recovery (2026-12-12)
 
 - **One situation brief per stuck row.** `director-recovery.ts` projects the
 expected cause, identity, remaining budget, legal actions and next expected
@@ -101,7 +113,7 @@ inherits the host reopen/readmit path.
 - **Worktree nodes persist a bounded failure** at terminal release, and the
 nested topology publishes it to ancestors that cannot run their own model.
 
-## Unreleased — Director failure pause and session resume (2026-12-11)
+### Director failure pause and session resume (2026-12-11)
 
 - **A resumable child failure is now a durable pause.** Quota/auth/model,
   stale-host-bundle and no-report failures keep the warm child and its custody,
@@ -129,7 +141,7 @@ nested topology publishes it to ancestors that cannot run their own model.
 - **New `workflow.director.providerRetries`** (0–2, default 1) for the Director
   child's SDK same-model retries.
 
-## Unreleased — Director tree pause scoping and root Esc pause (2026-12-11)
+### Director tree pause scoping and root Esc pause (2026-12-11)
 
 - **A child pause is a subtree pause, not the Director-wide pause.** The
   overlay's `p` on the direct child acquires a `subtree` scope anchored at that
@@ -155,7 +167,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   tests; README, `docs/director.md`, `docs/session-worktree.md` and the package
   `files`/test inventory.
 
-## Unreleased — Director review routing: roadmap review and child delegation (2026-12-11)
+### Director review routing: roadmap review and child delegation (2026-12-11)
 
 - **`/director review` is roadmap-only and writable.** It reviews
   `run.roadmapPath` (or the authoring roadmap) through the normal writable
@@ -177,7 +189,7 @@ nested topology publishes it to ancestors that cannot run their own model.
 - **Tests/docs:** command/tool schema, review-owner-control and director-review
   routing tests; README, `docs/director.md` and the routing verification note.
 
-## Unreleased — Review idle clock, profile-aware recovery, Director liveness (2026-12-11)
+### Review idle clock, profile-aware recovery, Director liveness (2026-12-11)
 
 - **Idle clock is event-driven.** `workflow.reviewMode.idleTimeoutMs` now renews
   on every reviewer event and is suppressed while a `review_bash` tool is in
@@ -197,7 +209,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   The deferred Director live model/profile switch is a separate plan, not
   shipped here.
 
-## Unreleased — Director stall recovery: activity bounds, not attempt deadlines (2026-12-10)
+### Director stall recovery: activity bounds, not attempt deadlines (2026-12-10)
 
 - **No wall-clock attempt deadline.** `workflow.director.plannerTimeoutMs` and
   `orchestratorTimeoutMs` are inert in existing files; `workflow.director.stallTimeoutMs`
@@ -242,7 +254,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   `docs/session-worktree.md` and the new verification record are updated. Live
   terminal/provider checks are NOT RUN.
 
-## Unreleased — Director worktree overlay and compact-view corrections (2026-12-10)
+### Director worktree overlay and compact-view corrections (2026-12-10)
 
 - **Pinned compact view:** the root, this instance's current direct child, the
   non-root view row when the runtime tree is empty, and only live nested rows
@@ -263,7 +275,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   shipped keys and the truthful `/worktree status` surface. Live
   terminal/provider checks are NOT RUN.
 
-## Unreleased — Director interaction caps removed (2026-12-10)
+### Director interaction caps removed (2026-12-10)
 
 - **Behavior:** Director no longer enforces per-milestone ceilings on Planner or
   Orchestrator launches, Planner question batches, warm Planner feedback rounds,
@@ -301,7 +313,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   memory-only stop. `orchestrator-attempt-cap-integration` and
   `review-negotiation` run unchanged. Live terminal/provider checks are NOT RUN.
 
-## Unreleased — Director nested custody across loader evaluations (2026-12-10)
+### Director nested custody across loader evaluations (2026-12-10)
 
 - **Fix (critical):** the Director's nested-run reader and child cleanup no
   longer live in module-local maps. They live on the lease already stamped on
@@ -335,7 +347,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   A Director continuity clock/scheduler seam (`WorkflowExtensionDeps`) keeps the
   30 s nudge deterministically testable.
 
-## Unreleased — Review recovery, exact re-review and shell deadlines (2026-12-10)
+### Review recovery, exact re-review and shell deadlines (2026-12-10)
 
 - **Fix (review outcomes):** a review that cannot produce a verdict is typed
   `failed` with a bounded `ReviewFailure` (provider/timeout/stalled/bootstrap/
@@ -372,7 +384,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   3 native timeouts and resets on a new user prompt or `/shell-guard reset`.
   The row-level Orchestrator `shellQuarantine` contract is unchanged.
 
-## Unreleased — Director nested custody and session-worktree ownership (2026-12-09)
+### Director nested custody and session-worktree ownership (2026-12-09)
 
 - **Fix (critical):** a retracted Orchestrator turn was failed from the ROOT
   instance's `orchestratorRun` closure while the retained child owned an
@@ -405,7 +417,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   forced `running` outside Director, and the disabled gate covers the bare
   overlay; the overlay abort confirms first.
 
-## Unreleased — Director loop stabilization (2026-12-09)
+### Director loop stabilization (2026-12-09)
 
 - **Fix (critical):** a real Planner `plan_ready` report was classified from a
   missing attempt/turn binding as v1 history, so a reviewed and approved plan
@@ -444,7 +456,7 @@ nested topology publishes it to ancestors that cannot run their own model.
 - **UI:** status shows accepted/UNDONE counts, the next milestone, wait and
   attempt, and the bound TODO list mirrors accepted/cancelled rows.
 
-## Unreleased — Director child reports and the session tree (2026-12-08)
+### Director child reports and the session tree (2026-12-08)
 
 - **Fix (critical):** Director children were created with an in-memory
   `SessionManager`, so `getSessionFile()` was `undefined` and every settlement
@@ -485,7 +497,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   steer is rendered as a `workflow-director-transcript` entry. No worktree
   schema bump — progress reuses the persisted `activity.todos` field.
 
-## Unreleased — Director in the Terminal cycle (2026-12-08)
+### Director in the Terminal cycle (2026-12-08)
 
 - **Terminal** mode cycle is now `Default → Director → Plan → Orchestrator →
   Build → Default` for Tab, `Ctrl+Alt+P` and `/workflow-cycle`. Desktop and
@@ -507,7 +519,7 @@ nested topology publishes it to ancestors that cannot run their own model.
   profile files without a Director entry still gain the built-in role and its
   inherited profile slot without being rewritten.
 
-## Unreleased — Director mode (2026-12-08)
+### Director mode (2026-12-08)
 
 - New root `director` mode and `/director`: author a roadmap in Plan mode, then
   dispatch a Planner (depth 1) and an Orchestrator (depth 1) per milestone,
@@ -523,7 +535,7 @@ nested topology publishes it to ancestors that cannot run their own model.
 - New docs: `docs/director.md`; `docs/session-worktree.md` now documents v2 and
   the parity matrix.
 
-## Unreleased — Session worktree (opt-in, 2026-12-08)
+### Session worktree (opt-in, 2026-12-08)
 
 - The reviewer and each Build child can now be real persisted Pi sessions with
   their own file, `parentSession` header and immutable `worktree-node` identity.
